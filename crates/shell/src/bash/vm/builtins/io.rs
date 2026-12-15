@@ -565,7 +565,16 @@ fn read_line(
 			return Ok((st.finish(), Ended::Complete));
 		}
 		let want = nchars.map(|n| st.want(n));
-		let probe = Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns };
+		let probe = Probe::Input {
+			fd,
+			delim,
+			lines: 1,
+			nchars: want,
+			part,
+			timeout_ns,
+			squeeze_nul: true,
+			span_parts: true,
+		};
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,
 			Err(need) => {
@@ -581,8 +590,15 @@ fn read_line(
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data, eof, timed_out } = answer else {
-			return Ok((st.finish(), Ended::Eof));
+		let (data, eof, timed_out) = match answer {
+			ProbeResult::Input { data, eof, timed_out } => (data, eof, timed_out),
+			// Input past `EngineConfig::input_limit`, the earlier parts
+			// counted: nothing is kept, not even those parts.
+			ProbeResult::Bytes(Err(msg)) => {
+				ctx.err(Diag::Usage { msg: msg.to_string().into() });
+				return Ok((LineState::default().finish(), Ended::Eof));
+			},
+			_ => return Ok((st.finish(), Ended::Eof)),
 		};
 		let ended = st.feed(&data, raw, delim, cs);
 		if timed_out {
@@ -883,8 +899,16 @@ pub fn select_next(
 		.unwrap_or_default();
 	let mut part = 0;
 	let result = loop {
-		let p =
-			Probe::Input { fd: 0, delim: Some(b'\n'), lines: 1, nchars: None, part, timeout_ns: None };
+		let p = Probe::Input {
+			fd: 0,
+			delim: Some(b'\n'),
+			lines: 1,
+			nchars: None,
+			part,
+			timeout_ns: None,
+			squeeze_nul: false,
+			span_parts: false,
+		};
 		// zsh pages the menu: each page moves `more` on, so a replayed
 		// part computes it again.
 		let zsh_menu = if zsh && print_menu {

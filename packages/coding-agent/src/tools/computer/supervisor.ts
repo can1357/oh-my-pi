@@ -12,9 +12,9 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../approval";
+import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
-import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 import {
 	COMPUTER_WORKER_ARG,
 	type ComputerEscapeScope,
@@ -27,6 +27,7 @@ import {
 	ESCAPE_REFUSED_MESSAGE,
 	ESCAPE_STOPPED_MESSAGE,
 	type RunErrorPayload,
+	type ToolReply,
 } from "./protocol";
 
 const START_TIMEOUT_MS = 10_000;
@@ -90,10 +91,7 @@ export interface ComputerSupervisorTimeouts {
 	closeMs: number;
 }
 
-const DEFAULT_TIMEOUTS: ComputerSupervisorTimeouts = {
-	startMs: START_TIMEOUT_MS,
-	closeMs: CLOSE_TIMEOUT_MS,
-};
+const DEFAULT_TIMEOUTS: ComputerSupervisorTimeouts = { startMs: START_TIMEOUT_MS, closeMs: CLOSE_TIMEOUT_MS };
 
 /** Dispatches a tool call requested from desktop JavaScript. */
 export type ComputerSessionToolCaller = (
@@ -137,19 +135,11 @@ function wrapWorker(worker: Worker): ComputerWorkerHandle {
 			return () => worker.removeEventListener("message", listener);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void =>
-				handler(event.error instanceof Error ? event.error : new Error(event.message));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new Error(`Computer worker message error: ${String(event.data)}`));
-			const onClose = (): void => handler(new Error("Computer worker exited"));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			worker.addEventListener("close", onClose);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-				worker.removeEventListener("close", onClose);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: event => (event.error instanceof Error ? event.error : new Error(event.message)),
+				messageError: data => new Error(`Computer worker message error: ${String(data)}`),
+				exit: () => new Error("Computer worker exited"),
+			});
 		},
 		async terminate() {
 			worker.terminate();
@@ -173,6 +163,11 @@ export function spawnComputerWorker(): ComputerWorkerHandle {
 		? new Worker(hostEntry, { type: "module", argv: [COMPUTER_WORKER_ARG] })
 		: new Worker(new URL("./worker-entry.ts", import.meta.url).href, { type: "module" });
 	return wrapWorker(worker);
+}
+
+/** Whether an error message already carries the user's Escape stop, as the worker reports it. */
+function escapeReported(message: string): boolean {
+	return message.includes(ESCAPE_STOPPED_MESSAGE) || message.includes(ESCAPE_AFTER_CALL_MESSAGE);
 }
 
 function errorFromPayload(payload: RunErrorPayload): Error {
@@ -242,13 +237,18 @@ export class ComputerSupervisor implements ComputerController {
 		return { key: this.#escapeKey, acknowledged: this.#acknowledgedEscapeStops };
 	}
 
+	/** Refuses a call on a closed session, after the user's Escape stop, or already aborted. */
+	#admit(signal?: AbortSignal): void {
+		if (this.#closed) throw new ToolError("Computer session is closed");
+		if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
+		if (signal?.aborted) throw new ToolAbortError();
+	}
+
 	async capabilities(
 		snapshot: ComputerSessionSnapshot,
 		signal?: AbortSignal,
 	): Promise<DesktopCapabilities | undefined> {
-		if (this.#closed) throw new ToolError("Computer session is closed");
-		if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
-		if (signal?.aborted) throw new ToolAbortError();
+		this.#admit(signal);
 		await this.#start();
 		if (signal?.aborted) throw new ToolAbortError();
 
@@ -281,9 +281,7 @@ export class ComputerSupervisor implements ComputerController {
 		signal?: AbortSignal,
 		context?: AgentToolContext,
 	): Promise<ComputerRunResult> {
-		if (this.#closed) throw new ToolError("Computer session is closed");
-		if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
-		if (signal?.aborted) throw new ToolAbortError();
+		this.#admit(signal);
 		const epoch = this.#controlEpoch;
 		const session = { ...snapshot };
 		this.#startingRuns.add(session);
@@ -312,36 +310,22 @@ export class ComputerSupervisor implements ComputerController {
 				result = await this.#raceWithGrace(promise, timeoutMs);
 			} catch (error) {
 				// The worker's own stop report already carries what the stopped operation said.
-				const reported =
-					error instanceof Error &&
-					(error.message.includes(ESCAPE_STOPPED_MESSAGE) || error.message.includes(ESCAPE_AFTER_CALL_MESSAGE));
-				if (reported || !this.#escapeStopped()) throw error;
+				if ((error instanceof Error && escapeReported(error.message)) || !this.#escapeStopped()) throw error;
 				// What the worker said went wrong (input that landed in part, a timeout) stays first; its abort adds nothing.
 				const own = error instanceof Error && !(error instanceof ToolAbortError) ? error.message : undefined;
 				throw new ToolError(own ? `${own}\n\n${ESCAPE_STOPPED_MESSAGE}` : ESCAPE_STOPPED_MESSAGE);
 			}
+			if (!this.#escapeStopped()) return result;
 			// The stop landed after the script finished, its input out: keep what it did, led by the user's stop.
-			if (this.#escapeStopped()) {
-				if (result.error) {
-					const reported =
-						result.error.message.includes(ESCAPE_STOPPED_MESSAGE) ||
-						result.error.message.includes(ESCAPE_AFTER_CALL_MESSAGE);
-					if (!reported && result.error.isAbort) {
-						return {
-							...result,
-							error: { name: "ToolError", message: ESCAPE_STOPPED_MESSAGE, isToolError: true, isAbort: false },
-						};
-					}
-					return reported
-						? result
-						: {
-								...result,
-								error: { ...result.error, message: `${result.error.message}\n\n${ESCAPE_STOPPED_MESSAGE}` },
-							};
-				}
+			const { error } = result;
+			if (!error)
 				return { ...result, displays: [{ type: "text", text: ESCAPE_AFTER_CALL_MESSAGE }, ...result.displays] };
+			if (escapeReported(error.message)) return result;
+			if (error.isAbort) {
+				const stop = { name: "ToolError", message: ESCAPE_STOPPED_MESSAGE, isToolError: true, isAbort: false };
+				return { ...result, error: stop };
 			}
-			return result;
+			return { ...result, error: { ...error, message: `${error.message}\n\n${ESCAPE_STOPPED_MESSAGE}` } };
 		} finally {
 			signal?.removeEventListener("abort", abort);
 			this.#pending.delete(id);
@@ -360,7 +344,8 @@ export class ComputerSupervisor implements ComputerController {
 			this.#worker = worker;
 			this.#unsubscribeMessage = worker.onMessage(message => this.#handleMessage(message));
 			this.#unsubscribeError = worker.onError(error => {
-				void this.#workerFailed(error);
+				logger.warn("Computer worker failed", { error: error.message });
+				void this.#terminate(error);
 			});
 		} catch (error) {
 			started.reject(error);
@@ -377,101 +362,130 @@ export class ComputerSupervisor implements ComputerController {
 	}
 
 	#handleMessage(message: ComputerWorkerOutbound): void {
-		if (message.type === "ready") {
-			this.#startResolve?.();
-			this.#startResolve = undefined;
-			this.#startReject = undefined;
-			return;
-		}
-		if (message.type === "control-revoked") {
-			this.#revocations.get(message.id)?.();
-			this.#revocations.delete(message.id);
-			return;
-		}
-		if (message.type === "result") {
-			const pending = this.#pending.get(message.id);
-			if (!pending) return;
-			for (const controller of pending.toolCalls.values())
-				controller.abort(new ToolAbortError("Computer run ended"));
-			this.#pending.delete(message.id);
-			if (message.ok) pending.resolve(message.payload);
-			else if (message.output && (message.output.displays.length > 0 || message.output.screenshots.length > 0)) {
-				pending.resolve({ ...message.output, error: message.error });
-			} else pending.reject(errorFromPayload(message.error));
-			return;
-		}
-		if (message.type === "capabilities") {
-			const pending = this.#pendingCapabilities.get(message.id);
-			if (!pending) return;
-			this.#pendingCapabilities.delete(message.id);
-			if (message.ok) pending.resolve(message.capabilities);
-			else pending.reject(errorFromPayload(message.error));
-			return;
-		}
-		if (message.type === "control-request") {
-			void this.#confirmControl(message);
-			return;
-		}
-		if (message.type === "tool-call") {
-			void this.#dispatchToolCall(message);
+		switch (message.type) {
+			case "ready":
+				this.#startResolve?.();
+				this.#startResolve = undefined;
+				this.#startReject = undefined;
+				return;
+			case "control-revoked":
+				this.#revocations.get(message.id)?.();
+				this.#revocations.delete(message.id);
+				return;
+			case "result": {
+				const pending = this.#pending.get(message.id);
+				if (!pending) return;
+				for (const controller of pending.toolCalls.values())
+					controller.abort(new ToolAbortError("Computer run ended"));
+				this.#pending.delete(message.id);
+				if (message.ok) pending.resolve(message.payload);
+				else if (message.output && (message.output.displays.length > 0 || message.output.screenshots.length > 0)) {
+					pending.resolve({ ...message.output, error: message.error });
+				} else pending.reject(errorFromPayload(message.error));
+				return;
+			}
+			case "capabilities": {
+				const pending = this.#pendingCapabilities.get(message.id);
+				if (!pending) return;
+				this.#pendingCapabilities.delete(message.id);
+				if (message.ok) pending.resolve(message.capabilities);
+				else pending.reject(errorFromPayload(message.error));
+				return;
+			}
+			case "control-request": {
+				const pending = this.#pending.get(message.runId);
+				if (pending)
+					void this.#serve(message.id, pending, controller => this.#controlVerdict(message, pending, controller));
+				return;
+			}
+			case "tool-call": {
+				const pending = this.#pending.get(message.runId);
+				if (!pending) {
+					const error = {
+						name: "ToolError",
+						message: "No active run for tool call",
+						isToolError: true,
+						isAbort: false,
+					};
+					this.#reply(message.id, { ok: false, error });
+					return;
+				}
+				void this.#serve(message.id, pending, controller =>
+					this.#callSessionTool(message.name, message.args, {
+						session: this.#session,
+						signal: controller.signal,
+						emitStatus: () => {},
+					}),
+				);
+			}
 		}
 	}
 
-	async #confirmControl(message: Extract<ComputerWorkerOutbound, { type: "control-request" }>): Promise<void> {
-		const pending = this.#pending.get(message.runId);
-		if (!pending) return;
+	#reply(id: string, reply: ToolReply): void {
+		this.#safeSend({ type: "tool-reply", id, reply });
+	}
+
+	/** Answers worker request `id` of run `pending` under a controller its run's abort reaches; a throw replies as an error. */
+	async #serve(
+		id: string,
+		pending: PendingRun,
+		answer: (controller: AbortController) => Promise<unknown>,
+	): Promise<void> {
 		const controller = new AbortController();
-		pending.toolCalls.set(message.id, controller);
+		pending.toolCalls.set(id, controller);
 		const onAbort = (): void => controller.abort(pending.signal?.reason);
 		if (pending.signal?.aborted) onAbort();
 		else pending.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			const context = pending.context ?? this.#session.getToolContext?.();
-			const policy = controlPolicy(context ?? { settings: this.#session.settings });
-			let verdict: ControlVerdict;
-			if (policy === "allow") {
-				verdict = "approved";
-			} else if (policy === "deny") {
-				verdict = "denied";
-			} else if (!context?.ui || context.hasUI === false) {
-				verdict = "no-ui";
-			} else if (message.timeoutMs <= 0) {
-				// The run has no time left to wait in; a prompt would close before anyone could answer it.
-				verdict = "unanswered";
-			} else {
-				// The prompt closes before the run's deadline, so the script hears that nobody answered. The deadline
-				// aborts the dialog rather than riding its `timeout` option: a timed-out TUI confirm picks its
-				// highlighted option, which is Yes.
-				const deadline = AbortSignal.timeout(message.timeoutMs);
-				const signal = AbortSignal.any([controller.signal, deadline]);
-				let approved = false;
-				try {
-					approved =
-						!signal.aborted &&
-						(await untilAborted(signal, () =>
-							context.ui!.confirm(
-								"Allow foreground computer control?",
-								`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
-								{ signal },
-							),
-						)) === true;
-				} catch (error) {
-					if (!deadline.aborted || controller.signal.aborted) throw error;
-				}
-				verdict = approved ? "approved" : deadline.aborted ? "unanswered" : "denied";
-			}
-			if (controller.signal.aborted || this.#pending.get(message.runId) !== pending) verdict = "denied";
-			this.#safeSend({ type: "tool-reply", id: message.id, reply: { ok: true, value: verdict } });
+			this.#reply(id, { ok: true, value: await answer(controller) });
 		} catch (error) {
-			this.#safeSend({
-				type: "tool-reply",
-				id: message.id,
-				reply: { ok: false, error: toWorkerErrorPayload(error) },
-			});
+			this.#reply(id, { ok: false, error: toWorkerErrorPayload(error) });
 		} finally {
-			pending.toolCalls.delete(message.id);
+			pending.toolCalls.delete(id);
 			pending.signal?.removeEventListener("abort", onAbort);
 		}
+	}
+
+	async #controlVerdict(
+		message: Extract<ComputerWorkerOutbound, { type: "control-request" }>,
+		pending: PendingRun,
+		controller: AbortController,
+	): Promise<ControlVerdict> {
+		const context = pending.context ?? this.#session.getToolContext?.();
+		const policy = controlPolicy(context ?? { settings: this.#session.settings });
+		let verdict: ControlVerdict;
+		if (policy === "allow") {
+			verdict = "approved";
+		} else if (policy === "deny") {
+			verdict = "denied";
+		} else if (!context?.ui || context.hasUI === false) {
+			verdict = "no-ui";
+		} else if (message.timeoutMs <= 0) {
+			// The run has no time left to wait in; a prompt would close before anyone could answer it.
+			verdict = "unanswered";
+		} else {
+			// The prompt closes before the run's deadline, so the script hears that nobody answered. The deadline
+			// aborts the dialog rather than riding its `timeout` option: a timed-out TUI confirm picks its
+			// highlighted option, which is Yes.
+			const deadline = AbortSignal.timeout(message.timeoutMs);
+			const signal = AbortSignal.any([controller.signal, deadline]);
+			let approved = false;
+			try {
+				approved =
+					!signal.aborted &&
+					(await untilAborted(signal, () =>
+						context.ui!.confirm(
+							"Allow foreground computer control?",
+							`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
+							{ signal },
+						),
+					)) === true;
+			} catch (error) {
+				if (!deadline.aborted || controller.signal.aborted) throw error;
+			}
+			verdict = approved ? "approved" : deadline.aborted ? "unanswered" : "denied";
+		}
+		return controller.signal.aborted || this.#pending.get(message.runId) !== pending ? "denied" : verdict;
 	}
 
 	async revokeControl(): Promise<void> {
@@ -512,43 +526,6 @@ export class ComputerSupervisor implements ComputerController {
 		}
 	}
 
-	async #dispatchToolCall(message: Extract<ComputerWorkerOutbound, { type: "tool-call" }>): Promise<void> {
-		const pending = this.#pending.get(message.runId);
-		if (!pending) {
-			this.#safeSend({
-				type: "tool-reply",
-				id: message.id,
-				reply: {
-					ok: false,
-					error: { name: "ToolError", message: "No active run for tool call", isToolError: true, isAbort: false },
-				},
-			});
-			return;
-		}
-		const controller = new AbortController();
-		pending.toolCalls.set(message.id, controller);
-		const onParentAbort = (): void => controller.abort(pending.signal?.reason);
-		if (pending.signal?.aborted) onParentAbort();
-		else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
-		try {
-			const value = await this.#callSessionTool(message.name, message.args, {
-				session: this.#session,
-				signal: controller.signal,
-				emitStatus: () => {},
-			});
-			this.#safeSend({ type: "tool-reply", id: message.id, reply: { ok: true, value } });
-		} catch (error) {
-			this.#safeSend({
-				type: "tool-reply",
-				id: message.id,
-				reply: { ok: false, error: toWorkerErrorPayload(error) },
-			});
-		} finally {
-			pending.toolCalls.delete(message.id);
-			pending.signal?.removeEventListener("abort", onParentAbort);
-		}
-	}
-
 	#safeSend(message: ComputerWorkerInbound): void {
 		try {
 			this.#worker?.send(message);
@@ -572,11 +549,6 @@ export class ComputerSupervisor implements ComputerController {
 		} finally {
 			timeoutSignal.removeEventListener("abort", onTimeout);
 		}
-	}
-
-	async #workerFailed(error: Error): Promise<void> {
-		logger.warn("Computer worker failed", { error: error.message });
-		await this.#terminate(error);
 	}
 
 	async #terminate(reason: unknown): Promise<void> {
@@ -641,89 +613,7 @@ export class ComputerSupervisor implements ComputerController {
 	}
 }
 
-const ownedSupervisors = new Map<string, Set<ComputerController>>();
-/** Per owner with agent turns: the turn in flight, or between turns the one that ended last, counted from 1. */
-const ownerTurns = new Map<string, { turn: number; inFlight: boolean }>();
-
-/** Registers a controller for owner-scoped session cleanup. */
-export function registerComputerController(ownerId: string | undefined, controller: ComputerController): () => void {
-	if (!ownerId) return () => {};
-	const controllers = ownedSupervisors.get(ownerId) ?? new Set<ComputerController>();
-	controllers.add(controller);
-	ownedSupervisors.set(ownerId, controllers);
-	return () => {
-		controllers.delete(controller);
-		if (controllers.size === 0) ownedSupervisors.delete(ownerId);
-	};
-}
-
-/** Revoke task-scoped foreground ownership without resetting frames or the worker. */
-export async function revokeComputerControlForOwner(ownerId: string | undefined): Promise<void> {
-	if (!ownerId) return;
-	await Promise.allSettled(
-		Array.from(ownedSupervisors.get(ownerId) ?? [], controller => controller.revokeControl?.()),
-	);
-}
-
-/**
- * An agent session's turn began, or went on after the user answered a dialog: computer runs keep the display awake
- * until {@link endComputerTurnForOwner}.
- */
-export function beginComputerTurnForOwner(ownerId: string | undefined): void {
-	if (!ownerId) return;
-	const state = ownerTurns.get(ownerId);
-	ownerTurns.set(ownerId, { turn: (state?.turn ?? 0) + 1, inFlight: true });
-}
-
-/**
- * The turn ended or stopped to wait for the user's answer: let the display sleep now instead of a grace period later.
- * Nothing else ends with the turn; its next computer request after the answer, or the next turn's first, holds the
- * display again.
- */
-export function endComputerTurnForOwner(ownerId: string | undefined): void {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	if (!ownerId || !state?.inFlight) return;
-	state.inFlight = false;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.releaseDisplay?.(state.turn);
-}
-
-/**
- * The turn went on after the dialog that ended it settled: later runs hold the display until the turn ends, and so
- * does a run of the turn that is still active, such as one whose control confirmation the dialog was.
- */
-export function resumeComputerTurnForOwner(ownerId: string | undefined): void {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	if (!ownerId || !state || state.inFlight) return;
-	const from = state.turn;
-	state.turn = from + 1;
-	state.inFlight = true;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.resumeDisplay?.(from, state.turn);
-}
-
-/**
- * The owner's agent turn in flight, if any. Without one (between turns, while a dialog waits for the user, in a
- * subagent, or SDK and eval use with no agent session), a computer run keeps the native grace period.
- */
-export function computerTurnInFlight(ownerId: string | undefined): number | undefined {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	return state?.inFlight ? state.turn : undefined;
-}
-
-/** The user's next message lifts the refusal their Escape set on an agent session's computer use. */
-export function resumeComputerUseForOwner(ownerId: string | undefined): void {
-	if (!ownerId) return;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.resumeAfterEscape?.();
-}
-
-/** Closes every computer session owned by an agent session. */
-export async function releaseComputerSessionsForOwner(ownerId: string | undefined): Promise<void> {
-	if (!ownerId) return;
-	ownerTurns.delete(ownerId);
-	const controllers = ownedSupervisors.get(ownerId);
-	if (!controllers) return;
-	ownedSupervisors.delete(ownerId);
-	await Promise.allSettled(Array.from(controllers, controller => controller.close()));
-}
+export * from "./owner-state";
 
 /** Verifies computer worker startup, messaging, and bounded shutdown. */
 export async function smokeTestComputerWorker(

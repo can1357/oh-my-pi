@@ -1,8 +1,15 @@
 import { escapeXmlText, parseJsonWithRepair } from "@oh-my-pi/pi-utils";
-import type { Message, ToolCall } from "../types";
+import type { ToolCall } from "../types";
 import dialectPrompt from "./anthropic.md" with { type: "text" };
 import { buildArgShapes, buildStringArgsResolver, mintToolCallId } from "./coercion";
-import { renderDelimitedThinking, renderInvoke, renderInvokes, renderLegacyTextTranscript } from "./rendering";
+import {
+	renderDelimitedThinking,
+	renderInvoke,
+	renderInvokes,
+	renderLegacyTextTranscript,
+	type ToolResultRenderer,
+} from "./rendering";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -84,7 +91,7 @@ export class AnthropicInbandScanner implements InbandScanner {
 	#paramTruncated = false;
 	#paramClosePrefixes: readonly string[] = [];
 	#rawBlock = "";
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
 	#thinkingTag = "";
 	#thinkingClosePrefixes: readonly string[] = [];
 	readonly #wrapperTags: Readonly<Record<string, true>>;
@@ -311,17 +318,17 @@ export class AnthropicInbandScanner implements InbandScanner {
 		const tagStart = this.#buffer.indexOf("<");
 		if (tagStart === -1) {
 			if (final) {
-				this.#appendThinking(this.#buffer, events);
+				this.#thinking.append(this.#buffer, events);
 				this.#buffer = "";
 				this.#finishThinking(events);
 				return false;
 			}
-			this.#appendThinking(this.#buffer, events);
+			this.#thinking.append(this.#buffer, events);
 			this.#buffer = "";
 			return false;
 		}
 		if (tagStart > 0) {
-			this.#appendThinking(this.#buffer.slice(0, tagStart), events);
+			this.#thinking.append(this.#buffer.slice(0, tagStart), events);
 			this.#buffer = this.#buffer.slice(tagStart);
 			return true;
 		}
@@ -334,12 +341,12 @@ export class AnthropicInbandScanner implements InbandScanner {
 			return true;
 		}
 		if (final && !tag) {
-			this.#appendThinking(this.#buffer, events);
+			this.#thinking.append(this.#buffer, events);
 			this.#buffer = "";
 			this.#finishThinking(events);
 			return false;
 		}
-		this.#appendThinking(this.#buffer[0]!, events);
+		this.#thinking.append(this.#buffer[0]!, events);
 		this.#buffer = this.#buffer.slice(1);
 		return true;
 	}
@@ -419,23 +426,15 @@ export class AnthropicInbandScanner implements InbandScanner {
 
 	#startThinking(tag: ParsedTag, afterState: ReturnState, events: InbandScanEvent[]): void {
 		this.#afterThinkingState = afterState;
-		this.#thinking = "";
 		this.#thinkingTag = tag.localName;
 		this.#thinkingClosePrefixes = closePrefixes(tag.localName, tag.prefix);
 		this.#state = "thinking";
-		events.push({ type: "thinkingStart" });
+		this.#thinking.start(events);
 		if (tag.selfClosing) this.#finishThinking(events);
 	}
 
-	#appendThinking(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
 	#finishThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
+		this.#thinking.end(events);
 		this.#thinkingTag = "";
 		this.#thinkingClosePrefixes = [];
 		this.#state = this.#afterThinkingState;
@@ -540,16 +539,8 @@ function couldBeTagPrefix(buffer: string, prefixes: readonly string[]): boolean 
 	return false;
 }
 
-function renderToolCall(call: ToolCall, options: DialectRenderOptions = {}): string {
-	return renderInvoke(call, buildArgShapes(options.tools).get(call.name));
-}
-
-function renderAssistantToolCalls(calls: readonly ToolCall[], options: DialectRenderOptions = {}): string {
-	if (calls.length === 0) return "";
-	return `<function_calls>\n${renderInvokes(calls, options.tools ?? [])}\n</function_calls>`;
-}
-
-function renderToolResults(results: readonly DialectToolResult[]): string {
+/** `<function_results>` with one `<result>` (or `<error>`) per call; minimax reuses it. */
+export function renderFunctionResults(results: readonly DialectToolResult[]): string {
 	const body = results
 		.map(result => {
 			const tag = result.isError ? "error" : "result";
@@ -560,27 +551,46 @@ function renderToolResults(results: readonly DialectToolResult[]): string {
 	return `<function_results>\n${body}\n</function_results>`;
 }
 
-function renderThinking(text: string): string {
-	return renderDelimitedThinking("<thinking>", "</thinking>", text);
-}
+/** The renderers every Anthropic-style `<invoke>` dialect shares (anthropic, minimax, xml). */
+export type InvokeDialectRenderers = Pick<
+	DialectDefinition,
+	"renderToolCall" | "renderAssistantToolCalls" | "renderToolResults" | "renderThinking" | "renderTranscript"
+>;
 
-function renderTranscript(messages: readonly Message[], options: DialectRenderOptions = {}): string {
-	return renderLegacyTextTranscript(messages, options, {
+/**
+ * Renderers of an Anthropic-style `<invoke>` dialect: parallel calls wrapped in
+ * `<wrapperTag>` (bare when undefined), `<thinking>` reasoning, results in the
+ * dialect's own format. Shared so minimax and xml differ from anthropic only there.
+ */
+export function invokeDialectRenderers(
+	wrapperTag: string | undefined,
+	renderToolResults: ToolResultRenderer,
+): InvokeDialectRenderers {
+	const renderAssistantToolCalls = (calls: readonly ToolCall[], options: DialectRenderOptions = {}): string => {
+		if (wrapperTag === undefined) return renderInvokes(calls, options.tools ?? []);
+		if (calls.length === 0) return "";
+		return `<${wrapperTag}>\n${renderInvokes(calls, options.tools ?? [])}\n</${wrapperTag}>`;
+	};
+	const renderThinking = (text: string): string => renderDelimitedThinking("<thinking>", "</thinking>", text);
+	return {
+		renderToolCall: (call, options = {}) => renderInvoke(call, buildArgShapes(options.tools).get(call.name)),
+		renderAssistantToolCalls,
+		renderToolResults,
 		renderThinking,
-		renderCalls: renderAssistantToolCalls,
-		renderResults: renderToolResults,
-	});
+		renderTranscript: (messages, options = {}) =>
+			renderLegacyTextTranscript(messages, options, {
+				renderThinking,
+				renderCalls: renderAssistantToolCalls,
+				renderResults: renderToolResults,
+			}),
+	};
 }
 
 const definition: DialectDefinition = {
 	dialect: "anthropic",
 	prompt: dialectPrompt,
 	createScanner: options => new AnthropicInbandScanner(options),
-	renderToolCall,
-	renderAssistantToolCalls,
-	renderToolResults,
-	renderThinking,
-	renderTranscript,
+	...invokeDialectRenderers("function_calls", renderFunctionResults),
 };
 
 export default definition;

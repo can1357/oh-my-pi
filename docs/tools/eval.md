@@ -14,7 +14,7 @@
 - File/percent-command preparation: `packages/coding-agent/src/eval/input.ts`; extension preludes: `packages/coding-agent/src/eval/preludes.ts`
 - JavaScript: `packages/coding-agent/src/eval/js/`
 - Python: `packages/coding-agent/src/eval/py/`
-- Output/truncation: `packages/tui/src/tools/streaming-output.ts`
+- Output/truncation: `packages/coding-agent/src/tools/streaming-output.ts`
 - Python internals: `docs/python-repl.md`
 
 ## Inputs
@@ -26,7 +26,7 @@ The params object is one cell. There is no `cells` array, header parser, languag
 | `language` | `"py" \| "js"` | Yes      | Explicit backend token. Normally the live schema includes only enabled runtimes.                                                                                                                                                                                                                                                                                                                                                                                      |
 | `code`     | `string`       | Yes      | Inline code, or one standalone `%load` / `%pip install` (py) / `%bun add` / `%environment` (js) command.                                                                                                                                                                                                                                                                                                                                                              |
 | `title`    | `string`       | No       | Short transcript label.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `timeout`  | `number`       | No       | Active-runtime timeout window in seconds. Default 30; `0` disables it. Nonzero values are clamped by the tool timeout policy (`TOOL_TIMEOUTS.eval`: 1–3600 s) and `tools.maxTimeout`. A supplied value that changes is disclosed as requested → effective at admission, in progress, and in the final result and `details.notice`. The `timeout` field schema includes the configured ceiling. Paused host waits resume with a fresh window, not the unused remainder. |
+| `timeout`  | `number`       | No       | Active-runtime timeout window in seconds. Default 30; `0` disables it unless a positive `tools.maxTimeout` caps it. Nonzero values are clamped by the tool timeout policy (`TOOL_TIMEOUTS.eval`: 1–3600 s) and `tools.maxTimeout`. A supplied value that changes is disclosed as requested → effective at admission, in progress, and in the final result and `details.notice`. The `timeout` field schema includes the configured ceiling. Paused host waits resume with a fresh window, not the unused remainder. |
 | `reset`    | `boolean`      | No       | Recreate this language's retained runtime before execution. Other language runtimes are untouched. Default `false`.                                                                                                                                                                                                                                                                                                                                                   |
 
 Example across three calls:
@@ -74,7 +74,7 @@ Compaction receives a bounded live-kernel snapshot with environment and successf
 
 Disabled runtimes are removed from the session-scoped wire schema and model prompt. After a definitive failed Python probe, the next schema, description, and prelude also omit `py`; synchronous schema reads never run a probe. A successful explicit availability refresh restores Python, while changes to PATH, active environment, cwd, or the configured interpreter invalidate the advertised snapshot. Cancelled or deadline-limited probes do not establish permanent unavailability. Explicit Python calls retry failed probes, so a repaired interpreter can be picked up without restarting.
 
-A requested unavailable runtime raises `ToolError` with the bounded, sanitized probe reason and a remedy: provide a working Python 3.8+ on PATH or set `python.interpreter`. The tool never substitutes another language. `eval.tools.enabled=true` (default) independently controls whether kernel-defined tools and the `tools` subagent fields are advertised and usable.
+A requested unavailable runtime raises `ToolError` with the bounded, sanitized probe reason and a remedy: provide a working Python 3.8+ on PATH or set `python.interpreter`. The tool never substitutes another language. `eval.tools.enabled` (default off) independently controls whether kernel-defined tools and the `tools` subagent fields are advertised and usable.
 
 `eval.autoProvision=true` lets the first `%bun add` create the managed JavaScript package environment; turning it off requires an existing environment or `%environment project`. Package installation pauses the compute watchdog but has its own ten-minute deadline and remains cancellable.
 
@@ -82,10 +82,10 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 `execute()` returns one text content block plus any image blocks. `onUpdate` streams the active cell's output and details while it runs, coalesced at 50 ms intervals.
 
-- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes.
-- Image-only success reports `(displayed N image(s); no text output)`; a cell with no visible output reports `(no output)`.
-- A nonzero backend exit appends `Command exited with code N`, marks the cell `error`, and sets `details.isError`.
-- Cancellation returns the captured output or `Command aborted`, with `details.isError=true`.
+- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes, then the newest of the cell's `log()` lines under `log():` (failed and cancelled cells included), held to the inline output budget the rest of the result left. When the budget or the cell's bounded status-event list left lines out, the block keeps the newest that fit after a line saying earlier ones were not shown; when not even that line fits, the block is left out.
+- Image-only success reports `(displayed N image(s); no text output)`; a cell with neither text nor `log()` lines reports `(no output)`.
+- A nonzero backend exit appends `[exit code N]`, marks the cell `error`, and sets `details.isError`.
+- Cancellation returns the captured output or `[aborted]`, with `details.isError=true`.
 
 `EvalToolDetails`:
 
@@ -102,9 +102,26 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 The renderer merges call and result inline, syntax-highlights from the declared language, renders cell views as tables, JSON trees, and Markdown in place of their text, and shows timeout/truncation metadata. `session.allocateOutputArtifact?.("eval")` backs spilled output; a `local://N.log` URL in `meta` reaches the full capture.
 
+## Dedicated-tool routing (`toolInterceptor`)
+
+`toolInterceptor` is an opt-in routing layer (`toolInterceptor.enabled` defaults to `false`). When enabled, `ExtensionToolWrapper` checks `toolInterceptor.rules` before prompting for approval and before executing the cell. Matching cells are refused with a guidance message redirecting the model to the appropriate tool.
+
+```yaml
+toolInterceptor:
+  enabled: true
+  rules:
+    - tools: [eval]
+      suggestedTool: read
+      pattern: '\bjson\s*\.\s*loads?\s*\(|\bJSON\s*\.\s*parse\s*\('
+      question: "Is this code primarily parsing or filtering JSON that could be queried with the read tool's ?q= selector?"
+      message: "Do not use eval to parse JSON; use the read tool with a jq selector."
+```
+
+Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when omitted), optional `suggestedTool` (replacement tool that must be active in the session), optional `whenPolicy` (`"prompt"` to run only when prompting, or `"allow"` to run only when already permitted without prompting), `pattern` (JavaScript regular expression, used as a standalone match or as a 0ms prefilter when paired with `question`), optional `flags`, `question` (natural-language yes/no question evaluated by the session `judge` model role), optional `threshold` (default `0.7`), and `message`. Like `bashInterceptor.patterns`, `toolInterceptor.rules` supports [path-scoped entries](../settings.md#path-scoped-arrays) and prepends project and `--config` overlay rules ahead of global rules (or the built-in `eval` rules when global rules are unset). Judge-backed rules fail open; see [Tool interceptor rules](../settings.md#tool-interceptor-rules).
+
 ## Execution flow
 
-1. `EvalTool` builds a session-specific schema from enabled languages. It is essential, strict, `approval="exec"`, and `concurrency="exclusive"` within one agent session.
+1. `EvalTool` builds a session-specific schema from enabled languages. It is essential, strict, `approval="exec"`, and waits for the batch's earlier writes and `eval` calls before running, but not for its earlier reads or shell commands.
 2. `execute()` maps `py/js` to `python/js`, resolves availability, reads file-backed source once, and wraps the input in the renderer-compatible cell list. Runtime probing is bounded by the requested timeout and abort signal. The JS backend installs requested packages inside the cancellation/background lifecycle.
 3. It obtains the retained executor id from `session.getEvalSessionId?.()` or `defaultEvalSessionId(session)`, allocates the output sink/artifact, and registers the run through `trackEvalExecution?.(...)`.
 4. The timeout defaults to 30 seconds. `0` creates no watchdog. Otherwise `IdleTimeout` is combined with tool and session abort signals.
@@ -115,13 +132,11 @@ The renderer merges call and result inline, syntax-highlights from the declared 
 
 ## Auto-backgrounding
 
-With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval.autoBackground.thresholdMs` (default 60000 ms) is converted into a managed async job instead of blocking the turn:
+By default, an `eval` cell still running after 60 seconds returns a background job ID and keeps running in the same kernel. The foreground window ends one second before the cell's timeout if that comes sooner. A steering message can also move the cell to the background early. If the job limit is reached, the cell stays in the foreground.
 
-- The tool foreground-waits for `resolveAutoBackgroundWaitMs(thresholdMs, clampedCellTimeoutMs)`: the threshold, clamped down to the cell's own clamped timeout minus a 1 s buffer so a deadline expiry resolves inline rather than backgrounding moments before it fires. Raising `timeout` therefore does not extend foreground execution beyond the threshold. A threshold of `0` backgrounds immediately.
-- On backgrounding, the tool returns the live output tail plus `Backgrounded as job <id> (killed once it has run <n>s in total; …)` — or `(no deadline)` under `timeout: 0` — and the no-polling instruction (`formatBackgroundNotice`), stating the cell's clamped timeout, with `details.async = { state: "running", jobId, type: "eval" }`. The deadline is the cell's runtime budget, counted from cell start (including the foreground wait), not wall-clock time left. Agent/completion handle waits, `judge()`, judgment-batch drains, package installation, delegated `tool.task()`/`tool.wait()`, and browser/computer preludes pause the watchdog; ordinary `tool.*` calls, including MCP tools that report progress, do not. The job's completion is delivered later like a backgrounded bash command.
-- A queued user/peer message (steer) arriving mid-wait backgrounds the cell immediately ("Backgrounded early to handle an incoming message; the cell keeps running.").
-- At the async-job manager's running-job capacity the tool falls through to ordinary foreground execution instead of failing.
-- A failed, cancelled, or timed-out cell is reported as a failed background job (an errored execution is re-entered into the job manager's failure path), never as a silent success.
+Use `wait` to get the job's result before relying on changes it makes. Backgrounding does not extend the cell's timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless the run uses `--wait-async`.
+
+The deadline in the background notice is the active-runtime timeout, not the wall-clock time remaining. Agent and completion handle waits, `judge()`, judgment-batch drains, package installation, `tool.task()`, `tool.wait()`, and browser and computer preludes pause the timeout. Resuming starts a fresh timeout window. Ordinary `tool.*` calls, including MCP calls that report progress, do not pause it.
 
 ## Runtime behavior
 
@@ -137,9 +152,9 @@ With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval
 ### Python (`py`)
 
 - Retained kernels are keyed by `python:${sessionId}`, normalized cwd, and interpreter. `python.kernelMode="per-call"` instead creates and shuts down a fresh kernel for each invocation.
-- The runner uses one persistent asyncio event loop, so top-level `await` works; `asyncio.run(...)` is invalid there.
+- The runner uses one persistent asyncio event loop, so top-level `await` works. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh loop, so main-thread-only APIs such as `loop.add_signal_handler()` fail inside it. An interrupt cancels the coroutine and settles the cell only once the call has stopped; a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second. The call's cleanup is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; one still running 5 s after the interrupt ends with the kernel.
 - The runner replaces `builtins.print` for stdout: printed images (omp image dicts, matplotlib figures, PIL images, `_repr_png_`/`_repr_jpeg_` objects) attach as images, and DataFrames/Series, Markdown objects, and large dicts/lists/tuples add views. A non-`None` trailing expression prints its `repr` the same way.
-- Interactive stdin is rejected with `Kernel requested stdin; interactive input is not supported.`
+- Interactive stdin is rejected with `[stdin unsupported]`.
 - Synchronous blocks use the default executor with copied ContextVars; Python bytecode still contends on the GIL.
 
 ## Prelude helpers
@@ -148,22 +163,22 @@ All enabled runtimes expose equivalent helpers where the language permits:
 
 - `print(...)` (Python) / `print(...)` and `console.*` (JS)
 - `read(path, offset?, limit?)`, `write(path, content)`, `env(...)`, `output(...)`
-- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`)
-- `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default on)
+- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`). In JS eval cells, `tool.<name>(args, { signal })` takes an `AbortSignal`: aborting it cancels just that call on the host (a running `bash` command is killed), while the cell and its other calls carry on. The call rejects with the signal's `reason` at once, even while the host tool is still stopping or ignores the cancel; the run itself still ends only once that tool does. A signal that is already aborted rejects with its `reason` without starting the call. Cells run by the browser tab, in-process browser and computer runtimes honor only that already-aborted check; aborting later does not cancel their host call.
+- `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default off)
 - `judge(...)`, `judge_batch(...)` (Python) / `judgeBatch(...)` (JS), `completion(...)`
 - `wait(...)` for agent/completion handles
 - `agent(...)`, `workpool(...)` when spawning is allowed
 - `log(message)`, `phase(title)`, `budget`
 
-JS helpers are asynchronous; Python file helpers are synchronous while `tool.<name>()` is a coroutine. `read()` delegates non-`local://` schemes to the registered read tool, resolves `local://` through injected roots, and reads regular paths relative to cwd. `read("local://N.log")` reads a spill like any other `local://` file, through the injected `local` root, with `offset`/`limit` selecting lines; there is no artifact special case. `write()` accepts regular and `local://` paths but rejects other protocol URLs.
+JS helpers are asynchronous; Python file helpers are synchronous while `tool.<name>()` is a coroutine. `read()` delegates non-`local://` schemes to the registered read tool, resolves `local://` through injected roots, and reads regular paths relative to cwd. `read("local://N.log")` reads a spill like any other `local://` file, through the injected `local` root, with `offset`/`limit` selecting lines; there is no artifact special case. `write()` accepts regular and `local://` paths but rejects other protocol URLs. Text writes go through the host, which journals them as `eval` writes so `commit.draft()` attributes them to the agent; JS binary data is written in place, unjournaled.
 
 The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode. Exact registered names shadow aliases; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate.
 
-Bridge restrictions and bookkeeping use the resolved canonical tool, not the requested wire spelling. `checkpoint`, `rewind`, and `yield`, including their aliases, are omitted and rejected because their session changes or task completion require direct tool events. Eval also rejects nested device execution such as `tool.write({ path: "xd://yield", content: "..." })` with the same direct-tool diagnostic; model-issued device writes are unchanged, including those of subagents a cell starts through `tool.task`. Aliases of `todo` retain branch persistence, and aliases of `task`/`wait` pause the cell watchdog like their canonical calls.
+Bridge restrictions and bookkeeping use the resolved canonical tool, not the requested wire spelling. `checkpoint`, `rewind`, and `yield`, including their aliases, are omitted and rejected because their session changes or task completion require direct tool events. A tool command reached from a cell through `sh()` is refused for `checkpoint`, `rewind`, and `yield` with the same direct-tool diagnostic; commands the model's own `bash` calls run are unaffected, including those of subagents a cell starts through `tool.task`. Aliases of `todo` retain branch persistence, and aliases of `task`/`wait` pause the cell watchdog like their canonical calls.
 
 Printing an image or figure attaches it to the result for both the model and the user. Printed data frames, `console.table`, Markdown objects, and large structured values also carry a pretty view for the user; the model sees the printed text.
 
-Enabled extension preludes add globals (such as `browser`) with documentation at `xd://eval/<name>`. Their host calls resolve approval and availability against the live session; disabling a prelude also prevents previously captured functions from retaining host access.
+Enabled extension preludes add globals (such as `browser`) with documentation at `help://eval/<name>`. Their host calls resolve approval and availability against the live session; disabling a prelude also prevents previously captured functions from retaining host access.
 
 ### `judge()` and judgment batches
 
@@ -171,7 +186,7 @@ Enabled extension preludes add globals (such as `browser`) with documentation at
 
 For many states, Python's `await judge_batch(states, questions, concurrency=32, retries=1, min_ok=1, intent=None)` or JS's `await judgeBatch(states, questions, { concurrency?, retries?, minOk?, intent? })` creates a host-owned batch. States are a list/array (index keys) or keyed object. `await b.drain(...)` pulls newly settled `(key, item)` pairs with `item.answers` or `item.error`; Python takes `timeout` directly, JS takes `{ timeout }`. Item failures are retained, while whole-run failure raises after the drain cursor is exhausted. `status()`, `results()`, `failed()`, `cancel()`, and `close()` inspect/control the batch. Batches outlive cells and kernel resets; `judge_batch.attach(id)` / `judgeBatch.attach(id)` reconnects an owning session until close or owner disposal. Completion and judgment requests share a process-wide 32-request semaphore.
 
-The full helper reference is `xd://eval/judge`.
+The full helper reference is `help://eval/judge`.
 
 ### MCP structured results
 
@@ -230,9 +245,9 @@ Registers one background subagent job and returns an `AgentHandle` immediately:
 
 ### `workpool()`
 
-`workpool(agent=None, name=None, context=None, tools=None, model=None)` creates a pool of keep-alive subagents bounded by the live `task.maxConcurrency`:
+`workpool(agent=None, name=None, context=None, tools=None, model=None, fresh_agents=None)` (JS: `freshAgents`) creates a pool of keep-alive subagents bounded by the live `task.maxConcurrency`:
 
-- `.push(*items)` returns item ids (`<pool>#<seq>`). An item goes to the idle worker with the lowest context usage, spawns a new worker while the pool has room, or is queued round-robin onto a busy worker and handed over as one batch when that worker's turn ends. `eval.workpool.freshAgents=true` instead queues for a fresh agent whenever capacity frees, so every item gets a new context and no follow-up batching occurs.
+- `.push(*items)` returns item ids (`<pool>#<seq>`). An item goes to the idle worker with the lowest context usage, spawns a new worker while the pool has room, or is queued round-robin onto a busy worker and handed over as one batch when that worker's turn ends. `eval.workpool.freshAgents=true` instead queues for a fresh agent whenever capacity frees, so every item gets a new context and no follow-up batching occurs. `fresh_agents` (JS `freshAgents`) overrides that setting for one pool; omitted, the pool reads the setting at creation and keeps that policy for its lifetime.
 - A worker submits each batch item separately through `yield({ key: <1-based number>, data: {...} })` or `yield({ key, error })`; each response names the remaining keys, and the final key ends the turn automatically.
 - The pool name is both its aggregate async-job id and label. Its first full drain settles and closes the pool; create a new named pool for another phase. The aggregate result auto-delivers once, while internal batch jobs are consumed.
 - Completely blocked? Leave eval and call the zero-argument `wait` tool. Results auto-deliver; never poll. There is no `pool.wait()`, so the kernel remains free to serve `@tool` calls.
@@ -240,13 +255,14 @@ Registers one background subagent job and returns an `AgentHandle` immediately:
 
 ### Kernel-defined tools (`@tool` / `tool(fn)`)
 
-With `eval.tools.enabled` (default on), a cell can turn a function into a tool other agents may call:
+With `eval.tools.enabled` on (default off), a cell can turn a function into a tool other agents may call:
 
 - Python: `@tool` / `@tool(name=..., description=...)`; the JSON Schema is inferred from type hints (`str`, `int`, `float`, `bool`, `list[...]`, `dict[...]`, `Literal`, `Optional`, `Annotated[T, "description"]`) and defaults; positional-only parameters are rejected. Async functions are awaited.
 - JS: `tool(fn, { name?, description?, parameters? })`; `fn` receives one args object.
 - `tool.defined()` lists names; `tool.undefine(name)` removes one. Redefining replaces.
-- Consumers: `task` items' `tools`, `agent(tools=...)`, `workpool(tools=...)`. The host resolves names against the retained Python and JS kernels (a name defined in both is an error) and exposes each as an essential custom tool of the child session. Calls run on a dedicated runner thread (Python) or inside the worker's run context (JS), so a parent cell blocked in `wait()` can still serve them. Async Python tools all run on one shared tool event loop (not the cell loop), so a module-level `asyncio.Lock()` can serialize concurrent calls from several subagents; a caller that gives up (interrupt, cancellation) cancels its async call's coroutine, while a sync tool runs to completion. A tool that raises reports the error to the caller; the kernel keeps running. A kernel that is not running yields an error result instead.
+- Consumers: `task` items' `tools`, `agent(tools=...)`, `workpool(tools=...)`. The host resolves names against the retained Python and JS kernels (a name defined in both is an error) and exposes each as an essential custom tool of the child session. Calls run on a dedicated runner thread (Python) or inside the worker's run context (JS), so a parent cell blocked in `wait()` can still serve them (except Python on Windows; see below). Async Python tools all run on one shared tool event loop (not the cell loop), so a module-level `asyncio.Lock()` can serialize concurrent calls from several subagents; a caller that gives up (interrupt, cancellation) cancels its async call's coroutine, while a sync tool runs to completion. A tool that raises reports the error to the caller; the kernel keeps running. A kernel that is not running yields an error result instead.
 - Unknown names fail the `task`/`agent()` call synchronously; plan mode rejects `tools` entirely.
+- Windows: the Python kernel reads requests only between cells (so native-extension imports cannot deadlock against a concurrent stdin read), so it cannot serve its kernel-defined tools while any Python cell is running. A request made then fails immediately instead of waiting: `tools` passed from a running cell (`tool.task()`, `agent()`, `workpool()`), and calls from subagents a cell is `wait()`ing on. This also applies while a cell is parked at an `await` or auto-backgrounded: until that cell finishes, other callers cannot use its Python kernel-defined tools. Pass `tools` from the model-facing `task` tool, and let the cell finish before subagents call Python kernel-defined tools.
 
 ## Side effects and cancellation
 
@@ -254,16 +270,16 @@ With `eval.tools.enabled` (default on), a cell can turn a function into a tool o
 - Python uses a retained subprocess kernel speaking framed local IPC. JavaScript uses an isolated subprocess, with a Bun Worker fallback; if both fail to start, the call fails without executing code on the host thread.
 - Retained runtimes have no heartbeat or idle timer; they survive calls until reset, owner disposal (`EvalRunner.disposeKernels()` calls `disposeKernelSessionsByOwner` and `disposeVmContextsByOwner` keyed by `kernelOwnerId`, in `packages/coding-agent/src/session/eval-runner.ts`), or process exit.
 - Cancellation is destructive when needed: JS terminates its worker; managed kernels interrupt and may escalate to shutdown. A reset is likewise destructive to concurrent work sharing that backend session.
-- A retained runtime that dies between cells (crash, kill, out-of-memory, or a cancel/timeout that ended it) is replaced on the next call; the first cell to run on the replacement opens with `Kernel restarted: the previous Python kernel is dead; state is unavailable. …` (`JS worker` for JavaScript), once per replacement. A `reset` or owner disposal gives no notice.
+- A retained runtime that dies between cells (crash, kill, out-of-memory, or a cancel/timeout that ended it) is replaced on the next call; the first cell to run on the replacement opens with `[Python kernel restarted; earlier state gone]` (`JS worker` for JavaScript), once per replacement. A `reset` or owner disposal gives no notice.
 - Eval-driven `agent()` children stay registered as keep-alive agents; owner teardown cancels their jobs, releases completion handles/judgment batches, and closes the owner's work pools.
 
 ## Limits and errors
 
-- Default timeout: 30 seconds; `0` disables. Nonzero timeouts are clamped through `clampTimeout("eval", ..., tools.maxTimeout)`.
+- Default timeout: 30 seconds; `0` disables unless a positive `tools.maxTimeout` caps it. Nonzero timeouts are clamped through `clampTimeout("eval", ..., tools.maxTimeout)`.
 - Output sink default window: 50 KiB (`DEFAULT_MAX_BYTES`); live tail: 100 KiB; truncation helpers cap at 3000 lines.
 - Each cell keeps at most 16 views, each at most 32 KiB of JSON; larger or excess views show as their printed text.
 - Transcript preview defaults to 10 lines.
-- Eval subagent spawning obeys `task.maxRecursionDepth` (default `2`; negative values allow unlimited depth). Each `workpool()` caps its own live workers at `task.maxConcurrency` (default 32, `0` unbounded). `agent()` takes no `task.maxConcurrency` slot: every handle is a running background job counted against the session-wide `async.maxJobs` cap (default and maximum 100), which it shares with every other background job in the session, including async `bash`, async `task` spawns, `workpool()` pools and nested subagents' jobs. `agent()` fails with `Background job limit reached` once that cap is full. Completion/judgment requests have their own fixed 32-request cap.
+- Eval subagent spawning obeys `task.maxRecursionDepth` (default `1`; negative values allow unlimited depth). Each `workpool()` caps its own live workers at `task.maxConcurrency` (default 32, `0` unbounded). `agent()` takes no `task.maxConcurrency` slot: every handle is a running background job counted against the session-wide `async.maxJobs` cap (default and maximum 100), which it shares with every other background job in the session, including async `bash`, async `task` spawns, `workpool()` pools and nested subagents' jobs. `agent()` fails with `Background job limit reached` once that cap is full. Completion/judgment requests have their own fixed 32-request cap.
 - Malformed params are schema errors; unavailable/disabled backends and missing session are `ToolError`s.
 - Runtime exceptions become backend output with nonzero exit. Interactive stdin is an error. Output truncation does not fail the call.
 - An uncaught JavaScript error prints its message and the frames of the cell, of functions it sent to a page or worker, and of modules it imported; frames in omp's install tree outside the cell's working directory, installed `@oh-my-pi` packages and engine internals are replaced by one line counting them. Project dependencies under the cell's working directory stay visible even with a project-local omp install, including dependencies also used by omp: a shared dependency path does not identify who imported it. The error's `stack` keeps every frame, so `catch (e) { print(e.stack) }` shows them.

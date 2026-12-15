@@ -42,7 +42,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
-import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { resolveRoleSelection } from "../src/config/model-resolver";
 import { roleCandidatePool } from "../src/config/model-roles";
@@ -59,8 +60,8 @@ const DEFAULT_PROMPT = path.join(import.meta.dir, "bench-title-fork.md");
 
 /** One emoji: ZWJ sequences and variation selectors included. */
 const EMOJI = String.raw`\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}\uFE0F?)*`;
-/** A card code: 1-6 capitals or digits. */
-const CODE = "[A-Z0-9]{1,6}";
+/** A card code: 1-8 capitals or digits. */
+const CODE = "[A-Z0-9]{1,8}";
 /** The line card form, `<emoji> <CODE>: <title>`. */
 const CARD_LINE = new RegExp(String.raw`^(${EMOJI})\s+(${CODE}):\s+(\S.*)$`, "u");
 /** The tag card form, `<title emoji="…" nf="…" code="…">title</title>`. */

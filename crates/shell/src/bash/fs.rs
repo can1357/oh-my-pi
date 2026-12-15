@@ -327,6 +327,11 @@ pub trait File: Send {
 	fn stat(&self) -> io::Result<Stat> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
+	/// A background unit's replacement for an inherited stdout/stderr. A nested
+	/// unit redirects these again, but never redirects a pipe or regular file.
+	fn unit_output(&self) -> Option<crate::bash::StdFd> {
+		None
+	}
 	/// Whether writes must pass through the engine to observe visible output.
 	fn observes_output(&self) -> bool {
 		false
@@ -495,6 +500,15 @@ pub struct Stat {
 	pub rdev:     u64,
 	/// Preferred I/O block size (`st_blksize`, `zstat +blksize`).
 	pub blksize:  u64,
+}
+
+impl Stat {
+	/// Whether `self` and `other` are the same file: the same device and inode
+	/// (`test -ef`). Where the filesystem gives no inode (`ino` 0, as for every
+	/// file of the OS filesystem on Windows), any two files compare the same.
+	pub const fn same_file(&self, other: &Self) -> bool {
+		self.dev == other.dev && self.ino == other.ino
+	}
 }
 
 /// One directory entry.

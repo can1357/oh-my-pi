@@ -218,11 +218,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#assertExpectedSize(path, options?.expectedSize);
-		const previous = this.#index.get(path);
-		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
-		this.#pushFrame(path, { mtimeMs, previous });
+		const { mtimeMs, title } = this.#indexWrite(path, content);
 		const write = this.#enqueuePath(
 			path,
 			() => this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize),
@@ -311,11 +307,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async writeText(path: string, content: string): Promise<void> {
 		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
-		this.#pushFrame(path, { mtimeMs, previous });
+		const { mtimeMs, title } = this.#indexWrite(path, content);
 		const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
 			trackDrain: false,
 		});
@@ -332,11 +324,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// index or enqueueing the backend publish.
 		if (commitGuard && !commitGuard()) return;
 		this.#assertExpectedSize(path, options?.expectedSize);
-		const previous = this.#index.get(path);
-		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
-		this.#pushFrame(path, { mtimeMs, previous });
+		const { previous, mtimeMs, title } = this.#indexWrite(path, content);
 		try {
 			await this.#enqueuePath(
 				path,
@@ -414,15 +402,16 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		await this.#awaitPath(sessionPath);
 		const sessionEntry = this.#index.get(sessionPath);
 		if (!sessionEntry) throw enoent(sessionPath);
-		// Capture the transcript before removal. History/stats are purged only
-		// after the backend remove succeeds, so a failed delete does not drop
-		// rows for a session that is still listed. An unreadable transcript
-		// still deletes; its id cannot be resolved.
+		// Capture the transcript before removal. History/stats are purged once
+		// the transcript is gone (on a successful remove, or after a partial
+		// remove that already dropped the transcript), so a remove that failed
+		// before touching it does not drop rows for a live session. An
+		// unreadable transcript still deletes; its id cannot be resolved.
 		let content: string | undefined;
 		try {
 			content = await this.readText(sessionPath);
@@ -447,12 +436,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
 		}
 
+		let removeError: Error | undefined;
 		try {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-			throw toError(err);
+			removeError = toError(err);
+			// A backend that removes the transcript before artifacts or metadata
+			// (SQL deletes one path at a time; Redis deletes file keys before
+			// metadata) can fail with the transcript already gone. A later retry
+			// cannot read its id back, so purge with the captured content once the
+			// backend confirms the transcript is gone.
+			let transcriptGone = false;
+			try {
+				transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+			} catch {}
+			if (!transcriptGone) throw removeError;
 		}
 
 		// Best-effort: a busy dashboard store never fails the delete itself.
@@ -461,8 +461,10 @@ export class IndexedSessionStorage implements SessionStorage {
 				content,
 				historyDbPath: options?.historyDbPath,
 				statsDbPath: options?.statsDbPath,
+				recapJournalPath: options?.recapJournalPath,
 			});
 		} catch {}
+		if (removeError) throw removeError;
 	}
 
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
@@ -558,18 +560,38 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#enqueuePaths([path], task, options);
 	}
 
+	/**
+	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the entry it
+	 * replaced, the mtime and the title slot update the backend publish carries.
+	 */
+	#indexWrite(
+		path: string,
+		content: string,
+	): { previous: IndexEntry | undefined; mtimeMs: number; title: SessionTitleUpdate | undefined } {
+		const previous = this.#index.get(path);
+		const mtimeMs = this.#allocMtimeMs();
+		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
+		this.#pushFrame(path, { mtimeMs, previous });
+		return { previous, mtimeMs, title };
+	}
+
 	#pushFrame(path: string, frame: IndexAppend): void {
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);
 	}
 
-	#dropFrame(path: string, mtimeMs: number): void {
+	/** Remove the frame queued at `mtimeMs`; returns it with the frame queued after it, or undefined when none is. */
+	#dropFrame(path: string, mtimeMs: number): { frame: IndexAppend; next: IndexAppend | undefined } | undefined {
 		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
+		if (!frames) return undefined;
 		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index >= 0) frames.splice(index, 1);
+		if (index < 0) return undefined;
+		const [frame] = frames.splice(index, 1);
+		const next = frames[index];
 		if (frames.length === 0) this.#pendingFrames.delete(path);
+		return frame ? { frame, next } : undefined;
 	}
 
 	/**
@@ -578,14 +600,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * previous entry, keeping the oldest live frame's previous durable state.
 	 */
 	#abandonFrame(path: string, mtimeMs: number): void {
-		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
-		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index < 0) return;
-		const [abandoned] = frames.splice(index, 1);
-		const next = frames[index];
-		if (abandoned && next) next.previous = abandoned.previous;
-		if (frames.length === 0) this.#pendingFrames.delete(path);
+		const dropped = this.#dropFrame(path, mtimeMs);
+		if (dropped?.next) dropped.next.previous = dropped.frame.previous;
 	}
 
 	/**
@@ -605,20 +621,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * before it failed, so the entry it hands on is marked unconfirmed.
 	 */
 	#failFrame(path: string, mtimeMs: number): void {
-		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
-		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index < 0) return;
-		const [failed] = frames.splice(index, 1);
-		if (failed === undefined) return;
-		const next = frames[index];
+		const dropped = this.#dropFrame(path, mtimeMs);
+		if (!dropped) return;
+		const { frame: failed, next } = dropped;
 		const previous =
 			failed.removal && failed.previous ? { ...failed.previous, unconfirmed: true as const } : failed.previous;
 		if (next === undefined) {
 			const current = this.#index.get(path);
 			if (current === undefined || current.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
 		} else next.previous = previous;
-		if (frames.length === 0) this.#pendingFrames.delete(path);
 	}
 
 	/**

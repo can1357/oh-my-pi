@@ -4,39 +4,32 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { evalResult, toolSession } from "../helpers/ucodingagen7";
 
 function sessionFor(root: string, manager?: AsyncJobManager): ToolSession {
-	return {
-		cwd: root,
-		hasUI: false,
-		getSessionFile: () => null,
+	return toolSession(root, {
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(root, "artifacts"),
 		getSessionId: () => "capture-regression",
 		allocateOutputArtifact: async () => ({ path: root, id: "failed" }),
 		asyncJobManager: manager,
 		settings: Settings.isolated({
-			"async.enabled": true,
 			"bashInterceptor.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"eval.autoBackground.enabled": true,
-			"eval.autoBackground.thresholdMs": 0,
 			"tools.outputMaxColumns": 8,
 		}),
-	};
+	});
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("capture failure across background and cancellation boundaries", () => {
 	it("retains the capture warning on a foreground bash abort", async () => {
-		await using temp = await TempDir.create("@capture-abort-");
+		await using temp = await TempDir.create("capture-abort-");
 		const controller = new AbortController();
 		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
 			controller.abort();
@@ -66,8 +59,8 @@ describe("capture failure across background and cancellation boundaries", () => 
 		expect(error.message).not.toMatch(/local:\/\/\d+\.log/);
 	});
 
-	it("delivers capture warnings for successful async bash without changing its outcome", async () => {
-		await using temp = await TempDir.create("@capture-background-bash-");
+	it.each(["bash", "eval"] as const)("completes background %s even when output capture fails", async kind => {
+		await using temp = await TempDir.create("capture-background-");
 		const deliveries: string[] = [];
 		const manager = new AsyncJobManager({
 			onJobComplete: async (_id, text) => {
@@ -75,74 +68,49 @@ describe("capture failure across background and cancellation boundaries", () => 
 			},
 		});
 		const session = sessionFor(temp.path(), manager);
-		const sessionManager = SessionManager.inMemory(temp.path());
+		const gate = Promise.withResolvers<void>();
 		try {
-			vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
-				output: "x".repeat(20_000),
-				exitCode: 0,
-				cancelled: false,
-				timedOut: false,
-				truncated: true,
-				totalBytes: 200_000,
-				totalLines: 1,
-				outputBytes: 20_000,
-				outputLines: 1,
-				artifactError: "write",
-			});
-			const result = await new BashTool(session).execute("background", { command: "echo example", async: true });
+			const launch =
+				kind === "bash"
+					? () => {
+							vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
+								output: "x".repeat(20_000),
+								exitCode: 0,
+								cancelled: false,
+								timedOut: false,
+								truncated: true,
+								totalBytes: 200_000,
+								totalLines: 1,
+								outputBytes: 20_000,
+								outputLines: 1,
+								artifactError: "write",
+							});
+							return new BashTool(session).execute("background", { command: "echo example", timeout: 1 });
+						}
+					: () => {
+							vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_code, options) => {
+								options.onChunk("x".repeat(80));
+								await gate.promise;
+								return evalResult("completed cell", { totalBytes: 80 });
+							});
+							return new EvalTool(session).execute("eval", {
+								language: "js",
+								code: "print('example')",
+								timeout: 1,
+							});
+						};
+			const result = await launch();
 			const jobId = result.details?.async?.jobId;
 			if (!jobId) throw new Error("Expected background job");
-			await manager.getJob(jobId)?.promise;
-			await manager.drainDeliveries();
-			expect(manager.getJob(jobId)?.status).toBe("completed");
-			expect(deliveries[0]).toContain("not saved completely");
-			expect(deliveries[0]).not.toMatch(/local:\/\/\d+\.log/);
-		} finally {
-			await manager.dispose();
-			await sessionManager.close();
-		}
-	});
-
-	it("delivers an eval background capture failure without failing the completed cell", async () => {
-		await using temp = await TempDir.create("@capture-background-eval-");
-		const deliveries: string[] = [];
-		const manager = new AsyncJobManager({
-			onJobComplete: async (_id, text) => {
-				deliveries.push(text);
-			},
-		});
-		try {
-			const gate = Promise.withResolvers<void>();
-			vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_code, options) => {
-				options.onChunk("x".repeat(80));
-				await gate.promise;
-				return {
-					output: "completed cell",
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
-					totalLines: 1,
-					totalBytes: 80,
-					outputLines: 1,
-					outputBytes: 14,
-					displayOutputs: [],
-					artifactId: undefined,
-				};
-			});
-			const result = await new EvalTool(sessionFor(temp.path(), manager)).execute("eval", {
-				language: "js",
-				code: "print('example')",
-			});
-			const jobId = result.details?.async?.jobId;
-			if (!jobId) throw new Error("Expected background eval");
 			gate.resolve();
 			await manager.getJob(jobId)?.promise;
 			await manager.drainDeliveries();
 			expect(manager.getJob(jobId)?.status).toBe("completed");
-			expect(deliveries[0]).toContain("completed cell");
+			if (kind === "eval") expect(deliveries[0]).toContain("completed cell");
 			expect(deliveries[0]).toContain("not saved completely");
 			expect(deliveries[0]).not.toMatch(/local:\/\/\d+\.log/);
 		} finally {
+			gate.resolve();
 			await manager.dispose();
 		}
 	});

@@ -1,7 +1,11 @@
-import { formatDuration } from "@oh-my-pi/pi-tui/render/render-utils";
-import type { UnitSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
-import { formatBytes, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
+import { type PipeStreams, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { formatBytes, formatDuration, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
+import { jobOutputSources, type JobOutputSource, jobStreamUri } from "../async/job-output";
+import { resolveTailSelector } from "../tools/read-selector";
+import { formatSingleLine } from "../tools/details/read";
+import type { LineRange } from "../tools/line-ranges";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHeadBytes } from "../tools/streaming-output";
 import {
 	agentStaleNote,
 	cancelAgentRegistration,
@@ -12,6 +16,8 @@ import {
 	settledJobIds,
 	snapshotJobs,
 } from "../async/job-control";
+import { collapseCommand } from "../cli/ps-model";
+import type { UnitSnapshot } from "../daemon/daemon-types";
 import {
 	findService,
 	listServicesTolerant,
@@ -23,7 +29,8 @@ import {
 	serviceUnitLogPath,
 	stopService,
 } from "../launch/services";
-import type { ProcReadDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
+import { AGENT_KILL_LABEL } from "../session/messages";
+import type { ProcReadDetails } from "../tools/details/proc-render";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
 import procReferenceDoc from "../prompts/internal-urls/proc-reference.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -42,7 +49,7 @@ import { cfgLaunchEnabled } from "../tools/settings";
 
 type ProcTarget =
 	| { id: string; action: "stdin" | "mode" | "kill" }
-	/** `proc://<id>/streams` lists a bash job's pipe streams; `/streams/<n>` reads one. */
+	/** `proc://<id>/streams` lists a bash job's streams (pipes, redirected files); `/streams/<n>` reads one. */
 	| { id: string; action: "streams"; stream?: number };
 
 const STREAMS_PATH = /^\/streams(?:\/(\d+))?\/?$/;
@@ -57,7 +64,7 @@ function target(url: InternalUrl): ProcTarget {
 	const id = url.rawHost;
 	if (id.includes("/") || id === "." || id === "..") throw new Error(`Invalid process id: ${id}`);
 	if (streams) {
-		if (!id) throw new Error("proc://<id>/streams needs a job id, e.g. proc://bg_3/streams");
+		if (!id) throw new Error("proc://<id>/streams needs a job id, e.g. proc://cargo-build/streams");
 		return { id, action: "streams", stream: streams[1] === undefined ? undefined : Number(streams[1]) };
 	}
 	return { id, action: path === "/mode" ? "mode" : path === "/kill" ? "kill" : "stdin" };
@@ -124,16 +131,82 @@ function textResource(
 /**
  * `proc://<id>/streams[/<n>]`: the bytes crossing a bash job's pipes, which a
  * later stage (`| tail`, `| grep`) may still be holding back from the job's own
- * output. A stream read is decoded, carriage-return progress becomes lines,
- * and control sequences are stripped, as for the job's output.
+ * output, and the files its commands redirect their output into (`> log`),
+ * which never reach it. A stream read is decoded, carriage-return progress
+ * becomes lines, and control sequences are stripped, as for the job's output.
  */
-async function streamsResource(
+async function streamPage(
 	url: InternalUrl,
-	session: ToolSession,
-	id: string,
-	stream: number | undefined,
-	signal: AbortSignal | undefined,
+	source: JobOutputSource,
+	context?: ResolveContext,
 ): Promise<InternalResource> {
+	const options = context?.linePage;
+	const selector = resolveTailSelector(options?.selector ?? { kind: "none" }, source.lines);
+	const ranges: readonly LineRange[] =
+		selector.kind === "lines" ? selector.ranges : [{ startLine: source.firstKeptLine, endLine: undefined }];
+	let linesLeft = options?.maxLines ?? DEFAULT_MAX_LINES;
+	let bytesLeft = DEFAULT_MAX_BYTES;
+	let firstKept = source.firstKeptLine;
+	const rows: string[] = [];
+	const notes: string[] = [];
+	let nextLine: number | undefined;
+	if (source.binary) notes.push(`Binary output omitted: ${source.uri}`);
+	else {
+		for (const { startLine, endLine } of ranges) {
+			let from = Math.max(startLine, firstKept);
+			const end = Math.min(endLine ?? source.lines, source.lines);
+			while (from <= end && linesLeft > 0 && bytesLeft > 0) {
+				context?.signal?.throwIfAborted();
+				// Don't materialize a large file (or thousands of huge lines) for one display page.
+				const page = await source.readLines(from, Math.min(end - from + 1, linesLeft, 16));
+				if (!page) throw new Error(`Stream no longer available: ${source.uri}`);
+				firstKept = Math.max(firstKept, page.firstKeptLine);
+				if (page.binary) {
+					rows.length = 0;
+					notes.push(`Binary output omitted: ${source.uri}`);
+					break;
+				}
+				if (!page.lines.length) break;
+				from = page.from;
+				for (const line of page.lines) {
+					if (from > end) break;
+					const row = formatSingleLine(from, line, false, options?.numbered === true);
+					const bytes = Buffer.byteLength(row) + Number(rows.length > 0);
+					if (bytes > bytesLeft) {
+						if (!rows.length) {
+							rows.push(truncateHeadBytes(row, bytesLeft).text);
+							notes.push(`Line ${from} clipped to the read byte limit.`);
+							from++;
+						}
+						bytesLeft = 0;
+						break;
+					}
+					rows.push(row);
+					if (page.clipped.includes(from)) notes.push(`Line ${from} clipped in capture.`);
+					linesLeft--;
+					bytesLeft -= bytes;
+					from++;
+				}
+			}
+			if (from <= end && (!linesLeft || !bytesLeft)) {
+				nextLine = from;
+				break;
+			}
+		}
+	}
+	if (firstKept > 1) notes.unshift(`lines 1–${firstKept - 1} are no longer kept`);
+	if (nextLine !== undefined) notes.push(`Continue at ${source.uri}:${nextLine}- (${source.lines} complete lines).`);
+	if (!rows.length && !notes.length)
+		notes.push(`No complete lines in the requested range (${source.lines} complete lines).`);
+	// A lone empty complete line is data, not an empty stream.
+	const content = rows.at(-1) === "" ? `${rows.join("\n")}\n` : rows.join("\n");
+	if (options) return { ...textResource(url, content), notes, linePage: { totalLines: source.lines } };
+	// Non-read consumers don't render sideband notes; keep them after, never before, retained content.
+	return textResource(url, notes.length ? [content, ...notes].filter(Boolean).join("\n") : content);
+}
+
+/** The caller's job behind `proc://<id>/streams`; the error says what `id` is when it is not one. */
+async function streamsJob(session: ToolSession, id: string, signal: AbortSignal | undefined): Promise<AsyncJob> {
 	const job = ownerJobs(session).find(item => item.id === id);
 	if (!job) {
 		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
@@ -142,29 +215,73 @@ async function streamsResource(
 				  (await listServicesTolerant(session, signal)).services.some(service => service.key === id)
 				? "a service"
 				: undefined;
-		if (kind) throw new Error(`${id} is ${kind}; it has no pipe streams. Read proc://${id} for its output.`);
+		if (kind) throw new Error(`${id} is ${kind}; it has no streams. Read proc://${id} for its output.`);
 		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
-		throw new Error(
-			evicted ? `No pipe streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`,
-		);
+		throw new Error(evicted ? `No streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`);
 	}
+	return job;
+}
+
+/** The `|` stages and redirected files recorded for a job without output sources. */
+function pipeStreams(job: AsyncJob): PipeStreams {
 	const streams = job.process?.streams;
 	if (!streams)
 		throw new Error(
-			`proc://${id} has no pipe streams: only bash jobs with \`|\` stages record them. Read proc://${id} for its output.`,
+			`proc://${job.id} has no streams: only bash jobs record their \`|\` stages and redirected files. Read proc://${job.id} for its output.`,
 		);
+	return streams;
+}
+
+/** In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row. */
+function assertStreamsRetained(session: ToolSession, job: AsyncJob): void {
+	const current = session.asyncJobManager?.getJob(job.id);
+	if (!current || current.generation !== job.generation || current.ownerId !== (session.getAgentId?.() ?? undefined)) {
+		throw new Error(`Stream no longer owned or retained: proc://${job.id}/streams`);
+	}
+}
+
+async function streamsResource(
+	url: InternalUrl,
+	session: ToolSession,
+	id: string,
+	stream: number | undefined,
+	context?: ResolveContext,
+): Promise<InternalResource> {
+	const job = await streamsJob(session, id, context?.signal);
+	if (job.outputs) {
+		if (stream === undefined && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
+		const sources = await jobOutputSources(job);
+		let result: InternalResource;
+		if (stream === undefined) {
+			const rows = sources.map(source => {
+				const continuation =
+					source.replacedBy === undefined ? "" : `; continued at ${jobStreamUri(id, source.replacedBy)}`;
+				return `${source.uri} ${source.kind} ${source.open ? "open" : "closed"} ${source.lines} lines, ${formatBytes(source.bytes)} — ${source.label}${continuation}`;
+			});
+			result = textResource(url, rows.join("\n") || `${id} has no output streams.`, undefined, true);
+		} else {
+			const source = sources.find(item => item.id === stream);
+			if (!source)
+				throw new Error(`Stream not found: proc://${id}/streams/${stream}. List them with proc://${id}/streams.`);
+			result = await streamPage(url, source, context);
+		}
+		assertStreamsRetained(session, job);
+		return result;
+	}
+	const streams = pipeStreams(job);
 	if (stream === undefined) {
+		if (context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const rows = streams.list().map(info => {
-			// Stage source spans lines (`for …; do …; done`); a row shows each on one line.
-			const [producer, consumer] = [info.producer, info.consumer].map(stage =>
-				truncate(stage.replace(/\s+/g, " ").trim(), 80),
-			);
-			return `proc://${id}/streams/${info.id} ${info.open ? "open" : "closed"} ${formatBytes(info.total)} — ${producer} → ${consumer}`;
+			// Stage source spans lines (`for …; do …; done`); a row shows each on one line. A file's path stays whole.
+			const producer = truncate(collapseCommand(info.producer), 80);
+			const consumer = info.kind === "file" ? info.consumer : truncate(collapseCommand(info.consumer), 80);
+			const state = info.kind === "file" ? "file" : info.open ? "open" : "closed";
+			return `proc://${id}/streams/${info.id} ${state} ${formatBytes(info.total)} — ${producer} → ${consumer}`;
 		});
 		return textResource(
 			url,
 			rows.join("\n") ||
-				`${id} has piped nothing between \`|\` stages yet (a command without \`|\` never does). Read proc://${id} for its output.`,
+				`${id} has piped nothing between \`|\` stages and redirected nothing into a file yet. Read proc://${id} for its output.`,
 			undefined,
 			true,
 		);
@@ -217,13 +334,46 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
 	}
 
+	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
+		const session = context?.session;
+		if (!session) throw new Error("proc:// requires a tool session");
+		const procTarget = target(url);
+		const { id } = procTarget;
+		if (procTarget.action === "streams" && procTarget.stream === undefined) {
+			const job = await streamsJob(session, id, context?.signal);
+			let streams: readonly { id: number }[];
+			if (job.outputs) {
+				streams = await jobOutputSources(job);
+				assertStreamsRetained(session, job);
+			} else streams = pipeStreams(job).list();
+			return streams.map(info => ({ name: String(info.id), fileType: ShellFsFileType.File }));
+		}
+		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
+
+		const names = new Map<string, "job" | "other">();
+		for (const job of ownerJobs(session)) names.set(job.id, "job");
+		for (const agent of runningAgentsOutsideJobs(session)) {
+			if (!names.has(agent.id)) names.set(agent.id, "other");
+		}
+		if (cfgLaunchEnabled.get(session.settings)) {
+			const { services } = await listServicesTolerant(session, context?.signal);
+			for (const { key } of services) {
+				// Only an exact job/service collision makes the bare URL ambiguous.
+				if (names.get(key) === "job") names.delete(key);
+				else names.set(key, "other");
+			}
+		}
+		return Array.from(names.keys(), name => ({ name, fileType: ShellFsFileType.File }));
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const session = context?.session;
 		if (!session) throw new Error("proc:// requires a tool session");
 		const procTarget = target(url);
 		const { id } = procTarget;
-		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context?.signal);
+		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
+		if (!id && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const jobs = ownerJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)
@@ -387,7 +537,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			return { content: result.content, details: { proc: result.details } };
 		}
 		if (agent) {
-			const outcome = await cancelAgentRegistration(session, ownerId, id);
+			const outcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
 			return {
 				content: [{ type: "text", text: outcome.message }],
 				details: { proc: { op: "cancel", jobs: [], cancelled: [{ id, status: outcome.status }] } },

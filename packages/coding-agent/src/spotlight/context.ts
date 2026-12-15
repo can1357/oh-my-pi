@@ -96,14 +96,35 @@ export function callSummary(tool: string, args: unknown): string {
 }
 
 /**
- * The command a call counts as having shown the agent, as shaping notes it: `bash`'s command, `eval`'s code, any other
- * tool's {@link callSummary}; none for `read`, whose path says nothing its result repeats.
+ * The command a call counts as having shown the agent, as shaping notes it: `bash`'s command, `eval`'s code, the lines
+ * an `edit` writes ({@link editWritten}), any other tool's {@link callSummary}; none for `read`, whose path says
+ * nothing its result repeats.
  */
 export function callCommand(tool: string, args: unknown): string | undefined {
 	if (tool === "read") return undefined;
 	if (tool === "bash" && isRecord(args) && typeof args.command === "string") return args.command;
 	if (tool === "eval" && isRecord(args) && typeof args.code === "string") return args.code;
+	if (tool === "edit" && isRecord(args)) return editWritten(args) || callSummary(tool, args);
 	return callSummary(tool, args);
+}
+
+/**
+ * The text an `edit` call writes, as the agent wrote it: its patch (`input`), its replacement (`new_string`) or its
+ * diffs (`edits[].diff`), with the `+` that marks an added line dropped, so the result's echo of those lines reads as
+ * already seen.
+ */
+function editWritten(args: Record<string, unknown>): string {
+	const texts: string[] = [];
+	if (typeof args.input === "string") texts.push(args.input);
+	if (typeof args.new_string === "string") texts.push(args.new_string);
+	if (Array.isArray(args.edits)) {
+		for (const edit of args.edits) if (isRecord(edit) && typeof edit.diff === "string") texts.push(edit.diff);
+	}
+	return texts
+		.join("\n")
+		.split("\n")
+		.map(line => (line.startsWith("+") && !line.startsWith("+++") ? line.slice(1) : line))
+		.join("\n");
 }
 
 /**

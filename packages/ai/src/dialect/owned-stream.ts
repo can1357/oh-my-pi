@@ -5,13 +5,7 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "../types";
-import {
-	clearStreamingPartialJson,
-	copyCursorExecResolved,
-	getStreamingPartialJson,
-	type StreamingPartialJsonCarrier,
-	setStreamingPartialJson,
-} from "../utils/block-symbols";
+import { type StreamingPartialJsonCarrier, syncToolCallSymbols } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { INVALID_ARGUMENTS_RAW_LIMIT, invalidToolCallArguments } from "../utils/tool-call-arguments";
 import { buildStringArgsResolver } from "./coercion";
@@ -54,9 +48,7 @@ function cloneToolCall(source: StreamingToolCall): StreamingToolCall {
 		arguments: source.arguments,
 		...(source.rawBlock !== undefined ? { rawBlock: source.rawBlock } : {}),
 	};
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson !== undefined) setStreamingPartialJson(block, partialJson);
-	copyCursorExecResolved(block, source);
+	syncToolCallSymbols(block, source);
 	return block;
 }
 
@@ -65,10 +57,7 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	target.name = source.name;
 	target.arguments = source.arguments;
 	target.rawBlock = source.rawBlock;
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson === undefined) clearStreamingPartialJson(target);
-	else setStreamingPartialJson(target, partialJson);
-	copyCursorExecResolved(target, source);
+	syncToolCallSymbols(target, source);
 }
 
 function hasNamedNativeToolCall(source: StreamingToolCall | undefined): source is StreamingToolCall {

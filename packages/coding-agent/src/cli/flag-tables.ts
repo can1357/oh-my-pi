@@ -1,122 +1,203 @@
 /**
- * Single source of truth for argv flag classification, shared by:
- *   - `parseArgs` in `./args.ts` (the launch-time CLI parser)
- *   - `extractProfileFlags` in `./profile-bootstrap.ts` (the early
- *     `--profile` / `--alias` pre-parser)
+ * Single source of truth for argv flag classification, shared by `parseArgs`, the profile bootstrap,
+ * and subcommand detection, which all derive their flag sets from these records.
  *
- * `parseArgs` dispatches string-valued flags by looking up their setter in
- * {@link STRING_SETTERS}. Optional-value flags use {@link OPTIONAL_FLAGS} so
- * per-flag quirks (currently empty-string rejection for `--resume`) live here
- * instead of being hard-coded in the dispatch loop.
- *
- * The bootstrap doesn't dispatch — it only needs to know which flags consume
- * a value — so it consults {@link STRING_VALUE_FLAGS} and
- * {@link OPTIONAL_VALUE_FLAGS}, both derived from `Object.keys(...)` on the
- * setter/config records below.
- *
- * The deliberate consequence: a string-valued flag exists in this CLI surface
- * iff it has an entry here. Adding a new string-valued flag means adding a
- * setter/config entry in this file; both `args.ts` and the bootstrap pick it
- * up automatically, so the two cannot drift out of sync.
- *
- * IMPORT RULE: this module MUST NOT import any runtime value from
- * `@oh-my-pi/pi-utils` (or anything that transitively does). That package's
- * `env.ts` eagerly loads `.env` files from `getAgentDir()` during module
- * initialization, which would race the profile bootstrap. Type-only imports
- * are erased at runtime and are therefore safe.
- *
- * If a setter needs runtime dependencies (logging, validators, lookup
- * tables), they're passed in through {@link ParseDeps} and `args.ts` wires the
- * real implementations at the dispatch site.
+ * IMPORT RULE: no runtime imports from `@oh-my-pi/pi-utils` (direct or transitive): its `env.ts`
+ * loads `.env` files at module init, racing the profile bootstrap. Type-only imports are safe;
+ * setters receive runtime dependencies through {@link ParseDeps}.
  */
 
 import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
-import { parseMaxFps } from "@oh-my-pi/pi-tui/frame-rate";
+import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
-import { parseSpinnerInterval } from "@oh-my-pi/pi-tui/spinner-clock";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { Args } from "./args";
+import { parseSpinnerInterval } from "../config/spinner-interval";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
+import type { ApprovalMode } from "../tools/approval";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { Args, Mode } from "./args";
+import { PREPAINT_MODES, parsePrepaintMode } from "./prepaint";
 import { CliUsageError } from "./usage-error";
 
-/**
- * Runtime dependencies injected into setters that need to validate input.
- * `args.ts` constructs one object at module load and passes it to each
- * {@link STRING_SETTERS} call.
- *
- * Keeping these out of the setter closures means this module stays free of
- * runtime imports from `@oh-my-pi/pi-utils`, which is the whole reason it can
- * be safely imported by `profile-bootstrap.ts` before `setProfile` runs.
- */
+/** Runtime dependencies `args.ts` injects into the setters that validate input. */
 export interface ParseDeps {
 	parseThinking: (value: string | null | undefined) => ConfiguredThinkingLevel | undefined;
 	normalizeToolNames: (values: Iterable<string>) => string[];
 	thinkingEfforts: readonly string[];
 }
 
-export type StringSetter = (result: Args, value: string, deps: ParseDeps) => void;
+export type StringSetter = (result: Args, value: string, flag: string, deps: ParseDeps) => void;
 
 /**
- * Setter for a flag that may or may not consume the next argv token.
- * Receives `undefined` for the bare form (`--resume` with no value, etc.).
- */
-export type OptionalSetter = (result: Args, value: string | undefined) => void;
-
-/**
- * Per-flag optional-value consumption policy.
- *
- * Every optional flag always rejects tokens that start with `-` — that shared
- * rule lives in the dispatch site. These booleans capture the *additional*
- * per-flag quirks:
- *
- * - `rejectEmpty`: treat `""` like “no value provided”. Needed for
- *   `--resume` / `-r` / `--session`. Without it, an empty string
- *   gets consumed as the session prefix and downstream resolution can match
- *   every session.
+ * Every optional flag rejects a `-`-prefixed successor. `rejectEmpty` also treats `""` as no value:
+ * an empty session prefix would otherwise match every session.
  */
 export interface OptionalFlagConfig {
-	set: OptionalSetter;
+	/** Receives `undefined` for the bare form. */
+	set: (result: Args, value: string | undefined) => void;
 	rejectEmpty?: boolean;
 }
 
-// Shared setters for flags that alias the same field.
-const setExtension: StringSetter = (result, value) => {
-	result.extensions = result.extensions ?? [];
-	result.extensions.push(value);
-};
+/** Plain string flags and the `Args` field each sets. */
+const STRING_FIELDS = {
+	"--cwd": "cwd",
+	"--fork": "fork",
+	"--provider": "provider",
+	"--model": "model",
+	"--smol": "smol",
+	"--slow": "slow",
+	"--plan": "plan",
+	/** Start on a saved model preset's roles and default thinking level (ephemeral). */
+	"--preset": "preset",
+	"--prewalk-into": "prewalkInto",
+	"--plan-yolo-into": "planYoloInto",
+	"--api-key": "apiKey",
+	"--system-prompt": "systemPrompt",
+	"--system-prompt-template": "systemPromptTemplate",
+	"--append-system-prompt": "appendSystemPrompt",
+	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
+	"--agent-name": "agentName",
+	"--provider-session-id": "providerSessionId",
+	"--prompt-cache-key": "providerPromptCacheKey",
+	"--session-dir": "sessionDir",
+	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
+	"--session-id": "sessionId",
+	"--export": "export",
+	"--output-schema": "outputSchema",
+} as const;
 
-const setResume: OptionalSetter = (result, value) => {
-	result.resume = value !== undefined ? value : true;
-};
+/** Repeatable string flags and the `Args` list field collecting their values. */
+const LIST_FIELDS = {
+	"--config": "config",
+	/** Workspace directories beyond cwd for this session. */
+	"--add-dir": "addDir",
+	"--hook": "hooks",
+	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
+	"--skill": "skillPaths",
+	"--extension": "extensions",
+	"-e": "extensions",
+	"--trusted-extension": "trustedExtensions",
+	"--plugin-dir": "pluginDirs",
+} as const;
 
-/**
- * `--restore` selects its session exactly as `--resume` does, then goes on with it. A bare
- * `--restore` keeps a session `--session` or `--resume` already named, so `--session <id> --restore`
- * restores that session, as `--restore --session <id>` does, instead of opening the picker.
- */
-const setRestore: OptionalSetter = (result, value) => {
-	if (value !== undefined || typeof result.resume !== "string") setResume(result, value);
-	result.restore = true;
-};
+/** Value-less launch flags and the `Args` field each sets. */
+const BOOLEAN_FIELDS = {
+	"--help": "help",
+	"-h": "help",
+	"--version": "version",
+	"-v": "version",
+	"--allow-home": "allowHome",
+	"--continue": "continue",
+	"-c": "continue",
+	"--from-claude": "fromClaude",
+	"--from-codex": "fromCodex",
+	"--from-agy": "fromAgy",
+	"--no-session": "noSession",
+	"--no-tools": "noTools",
+	"--no-lsp": "noLsp",
+	"--no-pty": "noPty",
+	"--no-judge": "noJudge",
+	"--no-spotlight": "noSpotlight",
+	"--offline": "offline",
+	"--hide-thinking": "hideThinking",
+	"--advisor": "advisor",
+	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
+	"--wait-async": "waitAsync",
+	"--external-thinking": "externalThinking",
+	"--prewalk": "prewalk",
+	"--no-prewalk": "noPrewalk",
+	"--plan-yolo": "planYolo",
+	"--print": "print",
+	"-p": "print",
+	"--print-thoughts": "printThoughts",
+	"--no-extensions": "noExtensions",
+	"--no-skills": "noSkills",
+	"--no-rules": "noRules",
+	"--no-context-files": "noContextFiles",
+	"--no-title": "noTitle",
+	/** RPC modes only: run extensions without a UI; `rpc-ui` tool UI remains enabled. */
+	"--no-ui": "noUi",
+	"--auto-approve": "autoApprove",
+	"--yolo": "autoApprove",
+} as const;
+
+type FieldsOf<T extends Record<string, string>, V> = { [K in T[keyof T]]?: V };
+
+/** `Args` fields set directly by a table-driven flag. */
+export type TableFlagFields = FieldsOf<typeof STRING_FIELDS, string> &
+	FieldsOf<typeof LIST_FIELDS, string[]> &
+	FieldsOf<typeof BOOLEAN_FIELDS, boolean>;
+
+export const BOOLEAN_FLAGS: Readonly<Record<string, (typeof BOOLEAN_FIELDS)[keyof typeof BOOLEAN_FIELDS]>> =
+	BOOLEAN_FIELDS;
+
+/** One setter per flag of `table`, built by `make` from the flag's field. */
+function settersFor<F>(table: Record<string, F>, make: (field: F) => StringSetter): Record<string, StringSetter> {
+	const setters: Record<string, StringSetter> = {};
+	for (const flag in table) setters[flag] = make(table[flag]);
+	return setters;
+}
+
+/** Setter storing `parse(value)` in `field`. */
+function assign<K extends keyof Args>(
+	field: K,
+	parse: (value: string, flag: string, deps: ParseDeps) => NonNullable<Args[K]>,
+): StringSetter {
+	return (result, value, flag, deps) => {
+		result[field] = parse(value, flag, deps);
+	};
+}
+
+/** Rethrow a settings parser's error as a usage error naming the flag. */
+function withFlagError<T>(parse: (value: string) => T): (value: string, flag: string) => T {
+	return (value, flag) => {
+		try {
+			return parse(value);
+		} catch (error) {
+			throw new CliUsageError(`${flag}: ${(error as Error).message}`);
+		}
+	};
+}
+
+const commaList = (value: string): string[] => value.split(",").map(s => s.trim());
+
+/** Records an out-of-set value instead of throwing: a same-named extension flag may shadow the built-in. */
+function recordInvalid(result: Args, flag: string, value: string, expected: readonly string[]): void {
+	result.invalidFlagValues.push(
+		`Invalid ${flag} value: ${JSON.stringify(value)}. Expected one of: ${expected.join(", ")}.`,
+	);
+}
+
+function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode">(
+	field: K,
+	values: readonly NonNullable<Args[K]>[],
+): StringSetter {
+	return (result, value, flag) => {
+		const match = values.find(candidate => candidate === value);
+		if (match === undefined) recordInvalid(result, flag, value, values);
+		else result[field] = match;
+	};
+}
+
+const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
+// Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
+const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
+
+const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
-
-function maxTimeMultiplier(unit: string | undefined): number {
-	if (unit === "h") return 3600;
-	if (unit === "m") return 60;
-	return 1;
-}
+const MAX_TIME_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600 };
 
 function parseMaxTimeSeconds(value: string): number {
 	const trimmed = value.trim();
 	const duration = MAX_TIME_DURATION_RE.exec(trimmed);
-	const seconds = duration ? Number(duration[1]) * maxTimeMultiplier(duration[2]) : Number(trimmed);
+	const seconds = duration ? Number(duration[1]) * MAX_TIME_UNIT_SECONDS[duration[2]] : Number(trimmed);
 	if (Number.isFinite(seconds) && seconds > 0) return seconds;
 	throw new CliUsageError(
 		`Invalid --max-time value: ${JSON.stringify(value)}. Expected a positive number of seconds or duration like "5s", "10m", "1h".`,
 	);
 }
 
-function parseCostUsd(flag: string, value: string): number {
+function parseCostUsd(value: string, flag: string): number {
 	const usd = Number(value.trim());
 	if (Number.isFinite(usd) && usd > 0) return usd;
 	throw new CliUsageError(
@@ -124,271 +205,102 @@ function parseCostUsd(flag: string, value: string): number {
 	);
 }
 
-/**
- * Setters for flags with string values. Most built-ins consume the next argv
- * token even when it starts with `-`; flags listed in
- * {@link EXTENSION_SHADOWABLE_STRING_FLAGS} use extension-style consumption so
- * a registered boolean extension can shadow them before profile bootstrap.
- */
+/** Setters for string-valued flags: a flag consumes a value iff it is here or in {@link OPTIONAL_FLAGS}. */
 export const STRING_SETTERS: Record<string, StringSetter> = {
-	"--cwd": (result, value) => {
-		result.cwd = value;
-	},
-	"--config": (result, value) => {
-		result.config = [...(result.config ?? []), value];
-	},
-	"--add-dir": (result, value) => {
-		result.addDir = [...(result.addDir ?? []), value];
-	},
-	"--mode": (result, value) => {
-		if (value === "text" || value === "json" || value === "rpc" || value === "acp" || value === "rpc-ui") {
-			result.mode = value;
-		} else {
-			result.invalidFlagValues.push(
-				`Invalid --mode value: ${JSON.stringify(value)}. Expected one of: text, json, rpc, rpc-ui, acp.`,
-			);
-		}
-	},
-	"--fork": (result, value) => {
-		result.fork = value;
-	},
-	"--provider": (result, value) => {
-		result.provider = value;
-	},
-	"--model": (result, value) => {
-		result.model = value;
-	},
-	"--smol": (result, value) => {
-		result.smol = value;
-	},
-	"--slow": (result, value) => {
-		result.slow = value;
-	},
-	"--goal": (result, value) => {
+	...settersFor(STRING_FIELDS, field => assign(field, value => value)),
+	...settersFor(LIST_FIELDS, field => (result, value) => {
+		(result[field] ??= []).push(value);
+	}),
+	"--mode": oneOf("mode", MODES),
+	"--goal": assign("goal", value => {
 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");
-		result.goal = value.trim();
-	},
-	"--plan": (result, value) => {
-		result.plan = value;
-	},
-	"--prewalk-into": (result, value) => {
-		result.prewalkInto = value;
-	},
-	"--plan-yolo-into": (result, value) => {
-		result.planYoloInto = value;
-	},
-	"--max-time": (result, value) => {
-		result.maxTime = parseMaxTimeSeconds(value);
-	},
-	"--warn-cost": (result, value) => {
-		result.warnCost = parseCostUsd("--warn-cost", value);
-	},
-	"--max-cost": (result, value) => {
-		result.maxCost = parseCostUsd("--max-cost", value);
-	},
-	"--service-tier": (result, value) => {
-		if (!isServiceTierOpenAISettingValue(value)) {
-			throw new CliUsageError(
-				`Invalid --service-tier value: ${JSON.stringify(value)}. Expected one of: ${SERVICE_TIER_OPENAI_VALUES.join(", ")}.`,
-			);
-		}
-		result.serviceTier = value;
-	},
-	"--spinner-interval": (result, value) => {
-		try {
-			result.spinnerInterval = parseSpinnerInterval(value);
-		} catch (error) {
-			throw new CliUsageError(`--spinner-interval: ${(error as Error).message}`);
-		}
-	},
-	"--max-fps": (result, value) => {
-		try {
-			result.maxFps = parseMaxFps(value);
-		} catch (error) {
-			throw new CliUsageError(`--max-fps: ${(error as Error).message}`);
-		}
-	},
-	"--motion": (result, value) => {
-		try {
-			result.motion = parseMotionMode(value);
-		} catch (error) {
-			throw new CliUsageError(`--motion: ${(error as Error).message}`);
-		}
-	},
-	"--api-key": (result, value) => {
-		result.apiKey = value;
-	},
-	"--system-prompt": (result, value) => {
-		result.systemPrompt = value;
-	},
-	"--system-prompt-template": (result, value) => {
-		result.systemPromptTemplate = value;
-	},
-	"--append-system-prompt": (result, value) => {
-		result.appendSystemPrompt = value;
-	},
-	"--provider-session-id": (result, value) => {
-		result.providerSessionId = value;
-	},
-	"--prompt-cache-key": (result, value) => {
-		result.providerPromptCacheKey = value;
-	},
-	"--session-dir": (result, value) => {
-		result.sessionDir = value;
-	},
-	"--models": (result, value) => {
-		result.models = value.split(",").map(s => s.trim());
-	},
-	"--tools": (result, value, deps) => {
-		const names = deps.normalizeToolNames(
-			value
-				.split(",")
-				.map(s => s.trim())
-				.filter(Boolean),
+		return value.trim();
+	}),
+	"--max-time": assign("maxTime", parseMaxTimeSeconds),
+	"--warn-cost": assign("warnCost", parseCostUsd),
+	"--max-cost": assign("maxCost", parseCostUsd),
+	"--service-tier": assign("serviceTier", value => {
+		if (isServiceTierOpenAISettingValue(value)) return value;
+		throw new CliUsageError(
+			`Invalid --service-tier value: ${JSON.stringify(value)}. Expected one of: ${SERVICE_TIER_OPENAI_VALUES.join(", ")}.`,
 		);
-		// Validation runs after session tool discovery. At this point extension,
-		// custom, plugin-manifest, and MCP tools are not all known yet.
-		result.tools = names;
+	}),
+	"--spinner-interval": assign("spinnerInterval", withFlagError(parseSpinnerInterval)),
+	"--max-fps": assign("maxFps", withFlagError(parseMaxFps)),
+	"--motion": assign("motion", withFlagError(parseMotionMode)),
+	// `cli.ts` reads it before this parse (the first frame paints before the command loads);
+	// validated here so a bad value fails the launch.
+	"--prepaint": (result, value, flag) => {
+		if (parsePrepaintMode(value) === undefined) recordInvalid(result, flag, value, PREPAINT_MODES);
 	},
-	"--thinking": (result, value, deps) => {
+
+	"--models": assign("models", commaList),
+	// Names are validated after session tool discovery, once extension/MCP tools are known.
+	"--tools": assign("tools", (value, _flag, deps) => deps.normalizeToolNames(commaList(value).filter(Boolean))),
+	"--thinking": (result, value, flag, deps) => {
 		const thinking = deps.parseThinking(value);
-		if (thinking === undefined) {
-			result.invalidFlagValues.push(
-				`Invalid --thinking value: ${JSON.stringify(value)}. Expected one of: ${deps.thinkingEfforts.join(", ")}.`,
-			);
-			return;
-		}
-		result.thinking = thinking;
+		if (thinking === undefined) recordInvalid(result, flag, value, deps.thinkingEfforts);
+		else result.thinking = thinking;
 	},
-	"--export": (result, value) => {
-		result.export = value;
-	},
-	"--hook": (result, value) => {
-		result.hooks = result.hooks ?? [];
-		result.hooks.push(value);
-	},
-	"--extension": setExtension,
-	"-e": setExtension,
-	"--trusted-extension": (result, value) => {
-		result.trustedExtensions = result.trustedExtensions ?? [];
-		result.trustedExtensions.push(value);
-	},
-	"--plugin-dir": (result, value) => {
-		result.pluginDirs = result.pluginDirs ?? [];
-		result.pluginDirs.push(value);
-	},
-	"--skills": (result, value) => {
-		result.skills = value.split(",").map(s => s.trim());
-	},
-	"--approval-mode": (result, value) => {
-		// The values mirror `ApprovalMode` in ../tools/approval, which this module
-		// may only import as a type: that module reaches pi-utils at runtime.
-		if (value === "always-ask" || value === "always-ask-cached" || value === "write" || value === "yolo") {
-			result.approvalMode = value;
-		} else {
-			result.invalidFlagValues.push(
-				`Invalid --approval-mode value: ${JSON.stringify(value)}. Expected one of: always-ask, always-ask-cached, write, yolo.`,
-			);
-		}
-	},
+	"--skills": assign("skills", commaList),
+	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
+	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
+	"--output-schema-mode": oneOf("outputSchemaMode", OUTPUT_SCHEMA_MODES),
 };
 
-/**
- * Optional-value flags. Setters receive `undefined` for the bare form.
- *
- * The dispatch in `args.ts` applies the shared "doesn't start with `-`"
- * check for every flag, then consults the per-flag booleans below for the
- * remaining quirks.
- */
+const setResume: OptionalFlagConfig["set"] = (result, value) => {
+	result.resume = value ?? true;
+};
+const RESUME_FLAG: OptionalFlagConfig = { set: setResume, rejectEmpty: true };
+
+/** Optional-value flags. */
 export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
-	"--resume": { set: setResume, rejectEmpty: true },
-	"-r": { set: setResume, rejectEmpty: true },
-	"--restore": { set: setRestore, rejectEmpty: true },
-	"--session": { set: setResume, rejectEmpty: true },
+	"--resume": RESUME_FLAG,
+	"-r": RESUME_FLAG,
+	"--session": RESUME_FLAG,
+	// `--restore` selects its session as `--resume` does; a bare `--restore` keeps a session
+	// `--session`/`--resume` already named, so flag order does not matter.
+	"--restore": {
+		set: (result, value) => {
+			if (value !== undefined || typeof result.resume !== "string") setResume(result, value);
+			result.restore = true;
+		},
+		rejectEmpty: true,
+	},
 };
 
-/**
- * Derived from {@link STRING_SETTERS}. A flag is in this set if and only if
- * it has a setter — by construction, drift between "the bootstrap thinks
- * this flag accepts a value" and "the launch parser can set one" is
- * structurally impossible.
- */
+/** A session arg naming a file rather than an id. */
+export function isSessionPathArg(arg: string): boolean {
+	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+}
+
+/** Whether an optional-value flag consumes `next`. */
+export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
+	return next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0);
+}
+
 export const STRING_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(STRING_SETTERS));
 
-/**
- * Built-in string flags known to be shadowed by bundled/common boolean
- * extensions before extension metadata is available. They still accept a
- * value-like successor for the built-in form (`--plan opus`), but a
- * flag-looking successor remains a fresh flag (`--plan --profile work`).
- */
-export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
-
-/**
- * Derived from {@link OPTIONAL_FLAGS}. Same single-source contract as
- * {@link STRING_VALUE_FLAGS}.
- */
 export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(OPTIONAL_FLAGS));
 
 /**
- * Internal marker inserted by the profile bootstrap when removing `--profile`
- * or `--alias` would otherwise make the following value-like token become the
- * value of a preceding optional/extension flag. `parseArgs` ignores it, but its
- * flag-looking shape preserves argv boundaries during the second parse.
+ * Long-form value-less flags: the bootstrap tells them (`omp --print --profile work`) from unknown
+ * long options that may be extension string flags consuming the next token.
  */
+export const VALUELESS_FLAGS: ReadonlySet<string> = new Set(
+	Object.keys(BOOLEAN_FLAGS).filter(flag => flag.startsWith("--")),
+);
+
+/**
+ * Built-in string flags common boolean extensions shadow: they take a value-like successor
+ * (`--plan opus`), but a flag-looking one stays a flag (`--plan --profile work`).
+ */
+export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
+
+/** Marker the profile bootstrap leaves where stripping `--profile`/`--alias` would join argv tokens. */
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
 
-/**
- * Long-form launch flags that take NO value (booleans). The bootstrap pre-parser
- * needs this to tell a known value-less flag (whose successor is a fresh
- * argument — `omp --print --profile work` still selects a profile) apart from an
- * UNKNOWN long option that might be an extension string flag consuming the next
- * token as its value (so the bootstrap must not steal that token as a global
- * `--profile`/`--alias`). MUST mirror the value-less flag arms of `parseArgs`
- * in `./args.ts`: adding a new boolean launch flag there means adding it here,
- * or `--<newflag> --profile X` stops selecting a profile. Short aliases
- * (`-h`/`-v`/`-c`/`-p`) are intentionally omitted — the protection rule only
- * fires for `--`-prefixed tokens.
- */
-export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
-	"--help",
-	"--version",
-	"--allow-home",
-	"--continue",
-	"--from-claude",
-	"--from-codex",
-	"--no-session",
-	"--no-tools",
-	"--no-judge",
-	"--no-spotlight",
-	"--offline",
-	"--no-lsp",
-	"--no-pty",
-	"--hide-thinking",
-	"--advisor",
-	"--wait-async",
-	"--external-thinking",
-	"--prewalk",
-	"--no-prewalk",
-	"--plan-yolo",
-	"--print",
-	"--print-thoughts",
-	"--no-extensions",
-	"--no-skills",
-	"--no-rules",
-	"--no-context-files",
-	"--no-title",
-	"--no-ui",
-	"--auto-approve",
-	"--yolo",
-]);
-
-/**
- * Whether a bare long option (`--xxx`, no `=`) is unclassified — not a known
- * string-, optional-, or value-less flag. The bootstrap and subcommand
- * resolver treat these as possible extension string flags that may consume a
- * value-like successor (the extension flag table is not yet loaded). Shared so
- * both call sites classify identically.
- */
+/** Whether a bare long option (`--xxx`, no `=`) is unknown, so possibly an extension string flag. */
 export function isUnknownLongValueCandidate(arg: string): boolean {
 	return (
 		arg.startsWith("--") &&
@@ -399,74 +311,41 @@ export function isUnknownLongValueCandidate(arg: string): boolean {
 	);
 }
 
-/**
- * Whether a leading option `flag` consumes the following argv token `next` as
- * its value, applying the same contract as `extractProfileFlags` / `parseArgs`.
- * Single source of truth so subcommand detection ({@link resolveCliArgv}) skips
- * a flag's value instead of mistaking it for the subcommand — `omp --model acp`
- * means model `acp`, not the `acp` subcommand, exactly as the launch parser
- * reads it.
- */
+/** Whether option `flag` consumes the next argv token as `parseArgs` does (`omp --model acp`). */
 export function flagConsumesValue(flag: string, next: string | undefined): boolean {
-	// `--flag=value` carries its own value inline.
-	if (flag.startsWith("--") && flag.includes("=")) return false;
-	if (next === undefined) return false;
-	// Known string flags consume any successor, even a flag-looking one
-	// (`--system-prompt --foo` ⇒ the system prompt is literally `--foo`).
-	if (STRING_VALUE_FLAGS.has(flag)) return true;
+	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
 	const valueLike = !next.startsWith("-");
+	// Checked before STRING_VALUE_FLAGS, which also contains them.
 	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
-	if (OPTIONAL_VALUE_FLAGS.has(flag)) {
-		const config = OPTIONAL_FLAGS[flag];
-		return valueLike && !(config.rejectEmpty === true && next.length === 0);
-	}
-	if (isUnknownLongValueCandidate(flag)) return valueLike;
-	return false;
+	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
+	if (STRING_VALUE_FLAGS.has(flag)) return true;
+	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);
+	return valueLike && isUnknownLongValueCandidate(flag);
 }
 
-/**
- * One-shot launch selectors dropped when relaunching into an existing
- * session: the relaunch supplies its own session source, and replaying a
- * stale continue/fork/import selector would re-run its one-shot session
- * choice. `--goal` belongs here too: it seeds a fresh session only, and
- * `validateGoalLaunch` rejects it beside any resume/fork selector.
- */
+/** One-shot selectors a relaunch drops besides the {@link OPTIONAL_FLAGS} (all session selectors). */
 const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
-	"--resume": true,
-	"-r": true,
-	"--restore": true,
-	"--session": true,
 	"--continue": true,
 	"-c": true,
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	"--from-agy": true,
 	"--goal": true,
+	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
+	"--session-id": true,
 };
 
 /**
- * Rewrite the launch argv for a relaunch of this session (`/restart`, and
- * `/fork pane|window` with `restoreSessionSource` undefined).
- *
- * Keeps every configuration flag as launched, but drops:
- * - one-shot selectors ({@link ONE_SHOT_LAUNCH_FLAGS}, including inline
- *   `--resume=<source>` forms) - the relaunch restores `restoreSessionSource` instead;
- * - flags in `drop`, which the caller re-supplies with current values;
- * - positionals (prompt messages, `@file` args, subcommand tokens) — their
- *   effect is already in the resumed transcript, so replaying them would
- *   duplicate the initial prompt.
- *
- * Value consumption mirrors {@link flagConsumesValue}, so a dropped flag takes
- * its value token with it and an unknown extension flag keeps its value.
- * `restoreSessionSource` is a session ID or file path, omitted for a session that
- * never materialized on disk; the relaunch then starts fresh with the same configuration.
- * The session is reopened with `--restore`, so the subagent turns the relaunch cut
- * off go on (see `task/restore.ts`).
+ * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
+ * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
+ * positionals (already in the transcript); the caller adds the `--restore` that reopens the session.
+ * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.
  */
 export function restartArgv(
 	argv: string[],
-	restoreSessionSource: string | undefined,
 	drop?: Readonly<Record<string, true>>,
+	droppedValues?: Map<string, string>,
 ): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
@@ -474,14 +353,18 @@ export function restartArgv(
 		if (arg === "--") break; // end-of-options: the rest is literal prompt text
 		if (!arg.startsWith("-")) continue; // positional: prompt message, @file, or subcommand
 		const consumesNext = flagConsumesValue(arg, argv[i + 1]);
-		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
-		if (Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) || (drop !== undefined && Object.hasOwn(drop, flag))) {
-			if (consumesNext) i++;
+		const eqIdx = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+		const isCallerDrop = drop !== undefined && Object.hasOwn(drop, flag);
+		if (Object.hasOwn(OPTIONAL_FLAGS, flag) || Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) || isCallerDrop) {
+			const value = eqIdx !== -1 ? arg.slice(eqIdx + 1) : consumesNext ? argv[++i] : undefined;
+			if (isCallerDrop && droppedValues !== undefined && value !== undefined) {
+				droppedValues.set(flag, value);
+			}
 			continue;
 		}
 		kept.push(arg);
 		if (consumesNext) kept.push(argv[++i]);
 	}
-	if (restoreSessionSource !== undefined) kept.push("--restore", restoreSessionSource);
 	return kept;
 }

@@ -271,7 +271,7 @@ fn binary(ctx: &mut Ctx<'_, '_>, op: &[u8], l: &[u8], r: &[u8], cond: bool) -> T
 			}
 		},
 		b"-ef" => match (stat(ctx, l, true)?, stat(ctx, r, true)?) {
-			(Some(a), Some(b)) => a.dev == b.dev && a.ino == b.ino,
+			(Some(a), Some(b)) => a.same_file(&b),
 			_ => false,
 		},
 		_ => return Err(syntax(format!("{}: binary operator expected", op.as_bstr()))),
@@ -303,7 +303,11 @@ fn regex_match(ctx: &mut Ctx<'_, '_>, s: &[u8], re: &[u8]) -> T<bool> {
 				.map(|(g, i)| (i, BString::from(g.clone().map_or_default(|g| &s[g]))))
 				.collect();
 			let attrs = cur.as_ref().map_or(Attrs::NONE, |v| v.attrs);
-			ctx.set_var(NAME, Some(Var { attrs, value: VarValue::Indexed(items) }), Level::Dynamic);
+			ctx.set_var(
+				NAME,
+				Some(Var { attrs, value: VarValue::Indexed(items.into()) }),
+				Level::Dynamic,
+			);
 		},
 	}
 	Ok(caps.is_some())

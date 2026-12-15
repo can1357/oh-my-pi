@@ -1,28 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { shouldInlineToolDescriptors } from "@oh-my-pi/pi-coding-agent/config/inline-tool-descriptors-mode";
 
-describe("shouldInlineToolDescriptors", () => {
-	test("honors explicit on and off regardless of model", () => {
-		expect(shouldInlineToolDescriptors("on", "claude-opus-4-8")).toBe(true);
-		expect(shouldInlineToolDescriptors("on", undefined)).toBe(true);
-		expect(shouldInlineToolDescriptors("off", "gemini-3-pro")).toBe(false);
-	});
-
-	test("auto inlines for Gemini models", () => {
-		expect(shouldInlineToolDescriptors("auto", "gemini-3-pro")).toBe(true);
-		expect(shouldInlineToolDescriptors("auto", "gemini-3.1-flash")).toBe(true);
-		// Namespaced/aggregator ids fold onto the gemini lineage too.
-		expect(shouldInlineToolDescriptors("auto", "google-gemini-cli/gemini-3-pro")).toBe(true);
-	});
-
-	test("auto stays off for non-Gemini models and missing model", () => {
-		expect(shouldInlineToolDescriptors("auto", "claude-opus-4-8")).toBe(false);
-		expect(shouldInlineToolDescriptors("auto", "gpt-5.4")).toBe(false);
-		expect(shouldInlineToolDescriptors("auto", undefined)).toBe(false);
-	});
-
-	test("undefined setting defaults to auto", () => {
-		expect(shouldInlineToolDescriptors(undefined, "gemini-3-pro")).toBe(true);
-		expect(shouldInlineToolDescriptors(undefined, "claude-opus-4-8")).toBe(false);
-	});
+test.each([
+	["on", "claude-opus-4-8", true],
+	["on", undefined, true],
+	["off", "gemini-3-pro", false],
+	["auto", "gemini-3-pro", true],
+	["auto", "gemini-3.1-flash", true],
+	// Namespaced/aggregator ids fold onto the gemini lineage too.
+	["auto", "openrouter/google/gemini-3-pro", true],
+	["auto", "claude-opus-4-8", false],
+	["auto", "gpt-5.4", false],
+	["auto", undefined, false],
+	[undefined, "gemini-3-pro", true],
+	[undefined, "claude-opus-4-8", false],
+] as const)("shouldInlineToolDescriptors(%p, %p) is %p", (mode, model, expected) => {
+	expect(shouldInlineToolDescriptors(mode, model)).toBe(expected);
 });

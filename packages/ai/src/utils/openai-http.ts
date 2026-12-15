@@ -14,7 +14,13 @@
  *   captured response body for the strict-tools fallback and the responses
  *   chain-state detectors, which regex over `error.message`.
  */
-import { fetchWithRetry, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import {
+	type FetchRetry,
+	fetchWithRetry,
+	isRecord,
+	readSseJsonOrText,
+	type SseEventObserver,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
 
@@ -81,6 +87,8 @@ export interface OpenAIStreamRequestInit {
 	onSseEvent?: SseEventObserver;
 	/** Called when the stream ends on the OpenAI `[DONE]` sentinel; independent of {@link onSseEvent}. */
 	onDoneSentinel?: () => void;
+	/** Called right before each transport retry wait (see `FetchWithRetryOptions.onRetry`). */
+	onRetry?: (retry: FetchRetry) => void;
 }
 
 export interface OpenAIStreamHandle<TEvent> {
@@ -108,6 +116,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429
 			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of
@@ -177,6 +186,42 @@ async function* decodeStream<TEvent>(
 	}
 }
 
+/**
+ * Message and machine code of a failed OpenAI-compatible response, for the
+ * nested `{ error: { message, code | type } }` envelope and the flat
+ * `{ error: "text", code }` / `{ message, code }` shapes. `detail` is the raw
+ * body when none of them parses, and empty when the envelope is present but
+ * carries no text anywhere.
+ */
+export async function readOpenAIErrorEnvelope(
+	response: Response,
+): Promise<{ detail: string | undefined; code: string | undefined }> {
+	const bodyText = await response.text();
+	let bodyJson: unknown;
+	try {
+		bodyJson = JSON.parse(bodyText);
+	} catch {}
+	const parsed = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
+	if (!isRecord(bodyJson)) return parsed;
+
+	const { error, message } = bodyJson;
+	const topMessage = typeof message === "string" && message.length > 0 ? message : undefined;
+	if (isRecord(error)) {
+		// A nested envelope without usable text: a top-level message is the next
+		// best thing. Failing that, an empty message reports no detail and a
+		// missing one keeps the raw body.
+		if (typeof error.message === "string" && error.message.length > 0) return parsed;
+		if (topMessage !== undefined) return { detail: topMessage, code: parsed.code };
+		return error.message === "" ? { detail: "", code: parsed.code } : parsed;
+	}
+	// Flat shapes. `parseEnvelope` drops their machine code, which credential
+	// rotation reads (`insufficient_quota`), so carry it through.
+	const code = typeof bodyJson.code === "string" ? bodyJson.code : undefined;
+	const text = typeof error === "string" && error.length > 0 ? error : topMessage;
+	if (text !== undefined) return { detail: text, code };
+	return { detail: error === "" ? "" : parsed.detail, code };
+}
+
 /** Decode a non-2xx response into an {@link OpenAIHttpError} without consuming it twice. */
 export async function captureOpenAIHttpError(response: Response): Promise<AIError.OpenAIHttpError> {
 	let bodyText: string | undefined;
@@ -191,13 +236,17 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 			bodyText = undefined;
 		}
 	} catch {}
+	const sanitizedBodyText =
+		bodyJson === undefined && bodyText !== undefined
+			? (AIError.summarizeHtmlErrorBody(bodyText, response.status, response.headers.get("content-type")) ?? bodyText)
+			: bodyText;
 	const captured: CapturedHttpErrorResponse = {
 		status: response.status,
 		headers: response.headers,
-		bodyText,
+		bodyText: sanitizedBodyText,
 		bodyJson,
 	};
-	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
+	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, sanitizedBodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
 	// `finalizeErrorMessage` keys a repair path on that exact wording.
 	let message = detail

@@ -2,8 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { setMcpRenderMarkdownResults } from "@oh-my-pi/pi-tui/tools/mcp";
-import { effect, register } from "../config/registry";
+import { register } from "../config/registry";
 
 // MCP
 export const cfgMcpEnableProjectConfig = register({
@@ -18,6 +17,29 @@ export const cfgMcpEnableProjectConfig = register({
 	},
 });
 
+const NO_ALLOWED_SERVERS: readonly string[] = [];
+
+/**
+ * Session scope for MCP discovery: when non-empty, only the configured servers with these
+ * names load; every other discovered server is skipped. `--only-mcp` sets it for one run.
+ */
+export const cfgMcpAllowedServers = register({
+	id: "mcp.allowedServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
+/**
+ * ACP sessions skip on-disk MCP discovery: the host owns MCP through `session/new.mcpServers`.
+ * Servers named here are still loaded from the on-disk configs into every ACP session, merged
+ * with the host's list (a host server of the same name wins). Empty: ACP loads only host servers.
+ */
+export const cfgMcpAcpServers = register({
+	id: "mcp.acpServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
 export const cfgMcpStartupTimeoutMs = register({
 	id: "mcp.startupTimeoutMs",
 	type: "number",
@@ -30,6 +52,31 @@ export const cfgMcpStartupTimeoutMs = register({
 	},
 });
 
+export const cfgMcpShared = register({
+	id: "mcp.shared",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Shared MCP Servers",
+		description:
+			"Run MCP servers through the daemon so every omp instance shares one process per server and a cached tool catalog. Servers that hold a session keep one process per instance (falls back to private servers when unavailable)",
+	},
+});
+
+export const cfgMcpIdleStopMinutes = register({
+	id: "mcp.idleStopMinutes",
+	type: "number",
+	default: 5,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Idle Stop",
+		description: "Stop a shared MCP server after this many minutes without use; it restarts on the next request",
+	},
+});
+
 export const cfgMcpEvalNamespaces = register({
 	id: "mcp.evalNamespaces",
 	type: "boolean",
@@ -39,7 +86,7 @@ export const cfgMcpEvalNamespaces = register({
 		group: "Discovery & MCP",
 		label: "MCP Eval Namespaces",
 		description:
-			"Expose each MCP server as an eval global (github.create_issue(...)) instead of top-level or xd:// tools",
+			"Expose each MCP server as an eval global (github.create_issue(...)) instead of top-level tools or tool commands",
 	},
 });
 
@@ -67,7 +114,6 @@ export const cfgMcpRenderMarkdownResults = register({
 		description: "Render non-JSON MCP text results as Markdown in the transcript",
 	},
 });
-effect(cfgMcpRenderMarkdownResults, setMcpRenderMarkdownResults);
 
 export const cfgMcpNotifications = register({
 	id: "mcp.notifications",

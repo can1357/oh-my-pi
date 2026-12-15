@@ -1,6 +1,6 @@
 # edit
 
-> Applies source edits. The default `hashline` mode consumes one line-anchored patch string and edits existing files directly.
+> Applies source edits. The default [sloppy mode](#sloppy-mode-default) uses `@@:open path` and raw `@@:find` / `@@:rep` pairs.
 
 ## Source
 
@@ -21,13 +21,32 @@
 1. model-specific configured variant;
 2. `PI_EDIT_VARIANT`;
 3. `edit.mode`;
-4. default `hashline`.
+4. default `sloppy`.
 
 Supported modes are `hashline`, `apply_patch`, `patch`, `replace`, and `sloppy`. `edit.mode: none` (or `PI_EDIT_VARIANT=none`) instead unregisters `edit`, wins over `edit.modelVariants`, turns off hashline anchors, and keeps `bash` registered regardless of `bash.enabled`; explicit tool lists still get `bash` only when they name it. `edit.modelVariants` uses the longest case-insensitive substring match against the active model string; equal-length matches keep config order. `PI_EDIT_VARIANT` pins the mode exactly; for settings-derived `hashline`, `PI_STRICT_EDIT_MODE` disables the model-family fallback to `replace` (Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash).
 
-This page primarily documents hashline. The schema, prompt, examples, renderer, and optional Lark format switch with the mode. Models with `editPromptVariant: "compact"` receive the compact hashline prompt. In `apply_patch` custom-tool mode the wire name is `apply_patch`; dispatch, including `xd://apply_patch`, still reaches the same internal tool. The tool is strict, essential, and uses exclusive concurrency.
+This page primarily documents hashline. The schema, prompt, examples, renderer, and optional Lark format switch with the mode. Models with `editPromptVariant: "compact"` receive the compact hashline prompt. In `apply_patch` custom-tool mode the wire name is `apply_patch`; a Codex-style shell call (`apply_patch <<'EOF' … EOF`, or the patch quoted) reaches the same internal tool when no `apply_patch` program is on `PATH`. The tool is strict and essential. Before applying, it waits for the batch's earlier commands and its earlier calls on the same files (or on files they cannot name), so edits to different files run in parallel; the batch's last edit or write waits for all the others, since its LSP flush covers their files.
 
-## Input
+## `magic` mode
+
+`edit.mode: magic` (or `PI_EDIT_VARIANT=magic`) keeps the `edit` tool but changes its contract: the payload describes the changes in words, one section per file, and an auxiliary model writes each file's patch. `edit.modelVariants` cannot select it. Source: `packages/coding-agent/src/edit/magic.ts`; model-facing prompt: `packages/coding-agent/src/prompts/tools/magic-edit.md`.
+
+```text
+# src/jobs.ts
+- In `drain()`, declare `limit` before `batch`.
+# src/parse.ts
+- Rename every `retrunValue` to `returnValue`.
+```
+
+The schema is `{ input: string }`. Providers with custom-tool grammars receive the payload's Lark grammar and send it raw, as in `hashline` mode. A line starting with `# ` opens the next file unless it sits inside a code fence; text before the first `# path` line is rejected. Sections naming the same path merge.
+
+1. The apply model sees the file or a numbered excerpt. It can `search` for literal text and `read` any part of the current draft, including omitted lines and its own edits.
+2. It uses exact `old_string` → `new_string` replacements. A missed or ambiguous match returns an error without discarding successful draft edits. The model can inspect the draft and correct the failed change in another turn.
+3. Once the model reports completion, a previously parseable file must still parse. If syntax regresses, the model can repair the draft. Only the completed draft is written through the normal edit engine, which refuses a stale snapshot and reports the resulting diff and diagnostics.
+
+Files are independent. An unfinished, declined, timed-out, or rejected section leaves its file unchanged and reports `[path] not applied: <reason>` alongside any successful diffs. The caller's edit format and `edit.magic.model` setting are unchanged.
+
+## Hashline input
 
 | Field   | Type     | Required | Description                                                                                                                                                                                                      |
 | ------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -42,6 +61,8 @@ PUT 4.=4:
 ```
 
 Use `write` to create or wholly overwrite a file. Hashline rejects untagged anchored edits at application time.
+
+When an edit lands in another Git worktree of the same repository, the result names the edited branch and the session branch separately. This does not switch the session checkout or change how relative paths resolve.
 
 ## Canonical patch language
 
@@ -127,9 +148,29 @@ MV lib/welcome.py
 | `replace`     | `path`, `old_string`, `new_string`, optional `replace_all`                                        | Replace quoted text in one file.                                                                                          |
 | `patch`       | `path`, `edits: Array<{ op?: "create" \| "delete" \| "update"; rename?: string; diff?: string }>` | Patch entries all target the top-level `path`; separate calls for different files.                                        |
 | `apply_patch` | `input`                                                                                           | Combined `*** Begin Patch` payload with `*** Add File`, `*** Update File`, `*** Move to`, and `*** Delete File` sections. |
-| `sloppy`      | `input`                                                                                           | `*** Edit File: path`, then `*** Find` plus `*** Replace`, `*** Insert Before`, or `*** Insert After`.                    |
+| `sloppy`      | `input`                                                                                           | `@@:open path`, then `@@:find` and one of `@@:rep`, `@@:repn`, `@@:before`, or `@@:after`. |
 
-`sloppy` uses existing-text anchors, not snapshot tags. Find must identify one match unless the file header ends in ` all`; bare `*** Edit File:` continues the current target. Bodies are raw text, without diff prefixes or closing markers. `…` in Find captures omitted text; Replace re-emits those captures in order. Insert keeps the anchor and treats `…` literally. Every pair addresses the original file; matching/validation failures occur before writes.
+### Sloppy mode (default)
+
+`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
+
+```text
+@@:open jobs.ts
+@@:find
+function start() {
+  retries = 1;
+@@:rep
+function start() {
+  retries = 3;
+@@:find
+retrunValue
+@@:repn
+returnValue
+```
+
+`@@:before` and `@@:after` insert lines beside a unique anchor. All operations in a file match against its original contents: keep them disjoint or use separate calls. Repeat `@@:open` to edit another file; JSON-quote a path when its leading or trailing whitespace is significant. Headers are lowercase and start at column zero. To include a literal header row in an anchor or action, add one leading backslash (`\@@:open jobs.ts`); add one more if that literal already begins with backslashes. Other backslashes are unchanged.
+
+Sloppy mode also recovers update-only patches with `*** Update File: path` and bare `@@` hunks. Each hunk's old/context lines must match exactly once. Recovery does not guess a missing target or accept file creation, deletion, or moves.
 
 The mode prompts in `crates/edit/prompts/` define the full syntax.
 
@@ -152,7 +193,7 @@ the first filesystem write; a later invalid section leaves all files unchanged.
 
 ## Output and side effects
 
-Hashline applies in one tool call; it does not use the staged `xd://resolve` / `xd://reject` flow used by `ast_edit`.
+Hashline applies in one tool call; it does not use the staged `resolve` / `reject` preview flow used by `ast_edit`.
 
 A successful hashline section returns a fresh `[path#TAG]` header, optional block-resolution and move lines, a compact post-edit preview when available, and a `Warnings:` block when recovery or normalization produced warnings. `EditToolDetails` can include the unified `diff`, `firstChangedLine`, diagnostics, operation (`update` or `delete` in hashline mode), path/move metadata, `oldText` / `newText`, `snapshotsPruned`, and per-file results. Multi-section input returns one aggregate result. Stored before/after snapshot text is capped at 32,768 characters per file and across a multi-file result; later entries may retain their diff but omit snapshot text.
 

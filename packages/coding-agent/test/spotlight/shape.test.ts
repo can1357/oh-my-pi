@@ -14,7 +14,9 @@ import type {
 	ShapeOutcome,
 	ShapeSink,
 } from "@oh-my-pi/pi-coding-agent/spotlight/types";
-import { rankPartAt, reasonShows } from "@oh-my-pi/pi-tui/chat/spotlight";
+import type { ShapeState } from "@oh-my-pi/pi-coding-agent/spotlight/shape/state";
+import { rankPartAt, reasonShows } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 function context(over: Partial<CallContext> = {}): CallContext {
 	return { task: "Fix the service.", said: "", intent: "", commands: [], source: "", ...over };
@@ -45,6 +47,81 @@ function sink(): ShapeSink & { saved: Map<string, string> } {
 
 function bash(command: string, text: string): ShapeInput {
 	return { tool: "bash", command, text, cwd: "/nonexistent" };
+}
+
+/** A read of `lines` from file line `firstLine` on, as the read tool prints it (`N|line`), optionally under a `[path#hash]` header. */
+function readOf(
+	path: string,
+	lines: string[],
+	{ firstLine = 1, header = false, selected = false } = {},
+): ShapeInput & { shown: string[] } {
+	const shown = lines.map((l, i) => `${firstLine + i}|${l}`);
+	const text = header ? `[${path}#ab12]\n${shown.join("\n")}` : shown.join("\n");
+	return { tool: "read", text, read: { path, lines, shown, firstLine, selected }, cwd: "/nonexistent", shown };
+}
+
+/** Shapes `input` (in a fresh session unless `state`/`store` are given); `rank` is a scorer, a constant, a function, or `null` to fail. */
+function shape(
+	input: ShapeInput,
+	{
+		ctx,
+		rank = null,
+		state = newShapeState(),
+		store = sink(),
+	}: {
+		ctx?: Partial<CallContext>;
+		rank?: Scorer | number | ((item: string) => number) | null;
+		state?: ShapeState;
+		store?: ShapeSink;
+	} = {},
+): Promise<ShapeOutcome> {
+	const ranker = typeof rank === "object" && rank ? rank : scorer(typeof rank === "number" ? () => rank : rank);
+	return shapeResult(input, context(ctx), ranker, state, store);
+}
+
+/** `n` functions `export function handleRequestNumberK(…)` of six body lines each. */
+function requestHandlers(n: number): string[] {
+	const lines: string[] = [];
+	for (let k = 0; k < n; k++) {
+		lines.push(`export function handleRequestNumber${k}(request: Request, response: Response): void {`);
+		for (let j = 0; j < 6; j++) lines.push(`  const field${j} = request.body.items[${j}].value * ${k};`);
+		lines.push("}", "");
+	}
+	return lines;
+}
+
+/** `n` handlers of 20 body lines named after five retry helpers, so `computeRetryDelay2` is function 2. */
+function retryHandlers(n: number, comment: (j: number, k: number) => string): string[] {
+	const names = ["alphaHandler", "betaHandler", "computeRetryDelay", "deltaHandler", "epsilonHandler"];
+	const lines: string[] = [];
+	for (let k = 0; k < n; k++) {
+		lines.push(`function ${names[k % 5]}${k}(a) {`);
+		for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k}; // ${comment(j, k)}`);
+		lines.push("  return a;", "}", "");
+	}
+	return lines;
+}
+
+const NEEDLE = "ERROR worker 7: NEEDLE connection reset by peer";
+const WORKER_INTENT = { intent: "why did worker 7 drop the connection" };
+const needleRank = (item: string) => (item.includes("NEEDLE") ? 1 : 0.01);
+/** 200 lines of a worker log whose line 121 is the error; `at` overrides other lines. */
+function workerLog(at: Record<number, string> = {}): string[] {
+	const verbs = ["served in", "queued for", "parsed in", "routed in", "cached for"];
+	return Array.from(
+		{ length: 200 },
+		(_, i) => at[i] ?? (i === 120 ? NEEDLE : `INFO request ${i} ${verbs[i % 5]} ${i % 17} ms by node-${i % 5}`),
+	);
+}
+
+const rows = (n: number) =>
+	Array.from({ length: n }, (_, i) => `row ${String(i).padStart(4, "0")} value=${"x".repeat(40)}`);
+
+/** A session that already saw `first` as a dry run's output. */
+async function sawDryRun(first: string[]): Promise<ShapeState> {
+	const state = newShapeState();
+	await shape(bash("bin/migrate --dry-run", first.join("\n")), { rank: 0.5, state });
+	return state;
 }
 
 /** `n` lines of a migration run's output. */
@@ -109,32 +186,35 @@ function traceOf(out: ShapeOutcome, printed: readonly string[]): ShapedLines & {
 	return { ...trace, pairs };
 }
 
+/** The two audit stages are too large to open whole, and the surviving outline itself needs a window. */
+function auditStages() {
+	const lines: string[] = [];
+	const peaks: { line: number; head: number }[] = [];
+	for (let k = 0; k < 120; k++) {
+		const head = lines.length;
+		lines.push(`export function auditStage${k}(`, "  config: Config,", "  report: Report,", "): void {");
+		const large = k === 21 || k === 31;
+		for (let j = 0; j < (large ? 480 : 8); j++) {
+			if (large && j === 231) {
+				peaks.push({ line: lines.length, head });
+				lines.push(`  report.reject("${k === 21 ? "changed digest" : "stale signature"}");`);
+			} else lines.push(`  report.record(config.stages[${k}].checks[${j}]);`);
+		}
+		lines.push("}", "");
+	}
+	return { lines, peaks };
+}
+
+function auditScore(item: string): number {
+	return item.includes("changed digest") ? 1 : item.includes("stale signature") ? 0.98 : 0.01;
+}
+
 describe("spotlight shaping", () => {
 	it("outlines a long source read: a body the conversation names stays open, the rest fold to exact file lines", async () => {
 		// Ten top-level functions of 20 body lines each, read from file line 41 on: over 12k characters.
-		const names = ["alphaHandler", "betaHandler", "computeRetryDelay", "deltaHandler", "epsilonHandler"];
-		const lines: string[] = [];
-		for (let k = 0; k < 10; k++) {
-			lines.push(`function ${names[k % 5]}${k}(a) {`);
-			for (let j = 0; j < 19; j++)
-				lines.push(`  const v${j} = a * ${j} + ${k}; // backoff step ${j} of handler ${k}, jittered`);
-			lines.push("  return a;", "}", "");
-		}
-		const first = 41;
-		const shown = lines.map((l, i) => `${first + i}|${l}`);
-		const input: ShapeInput = {
-			tool: "read",
-			text: `[src/retry.ts#ab12]\n${shown.join("\n")}`,
-			read: { path: "src/retry.ts", lines, shown, firstLine: first, selected: true },
-			cwd: "/nonexistent",
-		};
-		const out = await shapeResult(
-			input,
-			context({ said: "The bug is in computeRetryDelay2, which ignores Retry-After." }),
-			scorer(null),
-			newShapeState(),
-			sink(),
-		);
+		const lines = retryHandlers(10, (j, k) => `backoff step ${j} of handler ${k}, jittered`);
+		const input = readOf("src/retry.ts", lines, { firstLine: 41, header: true, selected: true });
+		const out = await shape(input, { ctx: { said: "The bug is in computeRetryDelay2, which ignores Retry-After." } });
 		expect(out.steps).toEqual(["outline"]);
 		expect(out.stats.fallbacks).toBe(1);
 		const text = out.text.split("\n");
@@ -155,54 +235,28 @@ describe("spotlight shaping", () => {
 			lines.push("\t}", "");
 		}
 		lines.push("}");
-		const shown = lines.map((l, i) => `${i + 1}|${l}`);
-
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: `[src/router.ts#ab12]\n${shown.join("\n")}`,
-				read: { path: "src/router.ts", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			},
-			context({ intent: "how handleRequestNumber42 builds its fields" }),
-			scorer(() => 0.2),
-			newShapeState(),
-			sink(),
-		);
-
+		const out = await shape(readOf("src/router.ts", lines, { header: true }), {
+			ctx: { intent: "how handleRequestNumber42 builds its fields" },
+			rank: 0.2,
+		});
 		expect(out.steps).toEqual(["outline", "window"]);
 		for (let j = 0; j < 6; j++) expect(out.text).toContain(`const field${j} = request.body.items[${j}].value * 42;`);
 	});
 
 	it("cuts a long outlined read in file line numbers only, recovering from the file", async () => {
 		// 100 functions of 6 body lines: the outline stays over 12k characters, so the valve cuts it.
-		const lines: string[] = [];
-		for (let k = 0; k < 100; k++) {
-			lines.push(`export function handleRequestNumber${k}(request: Request, response: Response): void {`);
-			for (let j = 0; j < 6; j++) lines.push(`  const field${j} = request.body.items[${j}].value * ${k};`);
-			lines.push("}", "");
-		}
-		const shown = lines.map((l, i) => `${i + 1}|${l}`);
+		const lines = requestHandlers(100);
+		const { shown, ...input } = readOf("src/big.ts", lines);
 		const store = sink();
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: shown.join("\n"),
-				read: { path: "src/big.ts", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			},
-			context(),
-			scorer(item => (item.includes("Number42(") ? 1 : 0.2)),
-			newShapeState(),
-			store,
-		);
+		const out = await shape(input, { rank: item => (item.includes("Number42(") ? 1 : 0.2), store });
 		expect(out.steps).toEqual(["outline", "window"]);
 		expect(store.saved.size).toBe(0);
-		const body = out.text.split("\n");
+		const target = lines.findIndex(line => line.includes("Number42("));
+		expect(out.text).toContain(shown.slice(target, target + 2).join("\n"));
 		// Shown lines, folds and cuts together cover the file's lines 1…n exactly once, in order, with no copy to name.
 		let next = 1;
 		let cuts = 0;
-		for (const l of body) {
+		for (const l of out.text.split("\n")) {
 			const line = /^(\d+)\|/.exec(l)?.[1];
 			const range = line
 				? [line, line]
@@ -217,28 +271,14 @@ describe("spotlight shaping", () => {
 	});
 
 	it("reports each file line of a cut outline with its Spotlight score and whether the agent was shown it", async () => {
-		// The outline scores the file's own lines, the cut its prefixed view; both land on the same window lines.
-		const lines: string[] = [];
-		for (let k = 0; k < 100; k++) {
-			lines.push(`export function handleRequestNumber${k}(request: Request, response: Response): void {`);
-			for (let j = 0; j < 6; j++) lines.push(`  const field${j} = request.body.items[${j}].value * ${k};`);
-			lines.push("}", "");
-		}
+		// The outline scores the file's own lines; the window reuses those scores on its prefixed view.
+		const lines = requestHandlers(100);
 		const first = 301;
-		const shown = lines.map((l, i) => `${first + i}|${l}`);
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: `[src/big.ts#ab12]\n${shown.join("\n")}`,
-				read: { path: "src/big.ts", lines, shown, firstLine: first, selected: false },
-				cwd: "/nonexistent",
-			},
-			context(),
-			scorer(item => (item.includes("Number42(") ? 1 : 0.2)),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(readOf("src/big.ts", lines, { firstLine: first, header: true }), {
+			rank: item => (item.includes("Number42(") ? 1 : 0.2),
+		});
 		expect(out.steps).toEqual(["outline", "window"]);
+		expect(out.stats.spotlightCalls).toBe(1);
 		const report = out.lines;
 		if (!report) throw new Error("a changed read reports its lines");
 		expect(report.scores).toHaveLength(lines.length);
@@ -251,24 +291,18 @@ describe("spotlight shaping", () => {
 		expect(report.kept.filter(k => !k).length).toBeGreaterThan(lines.length / 2);
 	});
 
-	it("cuts a long result to the top-ranked lines, each gap pointing at its lines in the saved copy", async () => {
-		const lines = Array.from({ length: 200 }, (_, i) =>
-			i === 120
-				? "ERROR worker 7: NEEDLE connection reset by peer"
-				: `INFO request ${i} served in ${i % 17} ms by node-${i % 5}`,
-		);
-		const text = lines.join("\n");
+	it("cuts a long result to the top-ranked lines and traces why each shows, how the valve ranked them, and what each shaped line stands for", async () => {
+		const lines = workerLog();
 		const store = sink();
-		const out = await shapeResult(
-			bash("cat logs/worker.log", text),
-			context({ intent: "why did worker 7 drop the connection" }),
-			scorer(item => (item.includes("NEEDLE") ? 1 : 0.01)),
-			newShapeState(),
+		const out = await shape(bash("cat logs/worker.log", lines.join("\n")), {
+			ctx: WORKER_INTENT,
+			rank: needleRank,
 			store,
-		);
+		});
 		expect(out.steps).toEqual(["window"]);
 		expect(out.text.length).toBeLessThan(3_600);
-		expect(out.text).toContain("ERROR worker 7: NEEDLE connection reset by peer");
+		expect(out.text).toContain(NEEDLE);
+		// Each gap points at its lines in the saved copy, none of which the text shows.
 		const { url, gaps } = cutGaps(out.text);
 		expect(gaps.length).toBeGreaterThan(0);
 		const saved = store.saved.get(url)?.split("\n") ?? [];
@@ -277,22 +311,7 @@ describe("spotlight shaping", () => {
 			expect(hidden).toEqual(lines.slice(gap.from - 1, gap.to));
 			for (const l of hidden) expect(out.text.split("\n")).not.toContain(l);
 		}
-	});
 
-	it("traces a cut: why each line shows, how the valve ranked them, what each shaped line stands for", async () => {
-		const lines = Array.from({ length: 200 }, (_, i) =>
-			i === 120
-				? "ERROR worker 7: NEEDLE connection reset by peer"
-				: `INFO request ${i} ${["served in", "queued for", "parsed in", "routed in", "cached for"][i % 5]} ${i % 17} ms by node-${i % 5}`,
-		);
-		const out = await shapeResult(
-			bash("cat logs/worker.log", lines.join("\n")),
-			context({ intent: "why did worker 7 drop the connection" }),
-			scorer(item => (item.includes("NEEDLE") ? 1 : 0.01)),
-			newShapeState(),
-			sink(),
-		);
-		expect(out.steps).toEqual(["window"]);
 		const trace = traceOf(out, lines);
 		const why = trace.why.join("");
 		// The first three and last four lines are the frame; the error won on its score and brought its neighbours.
@@ -306,38 +325,67 @@ describe("spotlight shaping", () => {
 		expect(why).toContain("b");
 		// Every hidden run is one marker's, and every marker one run's.
 		expect(trace.pairs).toEqual(hiddenRuns(trace.kept));
-
 		const rank = trace.rank;
-		if (!rank) throw new Error("a cut traces its ranking");
+		if (!rank?.last) throw new Error("a cut traces its ranking and its last pick");
 		expect(rank.parts).toHaveLength(1);
-		const score = (i: number) => rankPartAt(rank.values[0], i, rank.max);
-		const chosen = [...why].flatMap((r, i) => (r === "a" ? [score(i)] : []));
+		const chosen = [...why].flatMap((r, i) => (r === "a" ? [rankPartAt(rank.values[0], i, rank.max)] : []));
 		expect(rank.cutoff).toBeCloseTo(Math.min(...chosen), 2);
 		expect(rank.budget).toBe(3_000);
 		expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
-		if (!rank.last) throw new Error("a window traces its last pick");
 		expect(why[rank.last.line - 1]).toBe("a");
 		expect(rank.last.chars).toBeGreaterThan(lines[rank.last.line - 1].length);
+	});
+
+	it("keeps an expensive answer and its context without dropping the requested identifier", async () => {
+		const lines = Array.from({ length: 160 }, (_, i) =>
+			i % 2
+				? "---"
+				: `Observation ${i}: ${["training", "grading", "evaluation", "validation"][(i / 2) % 4]} records ${"each completed episode. ".repeat(12)}`,
+		);
+		for (const i of [22, 38, 54, 102, 126]) lines[i] = `Usage note: ${lines[i]}`;
+		lines[10] = "Results for bench:core";
+		lines[77] = "Each rollout starts from the same snapshot.";
+		lines[78] = `Across all runs the mean was 9.8M tokens per task. ${"The count includes every episode. ".repeat(6)}`;
+		lines[79] = "These are cumulative tokens, not peak context length.";
+		const out = await shape(
+			{ tool: "read", path: "https://example.com/report", text: lines.join("\n") },
+			{
+				ctx: { intent: "token usage for bench:core" },
+				rank: item => (item === lines[78] ? 1 : item === "---" ? 0.8 : 0.1),
+			},
+		);
+		expect(out.text).toContain(lines.slice(77, 80).join("\n"));
+		expect(out.text).toContain(lines[10]);
+		expect(out.outTokens).toBeLessThan(out.inTokens / 4);
+	});
+
+	it("fits a short high-ranked fact with its qualifier in the ordinary window", async () => {
+		const stages = ["sync", "fetch", "parse", "write"];
+		const lines = Array.from({ length: 280 }, (_, i) =>
+			i % 2 ? "..." : `${stages[(i / 2) % stages.length]} job ${i}: completed batch on worker ${i % 13}`,
+		);
+		lines[44] = "Policy reference: deploy:config";
+		lines[118] = "Source: nightly release audit (before rollout).";
+		lines[119] = "Rollback threshold: 2 failed checks in the same region.";
+		lines[120] = "Scope: production only; staging retries do not count.";
+		const out = await shape(
+			{ tool: "read", path: "https://example.com/job-log", text: lines.join("\n") },
+			{
+				ctx: { intent: "identify deploy:config and service health limits" },
+				rank: item => (item === lines[119] ? 1 : item === "..." ? 0.8 : 0.15),
+			},
+		);
+		expect(out.text).toContain(lines.slice(118, 121).join("\n"));
+		expect(out.text).toContain(lines[44]);
+		expect(out.text.length).toBeLessThan(3_000);
 	});
 
 	it("traces a hidden line that equals a shown one as hidden, under the marker that names its run", async () => {
 		// Line 61 is the same text as line 120, the error's neighbour, which the cut shows right after its first gap.
 		// It is longer than the other lines, so the cut's last single-line picks don't show it.
 		const warn = "WARN backoff: retrying the upstream request after 250 ms with jitter enabled";
-		const lines = Array.from({ length: 200 }, (_, i) =>
-			i === 120
-				? "ERROR worker 7: NEEDLE connection reset by peer"
-				: i === 60 || i === 119
-					? warn
-					: `INFO request ${i} ${["served in", "queued for", "parsed in", "routed in", "cached for"][i % 5]} ${i % 17} ms by node-${i % 5}`,
-		);
-		const out = await shapeResult(
-			bash("cat logs/worker.log", lines.join("\n")),
-			context({ intent: "why did worker 7 drop the connection" }),
-			scorer(item => (item.includes("NEEDLE") ? 1 : 0.01)),
-			newShapeState(),
-			sink(),
-		);
+		const lines = workerLog({ 60: warn, 119: warn });
+		const out = await shape(bash("cat logs/worker.log", lines.join("\n")), { ctx: WORKER_INTENT, rank: needleRank });
 		expect(out.steps).toEqual(["window"]);
 		const shaped = out.text.split("\n");
 		// The warning is shown once, right after the marker that hides its twin.
@@ -351,72 +399,92 @@ describe("spotlight shaping", () => {
 		expect(pair[0]).toBeLessThanOrEqual(61);
 		expect(pair[1]).toBe(119);
 		expect(trace.map.slice(after, after + 2)).toEqual([120, 121]);
-		expect(trace.kept[60]).toBe(false);
-		expect(trace.why[60]).toBe("b");
-		expect(trace.kept[119]).toBe(true);
-		expect(trace.why[119]).toBe("c");
+		expect([trace.kept[60], trace.why[60], trace.kept[119], trace.why[119]]).toEqual([false, "b", true, "c"]);
 		expect(trace.kept.slice(pair[0] - 1, pair[1]).every(k => !k)).toBe(true);
 		expect(trace.why).not.toContain("-");
 		expect(trace.pairs).toEqual(hiddenRuns(trace.kept));
 	});
 
-	it("shows a source read of at most 12k characters whole, however many lines, and outlines a longer one", async () => {
-		// Twelve functions of 20 body lines each: 276 lines, under 12k characters until the body lines are padded.
-		const source = (pad: string) => {
+	it("shows a source read of at most ~3k characters whole and outlines a longer one", async () => {
+		// Functions of 20 body lines each: two stay under 3k characters, twelve reach about 7k.
+		const source = (count: number) => {
 			const lines: string[] = [];
-			for (let k = 0; k < 12; k++) {
+			for (let k = 0; k < count; k++) {
 				lines.push(`function handler${k}(a) {`);
-				for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k};${pad}`);
+				for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k};`);
 				lines.push("  return a;", "}", "");
 			}
-			const shown = lines.map((l, i) => `${i + 1}|${l}`);
-			const input: ShapeInput = {
-				tool: "read",
-				text: shown.join("\n"),
-				read: { path: "src/handlers.ts", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			};
-			return input;
+			return readOf("src/handlers.ts", lines);
 		};
 		const rank = scorer(() => 0.3);
-		const short = source("");
-		expect(short.text.length).toBeLessThan(12_000);
-		const whole = await shapeResult(short, context(), rank, newShapeState(), sink());
+		const short = source(2);
+		expect(short.text.length).toBeLessThan(3_000);
+		const whole = await shape(short, { rank });
 		expect(whole.text).toBe(short.text);
 		expect(whole.steps).toEqual(["none"]);
 		// Nothing was ranked: a read shown whole costs no Spotlight request.
 		expect(rank.calls).toBe(0);
 
-		const long = source(" // retry backoff, jittered per attempt");
-		expect(long.text.length).toBeGreaterThan(12_000);
-		const outlined = await shapeResult(long, context(), rank, newShapeState(), sink());
+		const long = source(12);
+		expect(long.text.length).toBeGreaterThan(3_000);
+		expect(long.text.length).toBeLessThan(12_000);
+		const outlined = await shape(long, { rank });
 		expect(outlined.steps).toEqual(["outline"]);
 		expect(outlined.text.length).toBeLessThan(long.text.length / 2);
+	});
+
+	it("retains evidence from separate oversized bodies with their real signatures across both cuts", async () => {
+		const { lines, peaks } = auditStages();
+		const { shown, ...input } = readOf("src/audit.ts", lines, { firstLine: 401 });
+		const out = await shape(input, { rank: auditScore });
+		expect(out.steps).toEqual(["outline", "window"]);
+		const trace = traceOf(out, shown);
+		for (const { line, head } of peaks) {
+			expect(out.text).toContain(shown.slice(head, head + 4).join("\n"));
+			expect(out.text).toContain(shown.slice(line - 1, line + 2).join("\n"));
+			expect(trace.kept[line - 70]).toBe(false);
+		}
+		// Billing counts source rows once, not a second inference over the rendered signatures and fold markers.
+		expect(out.stats.spotlightItems).toBe(lines.filter(l => l.trim()).length);
+	});
+
+	it("keeps source passages with the right signatures after command output shifts their rows", async () => {
+		await using temp = await TempDir.create("spotlight-outline");
+		const { lines, peaks } = auditStages();
+		const code = lines.join("\n");
+		await Bun.write(temp.join("audit.ts"), code);
+		const guide = [
+			"# Archive",
+			...Array.from({ length: 80 }, (_, i) => `Archived event ${i}`),
+			"# Digest",
+			"changed digest",
+			"Review required",
+			"Mark the run",
+			"Record the result",
+		].join("\n");
+		await Bun.write(temp.join("guide.md"), guide);
+		const text = `audit started\n${guide}\n${code}\nEXIT: audit failed`;
+		const out = await shape(
+			{ ...bash("echo start; cat guide.md; cat audit.ts; echo done", text), cwd: temp.path() },
+			{ rank: auditScore },
+		);
+		expect(out.steps).toEqual(["outline", "docs", "window"]);
+		for (const { line, head } of peaks) {
+			expect(out.text).toContain(lines.slice(head, head + 4).join("\n"));
+			expect(out.text).toContain(lines.slice(line - 1, line + 2).join("\n"));
+		}
+		expect(out.text).toContain("EXIT: audit failed");
 	});
 
 	it("traces an outline: signatures stay, a named body opens, a hot body opens on rank, the rest fold", async () => {
 		// Twelve functions of 20 body lines each, read from file line 41 on: function k's body is window lines
 		// 2 + 23k … 21 + 23k. The keep budget (15% of 276 lines) fits the named body and one ranked body.
-		const names = ["alphaHandler", "betaHandler", "computeRetryDelay", "deltaHandler", "epsilonHandler"];
-		const lines: string[] = [];
-		for (let k = 0; k < 12; k++) {
-			lines.push(`function ${names[k % 5]}${k}(a) {`);
-			for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k}; // backoff step ${j}, jittered`);
-			lines.push("  return a;", "}", "");
-		}
-		const shown = lines.map((l, i) => `${41 + i}|${l}`);
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: `[src/retry.ts#ab12]\n${shown.join("\n")}`,
-				read: { path: "src/retry.ts", lines, shown, firstLine: 41, selected: true },
-				cwd: "/nonexistent",
-			},
-			context({ said: "The bug is in computeRetryDelay2, which ignores Retry-After." }),
-			scorer(item => (item.includes("epsilonHandler4") ? 1 : 0.1)),
-			newShapeState(),
-			sink(),
-		);
+		const lines = retryHandlers(12, j => `backoff step ${j}, jittered`);
+		const { shown, ...input } = readOf("src/retry.ts", lines, { firstLine: 41, header: true, selected: true });
+		const out = await shape(input, {
+			ctx: { said: "The bug is in computeRetryDelay2, which ignores Retry-After." },
+			rank: item => (item.includes("epsilonHandler4") ? 1 : 0.1),
+		});
 		expect(out.steps).toEqual(["outline"]);
 		const trace = traceOf(out, shown);
 		const body = (k: number) => trace.why.slice(1 + 23 * k, 21 + 23 * k).join("");
@@ -459,19 +527,8 @@ describe("spotlight shaping", () => {
 				lines.push(`  int v${j} = ${k}; // scratch value ${j} of the cold path, never read back`);
 			lines.push("}", "");
 		}
-		const shown = lines.map((l, i) => `${i + 1}|${l}`);
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: `[src/engine.h#ab12]\n${shown.join("\n")}`,
-				read: { path: "src/engine.h", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			},
-			context(),
-			scorer(item => (item.includes("member 2 doc 4") ? 1 : 0.1)),
-			newShapeState(),
-			sink(),
-		);
+		const { shown, ...input } = readOf("src/engine.h", lines, { header: true });
+		const out = await shape(input, { rank: item => (item.includes("member 2 doc 4") ? 1 : 0.1) });
 		expect(out.steps).toEqual(["outline"]);
 		const trace = traceOf(out, shown);
 		expect(trace.why.slice(32, 41).join("")).toBe("a".repeat(9));
@@ -481,16 +538,15 @@ describe("spotlight shaping", () => {
 	});
 
 	it("falls back to head + tail when Spotlight does not answer, and still cuts to the budget", async () => {
-		const lines = Array.from({ length: 150 }, (_, i) => `row ${String(i).padStart(4, "0")} value=${"x".repeat(40)}`);
-		const out = await shapeResult(
-			bash("ls -la /data/rows", lines.join("\n")),
-			context(),
-			scorer(null),
-			newShapeState(),
-			sink(),
-		);
+		const lines = rows(650);
+		const out = await shape(bash("ls -la /data/rows", lines.join("\n")));
 		expect(out.steps).toContain("window");
-		expect(out.stats.fallbacks).toBe(1);
+		expect(out.stats).toMatchObject({
+			spotlightCalls: 1,
+			spotlightItems: lines.length,
+			spotlightFailures: 1,
+			fallbacks: 1,
+		});
 		const shown = out.text.split("\n");
 		// One contiguous middle run hidden; the head and the tail stay.
 		const gaps = shown.filter(l => /^… \[\d+-\d+\]$/.test(l));
@@ -505,17 +561,17 @@ describe("spotlight shaping", () => {
 
 	it("leaves the session's shaping state as it was when a cut's saved copy cannot be written", async () => {
 		const state = newShapeState();
-		const lines = Array.from({ length: 150 }, (_, i) => `row ${String(i).padStart(4, "0")} value=${"x".repeat(40)}`);
+		const lines = rows(150);
 		const input = bash("./dump.sh", lines.join("\n"));
 		const failing: ShapeSink = {
 			async save() {
 				throw new Error("session released");
 			},
 		};
-		await expect(shapeResult(input, context(), scorer(null), state, failing)).rejects.toThrow("session released");
+		await expect(shape(input, { state, store: failing })).rejects.toThrow("session released");
 
 		// Had the failed cut recorded what it hid, the same output would now read as a re-ask and come back whole.
-		const out = await shapeResult(input, context(), scorer(null), state, sink());
+		const out = await shape(input, { state });
 
 		expect(out.steps).toContain("window");
 		expect(out.stats.reasks).toBeUndefined();
@@ -524,19 +580,17 @@ describe("spotlight shaping", () => {
 	it("drops a reshape that saves fewer than MIN_SAVED_TOKENS: a short run of lines seen before stays whole", async () => {
 		const state = newShapeState();
 		const first = migrations(5);
-		await shapeResult(bash("bin/migrate --dry-run", first.join("\n")), context(), scorer(null), state, sink());
+		await shape(bash("bin/migrate --dry-run", first.join("\n")), { state });
 		const input = bash("bin/migrate", ["Applying migrations to staging", ...first, "Done: 5 applied"].join("\n"));
-		const collapsed = [
-			"Applying migrations to staging",
-			"… [5 lines as shown before: read local://1.log:2-6]",
-			"Done: 5 applied",
-		].join("\n");
+		const collapsed = ["Applying migrations to staging", "↺ :2-6", "Done: 5 applied", "[cut: local://1.log]"].join(
+			"\n",
+		);
 		// The collapse would save tokens, just not enough.
 		expect(countTokens(collapsed)).toBeLessThan(countTokens(input.text));
 		expect(countTokens(input.text) - countTokens(collapsed)).toBeLessThan(MIN_SAVED_TOKENS);
 
 		const store = sink();
-		const out = await shapeResult(input, context(), scorer(null), state, store);
+		const out = await shape(input, { state, store });
 
 		expect(out.text).toBe(input.text);
 		expect(out.steps).toEqual(["none"]);
@@ -559,13 +613,7 @@ describe("spotlight shaping", () => {
 		].join("\n");
 		const read = (path: string): ShapeInput => ({ tool: "read", path, text: page, cwd: "/nonexistent" });
 		const store = sink();
-		const out = await shapeResult(
-			read("https://example.com/changelog"),
-			context(),
-			scorer(() => 0.3),
-			newShapeState(),
-			store,
-		);
+		const out = await shape(read("https://example.com/changelog"), { rank: 0.3, store });
 		expect(out.steps).toContain("window");
 		expect(out.text.length).toBeLessThan(page.length / 2);
 		expect([...store.saved.values()]).toContain(page);
@@ -574,115 +622,142 @@ describe("spotlight shaping", () => {
 			["local://3.log", "pageBacks"],
 			["skill://deploy", "wholeReads"],
 		] as const) {
-			const kept = await shapeResult(
-				read(path),
-				context(),
-				scorer(() => 0.3),
-				newShapeState(),
-				sink(),
-			);
+			const kept = await shape(read(path), { rank: 0.3 });
 			expect(kept.text).toBe(page);
 			expect(kept.stats[stat]).toBe(1);
 		}
 	});
 
 	it("collapses a run of lines the agent has already seen into one marker", async () => {
-		const state = newShapeState();
 		const first = migrations(14);
-		await shapeResult(
-			bash("bin/migrate --dry-run", first.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
+		const state = await sawDryRun(first);
 		const again = ["Applying migrations to staging", ...first, "Done: 14 applied, 0 failed"];
-		const out = await shapeResult(
-			bash("bin/migrate", again.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
+		const store = sink();
+		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state, store });
 		expect(out.steps).toEqual(["seen"]);
 		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [14 lines as shown before: read local://1.log:2-15]",
-				"Done: 14 applied, 0 failed",
-			].join("\n"),
+			["Applying migrations to staging", "↺ :2-15", "Done: 14 applied, 0 failed", "[cut: local://1.log]"].join("\n"),
 		);
 		// The fourteen lines are hidden as seen before, under the marker; nothing decided on the two around them.
 		const trace = traceOf(out, again);
 		expect(trace.why.join("")).toBe(`-${"r".repeat(14)}-`);
-		expect(trace.map).toEqual([1, [2, 15], 16]);
+		expect(trace.map).toEqual([1, [2, 15], 16, null]);
+		expect(store.saved.get("local://1.log")).toBe(again.join("\n"));
 		expect(trace.rank).toBeUndefined();
 	});
 
-	it("collapses seen lines only in the order the agent saw them: a dropped or changed line splits the marker", async () => {
-		const state = newShapeState();
-		const first = migrations(20);
-		await shapeResult(
-			bash("bin/migrate --dry-run", [...first.slice(0, 14), "took 41ms", ...first.slice(14)].join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
-		// Migration 6 is gone and the short timing line changed: every long line was seen, but not in this order.
+	it.each(["bash", "board"])("merges adjacent seen runs across syntax but not changed text in %s", async tool => {
+		const first = migrations(36);
+		const state = await sawDryRun([...first.slice(0, 28), "took 41ms", ...first.slice(28)]);
+		// Dropping migration 6 breaks a witnessed pair; `},` and `if (root) {` are new, isolated syntax.
 		const again = [
 			"Applying migrations to staging",
 			...first.slice(0, 6),
 			...first.slice(7, 14),
+			"},",
+			...first.slice(14, 21),
+			"if (root) {",
+			...first.slice(21, 28),
 			"took 52ms",
-			...first.slice(14),
-			"Done: 19 applied, 0 failed",
+			...first.slice(28),
+			"Done: 35 applied, 0 failed",
 		];
+		const out = await shape({ tool, command: "bin/migrate", text: again.join("\n") }, { state });
 
-		const out = await shapeResult(
-			bash("bin/migrate", again.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
+		expect(out.text.split("\n")).toEqual([
+			again[0],
+			"↺ :2-30",
+			"took 52ms",
+			"↺ :32-39",
+			again[39],
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, again).map).toEqual([1, [2, 30], 31, [32, 39], 40, null]);
+	});
 
-		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [6 lines as shown before: read local://1.log:2-7]",
-				"… [7 lines as shown before: read local://1.log:8-14]",
-				"took 52ms",
-				"… [6 lines as shown before: read local://1.log:16-21]",
-				"Done: 19 applied, 0 failed",
-			].join("\n"),
-		);
+	it("attaches a hidden commit's hash and subject after the seen range", async () => {
+		const commit = ["commit 0123456789abcdef0123456789abcdef01234567", "    fix(auth): refresh the token"];
+		const first = [...commit, ...migrations(20)];
+		const state = await sawDryRun(first);
+		const lines = [...first, "End of history"];
+		const out = await shape(bash("git log --stat", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([
+			'↺ :1-22 (1 commit: 0123456 "fix(auth): refresh the token")',
+			"End of history",
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, lines).map).toEqual([[1, 22], 23, null]);
 	});
 
 	it("keeps the last line of output that repeats an earlier run but stops short of it", async () => {
-		const state = newShapeState();
 		const first = migrations(30);
-		await shapeResult(
-			bash("bin/migrate --dry-run", first.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
+		const state = await sawDryRun(first);
 		const store = sink();
 
-		const out = await shapeResult(
-			bash("bin/migrate", first.slice(0, 25).join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			store,
-		);
+		const out = await shape(bash("bin/migrate", first.slice(0, 25).join("\n")), { rank: 0.5, state, store });
 
 		const lines = out.text.split("\n");
-		expect(lines[0]).toBe("… [24 lines as shown before: read local://1.log:1-24]");
+		expect(lines[0]).toBe("↺ :1-24");
 		expect(lines[1]).toBe(first[24]);
 		expect(store.saved.get("local://1.log")?.split("\n").slice(0, 24)).toEqual(first.slice(0, 24));
+	});
+
+	it("keeps a witnessed run that doesn't pay for its marker even beside a run that pays for the cut", async () => {
+		const cheap = ["stage 1: done", "stage 2: done", "stage 3: done", "stage 4: done"];
+		const paid = migrations(20);
+		const state = await sawDryRun([...cheap, "Running the old migration plan", ...paid]);
+		const lines = [...cheap, "Running the new migration plan", ...paid, "Done"];
+		const out = await shape(bash("bin/migrate", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([...lines.slice(0, 5), "↺ :6-25", "Done", "[cut: local://1.log]"]);
+	});
+
+	it("shows a sed retry of a file-addressed collapse whole exactly once", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const store = sink();
+		const file = readOf("staging.log", lines, { firstLine: 201, header: true });
+
+		const cut = await shape(file, { state, store });
+		expect(cut.text).toBe("[staging.log#ab12]\n↺ :201-220");
+		expect(store.saved.size).toBe(0);
+		const trace = traceOf(cut, file.shown);
+		expect(trace.map).toEqual([null, [1, 20]]);
+		expect(trace.why.join("")).toBe("r".repeat(20));
+
+		// No N| prefixes in sed; the file read collapsed 20 lines but sed requests only the first 15.
+		const sed = bash("sed -n '201,215p' staging.log", lines.slice(0, 15).join("\n"));
+		expect((await shape(sed, { state })).text).toBe(sed.text);
+		expect((await shape(sed, { state })).text.split("\n")).toEqual(["↺ :1-14", lines[14], "[cut: local://1.log]"]);
+	});
+
+	it("does not bypass on a would-be collapse that was held out", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const input = bash("bin/migrate", [...lines, "Done"].join("\n"));
+
+		const held = await shapeResult(input, context(), scorer(null), state, sink(), undefined, true);
+		expect(held.steps).toEqual(["seen"]);
+		expect((await shape(input, { state })).text).toContain("↺ :1-20");
+	});
+
+	it("still collapses when a retry repeats only a minority of its candidate lines", async () => {
+		const lines = migrations(30);
+		const state = await sawDryRun(lines);
+		const run = (n: number) => shape(bash("bin/migrate", [...lines.slice(0, n), "Done"].join("\n")), { state });
+
+		expect((await run(14)).text).toContain("↺ :1-14");
+		expect((await run(30)).text).toContain("↺ :1-30");
+	});
+
+	it("does not treat many copies of one collapsed line as a distinct-line retry", async () => {
+		const lines = Array<string>(15).fill(
+			"WARN rolling deployment: still waiting for the worker to release its lease",
+		);
+		const state = await sawDryRun(lines);
+		const input = bash("./status", [...lines, "Done"].join("\n"));
+		for (let i = 0; i < 2; i++) expect((await shape(input, { state })).text).toContain("↺ :1-15");
 	});
 
 	it("cuts output repeating one line shape to the lines that differ and its ends, naming the shape it hid", async () => {
@@ -690,13 +765,10 @@ describe("spotlight shaping", () => {
 			i === 1233 ? "ERROR: db connection refused at step 1234 (ECONNREFUSED)" : `info: step ${i + 1} ok`,
 		);
 
-		const out = await shapeResult(
-			bash("./steps.sh", lines.join("\n")),
-			context({ intent: "why was the db connection refused" }),
-			scorer(() => 0.5),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(bash("./steps.sh", lines.join("\n")), {
+			ctx: { intent: "why was the db connection refused" },
+			rank: 0.5,
+		});
 
 		expect(out.text).toContain(lines[1233]);
 		expect(out.text).toContain(lines[1999]);
@@ -724,13 +796,7 @@ describe("spotlight shaping", () => {
 			"}",
 		].join("\n");
 
-		const out = await shapeResult(
-			bash("cat scripts.txt", text),
-			context({ intent: "the gen:rpc script" }),
-			scorer(() => 0.2),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(bash("cat scripts.txt", text), { ctx: { intent: "the gen:rpc script" }, rank: 0.2 });
 
 		expect(out.text).toContain('"gen:rpc": "bun scripts/gen-rpc/index.ts"');
 	});
@@ -743,13 +809,7 @@ describe("spotlight shaping", () => {
 			return `INFO req ${i} ok in ${i % 40}ms`;
 		});
 
-		const out = await shapeResult(
-			bash("./serve.sh", lines.join("\n")),
-			context(),
-			scorer(() => 0.2),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(bash("./serve.sh", lines.join("\n")), { rank: 0.2 });
 
 		expect(out.text).toContain(
 			'19 lines differ (15 like "WARN cache N evicted early", 4 like "ERROR shard N unreachable"), all shown]',
@@ -762,14 +822,7 @@ describe("spotlight shaping", () => {
 				{ length: n },
 				(_, i) => `- Step ${i + 1}: the marker at line ${i * 7} named its read, and the follow-up returned it.`,
 			).join("\n");
-		const shape = (input: ShapeInput) =>
-			shapeResult(
-				input,
-				context(),
-				scorer(() => 0.2),
-				newShapeState(),
-				sink(),
-			);
+		const run = (input: ShapeInput) => shape(input, { rank: 0.2 });
 		const agentRun = 'PI_X=1 bun src/cli.ts -p "$(cat probe.md)"';
 
 		for (const input of [
@@ -777,10 +830,33 @@ describe("spotlight shaping", () => {
 			{ tool: "edit", command: "edit", text: report(80), cwd: "/nonexistent" },
 			bash(agentRun, report(80)),
 		]) {
-			expect((await shape(input)).text).toBe(input.text);
+			expect((await run(input)).text).toBe(input.text);
 		}
-		expect((await shape(bash("./report.sh", report(80)))).text).not.toBe(report(80));
-		expect((await shape(bash(agentRun, report(200)))).text).not.toBe(report(200));
+		expect((await run(bash("./report.sh", report(80)))).text).not.toBe(report(80));
+		expect((await run(bash(agentRun, report(200)))).text).not.toBe(report(200));
+	});
+
+	it("shows an eval cell that read the session archive whole up to 12k characters, and cuts it past it", async () => {
+		const transcript = (n: number) =>
+			Array.from(
+				{ length: n },
+				(_, i) => `[${i + 1}] assistant: the retry at line ${i * 7} drops Retry-After; the follow-up kept it.`,
+			).join("\n");
+		const cell = (text: string, archive: boolean): ShapeInput => ({
+			tool: "eval",
+			command: 'print(await archive.transcript("01a2", budget=30000))',
+			text,
+			cwd: "/nonexistent",
+			archive,
+		});
+		const run = (input: ShapeInput) => shape(input, { rank: 0.2 });
+
+		// Past the size an eval cell's output is cut at (~7.8k), under the ~12k a report stays whole up to.
+		expect(transcript(110).length).toBeGreaterThan(7_800);
+		expect(transcript(110).length).toBeLessThan(12_000);
+		expect((await run(cell(transcript(110), true))).text).toBe(transcript(110));
+		expect((await run(cell(transcript(110), false))).steps).toContain("window");
+		expect((await run(cell(transcript(200), true))).steps).toContain("window");
 	});
 
 	it("shows a pull request or issue thread whole up to 12k characters, but cuts a listing and a longer thread", async () => {
@@ -790,25 +866,19 @@ describe("spotlight shaping", () => {
 				(_, i) =>
 					`- Review comment ${i + 1}: the retry at line ${i * 7} drops Retry-After; keep the header's delay.`,
 			).join("\n");
-		const shape = (path: string, text: string) =>
-			shapeResult(
-				{ tool: "read", path, text, cwd: "/nonexistent" },
-				context(),
-				scorer(() => 0.2),
-				newShapeState(),
-				sink(),
-			);
+		const run = (path: string, text: string) =>
+			shape({ tool: "read", path, text, cwd: "/nonexistent" }, { rank: 0.2 });
 
 		expect(thread(80).length).toBeGreaterThan(3_900);
 		for (const path of ["pr://7", "issue://owner/repo/7?comments=1"]) {
-			expect((await shape(path, thread(80))).text).toBe(thread(80));
+			expect((await run(path, thread(80))).text).toBe(thread(80));
 		}
 		// A listing of pull requests and one file of a PR's diff are not threads.
 		for (const path of ["pr://owner/repo", "pr://7/diff/2"]) {
-			expect((await shape(path, thread(80))).steps).toContain("window");
+			expect((await run(path, thread(80))).steps).toContain("window");
 		}
 		expect(thread(200).length).toBeGreaterThan(12_000);
-		expect((await shape("pr://7", thread(200))).steps).toContain("window");
+		expect((await run("pr://7", thread(200))).steps).toContain("window");
 	});
 
 	it("keeps a diff whole up to 12k characters and cuts it past it, while a search that size is cut", async () => {
@@ -829,21 +899,14 @@ describe("spotlight shaping", () => {
 						: `${["+", "-", " "][i % 3]}    shift[${i}] = needle_len - ${i};`,
 				),
 			].join("\n");
-		const shape = (command: string, text: string) =>
-			shapeResult(
-				bash(command, text),
-				context(),
-				scorer(() => 0.2),
-				newShapeState(),
-				sink(),
-			);
+		const run = (command: string, text: string) => shape(bash(command, text), { rank: 0.2 });
 
 		expect(matches(160).length).toBeGreaterThan(9_000);
-		expect((await shape('rg -n "ti_tz_find_id\\(" temporal', matches(160))).text).not.toBe(matches(160));
+		expect((await run('rg -n "ti_tz_find_id\\(" temporal', matches(160))).text).not.toBe(matches(160));
 
 		expect(diff(260).length).toBeGreaterThan(8_000);
-		expect((await shape("git diff master -- quickjs.c", diff(260))).text).toBe(diff(260));
-		expect((await shape("git diff master -- quickjs.c", diff(500))).text).not.toBe(diff(500));
+		expect((await run("git diff master -- quickjs.c", diff(260))).text).toBe(diff(260));
+		expect((await run("git diff master -- quickjs.c", diff(500))).text).not.toBe(diff(500));
 	});
 
 	it("shows the signature above a C function's lone opening brace when a cut keeps the brace", async () => {
@@ -853,20 +916,7 @@ describe("spotlight shaping", () => {
 			for (let j = 0; j < 19; j++) lines.push(`    int v${j} = a * ${j} + ${k};`);
 			lines.push("    return a;", "}", "");
 		}
-		const shown = lines.map((l, i) => `${i + 1}|${l}`);
-
-		const out = await shapeResult(
-			{
-				tool: "read",
-				text: `[temporal/timezone.c#ab12]\n${shown.join("\n")}`,
-				read: { path: "temporal/timezone.c", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			},
-			context(),
-			scorer(() => 0.2),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(readOf("temporal/timezone.c", lines, { header: true }), { rank: 0.2 });
 
 		expect(out.steps).toContain("window");
 		const text = out.text.split("\n").map(l => l.replace(/^\d+\|/, ""));
@@ -878,20 +928,8 @@ describe("spotlight shaping", () => {
 	it("leads a changed command output with its exit status, and leaves an unchanged one as it is", async () => {
 		const lines = Array.from({ length: 2000 }, (_, i) => `info: step ${i + 1} ok`);
 
-		const cut = await shapeResult(
-			{ ...bash("./steps.sh", lines.join("\n")), exitCode: 3 },
-			context(),
-			scorer(() => 0.5),
-			newShapeState(),
-			sink(),
-		);
-		const short = await shapeResult(
-			{ ...bash("./steps.sh", "done"), exitCode: 3 },
-			context(),
-			scorer(() => 0.5),
-			newShapeState(),
-			sink(),
-		);
+		const cut = await shape({ ...bash("./steps.sh", lines.join("\n")), exitCode: 3 }, { rank: 0.5 });
+		const short = await shape({ ...bash("./steps.sh", "done"), exitCode: 3 }, { rank: 0.5 });
 
 		expect(cut.text.split("\n")[0]).toBe("[exit code 3]");
 		expect(short.text).toBe("done");
@@ -911,13 +949,10 @@ describe("spotlight shaping", () => {
 		]);
 		const text = commits.flat().join("\n");
 
-		const out = await shapeResult(
-			bash("git log --stat -n 15", text),
-			context({ intent: "which commit changed src/area7/file4.ts" }),
-			scorer(item => (item.includes("area7/file4.ts") ? 1 : 0.01)),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(bash("git log --stat -n 15", text), {
+			ctx: { intent: "which commit changed src/area7/file4.ts" },
+			rank: item => (item.includes("area7/file4.ts") ? 1 : 0.01),
+		});
 
 		const shown = out.text.split("\n");
 		expect(shown).toContain(" src/area7/file4.ts | 7 ++--");
@@ -929,56 +964,23 @@ describe("spotlight shaping", () => {
 		expect(out.text).toMatch(/^… \[\d+-\d+\] \(\d+ commits: \d\da{5}(?:, \d\da{5})*(?:, …)?\)$/m);
 	});
 
-	it("points a collapse at the run's own artifact when it numbers the same lines, saving no copy", async () => {
-		const state = newShapeState();
+	it("collapses seen lines even when the intent names them, pointing at the run's own artifact when it numbers the same lines", async () => {
+		// Seen lines the call's intent names are in the agent's context already.
 		const first = migrations(30);
-		await shapeResult(
-			bash("bin/migrate --dry-run", first.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
+		const state = await sawDryRun(first);
 		const again = ["Applying migrations to staging", ...first, "Done: 30 applied, 0 failed"];
 		const store = sink();
-
-		const out = await shapeResult(
+		const out = await shape(
 			{ ...bash("bin/migrate", again.join("\n")), artifact: "local://42.log" },
-			context(),
-			scorer(() => 0.5),
-			state,
-			store,
+			{ ctx: { intent: "which migration added ledger_5_amount" }, rank: 0.5, state, store },
 		);
-
-		expect(out.text.split("\n")[1]).toBe("… [30 lines as shown before: read local://42.log:2-31]");
-		expect(store.saved.size).toBe(0);
-	});
-
-	it("collapses seen lines the call's intent names: they are in the agent's context already", async () => {
-		const first = migrations(30);
-		const again = ["Applying migrations to staging", ...first, "Done: 30 applied, 0 failed"];
-		const state = newShapeState();
-		await shapeResult(
-			bash("bin/migrate --dry-run", first.join("\n")),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
-
-		const out = await shapeResult(
-			bash("bin/migrate", again.join("\n")),
-			context({ intent: "which migration added ledger_5_amount" }),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
-
 		expect(out.text.split("\n")).toEqual([
 			"Applying migrations to staging",
-			"… [30 lines as shown before: read local://1.log:2-31]",
+			"↺ :2-31",
 			"Done: 30 applied, 0 failed",
+			"[cut: local://42.log]",
 		]);
+		expect(store.saved.size).toBe(0);
 	});
 
 	it("numbers the short rows a cut hid as a gap, never as shown before, when nothing was shown yet", async () => {
@@ -988,80 +990,93 @@ describe("spotlight shaping", () => {
 			flag: i === 317 ? "on_hold" : "ok",
 		}));
 
-		const out = await shapeResult(
-			bash("./orders.sh", JSON.stringify({ items })),
-			context({ intent: "which order is on hold" }),
-			scorer(item => (item.includes("on_hold") ? 1 : 0.05)),
-			newShapeState(),
-			sink(),
-		);
+		const out = await shape(bash("./orders.sh", JSON.stringify({ items })), {
+			ctx: { intent: "which order is on hold" },
+			rank: item => (item.includes("on_hold") ? 1 : 0.05),
+		});
 
 		expect(out.text).toContain("317|item317|on_hold");
-		expect(out.text).not.toContain("as shown before");
+		expect(out.text).not.toContain("↺ :");
 		expect(cutGaps(out.text).gaps.length).toBeGreaterThan(0);
 	});
 
-	it("leaves a source read and an ASCII picture whole, but cuts command output of the same size", async () => {
+	it("leaves a whole-file source read and an ASCII picture whole, but cuts a picked range and command output of the same size", async () => {
 		const code = Array.from(
 			{ length: 120 },
 			(_, i) => `    total_${i} = compute_partial(rows[${i}], weights, offset=${i})  # step ${i}`,
 		);
-		const shown = code.map((l, i) => `${i + 1}|${l}`);
-		const read: ShapeInput = {
-			tool: "read",
-			text: shown.join("\n"),
-			read: { path: "pkg/agg.py", lines: code, shown, firstLine: 1, selected: true },
-			cwd: "/nonexistent",
-		};
+		const read = readOf("pkg/agg.py", code);
 		const rank = scorer(() => 0.3);
-		const whole = await shapeResult(read, context(), rank, newShapeState(), sink());
+		const whole = await shape(read, { rank });
 		expect(whole.text).toBe(read.text);
 		expect(whole.steps).toEqual(["none"]);
+		// A range the agent picked is whole only up to ~3k characters: past it, the call's intent picks the lines.
+		const picked = await shape(readOf("pkg/agg.py", code, { selected: true }), { rank });
+		expect(picked.steps).toContain("window");
+		expect(picked.text.length).toBeLessThan(read.text.length / 2);
 		// A kernel source is code too: cut by rank, half of such reads were read back at once.
 		const kernel: ShapeInput = {
 			...read,
-			read: { path: "csrc/attention.cu", lines: code, shown, firstLine: 1, selected: false },
+			read: { path: "csrc/attention.cu", lines: code, shown: read.shown, firstLine: 1, selected: false },
 		};
-		expect((await shapeResult(kernel, context(), rank, newShapeState(), sink())).text).toBe(read.text);
+		expect((await shape(kernel, { rank })).text).toBe(read.text);
 
 		const grid = Array.from({ length: 60 }, (_, r) =>
 			Array.from({ length: 80 }, (_, c) => ((r * 7 + c * 3) % 11 < 4 ? "#" : ".")).join(""),
 		).join("\n");
-		const picture = await shapeResult(bash("./render --ascii", grid), context(), rank, newShapeState(), sink());
+		const picture = await shape(bash("./render --ascii", grid), { rank });
 		expect(picture.text).toBe(grid);
 
-		const listing = await shapeResult(bash("ls -R pkg", code.join("\n")), context(), rank, newShapeState(), sink());
+		const listing = await shape(bash("ls -R pkg", code.join("\n")), { rank });
 		expect(listing.steps).toContain("window");
 		expect(listing.text.length).toBeLessThan(code.join("\n").length / 2);
 	});
 
-	it("shows a re-ask of lines a cut hid whole", async () => {
-		const state = newShapeState();
-		const lines = Array.from(
-			{ length: 300 },
-			(_, i) =>
-				`2026-10-29T10:${String(i % 60).padStart(2, "0")} job-${i} finished status=${["ok", "retried", "skipped", "deferred", "merged"][i % 5]}`,
-		);
-		const first = await shapeResult(
-			bash("cat logs/jobs.log", lines.join("\n")),
-			context(),
-			scorer(item => (item.includes("job-1 ") ? 1 : 0)),
-			state,
-			sink(),
-		);
-		expect(first.steps).toEqual(["window"]);
-		const [gap] = cutGaps(first.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
-		const reask = lines.slice(gap.from - 1, gap.to).join("\n");
-		expect(reask.length).toBeGreaterThan(3_900);
-		const out = await shapeResult(
-			bash(`sed -n '${gap.from},${gap.to}p' logs/jobs.log`, reask),
-			context(),
-			scorer(() => 0.5),
-			state,
-			sink(),
-		);
-		expect(out.text).toBe(reask);
-		expect(out.stats.reasks).toBe(1);
+	it("shows a narrow retry of a window gap without collapsing seen lines and consumes only what was displayed", async () => {
+		const known = migrations(20);
+		const state = await sawDryRun(known);
+		const lines = workerLog().map(line => `${line}; audit recipient: staging/service-operations`);
+		const cut = await shape(bash("cat logs/worker.log", lines.join("\n")), { state });
+		const [gap] = cutGaps(cut.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
+		const a = lines.slice(gap.from - 1, gap.from + 19);
+		const b = lines.slice(gap.from + 19, gap.from + 39);
+		expect(gap.to - gap.from + 1).toBeGreaterThanOrEqual(40);
+		const ask = (hidden: string[]) => bash("show-worker-history", [...known, ...hidden].join("\n"));
+
+		// The tool gathered both halves but its plain preview displayed only the first.
+		const plain = ask(a).text;
+		const full = ask([...a, ...b]);
+		expect(full.text.length).toBeGreaterThan(3_900);
+		const retry = await shapeResult(full, context(), scorer(null), state, sink(), undefined, false, {
+			text: plain,
+			tokens: countTokens(plain),
+		});
+		expect(retry.text).toBe(full.text);
+		expect(retry.stats.reasks).toBe(1);
+		expect((await shape(ask(a), { state })).text).toContain("↺ :");
+		// A non-overlapping call rules out bypass of the immediately previous seen-collapse.
+		await shape(bash("date", "Monday"), { state });
+		expect((await shape(ask(b), { state })).text).toBe(ask(b).text);
+	});
+
+	it("recovers a folded body despite already seen text and consumes only the displayed part of its span", async () => {
+		const lines = retryHandlers(10, (j, k) => `backoff step ${j} of handler ${k}, jittered`);
+		// These exact body lines were already shown by a different tool before the file was outlined.
+		const state = await sawDryRun(lines.slice(1, 21));
+		const file = "src/retry.ts";
+		const cut = await shape(readOf(file, lines), { state });
+		expect(cut.text).toContain("… [lines 2-21]");
+		const part = (from: number, to: number) => readOf(file, lines.slice(from - 1, to), { firstLine: from });
+		const first = part(2, 11);
+		const second = part(12, 21);
+		const retry = await shapeResult(part(2, 21), context(), scorer(null), state, sink(), undefined, false, {
+			text: first.text,
+			tokens: countTokens(first.text),
+		});
+
+		expect(retry.steps).toEqual(["none"]);
+		expect((await shape(first, { state })).text).toBe("  ↺ :2-11");
+		expect((await shape(second, { state })).text).toBe(second.text);
 	});
 
 	it("cuts a test run to its failures and summary, gaps pointing into the saved log", async () => {
@@ -1079,13 +1094,7 @@ describe("spotlight shaping", () => {
 			"========================= 1 failed, 80 passed in 2.31s =========================",
 		].join("\n");
 		const store = sink();
-		const out = await shapeResult(
-			bash("pytest -q tests", log),
-			context(),
-			scorer(() => 0.5),
-			newShapeState(),
-			store,
-		);
+		const out = await shape(bash("pytest -q tests", log), { rank: 0.5, store });
 		expect(out.steps).toEqual(["tests"]);
 		expect(out.text).toContain("E       AssertionError: assert 1 == 3");
 		expect(out.text).toContain("FAILED tests/test_api.py::test_retry_after - AssertionError: assert 1 == 3");
@@ -1106,13 +1115,11 @@ describe("spotlight shaping", () => {
 			qty: i * 3,
 		}));
 		const store = sink();
-		const out = await shapeResult(
-			bash("python3 dump_orders.py", JSON.stringify(records, null, 2)),
-			context({ intent: "which orders are on hold" }),
-			scorer(item => (item.includes("on_hold") ? 1 : 0.05)),
-			newShapeState(),
+		const out = await shape(bash("python3 dump_orders.py", JSON.stringify(records, null, 2)), {
+			ctx: { intent: "which orders are on hold" },
+			rank: item => (item.includes("on_hold") ? 1 : 0.05),
 			store,
-		);
+		});
 		expect(out.steps).toEqual(["dump", "window"]);
 		expect(out.text).toContain("(400 rows) id|sku|status|qty");
 		expect(out.text).toContain("377|SKU-377|on_hold|1131");
@@ -1134,50 +1141,141 @@ describe("spotlight shaping", () => {
 			{ length: 60 },
 			(_, i) => `  {\n    "id": 9007199254740993,\n    "weight": 1.0,\n    "name": "item-${i + 1}"\n  }`,
 		).join(",\n")}\n]`;
-		const lines = raw.split("\n");
-		const shown = lines.map((l, i) => `${i + 1}|${l}`);
-
-		const readOut = await shapeResult(
-			{
-				tool: "read",
-				text: `[example.json#ab12]\n${shown.join("\n")}`,
-				read: { path: "example.json", lines, shown, firstLine: 1, selected: false },
-				cwd: "/nonexistent",
-			},
-			context(),
-			scorer(null),
-			newShapeState(),
-			sink(),
-		);
-		expect(readOut.steps).toEqual(["dump"]);
-		expect(readOut.text).toContain("(60 rows) id|weight|name");
-		expect(readOut.text).toContain("9007199254740993|1.0|item-1");
-		expect(readOut.text).not.toContain("9007199254740992");
-
-		const bashOut = await shapeResult(
-			bash("cat example.json", raw),
-			context(),
-			scorer(null),
-			newShapeState(),
-			sink(),
-		);
-		expect(bashOut.steps).toEqual(["dump"]);
-		expect(bashOut.text).toContain("9007199254740993|1.0|item-60");
-		expect(bashOut.text).not.toContain("9007199254740992");
-
 		const pyDump = Array.from(
 			{ length: 60 },
 			(_, i) => `{'id': 9007199254740993, 'weight': 1.0, 'name': 'item-${i + 1}'}`,
 		).join("\n");
-		const pyOut = await shapeResult(
+		for (const input of [
+			readOf("example.json", raw.split("\n"), { header: true }),
+			bash("cat example.json", raw),
 			bash("python3 dump.py", pyDump),
-			context(),
-			scorer(null),
-			newShapeState(),
-			sink(),
+		]) {
+			const out = await shape(input);
+			expect(out.steps).toEqual(["dump"]);
+			expect(out.text).toContain("(60 rows) id|weight|name");
+			expect(out.text).toContain("9007199254740993|1.0|item-1");
+			expect(out.text).toContain("9007199254740993|1.0|item-60");
+			expect(out.text).not.toContain("9007199254740992");
+		}
+	});
+
+	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
+		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
+		const state = newShapeState();
+		const first = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:raw",
+				raw: true,
+				text: lines.join("\n"),
+				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: item => (item.includes("row 42") ? 1 : 0.05) },
 		);
-		expect(pyOut.steps).toEqual(["dump"]);
-		expect(pyOut.text).toContain("9007199254740993|1.0|item-60");
-		expect(pyOut.text).not.toContain("9007199254740992");
+		expect(first.steps).toEqual(["window"]);
+		expect(first.text).toContain(lines[42]);
+		expect(first.text).not.toContain("chars: line");
+		expect(first.text.length).toBeLessThan(lines.join("\n").length / 4);
+
+		// A narrow `:raw` retry bringing back hidden lines (≤12k chars) comes back whole.
+		const retryLines = lines.slice(60, 75);
+		const retry = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:61-75:raw",
+				raw: true,
+				text: retryLines.join("\n"),
+				read: { path: "src/wide.ts", lines: retryLines, shown: retryLines, firstLine: 61, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(retry.text).toBe(retryLines.join("\n"));
+		expect(retry.steps).toEqual(["none"]);
+	});
+
+	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {
+		const doc = Array.from(
+			{ length: 120 },
+			(_, i) => `- Rule ${i + 1}: validate header token_${i} before writing cache entry ${i * 7}.`,
+		).join("\n");
+		for (const target of ["skill://native-app-design", "AGENTS.md"]) {
+			const state = newShapeState();
+			const input: ShapeInput = { tool: "read", path: target, text: doc, cwd: "/nonexistent" };
+			const first = await shape(input, { state, rank: 0.2 });
+			expect(first.text).toBe(doc);
+			expect(first.steps).toEqual(["none"]);
+			expect(first.stats.wholeReads).toBe(1);
+
+			const second = await shape(input, { state, rank: 0.2 });
+			expect(second.steps).toContain("seen");
+			expect(second.text).toContain("↺ :");
+			expect(second.outTokens).toBeLessThan(first.outTokens / 4);
+		}
+	});
+
+	it("folds long ordinary Markdown reads past ~6k chars via docs while keeping shorter ones whole", async () => {
+		const section = (title: string, n: number) => [
+			`# ${title}`,
+			...Array.from(
+				{ length: n },
+				(_, i) => `Detail line ${i} for ${title}: check shard ${i % 5} latency and backoff.`,
+			),
+		];
+		const longDoc = [...section("Overview", 45), ...section("Retry Policy", 45), ...section("Appendix", 45)];
+		const input = readOf("docs/design.md", longDoc, { header: true });
+		expect(input.text.length).toBeGreaterThan(6_000);
+		const out = await shape(input, {
+			ctx: { intent: "Retry Policy" },
+			rank: item => (item.includes("Retry Policy") ? 1 : 0.05),
+		});
+		expect(out.steps).toContain("docs");
+		expect(out.text).toContain("# Overview");
+		expect(out.text).toContain("# Retry Policy");
+		expect(out.text).toContain("# Appendix");
+		expect(out.text.length).toBeLessThan(input.text.length / 2);
+	});
+
+	it("uses the tighter ~2.6k search valve for grep and bash rg/find without cutting diffs", async () => {
+		const hits = Array.from(
+			{ length: 42 },
+			(_, i) => `src/engine/pass_${i % 6}.ts:${100 + i * 11}:    const match_${i} = resolveTarget(ctx, token_${i});`,
+		).join("\n");
+		expect(hits.length).toBeGreaterThan(2_600);
+		expect(hits.length).toBeLessThan(3_900);
+
+		const grepOut = await shape({ tool: "grep", path: "src", text: hits, cwd: "/nonexistent" }, { rank: 0.1 });
+		expect(grepOut.steps).toContain("window");
+		expect(grepOut.text.length).toBeLessThan(hits.length);
+
+		const rgOut = await shape(bash('rg -n "resolveTarget" src', hits), { rank: 0.1 });
+		expect(rgOut.steps).toContain("window");
+		expect(rgOut.text.length).toBeLessThan(hits.length);
+
+		// A regular non-search bash output of the same ~3.2k size still waits for 3.9k.
+		const plainBash = await shape(bash("./status.sh", hits), { rank: 0.1 });
+		expect(plainBash.steps).toEqual(["none"]);
+		expect(plainBash.text).toBe(hits);
+	});
+
+	it("keeps a clean outlined ranged source read up to ~9k chars intact without double-cutting with window", async () => {
+		// 24 functions of 12 body lines each (~288 lines): outlined skeleton + opened body is ~4.5k chars (>3k, <9k).
+		const lines: string[] = [];
+		for (let k = 0; k < 24; k++) {
+			lines.push(`export function processBatchItem${k}(ctx: Context, record: RecordRow): Result {`);
+			for (let j = 0; j < 11; j++) {
+				lines.push(`  const step_${j} = ctx.computeOffset(record.id, ${k}, ${j}); // compute stage ${j}`);
+			}
+			lines.push("  return ctx.finish();", "}", "");
+		}
+		const input = readOf("src/batch.ts", lines, { firstLine: 101, header: true, selected: true });
+		const out = await shape(input, {
+			ctx: { said: "Inspect processBatchItem5 for offset skew." },
+			rank: item => (item.includes("processBatchItem5") ? 1 : 0.1),
+		});
+		expect(out.steps).toEqual(["outline"]);
+		expect(out.text).toContain("export function processBatchItem0");
+		expect(out.text).toContain("export function processBatchItem23");
 	});
 });

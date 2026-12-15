@@ -1,14 +1,13 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
 	ProgressInfo,
 } from "../subprocess/transformers-types";
 import {
-	errorMessage,
 	errorText,
 	loadTransformersRuntime,
 	MemoizedRuntime,
@@ -27,6 +26,7 @@ import {
 	type SherpaSttModelSpec,
 	type SttModel,
 	type SttModelKey,
+	sttModelCacheDir,
 	type TransformersSttModelSpec,
 } from "./models";
 import {
@@ -37,7 +37,9 @@ import {
 	type SherpaOnlineRecognizer,
 	type SherpaOnlineStream,
 	type SherpaRuntime,
+	type SherpaVadConfig,
 } from "./sherpa-runtime";
+import { resolveWhisperPrompt, WhisperLanguageDetector, type WhisperLanguageIdModel } from "./whisper-language";
 
 const ASR_TASK = "automatic-speech-recognition";
 // Whisper long-form decoding: split into 30s windows with 5s overlap so audio of
@@ -48,11 +50,28 @@ const STRIDE_LENGTH_S = 5;
 // is told the true input rate (it resamples internally to its feature config).
 const ASR_SAMPLE_RATE = 16_000;
 const ONLINE_TERMINAL_PADDING = new Float32Array(ASR_SAMPLE_RATE * 0.6);
+// Audio past a model's input limit is cut at the quietest 20 ms frame in the
+// last 5 s before the limit, so a window ends between words, not inside one.
+const CUT_SEARCH_SAMPLES = ASR_SAMPLE_RATE * 5;
+const CUT_FRAME_SAMPLES = ASR_SAMPLE_RATE * 0.02;
 // Hub origin for raw sherpa-onnx model files (encoder/decoder/joiner/tokens).
 const HF_RESOLVE_BASE = "https://huggingface.co";
 // Coalesce download progress so streaming a multi-hundred-MB model file doesn't
 // flood the IPC channel with one event per chunk.
 const PROGRESS_EMIT_BYTES = 4_000_000;
+// Silero VAD (MIT, ~2 MB) splits live audio into utterances for the non-streaming models.
+const SILERO_VAD_REPO = "istupakov/silero-vad-onnx";
+const SILERO_VAD_FILE = "silero_vad.onnx";
+// Speech probability gate, 0.5 s of silence ends an utterance, and utterances
+// stay within the ~30 s the transducers and Whisper windows are trained on.
+const SILERO_VAD_SETTINGS = {
+	threshold: 0.5,
+	minSilenceDuration: 0.5,
+	minSpeechDuration: 0.25,
+	windowSize: 512,
+	maxSpeechDuration: 20,
+} as const;
+const VAD_BUFFER_SECONDS = 60;
 
 const sttModelDevicePreference = resolveTinyModelDevicePreference();
 const sttModelDtypeOverride = resolveTinyModelDtypeOverride();
@@ -72,6 +91,9 @@ interface AsrCallOptions {
 	[key: string]: unknown;
 }
 
+/** The Whisper ASR pipeline plus the model it exposes, whose config drives language detection. */
+type WhisperPipeline = AutomaticSpeechRecognitionPipeline & { model: WhisperLanguageIdModel };
+
 interface TransformersRuntime {
 	env: {
 		cacheDir?: string;
@@ -89,13 +111,24 @@ interface TransformersRuntime {
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
 		},
-	) => Promise<AutomaticSpeechRecognitionPipeline>;
+	) => Promise<WhisperPipeline>;
 }
 
 /** A warm model plus the engine that loaded it; cached per tier key. */
 type LoadedModel =
-	| { engine: "transformers"; pipeline: AutomaticSpeechRecognitionPipeline }
-	| { engine: "sherpa"; mode: "offline"; recognizer: SherpaOfflineRecognizer }
+	| {
+			engine: "transformers";
+			pipeline: AutomaticSpeechRecognitionPipeline;
+			/** Present for multilingual checkpoints; English-only ones take no language. */
+			languageDetector: WhisperLanguageDetector | undefined;
+	  }
+	| {
+			engine: "sherpa";
+			mode: "offline";
+			recognizer: SherpaOfflineRecognizer;
+			/** Longest waveform the graph accepts; longer audio decodes in consecutive windows. */
+			maxInputSamples: number | undefined;
+	  }
 	| { engine: "sherpa"; mode: "online"; recognizer: SherpaOnlineRecognizer };
 
 const models = new Map<SttModelKey, Promise<LoadedModel>>();
@@ -126,7 +159,7 @@ async function loadPipelineOnDevice(
 	transport: SttTransport,
 	requestId: string,
 	device: TinyModelDevice,
-): Promise<AutomaticSpeechRecognitionPipeline> {
+): Promise<WhisperPipeline> {
 	return transformers.pipeline(ASR_TASK, spec.repo, {
 		device,
 		dtype: sttModelDtypeOverride ?? spec.dtype,
@@ -140,7 +173,7 @@ async function loadPipelineWithDeviceFallback(
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<{ pipeline: AutomaticSpeechRecognitionPipeline; device: TinyModelDevice }> {
+): Promise<{ pipeline: WhisperPipeline; device: TinyModelDevice }> {
 	const devices = tinyModelDeviceLoadOrder(sttModelDevicePreference);
 	if (devices[0] !== sttModelDevicePreference.device) {
 		sendLog(transport, "warn", "stt: requested device is unsafe in the worker; using CPU", {
@@ -163,6 +196,14 @@ async function loadPipelineWithDeviceFallback(
 			sendLog(transport, "warn", "stt: accelerated device failed; falling back", {
 				modelKey,
 				repo: spec.repo,
+				device,
+				fallbackDevice,
+				error: errorMessage(error),
+			});
+			transport.send({
+				type: "device_fallback",
+				id: requestId,
+				modelKey,
 				device,
 				fallbackDevice,
 				error: errorMessage(error),
@@ -202,7 +243,8 @@ async function loadTransformersModel(
 		dtype: sttModelDtypeOverride ?? spec.dtype,
 		elapsedMs: Math.round(performance.now() - startedAt),
 	});
-	return { engine: "transformers", pipeline };
+	const languageDetector = spec.englishOnly ? undefined : new WhisperLanguageDetector(pipeline.model);
+	return { engine: "transformers", pipeline, languageDetector };
 }
 
 /**
@@ -212,13 +254,14 @@ async function loadTransformersModel(
  */
 async function downloadSherpaFile(
 	repo: string,
+	revision: string,
 	filename: string,
 	dest: string,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
 ): Promise<void> {
-	const url = `${HF_RESOLVE_BASE}/${repo}/resolve/main/${filename}`;
+	const url = `${HF_RESOLVE_BASE}/${repo}/resolve/${revision}/${filename}`;
 	const response = await fetch(url, { redirect: "follow" });
 	if (!response.ok || !response.body) {
 		throw new Error(`Failed to download ${filename} (${repo}): HTTP ${response.status}`);
@@ -273,30 +316,58 @@ async function ensureSherpaModelFiles(
 	transport: SttTransport,
 	requestId: string,
 ): Promise<{ encoder: string; decoder: string; joiner: string; tokens: string }> {
-	const dir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const dir = sttModelCacheDir(spec);
+	const revision = spec.revision ?? "main";
 	await fs.mkdir(dir, { recursive: true });
 	const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
 	for (const role in spec.files) {
 		const key = role as keyof typeof spec.files;
-		const filename = spec.files[key];
-		const dest = path.join(dir, filename);
-		const present = await fs
-			.stat(dest)
-			.then(stats => stats.size > 0)
-			.catch(() => false);
-		if (!present) await downloadSherpaFile(spec.repo, filename, dest, modelKey, transport, requestId);
-		resolved[key] = dest;
+		resolved[key] = await ensureHubFile(spec.repo, revision, dir, spec.files[key], modelKey, transport, requestId);
+	}
+	for (const filename of spec.externalData) {
+		await ensureHubFile(spec.repo, revision, dir, filename, modelKey, transport, requestId);
 	}
 	return resolved;
 }
 
-async function loadSherpaModel(
-	spec: SherpaSttModelSpec,
+/** Cache path of one Hub file in `dir`, downloading it first when missing or empty. */
+async function ensureHubFile(
+	repo: string,
+	revision: string,
+	dir: string,
+	filename: string,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<LoadedModel> {
-	const runtime = await sherpaRuntime.load(() =>
+): Promise<string> {
+	const dest = path.join(dir, filename);
+	const present = await fs
+		.stat(dest)
+		.then(stats => stats.size > 0)
+		.catch(() => false);
+	if (!present) await downloadSherpaFile(repo, revision, filename, dest, modelKey, transport, requestId);
+	return dest;
+}
+
+// One VAD fetch per process: the model prefetch and a session start may both ask
+// for it, and two concurrent downloads would share one `.part` file.
+let vadModel: Promise<string> | undefined;
+function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
+	if (!vadModel) {
+		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
+		const pending = fs
+			.mkdir(dir, { recursive: true })
+			.then(() => ensureHubFile(SILERO_VAD_REPO, "main", dir, SILERO_VAD_FILE, modelKey, transport, requestId));
+		pending.catch(() => {
+			if (vadModel === pending) vadModel = undefined;
+		});
+		vadModel = pending;
+	}
+	return vadModel;
+}
+
+function loadSherpa(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<SherpaRuntime> {
+	return sherpaRuntime.load(() =>
 		loadSherpaRuntime(phase =>
 			transport.send({
 				type: "progress",
@@ -305,6 +376,40 @@ async function loadSherpaModel(
 			}),
 		),
 	);
+}
+
+/** Whether a model decodes whole utterances and so needs the VAD endpointer for live sessions. */
+function needsEndpointer(spec: SttModel): boolean {
+	return !(spec.engine === "sherpa" && spec.mode === "online");
+}
+
+/** A Silero-VAD-driven endpointer for one live session (the detector holds per-stream state). */
+async function createEndpointer(
+	modelKey: SttModelKey,
+	transport: SttTransport,
+	requestId: string,
+): Promise<StreamEndpointer> {
+	const [runtime, model] = await Promise.all([
+		loadSherpa(modelKey, transport, requestId),
+		ensureVadModel(modelKey, transport, requestId),
+	]);
+	const config: SherpaVadConfig = {
+		sileroVad: { model, ...SILERO_VAD_SETTINGS },
+		sampleRate: ASR_SAMPLE_RATE,
+		numThreads: 1,
+		provider: "cpu",
+		debug: 0,
+	};
+	return new StreamEndpointer(new runtime.Vad(config, VAD_BUFFER_SECONDS));
+}
+
+async function loadSherpaModel(
+	spec: SherpaSttModelSpec,
+	modelKey: SttModelKey,
+	transport: SttTransport,
+	requestId: string,
+): Promise<LoadedModel> {
+	const runtime = await loadSherpa(modelKey, transport, requestId);
 	const files = await ensureSherpaModelFiles(spec, modelKey, transport, requestId);
 	const startedAt = performance.now();
 	const numThreads = Math.max(1, Math.min(4, os.availableParallelism()));
@@ -326,7 +431,12 @@ async function loadSherpaModel(
 					mode: "online",
 					recognizer: new runtime.OnlineRecognizer({ ...config, enableEndpoint: true }),
 				}
-			: { engine: "sherpa", mode: "offline", recognizer: await runtime.OfflineRecognizer.createAsync(config) };
+			: {
+					engine: "sherpa",
+					mode: "offline",
+					recognizer: await runtime.OfflineRecognizer.createAsync(config),
+					maxInputSamples: spec.maxInputSeconds ? spec.maxInputSeconds * ASR_SAMPLE_RATE : undefined,
+				};
 	sendLog(transport, "debug", "stt: local model loaded", {
 		modelKey,
 		repo: spec.repo,
@@ -344,12 +454,15 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
-	const loading =
+	const loading = Promise.all([
 		spec.engine === "sherpa"
 			? loadSherpaModel(spec, modelKey, transport, requestId)
-			: loadTransformersModel(spec, modelKey, transport, requestId);
+			: loadTransformersModel(spec, modelKey, transport, requestId),
+		// Prefetch the live-session VAD with the model so the first recording never waits on it.
+		needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId),
+	]);
 	const loaded = loading.then(
-		model => {
+		([model]) => {
 			transport.send({
 				type: "progress",
 				id: requestId,
@@ -366,12 +479,37 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 	return loaded;
 }
 
+/** End of the window starting at `from`: the centre of its quietest frame within the cut search range. */
+function quietestCut(audio: Float32Array, from: number, limit: number): number {
+	let cut = limit;
+	let quietest = Infinity;
+	for (
+		let start = Math.max(from, limit - CUT_SEARCH_SAMPLES);
+		start + CUT_FRAME_SAMPLES <= limit;
+		start += CUT_FRAME_SAMPLES
+	) {
+		let energy = 0;
+		for (let i = start; i < start + CUT_FRAME_SAMPLES; i++) energy += audio[i]! * audio[i]!;
+		// `<=` keeps the latest of equally quiet frames, so windows stay as long as allowed.
+		if (energy <= quietest) {
+			quietest = energy;
+			cut = start + CUT_FRAME_SAMPLES / 2;
+		}
+	}
+	return cut;
+}
+
+/** A decoded utterance and the source language it was decoded as (detected when none was configured). */
+interface DecodedSegment {
+	text: string;
+	language: string | undefined;
+}
+
 async function decodeSegment(
 	model: LoadedModel,
-	spec: SttModel,
 	audio: Float32Array,
 	language: string | undefined,
-): Promise<string> {
+): Promise<DecodedSegment> {
 	if (model.engine === "sherpa") {
 		if (model.mode === "online") {
 			const stream = model.recognizer.createStream();
@@ -379,26 +517,32 @@ async function decodeSegment(
 			stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
 			stream.inputFinished();
 			while (model.recognizer.isReady(stream)) model.recognizer.decode(stream);
-			return model.recognizer.getResult(stream).text.trim();
+			return { text: model.recognizer.getResult(stream).text.trim(), language };
 		}
-		const stream = model.recognizer.createStream();
-		stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
-		const result = await model.recognizer.decodeAsync(stream);
-		return (result.text ?? "").trim();
+		// Graphs with an input limit decode longer audio in consecutive windows, cut at pauses, so no tail is dropped.
+		const window = model.maxInputSamples ?? audio.length;
+		const texts: string[] = [];
+		for (let from = 0; from < audio.length;) {
+			const to = audio.length - from <= window ? audio.length : quietestCut(audio, from, from + window);
+			const stream = model.recognizer.createStream();
+			stream.acceptWaveform({ samples: audio.subarray(from, to), sampleRate: ASR_SAMPLE_RATE });
+			const text = ((await model.recognizer.decodeAsync(stream)).text ?? "").trim();
+			if (text.length > 0) texts.push(text);
+			from = to;
+		}
+		return { text: texts.join(" "), language };
 	}
+	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
+	// take the configured source language, or detect it within this same decode.
+	const prompt = resolveWhisperPrompt(model.languageDetector, language);
 	const options: AsrCallOptions = {
 		chunk_length_s: CHUNK_LENGTH_S,
 		stride_length_s: STRIDE_LENGTH_S,
 		return_timestamps: false,
+		...prompt?.options,
 	};
-	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
-	// take the configured source language (auto-detected when omitted).
-	if (!spec.englishOnly) {
-		options.task = "transcribe";
-		if (language) options.language = language;
-	}
 	const output = (await model.pipeline(audio, options)) as AutomaticSpeechRecognitionOutput;
-	return (output.text ?? "").trim();
+	return { text: (output.text ?? "").trim(), language: prompt ? prompt.language() : language };
 }
 
 async function transcribeAudio(
@@ -408,10 +552,9 @@ async function transcribeAudio(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	const spec = getSttModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
 	const model = await loadModel(modelKey, transport, requestId);
-	return runOnModel(() => decodeSegment(model, spec, audio, language));
+	const { text } = await runOnModel(() => decodeSegment(model, audio, language));
+	return text;
 }
 
 async function handleBatchRequest(
@@ -437,10 +580,12 @@ async function handleBatchRequest(
 interface StreamingSession {
 	id: string;
 	spec: SttModel;
+	/** Configured language, or the one detected from the session's first non-empty segment. */
 	language: string | undefined;
 	model: Promise<LoadedModel>;
-	endpointer: StreamEndpointer;
-	/** Online models consume each incoming chunk once, retaining one native stream. */
+	/** VAD endpointer for utterance models; native-online models endpoint themselves. */
+	endpointer: Promise<StreamEndpointer> | undefined;
+	/** Captured audio not yet consumed by the online stream or the endpointer. */
 	audioQueue: Float32Array[];
 	onlineStream?: SherpaOnlineStream;
 	lastPartial: string;
@@ -454,6 +599,8 @@ interface StreamingSession {
 	pumping: boolean;
 	cancelled: boolean;
 	ended: boolean;
+	/** The endpointer released its trailing utterance after Stop. */
+	flushed: boolean;
 }
 
 const sessions = new Map<string, StreamingSession>();
@@ -467,24 +614,26 @@ function startStreamingSession(
 		transport.send({ type: "error", id: request.id, error: `Unknown stt model: ${request.modelKey}` });
 		return;
 	}
+	// Defer loading until the session is registered; filter download callbacks too.
+	const sessionTransport: SttTransport = {
+		...transport,
+		send: message => {
+			if (!session.cancelled) transport.send(message);
+		},
+	};
+	const model = Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id));
+	// Windows binds every later `onnxruntime.dll` import to the first one loaded. Whisper's
+	// onnxruntime-node binding fails on Sherpa's older copy, while Sherpa runs on Whisper's,
+	// so a Whisper session loads its model before the Sherpa VAD.
+	const runtimeLoaded = spec.engine === "transformers" ? model : Promise.resolve();
 	const session: StreamingSession = {
 		id: request.id,
 		spec,
 		language: request.language,
-		// Defer loading until the session is registered; filter download callbacks too.
-		model: Promise.resolve().then(() =>
-			loadModel(
-				request.modelKey,
-				{
-					...transport,
-					send: message => {
-						if (!session.cancelled) transport.send(message);
-					},
-				},
-				request.id,
-			),
-		),
-		endpointer: new StreamEndpointer(),
+		model,
+		endpointer: needsEndpointer(spec)
+			? runtimeLoaded.then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
+			: undefined,
 		audioQueue: [],
 		lastPartial: "",
 		segmentQueue: [],
@@ -494,6 +643,7 @@ function startStreamingSession(
 		pumping: false,
 		cancelled: false,
 		ended: false,
+		flushed: false,
 	};
 	sessions.set(request.id, session);
 	// Observe load failures even if no audio arrives (or startup is cancelled).
@@ -568,7 +718,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 	if (session.pumping) return;
 	session.pumping = true;
 	try {
-		const model = await session.model;
+		const [model, endpointer] = await Promise.all([session.model, session.endpointer]);
 		if (model.engine === "sherpa" && model.mode === "online") {
 			// Audio or Stop can arrive while awaiting the model lock; drain again
 			// until neither queued audio nor an unfinished Stop remains.
@@ -578,14 +728,30 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 			}
 			return;
 		}
+		if (!endpointer) throw new Error(`stt: ${session.spec.key} session started without an endpointer`);
+		// Segmentation runs here rather than on message arrival: it needs the
+		// loaded VAD, and audio that lands mid-decode is picked up on the next pass.
 		while (!session.cancelled) {
+			if (session.audioQueue.length > 0) {
+				for (const audio of session.audioQueue.splice(0)) ingestStreamEvents(session, endpointer.push(audio));
+				continue;
+			}
+			if (session.ended && !session.flushed) {
+				session.flushed = true;
+				session.pendingPartial = null;
+				ingestStreamEvents(session, endpointer.flush());
+				continue;
+			}
 			if (session.segmentQueue.length > 0) {
 				const audio = session.segmentQueue.shift()!;
 				// A fresh segment supersedes any queued preview for the prior one.
 				session.pendingPartial = null;
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				const { text, language } = await runOnModel(() => decodeSegment(model, audio, session.language));
 				if (session.cancelled) return;
 				if (text.length > 0) {
+					// Detect once per session: the first utterance with words pins the language
+					// (a breath or noise segment transcribes empty and must not decide it).
+					session.language = language;
 					session.committed.push(text);
 					transport.send({ type: "segment", id: session.id, index: session.segmentIndex++, text });
 				}
@@ -595,10 +761,12 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				const audio = session.pendingPartial;
 				session.pendingPartial = null;
 				const startedAt = performance.now();
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				// Until a segment pins the language, each preview detects it within its own
+				// decode (no extra pass); a fragment never pins it.
+				const { text } = await runOnModel(() => decodeSegment(model, audio, session.language));
 				if (session.cancelled) return;
-				session.endpointer.notePartialDecode(performance.now() - startedAt);
-				if (!session.endpointer.partialsEnabled) session.pendingPartial = null;
+				endpointer.notePartialDecode(performance.now() - startedAt);
+				if (!endpointer.partialsEnabled) session.pendingPartial = null;
 				// Skip a now-stale preview if a segment finalized mid-decode.
 				if (text.length > 0 && session.segmentQueue.length === 0) {
 					transport.send({ type: "partial", id: session.id, text });
@@ -607,7 +775,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 			}
 			break;
 		}
-		if (session.ended && !session.cancelled && session.segmentQueue.length === 0 && !session.pendingPartial) {
+		if (session.flushed && !session.cancelled && session.segmentQueue.length === 0 && !session.pendingPartial) {
 			transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
 			sessions.delete(session.id);
 		}
@@ -632,20 +800,13 @@ function handleStreamMessage(
 	switch (message.type) {
 		case "stream_audio":
 			if (session.ended) return;
-			if (session.spec.engine === "sherpa" && session.spec.mode === "online") {
-				session.audioQueue.push(message.audio);
-			} else {
-				ingestStreamEvents(session, session.endpointer.push(message.audio));
-			}
+			session.audioQueue.push(message.audio);
 			void pumpSession(session, transport);
 			return;
 		case "stream_stop":
 			if (session.ended) return;
 			session.ended = true;
 			session.pendingPartial = null;
-			if (!(session.spec.engine === "sherpa" && session.spec.mode === "online")) {
-				ingestStreamEvents(session, session.endpointer.flush());
-			}
 			void pumpSession(session, transport);
 			return;
 		case "stream_cancel":

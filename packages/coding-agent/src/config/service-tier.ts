@@ -2,15 +2,23 @@ import type { Model, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from 
 // Setting declarations (`session/settings.ts`) pull this module into CLI startup; import the classifier
 // from the dependency-free types module so the `pi-ai` index (and the native
 // addon behind it) stays lazy.
-import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
-import type { SubmenuOption } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import {
+	realizesPriorityServiceTier,
+	SERVICE_TIER_FAMILIES,
+	serviceTierFamily,
+	shouldSendServiceTier,
+} from "@oh-my-pi/pi-ai/types";
+import type { SubmenuOption } from "./settings-defs";
+
+/** Service tiers that the session displays as Fast or Ultrafast. */
+export type FastServiceTier = "priority" | "ultrafast";
 
 /**
  * Per-family service-tier setting values. `"none"` is the omit-the-parameter
  * sentinel; the rest mirror the wire {@link ServiceTier} values each provider
  * family actually realizes. OpenAI accepts the full set; Anthropic realizes
  * only `priority` (fast mode); Google (Gemini API + Vertex) realizes
- * `flex`/`priority`.
+ * `flex`/`priority`; Devin realizes only `priority` (its models' fast lanes).
  */
 export const SERVICE_TIER_OPENAI_VALUES = [
 	"none",
@@ -23,10 +31,12 @@ export const SERVICE_TIER_OPENAI_VALUES = [
 ] as const;
 export const SERVICE_TIER_ANTHROPIC_VALUES = ["none", "priority"] as const;
 export const SERVICE_TIER_GOOGLE_VALUES = ["none", "flex", "priority"] as const;
+export const SERVICE_TIER_DEVIN_VALUES = ["none", "priority"] as const;
 
 export type ServiceTierOpenAISettingValue = (typeof SERVICE_TIER_OPENAI_VALUES)[number];
 export type ServiceTierAnthropicSettingValue = (typeof SERVICE_TIER_ANTHROPIC_VALUES)[number];
 export type ServiceTierGoogleSettingValue = (typeof SERVICE_TIER_GOOGLE_VALUES)[number];
+export type ServiceTierDevinSettingValue = (typeof SERVICE_TIER_DEVIN_VALUES)[number];
 
 /** Whether a runtime value is a supported OpenAI service-tier setting. */
 export function isServiceTierOpenAISettingValue(value: string): value is ServiceTierOpenAISettingValue {
@@ -35,7 +45,7 @@ export function isServiceTierOpenAISettingValue(value: string): value is Service
 
 /** Whether a runtime value names a provider family with an independent service-tier knob. */
 export function isServiceTierFamily(value: unknown): value is ServiceTierFamily {
-	return value === "openai" || value === "anthropic" || value === "google";
+	return SERVICE_TIER_FAMILIES.some(family => family === value);
 }
 
 /** Whether a runtime value is a supported service tier for one provider family. */
@@ -51,6 +61,9 @@ export function isServiceTierForFamily(family: string, tier: unknown): tier is S
 			break;
 		case "google":
 			values = SERVICE_TIER_GOOGLE_VALUES;
+			break;
+		case "devin":
+			values = SERVICE_TIER_DEVIN_VALUES;
 			break;
 		default:
 			return false;
@@ -135,6 +148,15 @@ export const SERVICE_TIER_GOOGLE_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTie
 	{ value: "priority", label: "Priority", description: "Faster, higher reliability (Gemini API + Vertex)" },
 ];
 
+export const SERVICE_TIER_DEVIN_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierDevinSettingValue>> = [
+	{ value: "none", label: "None", description: "Standard lanes" },
+	{
+		value: "priority",
+		label: "Priority",
+		description: "Fast lanes (`-fast`/`-priority`/`-lightning`) where a model has one",
+	},
+];
+
 export const SERVICE_TIER_INHERIT_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierInheritSettingValue>> = [
 	{ value: "inherit", label: "Inherit", description: "Match the main agent's live per-family tiers" },
 	{ value: "none", label: "None", description: "Standard processing" },
@@ -152,21 +174,19 @@ export function serviceTierSettingToTier(value: string): ServiceTier | undefined
 	return value as ServiceTier;
 }
 
-/** Assemble the live per-family tier map from the three `tier.*` setting values. */
-export function buildServiceTierByFamily(openai: string, anthropic: string, google: string): ServiceTierByFamily {
+/** Assemble the per-family tier map from the `tier.<family>` setting values; read it through `cfgTiers`. */
+export function buildServiceTierByFamily(values: Readonly<Record<ServiceTierFamily, string>>): ServiceTierByFamily {
 	const out: ServiceTierByFamily = {};
-	const o = serviceTierSettingToTier(openai);
-	if (o) out.openai = o;
-	const a = serviceTierSettingToTier(anthropic);
-	if (a) out.anthropic = a;
-	const g = serviceTierSettingToTier(google);
-	if (g) out.google = g;
+	for (const family of SERVICE_TIER_FAMILIES) {
+		const tier = serviceTierSettingToTier(values[family]);
+		if (tier) out[family] = tier;
+	}
 	return out;
 }
 
 /**
  * Broadcast a single chosen tier across families, clamped to what each family
- * realizes: OpenAI takes any tier, Anthropic only `priority`, Google only
+ * realizes: OpenAI takes any tier, Anthropic and Devin only `priority`, Google only
  * `flex`/`priority`. Used by the subagent/advisor single-value settings and the
  * `omp bench --service-tier` flag, which apply one tier to whatever family the
  * target model belongs to.
@@ -174,7 +194,10 @@ export function buildServiceTierByFamily(openai: string, anthropic: string, goog
 export function serviceTierForAllFamilies(tier: ServiceTier | undefined): ServiceTierByFamily {
 	if (!tier) return {};
 	const out: ServiceTierByFamily = { openai: tier };
-	if (tier === "priority") out.anthropic = "priority";
+	if (tier === "priority") {
+		out.anthropic = "priority";
+		out.devin = "priority";
+	}
 	if (tier === "flex" || tier === "priority") out.google = tier;
 	return out;
 }
@@ -191,6 +214,57 @@ export function serviceTierForAllFamilies(tier: ServiceTier | undefined): Servic
 export function resolveSubagentServiceTier(setting: string, inherited: ServiceTierByFamily): ServiceTierByFamily {
 	if (setting === "inherit") return inherited;
 	return serviceTierForAllFamilies(serviceTierSettingToTier(setting));
+}
+
+const MODEL_SPEEDS = ["fast", "ultrafast", "slow", "std"] as const;
+
+/** A `:<speed>` selector suffix (`^opus:fast`, `--model opus:fast`): the service tier the model runs on. */
+export type ModelSpeed = (typeof MODEL_SPEEDS)[number];
+
+/** Service-tier setting each speed selects for the model's family; `std` clears it. */
+export const MODEL_SPEED_TIERS: Readonly<Record<ModelSpeed, ServiceTierInheritSettingValue>> = {
+	fast: "priority",
+	ultrafast: "ultrafast",
+	slow: "flex",
+	std: "none",
+};
+
+/** Parse a `:<speed>` segment, accepting unambiguous abbreviations of two or more characters like efforts do. */
+export function parseModelSpeed(value: string): ModelSpeed | undefined {
+	const exact = MODEL_SPEEDS.find(speed => speed === value);
+	if (exact || value.length < 2) return exact;
+	const matches = MODEL_SPEEDS.filter(speed => speed.startsWith(value));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Speeds `model` realizes, in suffix-completion order. */
+export function supportedModelSpeeds(model: Model): ModelSpeed[] {
+	return MODEL_SPEEDS.filter(speed => realizesServiceTierSetting(MODEL_SPEED_TIERS[speed], model));
+}
+
+/** Why `model` cannot run `speed`, or `undefined` when it can. */
+export function modelSpeedError(model: Model, speed: ModelSpeed): string | undefined {
+	if (supportedModelSpeeds(model).includes(speed)) return undefined;
+	return `${model.provider}/${model.id} cannot run at the "${speed}" speed.`;
+}
+
+/**
+ * Whether setting `model`'s family tier to `setting` changes what it sends: the model needs a tier
+ * family, and a concrete tier needs that family's knob and the model's serving path. `ultrafast`
+ * also passes where the model realizes only the `priority` fallback: resolution downgrades that
+ * selection to Fast. Speed suffixes (`^model:fast`, `--model opus:fast`) accept only the settings
+ * that pass.
+ */
+export function realizesServiceTierSetting(setting: ServiceTierInheritSettingValue, model: Model): boolean {
+	const family = serviceTierFamily(model);
+	if (!family) return false;
+	const tier = serviceTierSettingToTier(setting);
+	if (!tier) return true;
+	if (!isServiceTierForFamily(family, tier)) return false;
+	if (tier === "priority") return realizesPriorityServiceTier(tier, model);
+	if (tier === "ultrafast")
+		return shouldSendServiceTier(tier, model) || realizesPriorityServiceTier("priority", model);
+	return shouldSendServiceTier(tier, model);
 }
 
 /**

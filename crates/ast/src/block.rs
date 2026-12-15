@@ -11,9 +11,11 @@
 //! The first outer attribute of a Rust item, `#[...]` or a `///` / `/** */`
 //! doc comment, resolves through the item, as the first decorator line does
 //! in grammars that nest decorators inside the declaration. Any other outer
-//! attribute resolves to its first line only, whatever its height.
+//! attribute resolves to its first line only, whatever its height. In other
+//! languages the first `///` / `/** */` doc comment of a run directly above a
+//! declaration resolves through that declaration.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -64,18 +66,51 @@ fn first_content_column(code: &str, row: usize) -> Option<usize> {
 /// node begins on that line, or the resolved subtree contains a syntax error.
 pub fn block_range_at(options: BlockRangeOptions) -> Result<Option<BlockRange>> {
 	let BlockRangeOptions { code, lang, path, line } = options;
+	Ok(resolve_block(&code, lang.as_deref(), path.as_deref(), line)?.map(|(lines, _)| lines))
+}
+
+/// Byte range of the complete lines of the multiline block starting on `line`.
+///
+/// Excludes the block's terminal newline. Rejects a shared closing line so
+/// moving or deleting the block cannot take a neighbouring statement with it.
+pub fn standalone_block_at(code: &str, path: &str, line: u32) -> Result<Option<Range<usize>>> {
+	let Some((lines, bytes)) = resolve_block(code, None, Some(path), line)? else {
+		return Ok(None);
+	};
+	if lines.start_line != line || lines.end_line <= line {
+		return Ok(None);
+	}
+	let start = code[..bytes.start].rfind('\n').map_or(0, |at| at + 1);
+	let node_end = code[..bytes.end]
+		.strip_suffix('\n')
+		.map_or(bytes.end, str::len);
+	let end = code[node_end..]
+		.find('\n')
+		.map_or(code.len(), |at| node_end + at);
+	if !code[start..bytes.start].trim().is_empty() || !code[node_end..end].trim().is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(start..end))
+}
+
+fn resolve_block(
+	code: &str,
+	lang: Option<&str>,
+	path: Option<&str>,
+	line: u32,
+) -> Result<Option<(BlockRange, Range<usize>)>> {
 	if line == 0 || code.is_empty() {
 		return Ok(None);
 	}
-	let Some(language) = resolve_language(lang.as_deref(), path.as_deref()) else {
+	let Some(language) = resolve_language(lang, path) else {
 		return Ok(None);
 	};
 	let row = (line - 1) as usize;
-	let Some(col) = first_content_column(&code, row) else {
+	let Some(col) = first_content_column(code, row) else {
 		return Ok(None);
 	};
 
-	let Some(tree) = parse_cached(&code, language, path.as_deref())? else {
+	let Some(tree) = parse_cached(code, language, path)? else {
 		return Ok(None);
 	};
 	let root = tree.root_node();
@@ -127,10 +162,13 @@ pub fn block_range_at(options: BlockRangeOptions) -> Result<Option<BlockRange>> 
 	if node.has_error() {
 		return Ok(None);
 	}
-	let Some(end_line) = block_end_line(node) else {
+	let Some((end_line, end_byte)) = block_end(node, code) else {
 		return Ok(None);
 	};
-	Ok(Some(BlockRange { start_line: node_start_line(node), end_line }))
+	Ok(Some((
+		BlockRange { start_line: node_start_line(node), end_line },
+		node.start_byte()..end_byte,
+	)))
 }
 
 /// The last line of the block that `node` opens: the last line of `node`
@@ -151,9 +189,18 @@ pub fn block_range_at(options: BlockRangeOptions) -> Result<Option<BlockRange>> 
 /// attributes (`inner_attribute_item`) keep their own span. Returns `None`
 /// when a skipped attribute or the item carries a syntax error, for the same
 /// reason the caller refuses an error inside `node`.
-fn block_end_line(node: Node<'_>) -> Option<u32> {
+///
+/// Other grammars keep a doc comment (`///`, `/** */`) as a comment beside
+/// the declaration it documents, so the first one of a run directly above a
+/// declaration opens the declaration through its end, past further comments
+/// in that run. A blank line ends the run, so a file header comment above
+/// imports keeps its own span.
+fn block_end(node: Node<'_>, code: &str) -> Option<(u32, usize)> {
 	if !is_outer_attribute(node) {
-		return Some(node_content_end_line(node));
+		if is_doc_comment(node, code) && is_first_doc_comment(node, code) {
+			return documented_item_end(node);
+		}
+		return Some((node_content_end_line(node), node.end_byte()));
 	}
 	if is_first_outer_attribute(node) {
 		let mut next = node.next_named_sibling();
@@ -162,12 +209,68 @@ fn block_end_line(node: Node<'_>) -> Option<u32> {
 				return None;
 			}
 			if !sibling.is_extra() && sibling.kind() != "attribute_item" {
-				return Some(node_content_end_line(sibling));
+				return Some((node_content_end_line(sibling), sibling.end_byte()));
 			}
 			next = sibling.next_named_sibling();
 		}
 	}
-	Some(node_start_line(node))
+	Some((node_start_line(node), node.end_byte()))
+}
+
+/// Is `node` a comment with a doc marker: `///` (not `////`, nor a `/// <…>`
+/// TypeScript directive or Doxygen trailing `///<`) or `/** */` (not `/**/` or
+/// `/***`)?
+fn is_doc_comment(node: Node<'_>, code: &str) -> bool {
+	if !node.is_extra() || !node.kind().contains("comment") {
+		return false;
+	}
+	let Some(text) = code.get(node.start_byte()..node.end_byte()) else {
+		return false;
+	};
+	(text.starts_with("///")
+		&& !text.starts_with("////")
+		&& !text[3..].trim_start().starts_with('<'))
+		|| (text.starts_with("/**") && !text.starts_with("/**/") && !text.starts_with("/***"))
+}
+
+/// Is no doc comment above `node` in the run of comments directly above it?
+fn is_first_doc_comment(node: Node<'_>, code: &str) -> bool {
+	let mut below = node;
+	let mut prev = node.prev_named_sibling();
+	while let Some(sibling) = prev {
+		if !sibling.is_extra() || node_content_end_line(sibling) + 1 < node_start_line(below) {
+			return true;
+		}
+		if is_doc_comment(sibling, code) {
+			return false;
+		}
+		below = sibling;
+		prev = sibling.prev_named_sibling();
+	}
+	true
+}
+
+/// The end of the declaration directly below the comment run that the doc
+/// comment `node` opens, or `node`'s own end when a blank line or the end of
+/// the container comes first. `None` when that declaration carries a syntax
+/// error.
+fn documented_item_end(node: Node<'_>) -> Option<(u32, usize)> {
+	let mut above = node;
+	let mut next = node.next_named_sibling();
+	while let Some(sibling) = next {
+		if node_start_line(sibling) > node_content_end_line(above) + 1 {
+			break;
+		}
+		if !sibling.is_extra() {
+			if sibling.has_error() {
+				return None;
+			}
+			return Some((node_content_end_line(sibling), sibling.end_byte()));
+		}
+		above = sibling;
+		next = sibling.next_named_sibling();
+	}
+	Some((node_content_end_line(node), node.end_byte()))
 }
 
 /// Is `node` an outer attribute of the Rust item after it: an
@@ -850,6 +953,47 @@ mod tests {
 		}
 	}
 
+	/// Grammars other than Rust keep a doc comment beside the declaration it
+	/// documents. The first doc comment of the run directly above a
+	/// declaration opens it through its end, as the first decorator does.
+	#[test]
+	fn doc_comment_resolves_through_the_documented_declaration() {
+		let cases = [
+			("int a;\n\n/// Builds the report.\nclass Report {\n  int days;\n};\n", "x.cpp", 3, 6),
+			("class A {\n  /// Runs.\n  /// More.\n  void run() {\n  }\n};\n", "x.cpp", 2, 5),
+			("const a = 1;\n/** Docs. */\nexport function f() {\n  work();\n}\n", "x.ts", 2, 5),
+			("class A {\n  /**\n   * Docs.\n   */\n  void f() {\n  }\n}\n", "x.java", 2, 6),
+		];
+		for (code, path, line, end_line) in cases {
+			assert_eq!(
+				resolve(code, path, line),
+				Some(BlockRange { start_line: line, end_line }),
+				"{code:?}"
+			);
+		}
+	}
+
+	/// A later doc comment of the same run keeps its own span, as a later
+	/// decorator does; so does a doc comment a blank line or the container's
+	/// end separates from any declaration, such as a file header above imports.
+	#[test]
+	fn doc_comment_not_opening_a_declaration_keeps_its_own_span() {
+		let cases = [
+			("/// First.\n/// Second.\nclass A {\n};\n", "x.cpp", 2, 2),
+			("/**\n * @license MIT\n */\n\nimport { a } from \"a\";\n", "x.ts", 1, 3),
+			("class A {\n  void f() {}\n  /// Dangling.\n};\n", "x.cpp", 3, 3),
+			("// Note.\nfunction f() {\n  work();\n}\n", "x.ts", 1, 1),
+			("/// <reference types=\"node\" />\nimport { a } from \"a\";\n", "x.ts", 1, 1),
+		];
+		for (code, path, line, end_line) in cases {
+			assert_eq!(
+				resolve(code, path, line),
+				Some(BlockRange { start_line: line, end_line }),
+				"{code:?}"
+			);
+		}
+	}
+
 	/// Plain and inner comments are not outer attributes: a multi-line one
 	/// keeps its own span, as it did before attribute anchors resolved
 	/// through their item.
@@ -1314,7 +1458,7 @@ mod tests {
 	/// budget, files are taken on a stride so the sample spans the whole tree
 	/// instead of one directory, skipping anything over 64 KiB.
 	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
-		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+		let root = Path::new("../..").canonicalize().expect("repository root");
 		let opts = omp_xfs::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
 		let walked =
 			omp_xfs::walk::collect(&omp_xfs::Fs::native(), &root, &opts, false, |_, entry| {
@@ -1383,7 +1527,7 @@ mod tests {
 		// farm the walker cannot see through). Both surface as an empty scan —
 		// skip then. Whenever the scan finds anything, the evidence assert below
 		// still guards against a broken/undersized sample.
-		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+		let root = Path::new("../..").canonicalize().expect("repository root");
 		if !root.join("packages").is_dir() {
 			eprintln!("skipping: repository corpus unavailable at {}", root.display());
 			return;
@@ -1510,7 +1654,7 @@ mod tests {
 			if node.is_named() && node_content_end_line(node) != raw_end {
 				count += 1;
 			}
-			for index in 0..node.child_count() {
+			for index in 0..node.child_count() as u32 {
 				stack.push(node.child(index).expect("child in range"));
 			}
 		}

@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Web guests now see the preselected or recommended answer to a host’s question. Actions such as Other and Chat no longer display answer-choice markers ([#22250](https://github.com/can1357/oh-my-pi/issues/22250), [#22381](https://github.com/can1357/oh-my-pi/pull/22381) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed scrolling in long plan reviews and other host prompts so the response buttons remain reachable ([#22029](https://github.com/can1357/oh-my-pi/pull/22029) by [@alphastorm](https://github.com/alphastorm)).
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Shared sessions and HTML exports now display GitLab tool activity.
+- Edit cards in shared sessions and HTML exports now indicate when an edit modifies a sibling Git worktree ([#20823](https://github.com/can1357/oh-my-pi/pull/20823) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Enhanced guest collaboration APIs: `GuestClient.sendPrompt` now supports sending images, while `sendResume`, `sendDeliverQueue`, and the `followUp` option enable continuing the host’s agent, interrupting it to deliver queued messages, or queueing a follow-up prompt.
+
+### Changed
+
+- Tool commands run inside a bash call render as nested cards under the bash card
+- Tool cards in shared sessions and HTML exports show brief intent labels instead of detailed ranking instructions.
+
 ## [19.0.0] - 2026-11-18
 
 ### Fixed

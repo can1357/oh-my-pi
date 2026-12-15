@@ -1,47 +1,42 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 
-interface SuspendCtx {
-	ctx: InteractiveModeContext;
-	ui: {
-		start: Mock<() => void>;
-		stop: Mock<() => void>;
-		requestRender: Mock<(force?: boolean) => void>;
-	};
-	showStatus: Mock<(message: string) => void>;
-	showError: Mock<(message: string) => void>;
-}
-
-function createCtx(): SuspendCtx {
-	const ui = {
-		start: vi.fn(),
-		stop: vi.fn(),
-		requestRender: vi.fn(),
-	};
-	const showStatus = vi.fn();
-	const showError = vi.fn();
-	const ctx = {
-		ui: ui as unknown as InteractiveModeContext["ui"],
-		showStatus,
-		showError,
-		keybindings: KeybindingsManager.inMemory(),
-	} as unknown as InteractiveModeContext;
-	return { ctx, ui, showStatus, showError };
-}
+type OnceSpy = Mock<(event: string, listener: () => void) => NodeJS.Process>;
 
 const originalPlatform = process.platform;
 let sigcontListener: (() => void) | undefined;
 
-function setPlatform(value: NodeJS.Platform): void {
-	Object.defineProperty(process, "platform", { value, configurable: true, writable: true });
+/** A controller on `platform` whose `suspend` records terminal hand-offs ("stop", then "start"). */
+function setup(platform: NodeJS.Platform, kill: () => true) {
+	Object.defineProperty(process, "platform", { value: platform, configurable: true, writable: true });
+	const killSpy = vi.spyOn(process, "kill").mockImplementation(kill);
+	const once = vi.spyOn(process, "once") as unknown as OnceSpy;
+	const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+	const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+	const terminal: string[] = [];
+	const ctx = {
+		suspend: vi.fn(async (run: () => Promise<unknown>) => {
+			terminal.push("stop");
+			try {
+				return await run();
+			} finally {
+				terminal.push("start");
+			}
+		}),
+		showStatus: vi.fn(),
+		showError: vi.fn(),
+		keybindings: KeybindingsManager.inMemory(),
+	};
+	new InputController(ctx as unknown as InteractiveModeContext).handleCtrlZ();
+	const sigcont = () => (sigcontListener = once.mock.calls.find(([sig]) => sig === "SIGCONT")?.[1]);
+	return { ctx, terminal, killSpy, once, setIntervalSpy, clearIntervalSpy, sigcont };
 }
 
-function spyOnProcessOnce(): Mock<(event: NodeJS.Signals | string, listener: () => void) => NodeJS.Process> {
-	return vi.spyOn(process, "once") as unknown as Mock<
-		(event: NodeJS.Signals | string, listener: () => void) => NodeJS.Process
-	>;
+/** Let the suspend promise chain settle. */
+async function settle(): Promise<void> {
+	for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
 afterEach(() => {
@@ -53,95 +48,50 @@ afterEach(() => {
 
 describe("InputController.handleCtrlZ", () => {
 	it("no-ops on Windows so the unsupported SIGSTOP signal can't crash the process (#2036)", () => {
-		setPlatform("win32");
-		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+		const t = setup("win32", () => {
 			throw new Error("process.kill must not be called on win32");
 		});
-		const onceSpy = spyOnProcessOnce();
-		const { ctx, ui, showStatus, showError } = createCtx();
-
-		const controller = new InputController(ctx);
-		expect(() => controller.handleCtrlZ()).not.toThrow();
-
-		expect(killSpy).not.toHaveBeenCalled();
-		expect(onceSpy).not.toHaveBeenCalledWith("SIGCONT", expect.anything());
-		expect(ui.stop).not.toHaveBeenCalled();
-		expect(ui.start).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledTimes(1);
-		expect(showStatus.mock.calls[0]?.[0]).toMatch(/not supported/i);
-		expect(showError).not.toHaveBeenCalled();
+		expect(t.killSpy).not.toHaveBeenCalled();
+		expect(t.once).not.toHaveBeenCalledWith("SIGCONT", expect.anything());
+		expect(t.ctx.suspend).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus.mock.calls).toEqual([[expect.stringMatching(/not supported/i)]]);
+		expect(t.ctx.showError).not.toHaveBeenCalled();
 	});
 
-	it("SIGSTOPs the foreground process group and registers a SIGCONT resume hook on POSIX (#3461)", () => {
-		setPlatform("linux");
-		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
-		const onceSpy = spyOnProcessOnce();
-		const intervalSpy = vi.spyOn(globalThis, "setInterval");
-		const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
-		const { ctx, ui, showError } = createCtx();
+	it("SIGSTOPs the foreground process group with the terminal handed back, resuming on SIGCONT (#3461)", async () => {
+		const t = setup("linux", () => true);
+		// The resume hook is registered before the signal so a same-tick SIGCONT can't race past it.
+		expect(t.terminal).toEqual(["stop"]);
+		expect(t.once.mock.invocationCallOrder[0]).toBeLessThan(t.killSpy.mock.invocationCallOrder[0] ?? 0);
+		expect(t.killSpy.mock.calls).toEqual([[0, "SIGSTOP"]]);
+		await settle();
+		expect(t.terminal).toEqual(["stop"]);
+		expect(t.ctx.showError).not.toHaveBeenCalled();
 
-		const controller = new InputController(ctx);
-		controller.handleCtrlZ();
-
-		// Resume hook registered BEFORE the signal is sent so a same-tick
-		// SIGCONT delivery can't race past us.
-		expect(onceSpy).toHaveBeenCalledWith("SIGCONT", expect.any(Function));
-		const sigcontOrder = onceSpy.mock.invocationCallOrder[0] ?? Infinity;
-		const stopOrder = ui.stop.mock.invocationCallOrder[0] ?? Infinity;
-		const killOrder = killSpy.mock.invocationCallOrder[0] ?? Infinity;
-		expect(sigcontOrder).toBeLessThan(stopOrder);
-		expect(stopOrder).toBeLessThan(killOrder);
-
-		expect(killSpy).toHaveBeenCalledTimes(1);
-		expect(killSpy).toHaveBeenCalledWith(0, "SIGSTOP");
-		expect(ui.start).not.toHaveBeenCalled();
-		expect(showError).not.toHaveBeenCalled();
-
-		// Simulating the kernel-delivered SIGCONT releases the referenced
-		// suspend handle before bringing the TUI back up.
-		expect(intervalSpy).toHaveBeenCalledTimes(1);
-		const suspendKeepalive = intervalSpy.mock.results[0]?.value;
-		expect(clearIntervalSpy).not.toHaveBeenCalled();
-		sigcontListener = onceSpy.mock.calls.find(([sig]) => sig === "SIGCONT")?.[1];
-		expect(sigcontListener).toBeDefined();
-		sigcontListener?.();
-		expect(clearIntervalSpy).toHaveBeenCalledWith(suspendKeepalive);
-		expect(ui.start).toHaveBeenCalledTimes(1);
-		expect(ui.requestRender).toHaveBeenCalledWith(true);
+		// SIGCONT takes the terminal back and releases the referenced keepalive handle.
+		expect(t.setIntervalSpy).toHaveBeenCalledTimes(1);
+		expect(t.clearIntervalSpy).not.toHaveBeenCalled();
+		t.sigcont()?.();
+		await settle();
+		expect(t.terminal).toEqual(["stop", "start"]);
+		expect(t.clearIntervalSpy).toHaveBeenCalledWith(t.setIntervalSpy.mock.results[0]?.value);
 	});
 
-	it("restores the TUI and drops the SIGCONT listener when process.kill rejects the signal", () => {
-		setPlatform("linux");
-		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+	it("takes the terminal back and drops the SIGCONT listener when process.kill rejects the signal", async () => {
+		const removeSpy = vi.spyOn(process, "removeListener");
+		// The failure must not bubble up to the key dispatch that invoked us.
+		const t = setup("linux", () => {
 			throw new Error("Unknown signal: SIGSTOP");
 		});
-		const onceSpy = spyOnProcessOnce();
-		const removeSpy = vi.spyOn(process, "removeListener");
-		const intervalSpy = vi.spyOn(globalThis, "setInterval");
-		const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
-		const { ctx, ui, showError, showStatus } = createCtx();
+		await settle();
 
-		const controller = new InputController(ctx);
-		// Critical contract: the failure must not bubble up to the caller —
-		// otherwise the TUI's stdin reader (which invoked us) crashes the
-		// whole process via `[Uncaught Exception]`.
-		expect(() => controller.handleCtrlZ()).not.toThrow();
-
-		// The exact listener we registered for SIGCONT is the one we
-		// remove; otherwise a leaked handler would fire on the next
-		// unrelated continue and re-`start()` an already-running TUI.
-		sigcontListener = onceSpy.mock.calls.find(([sig]) => sig === "SIGCONT")?.[1];
-		expect(sigcontListener).toBeDefined();
-		expect(removeSpy).toHaveBeenCalledWith("SIGCONT", sigcontListener);
-		expect(intervalSpy).toHaveBeenCalledTimes(1);
-		expect(clearIntervalSpy).toHaveBeenCalledWith(intervalSpy.mock.results[0]?.value);
-
-		expect(killSpy).toHaveBeenCalledTimes(1);
-		expect(ui.stop).toHaveBeenCalledTimes(1);
-		expect(ui.start).toHaveBeenCalledTimes(1);
-		expect(ui.requestRender).toHaveBeenCalledWith(true);
-		expect(showError).toHaveBeenCalledTimes(1);
-		expect(showError.mock.calls[0]?.[0]).toMatch(/Failed to suspend/);
-		expect(showStatus).not.toHaveBeenCalled();
+		// The exact listener registered for SIGCONT is removed; a leaked one would fire on the next continue.
+		const listener = t.sigcont();
+		expect(listener).toBeDefined();
+		expect(removeSpy).toHaveBeenCalledWith("SIGCONT", listener);
+		expect(t.clearIntervalSpy).toHaveBeenCalledWith(t.setIntervalSpy.mock.results[0]?.value);
+		expect(t.terminal).toEqual(["stop", "start"]);
+		expect(t.ctx.showError.mock.calls).toEqual([[expect.stringMatching(/Failed to suspend/)]]);
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 	});
 });

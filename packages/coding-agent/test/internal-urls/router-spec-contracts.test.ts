@@ -36,60 +36,33 @@ afterEach(() => {
 describe("InternalUrlRouter.register invariants", () => {
 	const locate = async (): Promise<string | null> => "/tmp/fixture";
 
-	it("refuses a write() hook without spec.write", () => {
-		const handler = fixture({ backing: "virtual", selectors: "lines", immutable: false }, { write: async () => {} });
-		expect(() => InternalUrlRouter.instance().register(handler)).toThrow(
-			"fixture:// handler has write() but spec.write.via is absent",
-		);
-	});
+	const fileSpec = { backing: "file", selectors: "lines", immutable: false, write: fileWrite } as const;
+	const virtualSpec = { backing: "virtual", selectors: "lines", immutable: false } as const;
+	const write = async () => {};
 
-	it("refuses a write() hook when tools own the writes", () => {
-		const handler = fixture(
-			{ backing: "file", selectors: "lines", immutable: false, write: fileWrite },
-			{ locate, write: async () => {} },
-		);
-		expect(() => InternalUrlRouter.instance().register(handler)).toThrow(
-			'fixture:// handler has write() but spec.write.via is "file"',
-		);
-	});
-
-	it("refuses spec.write.via handler without a write() hook", () => {
-		const handler = fixture({
-			backing: "virtual",
-			selectors: "lines",
-			immutable: false,
-			write: { ...fileWrite, via: "handler" },
-		});
-		expect(() => InternalUrlRouter.instance().register(handler)).toThrow(
-			'fixture:// spec.write.via is "handler" but the handler lacks write()',
-		);
-	});
-
-	it("refuses file writes without a file backing, a locate() hook, or with an immutable spec", () => {
+	it.each([
+		[fixture(virtualSpec, { write }), "fixture:// handler has write() but spec.write.via is absent"],
+		[fixture(fileSpec, { locate, write }), 'fixture:// handler has write() but spec.write.via is "file"'],
+		[
+			fixture({ ...virtualSpec, write: { ...fileWrite, via: "handler" } }),
+			'spec.write.via is "handler" but the handler lacks write()',
+		],
+		[fixture({ ...virtualSpec, write: fileWrite }, { locate }), 'requires backing "file", not "virtual"'],
+		[fixture(fileSpec), "requires a locate() hook"],
+		[fixture({ ...fileSpec, immutable: true }, { locate }), "contradicts spec.immutable"],
+		[
+			fixture({ ...fileSpec, write: { ...fileWrite, scope: "sandbox" } }, { locate }),
+			"requires spec.linkable and a locateSync()",
+		],
+	] as const)("rejects an inconsistent scheme declaration (%#)", (handler, diagnostic) => {
 		const router = InternalUrlRouter.instance();
-		const virtualBacked = fixture(
-			{ backing: "virtual", selectors: "lines", immutable: false, write: fileWrite },
-			{ locate },
-		);
-		const unlocatable = fixture({ backing: "file", selectors: "lines", immutable: false, write: fileWrite });
-		const immutable = fixture({ backing: "file", selectors: "lines", immutable: true, write: fileWrite }, { locate });
-		expect(() => router.register(virtualBacked)).toThrow('requires backing "file", not "virtual"');
-		expect(() => router.register(unlocatable)).toThrow("requires a locate() hook");
-		expect(() => router.register(immutable)).toThrow("contradicts spec.immutable");
+		expect(() => router.register(handler)).toThrow(diagnostic);
 		expect(router.canHandle("fixture://x")).toBe(false);
-	});
-
-	it("refuses a sandbox scope sandboxRoots could not locate", () => {
-		const handler = fixture(
-			{ backing: "file", selectors: "lines", immutable: false, write: { ...fileWrite, scope: "sandbox" } },
-			{ locate },
-		);
-		expect(() => InternalUrlRouter.instance().register(handler)).toThrow("requires spec.linkable and a locateSync()");
 	});
 
 	it("registers a mutable file-backed scheme whose tools own the writes", () => {
 		const router = InternalUrlRouter.instance();
-		router.register(fixture({ backing: "file", selectors: "lines", immutable: false, write: fileWrite }, { locate }));
+		router.register(fixture(fileSpec, { locate }));
 		expect(router.canHandle("fixture://x")).toBe(true);
 		expect(router.fileWritable("fixture://x")).toBe(true);
 		expect(router.isBuiltin("fixture")).toBe(false);

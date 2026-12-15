@@ -1,34 +1,47 @@
 /**
- * The bash tool's persistent shell: state set by one call (variables,
- * functions, options) is visible to the next call through the default
- * auto-background path, including after a call moved to the background and
- * after a call that exited non-zero. That `exit` and errexit keep the native
- * session is pinned in `crates/shell` (`exit_and_errexit_keep_session_state`):
- * pull-request CI runs these tests against main's native addon.
+ * The bash tool's persistent shell: state set by one call is visible to the next through the default
+ * auto-background path, including after backgrounded and non-zero calls (native side pinned in
+ * `crates/shell` `exit_and_errexit_keep_session_state`).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 
+let tmp: TempDir;
 let cwd: string;
 let manager: AsyncJobManager;
 
-beforeEach(async () => {
-	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-session-state-"));
+beforeEach(() => {
+	tmp = TempDir.createSync("omp-bash-session-state-");
+	cwd = tmp.path();
 	manager = new AsyncJobManager({});
 });
 
 afterEach(async () => {
 	await manager.dispose();
 	releaseShellSessions(cwd);
-	await fs.rm(cwd, { recursive: true, force: true });
+	await tmp.remove();
 });
+
+const posixIt = it.skipIf(process.platform === "win32");
+
+/**
+ * A command that holds the session shell until {@link release} is called, so the overlap does not depend on how
+ * long the calls in between take.
+ */
+function heldCommand(prefix = ""): { command: string; release: () => Promise<void> } {
+	const gate = `${cwd}/release-held-call`;
+	return {
+		command: `${prefix}while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		release: async () => {
+			await Bun.write(gate, "");
+		},
+	};
+}
 
 function bashTool(settings: Record<string, unknown> = {}, overrides: Partial<ToolSession> = {}): BashTool {
 	const session: ToolSession = {
@@ -44,66 +57,52 @@ function bashTool(settings: Record<string, unknown> = {}, overrides: Partial<Too
 	return new BashTool(session);
 }
 
-async function run(tool: BashTool, command: string) {
-	const result = await tool.execute("bash-session-state", { command });
+async function run(tool: BashTool, command: string, timeout?: number) {
+	const result = await tool.execute("bash-session-state", { command, timeout });
 	const text = result.content.find(block => block.type === "text")?.text ?? "";
-	return { text, async: result.details?.async };
+	return { text, async: result.details?.async, jobs: result.details?.backgroundJobs };
 }
 
-it.each([
-	{ managed: false, settings: { "bash.autoBackground.enabled": false } },
-	{ managed: true, settings: { "bash.autoBackground.enabled": true } },
-])("does not stream or return a run trace when visualization is disabled (managed: $managed)", async ({ settings }) => {
-	const tool = bashTool({ ...settings, "display.shellVisualization": false });
-	let frames = 0;
-	let tracedFrames = 0;
-	const result = await tool.execute("trace-disabled", { command: "printf 'plain output\\n'" }, undefined, update => {
-		frames++;
-		if (update.details?.trace) tracedFrames++;
-	});
-	expect(frames).toBeGreaterThan(0);
-	expect(tracedFrames).toBe(0);
-	expect(result.details?.trace).toBeUndefined();
-	expect(result.content.find(block => block.type === "text")?.text).toContain("plain output");
-});
-
-it.skipIf(process.platform === "win32")("keeps a variable set by one call for the next call", async () => {
-	const tool = bashTool();
-	await run(tool, "PI_STATE_VAR=kept");
-	expect((await run(tool, 'printf "%s" "$PI_STATE_VAR"')).text).toBe("kept");
-});
-
-it.skipIf(process.platform === "win32")("keeps a function defined by one call callable in the next call", async () => {
-	const tool = bashTool();
-	await run(tool, "pi_state_fn() { printf 'called %s' \"$1\"; }");
-	expect((await run(tool, "pi_state_fn twice")).text).toBe("called twice");
-});
-
-it.skipIf(process.platform === "win32")(
-	"keeps state set by a call that moved to the background once it finishes",
-	async () => {
-		const tool = bashTool({ "bash.autoBackground.thresholdMs": 100 });
-		const started = await run(tool, "PI_STATE_VAR=from-bg; pi_bg_fn() { printf fn; }; sleep 1");
-		expect(started.async?.state).toBe("running");
-		await manager.waitForAll();
-		expect((await run(tool, 'printf "%s:" "$PI_STATE_VAR"; pi_bg_fn')).text).toBe("from-bg:fn");
+it.each([false, true])(
+	"does not stream or return a run trace when visualization is disabled (managed: %s)",
+	async managed => {
+		const tool = bashTool(
+			{ "display.shellVisualization": false },
+			{ asyncJobManager: managed ? manager : undefined },
+		);
+		const traces: unknown[] = [];
+		const result = await tool.execute("trace-disabled", { command: "printf 'plain output\\n'" }, undefined, update =>
+			traces.push(update.details?.trace),
+		);
+		expect(traces.length).toBeGreaterThan(0);
+		expect(traces.filter(Boolean)).toEqual([]);
+		expect(result.details?.trace).toBeUndefined();
+		expect(result.content.find(block => block.type === "text")?.text).toContain("plain output");
 	},
-	10_000,
 );
 
-it.skipIf(process.platform === "win32")("keeps state and options after a call that exits non-zero", async () => {
+posixIt("keeps variables and functions set by one call for the next call", async () => {
+	const tool = bashTool();
+	await run(tool, "PI_STATE_VAR=kept; pi_state_fn() { printf 'called %s' \"$1\"; }");
+	expect((await run(tool, 'printf "%s " "$PI_STATE_VAR"; pi_state_fn twice')).text).toBe("kept called twice");
+});
+
+posixIt("keeps state and options after a call that exits non-zero", async () => {
 	const tool = bashTool();
 	await run(tool, "set -uo pipefail; PI_STATE_VAR=kept");
-	expect((await run(tool, "false")).text).toContain("Command exited with code 1");
+	expect((await run(tool, "false")).text).toContain("[exit code 1]");
 	expect((await run(tool, 'printf "%s %s" "$PI_STATE_VAR" "$-"')).text).toMatch(/^kept \S*u\S*$/);
 });
 
-it.skipIf(process.platform === "win32")(
+posixIt(
 	"carries what calls overlapping a backgrounded one set back into the session shell",
 	async () => {
-		const tool = bashTool({ "bash.autoBackground.thresholdMs": 100 });
+		// Only the held call backgrounds after a short wait; the rest run under the default threshold, far
+		// beyond the test's own budget, so load never backgrounds them.
+		const tool = bashTool();
 		await run(tool, "PI_STATE_VAR=kept; PI_BOTH_VAR=before");
-		expect((await run(tool, "PI_BOTH_VAR=owner; sleep 2")).async?.state).toBe("running");
+		const held = heldCommand("PI_BOTH_VAR=owner; ");
+		expect((await run(tool, held.command, 1.25)).async?.state).toBe("running");
 
 		const overlapping = await run(
 			tool,
@@ -113,8 +112,9 @@ it.skipIf(process.platform === "win32")(
 		// The next overlapping call sees it before the backgrounded one ends.
 		expect((await run(tool, 'printf "%s:" "$PI_STATE_VAR"; pi_fork_fn')).text).toBe("carried:fn");
 
+		await held.release();
 		await manager.waitForAll();
-		// The backgrounded call ended last, so it keeps the name both set.
+		// The backgrounded call ended last, so its own state lands and it keeps the name both set.
 		expect((await run(tool, 'printf "%s %s:" "$PI_STATE_VAR" "$PI_BOTH_VAR"; pi_fork_fn')).text).toBe(
 			"carried owner:fn",
 		);
@@ -122,46 +122,40 @@ it.skipIf(process.platform === "win32")(
 	10_000,
 );
 
-it.skipIf(process.platform === "win32")(
-	"keeps background jobs an overlapping call starts alive and says they stay in its copy",
+posixIt(
+	"keeps an overlapping call’s background job alive and independently addressable",
 	async () => {
-		const tool = bashTool({ "bash.autoBackground.thresholdMs": 100 });
-		expect((await run(tool, "sleep 2")).async?.state).toBe("running");
+		const held = heldCommand();
+		expect((await run(bashTool(), held.command, 1.25)).async?.state).toBe("running");
 
-		const overlapping = await run(tool, "/bin/sleep 30 & printf %s $!");
-		expect(overlapping.text).toContain("Background jobs started here run in a copy of the busy session shell");
+		const overlapping = await run(bashTool(), "/bin/sleep 30 & printf %s $!");
+		const job = overlapping.jobs?.[0];
+		if (!job) throw new Error("expected a job from the fork");
+		expect(overlapping.text).toContain(`proc://${job.id}`);
 		const pid = Number.parseInt(overlapping.text, 10);
 		try {
 			Bun.gc(true);
 			expect(() => process.kill(pid, 0)).not.toThrow();
 		} finally {
-			process.kill(pid, "SIGKILL");
+			manager.cancel(job.id);
+			await held.release();
 		}
 		await manager.waitForAll();
 	},
 	10_000,
 );
 
-it.skipIf(process.platform === "win32")(
+posixIt(
 	"runs a call in the shell of the session it started in when the session changes first",
 	async () => {
 		const [first, second] = [`${cwd}:first`, `${cwd}:second`];
 		let sessionId = first;
-		const heldAllocation = Promise.withResolvers<{ id?: string; path?: string }>();
-		let allocations = 0;
-		const tool = bashTool(
-			{ "bash.autoBackground.thresholdMs": 100 },
-			{
-				getSessionId: () => sessionId,
-				// Holds the first call before its shell starts, so the session changes underneath it.
-				allocateOutputArtifact: async () => (allocations++ === 0 ? heldAllocation.promise : {}),
-			},
-		);
+		const tool = bashTool({}, { getSessionId: () => sessionId });
 		try {
-			expect((await run(tool, "PI_STATE_VAR=from-first")).async?.state).toBe("running");
+			const pending = run(tool, "PI_STATE_VAR=from-first");
+			// The session changes after the call started but before its shell runs.
 			sessionId = second;
-			heldAllocation.resolve({});
-			await manager.waitForAll();
+			await pending;
 
 			expect((await run(tool, 'printf "[%s]" "$PI_STATE_VAR"')).text).toBe("[]");
 			// The left session's shell was dropped when that call finished.
