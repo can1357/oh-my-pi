@@ -2085,9 +2085,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxSetValue {
 				reference: nodes[0].ref_.clone(),
 				value:     value.to_string(),
@@ -2567,9 +2568,10 @@ public static class Fixture {
 			let query = AxQuery { title: Some(name.to_string()), ..AxQuery::default() };
 			let request =
 				Request::AxQuery { target: target.clone(), query, reply: flume::unbounded().0 };
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxPerform {
 				reference: nodes[0].ref_.clone(),
 				action:    "press".to_string(),

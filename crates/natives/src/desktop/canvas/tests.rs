@@ -216,6 +216,96 @@ fn hollow_shapes_hit_only_ink_and_marker_taps_render() {
 }
 
 #[test]
+fn add_many_keeps_stacking_order_and_does_not_apply_a_partial_batch() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	let mark =
+		|color: [u8; 4]| json!({"kind":"fill","x":1,"y":1,"width":4,"height":6,"color":color});
+	let red = mark([255, 0, 0, 255]);
+	let blue = mark([0, 0, 255, 255]);
+	let batch = f
+		.apply(json!({"op":"addMany","canvas":canvas,"marks":[&red,&blue]}))
+		.unwrap();
+	assert_eq!(batch.ids, batch.canvases[0].mark_ids);
+	let before = f.rgba(canvas, false);
+	assert_eq!(before.get_pixel(2, 2).0, [0, 0, 255, 255]);
+	let bad = json!({"kind":"circle","center":[0,0],"radius":-1});
+	assert!(
+		f.apply(json!({"op":"addMany","canvas":canvas,"marks":[&red,bad]}))
+			.is_err()
+	);
+	let too_many = vec![&red; MAX_MARKS - 1];
+	assert!(
+		f.apply(json!({"op":"addMany","canvas":canvas,"marks":too_many}))
+			.is_err()
+	);
+	assert_eq!(f.rgba(canvas, false), before);
+	let remaining = vec![&blue; MAX_MARKS - 2];
+	let filled = f
+		.apply(json!({"op":"addMany","canvas":canvas,"marks":remaining}))
+		.unwrap();
+	assert_eq!(filled.canvases[0].mark_ids.len(), MAX_MARKS);
+	assert!(
+		f.apply(json!({"op":"add","canvas":canvas,"mark":red}))
+			.is_err()
+	);
+}
+
+#[test]
+fn the_point_budget_admits_a_canvas_up_to_its_exact_limit() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	let points: Vec<_> = (0..2048).map(|i| [i as f32 / 128., 8.]).collect();
+	let long = json!({"kind":"polyline","points":points,"strokeWidth":1});
+	let full = f
+		.apply(json!({"op":"addMany","canvas":canvas,"marks":vec![&long; MAX_POINTS / 2048]}))
+		.unwrap();
+	let line = json!({"op":"add","canvas":canvas,"mark":{"kind":"line","points":[[0,0],[4,4]]}});
+	assert!(f.apply(line.clone()).is_err());
+	assert_eq!(f.apply(json!({"op":"list"})).unwrap().canvases[0].mark_ids, full.ids);
+	f.apply(json!({"op":"erase","canvas":canvas,"ids":[full.ids[0]]}))
+		.unwrap();
+	f.apply(line).unwrap();
+}
+
+#[test]
+fn stroke_width_zero_leaves_a_closed_shape_filled_without_an_outline() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	for mark in [
+		json!({"kind":"circle","center":[8,8],"radius":6,"color":[255,0,0,255],"fillColor":[0,0,255,255],"strokeWidth":0}),
+		json!({"kind":"rect","x":2,"y":2,"width":12,"height":12,"color":[255,0,0,255],"fillColor":[0,0,255,128],"strokeWidth":0}),
+	] {
+		f.apply(json!({"op":"add","canvas":canvas,"mark":mark}))
+			.unwrap();
+	}
+	let image = f.rgba(canvas, false);
+	assert_eq!(image.get_pixel(8, 8).0[..3], [0, 0, 255]);
+	assert!(image.pixels().all(|p| p.0[0] == 0), "no outline ink");
+	for mark in [
+		json!({"kind":"circle","center":[8,8],"radius":6,"strokeWidth":0}),
+		json!({"kind":"line","points":[[0,0],[4,4]],"strokeWidth":0}),
+	] {
+		assert!(
+			f.apply(json!({"op":"add","canvas":canvas,"mark":mark}))
+				.is_err()
+		);
+	}
+}
+
+#[test]
+fn a_long_polyline_renders_with_its_endpoint_intact() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	let points: Vec<_> = (0..585).map(|i| [2. + 12. * i as f32 / 584., 7.]).collect();
+	f.apply(json!({"op":"add","canvas":canvas,"mark":{
+		"kind":"polyline","points":points,"color":[255,0,0,255],"strokeWidth":2
+	}}))
+	.unwrap();
+	assert_eq!(f.rgba(canvas, false).get_pixel(13, 7).0, [255, 0, 0, 255]);
+}
+
+#[test]
 fn invalid_or_oversized_geometry_cannot_replace_pending_mark() {
 	let mut f = Fixture::new();
 	let id = f.create();
@@ -225,7 +315,7 @@ fn invalid_or_oversized_geometry_cannot_replace_pending_mark() {
 	for mark in [
 		json!({"kind":"arc","center":[2,3],"radius":2,"start":0,"sweep":361}),
 		json!({"kind":"fill","x":0,"y":0,"width":-1,"height":3}),
-		json!({"kind":"polyline","points":vec![[0,0];513]}),
+		json!({"kind":"polyline","points":vec![[0,0];2049]}),
 		json!({"kind":"circle","center":[32768,0],"radius":2}),
 	] {
 		assert!(
@@ -239,4 +329,40 @@ fn invalid_or_oversized_geometry_cannot_replace_pending_mark() {
 			.apply(&f.target, "generation-2", (8000, 8000), &Command(Operation::Create))
 			.is_err()
 	);
+}
+
+#[test]
+fn canvas_errors_name_the_recovery_and_tell_bad_marks_from_stale_scenes() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	let bad = json!({"kind":"circle","center":[0,0],"radius":-1});
+	let error = f
+		.apply(json!({"op":"add","canvas":canvas,"mark":&bad}))
+		.err()
+		.expect("invalid mark");
+	assert_eq!(error.code, ErrorCode::InvalidCoordinateFrame);
+	assert!(
+		error
+			.message
+			.starts_with("invalid mark (the canvas is unchanged): "),
+		"{}",
+		error.message
+	);
+	let error = f
+		.apply(json!({"op":"addMany","canvas":canvas,"marks":[&bad]}))
+		.err()
+		.expect("invalid mark");
+	assert!(error.message.starts_with("invalid marks[0] "), "{}", error.message);
+	f.apply(json!({"op":"drop","canvas":canvas})).unwrap();
+	for error in [
+		f.apply(json!({"op":"clear","canvas":canvas}))
+			.err()
+			.expect("dropped canvas"),
+		f.store
+			.render_rgba(&f.target, "generation-2", f.size, canvas, false)
+			.unwrap_err(),
+	] {
+		assert_eq!(error.code, ErrorCode::StaleRef);
+		assert!(error.message.contains("`win.canvases(id)`"), "{}", error.message);
+	}
 }

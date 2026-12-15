@@ -581,7 +581,6 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -1625,6 +1624,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) return;
 		}
@@ -1647,6 +1648,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Confirm destination shell compatibility",
 				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) {
 				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
@@ -1868,6 +1871,8 @@ export class CommandController {
 				const confirmed = await this.ctx.showHookConfirm(
 					"Create directory?",
 					`"${path.basename(resolvedPath)}" does not exist. Create it?`,
+					undefined,
+					{ kind: "user" },
 				);
 				if (!confirmed) return false;
 				try {
@@ -2372,7 +2377,8 @@ export class CommandController {
 		}
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
-		this.ctx.showStatus(formatShakeSummary(result, label));
+		// The shake's token divider confirms it; the counts are text-terminal detail.
+		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
 	}
 
 	async executeCompaction(
@@ -2450,17 +2456,15 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				const hasDivider = method !== "shake" && method !== "spotlight";
-				if (hasDivider) {
+				// Shakes edit only the model context and append their own divider; the transcript stays.
+				if (method !== "shake" && method !== "spotlight") {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(
-					compactionLabel(method, "done", currentTheme().symbols),
-					hasDivider ? feedback.state : undefined,
-				);
+				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {

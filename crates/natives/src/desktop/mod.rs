@@ -11,6 +11,7 @@ mod feed;
 mod frame;
 mod front_app;
 mod gesture;
+mod input_settle;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -204,6 +205,7 @@ enum Response {
 		focus_return: Option<DesktopFocusReturn>,
 	},
 	Nodes(Vec<AxNode>),
+	Found(AxFindResult),
 	Node(Option<AxNode>),
 	Attributes(Vec<(String, String)>),
 	TextSelection(AxTextSelection),
@@ -267,7 +269,7 @@ enum Request {
 		observation_id: String,
 		canvas:         u32,
 		preview:        bool,
-		duration:       Option<Duration>,
+		duration:       Duration,
 		reply:          Reply,
 	},
 	DismissCanvas {
@@ -978,6 +980,13 @@ struct Worker {
 	/// getter can answer while an operation holds the worker.
 	capabilities:  Arc<Mutex<Option<DesktopCapabilities>>>,
 	display_awake: Arc<DisplayAwake>,
+	/// Input that may have gone out since its window was last read, which
+	/// that read first waits for to settle ([`input_settle`]).
+	sent:          input_settle::SentInputs,
+	/// Set by an input arm of [`Self::process`] once its arguments passed,
+	/// right before its backend may send; [`Self::execute`] then notes the
+	/// input in `sent` unless the call refused before sending.
+	sending:       bool,
 	/// The user's own input into the apps this session reads and acts on.
 	#[cfg(target_os = "macos")]
 	listener:      control::intervention::Listener,
@@ -1012,6 +1021,8 @@ impl Worker {
 			frames: HashMap::new(),
 			capabilities,
 			display_awake,
+			sent: input_settle::SentInputs::default(),
+			sending: false,
 			#[cfg(target_os = "macos")]
 			listener: control::intervention::Listener::default(),
 			#[cfg(target_os = "macos")]
@@ -1287,7 +1298,7 @@ impl Worker {
 			};
 			if expected.is_some_and(|reviewed| !reviewed.matches(before.as_ref())) {
 				return Err(DesktopError::window_unavailable(
-					"approved window no longer matches its owner or title",
+					"approved window no longer matches its owner",
 				));
 			}
 			let state_before = self.backend()?.screen_state(selector.as_ref());
@@ -1658,6 +1669,7 @@ impl Worker {
 			.filter(|reference| awaits_input || self.registry.has_row(reference))
 			.map(|_| macos::pin_entry_front());
 		self.row_read = None;
+		self.settle_before_read(request, token);
 		if let Some(reference) = request.reference() {
 			self.follow_row(reference);
 		}
@@ -1721,12 +1733,14 @@ impl Worker {
 		// A read cancelled while it ran is discarded, a menu read included.
 		// Input's result stands, since it may have gone out: a cancel arriving
 		// after it stops the next call instead.
+		self.sending = false;
 		let result = self.process(request, token).and_then(|response| {
 			if !request.is_mutation() || matches!(request, Request::MenuItems { .. }) {
 				token.check()?;
 			}
 			Ok(response)
 		});
+		let sent = std::mem::take(&mut self.sending) && input_settle::may_have_sent(&result);
 		if result.is_err()
 			&& let Some(target) = request.frame_target()
 		{
@@ -1752,6 +1766,9 @@ impl Worker {
 		#[cfg(not(any(target_os = "macos", test)))]
 		let relabelled = false;
 		drop(lease);
+		if sent {
+			self.note_sent(request);
+		}
 		let result = match (result, request.reference()) {
 			(Err(error), Some(reference)) => Err(self.name_match(reference, error, relabelled, token)),
 			(result, _) => result,
@@ -1759,6 +1776,98 @@ impl Worker {
 		// The follow's read of the window serves only this request.
 		self.row_read = None;
 		result
+	}
+
+	/// Before a read of a window, element or the desktop, waits once for
+	/// input this session sent there to settle ([`input_settle`]), so no
+	/// pixels or accessibility are read before it. Best effort: a cancel ends
+	/// the wait, and the read goes on however the wait ended.
+	fn settle_before_read(&mut self, request: &Request, token: &OperationToken) {
+		if self.sent.is_empty() {
+			return;
+		}
+		let (target, reference) = match request {
+			Request::Capture { target, .. }
+			| Request::Observe { target, .. }
+			| Request::ScopedCapture { target, .. }
+			| Request::CaptureRegion { target, .. }
+			| Request::AxSnapshot { target, .. }
+			| Request::AxQuery { target, .. }
+			| Request::AxDelta { target, .. }
+			| Request::AxElementAt { target, .. } => (target.clone(), None),
+			Request::AxFocused { .. } => (Target::Desktop, None),
+			Request::AxNode { reference, .. }
+			| Request::AxAttributes { reference, .. }
+			| Request::AxChildren { reference, .. }
+			| Request::AxParent { reference, .. } => match self.registry.target(reference) {
+				Ok(key) => (Target::parse(&key), Some(reference.as_str())),
+				Err(_) => return,
+			},
+			// Input, and reads that show no app's own UI (listings, menus, feeds,
+			// canvases), wait for nothing.
+			_ => return,
+		};
+		let (window, app) = self.input_scope(&target, reference);
+		let Some(settle) = self.sent.take_for(window.as_deref(), app) else {
+			return;
+		};
+		if let Ok(backend) = self.backend.as_mut() {
+			backend.settle_input(&settle, token);
+		}
+	}
+
+	/// Notes that `request`'s input may have gone out, so the next read of
+	/// its window or app first waits for it to settle.
+	fn note_sent(&mut self, request: &Request) {
+		let target = match (request, request.target(), request.reference()) {
+			(Request::RaiseWindow { id, .. }, ..) => Target::Window(id.clone()),
+			(_, Some(target), _) => target.clone(),
+			(_, None, Some(reference)) => self
+				.registry
+				.target(reference)
+				.map_or(Target::Desktop, |key| Target::parse(&key)),
+			(_, None, None) => Target::Desktop,
+		};
+		let (window, app) = self.input_scope(&target, request.reference());
+		self.sent.note(window, app, Instant::now());
+	}
+
+	/// The window and process that input to `target` goes to, or that a read
+	/// of it shows: element `reference`'s own process, else the window's.
+	/// Only macOS names the process; desktop and display targets name no
+	/// window.
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "only macOS names the process"
+		)
+	)]
+	fn input_scope(
+		&mut self,
+		target: &Target,
+		reference: Option<&str>,
+	) -> (Option<String>, Option<u32>) {
+		let window = match target {
+			Target::Window(id) => Some(id.clone()),
+			Target::Desktop | Target::Display(_) => None,
+		};
+		#[cfg(target_os = "macos")]
+		let app = reference
+			.and_then(|reference| self.element_app(reference).ok().flatten())
+			.map(|(app, _)| app)
+			.or_else(|| {
+				let id = window.as_deref()?;
+				self.backend.as_mut().ok()?.window_app(id)
+			})
+			.and_then(|pid| u32::try_from(pid).ok());
+		#[cfg(not(target_os = "macos"))]
+		let app = {
+			let _ = reference;
+			None
+		};
+		(window, app)
 	}
 
 	/// Points `reference` at its element's place in the one rebuilt copy of
@@ -2078,12 +2187,14 @@ impl Worker {
 			Request::Viewer { op, .. } => self.viewer_dispatch(op, token),
 			Request::Gesture { target, observation, step, .. } => {
 				self.deny_viewer_target(target)?;
+				self.sending = true;
 				self
 					.gesture(target, observation, step, token)
 					.map(Response::Gesture)
 			},
 			Request::Paste { target, observation, reference, format, content, .. } => {
 				self.deny_viewer_target(target)?;
+				self.sending = true;
 				self
 					.paste(target, observation, reference, format, content, token)
 					.map(Response::Paste)
@@ -2111,6 +2222,7 @@ impl Worker {
 			},
 			Request::MenuSelect { target, path, .. } => {
 				let window = self.explicit_window(target)?;
+				self.sending = true;
 				self.backend()?.menu_select(&window, path, token)?;
 				Ok(Response::Unit)
 			},
@@ -2126,6 +2238,7 @@ impl Worker {
 			},
 			Request::HoldKeys { target, keys, duration, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				self
 					.backend()?
 					.hold_keys(target, keys, *duration, takeover.mode(), token)?;
@@ -2148,6 +2261,7 @@ impl Worker {
 				self.cursor.lead((x, y), token);
 				let _pressed = self.cursor.press();
 				let mode = takeover.mode();
+				self.sending = true;
 				let backend = self.backend()?;
 				refuse_menu_press(backend.as_mut(), *refuse_menu, mode, target, &event)?;
 				backend.pointer(target, event, &frame, mode, token)?;
@@ -2252,6 +2366,7 @@ impl Worker {
 				let (x, y, frame) = self.map_point(target, *x, *y)?;
 				self.cursor.lead((x, y), token);
 				self.cursor.click(options.count);
+				self.sending = true;
 				options.click(
 					self.backend()?.as_mut(),
 					target,
@@ -2270,6 +2385,7 @@ impl Worker {
 			Request::MoveMouse { target, x, y, takeover, .. } => {
 				let (x, y, frame) = self.map_point(target, *x, *y)?;
 				self.cursor.lead((x, y), token);
+				self.sending = true;
 				self.backend()?.pointer(
 					target,
 					PointerEvent::Move { x, y },
@@ -2300,6 +2416,7 @@ impl Worker {
 					keys:      options.keys.clone(),
 				};
 				let mode = options.mode();
+				self.sending = true;
 				let backend = self.backend()?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
@@ -2322,6 +2439,7 @@ impl Worker {
 				}
 				let (x, y, frame) = self.map_point(target, *x, *y)?;
 				self.cursor.lead((x, y), token);
+				self.sending = true;
 				self.backend()?.pointer(
 					target,
 					PointerEvent::Scroll { x, y, dx: *dx, dy: *dy },
@@ -2333,6 +2451,7 @@ impl Worker {
 			},
 			Request::TypeText { target, text, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				control::take_text_unconfirmed();
 				self
 					.backend()?
@@ -2341,12 +2460,14 @@ impl Worker {
 			},
 			Request::KeyChord { target, keys, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				self
 					.backend()?
 					.key_chord(target, keys, takeover.mode(), token)?;
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::RaiseWindow { id, .. } => {
+				self.sending = true;
 				self.backend()?.raise_window(id, token)?;
 				Ok(Response::Unit)
 			},
@@ -2361,7 +2482,7 @@ impl Worker {
 					.map_err(|error| error.clone())?
 					.ax()
 					.ok_or_else(DesktopError::ax_unsupported)?;
-				Ok(Response::Nodes(ax::query(ax, registry, &window, query)?))
+				Ok(Response::Found(ax::query(ax, registry, &window, query)?))
 			},
 			Request::AxElementAt { target, x, y, .. } => {
 				let (backend, registry) = (&mut self.backend, &mut self.registry);
@@ -2444,6 +2565,7 @@ impl Worker {
 			},
 			Request::AxPerform { reference, action, menu, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				let performed = match menu {
 					Some(path) => self.ax()?.perform_menu(&h, action, path),
 					None if action.eq_ignore_ascii_case("press") => ax::ax_press(self.ax()?, &h),
@@ -2458,21 +2580,25 @@ impl Worker {
 			},
 			Request::AxSetValue { reference, value, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				self.ax()?.set_value(&h, value)?;
 				Ok(Response::Unit)
 			},
 			Request::AxSelectText { reference, request, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				Ok(Response::TextSelection(self.ax()?.select_text(&h, request)?))
 			},
 			Request::AxFocus { reference, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				self.ax()?.focus(&h)?;
 				Ok(Response::Unit)
 			},
 			Request::AxClick { reference, options, .. } => {
 				let h = self.registry.resolve(reference)?;
 				let click = options.click_options();
+				self.sending = true;
 				// The backend reads the bounds, after the front app on macOS; the
 				// error names the ref here, where it is known. The agent cursor
 				// glides to the point it resolves before the press goes out.
@@ -2491,6 +2617,7 @@ impl Worker {
 			},
 			Request::AxInput { reference, input, takeover, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				let mode = takeover.mode();
 				control::take_text_unconfirmed();
 				match self.backend()?.element_input(&h, input, mode, token)? {
@@ -3368,12 +3495,22 @@ impl DesktopSession {
 		}))
 	}
 
+	/// Elements of `target` matching `query`, with whether the search read the
+	/// whole window (an empty result is proof of absence only when complete).
 	#[napi]
-	pub fn ax_query(&self, target: String, query: AxQuery) -> Result<task::Promise<Vec<AxNode>>> {
-		Ok(self.nodes("desktop.axQuery", move |reply| Request::AxQuery {
-			target: Target::parse(&target),
-			query,
-			reply,
+	pub fn ax_find(&self, target: String, query: AxQuery) -> Result<task::Promise<AxFindResult>> {
+		let c = Arc::clone(&self.core);
+		let token = c.cancellation.token();
+		Ok(task::blocking("desktop.axFind", (), move |_| {
+			match c.call(token, |reply| Request::AxQuery {
+				target: Target::parse(&target),
+				query,
+				reply,
+			})? {
+				Response::Found(v) => Ok(v),
+				_ => Err(DesktopError::internal("unexpected response")),
+			}
+			.map_err(Into::into)
 		}))
 	}
 
@@ -3794,6 +3931,11 @@ mod capture_tests {
 		covered:                bool,
 		/// What the backend fails to undo when the session closes.
 		close_error:            Option<DesktopError>,
+		/// Each wait for input to settle a read asked for, with the number of
+		/// captures taken before it.
+		settles:                Arc<Mutex<Vec<(input_settle::InputSettle, u8)>>>,
+		/// What a pointer call fails with once its input went out.
+		pointer_error:          Arc<Mutex<Option<DesktopError>>>,
 	}
 
 	impl FakeWaylandBackend {
@@ -3911,6 +4053,8 @@ mod capture_tests {
 				grow_on_capture: 0,
 				covered: false,
 				close_error: None,
+				settles: Arc::new(Mutex::new(Vec::new())),
+				pointer_error: Arc::new(Mutex::new(None)),
 			}
 		}
 	}
@@ -4277,7 +4421,7 @@ mod capture_tests {
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			Ok(())
+			self.pointer_error.lock().clone().map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -4426,6 +4570,13 @@ mod capture_tests {
 		fn ax(&mut self) -> Option<&mut dyn AxBackend> {
 			Some(self)
 		}
+
+		fn settle_input(&mut self, settle: &input_settle::InputSettle, _: &OperationToken) {
+			self
+				.settles
+				.lock()
+				.push((settle.clone(), *self.captures.lock()));
+		}
 	}
 
 	/// A worker that holds the ownership test lock for its test: input it is
@@ -4473,6 +4624,8 @@ mod capture_tests {
 			frames: HashMap::new(),
 			capabilities: Arc::default(),
 			display_awake: Arc::default(),
+			sent: input_settle::SentInputs::default(),
+			sending: false,
 			#[cfg(target_os = "macos")]
 			listener: control::intervention::Listener::simulated(),
 			#[cfg(target_os = "macos")]
@@ -6419,7 +6572,6 @@ mod capture_tests {
 		for (changed, read_roster) in [
 			(DesktopWindow { x: w.x + 1, ..w.clone() }, true),
 			(DesktopWindow { height: w.height + 1, ..w.clone() }, false),
-			(DesktopWindow { title: "other document".into(), ..w.clone() }, false),
 			(DesktopWindow { pid: Some(owner.pid + 1), ..w }, false),
 		] {
 			let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
@@ -6439,6 +6591,23 @@ mod capture_tests {
 			worker.backend = Ok(Box::new(FakeWaylandBackend::new()));
 			assert!(worker.canvas_dimensions(&target, id).is_err());
 		}
+	}
+
+	#[test]
+	fn a_retitled_window_keeps_its_canvas_basis() {
+		let backend = FakeWaylandBackend::new();
+		let w = backend.window.clone();
+		let owner = reviewed_owner(&w);
+		let target = Target::Window(w.id.clone());
+		let mut worker = unlocked_worker(backend);
+		let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
+		let retitled = DesktopWindow { title: "⠙ working".into(), ..w };
+		worker.backend =
+			Ok(Box::new(FakeWaylandBackend { window: retitled, ..FakeWaylandBackend::new() }));
+		worker.windows().unwrap();
+		assert!(worker.canvas_dimensions(&target, &basis.basis_id).is_ok());
+		// The pre-rename descriptor still names this window.
+		assert!(bind_canvas(&mut worker, &target, &owner).is_ok());
 	}
 
 	#[test]
@@ -6463,7 +6632,7 @@ mod capture_tests {
 		assert!(worker.require_observation(&target, &basis).is_err());
 		let listed = scene(&mut worker, &target, &basis, json!({"op":"list"})).unwrap();
 		assert_eq!(listed.canvases[0].id, local);
-		// An undelivered renewal must not retire the basis used by the caller.
+		// Re-querying the same coordinate space must not retire its scenes.
 		let (reply, rx) = flume::bounded(1);
 		drop(rx);
 		worker.dispatch(
@@ -6472,8 +6641,8 @@ mod capture_tests {
 		);
 		assert!(scene(&mut worker, &target, &basis, json!({"op":"clear","canvas":local})).is_ok());
 		let next = bind_canvas(&mut worker, &target, &owner).unwrap().basis_id;
-		assert!(scene(&mut worker, &target, &basis, json!({"op":"list"})).is_err());
-		assert!(scene(&mut worker, &target, &next, json!({"op":"clear","canvas":local})).is_err());
+		assert_eq!(next, basis);
+		assert!(scene(&mut worker, &target, &next, json!({"op":"clear","canvas":local})).is_ok());
 		let listed = scene(&mut worker, &target, &obs, json!({"op":"list"})).unwrap();
 		assert_eq!(listed.canvases[0].id, pixel);
 	}
@@ -6487,10 +6656,7 @@ mod capture_tests {
 		let target = Target::Window(w.id.clone());
 		let mut worker = worker_with(backend);
 		let token = CancellationSource::default().token();
-		let wrong = DesktopObservationOwner {
-			title: "different approved document".to_owned(),
-			..expected.clone()
-		};
+		let wrong = DesktopObservationOwner { pid: expected.pid + 1, ..expected.clone() };
 		let err = worker
 			.capture_reviewed(&target, &CaptureCaps::default(), &token, true, Some(&wrong))
 			.err()
@@ -7596,5 +7762,116 @@ mod capture_tests {
 			panic!("unknown window id should fail");
 		};
 		assert_eq!(err.code, ErrorCode::WindowNotFound);
+	}
+
+	fn click_at(target: Target) -> Request {
+		Request::Click {
+			target,
+			x: 1.0,
+			y: 1.0,
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		}
+	}
+
+	fn snapshot_of(target: Target) -> Request {
+		Request::AxSnapshot {
+			target,
+			options: AxSnapshotOptions::default(),
+			reply: flume::unbounded().0,
+		}
+	}
+
+	#[test]
+	fn the_read_after_a_burst_of_input_waits_once_before_it_captures() {
+		let backend = FakeWaylandBackend::new();
+		let settles = Arc::clone(&backend.settles);
+		let captures = Arc::clone(&backend.captures);
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.execute(&capture_request(target.clone()), &token)
+			.unwrap();
+		assert!(settles.lock().is_empty(), "a read after no input waits for nothing");
+		worker.execute(&click_at(target.clone()), &token).unwrap();
+		let latest = Instant::now();
+		worker.execute(&click_at(target.clone()), &token).unwrap();
+		// A read of another window leaves the wait to the clicked window's read.
+		let other = Target::Window("does-not-exist".to_string());
+		assert!(worker.execute(&capture_request(other), &token).is_err());
+		assert!(settles.lock().is_empty());
+		let observe = Request::Observe {
+			target:  target.clone(),
+			caps:    CaptureCaps::default(),
+			options: AxSnapshotOptions::default(),
+			reply:   flume::unbounded().0,
+		};
+		let captured = *captures.lock();
+		worker.execute(&observe, &token).unwrap();
+		assert!(*captures.lock() > captured);
+		{
+			let settles = settles.lock();
+			assert_eq!(settles.len(), 1, "both clicks cost the read one wait");
+			let (settle, captured_before) = &settles[0];
+			assert_eq!(*captured_before, captured, "the wait comes before the capture");
+			assert_eq!(settle.window.as_deref(), Some(WAYLAND_ID));
+			assert!(settle.sent >= latest, "the wait runs from the latest click");
+		}
+		worker.execute(&snapshot_of(target), &token).unwrap();
+		assert_eq!(settles.lock().len(), 1, "the next read goes on at once");
+	}
+
+	#[test]
+	fn only_input_that_may_have_gone_out_holds_the_next_read() {
+		let backend = FakeWaylandBackend::new();
+		let settles = Arc::clone(&backend.settles);
+		let pointer_error = Arc::clone(&backend.pointer_error);
+		let clicks = Arc::clone(&backend.clicks);
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		// No screenshot gives the coordinates a frame yet.
+		let refused = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(refused.code, ErrorCode::InvalidCoordinateFrame);
+		worker
+			.execute(&capture_request(target.clone()), &token)
+			.unwrap();
+		let scroll = Request::Scroll {
+			target:   target.clone(),
+			x:        1.0,
+			y:        1.0,
+			dx:       f64::NAN,
+			dy:       0.0,
+			takeover: Takeover::default(),
+			reply:    flume::unbounded().0,
+		};
+		assert!(worker.execute(&scroll, &token).is_err());
+		*pointer_error.lock() = Some(DesktopError::user_intervened(
+			"the user was using Obsidian (last input 0.2 s ago); nothing was sent; read again",
+		));
+		let refused = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(refused.code, ErrorCode::UserIntervened);
+		worker
+			.execute(&snapshot_of(target.clone()), &token)
+			.unwrap();
+		assert!(settles.lock().is_empty(), "refused input does not hold the read");
+		// A click whose outcome is unknown may have landed.
+		*pointer_error.lock() =
+			Some(DesktopError::ax_unconfirmed("the click may have landed; inspect before retrying"));
+		let uncertain = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(uncertain.code, ErrorCode::AxUnconfirmed);
+		assert_eq!(clicks.lock().len(), 2, "each failed click reached the backend once");
+		worker.execute(&snapshot_of(target), &token).unwrap();
+		assert_eq!(settles.lock().len(), 1);
 	}
 }

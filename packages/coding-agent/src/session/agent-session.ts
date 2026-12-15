@@ -2929,6 +2929,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// selection without a window where the new model is live but the handoff still owns the session.
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 				await this.#setModelWithProviderSessionReset(model);
+				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
@@ -5355,7 +5356,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Revoke before the first await: delayed end-of-turn maintenance must
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
-			event.type === "agent_end" ? revokeComputerControlForOwner(this.#eval.getKernelOwnerId()) : undefined;
+			event.type === "agent_end"
+				? revokeComputerControlForOwner(this.#eval.getKernelOwnerId(), { preserveCanvas: true })
+				: undefined;
 		// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
 		// synthetic continues and agent-sent messages (subagent budget steers) never do.
 		if (
@@ -7874,6 +7877,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
 	 */
 	async foldHead(): Promise<boolean> {
+		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
+		resetCapabilities();
 		if (!(await this.#tools.liveHeadDiffers())) return false;
 		await this.forceHeadFold();
 		return true;

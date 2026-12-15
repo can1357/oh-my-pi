@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { types } from "node:util";
 
 import type {
 	Application,
@@ -11,6 +12,7 @@ import type {
 	DesktopObservation as NativeObservation,
 	DesktopControlState,
 	HoldOptions as NativeHoldOptions,
+	AxFindResult,
 	AxNode,
 	AxQuery,
 	AxSelectTextOptions,
@@ -74,7 +76,7 @@ import {
 	screenStateNotice,
 	type ToolReply,
 } from "./protocol";
-import { describeWindowMiss, matchesWindowApp } from "./window-miss";
+import { describeWindowMiss, matchesRunningApp, matchesWindowApp } from "./window-miss";
 
 /** A native input call; resolves to its takeover focus report when it took over. */
 type InputCall = Promise<DesktopFocusReturn | null | void>;
@@ -146,7 +148,7 @@ export interface NativeDesktopSession extends NativeFeatureSurface, Partial<Pick
 	keyChord(target: string, keys: string[], opts?: PointerOptions | null): InputCall;
 	raiseWindow(windowId: string): Promise<void>;
 	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }>;
-	axQuery(target: string, query: AxQuery): Promise<AxNode[]>;
+	axFind(target: string, query: AxQuery): Promise<AxFindResult>;
 	axElementAt(target: string, x: number, y: number): Promise<AxNode | null | undefined>;
 	axFocused(): Promise<AxNode | null | undefined>;
 	axNode(ref: string): Promise<AxNode>;
@@ -168,7 +170,15 @@ export type NativeDesktopSessionFactory = (
 	options: DesktopSessionOptions,
 ) => NativeDesktopSession | Promise<NativeDesktopSession>;
 
-type WindowFilter = { id?: string | number; app?: string; title?: string; wait?: number };
+/** Window selector; `title` is a case-insensitive substring or a RegExp tested against the live title. */
+type WindowFilter = { id?: string | number; app?: string; title?: string | RegExp; wait?: number };
+
+/** Shows a window selector in errors, keeping RegExp titles readable. */
+function describeFilter(selector: unknown): string {
+	return JSON.stringify(selector, (_key, value) => (types.isRegExp(value) ? String(value) : value));
+}
+/** How long native keeps a presentation up when `presentCanvas` names no `durationMs`. */
+const DEFAULT_PRESENTATION_MS = 60_000;
 const MAX_WINDOW_WAIT_MS = 10_000;
 const WINDOW_WAIT_INTERVAL_MS = 100;
 /** Window listings are session-transcript payload; `window()` lookups search the whole native list. */
@@ -245,12 +255,33 @@ type CanvasMark = { color?: Rgba } & (
 			padding?: number;
 	  }
 );
+/** Ops `canvas()` forwards; listing and rendering have their own read-only helpers. */
+const CANVAS_EDITS: readonly string[] = [
+	"create",
+	"drop",
+	"clear",
+	"add",
+	"addMany",
+	"preview",
+	"commit",
+	"cancel",
+	"copy",
+	"cut",
+	"select",
+	"erase",
+	"pick",
+	"eraseAt",
+	"paste",
+	"move",
+];
+
 /** Wire shapes only; native owns validation and painting. Listing and rendering have read-only helpers. */
 type CanvasEdit =
 	| { op: "create" }
 	| ({ canvas: number } & (
 			| { op: "drop" | "clear" | "commit" | "cancel" | "copy" | "cut" }
 			| { op: "add" | "preview"; mark: CanvasMark }
+			| { op: "addMany"; marks: CanvasMark[] }
 			| { op: "select" | "erase"; ids: number[] }
 			| { op: "pick" | "eraseAt"; at: CanvasPoint }
 			| { op: "move" | "paste"; dx: number; dy: number }
@@ -283,7 +314,16 @@ interface ScopedResources {
 	presentation?: symbol;
 }
 type Bounds = { x: number; y: number; width: number; height: number };
-type WindowListing = { windows: DesktopWindow[]; matches: DesktopWindow[]; appPids?: ReadonlySet<number> };
+/**
+ * One window listing and what matched; `running` is set when the app filter named no window's app and the running-app
+ * inventory was read, holding the running apps the filter names (see {@link matchesRunningApp}).
+ */
+type WindowListing = {
+	windows: DesktopWindow[];
+	matches: DesktopWindow[];
+	appPids?: ReadonlySet<number>;
+	running?: Application[];
+};
 
 // Option names each helper accepts, in the order its unknown-option error lists them.
 const inputKeys = ["takeover"] satisfies Array<keyof InputOptions>;
@@ -303,7 +343,7 @@ const applicationQueryKeys = ["query", "runningOnly"] satisfies Array<keyof Appl
 const applicationOpenKeys = ["activate", "reveal", "app"] satisfies Array<keyof ApplicationOpenOptions>;
 const axQueryKeys = ["role", "title", "value", "limit"] satisfies Array<keyof AxQuery>;
 const axSelectTextKeys = ["prefix", "suffix", "select"] satisfies Array<keyof AxSelectTextOptions>;
-const waitPredicateKeys = ["timeout", "interval"] satisfies Array<keyof WaitPredicateOptions>;
+const waitPredicateKeys = ["timeout", "interval", "label"] satisfies Array<keyof WaitPredicateOptions>;
 const controlAcquireKeys = ["reason"] satisfies Array<keyof ControlAcquireOptions>;
 
 type PendingTool = { resolve(value: unknown): void; reject(reason?: unknown): void };
@@ -355,8 +395,16 @@ function replyError(payload: RunErrorPayload): Error {
 	return error;
 }
 
+const USER_INTERVENED = "UserIntervened: ";
+/** What to do after the user's activity stopped a call; native refusals that already say how to read again keep theirs. */
+const USER_INTERVENED_NEXT =
+	"omp does not retry it: wait for the user to pause, take one fresh read of this app (win.ax(), win.observe() or win.screenshot()), and reconsider the intent before sending input again";
+
 function nativeError(error: unknown): ToolError {
-	return new ToolError(error instanceof Error ? error.message : String(error));
+	const message = error instanceof Error ? error.message : String(error);
+	if (message.startsWith(USER_INTERVENED) && !message.includes("win.ax()"))
+		return new ToolError(`${message}; ${USER_INTERVENED_NEXT}`);
+	return new ToolError(message);
 }
 
 async function nativeCall<T>(signal: AbortSignal, call: () => T | Promise<T>): Promise<T> {
@@ -590,6 +638,20 @@ type InputTarget = { window: string; pid?: number } | "element" | "screen";
 const BACKGROUND_UNAVAILABLE = "BackgroundUnavailable: ";
 /** A refusal's closing "nothing was sent", true of the refused background attempt only. */
 const UNSENT_CLAUSE = /(?:;|,? so) (?:nothing|no input) was sent$/;
+/** A refusal that says it sent nothing, or that sent only part of its input. */
+const SENT_NOTHING = /\b(?:nothing|no (?:further )?input) was sent\b|\bno takeover started\b/;
+const SENT_PART = /\bpart of the (?:text|input) was sent\b|\bwas sent before\b/;
+/** Where a background refusal that reaches the model leaves it: never the same call again. */
+const BACKGROUND_NEXT =
+	"Repeating the call takes the same route: use an accessibility route that addresses this exact window (el.press(), el.perform(), win.menu.select()) if one fits, or stop";
+
+/** What a failed takeover rerun may have delivered, read from its native message, and what to do about it. */
+function takeoverDelivery(failed: string): string {
+	if (SENT_NOTHING.test(failed)) return "The takeover sent nothing either.";
+	if (SENT_PART.test(failed))
+		return "Part of the input was sent before the takeover failed: read the window to see what took effect, and never resend the whole input.";
+	return "The takeover may have delivered some or all of the input: read the window to see what took effect before sending more.";
+}
 const RAISE_ROUTE =
 	"Background input and screenshots reach a covered window, so no raise is needed (on X11 its screenshot needs a compositing manager; win.ax() reads it either way).";
 const OPEN_ROUTE = "Use press() on a button that does the same, or tell the user the step needs their screen.";
@@ -889,15 +951,24 @@ async function sendInput<O extends InputOptions>(
 				"open its menu, which takes the user's keyboard while it is open",
 				MENU_CONTROL_ROUTE,
 			);
+		if (takeover === false) {
+			const fallback =
+				refuse || !session.capabilities.takeover
+					? ""
+					: "; without takeover: false, omp would have rerun it in takeover under the user's setting";
+			throw new ToolError(`${error.message}${fallback}. ${BACKGROUND_NEXT}`);
+		}
 		if (takeover !== undefined) throw error;
 		const why = error.message.slice(BACKGROUND_UNAVAILABLE.length).replace(UNSENT_CLAUSE, "");
 		if (refuse) {
 			throw new ToolError(
-				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened`,
+				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened. ${BACKGROUND_NEXT}`,
 			);
 		}
 		if (!session.capabilities.takeover) {
-			throw new ToolError(`${error.message}; this desktop backend has no takeover, so no takeover happened`);
+			throw new ToolError(
+				`${error.message}; this desktop backend has no takeover, so no takeover happened. ${BACKGROUND_NEXT}`,
+			);
 		}
 		let report: DesktopFocusReturn | null | void;
 		try {
@@ -907,9 +978,9 @@ async function sendInput<O extends InputOptions>(
 			const message = rerun instanceof Error ? rerun.message : String(rerun);
 			// Keep the rerun's error code in front, as every computer error has it.
 			const [, code, detail] = /^(\w+): ([\s\S]*)$/.exec(message) ?? [];
-			const failed = code === undefined ? message : detail;
+			const failed = code === undefined ? message : detail!;
 			throw new ToolError(
-				`${code === undefined ? "" : `${code}: `}${method} fell back to takeover because ${why}, and the takeover failed: ${failed}`,
+				`${code === undefined ? "" : `${code}: `}${method} failed on both routes and omp does not retry it. Background: ${why}; nothing was sent. Takeover fallback: ${failed}. ${takeoverDelivery(failed)}`,
 			);
 		}
 		const pid = typeof target === "object" ? target.pid : undefined;
@@ -1354,8 +1425,22 @@ class WindowAccess {
 
 	async find(query: AxQuery): Promise<El[]> {
 		strictOptions(query, axQueryKeys, "find");
-		const nodes = await nativeRead(this.#getContext, () => this.#session.axQuery(this.id, query));
-		return foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
+		const context = this.#getContext();
+		const { nodes, complete, visited, unread } = await nativeCall(context.signal, () =>
+			this.#session.axFind(this.id, query),
+		);
+		const found = foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
+		// An empty result proves absence only after a whole-window read; the array stays the return value, so the
+		// note goes to the run's output and `complete` rides along unenumerated for run code.
+		Object.defineProperty(found, "complete", { value: complete });
+		if (nodes.length === 0 && !complete) {
+			const missed = unread > 0 ? `, ${unread} left unread` : "";
+			context.output.push({
+				type: "text",
+				text: `find() matched nothing on window ${this.id}, but the search was partial (read ${visited} elements${missed}), so the match may be in the unread part: scroll the list or table to it, or read a narrower part with win.ax(), before concluding it is absent.`,
+			});
+		}
+		return found;
 	}
 }
 
@@ -1441,15 +1526,9 @@ class Win extends WindowAccess {
 		return nativeCall(context.signal, () => this.#session.axSnapshotDelta(this.id, baseline ?? undefined, options));
 	}
 
+	/** Same window: id, process and app. A retitle (a terminal spinner, an editor's dirty mark) keeps identity. */
 	#ownsFrame(owner: DesktopCapture["observationOwner"]): boolean {
-		return (
-			!!owner &&
-			!!this.pid &&
-			owner.windowId === this.id &&
-			owner.pid === this.pid &&
-			owner.app === this.app &&
-			owner.title === this.title
-		);
+		return !!owner && !!this.pid && owner.windowId === this.id && owner.pid === this.pid && owner.app === this.app;
 	}
 
 	async #scopedCapture(context: ComputerRunContext, signal = context.signal) {
@@ -1761,28 +1840,12 @@ class Win extends WindowAccess {
 
 	async canvas(observationId: string, command: CanvasEdit) {
 		const context = await this.#canvasContext(observationId, "canvas", "canvas");
+		const op: unknown = typeof command === "object" && command !== null ? command.op : undefined;
+		if (typeof op !== "string" || !CANVAS_EDITS.includes(op))
+			throw new ToolError(
+				`canvas got op ${JSON.stringify(op) ?? "undefined"}; edits are ${CANVAS_EDITS.join(", ")}. Use canvases() to list or renderCanvas() to render annotations`,
+			);
 		const json = JSON.stringify(command);
-		const op = JSON.parse(json)?.op;
-		if (
-			![
-				"create",
-				"drop",
-				"clear",
-				"add",
-				"preview",
-				"commit",
-				"cancel",
-				"copy",
-				"cut",
-				"select",
-				"erase",
-				"pick",
-				"eraseAt",
-				"paste",
-				"move",
-			].includes(op)
-		)
-			throw new ToolError("canvas expects an edit; use canvases() to list or renderCanvas() to render annotations");
 		return nativeCall(context.signal, () => this.#session.canvasScene(this.id, observationId, json));
 	}
 
@@ -1816,11 +1879,16 @@ class Win extends WindowAccess {
 
 	/**
 	 * Shows a scene as a live click-through layer directly above this window and returns once it is placed. Later
-	 * `canvas` edits on that scene animate in place; it closes after `durationMs`, on `dismissCanvas()`, on a new
-	 * presentation, or when the run ends. It reads no pixels and sends no input, so it needs neither control nor a
-	 * confirmation; read-only runs still refuse it.
+	 * `canvas` edits on that scene animate in place, from this run or later ones; it closes after `durationMs`
+	 * (default 60 s), on `dismissCanvas()`, on a new presentation, when the window moves or closes, or on an interrupt.
+	 * A failing call leaves it up. It reads no pixels and sends no input, so it needs neither control nor a
+	 * confirmation; read-only runs still refuse it. Resolves to a receipt naming the scene and how long it stays up.
 	 */
-	async presentCanvas(observationId: string, canvas: number, options?: CanvasPresentOptions) {
+	async presentCanvas(
+		observationId: string,
+		canvas: number,
+		options?: CanvasPresentOptions,
+	): Promise<{ canvas: number; presented: true; durationMs: number }> {
 		const context = await this.#canvasContext(observationId, "overlay", "presentCanvas");
 		strictOptions(options, ["durationMs", "preview"], "presentCanvas");
 		const { durationMs, preview = false } = options ?? {};
@@ -1831,6 +1899,7 @@ class Win extends WindowAccess {
 			this.#session.presentCanvas(this.id, observationId, canvas, preview, durationMs),
 		);
 		context.resources.presentation = Symbol("presentation");
+		return { canvas, presented: true, durationMs: durationMs ?? DEFAULT_PRESENTATION_MS };
 	}
 
 	async viewerScreenshot(observationId: string, options: { purpose: string }) {
@@ -2145,11 +2214,15 @@ export class ComputerWorkerCore {
 				return;
 			case "revoke-control":
 				this.#observations.clear();
-				this.#canvasBases.clear();
 				this.#resources.gesture = undefined;
-				this.#resources.presentation = undefined;
-				this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
-				this.#session?.cancel();
+				if (message.preserveCanvas && !this.#active) {
+					this.#session?.releaseControl();
+				} else {
+					this.#canvasBases.clear();
+					this.#resources.presentation = undefined;
+					this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
+					this.#session?.cancel();
+				}
 				this.#transport.send({ type: "control-revoked", id: message.id });
 				return;
 			case "release-display":
@@ -2285,18 +2358,25 @@ export class ComputerWorkerCore {
 			this.#runtime ??= new JsRuntime({ initialCwd: message.session.cwd, sessionId: message.session.sessionId });
 			const runtime = this.#runtime;
 			runtime.setCwd(message.session.cwd);
+			const desktop = bindRunFacade(this.#createDesktopScope(session), signal);
 			runtime.setRunScope({
-				desktop: bindRunFacade(this.#createDesktopScope(session), signal),
+				desktop,
+				// Run code is often written against the eval global `computer`; inside a run that name is this
+				// run's `desktop`, with the same helpers and policy, rather than an unbound identifier.
+				computer: desktop,
 				assert: (condition: unknown, text?: string): void => {
 					if (!condition) throw new ToolError(text ?? "Assertion failed");
 				},
 				wait: (msOrPredicate: number | (() => unknown), options?: WaitPredicateOptions): Promise<unknown> => {
 					const predicate = typeof msOrPredicate !== "number";
 					strictOptions(options, predicate ? waitPredicateKeys : [], "wait");
+					if (options?.label !== undefined && typeof options.label !== "string")
+						throw new ToolError("wait label must be a string naming the awaited condition");
 					const resolved = predicate
 						? {
 								timeout: resolvePredicateTimeout(message.timeoutMs, options?.timeout),
 								interval: options?.interval,
+								label: options?.label,
 							}
 						: undefined;
 					return markHandled(waitForRun(msOrPredicate, signal, resolved));
@@ -2345,11 +2425,11 @@ export class ComputerWorkerCore {
 			signal.removeEventListener("abort", onNativeCancel);
 			if (failure === undefined && !signal.aborted && !this.#resources.gesture?.busy) this.#session?.retire();
 			else if (!nativeCancelled) {
+				// A failure revokes input authority. Canvas bases and the presentation grant none and show the drawing
+				// so far, so a bad edit keeps them; an interrupt (`onNativeCancel`) closes them.
 				this.#observations.clear();
-				this.#canvasBases.clear();
 				this.#resources.gesture = undefined;
-				this.#resources.presentation = undefined;
-				this.#session?.cancel();
+				this.#session?.releaseControl();
 			}
 			const ended = postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended"));
 			runAc.abort(ended);
@@ -2541,6 +2621,7 @@ export class ComputerWorkerCore {
 		const listWindows = async (filter: WindowFilter | undefined, signal: AbortSignal): Promise<WindowListing> => {
 			const windows = await nativeCall(signal, () => session.listWindows());
 			let appPids: Set<number> | undefined;
+			let running: Application[] | undefined;
 			const app = filter?.app?.toLocaleLowerCase();
 			// Decide before title/id filtering, so another app cannot substitute for the named app.
 			const exactApp = !!app && windows.some(window => window.app.toLocaleLowerCase() === app);
@@ -2551,6 +2632,7 @@ export class ComputerWorkerCore {
 				!windows.some(window => matchesWindowApp(window, app))
 			) {
 				const applications = await nativeCall(signal, () => session.listApplications({ runningOnly: true }));
+				running = applications.filter(application => matchesRunningApp(application, app));
 				appPids = new Set<number>();
 				for (const application of applications) {
 					if (
@@ -2561,16 +2643,23 @@ export class ComputerWorkerCore {
 					}
 				}
 			}
-			const title = filter?.title?.toLocaleLowerCase();
+			const title = filter?.title;
+			// Rendered calls build the RegExp in the run's realm, so `instanceof` would miss it.
+			if (title !== undefined && typeof title !== "string" && !types.isRegExp(title))
+				throw new ToolError("window title filter must be a string (case-insensitive substring) or a RegExp");
+			const needle = typeof title === "string" ? title.toLocaleLowerCase() : title;
 			const matches = windows.filter(
 				window =>
 					!filter ||
 					((filter.id === undefined || window.id === String(filter.id)) &&
 						(!app ||
 							(exactApp ? window.app.toLocaleLowerCase() === app : matchesWindowApp(window, app, appPids))) &&
-						(!title || window.title.toLocaleLowerCase().includes(title))),
+						(!needle ||
+							(typeof needle !== "string"
+								? window.title.search(needle) >= 0
+								: window.title.toLocaleLowerCase().includes(needle)))),
 			);
-			return { windows, appPids, matches };
+			return { windows, appPids, running, matches };
 		};
 		return {
 			// Direct helpers from both preludes already carry the id from a resolved handle.
@@ -2778,7 +2867,6 @@ export class ComputerWorkerCore {
 					const context = getContext();
 					guardRun(context, "control.release");
 					this.#observations.clear();
-					this.#canvasBases.clear();
 					this.#resources.gesture = undefined;
 					this.#resources.authority.abort(new ToolAbortError("Computer control released"));
 					this.#resources.authority = new AbortController();
@@ -2809,7 +2897,7 @@ export class ComputerWorkerCore {
 					if (listed.matches.length > 0 || remaining <= 0) break;
 					await waitForRun(Math.min(WINDOW_WAIT_INTERVAL_MS, remaining), signal);
 				}
-				const { windows, matches, appPids } = listed;
+				const { windows, matches, appPids, running } = listed;
 				// Untyped scripts may pass nothing or `null`, which the filter accepts as no filter: a desktop with one
 				// window returns it, and otherwise the error names the missing selector.
 				const unfiltered =
@@ -2819,10 +2907,13 @@ export class ComputerWorkerCore {
 				if (matches.length === 0) {
 					const app = typeof selector === "object" ? selector?.app : undefined;
 					const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
+					// A retained handle re-resolves by its id, so this is how a window that closed under it reads.
 					const lead = unfiltered
 						? `${unfiltered}, and none is open`
-						: `no window matches ${JSON.stringify(selector)}`;
-					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids)}`);
+						: id === undefined
+							? `no window matches ${describeFilter(selector)}`
+							: `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
+					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids, running)}`);
 				}
 				if (matches.length > 1) {
 					const candidates = matches
@@ -2833,7 +2924,7 @@ export class ComputerWorkerCore {
 					const more = omitted > 0 ? `\n… ${omitted} more` : "";
 					const lead = unfiltered
 						? `${unfiltered}; pass a window id or filter to pick one`
-						: `multiple windows match ${JSON.stringify(selector)}`;
+						: `multiple windows match ${describeFilter(selector)}`;
 					throw new ToolError(`${lead}:\n${candidates}${more}`);
 				}
 				return makeWin(matches[0]!);

@@ -40,12 +40,13 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+	/// The same window in the same place. A retitle keeps the basis: a terminal
+	/// spinner or an editor's dirty mark is not a different window.
 	fn matches(&self, w: &DesktopWindow) -> bool {
 		let old = &self.window;
 		old.id == w.id
 			&& old.pid == w.pid
 			&& old.app == w.app
-			&& old.title == w.title
 			&& (old.x, old.y, old.width, old.height) == (w.x, w.y, w.width, w.height)
 			&& self
 				.live
@@ -105,7 +106,11 @@ impl CanvasStore {
 }
 
 fn stale() -> DesktopError {
-	DesktopError::invalid_coordinate_frame("not a current canvas basis for this window")
+	DesktopError::invalid_coordinate_frame(
+		"not a current canvas basis for this window: the window moved, resized or was replaced (its \
+		 canvases were dropped), or the ID is from another window; call `win.canvasBasis()` again \
+		 and rebuild the scene for its dimensions",
+	)
 }
 
 impl Worker {
@@ -165,8 +170,15 @@ impl Worker {
 		let (window, size) = self.read_canvas_window(target, false)?;
 		if !expected.matches(Some(&window)) {
 			return Err(DesktopError::window_unavailable(
-				"approved window no longer matches its owner or title",
+				"approved window no longer matches its owner",
 			));
+		}
+		if let Some(binding) = self.canvases.bases.get(target.key()) {
+			return Ok(DesktopCanvasBasis {
+				basis_id: binding.id.clone(),
+				width:    size.0,
+				height:   size.1,
+			});
 		}
 		let generation = NEXT
 			.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))

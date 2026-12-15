@@ -66,7 +66,8 @@ export interface ComputerController {
 		signal?: AbortSignal,
 		context?: AgentToolContext,
 	): Promise<ComputerRunResult>;
-	revokeControl?(): Promise<void>;
+	/** Ends task control; normal completion may keep an already presented annotation. */
+	revokeControl?(options?: { preserveCanvas: boolean }): Promise<void>;
 	/** The owner's agent turn `turn` ended: let the display sleep now, keeping control, refs and the worker. */
 	releaseDisplay?(turn: number): void;
 	/**
@@ -512,7 +513,7 @@ export class ComputerSupervisor implements ComputerController {
 		return controller.signal.aborted || this.#pending.get(message.runId) !== pending ? "denied" : verdict;
 	}
 
-	async revokeControl(): Promise<void> {
+	async revokeControl({ preserveCanvas = false }: { preserveCanvas?: boolean } = {}): Promise<void> {
 		this.#controlEpoch += 1;
 		for (const pending of this.#pending.values()) {
 			for (const controller of pending.toolCalls.values()) controller.abort(new ToolAbortError());
@@ -521,7 +522,7 @@ export class ComputerSupervisor implements ComputerController {
 		const id = `computer-revoke-${++this.#nextId}`;
 		const acknowledged = Promise.withResolvers<void>();
 		this.#revocations.set(id, acknowledged.resolve);
-		this.#safeSend({ type: "revoke-control", id });
+		this.#safeSend({ type: "revoke-control", id, preserveCanvas });
 		try {
 			await withTimeout(acknowledged.promise, CLOSE_TIMEOUT_MS, "Timed out revoking computer control");
 		} catch (error) {

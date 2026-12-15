@@ -400,6 +400,29 @@ pub struct AxQuery {
 	pub limit: Option<u32>,
 }
 
+/// What `axFind` matched, and how much of the window the search read: an
+/// empty or short `nodes` proves absence only when `complete`.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct AxFindResult {
+	/// Matching elements in tree order, at most the query's `limit`.
+	pub nodes:     Vec<AxNode>,
+	/// Every element under the window was read with every property: no
+	/// budget stopped the walk, no element kept children unread and none
+	/// failed to read. Elements the app destroyed mid-walk are absent, not
+	/// unread. Stopping at `limit` matches does not clear it.
+	pub complete:  bool,
+	/// Elements read.
+	pub visited:   u32,
+	/// The node or depth budget stopped the walk, or an element had more
+	/// children than were read.
+	pub truncated: bool,
+	/// Elements known to be unread: children left under oversized elements
+	/// plus elements that failed to read. A budget stop leaves an uncounted
+	/// remainder besides.
+	pub unread:    u32,
+}
+
 /// Where `axSelectText` looks for its text and what it selects there.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]

@@ -62,7 +62,8 @@ export declare class DesktopSession {
    *
    * `{"op":"create"}` returns a new canvas ID; `list` enumerates only
    * this coordinate space. Every remaining op takes `canvas` (that ID).
-   * `add` retains `mark`; `preview` replaces the uncommitted mark;
+   * `add` retains `mark`; `addMany` appends `marks` atomically in order.
+   * `preview` replaces the uncommitted mark;
    * `commit` promotes it to a stable ID and `cancel` rolls it back.
    * `clear` resets one canvas; `drop` disposes it.
    *
@@ -78,7 +79,12 @@ export declare class DesktopSession {
    * `text`/`label`/`platter` take `at`, `text`, and optional size, padding,
    * background, bold and italic. Colors are `[red,green,blue,alpha]` bytes.
    * Vector style uses `color`, `strokeWidth` in pixels and optional
-   * `fillColor` on closed shapes.
+   * `fillColor` on closed shapes; `strokeWidth: 0` leaves a filled
+   * `rect`/`box`/`circle` without an outline.
+   *
+   * A canvas holds at most 16,384 committed marks and 262,144 path points,
+   * label glyph outlines included; a path takes at most 2,048 points and a
+   * command at most 8 MiB of JSON.
    *
    * `select` and `erase` take mark `ids`; `pick` and `eraseAt` take an
    * `at` point and operate on the frontmost inked pixel. `move` translates
@@ -101,9 +107,11 @@ export declare class DesktopSession {
   /**
    * Present one annotation scene over its approved native target, without
    * activating it or intercepting input. Resolves once the overlay is
-   * placed; it stays until `durationMs` (1–600000) passes, `dismissCanvas`,
-   * revocation of its target, or the run ends. Edits to that canvas appear
-   * live and animated meanwhile. A new presentation replaces the last.
+   * placed; it stays for `durationMs` (1–600000, default 60000) unless
+   * `dismissCanvas`, a new presentation, drift or revocation of its target,
+   * or a session cancel (an interrupt, revocation, close) ends it first.
+   * The run that showed it may end meanwhile. Edits to that canvas appear
+   * live and animated.
    */
   presentCanvas(target: string, observationId: string, canvas: number, preview?: boolean | undefined | null, durationMs?: number | undefined | null): Promise<undefined>
   /**
@@ -214,7 +222,11 @@ export declare class DesktopSession {
   keyChord(target: string, keys: Array<string>, opts?: PointerOptions | undefined | null): Promise<DesktopFocusReturn | undefined | null>
   raiseWindow(windowId: string): Promise<undefined>
   axSnapshot(target: string, opts?: AxSnapshotOptions | undefined | null): Promise<AxSnapshot>
-  axQuery(target: string, query: AxQuery): Promise<Array<AxNode>>
+  /**
+   * Elements of `target` matching `query`, with whether the search read the
+   * whole window (an empty result is proof of absence only when complete).
+   */
+  axFind(target: string, query: AxQuery): Promise<AxFindResult>
   /**
    * Accessibility hit-test at global logical desktop coordinates; needs no
    * prior capture.
@@ -1864,6 +1876,35 @@ export interface AxDeltaNode {
   childCount: number
 }
 
+/**
+ * What `axFind` matched, and how much of the window the search read: an
+ * empty or short `nodes` proves absence only when `complete`.
+ */
+export interface AxFindResult {
+  /** Matching elements in tree order, at most the query's `limit`. */
+  nodes: Array<AxNode>
+  /**
+   * Every element under the window was read with every property: no
+   * budget stopped the walk, no element kept children unread and none
+   * failed to read. Elements the app destroyed mid-walk are absent, not
+   * unread. Stopping at `limit` matches does not clear it.
+   */
+  complete: boolean
+  /** Elements read. */
+  visited: number
+  /**
+   * The node or depth budget stopped the walk, or an element had more
+   * children than were read.
+   */
+  truncated: boolean
+  /**
+   * Elements known to be unread: children left under oversized elements
+   * plus elements that failed to read. A budget stop leaves an uncounted
+   * remainder besides.
+   */
+  unread: number
+}
+
 export interface AxNode {
   ref: string
   role: string
@@ -2817,6 +2858,8 @@ export interface EditFileOutcome {
   text: string
   /** The file parsed before the edit and no longer does. */
   parseRegressed: boolean
+  /** Operations rejected while the payload's others applied. */
+  rejection?: string
 }
 
 /** One file's streamed diff preview. */
@@ -3227,6 +3270,13 @@ export interface GlobOptions {
    * mention them.
    */
   includeNodeModules?: boolean
+  /**
+   * Glob patterns of files and directories to leave out, relative to `path`:
+   * one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
+   * `/` anchors it to `path` (`/vendor`); a matched directory is not
+   * entered.
+   */
+  exclude?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -5370,8 +5420,8 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
-   * Filesystem for this run only, replacing the session's; the session's
-   * filesystem applies again to later runs.
+   * Filesystem for this run and the background jobs it leaves, replacing
+   * the session's; later runs see the session's filesystem again.
    */
   filesystem?: ShellFilesystem
   /**
@@ -5380,9 +5430,10 @@ export interface ShellRunOptions {
    */
   speech?: ShellSpeech
   /**
-   * Host-provided commands installed for this run only, resolved after
-   * the shell's builtins, pi's shell tools and in-process utilities, and
-   * before shell functions, aliases and `PATH`.
+   * Host-provided commands installed for this run and the background jobs
+   * it leaves (until the last of them ends), resolved after the shell's
+   * builtins, pi's shell tools and in-process utilities, and before shell
+   * functions, aliases and `PATH`.
    */
   commands?: ShellCommands
   /** Receives a copy of every byte crossing the run's pipeline pipes. */

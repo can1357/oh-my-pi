@@ -252,6 +252,21 @@ async function requireDirectory(resolved: string, runtime: SlashCommandRuntime):
 	return false;
 }
 
+/**
+ * A path as pasted from a shell or Finder's "Copy as Pathname": one pair of
+ * enclosing quotes goes, and outside Windows (where `\` separates) every
+ * backslash escape (`Mobile\ Documents`, `iCloud\~md\~obsidian`) is the
+ * character it escapes.
+ */
+export function shellPathArg(arg: string): string {
+	const trimmed = arg.trim();
+	const quote = trimmed[0];
+	if ((quote === '"' || quote === "'") && trimmed.length > 1 && trimmed.endsWith(quote)) {
+		return trimmed.slice(1, -1);
+	}
+	return process.platform === "win32" ? trimmed : trimmed.replace(/\\(.)/g, "$1");
+}
+
 /** `/add-dir` and `/remove-dir`: change the session's additional workspace directories and refresh the prompt. */
 function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["handle"] {
 	const add = verb === "add";
@@ -264,7 +279,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 				runtime,
 			);
 		}
-		const resolved = resolveToCwd(command.args, runtime.cwd);
+		const resolved = resolveToCwd(shellPathArg(command.args), runtime.cwd);
 		if (add) {
 			const missing = await requireDirectory(resolved, runtime);
 			if (missing) return missing;

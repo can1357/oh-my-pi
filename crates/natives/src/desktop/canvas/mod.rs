@@ -28,12 +28,36 @@ use super::{
 use crate::task;
 
 const MAX_CANVASES: usize = 16;
-const MAX_MARKS: usize = 128;
+/// Committed marks per canvas.
+const MAX_MARKS: usize = 16_384;
+/// Path points per canvas, label glyph outlines included: bounds a scene's
+/// memory and the work of each edit however its geometry is split.
+const MAX_POINTS: usize = 262_144;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const MAX_COMMAND_BYTES: usize = 8 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> DesktopError {
 	DesktopError::invalid_coordinate_frame(message)
+}
+
+/// A scene ID that is not live for this exact frame: never created, dropped,
+/// created for another window or observation, or discarded with a replaced
+/// basis. Indistinguishable on purpose; another frame's scene is not revealed.
+fn unknown_canvas(id: u32) -> DesktopError {
+	DesktopError::stale_ref(format!(
+		"unknown canvas {id} for this window and basis/observation ID: it was dropped, belongs to \
+		 another ID, or was discarded when the window moved or resized; `win.canvases(id)` lists \
+		 the live scenes for this ID, and `win.canvas(id,{{op:\"create\"}})` makes a new one"
+	))
+}
+
+/// Labels a mark that parsed but cannot be drawn, so it reads as a bad mark,
+/// not as a stale basis or observation.
+fn invalid_mark(mut error: DesktopError, label: &str) -> DesktopError {
+	error
+		.message
+		.insert_str(0, &format!("invalid {label} (the canvas is unchanged): "));
+	error
 }
 
 /// Committed mark IDs are listed back-to-front. Selection and the transient
@@ -95,6 +119,10 @@ enum Operation {
 		canvas: u32,
 		mark:   Mark,
 	},
+	AddMany {
+		canvas: u32,
+		marks:  Vec<Mark>,
+	},
 	Preview {
 		canvas: u32,
 		mark:   Mark,
@@ -153,6 +181,7 @@ impl Operation {
 			Self::Drop { canvas }
 			| Self::Clear { canvas }
 			| Self::Add { canvas, .. }
+			| Self::AddMany { canvas, .. }
 			| Self::Preview { canvas, .. }
 			| Self::Commit { canvas }
 			| Self::Cancel { canvas }
@@ -182,8 +211,11 @@ struct Scene {
 	target:      Target,
 	observation: String,
 	size:        (u32, u32),
+	/// Back to front, which is also ascending ID order: every new mark takes
+	/// a fresh, larger ID.
 	marks:       Vec<Placed>,
 	preview:     Option<Arc<Ink>>,
+	/// Ascending.
 	selected:    Vec<u32>,
 	clipboard:   Vec<Placed>,
 }
@@ -226,14 +258,46 @@ impl Scene {
 		Ok(None)
 	}
 
-	fn erase(&mut self, ids: &[u32]) {
-		self.marks.retain(|m| !ids.contains(&m.id));
-		self.selected.retain(|id| !ids.contains(id));
+	/// `ids` sorted ascending, when each names a distinct committed mark.
+	fn known(&self, ids: &[u32]) -> CoreResult<Vec<u32>> {
+		let unknown = || {
+			DesktopError::stale_ref(
+				"unknown or duplicate mark ID in this canvas: use the IDs returned by `add`/`addMany` \
+				 for this canvas, each once",
+			)
+		};
+		if ids.len() > self.marks.len() {
+			return Err(unknown());
+		}
+		let mut sorted = ids.to_vec();
+		sorted.sort_unstable();
+		if sorted.array_windows().any(|[a, b]| a == b)
+			|| sorted
+				.iter()
+				.any(|id| self.marks.binary_search_by_key(id, |m| m.id).is_err())
+		{
+			return Err(unknown());
+		}
+		Ok(sorted)
 	}
 
-	fn capacity(&self, count: usize) -> CoreResult<()> {
-		if count > MAX_MARKS - self.marks.len() {
-			return Err(invalid("canvas mark limit reached"));
+	/// `ids` must be sorted ascending.
+	fn erase(&mut self, ids: &[u32]) {
+		self.marks.retain(|m| ids.binary_search(&m.id).is_err());
+		self.selected.retain(|id| ids.binary_search(id).is_err());
+	}
+
+	/// Whether `marks` more committed marks holding `points` path points fit
+	/// this canvas.
+	fn capacity(&self, marks: usize, points: usize) -> CoreResult<()> {
+		let marks = self.marks.len() + marks;
+		let points = points + self.marks.iter().map(|m| m.ink.points()).sum::<usize>();
+		if marks > MAX_MARKS || points > MAX_POINTS {
+			return Err(invalid(format!(
+				"a canvas holds at most {MAX_MARKS} marks and {MAX_POINTS} path points (label glyph \
+				 outlines included); this edit needs {marks} marks and {points} points. Erase or \
+				 clear marks, or draw on another canvas"
+			)));
 		}
 		Ok(())
 	}
@@ -249,13 +313,16 @@ impl Scene {
 	}
 
 	fn budget(&self, preview: bool) -> CoreResult<()> {
-		if self
+		let area = self
 			.inks(preview)
 			.map(|(ink, x, y)| ink.area(x, y, self.size))
-			.sum::<u64>()
-			> MAX_PIXELS * 8
-		{
-			return Err(invalid("canvas overdraw exceeds the render budget"));
+			.sum::<u64>();
+		if area > MAX_PIXELS * 8 {
+			return Err(invalid(format!(
+				"canvas overdraw exceeds the render budget: mark bounds cover {area} px, at most {} \
+				 render",
+				MAX_PIXELS * 8
+			)));
 		}
 		Ok(())
 	}
@@ -317,9 +384,7 @@ impl CanvasStore {
 			.scenes
 			.get(&id)
 			.filter(|s| s.matches(target, observation, size))
-			.ok_or_else(|| {
-				DesktopError::stale_ref("canvas does not belong to this target and observation frame")
-			})
+			.ok_or_else(|| unknown_canvas(id))
 	}
 
 	#[cfg(test)]
@@ -394,7 +459,10 @@ impl CanvasStore {
 					return Err(invalid("canvas exceeds bounded pixel dimensions"));
 				}
 				if self.scenes.len() == MAX_CANVASES {
-					return Err(invalid("session canvas limit reached"));
+					return Err(invalid(format!(
+						"a session holds at most {MAX_CANVASES} canvases; drop one with `op:\"drop\"` \
+						 (`win.canvases(id)` lists them)"
+					)));
 				}
 				reserve_ids(&mut self.last_id, 1)?;
 				let id = self.last_id;
@@ -423,12 +491,10 @@ impl CanvasStore {
 			return Ok(result);
 		};
 		let std::collections::btree_map::Entry::Occupied(entry) = self.scenes.entry(id) else {
-			return Err(DesktopError::stale_ref("unknown canvas ID"));
+			return Err(unknown_canvas(id));
 		};
 		if !entry.get().matches(target, observation, size) {
-			return Err(DesktopError::stale_ref(
-				"canvas does not belong to this target and observation frame",
-			));
+			return Err(unknown_canvas(id));
 		}
 		if matches!(command, C::Drop { .. }) {
 			entry.remove();
@@ -444,8 +510,8 @@ impl CanvasStore {
 				scene.clipboard.clear();
 			},
 			C::Add { mark, .. } | C::Preview { mark, .. } => {
-				scene.capacity(1)?;
-				let ink = Arc::new(mark.compile()?);
+				let ink = Arc::new(mark.compile().map_err(|e| invalid_mark(e, "mark"))?);
+				scene.capacity(1, ink.points())?;
 				if matches!(command, C::Preview { .. }) {
 					scene.preview = Some(ink);
 				} else {
@@ -456,11 +522,39 @@ impl CanvasStore {
 					result.ids.push(self.last_id);
 				}
 			},
+			C::AddMany { marks, .. } if !marks.is_empty() => {
+				// Refuse an oversized batch before shaping any of it.
+				scene.capacity(marks.len(), 0)?;
+				// Validate the entire batch before allocating IDs or changing the
+				// scene.
+				let inks = marks
+					.iter()
+					.enumerate()
+					.map(|(i, mark)| {
+						mark
+							.compile()
+							.map(Arc::new)
+							.map_err(|e| invalid_mark(e, &format!("marks[{i}]")))
+					})
+					.collect::<CoreResult<Vec<_>>>()?;
+				scene.capacity(inks.len(), inks.iter().map(|ink| ink.points()).sum())?;
+				let ids = reserve_ids(&mut self.last_id, inks.len())?;
+				result.ids.extend(ids.clone());
+				scene
+					.marks
+					.extend(inks.into_iter().zip(ids).map(|(ink, id)| Placed {
+						id,
+						ink,
+						dx: 0.,
+						dy: 0.,
+					}));
+			},
+			C::AddMany { .. } => {},
 			C::Commit { .. } => {
-				scene.capacity(1)?;
-				if scene.preview.is_none() {
+				let Some(ink) = scene.preview.as_deref() else {
 					return Err(invalid("no canvas preview to commit"));
-				}
+				};
+				scene.capacity(1, ink.points())?;
 				reserve_ids(&mut self.last_id, 1)?;
 				let ink = scene.preview.take().expect("checked preview");
 				scene
@@ -470,18 +564,11 @@ impl CanvasStore {
 			},
 			C::Cancel { .. } => scene.preview = None,
 			C::Erase { ids, .. } | C::Select { ids, .. } => {
-				if ids.len() > MAX_MARKS
-					|| ids
-						.iter()
-						.enumerate()
-						.any(|(i, id)| ids[..i].contains(id) || !scene.marks.iter().any(|m| m.id == *id))
-				{
-					return Err(DesktopError::stale_ref("unknown or duplicate mark ID in this canvas"));
-				}
+				let sorted = scene.known(ids)?;
 				if matches!(command, C::Select { .. }) {
-					scene.selected.clone_from(ids);
+					scene.selected = sorted;
 				} else {
-					scene.erase(ids);
+					scene.erase(&sorted);
 				}
 				result.ids.clone_from(ids);
 			},
@@ -502,7 +589,7 @@ impl CanvasStore {
 					scene
 						.marks
 						.iter()
-						.filter(|m| scene.selected.contains(&m.id))
+						.filter(|m| scene.selected.binary_search(&m.id).is_ok())
 						.cloned(),
 				);
 				result.ids.clone_from(&scene.selected);
@@ -523,12 +610,15 @@ impl CanvasStore {
 				draw::point([*dx, *dy])?;
 				for m in source
 					.iter()
-					.filter(|m| paste || scene.selected.contains(&m.id))
+					.filter(|m| paste || scene.selected.binary_search(&m.id).is_ok())
 				{
 					draw::point([m.dx + dx, m.dy + dy])?;
 				}
 				if paste {
-					scene.capacity(scene.clipboard.len())?;
+					scene.capacity(
+						scene.clipboard.len(),
+						scene.clipboard.iter().map(|m| m.ink.points()).sum(),
+					)?;
 					for (m, id) in scene
 						.clipboard
 						.iter()
@@ -547,7 +637,7 @@ impl CanvasStore {
 					for m in scene
 						.marks
 						.iter_mut()
-						.filter(|m| scene.selected.contains(&m.id))
+						.filter(|m| scene.selected.binary_search(&m.id).is_ok())
 					{
 						m.dx += dx;
 						m.dy += dy;
@@ -610,7 +700,8 @@ impl DesktopSession {
 	///
 	/// `{"op":"create"}` returns a new canvas ID; `list` enumerates only
 	/// this coordinate space. Every remaining op takes `canvas` (that ID).
-	/// `add` retains `mark`; `preview` replaces the uncommitted mark;
+	/// `add` retains `mark`; `addMany` appends `marks` atomically in order.
+	/// `preview` replaces the uncommitted mark;
 	/// `commit` promotes it to a stable ID and `cancel` rolls it back.
 	/// `clear` resets one canvas; `drop` disposes it.
 	///
@@ -626,7 +717,12 @@ impl DesktopSession {
 	/// `text`/`label`/`platter` take `at`, `text`, and optional size, padding,
 	/// background, bold and italic. Colors are `[red,green,blue,alpha]` bytes.
 	/// Vector style uses `color`, `strokeWidth` in pixels and optional
-	/// `fillColor` on closed shapes.
+	/// `fillColor` on closed shapes; `strokeWidth: 0` leaves a filled
+	/// `rect`/`box`/`circle` without an outline.
+	///
+	/// A canvas holds at most 16,384 committed marks and 262,144 path points,
+	/// label glyph outlines included; a path takes at most 2,048 points and a
+	/// command at most 8 MiB of JSON.
 	///
 	/// `select` and `erase` take mark `ids`; `pick` and `eraseAt` take an
 	/// `at` point and operate on the frontmost inked pixel. `move` translates
@@ -648,11 +744,21 @@ impl DesktopSession {
 			);
 		}
 		if command_json.utf8_len()? > MAX_COMMAND_BYTES {
-			return Err(invalid("canvas command exceeds size limit").into());
+			return Err(
+				invalid(format!(
+					"canvas command exceeds {MAX_COMMAND_BYTES} UTF-8 bytes; split large addMany \
+					 batches"
+				))
+				.into(),
+			);
 		}
 		let json = command_json.into_utf8()?;
-		let command = serde_json::from_slice(json.as_slice())
-			.map_err(|e| invalid(format!("invalid canvas command: {e}")))?;
+		let command = serde_json::from_slice(json.as_slice()).map_err(|e| {
+			invalid(format!(
+				"invalid canvas command or mark JSON (the basis and canvases are unchanged; fix the \
+				 command): {e}"
+			))
+		})?;
 		let core = Arc::clone(&self.core);
 		let token = core.cancellation.token();
 		let target = Target::parse(target.into_utf8()?.as_str()?);

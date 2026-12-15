@@ -14,6 +14,10 @@ def _make_computer():
             if value.flags & re.DOTALL:
                 flags += "s"
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
+        if isinstance(value, dict):
+            return {key: _encode_arg(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_encode_arg(item) for item in value]
         return value
 
     def _arguments(args, kwargs):

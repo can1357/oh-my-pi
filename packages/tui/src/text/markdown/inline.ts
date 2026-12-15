@@ -36,7 +36,7 @@ export interface InlineEnvironment {
 	readonly marks?: readonly TspSpan[];
 	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
 	readonly latex?: LatexOptions;
-	/** Inside a link's label: file:line chips draw as the text they were written as. */
+	/** Inside a link's label: file:line and commit chips draw as the text they were written as. */
 	readonly inLink?: boolean;
 }
 
@@ -64,6 +64,8 @@ export function decodeEntities(text: string): string {
 /** A hex color written in prose: 6 digits, or 3 digits with at least one letter; not part of a word. */
 const PROSE_HEX = /(^|[^\w#&])(#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3}))(?![\w-])/gi;
 const CODE_HEX = /^#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3})$/i;
+/** A commit hash: 7–40 lowercase hex digits, at least one a digit and one a letter (`deadbeef`, `1234567` stay code). */
+const CODE_COMMIT = /^(?=[\da-f]*\d)(?=[\da-f]*[a-f])[\da-f]{7,40}$/;
 
 function rgbOf(hex: string): [number, number, number] {
 	const digits = hex.length === 4 ? hex.slice(1).replace(/./g, "$&$&") : hex.slice(1);
@@ -81,6 +83,14 @@ function swatch(env: InlineEnvironment, hex: string): string {
 	const light = (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.5;
 	const ink = light ? "0;0;0" : "255;255;255";
 	return `\x1b[38;2;${r};${g};${b}m${glyph}\x1b[39m \x1b[48;2;${r};${g};${b}m\x1b[38;2;${ink}m${hex}\x1b[39m\x1b[49m`;
+}
+
+/** A code span's label: a commit hash behind the commit glyph, as a file:line chip's path is behind the file glyph. */
+function codeLabel(env: InlineEnvironment, code: string): string {
+	if (env.inLink || !CODE_COMMIT.test(code)) return code;
+	const glyph = env.styles.theme.symbols.symbol("icon.commit");
+	// A no-break space: the glyph wraps with the hash.
+	return glyph ? `${glyph}\u00a0${code}` : code;
 }
 
 /** Plain text with marks applied. */
@@ -328,7 +338,8 @@ export function renderInline(
 				break;
 			case "codespan": {
 				const code = decodeEntities((token as Tokens.Codespan).text);
-				out += (CODE_HEX.test(code) ? swatch(env, code) : styles.code(code)) + restoreStyle(ctx, sgr);
+				out +=
+					(CODE_HEX.test(code) ? swatch(env, code) : styles.code(codeLabel(env, code))) + restoreStyle(ctx, sgr);
 				break;
 			}
 			case "link":

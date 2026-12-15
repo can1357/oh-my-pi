@@ -40,15 +40,15 @@ pub struct DesktopObservationOwner {
 }
 
 impl DesktopObservationOwner {
+	/// The same window: its id, owning process and app. The title is display
+	/// metadata, not identity: terminals and editors retitle constantly.
 	pub(super) fn matches(&self, w: Option<&DesktopWindow>) -> bool {
-		w.is_some_and(|w| {
-			w.id == self.window_id
-				&& w.pid == Some(self.pid)
-				&& w.app == self.app
-				&& w.title == self.title
-		})
+		w.is_some_and(|w| w.id == self.window_id && w.pid == Some(self.pid) && w.app == self.app)
 	}
 }
+
+/// How long a presentation stays up when the caller names no duration.
+const DEFAULT_PRESENTATION_MS: u32 = 60_000;
 
 impl Worker {
 	pub(super) fn native_features(&mut self) -> CoreResult<DesktopFeatureCapabilities> {
@@ -114,11 +114,12 @@ impl Worker {
 		id: &str,
 		canvas: u32,
 		preview: bool,
-		duration: Option<std::time::Duration>,
+		duration: std::time::Duration,
 		token: &OperationToken,
 	) -> CoreResult<()> {
 		// Click-through and nonactivating: presenting reads no pixels and sends
-		// no input, so it is bound to the run's token, not to a control grant.
+		// no input, so it answers to session cancels, not to a control grant or
+		// to the run that showed it.
 		self.deny_viewer_target(target)?;
 		let (frame, window) = self.canvas_presentation_frame(target, id)?;
 		let caps = self.backend()?.capabilities();
@@ -138,7 +139,7 @@ impl Worker {
 				.presented_snapshot(target, id, frame.dimensions(), canvas, preview)?;
 		let displays = self.backend()?.displays()?;
 		let (frame, window) = self.canvas_presentation_frame(target, id)?;
-		token.check()?;
+		let lease = token.for_presentation()?;
 		self.presenter.show(
 			presenter::Showing {
 				target,
@@ -152,7 +153,7 @@ impl Worker {
 				duration,
 				display_server: caps.display_server.as_deref(),
 			},
-			token.for_resource(),
+			lease,
 		)
 	}
 }
@@ -200,9 +201,11 @@ impl DesktopSession {
 
 	/// Present one annotation scene over its approved native target, without
 	/// activating it or intercepting input. Resolves once the overlay is
-	/// placed; it stays until `durationMs` (1–600000) passes, `dismissCanvas`,
-	/// revocation of its target, or the run ends. Edits to that canvas appear
-	/// live and animated meanwhile. A new presentation replaces the last.
+	/// placed; it stays for `durationMs` (1–600000, default 60000) unless
+	/// `dismissCanvas`, a new presentation, drift or revocation of its target,
+	/// or a session cancel (an interrupt, revocation, close) ends it first.
+	/// The run that showed it may end meanwhile. Edits to that canvas appear
+	/// live and animated.
 	#[napi]
 	pub fn present_canvas(
 		&self,
@@ -217,7 +220,8 @@ impl DesktopSession {
 		}
 		let target = Target::parse(&target);
 		let preview = preview.unwrap_or(false);
-		let duration = duration_ms.map(|ms| std::time::Duration::from_millis(ms.into()));
+		let duration =
+			std::time::Duration::from_millis(duration_ms.unwrap_or(DEFAULT_PRESENTATION_MS).into());
 		Ok(self.unit("desktop.presentCanvas", move |reply| Request::PresentCanvas {
 			target,
 			observation_id,

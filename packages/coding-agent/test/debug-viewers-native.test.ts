@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getLogPath } from "@oh-my-pi/pi-utils";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
+import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { setImageBlobWriter } from "../src/ui/transcript/image-links";
 import { nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
@@ -89,12 +90,16 @@ describe("debug viewers in a Tern terminal", () => {
 	const fixture = interactiveFixture("pi-debug-viewers-");
 
 	/** Open the debug menu and pick `entry` from it. */
-	const pick = async (ui: NativeDocument, entry: string): Promise<void> => {
+	const pick = async (ui: NativeDocument, entry: DebugTool): Promise<void> => {
 		await fixture.mode.showDebugSelector();
-		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: entry });
+		const item = String(DEBUG_TOOLS.findIndex(tool => tool.id === entry));
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item });
 	};
-	/** Whether the debug menu stands in the composer's place. */
-	const menuOpen = (ui: NativeDocument): boolean => has(ui, "list") && !has(ui, "editor");
+	/** Whether the debug menu stands over the composer (Tern's `omp.dock.dialog`). */
+	const menuOpen = (ui: NativeDocument): boolean => {
+		const dialog = find(surfaceOf(ui, "inline")?.dock ?? [], node => sig(node) === "col:omp.dock.dialog");
+		return dialog !== undefined && find([dialog], node => node.k === "list") !== undefined;
+	};
 	/** Run the click action `act` of the control that advertises it under `nodes`. */
 	const clickAction = (ui: NativeDocument, nodes: readonly TspNode[], act: string): void => {
 		const control = find(nodes, node => clickOf(node) === act);
@@ -126,8 +131,8 @@ describe("debug viewers in a Tern terminal", () => {
 		ui.type(ESCAPE);
 		await until(() => surfaceOf(ui, "screen") === undefined);
 		await until(() => menuOpen(ui));
-		const menu = find(surfaceOf(ui, "inline")!.dock, node => node.k === "card");
-		expect(menu && propsOf(menu)).toMatchObject({ head: "Debug Tools" });
+		const title = find(surfaceOf(ui, "inline")!.dock, node => sig(node) === "text:omp.hook-select.title");
+		expect(title && textOf(title)).toBe("Debug Tools");
 	});
 
 	it("streams captured frames into the page's block and closes from the bar's Close button", async () => {
@@ -155,7 +160,7 @@ describe("debug viewers in a Tern terminal", () => {
 		await until(() => menuOpen(ui));
 
 		ui.type(ESCAPE);
-		expect(has(ui, "card")).toBe(false);
+		expect(menuOpen(ui)).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
 	});
 

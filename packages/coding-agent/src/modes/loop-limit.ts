@@ -223,13 +223,6 @@ export function isLoopLimitExhausted(limit: LoopLimitRuntime | undefined, nowMs 
 	return limit.remaining <= 0;
 }
 
-export function describeLoopLimit(config: LoopLimitConfig): string {
-	if (config.kind === "iterations") {
-		return `${config.iterations} ${config.iterations === 1 ? "iteration" : "iterations"}`;
-	}
-	return formatLoopBudget(config.durationMs);
-}
-
 export function describeLoopLimitRuntime(limit: LoopLimitRuntime): string {
 	if (limit.kind === "iterations") {
 		return `${limit.remaining} of ${limit.initial} ${limit.initial === 1 ? "iteration" : "iterations"} remaining`;

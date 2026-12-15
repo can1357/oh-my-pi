@@ -1,12 +1,13 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
 use super::{
-	ax::{AxHandle, AxProps, WalkBounds},
+	ax::{AxBounds, AxHandle, AxProps, WalkBounds},
 	control::OperationToken,
 	error::{CoreResult, DesktopError, ErrorCode},
 	frame::FrameGeometry,
+	input_settle::{self, InputSettle},
 	keys::KeyName,
 	menus::DesktopMenuItem,
 	text_range::TextSelectRequest,
@@ -262,8 +263,8 @@ pub fn refuses_menu_press(refuse: bool, mode: DeliveryMode) -> bool {
 /// worker names the element's ref in it.
 pub const NO_CLICKABLE_BOUNDS: &str = "the element has no clickable bounds";
 
-/// Where `click` goes on `element`: the window holding it, and the click at
-/// its center. Both are read from the element's application.
+/// Where `click` goes on `element`: its owning window and a point on it.
+/// Both are read from the element's application.
 pub fn locate_element_click<B: Backend + ?Sized>(
 	backend: &mut B,
 	element: &AxHandle,
@@ -274,12 +275,13 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 		.props(element)?
 		.bounds
 		.ok_or_else(|| DesktopError::ax_failed(NO_CLICKABLE_BOUNDS))?;
+	let (x, y) = ax.click_point(element, bounds, click.mode)?;
 	let windows = backend.windows()?;
 	// Desktop refs and parent traversal can leave the snapshot's original
 	// window; only the live element can establish ownership.
 	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
 	let target = Target::Window(ax.window_id(element, &windows)?);
-	let event = click.at(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+	let event = click.at(x, y);
 	super::cursor::announce_element_click(&event);
 	Ok((target, event))
 }
@@ -551,7 +553,7 @@ pub trait Backend: Send {
 		}
 		Ok(ElementDelivery::Delivered)
 	}
-	/// Clicks `element`, a live element, at its center in the window that
+	/// Clicks `element`, a live element, at a point on it in the window that
 	/// holds it ([`locate_element_click`]). The backend reads both from the
 	/// element's application itself, as for [`Self::element_input`].
 	fn element_click(
@@ -590,6 +592,26 @@ pub trait Backend: Send {
 	}
 	fn raise_window(&mut self, id: &str, token: &OperationToken) -> CoreResult<()>;
 	fn ax(&mut self) -> Option<&mut dyn AxBackend>;
+	/// Before a read, waits until what `settle`'s input went to stops
+	/// changing ([`input_settle`]): bounded, ended by a cancel of `token`, and
+	/// never failing the read. This default reads a cheap fingerprint of the
+	/// windows ([`input_settle::fingerprint`]) until two reads in a row
+	/// agree, for at most [`input_settle::POLLED_CAP`] after the input.
+	fn settle_input(&mut self, settle: &InputSettle, token: &OperationToken) {
+		let now = Instant::now();
+		let until =
+			input_settle::wait_until(settle.sent, input_settle::POLLED_CAP, now, token.deadline());
+		if now >= until || token.check().is_err() {
+			return;
+		}
+		let settled = input_settle::until_stable(
+			|| input_settle::fingerprint(self, settle.window.as_deref()),
+			until,
+			Instant::now,
+			|pause| token.wait(pause),
+		);
+		log::debug!("read after input waited {:?} to settle: {settled:?}", now.elapsed());
+	}
 }
 
 pub trait AxBackend {
@@ -603,11 +625,20 @@ pub trait AxBackend {
 	/// windows.
 	fn window_id(&mut self, h: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String>;
 	fn props(&mut self, h: &AxHandle) -> CoreResult<AxProps>;
+	/// Choose a clickable point in the live bounds before aiming the cursor.
+	fn click_point(
+		&mut self,
+		_h: &AxHandle,
+		bounds: AxBounds,
+		_mode: DeliveryMode,
+	) -> CoreResult<(f64, f64)> {
+		Ok(bounds.center())
+	}
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>>;
 	/// Reads an element and its children for a tree walk, letting a backend
 	/// share one children read and skip bounds the walk does not need. A
-	/// backend may read only the first `max_children` children of an element
-	/// that has very many, counting the rest in [`AxProps::unread_children`].
+	/// backend may read a subset of up to `max_children` children, counting
+	/// the rest in [`AxProps::unread_children`].
 	fn walk_node(
 		&mut self,
 		h: &AxHandle,

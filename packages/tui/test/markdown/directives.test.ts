@@ -310,6 +310,26 @@ describe("file:line chips", () => {
 		expect(rows(source, 80).join("\n")).not.toContain("[F]");
 	});
 
+	it.each([
+		["Commits: `f474651040` (the change)", "Commits: [C]\u00a0f474651040 (the change)"],
+		["`cce6fa1`", "[C]\u00a0cce6fa1"],
+		[`\`${"3".repeat(39)}a\``, `[C]\u00a0${"3".repeat(39)}a`],
+	])("chips commit hash %s", (source, expected) => {
+		expect(rows(source, 80)).toEqual([expected]);
+	});
+
+	it.each([
+		"bare f474651040 in prose",
+		"`deadbeef`",
+		"`1234567`",
+		"`abc12`",
+		"`F474651040`",
+		`\`${"3".repeat(40)}a\``,
+		"[`f474651040`](https://example.com)",
+	])("leaves %s without a commit chip", source => {
+		expect(rows(source, 80).join("\n")).not.toContain("[C]");
+	});
+
 	it("wraps a chip's glyph with the start of its label", () => {
 		// At 26 cells the second glyph fits on the first row and its label does not: it used to be left there alone.
 		const drawn = renderMarkdown("Chips: src/a.ts:915, src/b.ts:633,", 26, { theme: loadThemeSync("dark") });
