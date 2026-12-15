@@ -1270,7 +1270,9 @@ export function SettingsWindow(props: {
 		const values: Record<string, string> = {};
 		const hints: Record<string, string> = {};
 		for (const item of rows()) {
-			values[item.id] = item.shown;
+			// Runtime choices store an opaque id (a microphone's `pulse:alsa_input…`); show its name instead.
+			const label = context.runtimeOptions?.get(item.id)?.find(option => option.value === item.shown)?.label;
+			values[item.id] = label === undefined ? item.shown : sanitizeDisplaySingleLine(label);
 			if (item.description && item.description !== prefsLine(item.description)) hints[item.id] = item.description;
 		}
 		const headless: string[] = [];

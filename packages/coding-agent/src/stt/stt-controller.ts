@@ -14,7 +14,7 @@ import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { cfgSttInputDevice, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -118,7 +118,12 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			this.#createCapture = openMicrophone;
+			// Read per capture so a microphone chosen in settings applies to the next dictation. Device ids
+			// are opened verbatim: ALSA PCM names may carry whitespace the native open matches exactly.
+			this.#createCapture = (onAudio, signal) => {
+				const deviceId = cfgSttInputDevice.get(this.#settings);
+				return openMicrophone(onAudio, signal, deviceId?.trim() ? deviceId : undefined);
+			};
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;

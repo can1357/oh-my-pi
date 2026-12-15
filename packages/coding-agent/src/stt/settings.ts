@@ -18,6 +18,19 @@ export const cfgSttEnabled = register({
 	},
 });
 
+export const cfgSttInputDevice = register({
+	id: "stt.inputDevice",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "interaction",
+		group: "Speech",
+		label: "Speech-to-Text Microphone",
+		description: "Microphone used for dictation on this machine, by device id; empty uses the system default",
+		options: "runtime",
+	},
+});
+
 /** Dictation source language as an ISO-639-1 code (`de`); empty auto-detects (local Whisper identifies it from the audio). */
 export const cfgSttLanguage = register({ id: "stt.language", type: "string", default: "en" });
 

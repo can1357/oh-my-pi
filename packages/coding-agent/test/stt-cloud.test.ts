@@ -8,9 +8,10 @@ import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
+import { AudioCapture } from "@oh-my-pi/pi-natives";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { cfgSttInputDevice, cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 
 import { dictationEditor, dictationOptions } from "./helpers/Ucodingagen26";
 
@@ -79,6 +80,31 @@ describe("STTController cloud transcription", () => {
 		expect(microphone).not.toHaveBeenCalled();
 		expect(transcribe).not.toHaveBeenCalled();
 		expect(options.showWarning).toHaveBeenCalled();
+	});
+
+	it("opens the stt.inputDevice microphone verbatim, and the system default when it is blank", async () => {
+		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({ text: "", usage: ZERO_USAGE });
+		const open = vi.spyOn(AudioCapture, "open").mockImplementation(() => ({
+			wait: async () => ({ stop: vi.fn() }),
+			cancel: vi.fn(),
+		}));
+		controller = new STTController({ settings, registry: registryFor(cloud) });
+		const editor = dictationEditor();
+		const options = dictationOptions();
+		const dictate = async () => {
+			await controller!.toggle(editor, options);
+			await controller!.toggle(editor, options);
+		};
+
+		// ALSA PCM names are matched exactly, trailing space included.
+		cfgSttInputDevice.set(settings, "alsa:USB Mic ");
+		await dictate();
+		expect(open).toHaveBeenLastCalledWith(16_000, expect.any(Function), { deviceId: "alsa:USB Mic " });
+
+		cfgSttInputDevice.set(settings, "  ");
+		await dictate();
+		expect(open).toHaveBeenLastCalledWith(16_000, expect.any(Function), undefined);
+		expect(open).toHaveBeenCalledTimes(2);
 	});
 
 	it("buffers microphone PCM into a valid mono 16-bit WAV and commits the cloud transcript", async () => {
