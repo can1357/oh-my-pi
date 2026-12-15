@@ -18,7 +18,7 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	/** A session with mock tools named `toolNames` and the agent loop stubbed out. */
-	function create(toolNames: readonly string[] = ["task", "eval"], modelId = "claude-sonnet-4-5") {
+	function create(toolNames: readonly string[] = ["task", "eval"], modelId = "claude-haiku-4-5") {
 		const created = harness.create({
 			model: getBundledModel("anthropic", modelId),
 			config: { thinkingLevel: Effort.High },
@@ -93,7 +93,7 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it.each([
-		["a disabled ultrathink keyword does not force", "claude-sonnet-4-5", "ultrathink the refactor", Effort.Low, 1],
+		["a disabled ultrathink keyword does not force", "claude-haiku-4-5", "ultrathink the refactor", Effort.Low, 1],
 		[
 			"chillax resolves to the model floor without classifying",
 			"claude-sonnet-5-5",
@@ -118,7 +118,7 @@ describe("AgentSession magic keyword settings", () => {
 	it.each([
 		["takes per-message effort", "anthropic", "claude-sonnet-5-5", Effort.Low],
 		["takes configuration updates", "openai-codex", "gpt-6-astra", Effort.Low],
-		["needs a stable effort", "anthropic", "claude-sonnet-4-5", Effort.High],
+		["needs a stable effort", "anthropic", "claude-haiku-4-5", Effort.High],
 	] as const)(
 		"a chillax steer mid-turn on a model that %s sets the next request's effort",
 		async (_label, provider, id, next) => {

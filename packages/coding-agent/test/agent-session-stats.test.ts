@@ -6,7 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose, haiku } from "./helpers/t-agent-session-7";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -15,7 +15,7 @@ function usage(input: number, output = 0, extra: Partial<Usage> = {}): Usage {
 }
 
 function reply(text: string, extra: Partial<AssistantMessage> = {}): AssistantMessage {
-	return { ...createAssistantMessage(text), model: sonnet().id, timestamp: 1, ...extra };
+	return { ...createAssistantMessage(text), model: haiku().id, timestamp: 1, ...extra };
 }
 
 const resultBase = { role: "toolResult" as const, toolName: "read", isError: false, timestamp: 3 };
@@ -106,7 +106,7 @@ describe("AgentSession session stats", () => {
 		const { session } = createTestSession({
 			messages: [{ role: "user", content: "Hello", timestamp: 1 }, reply("ok", { usage: usage(120_000, 2) })],
 		});
-		const contextWindow = sonnet().contextWindow!;
+		const contextWindow = haiku().contextWindow!;
 
 		const directUsage = session.getContextUsage();
 
@@ -199,7 +199,7 @@ describe("AgentSession session stats", () => {
 	});
 
 	it("drops anchored tool schemas after switching to a model that defers them", () => {
-		const inlineModel: Model = { ...sonnet(), toolSchemasInContext: true };
+		const inlineModel: Model = { ...haiku(), toolSchemasInContext: true };
 		const tool: AgentTool = {
 			name: "mcp__catalog__search",
 			label: "Search",

@@ -59,7 +59,7 @@ beforeAll(() => {
 	installInMemoryRelay();
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	modelRegistry = new ModelRegistry(authStorage);
-	model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 });
 
 afterEach(runDeferred);

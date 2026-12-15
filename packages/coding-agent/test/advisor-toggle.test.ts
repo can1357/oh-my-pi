@@ -52,7 +52,7 @@ describe("AgentSession advisor toggle", () => {
 		authStorage = createInMemoryAuthStorage();
 		for (const provider of ["anthropic", "openai", "openrouter"]) authStorage.keys.setRuntime(provider, "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		replacementModel = getBundledModel("openai", "gpt-4o-mini")!;
 		advisorRole = `${model.provider}/${model.id}`;
 		replacementRole = `${replacementModel.provider}/${replacementModel.id}`;
@@ -106,7 +106,7 @@ describe("AgentSession advisor toggle", () => {
 			content: [{ type: "text", text: "reviewed" }],
 			api: "anthropic-messages",
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 			usage: {
 				input: 1,
 				output: 1,
@@ -165,11 +165,11 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	it("toggles the advisor and its runtime on and off", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 		expect(session.toggleAdvisorEnabled()).toBe(true);
 		expect(session.isAdvisorActive()).toBe(true);
 		expect(session.isAdvisorEnabled()).toBe(true);
-		expect(session.formatAdvisorStatus()).toContain("Advisor is enabled (anthropic/claude-sonnet-4-5)");
+		expect(session.formatAdvisorStatus()).toContain("Advisor is enabled (anthropic/claude-haiku-4-5)");
 
 		expect(session.toggleAdvisorEnabled()).toBe(false);
 		expect(session.isAdvisorActive()).toBe(false);
@@ -322,7 +322,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("enables per session only, even when sessions share a default-off Settings", () => {
 		const shared = Settings.isolated({ "compaction.enabled": false });
-		shared.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		shared.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 		cfgAdvisorEnabled.override(shared, false);
 		const sessionA = newSession({ agent: session.agent, settings: shared });
 		const sessionB = newSession({ agent: session.agent, settings: shared });

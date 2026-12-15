@@ -98,7 +98,7 @@ describe("session exit diagnostics", () => {
 	}
 
 	function createSession(sessionManager: SessionManager, modelRegistry: ModelRegistry): Agent {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected built-in anthropic model to exist");
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },

@@ -225,7 +225,7 @@ function anthropicResponse(id: string): Response {
 				id,
 				type: "message",
 				role: "assistant",
-				model: "claude-sonnet-4-5",
+				model: "claude-haiku-4-5",
 				content: [],
 				stop_reason: null,
 				stop_sequence: null,
@@ -257,7 +257,7 @@ it("keeps the Anthropic main prefix and thinking parameters on composer predicti
 	await using kit = new LeanSessionKit("pi-anthropic-side-", { keys: ["anthropic"] });
 	const session = await kit.start({
 		// A budget-thinking model: a changed budget or a dropped `thinking` block invalidates the cached messages.
-		model: { ...getBundledModel("anthropic", "claude-sonnet-4-5"), baseUrl: server.url.href },
+		model: { ...getBundledModel("anthropic", "claude-haiku-4-5"), baseUrl: server.url.href },
 		thinkingLevel: ThinkingLevel.High,
 		cacheWarming: "off",
 	});

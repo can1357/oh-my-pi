@@ -985,7 +985,7 @@ describe("todo backend", () => {
 			options: Partial<CreateAgentSessionOptions> = {},
 		) {
 			const opened = await open([pi => pi.registerTodoBackend({ id: "veto", replace() {}, apply })], "veto", {
-				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				model: getBundledModel("anthropic", "claude-haiku-4-5"),
 				...options,
 			});
 			opened.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");

@@ -137,7 +137,7 @@ function textOf(content: unknown): string {
 
 const probe: FocusProbe = {
 	open: async (id, registry, overrides) => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("bundled model missing");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -184,7 +184,7 @@ const probe: FocusProbe = {
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
 	},
 	beginRequest: async id => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("bundled model missing");
 		local(id).requests.begin(model).instrument({}).onSseEvent?.({ event: "message_start", data: "{}", raw: [] });
 	},

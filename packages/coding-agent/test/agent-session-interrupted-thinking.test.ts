@@ -17,7 +17,7 @@ import {
 	createExtensionSession,
 	createTestSession,
 	disposeTestSessions,
-	sonnet,
+	haiku,
 	type TestSession,
 } from "./helpers/t-agent-session-7";
 
@@ -43,7 +43,7 @@ const isHiddenEntry = (entry: SessionEntry) =>
 const isAssistantEntry = (entry: SessionEntry) => entry.type === "message" && entry.message.role === "assistant";
 
 describe("convertToLlm empty user-interrupted assistant", () => {
-	const empty = interrupted([], USER_INTERRUPT_LABEL, sonnet());
+	const empty = interrupted([], USER_INTERRUPT_LABEL, haiku());
 	const requestControls: AssistantMessage["requestControls"] = {
 		messageIndex: 0,
 		tools: { declared: ["read", "grep"], deferred: [], active: ["read"] },
@@ -124,7 +124,7 @@ describe("AgentSession interrupted thinking persistence", () => {
 		const harness = await createSession();
 		const messages = await emitAssistantEnd(harness, thinking(), isHiddenEntry);
 		const mock = createMockModel({ handler: { content: ["done"] } });
-		for (const reader of [GPT, sonnet(), GPT]) {
+		for (const reader of [GPT, haiku(), GPT]) {
 			const expected = reader === GPT;
 			// Side requests can override the session's model even when its history and caches are unchanged.
 			const side = await harness.session.convertMessagesToLlm(messages, undefined, reader);
@@ -144,8 +144,8 @@ describe("AgentSession interrupted thinking persistence", () => {
 	});
 
 	it("skips hidden continuity for a Claude target — reasoning never replays as text", async () => {
-		const harness = await createSession(sonnet());
-		const message = thinking(REASONING_TEXT, undefined, sonnet());
+		const harness = await createSession(haiku());
+		const message = thinking(REASONING_TEXT, undefined, haiku());
 		const messages = await emitAssistantEnd(harness, message);
 
 		// Thinking stays on the assistant for display/reload; the provider transform

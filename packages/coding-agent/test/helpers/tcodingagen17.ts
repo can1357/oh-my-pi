@@ -33,7 +33,7 @@ export function assistantMessage(
 		content: typeof content === "string" ? [{ type: "text", text: content }] : content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		usage: zeroUsage,
 		stopReason: "stop",
 		timestamp: Date.now(),
@@ -49,7 +49,7 @@ export interface ModeFixture {
 }
 
 /**
- * Registers hooks building a fresh tool-less claude-sonnet-4-5 {@link AgentSession} and its
+ * Registers hooks building a fresh tool-less claude-haiku-4-5 {@link AgentSession} and its
  * {@link InteractiveMode} per test. `streaming` pins `isStreaming` true and treats every tool as a built-in.
  */
 export function useInteractiveMode(options: { streaming?: boolean; initialized?: boolean } = {}): ModeFixture {
@@ -70,8 +70,8 @@ export function useInteractiveMode(options: { streaming?: boolean; initialized?:
 	});
 	beforeEach(() => {
 		tempDir = TempDir.createSync("pi-mode-fixture-");
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 test model");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),

@@ -73,7 +73,7 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
-			model: getBundledModel("anthropic", "claude-sonnet-4-5") ?? mock,
+			model: getBundledModel("anthropic", "claude-haiku-4-5") ?? mock,
 			systemPrompt: ["Test"],
 			tools,
 			messages: [],

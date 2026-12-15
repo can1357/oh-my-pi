@@ -79,8 +79,8 @@ describe("AgentSession bash session ownership", () => {
 		extensionRunner?: ExtensionRunner,
 		responseContent: () => string[] = () => ["Done"],
 	): AgentSession {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 model to exist");
 		const mock = createMockModel({ handler: () => ({ content: responseContent() }) });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -133,7 +133,7 @@ describe("AgentSession bash session ownership", () => {
 	/** A persisted manager a session can switch to; the mock reply's model id is not registered. */
 	async function createSwitchableManager(): Promise<SessionManager> {
 		const manager = SessionManager.create(tempDir.path(), sessionsDir());
-		manager.appendModelChange("anthropic/claude-sonnet-4-5");
+		manager.appendModelChange("anthropic/claude-haiku-4-5");
 		manager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 		manager.appendMessage(createAssistantMessage("seed reply"));
 		await manager.ensureOnDisk();

@@ -170,7 +170,7 @@ describe("AgentSession python cleanup", () => {
 	});
 
 	function sessionOptions(overrides: Partial<CreateAgentSessionOptions> = {}): CreateAgentSessionOptions {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const agentDir = TempDir.createSync("pi-python-cleanup-agentdir-");
 		tempDirs.push(agentDir);

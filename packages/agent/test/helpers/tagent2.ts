@@ -16,7 +16,7 @@ export const HISTORY_TEXT = "history msg";
 /** Text that only the turn-prefix summary request carries. */
 export const TURN_PREFIX_TEXT = "turn prefix msg";
 
-export const sonnet = (): Model => getBundledModel("anthropic", "claude-sonnet-4-5");
+export const haiku = (): Model => getBundledModel("anthropic", "claude-haiku-4-5");
 
 export const userMessage = (text: string, timestamp = Date.now()): AgentMessage => ({
 	role: "user",

@@ -212,11 +212,6 @@ const GITLAB_DUO_MODEL_IDENTITIES: Readonly<Record<string, GitLabDuoModelIdentit
 		referenceProvider: "anthropic",
 		referenceModelId: "claude-opus-4-5-20251101",
 	},
-	"duo-chat-sonnet-4-5": {
-		upstreamModelId: "claude-sonnet-4-5-20250929",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-sonnet-4-5-20250929",
-	},
 	"duo-chat-haiku-4-5": {
 		upstreamModelId: "claude-haiku-4-5-20251001",
 		referenceProvider: "anthropic",

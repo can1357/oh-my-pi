@@ -22,8 +22,8 @@ it("describes an @-mentioned image for a text-only model (#16853)", async () => 
 	const authStorage = await AuthStorage.create(":memory:");
 	using _authCleanup = { [Symbol.dispose]: () => authStorage.close() };
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!bundled) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!bundled) throw new Error("Expected claude-haiku-4-5 model to exist");
 	const textOnly: Model = { ...bundled, input: ["text"] };
 	const mock = createMockModel({ responses: [{ content: ["ok"] }] });
 	const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });

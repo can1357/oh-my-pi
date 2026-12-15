@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness({});
 
@@ -12,7 +12,7 @@ async function setup() {
 		api = extensionApi;
 	}, sessionManager);
 	const { agent } = h.create({ sessionManager, extensionRunner });
-	const message = assistantMessage(sonnet(), [{ type: "text", text: "x" }]);
+	const message = assistantMessage(haiku(), [{ type: "text", text: "x" }]);
 	const emit = (delta: string) =>
 		agent.emitExternalEvent({
 			type: "message_update",

@@ -4,7 +4,7 @@ import { createSnapcompactSavingsRecorder } from "@oh-my-pi/pi-coding-agent/sess
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function model() {
-	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!bundled) throw new Error("Missing bundled journal fixture model");
 	return bundled;
 }

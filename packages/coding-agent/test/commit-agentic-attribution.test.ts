@@ -32,7 +32,7 @@ it("attributes generated messages to the agent and completes the proposal before
 		state = options.state;
 		return [];
 	});
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("Missing bundled model");
 
 	await runCommitAgentSession({

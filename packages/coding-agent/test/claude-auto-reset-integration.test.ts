@@ -164,8 +164,8 @@ describe("Claude saved-reset trigger integration", () => {
 	/** A session over one stored Claude account; by default quota-blocked with a live listing and no usage report. */
 	function buildSession(options: SessionOptions = {}) {
 		const { report = null, status = claudeStatus(true), blocked = true } = options;
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5 to exist");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected bundled anthropic/claude-haiku-4-5 to exist");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL, orgId: ORG_ID });
 		vi.spyOn(authStorage.oauth, "accounts").mockReturnValue([

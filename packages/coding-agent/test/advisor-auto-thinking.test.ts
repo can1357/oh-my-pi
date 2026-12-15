@@ -12,7 +12,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("advisor auto thinking level", () => {
 	let modelRegistry: ModelRegistry;
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 
 	beforeAll(() => {
 		const authStorage = createInMemoryAuthStorage();

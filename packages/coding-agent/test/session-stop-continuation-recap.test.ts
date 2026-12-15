@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 
 // A well-formed `start`, then a `done` whose message drops `content`, as a proxy-wrapped stream did.
 const malformedContentStream: StreamFn = model => {
@@ -34,7 +34,7 @@ describe("session_stop block continuation — idle recap resilience (#4323)", ()
 			sideStreamFn: malformedContentStream,
 			messages: [
 				{ role: "user", content: [{ type: "text", text: "Hi" }], timestamp: Date.now() },
-				assistantMessage(sonnet(), [{ type: "text", text: "Hello" }]),
+				assistantMessage(haiku(), [{ type: "text", text: "Hello" }]),
 				...Array.from({ length: 8 }, () => continuation),
 			],
 		});

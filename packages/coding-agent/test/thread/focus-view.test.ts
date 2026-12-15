@@ -319,7 +319,7 @@ describe("focused view of a worker-homed agent session", () => {
 				.flatMap(seg => seg.spans.map(span => span.t))
 				.join("");
 		const before = render();
-		expect(before).toContain("Sonnet");
+		expect(before).toContain("Haiku");
 		const selectors = remote.getAvailableEffortSelectors();
 		const expected = selectors[selectors.indexOf(ThinkingLevel.Low) + 1];
 		const next = remote.cycleThinkingLevel();

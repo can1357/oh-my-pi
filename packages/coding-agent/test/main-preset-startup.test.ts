@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 setDefaultTimeout(30_000);
 
 const sourceDir = path.resolve(import.meta.dir, "../src");
-const SONNET = "anthropic/claude-sonnet-4-5";
+const HAIKU = "anthropic/claude-haiku-4-5";
 const OPUS = "anthropic/claude-opus-4-5";
 
 /**
@@ -22,13 +22,13 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp", "--no-prewalk", "--no-session",
 			...${JSON.stringify(args)}, "-p", "hello"];
 		const settings = Settings.isolated({
-			enabledModels: [${JSON.stringify(SONNET)}, ${JSON.stringify(OPUS)}],
+			enabledModels: [${JSON.stringify(HAIKU)}, ${JSON.stringify(OPUS)}],
 			modelPresets: { deep: { modelRoles: { default: ${JSON.stringify(OPUS)} } } },
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
 			marketplace: { autoUpdate: "off" }, telemetry: { otlpExportEnabled: false }
 		});
 		// Config, not a runtime override (which \`isolated\` writes): a launch override would outrank the preset.
-		settings.setModelRole("default", ${JSON.stringify(SONNET)});
+		settings.setModelRole("default", ${JSON.stringify(HAIKU)});
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "fixture-only");
 		const stop = new Error("fixture captured the startup options");
@@ -91,7 +91,7 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 describe("startup on a model preset", () => {
 	// Startup resolves the scope and default model before the session exists; the preset must already decide them.
 	test("--preset decides the startup default model inside an enabledModels scope", async () => {
-		expect(await startupModel([])).toBe(SONNET);
+		expect(await startupModel([])).toBe(HAIKU);
 		expect(await startupModel(["--preset", "deep"])).toBe(OPUS);
 	});
 });

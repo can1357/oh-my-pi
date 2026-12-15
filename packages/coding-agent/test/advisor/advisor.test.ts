@@ -842,7 +842,7 @@ describe("advisor", () => {
 			onChatUsage: vi.fn(),
 			costEstimator: vi.fn(),
 		};
-		const identity = { id: "session-1-advisor", name: "Advisor", description: "anthropic/claude-sonnet-4-5" };
+		const identity = { id: "session-1-advisor", name: "Advisor", description: "anthropic/claude-haiku-4-5" };
 		expect(deriveAdvisorTelemetry(primary, identity)).toEqual({
 			...primary,
 			agent: identity,
@@ -852,7 +852,7 @@ describe("advisor", () => {
 
 	describe("AdvisorRuntime", () => {
 		it("hands an advisor that cannot see images their descriptions instead of `[image]`", async () => {
-			const vision = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const vision = getBundledModel("anthropic", "claude-haiku-4-5")!;
 			const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "advisor-image-"));
 			const descriptions = new ImageDescriptions(() => ({
 				modelRegistry: {

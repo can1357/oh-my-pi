@@ -24,7 +24,7 @@ async function createMode(opts: { flushFails?: boolean } = {}) {
 
 	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+	const model = modelRegistry.find("anthropic", "claude-haiku-4-5")!;
 
 	const initialTools = await createTools(
 		{ cwd: tempDir.path(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => "*", settings },

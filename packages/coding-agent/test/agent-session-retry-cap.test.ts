@@ -40,7 +40,7 @@ import {
 	lastAssistant,
 	MINI,
 	recordEvents,
-	SONNET,
+	HAIKU,
 	sel,
 	turn,
 } from "./helpers/retry-fallback-harness";
@@ -155,7 +155,7 @@ interface Call {
 type Respond = (call: Call) => Reply | Promise<Reply>;
 
 interface RetrySetup {
-	/** Initial model; default {@link SONNET}. */
+	/** Initial model; default {@link HAIKU}. */
 	model?: string | Model;
 	/** Replies in call order (the last repeats), or a per-call responder. */
 	replies?: readonly Reply[] | Respond;
@@ -243,7 +243,7 @@ describe("AgentSession retry delay cap", () => {
 	});
 
 	function retrySession(setup: RetrySetup = {}) {
-		const model = typeof setup.model === "object" ? setup.model : bundled(setup.model ?? SONNET);
+		const model = typeof setup.model === "object" ? setup.model : bundled(setup.model ?? HAIKU);
 		const registry = setup.registry ?? modelRegistry;
 		const replies = setup.replies ?? [];
 		const respond: Respond =
@@ -759,7 +759,7 @@ describe("AgentSession retry delay cap", () => {
 			clock: false,
 			settings: {
 				"retry.baseDelayMs": 5,
-				"retry.fallbackChains": { [GO_FLASH]: [SONNET] },
+				"retry.fallbackChains": { [GO_FLASH]: [HAIKU] },
 				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			},
 			replies: ({ model }) =>
@@ -770,14 +770,14 @@ describe("AgentSession retry delay cap", () => {
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		await turn(session, "Primary hits its usage limit");
-		expect(requested).toEqual([GO_FLASH, SONNET]);
+		expect(requested).toEqual([GO_FLASH, HAIKU]);
 		// Past the 30-minute heuristic, still inside the reported window.
 		now = startMs + 31 * 60_000;
 		await turn(session, "Primary is still exhausted");
-		expect(requested).toEqual([GO_FLASH, SONNET, SONNET]);
+		expect(requested).toEqual([GO_FLASH, HAIKU, HAIKU]);
 		now = startMs + 7_260_000;
 		await turn(session, "Primary has reset");
-		expect(requested).toEqual([GO_FLASH, SONNET, SONNET, GO_FLASH]);
+		expect(requested).toEqual([GO_FLASH, HAIKU, HAIKU, GO_FLASH]);
 		expect(session.model).toMatchObject({ provider: "opencode-go", id: "deepseek-v4-flash" });
 	});
 
@@ -806,7 +806,7 @@ describe("AgentSession retry delay cap", () => {
 			settings: {
 				"retry.baseDelayMs": 5,
 				"retry.maxRetries": 1,
-				"retry.fallbackChains": { [GO_FLASH]: [SONNET] },
+				"retry.fallbackChains": { [GO_FLASH]: [HAIKU] },
 				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			},
 			replies: async ({ model, options }) => {
@@ -831,12 +831,12 @@ describe("AgentSession retry delay cap", () => {
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		await turn(session, "Transient failure, then account A hits its usage limit");
-		expect(requested).toEqual([GO_FLASH, GO_FLASH, SONNET]);
+		expect(requested).toEqual([GO_FLASH, GO_FLASH, HAIKU]);
 		expect(primaryKeys[1]).toBe(primaryKeys[0]);
 		// Past the 30-minute heuristic, still inside A's two-day window.
 		now = startMs + 31 * 60_000;
 		await turn(session, "Account B can serve the primary");
-		expect(requested).toEqual([GO_FLASH, GO_FLASH, SONNET, GO_FLASH]);
+		expect(requested).toEqual([GO_FLASH, GO_FLASH, HAIKU, GO_FLASH]);
 		expect(primaryKeys.at(-1)).not.toBe(primaryKeys[0]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `ok:${GO_FLASH}` });
 	});
@@ -866,7 +866,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, GPT55]);
+		expect(requested).toEqual([HAIKU, GO_PRO, GPT55, GO_FLASH, GPT55]);
 		expect(events("retry_fallback_applied")).toContainEqual(
 			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
 		);
@@ -1063,12 +1063,12 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-		expect(requested).toEqual([SONNET]);
+		expect(requested).toEqual([HAIKU]);
 		expect(keys).toHaveLength(4);
 		expect(new Set(keys).size).toBe(4);
 		expect(events("auto_retry_start")).toHaveLength(0);
 		expect(events("auto_retry_end")).toHaveLength(0);
-		expect(session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+		expect(session.model).toMatchObject({ provider: "anthropic", id: "claude-haiku-4-5" });
 		for (const context of contexts) {
 			expect(context.messages.filter(message => message.role === "user")).toHaveLength(1);
 		}
@@ -1105,7 +1105,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-		expect(requested).toEqual([SONNET, SONNET]);
+		expect(requested).toEqual([HAIKU, HAIKU]);
 		expect([...keys].sort()).toEqual(["anthropic-key-1", "anthropic-key-2"]);
 		expect(lastAssistant(session)).toMatchObject({
 			stopReason: "stop",
@@ -1139,7 +1139,7 @@ describe("AgentSession retry delay cap", () => {
 		});
 
 		expect(attemptedKeys.sort()).toEqual(keys);
-		expect(requested).toEqual(outcome === "fallback" ? [SONNET, SONNET, GPT55] : [SONNET, SONNET]);
+		expect(requested).toEqual(outcome === "fallback" ? [HAIKU, HAIKU, GPT55] : [HAIKU, HAIKU]);
 		expect(Math.max(0, ...waits())).toBeLessThan(1_800_000);
 		if (outcome === "exhausted") {
 			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: spent });
@@ -1423,7 +1423,7 @@ describe("AgentSession retry delay cap", () => {
 		});
 		const { session, events } = retrySession({
 			replies: [{ content: ["Primary complete"] }],
-			roles: { default: SONNET, advisor: CODEX },
+			roles: { default: HAIKU, advisor: CODEX },
 			settings: {
 				"advisor.syncBacklog": "1",
 				"retry.maxRetries": 0,

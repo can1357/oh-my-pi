@@ -175,7 +175,7 @@ omp auth-gateway check   [--strict] [--json]
 {
 	"ci": {
 		"tokenSha256": "<hex SHA-256 of the client's token>",
-		"models": ["anthropic/claude-sonnet-4-5", "openai-codex/*"],
+		"models": ["anthropic/claude-sonnet-5-5", "openai-codex/*"],
 		"accounts": {
 			"anthropic": ["email:ci@example.com|org:org-team"],
 			"openai-codex": ["email:ci@example.com|org:ws-team"]

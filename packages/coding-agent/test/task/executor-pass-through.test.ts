@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
-const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
+const haiku = () => bundledModel("anthropic", "claude-haiku-4-5");
 
 function preloaded(extensionPath: string, toolPath: string) {
 	const preloadedExtensionPaths = [extensionPath];
@@ -206,13 +206,13 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		const fake = yieldingSession();
 		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
 		// A nested spawn's owner is a parent subagent whose advisor role overrides the root's.
-		const settings = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
+		const settings = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-haiku-4-5" } });
 
 		const { forwarded } = await spawnWith({ settings, agent: { ...taskAgent, advisor: "@advisor:high" } }, fake);
 
-		expect(forwarded?.settings?.getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
+		expect(forwarded?.settings?.getModelRole("advisor")).toBe("anthropic/claude-haiku-4-5:high");
 		expect(appendSessionInit).toHaveBeenCalledWith(
-			expect.objectContaining({ advisor: "anthropic/claude-sonnet-4-5:high" }),
+			expect.objectContaining({ advisor: "anthropic/claude-haiku-4-5:high" }),
 		);
 	});
 
@@ -250,8 +250,8 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		// The ceiling rides into the session so retry-fallback recovery can re-clamp after model swaps.
 		expect(await resolve(sol(), "", { effort: "hi" }, "low")).toEqual([ThinkingLevel.Low, Effort.Low]);
 		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
-		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
-		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
+		expect((await resolve(haiku(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
+		expect((await resolve(haiku(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
 	});
 
 	it("task.maxEffortByModel lowers the effort ceiling only for matching models", async () => {
@@ -272,9 +272,9 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(capped?.thinkingLevel).toBe(ThinkingLevel.Low);
 		// The session keeps a per-model ceiling, so a retry fallback onto another model gets that model's own cap.
 		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sol())).toBe(Effort.Low);
-		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sonnet())).toBe(Effort.Max);
+		expect(effortCeilingFor(capped?.thinkingLevelCeiling, haiku())).toBe(Effort.Max);
 		// Non-matching models keep the global ceiling.
-		expect((await spawn(sonnet(), byModel))?.thinkingLevel).toBe((await spawn(sonnet(), {}))?.thinkingLevel);
+		expect((await spawn(haiku(), byModel))?.thinkingLevel).toBe((await spawn(haiku(), {}))?.thinkingLevel);
 		// A per-model entry never raises task.maxEffort.
 		expect(
 			(await spawn(sol(), { "task.maxEffort": "low", "task.maxEffortByModel": { "gpt-5.6-sol": "max" } }))
@@ -310,7 +310,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 	});
 
 	it("persists an explicit role from a caller model override", async () => {
-		const model = sonnet();
+		const model = haiku();
 		const fake = yieldingSession();
 		const initSpy = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
 
@@ -392,7 +392,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 
 	it("applies the dispatch-resolved override to the effective model selected by task policy", async () => {
 		const { result, forwarded } = await spawnWith({
-			agent: scout(selectorOf(sonnet())),
+			agent: scout(selectorOf(haiku())),
 			modelOverride: [selectorOf(sol())],
 			serviceTierOverride: "scale",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
@@ -429,10 +429,10 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 
 	it("lets an unsupported concrete override beat the global tier without crossing families", async () => {
 		const { forwarded } = await spawnWith({
-			agent: { ...taskAgent, name: "reviewer", model: [selectorOf(sonnet())] },
+			agent: { ...taskAgent, name: "reviewer", model: [selectorOf(haiku())] },
 			serviceTierOverride: "scale",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: fakeModelRegistry(sonnet()),
+			modelRegistry: fakeModelRegistry(haiku()),
 		});
 
 		expect(childTiers(forwarded)).toEqual({});
@@ -442,11 +442,11 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 		const parentModel = sol();
 		// The requested Anthropic model has no working credentials; the parent's OpenAI model does.
 		const { result, forwarded } = await spawnWith({
-			agent: scout(selectorOf(sonnet())),
+			agent: scout(selectorOf(haiku())),
 			parentActiveModelPattern: selectorOf(parentModel),
 			serviceTierOverride: "scale",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: fakeModelRegistry([sonnet(), parentModel], async model =>
+			modelRegistry: fakeModelRegistry([haiku(), parentModel], async model =>
 				model.provider === parentModel.provider ? "test-key" : undefined,
 			),
 		});
@@ -469,7 +469,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 		expect(forwarded?.model).toBeUndefined();
 		expect(forwarded?.modelPattern).toEqual(["extension/deferred-model"]);
 		// Whichever family the session settles on gets the tier — and only that family.
-		expect(childTiers(forwarded, sonnet())).toEqual({ anthropic: "priority" });
+		expect(childTiers(forwarded, haiku())).toEqual({ anthropic: "priority" });
 		expect(childTiers(forwarded, sol())).toEqual({ openai: "priority" });
 		expect(childTiers(forwarded, undefined)).toEqual({});
 	});

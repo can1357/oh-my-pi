@@ -46,7 +46,7 @@ describe("SpeechEnhancer rewriting", () => {
 	}
 
 	it("uses a reasoning-safe rewrite budget when the catalog disables reasoning", async () => {
-		const model = { ...getBundledModel("anthropic", "claude-sonnet-4-5")!, reasoning: false };
+		const model = { ...getBundledModel("anthropic", "claude-haiku-4-5")!, reasoning: false };
 		const [, , options] = await rewrite(model, [model], "Spoken text");
 		expect(options).toMatchObject({ disableReasoning: true, maxTokens: 1536 });
 	});

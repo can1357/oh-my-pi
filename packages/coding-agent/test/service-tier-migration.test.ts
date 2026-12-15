@@ -22,7 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 const openAIModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+const anthropicModel = getBundledModel("anthropic", "claude-haiku-4-5");
 const googleModel = getBundledModel("google", "gemini-2.5-flash");
 
 // Locks the back-compat migration of the legacy single `serviceTier` enum (with

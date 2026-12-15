@@ -129,14 +129,14 @@ describe("SelectorController model selector writes", () => {
 	}
 
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
-		const sonnet = model("claude-sonnet-4-5");
-		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
-		const { controller, showError } = start(settings, sonnet);
+		const haiku = model("claude-haiku-4-5");
+		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-haiku-4-5:high" } });
+		const { controller, showError } = start(settings, haiku);
 		session!.setThinkingLevel(Effort.Low);
 		const first = openModelPicker(controller);
 
 		// The slider opens on the level the session runs at.
-		expect(first.options.thinkingLevelFor?.(sonnet)).toBe(Effort.Low);
+		expect(first.options.thinkingLevelFor?.(haiku)).toBe(Effort.Low);
 		// Esc after moving the slider on the current model keeps the moved level.
 		first.callbacks.onKeepThinking?.(Effort.Medium);
 		first.callbacks.onCancel();
@@ -144,28 +144,28 @@ describe("SelectorController model selector writes", () => {
 
 		// Picking the current model again with the slider untouched keeps it.
 		const second = openModelPicker(controller);
-		await second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		await second.callbacks.onPick(haiku, "anthropic/claude-haiku-4-5", {});
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 		expect(showError).not.toHaveBeenCalled();
 	});
 
 	it("shows auto's resolved level once a turn settles it, and an untouched pick keeps auto", async () => {
-		const sonnet = model("claude-sonnet-4-5");
-		const { controller, showError } = start(Settings.isolated(), sonnet);
+		const haiku = model("claude-haiku-4-5");
+		const { controller, showError } = start(Settings.isolated(), haiku);
 		vi.spyOn(session!.agent, "prompt").mockResolvedValue(undefined);
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
 		session!.setThinkingLevel(AUTO_THINKING);
 
 		// Unresolved auto shows as auto.
 		const pending = openModelPicker(controller);
-		expect(pending.options.thinkingLevelFor?.(sonnet)).toBe(AUTO_THINKING);
+		expect(pending.options.thinkingLevelFor?.(haiku)).toBe(AUTO_THINKING);
 		pending.callbacks.onCancel();
 
 		await session!.prompt("Implement a focused parser fix");
 		const { callbacks, options } = openModelPicker(controller);
-		expect(options.thinkingLevelFor?.(sonnet)).toBe(Effort.High);
+		expect(options.thinkingLevelFor?.(haiku)).toBe(Effort.High);
 
-		await callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		await callbacks.onPick(haiku, "anthropic/claude-haiku-4-5", {});
 		expect(session!.configuredThinkingLevel()).toBe(AUTO_THINKING);
 		expect(showError).not.toHaveBeenCalled();
 	});
@@ -191,7 +191,7 @@ describe("SelectorController model selector writes", () => {
 				modelRoles: { smol: "anthropic/claude-opus-4-5" },
 				cycleOrder: ["smol"],
 			});
-			const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+			const { controller, showError } = start(settings, model("claude-haiku-4-5"));
 			const { callbacks, options } = openModelPicker(controller);
 			const smol = options.quickRoles?.find(entry => entry.role === "smol");
 			if (!smol) throw new Error("the smol quick role was not offered");
@@ -212,8 +212,8 @@ describe("SelectorController model selector writes", () => {
 
 	it("applies a pick of a different model made while the first apply is in flight", async () => {
 		const opus = model("claude-opus-4-5");
-		const sonnet = model("claude-sonnet-4-5");
-		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
+		const haiku = model("claude-haiku-4-5");
+		const { controller, showError } = start(Settings.isolated(), model("claude-haiku-4-5"));
 		const { callbacks } = openModelPicker(controller);
 
 		// A deliberate pick of another model lands while the first apply is still awaiting
@@ -225,13 +225,13 @@ describe("SelectorController model selector writes", () => {
 			return realSetModelTemporary(picked, level);
 		});
 		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", {});
-		const second = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		const second = callbacks.onPick(haiku, "anthropic/claude-haiku-4-5", {});
 		await Promise.all([first, second]);
 
 		// The second pick applied despite the first being in flight and slower: the session
 		// ends on it, with one model_change recorded for the final choice.
 		expect(modelChanges()).toHaveLength(1);
-		expect(session!.model?.id).toBe("claude-sonnet-4-5");
+		expect(session!.model?.id).toBe("claude-haiku-4-5");
 		expect(showError).not.toHaveBeenCalled();
 	});
 
@@ -239,7 +239,7 @@ describe("SelectorController model selector writes", () => {
 		const overlayPath = tempDir.join("overlay.yml");
 		await Bun.write(overlayPath, YAML.stringify({ retry: { fallbackChains: { smol: ["overlay/cheap"] } } }));
 		const settings = await projectSettings(undefined, [overlayPath]);
-		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const { controller, showError } = start(settings, model("claude-haiku-4-5"));
 
 		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"]);
 		await settings.flush();
@@ -255,11 +255,11 @@ describe("SelectorController model selector writes", () => {
 		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
 		async staleScope => {
 			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
-			const sonnet = model("claude-sonnet-4-5");
+			const haiku = model("claude-haiku-4-5");
 			const { controller, showError } = start(
 				settings,
-				sonnet,
-				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
+				haiku,
+				staleScope ? { scopedModels: [{ model: haiku }], scopedModelsFromSettings: true } : undefined,
 			);
 			await openModelHub(controller).onUnassign("default");
 			expect(showError).not.toHaveBeenCalled();
@@ -275,7 +275,7 @@ describe("SelectorController model selector writes", () => {
 			modelRoles: { default: `${base}@sambanova` },
 			enabledModels: scope === "settings" ? [allowed] : [],
 		});
-		const initial = model("claude-sonnet-4-5");
+		const initial = model("claude-haiku-4-5");
 		const { controller, showError } = start(settings, initial);
 		if (scope === "explicit") {
 			const routed = parseModelPattern(allowed, [getBundledModel("openrouter", "z-ai/glm-4.7") as Model]).model;
@@ -307,7 +307,7 @@ describe("SelectorController model selector writes", () => {
 	});
 
 	it("refreshes the open hub once a confirmed compaction point has moved the model to its extended window", async () => {
-		const { controller, showError } = start(await projectSettings(), model("claude-sonnet-4-5"));
+		const { controller, showError } = start(await projectSettings(), model("claude-haiku-4-5"));
 		const registry = session!.modelRegistry;
 		const terra = registry.find("openai", "gpt-5.6-terra");
 		if (!terra) throw new Error("Expected bundled gpt-5.6-terra");

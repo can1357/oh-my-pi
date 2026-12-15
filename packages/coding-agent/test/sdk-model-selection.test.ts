@@ -57,7 +57,7 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const RUNTIME = "runtime-provider/runtime-model";
 const RUNTIME_FALLBACK = "runtime-provider/runtime-fallback-model";
-const SONNET = "anthropic/claude-sonnet-4-5";
+const HAIKU = "anthropic/claude-haiku-4-5";
 const MISSING = "missing-provider/missing-model";
 const RESTORE_FAILED = `Could not restore model ${MISSING}`;
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -90,9 +90,9 @@ const cachedModel = (provider: string, id: string, baseUrl: string) =>
 		maxTokens: 16_384,
 	});
 
-function sonnet() {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+function haiku() {
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected bundled anthropic/claude-haiku-4-5");
 	return model;
 }
 
@@ -387,7 +387,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		{
 			name: "restores role model max selector from extension provider after startup resume",
 			keyed: ["anthropic"],
-			saved: SONNET,
+			saved: HAIKU,
 			smol: `${RUNTIME_FALLBACK}:max`,
 			model: RUNTIME_FALLBACK,
 			thinking: Effort.XHigh,
@@ -398,7 +398,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			keyed: ["anthropic"],
 			saved: "anthropic/not-available",
 			smol: RUNTIME,
-			roles: { default: SONNET },
+			roles: { default: HAIKU },
 			model: RUNTIME,
 		},
 		{
@@ -410,9 +410,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
 			keyed: ["anthropic"],
 			pattern: RUNTIME,
-			parent: SONNET,
+			parent: HAIKU,
 			anthropicAuthOnly: true,
-			model: SONNET,
+			model: HAIKU,
 		},
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
@@ -511,7 +511,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		{
 			name: "an earlier extension role target over a later bundled fallback",
 			into: "@default",
-			roles: { default: `${RUNTIME_FALLBACK}:low,${SONNET}` },
+			roles: { default: `${RUNTIME_FALLBACK}:low,${HAIKU}` },
 			keyed: ["anthropic"],
 			thinking: Effort.Low,
 		},
@@ -519,11 +519,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			name: "a bundled fallback when the earlier extension target is absent",
 			into: "@default",
 			startup: "anthropic/claude-opus-4-5",
-			roles: { default: `runtime-provider/missing,${SONNET}` },
+			roles: { default: `runtime-provider/missing,${HAIKU}` },
 			keyed: ["anthropic"],
 			noExtension: true,
 			model: "anthropic/claude-opus-4-5",
-			target: SONNET,
+			target: HAIKU,
 		},
 	])(
 		"resolves the prewalk target to $name",
@@ -543,7 +543,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test("fetches a mixed-case cold extension provider without probing unrelated providers", async () => {
 		const unrelatedFetch = vi.fn(async () => []);
 		const session = await startPrewalk("Runtime-Provider/cached-runtime-model", {
-			model: SONNET,
+			model: HAIKU,
 			keyed: ["anthropic"],
 			hasUI: true,
 			extension: pi => {
@@ -595,7 +595,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				},
 			});
 		};
-		const result = await start({ ...env, model: sonnet(), extensions: [extension], hasUI: true });
+		const result = await start({ ...env, model: haiku(), extensions: [extension], hasUI: true });
 		expect(fetches).toBe(0);
 		expect(result.startBackgroundModelDiscovery).toBeDefined();
 		await result.startBackgroundModelDiscovery?.();
@@ -607,7 +607,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const env = authed(["anthropic"]);
 		env.modelRegistry.refreshInBackground("offline");
 		await env.modelRegistry.awaitInitialBackgroundRefresh();
-		const catalogModel = env.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const catalogModel = env.modelRegistry.find("anthropic", "claude-haiku-4-5");
 		if (!catalogModel) throw new Error("missing bundled registry model");
 		const model = buildModel({
 			id: catalogModel.id,
@@ -678,7 +678,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const { session, modelFallbackMessage } = await start({
 			...authed([], { fetch }),
 			settings: Settings.isolated({ disabledProviders: ["anthropic"] }),
-			modelPattern: [SONNET, "gateway/dynamic-model"],
+			modelPattern: [HAIKU, "gateway/dynamic-model"],
 		});
 		expect(calls.gateway).toBeGreaterThan(0);
 		expect(modelKey(session.model)).toBe("gateway/dynamic-model");
@@ -696,7 +696,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		{
 			name: "a bare role chain whose first candidate an extension registers",
 			arg: "task",
-			roles: { task: `${RUNTIME},${SONNET}` },
+			roles: { task: `${RUNTIME},${HAIKU}` },
 			model: RUNTIME,
 		},
 		{
@@ -911,7 +911,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test.each(["pending", "failed"])(
 		"selects the settings default model without waiting for %s usage prefetch or validating auth",
 		async prefetchState => {
-			const defaultModel = sonnet();
+			const defaultModel = haiku();
 			const env = authed(["anthropic"]);
 			const getApiKey = vi
 				.spyOn(env.modelRegistry, "getApiKey")
@@ -923,8 +923,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						? Promise.withResolvers<void>().promise
 						: Promise.reject(new Error("Usage prefetch unavailable")),
 				);
-			const { session } = await start({ ...env, settings: withRoles({ default: SONNET }) });
-			expect(modelKey(session.model)).toBe(SONNET);
+			const { session } = await start({ ...env, settings: withRoles({ default: HAIKU }) });
+			expect(modelKey(session.model)).toBe(HAIKU);
 			expect(getApiKey).not.toHaveBeenCalled();
 			expect(prefetch).toHaveBeenCalledWith("anthropic", session.sessionId, {
 				baseUrl: defaultModel.baseUrl,
@@ -972,7 +972,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				authStorage,
 				modelRegistry,
 				settings,
-				model: sonnet(),
+				model: haiku(),
 				eventBus,
 				preloadedExtensions,
 				hasUI: true,
@@ -1170,10 +1170,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			.mockRejectedValue(new Error("startup model restore must not resolve auth over the network"));
 		const { session } = await start({
 			...env,
-			sessionManager: await openSaved([SONNET]),
-			settings: Settings.isolated({ modelRoles: { default: `${SONNET}:high` } }),
+			sessionManager: await openSaved([HAIKU]),
+			settings: Settings.isolated({ modelRoles: { default: `${HAIKU}:high` } }),
 		});
-		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelKey(session.model)).toBe(HAIKU);
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 		expect(getApiKey).not.toHaveBeenCalled();
 	});
@@ -1213,7 +1213,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		return {
 			...authed(["anthropic"]),
 			sessionManager,
-			settings: Settings.isolated({ modelRoles: { default: SONNET } }),
+			settings: Settings.isolated({ modelRoles: { default: HAIKU } }),
 		};
 	}
 
@@ -1225,7 +1225,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"retry-fallback-disabled UI",
 			() => ({
 				hasUI: true,
-				settings: Settings.isolated({ modelRoles: { default: SONNET }, retry: { modelFallback: false } }),
+				settings: Settings.isolated({ modelRoles: { default: HAIKU }, retry: { modelFallback: false } }),
 			}),
 		],
 	];
@@ -1249,19 +1249,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			parts: [RESTORE_FAILED, "Default model anthropic/claude-sonnet-9-9 not found"],
 		},
 		{ name: "honors an explicit model instead of the unavailable saved model", explicitModel: true },
-		{ name: "honors an explicit modelPattern instead of the unavailable saved model", modelPattern: SONNET },
+		{ name: "honors an explicit modelPattern instead of the unavailable saved model", modelPattern: HAIKU },
 	])("$name", async ({ hasUI, staleDefault, parts, explicitModel, modelPattern }) => {
 		const { session, modelFallbackMessage } = await start({
 			...resumeOptions(),
 			hasUI,
 			modelPattern,
-			...(explicitModel ? { model: sonnet() } : {}),
+			...(explicitModel ? { model: haiku() } : {}),
 			...(staleDefault
 				? { settings: Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-9-9" } }) }
 				: {}),
 		});
 		if (staleDefault) expect(session.model).toBeDefined();
-		else expect(modelKey(session.model)).toBe(SONNET);
+		else expect(modelKey(session.model)).toBe(HAIKU);
 		if (parts) for (const part of parts) expect(modelFallbackMessage).toContain(part);
 		else expect(modelFallbackMessage).toBeUndefined();
 	});
@@ -1272,11 +1272,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	])("resumes the primary after a retry fallback and $name", async ({ userPick, expected }) => {
 		const transcript = () => {
 			const sessionManager = SessionManager.inMemory();
-			sessionManager.appendModelChange(SONNET);
+			sessionManager.appendModelChange(HAIKU);
 			sessionManager.appendThinkingLevelChange(Effort.High);
 			// A `:xhigh` chain entry: the hop records the fallback model, then the entry's level.
 			sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, {
-				fallback: { from: SONNET, trigger: "request-error" },
+				fallback: { from: HAIKU, trigger: "request-error" },
 			});
 			sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 			if (userPick) sessionManager.appendThinkingLevelChange(userPick, userPick);
@@ -1284,14 +1284,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			return sessionManager;
 		};
 		// Bare resume, and a subagent revival that re-supplies its role selector.
-		for (const modelPattern of [undefined, `${SONNET}:high`]) {
+		for (const modelPattern of [undefined, `${HAIKU}:high`]) {
 			const { session } = await start({
 				...resumeOptions(),
 				sessionManager: transcript(),
-				settings: Settings.isolated({ modelRoles: { default: `${SONNET}:high` } }),
+				settings: Settings.isolated({ modelRoles: { default: `${HAIKU}:high` } }),
 				...(modelPattern ? { modelPattern } : {}),
 			});
-			expect(modelKey(session.model)).toBe(SONNET);
+			expect(modelKey(session.model)).toBe(HAIKU);
 			expect(session.configuredThinkingLevel()).toBe(expected);
 		}
 	});
@@ -1334,7 +1334,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await expect(session.switchSession(await unavailableTarget())).rejects.toThrow(RESTORE_FAILED);
 			expect(session.sessionFile).toBe(previousFile);
 			expect(session.messages).toEqual([]);
-			expect(session.model?.id).toBe("claude-sonnet-4-5");
+			expect(session.model?.id).toBe("claude-haiku-4-5");
 		},
 	);
 
@@ -1347,8 +1347,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const target = await unavailableTarget();
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		expect(session.sessionFile).toBe(target);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
-		const warning = `${RESTORE_FAILED}. Using ${SONNET}`;
+		expect(session.model?.id).toBe("claude-haiku-4-5");
+		const warning = `${RESTORE_FAILED}. Using ${HAIKU}`;
 		expect(notices).toEqual([`warning: ${warning}`]);
 
 		// A host that re-renders after switching takes the warning itself.
@@ -1369,7 +1369,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("binds an explicit switch model and restores it on the next switch", async () => {
 		const { session } = await start(switchOptions());
-		const settingsDefault = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const settingsDefault = session.modelRegistry.find("anthropic", "claude-haiku-4-5");
 		const explicit = session.modelRegistry.find("anthropic", "claude-sonnet-4-6");
 		if (!settingsDefault || !explicit) throw new Error("Expected bundled anthropic Sonnet models");
 		const target = await unavailableTarget();
@@ -1388,7 +1388,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const target = await unavailableTarget();
 		await expect(session.switchSession(target, { keepModel: true })).resolves.toBe(true);
 		expect(session.sessionFile).toBe(target);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 	});
 
 	test("restores a discovery-backed session model instead of falling back to the default role", async () => {
@@ -1402,7 +1402,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const { session } = await start({
 			...authed(["anthropic"], { fetch }),
 			sessionManager: await openSaved(["gateway/dynamic-model"]),
-			settings: Settings.isolated({ modelRoles: { default: SONNET } }),
+			settings: Settings.isolated({ modelRoles: { default: HAIKU } }),
 		});
 		expect(calls.gateway).toBeGreaterThan(0);
 		expect(calls["other-gateway"]).toBeUndefined();
@@ -1478,7 +1478,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("resolves the default role to an extension model in enabledModels instead of silently substituting an in-scope provider (issue #6694)", async () => {
 		const env = authed(["anthropic"]);
-		const enabledModels = [RUNTIME, SONNET];
+		const enabledModels = [RUNTIME, HAIKU];
 		const settings = withRoles({ default: RUNTIME }, { enabledModels });
 		// main.ts resolves the scope BEFORE extensions register providers, so only the
 		// configured provider survives into the startup scope.
@@ -1488,7 +1488,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			getModelMatchPreferences(settings),
 			settings,
 		);
-		expect(scopeIds(scopedModels)).toEqual([SONNET]);
+		expect(scopeIds(scopedModels)).toEqual([HAIKU]);
 		const cli = await cliOptions([], env.modelRegistry, settings, scopedModels);
 		const { session } = await start({ ...env, settings, extensions: [providerExtension] }, cli);
 		// Once extensions register, the in-scope extension default must win.
@@ -1497,20 +1497,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("adds extension models named by enabledModels to the session scope without waiting for background discovery (issue #6694)", async () => {
 		const env = authed(["anthropic"]);
-		const settings = Settings.isolated({ enabledModels: ["runtime-provider/*", SONNET] });
+		const settings = Settings.isolated({ enabledModels: ["runtime-provider/*", HAIKU] });
 		const parsed = parseArgs([]);
 		// main.ts snapshots the scope before extensions register their providers.
 		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
-		expect(scopeIds(scopedModels)).toEqual([SONNET]);
+		expect(scopeIds(scopedModels)).toEqual([HAIKU]);
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
 		const { session } = await start({ ...env, settings, extensions: [providerExtension] }, cli);
 		// The provider is registered now, but /models and the Ctrl+P cycle still hold the snapshot.
-		expect(scopeIds(session.scopedModels)).toEqual([SONNET]);
+		expect(scopeIds(session.scopedModels)).toEqual([HAIKU]);
 
 		// A slow catalog refresh is still in flight; the extension models must not wait for it.
 		vi.spyOn(env.modelRegistry, "awaitBackgroundRefresh").mockReturnValue(Promise.withResolvers<void>().promise);
 		const rebuilt = await rebuildScopedModels(session, parsed, env.modelRegistry, settings);
-		const expected = [RUNTIME, RUNTIME_FALLBACK, SONNET];
+		const expected = [RUNTIME, RUNTIME_FALLBACK, HAIKU];
 		expect(scopeIds(session.scopedModels)).toEqual(expected);
 		// main.ts announces the startup scope from the returned list.
 		expect(scopeIds(rebuilt)).toEqual(expected);
@@ -1518,7 +1518,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("pins the first CLI --models scoped model even when the saved default role is out of scope", async () => {
 		const env = authed(["openai", "anthropic"]);
-		const settings = withRoles({ default: SONNET });
+		const settings = withRoles({ default: HAIKU });
 		const parsed = parseArgs(["--models", "openai/gpt-4o-mini"]);
 		const scopedModels = await resolveModelScope(
 			parsed.models ?? [],

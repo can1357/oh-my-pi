@@ -79,7 +79,7 @@ function maintenance(
 
 const user = (content: string, timestamp = 0) => ({ role: "user" as const, content, timestamp });
 const smallActive = { ...active, contextWindow: 2_000 };
-const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
+const claude = { ...getBundledModel("anthropic", "claude-haiku-4-5"), contextWindow: 2_000 };
 
 /** A session holding a remote compaction kept at the entry `beforeKept` returns. */
 function remoteCompacted(beforeKept: (sessionManager: SessionManager) => string): SessionManager {

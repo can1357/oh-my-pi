@@ -242,7 +242,7 @@ export function assistantMessage(
 		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		usage: { ...zeroTokens, totalTokens: 0, cost: { ...zeroTokens, total: 0 } },
 		stopReason: "stop",
 		timestamp: 0,

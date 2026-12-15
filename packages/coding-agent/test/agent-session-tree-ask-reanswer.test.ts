@@ -13,7 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 
-const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const TEST_MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const ASK_ID = "ask-call-1";
 const READ_ID = "read-call-1";
 const ORIGINAL_HTML = `<form>

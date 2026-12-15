@@ -652,7 +652,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5")!;
 		eventBus = new EventBus();
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),

@@ -146,7 +146,7 @@ describe("InteractiveMode tray", () => {
 		tempDir.removeSync();
 	});
 
-	const model = (models: ModelRegistry, id = "claude-sonnet-4-5") => {
+	const model = (models: ModelRegistry, id = "claude-haiku-4-5") => {
 		const found = models.find("anthropic", id);
 		if (!found) throw new Error(`Expected ${id} in the registry`);
 		return found;
@@ -239,7 +239,7 @@ describe("InteractiveMode tray", () => {
 				currentToolIntent: "Reading the config",
 				currentToolStartMs: callStart,
 				toolCount: 3,
-				resolvedModel: "anthropic/claude-sonnet-4-5",
+				resolvedModel: "anthropic/claude-haiku-4-5",
 				resolvedThinkingLevel: ThinkingLevel.Low,
 				contextTokens: 22_000,
 				contextWindow: 100_000,
@@ -349,7 +349,7 @@ describe("InteractiveMode tray", () => {
 		});
 		// The call's verb and file name, no intent; nothing changed yet.
 		expect(children(doing)[0]!.p?.spans).toEqual([{ t: "Read", s: "strong" }, { t: " app.toml" }]);
-		expect(children(meta).map(node => node.p?.text)).toEqual(["claude-sonnet-4-5 · low", "22%"]);
+		expect(children(meta).map(node => node.p?.text)).toEqual(["claude-haiku-4-5 · low", "22%"]);
 
 		expect(review!.p).toMatchObject({ status: "done", tone: "success" });
 		expect(children(children(review)[1])[0]!.p).toMatchObject({ spans: [{ t: "Cross-check regressions" }] });
@@ -412,7 +412,7 @@ describe("InteractiveMode tray", () => {
 		expect(children(head)[1]!.p).toEqual({ role: "omp.tray.name", text: "TrayScan", ...line });
 		expect(children(head)[2]!.p).toEqual({
 			role: "omp.tray.peek.meta",
-			text: "m2 · claude-sonnet-4-5 · low · 3 tools · 22%",
+			text: "m2 · claude-haiku-4-5 · low · 3 tools · 22%",
 			grow: 1,
 			...line,
 		});
@@ -469,7 +469,7 @@ describe("InteractiveMode tray", () => {
 			TASK_SUBAGENT_PROGRESS_CHANNEL,
 			progress("TrayNext", {
 				currentTool: "edit",
-				resolvedModel: "anthropic/claude-sonnet-4-5",
+				resolvedModel: "anthropic/claude-haiku-4-5",
 				resolvedThinkingLevel: ThinkingLevel.Low,
 			}),
 		);
@@ -478,7 +478,7 @@ describe("InteractiveMode tray", () => {
 			const card = children(trayOf()).find(node => node.p?.ref === "TrayNext");
 			return nodes(card!).find(node => role(node) === "omp.tray.model")?.p?.text;
 		};
-		expect(await label()).toBe("claude-sonnet-4-5 · low");
+		expect(await label()).toBe("claude-haiku-4-5 · low");
 
 		// The viewed agent switches before its new model has answered anything.
 		await agent.setModelTemporary(model(models, "claude-sonnet-4-6"), ThinkingLevel.High);

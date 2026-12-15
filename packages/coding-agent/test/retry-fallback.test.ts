@@ -190,17 +190,17 @@ describe("retry fallback selector resolution", () => {
 	});
 
 	it("matches an auto-keyed primary at any effort without demoting it behind a fixed effort", () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
-		const auto = "anthropic/claude-sonnet-4-5:auto";
-		const low = "anthropic/claude-sonnet-4-5:low";
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected bundled model claude-haiku-4-5");
+		const auto = "anthropic/claude-haiku-4-5:auto";
+		const low = "anthropic/claude-haiku-4-5:low";
 		const context = createContext({
 			[auto]: ["openai/gpt-4o-mini"],
 			[low]: ["google/gemini-3.5-flash"],
 		});
 		expect(resolveRetryFallbackChainKey(context, auto, model)).toBe(auto);
 		expect(resolveRetryFallbackChainKey(context, low, model)).toBe(low);
-		expect(resolveRetryFallbackChainKey(context, "anthropic/claude-sonnet-4-5:high", model)).toBe(auto);
+		expect(resolveRetryFallbackChainKey(context, "anthropic/claude-haiku-4-5:high", model)).toBe(auto);
 	});
 
 	it("inherits the default chain only for chat roles and preserves explicit empty kind chains", () => {

@@ -161,7 +161,7 @@ describe("Context overflow error handling", () => {
 	const openRouterError = /maximum context length is \d+ tokens/i;
 	const cloudCases = [
 		["anthropic", "claude-haiku-4-5-20251001", e2eApiKey("ANTHROPIC_API_KEY"), /prompt is too long/i],
-		["anthropic", "claude-sonnet-4-5-20250929", e2eApiKey("ANTHROPIC_API_KEY"), /prompt is too long/i],
+		["anthropic", "claude-sonnet-4-6", e2eApiKey("ANTHROPIC_API_KEY"), /prompt is too long/i],
 		["github-copilot", "gpt-4o", githubCopilotToken, /exceeds the limit of \d+/i],
 		["github-copilot", "claude-sonnet-4", githubCopilotToken, /exceeds the limit of \d+/i],
 		["openai", "gpt-4o-mini", e2eApiKey("OPENAI_API_KEY"), /maximum context length/i],

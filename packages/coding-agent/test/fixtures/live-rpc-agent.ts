@@ -65,7 +65,7 @@ const extension = await loadExtensionFromFactory(
 	"dictation-session-change",
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const mock = createMockModel({ provider: model.provider, id: model.id, handler: () => ({ content: ["Done"] }) });
 const agent = new Agent({
 	getApiKey: () => "test-key",

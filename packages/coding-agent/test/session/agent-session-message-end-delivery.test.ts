@@ -15,8 +15,8 @@ it("saves and delivers a reply whose message_end bookkeeping throws", async () =
 	const authStorage = await AuthStorage.create(":memory:");
 	using _authCleanup = { [Symbol.dispose]: () => authStorage.close() };
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected claude-haiku-4-5 model to exist");
 	const mock = createMockModel({ responses: [{ content: ["done"] }] });
 	const sessionManager = SessionManager.inMemory();
 	const session = new AgentSession({

@@ -15,7 +15,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, sonnet } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, haiku } from "./helpers/t-agent-session-7";
 
 /**
  * Regression for #3247: snapcompact's default 80-frame cap (~402k tokens) overflowed every sub-1M window, so each
@@ -43,10 +43,10 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 			userTurn(`turn ${i}: ${filler}`, timestamp);
 			const reply = createAssistantMessage(`reply ${i}: ${filler}`);
 			const usage = { ...reply.usage, input: 1000, output: 1000, totalTokens: 2000 };
-			sessionManager.appendMessage({ ...reply, model: "claude-sonnet-4-5", usage, timestamp: timestamp + 100 });
+			sessionManager.appendMessage({ ...reply, model: "claude-haiku-4-5", usage, timestamp: timestamp + 100 });
 		}
 		// Pinned 200k window: catalog regeneration must not move the budget math under test.
-		session = startSession({ ...sonnet(), contextWindow: 200_000, maxTokens: 64_000 }, settings);
+		session = startSession({ ...haiku(), contextWindow: 200_000, maxTokens: 64_000 }, settings);
 	});
 
 	afterEach(async () => {

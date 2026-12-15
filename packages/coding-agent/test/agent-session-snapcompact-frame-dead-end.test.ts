@@ -33,10 +33,10 @@ const CJK_ANSWER = "我查看了代码，问题在于循环边界条件，已经
 /** Snapcompact draws with installed fonts; a host without a CJK font (a bare CI image) cannot render this archive. */
 const CJK_DRAWABLE = (await snapcompact.scanRenderability(`¶user: 第0轮 ${CJK_QUESTION}\n¶ai: 回复0 ${CJK_ANSWER}`))
 	.isSafe;
-const SONNET = pinnedModel("anthropic", "claude-sonnet-4-5");
+const HAIKU = pinnedModel("anthropic", "claude-haiku-4-5");
 /** End a threshold-tripping turn against the 60k trigger; `resume` runs maintenance without extending the branch. */
 function maintain(session: AgentSession, resume = true): Promise<void> {
-	return endTurn(session, assistant(SONNET, "Done.", 190_000, 1000), { resume });
+	return endTurn(session, assistant(HAIKU, "Done.", 190_000, 1000), { resume });
 }
 
 const harness = useSnapcompactSessions();
@@ -127,7 +127,7 @@ async function setup(options: Setup = {}) {
 	if (!kept?.beforeArchive) appendKept();
 
 	const session = harness.create(
-		options.model ?? SONNET,
+		options.model ?? HAIKU,
 		{
 			"compaction.autoContinue": true,
 			"compaction.methodOrder": ["snapcompact", "soft"],
@@ -465,7 +465,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				resolve(event.message);
 			}
 		});
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant(SONNET, "Done.", 190_000, 1000)] });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant(HAIKU, "Done.", 190_000, 1000)] });
 		const warning = await warned;
 		await session.waitForIdle();
 		expect(warning).toContain("compaction.modelThresholds");
@@ -481,7 +481,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		// #6362 round 4: a rebuild appended after an oversized tail would wedge prepareCompaction's last-entry guard.
 		["the post-archive tail alone exceeds the band", { kept: { text: "x".repeat(400_000) } }],
 		["the archive is already at the minimum frame count", { frameCount: 1 }],
-		["the active model is not vision-capable", { model: { ...SONNET, input: ["text"] } }],
+		["the active model is not vision-capable", { model: { ...HAIKU, input: ["text"] } }],
 		// Declares image input, so only the wire predicate tells it apart from a vision model.
 		["the active model's wire strips image input", { model: pinnedModel("fireworks", "deepseek-v4-flash") }],
 		// DeepSeek V4.1 Flash is sent this archive's frames (it keeps no source text to read), so it is priced as a

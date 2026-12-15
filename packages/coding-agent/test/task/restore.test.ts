@@ -20,7 +20,7 @@ import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { taskResult } from "../helpers/Ucodingagen10";
 
 function assistant(fields: Partial<AssistantMessage>): AssistantMessage {
-	return { ...createAssistantMessage("all done"), model: "claude-sonnet-4-5", ...fields };
+	return { ...createAssistantMessage("all done"), model: "claude-haiku-4-5", ...fields };
 }
 
 /** A turn the process died in, mid tool call (no result, no exit record). */
@@ -83,7 +83,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 
 	async function createRoot(sessionManager: SessionManager): Promise<AgentSession> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected a bundled test model");
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");

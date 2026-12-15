@@ -7,7 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { sonnet } from "../helpers/agent-session-8";
+import { haiku } from "../helpers/agent-session-8";
 
 interface Emitter {
 	subscribe(listener: () => unknown): unknown;
@@ -27,7 +27,7 @@ const emitters: Record<string, () => Emitter> = {
 	},
 	AgentSession: () => {
 		const session = new AgentSession({
-			agent: new Agent({ initialState: { model: sonnet(), systemPrompt: ["t"], tools: [], messages: [] } }),
+			agent: new Agent({ initialState: { model: haiku(), systemPrompt: ["t"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(),
 			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),

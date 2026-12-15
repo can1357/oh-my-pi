@@ -47,8 +47,8 @@ describe("memory thread service", () => {
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-memory-thread-"));
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("bundled anthropic/claude-sonnet-4-5 missing");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("bundled anthropic/claude-haiku-4-5 missing");
 		parentSession = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Parent"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),

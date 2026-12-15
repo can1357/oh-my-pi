@@ -39,11 +39,11 @@ describe("prefix-aware idle compaction routing", () => {
 	});
 
 	it("partitions idleMethodOrder into idle-timer (warm-prefix) vs cold-resumption (prefix-free) plans", () => {
-		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 
 		// Default: spotlight -> shake (both prefix-free -> no idle timer, runs on cold resumption).
 		const defaultSettings = cfgCompaction.get(Settings.isolated({}));
-		const defaultPlan = resolveIdleCompactionPlan(sonnet, defaultSettings);
+		const defaultPlan = resolveIdleCompactionPlan(haiku, defaultSettings);
 		expect(defaultPlan.usable).toEqual(DEFAULT_IDLE_COMPACTION_METHOD_ORDER);
 		expect(defaultPlan.armsIdleTimer).toBe(false);
 		expect(defaultPlan.warmPrefixMethods).toEqual([]);
@@ -53,7 +53,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const mixedSettings = cfgCompaction.get(
 			Settings.isolated({ "compaction.idleMethodOrder": ["handoff", "spotlight", "smolscan"] }),
 		);
-		const mixedPlan = resolveIdleCompactionPlan(sonnet, mixedSettings);
+		const mixedPlan = resolveIdleCompactionPlan(haiku, mixedSettings);
 		expect(mixedPlan.armsIdleTimer).toBe(true);
 		expect(mixedPlan.warmPrefixMethods).toEqual(["handoff"]);
 		expect(mixedPlan.coldResumeMethods).toEqual(["spotlight", "smolscan"]);

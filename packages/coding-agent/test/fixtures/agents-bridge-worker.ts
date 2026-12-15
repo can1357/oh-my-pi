@@ -142,7 +142,7 @@ async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 }
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
 		handler: async () => {

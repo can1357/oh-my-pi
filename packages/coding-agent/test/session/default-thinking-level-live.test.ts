@@ -33,7 +33,7 @@ describe("defaultThinkingLevel on running sessions", () => {
 			...bareSessionOptions(dir.path()),
 			modelRegistry: await modelRegistryPromise,
 			settings,
-			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			model: getBundledModel("anthropic", "claude-haiku-4-5"),
 			...extra,
 		});
 		sessions.push(session);

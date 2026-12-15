@@ -11,7 +11,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // Real SDK session and RPC dispatch for the progress-event tests; the model always answers "pong".
 // A `session_before_compact` hook supplies the summary, so a manual compaction commits without a
 // summarizer call.
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5");
+const MODEL = getBundledModel("anthropic", "claude-haiku-4-5");
 if (!MODEL) throw new Error("bundled test model missing");
 
 const cwd = process.cwd();

@@ -53,7 +53,7 @@ function liveRef(id: string): AgentRef {
 }
 
 async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
 	const agent = new Agent({
@@ -290,7 +290,7 @@ describe("agent bridging across subagent workers", () => {
 		});
 
 		let spawns = "task";
-		cfgTaskAgentModelOverrides.override(parent.settings, { task: "anthropic/claude-sonnet-4-5" });
+		cfgTaskAgentModelOverrides.override(parent.settings, { task: "anthropic/claude-haiku-4-5" });
 		const write = new WriteTool({
 			cwd: parent.sessionManager.getCwd(),
 			hasUI: false,
@@ -306,7 +306,7 @@ describe("agent bridging across subagent workers", () => {
 
 		await expect(set("Parent.Child/model", "m1:max")).rejects.toThrow("Allowed: task");
 		await expect(set("Foreign/effort", "high")).rejects.toThrow("only yourself or a direct child");
-		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+		expect(remote.model?.id).toBe("claude-haiku-4-5");
 
 		spawns = "task,m1";
 		const model = await set("Parent.Child/model", "m1:max");
@@ -322,7 +322,7 @@ describe("agent bridging across subagent workers", () => {
 			effort: ThinkingLevel.Low,
 		});
 		await set("Parent.Child/model", "task:off");
-		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+		expect(remote.model?.id).toBe("claude-haiku-4-5");
 		expect(remote.thinkingLevel).toBe(ThinkingLevel.Off);
 	}, 20_000);
 

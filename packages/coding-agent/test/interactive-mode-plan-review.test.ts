@@ -41,9 +41,9 @@ import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./h
 import { joinWelcomed, runDeferred, startHost } from "./helpers/tcodingagen21";
 
 const PLAN = "local://PLAN.md";
-const SONNET = "anthropic/claude-sonnet-4-5";
+const HAIKU = "anthropic/claude-haiku-4-5";
 const OPUS = "anthropic/claude-opus-4-5";
-const SONNET_ID = "claude-sonnet-4-5";
+const HAIKU_ID = "claude-haiku-4-5";
 const OPUS_ID = "claude-opus-4-5";
 const FAILED_FINALIZE = "Failed to finalize approved plan";
 
@@ -210,8 +210,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("pi-plan-review-");
-		const model = modelRegistry.find("anthropic", SONNET_ID);
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const model = modelRegistry.find("anthropic", HAIKU_ID);
+		if (!model) throw new Error("Expected claude-haiku-4-5 to exist in registry");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -561,7 +561,7 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("keeps the review open when a remote answer is stale, disabled, incomplete, or names no selectable tier", async () => {
-		session.settings.setModelRole("default", SONNET);
+		session.settings.setModelRole("default", HAIKU);
 		session.settings.setModelRole("slow", OPUS);
 		await planReady();
 		contextUsage(9600, 10_000);
@@ -641,7 +641,7 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("executes a remote approval on the extension's selected tier and reports the tiers", async () => {
-		await enterPlanMode({ default: SONNET, slow: OPUS, plan: SONNET });
+		await enterPlanMode({ default: HAIKU, slow: OPUS, plan: HAIKU });
 		contextUsage(undefined);
 		stubPrompt();
 		let answered: boolean | undefined;
@@ -657,7 +657,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(answered).toBe(true);
 		expect(recorder.requested[0]?.tiers).toEqual([
-			{ role: "default", provider: "anthropic", model: SONNET_ID },
+			{ role: "default", provider: "anthropic", model: HAIKU_ID },
 			{ role: "slow", provider: "anthropic", model: OPUS_ID },
 		]);
 		expect(resolved).toMatchObject({ reviewId: recorder.requested[0]?.reviewId, choice: "keep", by: "extension" });
@@ -881,7 +881,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.shell.stop();
 		term.dispose();
 		await session.dispose();
-		const model = modelRegistry.find("anthropic", SONNET_ID)!;
+		const model = modelRegistry.find("anthropic", HAIKU_ID)!;
 		const messageCounts: number[] = [];
 		session = new AgentSession({
 			agent: new Agent({
@@ -1287,7 +1287,7 @@ describe("InteractiveMode plan review rendering", () => {
 	it("measures keep-context approval against the execution model restored after plan mode", async () => {
 		await enterPlanMode({ plan: "anthropic/claude-opus-4-6" });
 		expect(session.model?.id).toBe("claude-opus-4-6");
-		const executionWindow = modelRegistry.find("anthropic", SONNET_ID)!.contextWindow!;
+		const executionWindow = modelRegistry.find("anthropic", HAIKU_ID)!.contextWindow!;
 		const usage = contextUsage(180_000);
 		const review = pick("refine");
 
@@ -1300,9 +1300,9 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 	});
 
-	/** Plan mode on opus-4-6 (1m) with tiers default=sonnet-4-5 (200k) and slow=opus-4-6, at 300k tokens. */
+	/** Plan mode on opus-4-6 (1m) with tiers default=haiku-4-5 (200k) and slow=opus-4-6, at 300k tokens. */
 	async function openTieredPlanReview(): Promise<void> {
-		await enterPlanMode({ default: SONNET, slow: "anthropic/claude-opus-4-6", plan: "anthropic/claude-opus-4-6" });
+		await enterPlanMode({ default: HAIKU, slow: "anthropic/claude-opus-4-6", plan: "anthropic/claude-opus-4-6" });
 		contextUsage(300_000);
 		stubPrompt();
 	}
@@ -1478,10 +1478,10 @@ describe("InteractiveMode plan review rendering", () => {
 	}
 	it.each<TierCase>([
 		// plan === default === session model: plan entry records a restore that would clobber an early tier.
-		{ name: "applies the slider tier over #exitPlanMode's restore", plan: SONNET, tier: "slow", model: OPUS_ID },
+		{ name: "applies the slider tier over #exitPlanMode's restore", plan: HAIKU, tier: "slow", model: OPUS_ID },
 		{ name: "keeps the plan model when the slider picks the plan tier", plan: OPUS, tier: "slow", model: OPUS_ID },
-		{ name: "keeps DEFAULT(auto) on the default tier", plan: OPUS, tier: "default", model: SONNET_ID, auto: true },
-		{ name: "applies the tier after compaction", plan: OPUS, tier: "default", model: SONNET_ID, choice: "compact" },
+		{ name: "keeps DEFAULT(auto) on the default tier", plan: OPUS, tier: "default", model: HAIKU_ID, auto: true },
+		{ name: "applies the tier after compaction", plan: OPUS, tier: "default", model: HAIKU_ID, choice: "compact" },
 		// Without a plan role, plan mode records no pre-plan model to restore; the picked tier still applies (#22392).
 		{
 			name: "applies the tier after compaction without a plan role",
@@ -1490,11 +1490,11 @@ describe("InteractiveMode plan review rendering", () => {
 			choice: "compact",
 		},
 		// A lone plan role yields a singleton tier: no slider, no selection, so the pre-plan model returns.
-		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
+		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: HAIKU_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
 		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
 		const planRole: Record<string, string> = plan ? { plan } : {};
-		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
+		await enterPlanMode(tier ? { default: HAIKU, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
 		stubPrompt();
 		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
@@ -1511,7 +1511,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// The default tier turns thinking off; the session entered plan mode at high. A model-only match would
 		// let #exitPlanMode restore high instead of applying the configured override.
 		session.setThinkingLevel(ThinkingLevel.High);
-		await enterPlanMode({ default: `${SONNET}:off`, slow: OPUS, plan: OPUS });
+		await enterPlanMode({ default: `${HAIKU}:off`, slow: OPUS, plan: OPUS });
 		contextUsage(undefined);
 		stubPrompt();
 		const applyRole = vi.spyOn(session, "applyRoleModel");
@@ -1520,22 +1520,22 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(applyRole.mock.calls.find(call => call[0]?.role === "default")?.[0]).toMatchObject({
-			model: { id: SONNET_ID },
+			model: { id: HAIKU_ID },
 			thinkingLevel: ThinkingLevel.Off,
 			explicitThinkingLevel: true,
 		});
 	});
 
 	it.each([
-		{ outcome: "ok", finalModel: SONNET_ID, dispatched: true },
+		{ outcome: "ok", finalModel: HAIKU_ID, dispatched: true },
 		// Failure: the approval intent stands, so the plan still dispatches (best-effort) on the plan model.
 		{ outcome: "failed", finalModel: OPUS_ID, dispatched: true },
 		// Cancel aborts only compaction: the pre-plan model returns but the plan is not dispatched.
-		{ outcome: "cancelled", finalModel: SONNET_ID, dispatched: false },
+		{ outcome: "cancelled", finalModel: HAIKU_ID, dispatched: false },
 	] as const)(
 		"Approve and compact context with a $outcome compaction",
 		async ({ outcome, finalModel, dispatched }) => {
-			await enterPlanMode({ default: SONNET, plan: OPUS });
+			await enterPlanMode({ default: HAIKU, plan: OPUS });
 			pick("compact");
 			const prompt = stubPrompt();
 			const setPlanRef = vi.spyOn(session, "setPlanReferencePath");
@@ -1562,7 +1562,7 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(compactMode).toBeUndefined();
 			expect(options?.internalGuidance).toContain(PLAN);
 			// The summary is written for the model execution runs on, not the plan model.
-			expect(options?.readerModel?.id).toBe(SONNET_ID);
+			expect(options?.readerModel?.id).toBe(HAIKU_ID);
 			expect(compactedOn).toBe(OPUS_ID);
 			expect(planRefPinned).toBe(true);
 			expect(flushedOn).toBe(finalModel);
@@ -1576,7 +1576,7 @@ describe("InteractiveMode plan review rendering", () => {
 	);
 
 	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
-		await enterPlanMode({ default: SONNET, plan: OPUS });
+		await enterPlanMode({ default: HAIKU, plan: OPUS });
 		// Two short messages pass the command's gate but fit the kept tail: session.compact() rejects as a no-op.
 		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
 		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
@@ -1591,8 +1591,8 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(error).not.toHaveBeenCalled();
-		expect(executedOn).toBe(SONNET_ID);
-		expect(session.model?.id).toBe(SONNET_ID);
+		expect(executedOn).toBe(HAIKU_ID);
+		expect(session.model?.id).toBe(HAIKU_ID);
 	});
 
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {

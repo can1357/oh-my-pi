@@ -641,9 +641,9 @@ describe("Generate E2E Tests", () => {
 
 	const oauth = { apiKey: anthropicOAuthToken };
 	describeE2E(
-		"Anthropic OAuth Provider (claude-sonnet-4-5-20250929)",
+		"Anthropic OAuth Provider (claude-haiku-4-5-20251001)",
 		anthropicOAuthToken,
-		() => getBundledModel("anthropic", "claude-sonnet-4-5-20250929"),
+		() => getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
 		{
 			basic: oauth,
 			tools: oauth,

@@ -74,7 +74,7 @@ async function startWorker({ agents = false } = {}): Promise<Started> {
 
 /** A real main-thread session for `id` on a mock model. */
 async function mainSession(id: string): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
 	const agent = new Agent({

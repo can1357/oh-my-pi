@@ -94,7 +94,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	};
 	const tools = await createTools(toolSession);
 
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 	const agent = new Agent({
 		getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
 		initialState: {

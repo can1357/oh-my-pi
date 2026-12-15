@@ -38,7 +38,7 @@ async function measureMissing(): Promise<ProbeResult> {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const registry = new ModelRegistry(authStorage, path.join(root, "missing", "models.yml"));
-			const found = registry.find("anthropic", "claude-sonnet-4-5");
+			const found = registry.find("anthropic", "claude-haiku-4-5");
 			model = found && {
 				provider: found.provider,
 				id: found.id,

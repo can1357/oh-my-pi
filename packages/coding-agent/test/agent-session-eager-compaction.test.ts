@@ -15,7 +15,7 @@ import {
 	createTestSession,
 	disposeTestSessions,
 	harnessDir,
-	sonnet,
+	haiku,
 	type TestSession,
 } from "./helpers/t-agent-session-7";
 
@@ -72,7 +72,7 @@ function createHarness(overrides: Record<string, unknown> = {}, opts: { sub?: bo
 	const harness: TestSession = createTestSession({
 		// Pin the window and output reservation: the high-usage turn trips the context-full
 		// strategy at a 200k/64k threshold; catalog regeneration must not shift the headroom math.
-		model: { ...(opts.model ?? sonnet()), contextWindow: 200_000, maxTokens: 64_000 },
+		model: { ...(opts.model ?? haiku()), contextWindow: 200_000, maxTokens: 64_000 },
 		tools,
 		settings,
 		mock: {

@@ -12,7 +12,7 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import planModeReminderPrompt from "../src/prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
-import { createTestSession, disposeTestSessions, sonnet, type TestSession } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, haiku, type TestSession } from "./helpers/t-agent-session-7";
 
 /** A literal (non-templated) line of the reminder prompt, so the test pins the reminder by its real content. */
 const REMINDER_FRAGMENT = planModeReminderPrompt
@@ -79,7 +79,7 @@ function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, 
 			toolRegistry,
 			builtInToolNames: toolCommands ? BUILT_INS : BUILT_INS.slice(0, 3),
 			advisorStreamFn: advisorMock?.stream,
-			planYolo: yolo ? { target: sonnet() } : undefined,
+			planYolo: yolo ? { target: haiku() } : undefined,
 			toolCommands: toolCommands
 				? {
 						tools: toolRegistry,
@@ -132,7 +132,7 @@ describe("AgentSession plan-mode convergence", () => {
 		const { session, mock, advisorMock } = createPlanSession([], {
 			advisorResponses: [call("advise", { note: "tighten the plan", severity: "concern" })],
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent()!;

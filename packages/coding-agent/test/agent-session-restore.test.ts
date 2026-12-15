@@ -21,9 +21,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { postmortem } from "@oh-my-pi/pi-utils";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 
-const model = sonnet();
+const model = haiku();
 const user = (content: string): Message => ({ role: "user", content, timestamp: Date.now() });
 const call = (id: string, name: string, args: Record<string, unknown>) =>
 	assistantMessage(model, [{ type: "toolCall", id, name, arguments: args }]);

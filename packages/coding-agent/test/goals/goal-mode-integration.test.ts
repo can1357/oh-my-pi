@@ -76,7 +76,7 @@ describe("InteractiveMode goal mode integration", () => {
 		};
 		const tools = await createTools(baseToolSession, ["read"]);
 		const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
-		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		const model = getTestModel("anthropic", candidate => candidate.id === "claude-haiku-4-5");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
 			sessionManager: SessionManager.create(cwd, cwd),

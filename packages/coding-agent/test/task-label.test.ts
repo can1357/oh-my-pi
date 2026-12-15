@@ -5,7 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateTaskLabel } from "@oh-my-pi/pi-coding-agent/task/label";
 import { labelEchoesHandle } from "@oh-my-pi/pi-coding-agent/task/task-details";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
 const registry = {
 	getAvailable: (kind = "chat") => (kind === "all" ? [model] : []),

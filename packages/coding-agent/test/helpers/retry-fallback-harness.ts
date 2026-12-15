@@ -18,8 +18,8 @@ import { __resetDirsFromEnvForTests, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { restoreEnvValue } from "./settings-test-state";
 
-export const SONNET = "anthropic/claude-sonnet-4-5";
 export const HAIKU = "anthropic/claude-haiku-4-5";
+export const SONNET46 = "anthropic/claude-sonnet-4-6";
 export const MINI = "openai/gpt-4o-mini";
 export const GPT4O = "openai/gpt-4o";
 export const FLASH = "google/gemini-2.5-flash";
@@ -307,7 +307,7 @@ export type SessionOptions = Omit<AgentSessionConfig, "sessionManager" | "modelR
 	Partial<Pick<AgentSessionConfig, "sessionManager" | "modelRegistry">>;
 
 export interface FallbackSetup {
-	/** The agent's initial model; default {@link SONNET}. */
+	/** The agent's initial model; default {@link HAIKU}. */
 	model?: string | Model<Api>;
 	/** Retry fallback chains (`retry.fallbackChains`); an array is the `default` chain. */
 	chains?: readonly string[] | Readonly<Record<string, readonly string[]>>;
@@ -408,7 +408,7 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 			return session;
 		},
 		fallback(setup = {}) {
-			const model = typeof setup.model === "object" ? setup.model : bundled(setup.model ?? SONNET);
+			const model = typeof setup.model === "object" ? setup.model : bundled(setup.model ?? HAIKU);
 			const chains = Array.isArray(setup.chains) ? { default: setup.chains } : setup.chains;
 			const settings = retrySettings(
 				{ ...(chains ? { "retry.fallbackChains": chains } : {}), ...setup.settings },

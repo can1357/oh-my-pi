@@ -7,7 +7,7 @@ import {
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { captureFetch, makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import { captureFetch, makePreparation, SPLIT_TURN, haiku, spyComplete, textReply } from "./helpers/tagent2";
 
 const messages: AgentMessage[] = [{ role: "user", content: "start work", timestamp: 1 }, textReply("started")];
 
@@ -25,17 +25,17 @@ async function splitTurnBudgets(settings: Partial<CompactionSettings>, summaryMa
 		{ ...SPLIT_TURN, messagesToSummarize: messages, tokensBefore: 900_000 },
 		settings,
 	);
-	await compact(preparation, sonnet(), "test-key", undefined, undefined, { summaryMaxTokens });
+	await compact(preparation, haiku(), "test-key", undefined, undefined, { summaryMaxTokens });
 	return budgetsOf(spy.mock.calls);
 }
 
 describe("compaction summary output budget", () => {
 	test.each([
-		{ reserve: 150_000, model: sonnet(), expected: MAX_SUMMARY_TOKENS },
+		{ reserve: 150_000, model: haiku(), expected: MAX_SUMMARY_TOKENS },
 		// A reserve below the cap stays proportional.
-		{ reserve: 10_000, model: sonnet(), expected: 8_000 },
+		{ reserve: 10_000, model: haiku(), expected: 8_000 },
 		// A configured budget is bounded by the model's output limit.
-		{ reserve: 16_384, model: { ...sonnet(), maxTokens: 24_000 }, summaryMaxTokens: 100_000, expected: 24_000 },
+		{ reserve: 16_384, model: { ...haiku(), maxTokens: 24_000 }, summaryMaxTokens: 100_000, expected: 24_000 },
 	])(
 		"generateSummary budgets $expected output tokens for reserve $reserve",
 		async ({ reserve, model, summaryMaxTokens, expected }) => {
@@ -49,7 +49,7 @@ describe("compaction summary output budget", () => {
 
 	test("forwards the cap to remote compaction", async () => {
 		const { fetch, requests } = captureFetch({ summary: "summary" });
-		await generateSummary(messages, sonnet(), 150_000, "test-key", undefined, undefined, undefined, {
+		await generateSummary(messages, haiku(), 150_000, "test-key", undefined, undefined, undefined, {
 			remoteEndpoint: "https://compaction.example.test/summarize",
 			fetch,
 		});
@@ -75,7 +75,7 @@ describe("compaction summary output budget", () => {
 	test("delivers extension context to every split-turn summary request", async () => {
 		const spy = spyComplete();
 		const extraContext = "Extension note: the deploy freeze stays in place until Friday.";
-		await compact(makePreparation(SPLIT_TURN), sonnet(), "test-key", undefined, undefined, {
+		await compact(makePreparation(SPLIT_TURN), haiku(), "test-key", undefined, undefined, {
 			extraContext: [extraContext],
 		});
 		expect(spy.mock.calls.length).toBe(3);

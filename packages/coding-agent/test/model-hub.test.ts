@@ -422,7 +422,7 @@ describe("ModelHub", () => {
 		});
 
 		test("tags the selected model's roles in the detail line, including custom roles", () => {
-			const model = bundled("anthropic", "claude-sonnet-4-5");
+			const model = bundled("anthropic", "claude-haiku-4-5");
 			const selector = `${model.provider}/${model.id}`;
 			const settings = {
 				cycleOrder: ["smol", "custom-fast", "default"],

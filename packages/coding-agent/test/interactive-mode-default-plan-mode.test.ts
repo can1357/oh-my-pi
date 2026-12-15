@@ -79,7 +79,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			session: ({ modelRegistry }) => ({
 				agent: new Agent({
 					initialState: {
-						model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+						model: modelRegistry.find("anthropic", "claude-haiku-4-5"),
 						systemPrompt: ["Test"],
 						tools: active,
 						messages: [],
@@ -228,7 +228,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		setModel.mockClear();
 		let streaming = true;
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
-		session.settings.setModelRole("plan", `anthropic/claude-sonnet-4-5`);
+		session.settings.setModelRole("plan", `anthropic/claude-sonnet-4-6`);
 		session.settings.setModelRole("plan", `anthropic/${original.id}`);
 		streaming = false;
 		await mode.flushPendingModelSwitch();
@@ -366,7 +366,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 	// An internal reset (/clear) leaves plan mode despite plan.defaultOnStartup (#14653);
 	// /new starts a fresh session that the setting puts back into plan mode (#15627).
 	it.each([
-		["handleClearCommand", "none", ["read"], "claude-sonnet-4-5"],
+		["handleClearCommand", "none", ["read"], "claude-haiku-4-5"],
 		["handleNewCommand", "plan", ["read", "write"], "claude-sonnet-4-6"],
 	] as const)("%s starts a session in mode %s", async (command, sessionMode, tools, modelId) => {
 		await createHarness({ settings: PLAN_ROLE, write: "builtin" });
@@ -388,13 +388,13 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 
 	it("preserves the restored model when resuming an active plan session", async () => {
 		await createHarness({ settings: { ...PLAN_ROLE, "plan.defaultOnStartup": false } });
-		mode.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
+		mode.sessionManager.appendModelChange("anthropic/claude-haiku-4-5");
 		mode.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
 		mode.sessionManager.appendMessage({ role: "user", content: "prior plan turn", timestamp: Date.now() });
 
 		await init();
 		expect(mode.planModeEnabled).toBe(true);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 	});
 
 	it("treats a saved plan pause as off, even with plan enabled by default", async () => {
@@ -413,7 +413,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 	it("decides startup entry from settings and persisted entries alone, without a TUI", () => {
 		const manager = (...extra: ((manager: SessionManager) => void)[]) => {
 			const created = SessionManager.inMemory(process.cwd());
-			created.appendModelChange("anthropic/claude-sonnet-4-5");
+			created.appendModelChange("anthropic/claude-haiku-4-5");
 			created.appendThinkingLevelChange("medium");
 			created.appendCustomEntry("my-extension-state", { foo: "bar" });
 			for (const append of extra) append(created);

@@ -266,7 +266,7 @@ describe("collab host guest asks", () => {
 				agent: new Agent({
 					getApiKey: () => "test-key",
 					initialState: {
-						model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+						model: getBundledModel("anthropic", "claude-haiku-4-5")!,
 						systemPrompt: ["Test"],
 						tools: [],
 						messages: manager.buildSessionContext().messages,

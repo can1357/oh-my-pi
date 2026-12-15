@@ -201,8 +201,8 @@ describe("command reports in Tern", () => {
 			await Settings.init({ inMemory: true, cwd: tempDir.path() });
 			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 			const modelRegistry = new ModelRegistry(authStorage);
-			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+			const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+			if (!model) throw new Error("Expected claude-haiku-4-5 test model");
 			session = new AgentSession({
 				agent: new Agent({
 					getApiKey: () => "test-key",

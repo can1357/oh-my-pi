@@ -3,7 +3,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 
 const PROVIDER_SESSION_ID = "pooled-provider-session";
 // An unrestricted session resolves the runtime key; a pooled one never does.
@@ -75,7 +75,7 @@ async function createPooledSession(
 	if (stallUntil) {
 		session.agent.emitExternalEvent({
 			type: "message_end",
-			message: assistantMessage(sonnet(), [{ type: "text", text: "done" }]),
+			message: assistantMessage(haiku(), [{ type: "text", text: "done" }]),
 		});
 		await reached.promise;
 	}

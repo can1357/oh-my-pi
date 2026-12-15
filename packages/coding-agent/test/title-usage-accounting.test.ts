@@ -61,8 +61,8 @@ async function createSession(
 ): Promise<AgentSession> {
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected claude-haiku-4-5 model to exist");
 	const sessionSettings = Settings.isolated({
 		"compaction.enabled": false,
 		"retry.enabled": false,
@@ -91,7 +91,7 @@ function createTinySession() {
 
 /** A provider completion shaped like the ones title generation consumes. */
 function titleCompletion(text: string, usage: ai.Usage): ai.AssistantMessage {
-	return { ...createAssistantMessage(text), model: "claude-sonnet-4-5", usage };
+	return { ...createAssistantMessage(text), model: "claude-haiku-4-5", usage };
 }
 
 /** A transient provider failure: billed, and shaped so the retry wrapper tries again. */

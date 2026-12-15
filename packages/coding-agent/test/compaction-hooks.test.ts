@@ -77,7 +77,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		const agent = new Agent({
 			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
 			initialState: {
-				model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+				model: getBundledModel("anthropic", "claude-haiku-4-5")!,
 				systemPrompt: ["You are a helpful assistant. Be concise."],
 				tools: [],
 			},

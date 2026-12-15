@@ -7,7 +7,7 @@ import { rejectionOf } from "../helpers/rejection";
 const HOST_ID = "019ea530-5e55-7000-8000-00000000b001";
 const UNKNOWN_ID = "019ea530-5e55-7000-8000-00000000b0ff";
 // The scripted replies record a mock model the registry cannot restore; switch onto the fixture's real one.
-const MODEL = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
+const MODEL = { provider: "anthropic", modelId: "claude-haiku-4-5" };
 
 it("a host names sessions with its own ids and switches between them by id", async () => {
 	using dir = TempDir.createSync("omp-rpc-session-ids-");

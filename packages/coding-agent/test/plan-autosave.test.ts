@@ -94,7 +94,7 @@ describe("autosaveApprovedPlan", () => {
 });
 
 describe("plan-yolo approval autosave", () => {
-	const target = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const target = getBundledModel("anthropic", "claude-haiku-4-5");
 
 	function setupPlanYolo(cwd: string, artifactsDir: string, settings: Settings) {
 		const notices: Array<{ level: "info" | "warning" | "error"; message: string; source?: string }> = [];

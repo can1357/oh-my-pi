@@ -49,6 +49,6 @@ it("does not revert to the primary model while an automatic retry saga is in fli
 	await session.waitForIdle();
 	await promptPromise;
 
-	expect(requestedModels.filter(m => m === "anthropic/claude-sonnet-4-5")).toHaveLength(1);
+	expect(requestedModels.filter(m => m === "anthropic/claude-haiku-4-5")).toHaveLength(1);
 	expect(retryEnds.find(e => e.success === false)?.finalError).toContain("Unable to connect");
 });

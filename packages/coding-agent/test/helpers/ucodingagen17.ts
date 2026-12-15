@@ -50,7 +50,7 @@ export function assistantText(text: string, overrides: Partial<AssistantMessage>
 		content: [{ type: "text", text }],
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "stop",
 		usage: ZERO_USAGE,
 		timestamp: Date.now(),

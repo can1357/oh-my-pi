@@ -52,7 +52,7 @@ describe("isUnexpectedStopCandidate", () => {
 
 describe("classifyUnexpectedStop", () => {
 	it("uses a reasoning-safe online classifier budget when the catalog disables reasoning", async () => {
-		const baseModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const baseModel = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!baseModel) throw new Error("Expected bundled Claude Sonnet 4.5 model");
 		const model = { ...baseModel, reasoning: false };
 		const settings = Settings.isolated({ modelRoles: { judge: `${model.provider}/${model.id}` } });

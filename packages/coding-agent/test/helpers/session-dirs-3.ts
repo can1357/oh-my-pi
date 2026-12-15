@@ -71,7 +71,7 @@ export function assistant(
 		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		usage: {
 			input: 0,
 			output: 0,

@@ -39,7 +39,7 @@ describe("AgentSession.fork(entryId)", () => {
 	async function createSeededSession(extensionRunner?: ExtensionRunner) {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: ["Test"], tools: [] },
 			streamFn: createMockModel({
 				handler: () => {
 					providerStarted.resolve();

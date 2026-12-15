@@ -116,7 +116,7 @@ describe("approved plan directive", () => {
 			session: ({ modelRegistry }) => ({
 				agent: new Agent({
 					initialState: {
-						model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+						model: modelRegistry.find("anthropic", "claude-haiku-4-5"),
 						systemPrompt: ["Test"],
 						tools,
 						messages: [],

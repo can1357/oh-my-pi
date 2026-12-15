@@ -29,7 +29,7 @@ function duoModel(alias: string) {
 
 /** Duo alias, the transport the catalog routes it to, and the API that transport speaks. */
 type Route = readonly [string, "streamAnthropic" | "streamOpenAICompletions" | "streamOpenAIResponses", Api];
-const ANTHROPIC: Route = ["duo-chat-sonnet-4-5", "streamAnthropic", "anthropic-messages"];
+const ANTHROPIC: Route = ["duo-chat-haiku-4-5", "streamAnthropic", "anthropic-messages"];
 const COMPLETIONS: Route = ["duo-chat-gpt-5-1", "streamOpenAICompletions", "openai-completions"];
 const RESPONSES: Route = ["duo-chat-gpt-5-codex", "streamOpenAIResponses", "openai-responses"];
 
@@ -65,7 +65,6 @@ describe("GitLab Duo catalog mapping", () => {
 			"duo-chat-opus-4-6": "claude-opus-4-6",
 			"duo-chat-sonnet-4-6": "claude-sonnet-4-6",
 			"duo-chat-opus-4-5": "claude-opus-4-5-20251101",
-			"duo-chat-sonnet-4-5": "claude-sonnet-4-5-20250929",
 			"duo-chat-haiku-4-5": "claude-haiku-4-5-20251001",
 			"duo-chat-gpt-5-1": "gpt-5.1-2025-11-13",
 			"duo-chat-gpt-5-2": "gpt-5.2-2025-12-11",
@@ -73,7 +72,7 @@ describe("GitLab Duo catalog mapping", () => {
 			"duo-chat-gpt-5-codex": "gpt-5-codex",
 			"duo-chat-gpt-5-2-codex": "gpt-5.2-codex",
 		};
-		expect(getGitLabDuoModels()).toHaveLength(10);
+		expect(getGitLabDuoModels()).toHaveLength(9);
 
 		for (const alias in expectedUpstreamIds) {
 			const model = duoModel(alias);

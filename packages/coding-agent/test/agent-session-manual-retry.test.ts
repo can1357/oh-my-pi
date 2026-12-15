@@ -11,7 +11,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
 const refusal: MockResponse = {
 	stopReason: "error",
 	stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },

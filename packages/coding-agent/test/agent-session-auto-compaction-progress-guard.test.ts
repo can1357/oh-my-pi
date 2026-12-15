@@ -56,7 +56,7 @@ function assistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage 
 		content: [{ type: "text", text: "Done." }],
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "stop",
 		usage: usage(0),
 		timestamp: Date.now(),
@@ -147,7 +147,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			},
 			emitBeforeAgentStart: async () => undefined,
 		};
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		// Pin window/output: every usage figure below is tuned to a 200k/64k threshold.
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };

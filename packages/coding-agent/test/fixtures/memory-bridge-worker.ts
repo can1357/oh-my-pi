@@ -57,8 +57,8 @@ function isTestGlobals(value: unknown): value is MemoryTestGlobals {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "ready") === "function";
 }
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-if (!model) throw new Error("memory fixture: bundled anthropic/claude-sonnet-4-5 missing");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
+if (!model) throw new Error("memory fixture: bundled anthropic/claude-haiku-4-5 missing");
 const modelRegistry = new ModelRegistry(createInMemoryAuthStorage());
 
 function childSession(settings: Settings): AgentSession {

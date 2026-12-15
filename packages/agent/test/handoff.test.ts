@@ -15,7 +15,7 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
 const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop") =>
 	createAssistantMessage([{ type: "text", text }], stopReason);
 const errorReply = (errorMessage: string): AssistantMessage => ({

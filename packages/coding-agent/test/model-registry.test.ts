@@ -2158,7 +2158,7 @@ describe("ModelRegistry", () => {
 		const listing: FetchImpl = async input => {
 			const url = new URL(String(input));
 			if (url.host === "catalog.stencil.so") return Response.json({});
-			return Response.json({ data: [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-4-5" }] });
+			return Response.json({ data: [{ id: "claude-opus-5-5" }, { id: "claude-haiku-4-5" }] });
 		};
 		// Neither the provider nor these declared models name an api, so each model fails validation.
 		const withInvalidModels = () =>

@@ -43,7 +43,7 @@ function createSession({
 		modelRegistry,
 		// The default `nf+emoji` follows the global theme's symbol preset, which an
 		// earlier file in the suite can leave on nerd glyphs; the card under test is emoji.
-		settings: { modelRoles: { tiny: "anthropic/claude-sonnet-4-5" }, "title.icons": "emoji", ...settings },
+		settings: { modelRoles: { tiny: "anthropic/claude-haiku-4-5" }, "title.icons": "emoji", ...settings },
 		config: { sideStreamFn: sideModel.stream, autoTitle: true, ...config },
 	});
 	return { target: session, main: mock, side: sideModel };

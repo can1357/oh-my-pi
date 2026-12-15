@@ -243,7 +243,7 @@ describe("AgentSession synthetic follow-up marking", () => {
 	});
 
 	function createSession(delay = 0) {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		const mock = createMockModel({
 			handler: async () => {
 				if (delay) await Bun.sleep(delay);

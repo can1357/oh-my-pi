@@ -15,7 +15,7 @@ const BAD_MODE = 'Error: Invalid --mode value: "bogus"';
 const BAD_THINKING = 'Error: Invalid --thinking value: "bogus"';
 const NO_UI = "--no-ui requires --mode rpc";
 const NO_API_KEY = "No API key found for anthropic.";
-const MODEL_ARGS = ["--provider", "anthropic", "--model", "claude-sonnet-4-5"];
+const MODEL_ARGS = ["--provider", "anthropic", "--model", "claude-haiku-4-5"];
 
 interface LaunchRun {
 	exitCode: number;

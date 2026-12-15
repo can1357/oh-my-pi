@@ -26,7 +26,7 @@ test("models config validation resources are retained only for a custom config",
 	expect(exitCode, stderr).toBe(0);
 	const { missing, custom } = JSON.parse(stdout) as { missing: ProbeResult; custom: ProbeResult };
 
-	expect(missing.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+	expect(missing.model).toMatchObject({ provider: "anthropic", id: "claude-haiku-4-5" });
 	expect(custom.model).toEqual({
 		provider: "lazy-models",
 		id: "lazy-model",

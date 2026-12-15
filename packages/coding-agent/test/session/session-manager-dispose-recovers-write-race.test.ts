@@ -12,7 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { assistantMessage, sonnet } from "../helpers/agent-session-9";
+import { assistantMessage, haiku } from "../helpers/agent-session-9";
 
 /** Empty-at-start backend enforcing `expectedSize` the way SQL/Redis backends do. */
 class FakeIndexedBackend implements SessionStorageBackend {
@@ -51,7 +51,7 @@ class FakeIndexedBackend implements SessionStorageBackend {
 	}
 }
 
-const message = (text: string) => assistantMessage(sonnet(), [{ type: "text", text }]);
+const message = (text: string) => assistantMessage(haiku(), [{ type: "text", text }]);
 
 /** Persists the final turn, then reproduces recordSessionExit's conflicting append+flushSync; returns that error. */
 async function raceExitRecord() {

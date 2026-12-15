@@ -20,7 +20,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 			cwd: path.join(import.meta.dir, ".."),
 			env: { PI_CODING_AGENT_DIR: sessionDir },
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 		});
 		await client.start();
 	}, 30_000);
@@ -40,7 +40,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 
 	test("reports initial state and fast mode transitions", async () => {
 		expect(await client.getState()).toMatchObject({
-			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+			model: { provider: "anthropic", id: "claude-haiku-4-5" },
 			isStreaming: false,
 			messageCount: 0,
 			tokensPerSecond: null,
@@ -94,7 +94,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 
 	test("returns the selected model in the available models response", async () => {
 		const models = await client.getAvailableModels();
-		const selected = models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
+		const selected = models.find(model => model.provider === "anthropic" && model.id === "claude-haiku-4-5");
 		expect(selected?.contextWindow).toBeGreaterThan(0);
 		expect(typeof selected?.reasoning).toBe("boolean");
 	});

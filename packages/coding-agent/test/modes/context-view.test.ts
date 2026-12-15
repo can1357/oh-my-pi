@@ -12,7 +12,7 @@ import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/
 import type { Skill } from "../../src/extensibility/skills";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const sessions: AgentSession[] = [];
 afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();

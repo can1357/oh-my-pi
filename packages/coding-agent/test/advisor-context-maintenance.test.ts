@@ -156,7 +156,7 @@ describe("AgentSession advisor context maintenance", () => {
 		Object.assign(advisorMock, { contextPromotionTarget });
 		const opened = openSession(advisorMock, {
 			"contextPromotion.enabled": contextPromotionEnabled,
-			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+			modelRoles: { advisor: "anthropic/claude-haiku-4-5" },
 		});
 		opened.advisor.setModel(advisorMock);
 		// Keep maintenance on the no-summary recovery branch without blocking the
@@ -182,7 +182,7 @@ describe("AgentSession advisor context maintenance", () => {
 			sameProviderBase && options?.sameProviderNativeEnabled === false
 				? { ...sameProviderBase, remoteCompaction: { ...sameProviderBase.remoteCompaction, enabled: false } }
 				: sameProviderBase;
-		const crossProviderModel = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
+		const crossProviderModel = getBundledModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
 		if (!nativeModel || !sameProviderModel || !crossProviderModel) {
 			throw new Error("Expected bundled compaction models");
 		}
@@ -379,7 +379,7 @@ describe("AgentSession advisor context maintenance", () => {
 			},
 		});
 		const { advisor, modelRegistry } = openSession(advisorMock, {
-			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+			modelRoles: { advisor: "anthropic/claude-haiku-4-5" },
 		});
 		if (!advisor.sessionId) throw new Error("Expected advisor provider session id");
 		advisor.setModel(advisorMock);
@@ -494,7 +494,7 @@ describe("AgentSession advisor context maintenance", () => {
 			const { advisor, advisorMock, modelRegistry, settings } = createHarness();
 			const summarizer = portableSummarizer("foreign-native-summarizer", "portable archived decision");
 			const active: Model<"anthropic-messages"> = {
-				...getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5"),
+				...getBundledModel<"anthropic-messages">("anthropic", "claude-haiku-4-5"),
 				provider,
 				contextWindow: CONTEXT_WINDOW,
 				compactionModel: key(summarizer),
@@ -656,8 +656,8 @@ describe("AgentSession advisor context maintenance", () => {
 		await session.prompt("review despite an incompatible compaction result");
 
 		expect(advisor.state.messages.slice(0, previousMessages.length)).toEqual(previousMessages);
-		const sonnet = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
-		const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, sonnet, false));
+		const haiku = getBundledModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
+		const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, haiku, false));
 		expect(count(wire, "original-private-advisor-decision")).toBe(1);
 		expect(wire).not.toContain("unusable replacement");
 	});
@@ -863,7 +863,7 @@ describe("AgentSession advisor context maintenance", () => {
 					{ content: ["review finished"] },
 				],
 			});
-			const opened = openSession(advisorMock, { modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
+			const opened = openSession(advisorMock, { modelRoles: { advisor: "anthropic/claude-haiku-4-5" } });
 			opened.advisor.setModel(advisorMock);
 			vi.spyOn(opened.modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			vi.spyOn(opened.modelRegistry, "getAvailable").mockReturnValue([advisorMock]);

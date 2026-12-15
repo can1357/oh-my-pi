@@ -48,7 +48,7 @@ describe("AcpAgent.dispose under a running turn", () => {
 	});
 
 	function open(sessionManager: SessionManager, responses: MockHandler[]) {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const mock = createMockModel({ responses });
 		const session = new AgentSession({

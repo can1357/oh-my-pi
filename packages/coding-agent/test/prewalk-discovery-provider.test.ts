@@ -75,7 +75,7 @@ describe("issue #11820 prewalk into a models.yml discovery provider target", () 
 		return target && `${target.provider}/${target.id}`;
 	}
 
-	const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 	test.each<[string, string[], (settings: Settings) => void, string | undefined, string[]]>([
 		[
 			"arms prewalk for the configured smol role after discovery",
@@ -97,7 +97,7 @@ describe("issue #11820 prewalk into a models.yml discovery provider target", () 
 		[
 			"checks an earlier discovery-backed fallback before a later static model",
 			["--prewalk-into", "@default"],
-			settings => settings.setModelRole("default", `my-provider/some-model,${sonnet.provider}/${sonnet.id}`),
+			settings => settings.setModelRole("default", `my-provider/some-model,${haiku.provider}/${haiku.id}`),
 			"my-provider/some-model",
 			[`${BASE_URL}/models`],
 		],

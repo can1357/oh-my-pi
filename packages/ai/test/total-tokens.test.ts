@@ -111,7 +111,7 @@ describe("totalTokens equals the sum of usage components", () => {
 	}
 
 	const oauth = [
-		["anthropic", "claude-sonnet-4-5-20250929", anthropicOAuthToken],
+		["anthropic", "claude-haiku-4-5-20251001", anthropicOAuthToken],
 		["github-copilot", "gpt-4o", githubCopilotToken],
 		["github-copilot", "claude-sonnet-4", githubCopilotToken],
 		["openai-codex", "gpt-5.2-codex", openaiCodexToken],

@@ -13,7 +13,7 @@ function getModelOrThrow(id: string) {
 
 describe("commit role thinking selection", () => {
 	it("returns explicit thinking for commit and smol roles, including alias overrides", async () => {
-		const defaultModel = getModelOrThrow("claude-sonnet-4-5");
+		const defaultModel = getModelOrThrow("claude-haiku-4-5");
 		const commitModel = getModelOrThrow("claude-opus-4-5");
 		const settings = Settings.isolated({
 			modelRoles: {

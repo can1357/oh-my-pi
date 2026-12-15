@@ -55,7 +55,7 @@ describe("SDK delayed quota error after a provider switch", () => {
 			});
 			const prompting = session.prompt("hello");
 			await started.promise;
-			session.agent.setModel(getBundledModel("anthropic", "claude-sonnet-4-5"));
+			session.agent.setModel(getBundledModel("anthropic", "claude-haiku-4-5"));
 			release.resolve();
 			await prompting;
 			const failed = messages.find(message => message.stopReason === "error") as TaggedMessage | undefined;

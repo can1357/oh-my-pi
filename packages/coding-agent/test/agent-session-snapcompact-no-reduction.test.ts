@@ -25,7 +25,7 @@ import {
 	useSnapcompactSessions,
 } from "./helpers/t-agent-session-6";
 
-const SONNET = pinnedModel("anthropic", "claude-sonnet-4-5");
+const HAIKU45 = pinnedModel("anthropic", "claude-haiku-4-5");
 const HAIKU = pinnedModel("anthropic", "claude-haiku-5-5", 100_000);
 const NO_REDUCTION = "snapcompact would not reduce context";
 const SNAPCOMPACT_ONLY = {
@@ -48,13 +48,17 @@ function shortSession(): AgentSession {
 	const sessionManager = SessionManager.inMemory();
 	const seed: Message[] = [
 		user("first question"),
-		assistant(SONNET, "first answer", 20, 10),
+		assistant(HAIKU45, "first answer", 20, 10),
 		user("second question"),
-		assistant(SONNET, "second answer", 20, 10),
+		assistant(HAIKU45, "second answer", 20, 10),
 		user("third question"),
 	];
 	for (const message of seed) sessionManager.appendMessage(message);
-	const session = harness.create(SONNET, SNAPCOMPACT_ONLY, { sessionManager, messages: seed, streamFn: mockStream() });
+	const session = harness.create(HAIKU45, SNAPCOMPACT_ONLY, {
+		sessionManager,
+		messages: seed,
+		streamFn: mockStream(),
+	});
 	// Three frames, far more than the handful of summarized tokens. The result's provider-only
 	// tokensBefore (100k) is large to prove the guard does NOT key on it (imported sessions report 0).
 	vi.spyOn(snapcompact, "compact").mockResolvedValue(archiveResult(sessionManager.getBranch().at(-1)!.id, 3));
@@ -170,7 +174,7 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const writer = SessionManager.create(tempDir.path(), sessionDir);
 		writer.appendMessage(user("first question", 1));
-		writer.appendMessage({ ...assistant(SONNET, "first answer", 20, 10), timestamp: 2 });
+		writer.appendMessage({ ...assistant(HAIKU45, "first answer", 20, 10), timestamp: 2 });
 		const keptId = writer.appendMessage(user("second question", 3));
 		const previousId = writer.appendCompaction("archived onto frames", "archived", keptId, 100_000, {
 			method: "snapcompact",
@@ -185,7 +189,7 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 				},
 			},
 		});
-		writer.appendMessage({ ...assistant(SONNET, "second answer", 20, 10), timestamp: 4 });
+		writer.appendMessage({ ...assistant(HAIKU45, "second answer", 20, 10), timestamp: 4 });
 		const lastId = writer.appendMessage(user("third question", 5));
 		await writer.flush();
 		const sessionFile = writer.getSessionFile();
@@ -204,7 +208,7 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 			...SNAPCOMPACT_ONLY,
 			...(thresholdTokens === undefined ? {} : { "compaction.thresholdTokens": thresholdTokens }),
 		};
-		const session = harness.create(SONNET, settings, { sessionManager, streamFn: mockStream() });
+		const session = harness.create(HAIKU45, settings, { sessionManager, streamFn: mockStream() });
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		return session;
 	}

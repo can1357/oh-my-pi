@@ -258,7 +258,7 @@ describe("URL site handlers use their session settings", () => {
 			const readUrlSpy = stubReader();
 			const settings = Settings.isolated({ "models.offline": true });
 			const modelRegistry = xaiRegistry(settings);
-			const sessionModel = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			const sessionModel = modelRegistry.find("anthropic", "claude-haiku-4-5");
 			expect(sessionModel?.provider).toBe("anthropic");
 
 			await fetchReadUrl(offlineSession(settings, modelRegistry, sessionModel), { path: url });

@@ -255,8 +255,8 @@ export class App {
 		const authStorage = await AuthStorage.create(path.join(APP_ROOT, "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "corpus-key");
 		const modelRegistry = new ModelRegistry(authStorage, path.join(APP_HOME, ".omp", "agent", "models.yml"));
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("claude-sonnet-4-5 missing from the registry");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("claude-haiku-4-5 missing from the registry");
 
 		const gates = new ToolGates();
 		// Late-bound to the session below, as the SDK wires its tool session.

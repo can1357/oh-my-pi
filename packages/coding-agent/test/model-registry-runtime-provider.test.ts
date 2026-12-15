@@ -838,7 +838,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			provider,
 			models => [
 				...models.filter(model => model.provider !== provider),
-				synthesized("claude-sonnet-4-5"),
+				synthesized("claude-haiku-4-5"),
 				synthesized("synthesized-model", { compat: { promptCacheSessionHeader: "x-grok-conv-id" } }),
 			],
 			{ api: "openai-completions", streamSimple: undefined },
@@ -846,8 +846,8 @@ describe("ModelRegistry runtime provider registration", () => {
 		const [claude, compat, ...rest] = getProviderModels(registry, provider) as Model<"openai-completions">[];
 		expect(rest).toEqual([]);
 		expect(claude).toMatchObject({
-			id: "claude-sonnet-4-5",
-			identity: { class: "anthropic", family: "sonnet", revision: "4.5.0" },
+			id: "claude-haiku-4-5",
+			identity: { class: "anthropic", family: "haiku", revision: "4.5.0" },
 			tokenizer: "claude-v3",
 		});
 		expect(compat?.id).toBe("synthesized-model");

@@ -13,7 +13,7 @@ import { useSessionHarness } from "../helpers/agent-session-9";
 const SHORT_TTL_MS = 300_000;
 /** 90% of the 5-minute lifetime: when the warmer refreshes. */
 const REFRESH_DELAY_MS = 270_000;
-const sonnet = () => getBundledModel("anthropic", "claude-sonnet-4-5") as Model;
+const haiku = () => getBundledModel("anthropic", "claude-haiku-4-5") as Model;
 const expired = (at: number) => ({ state: "cold", reason: { kind: "expired", at } });
 
 function usage({ cacheRead = 0, cacheWrite = 0, cttl }: Partial<Pick<Usage, "cacheRead" | "cacheWrite" | "cttl">>) {
@@ -97,7 +97,7 @@ describe("AgentSession prompt-cache status", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		createSession({ ...sonnet(), promptCache: { short: 300 } } as Model);
+		createSession({ ...haiku(), promptCache: { short: 300 } } as Model);
 	});
 
 	afterEach(() => {
@@ -323,7 +323,7 @@ describe("AgentSession prompt-cache status", () => {
 
 	describe("for a transcript this process has not sent (a reopened session)", () => {
 		// The bundled model declares both tiers.
-		beforeEach(() => createSession(sonnet()));
+		beforeEach(() => createSession(haiku()));
 
 		it.each([
 			{

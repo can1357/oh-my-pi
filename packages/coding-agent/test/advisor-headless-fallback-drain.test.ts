@@ -22,7 +22,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const PRIMARY_ADVISOR = "claude-sonnet-4-5";
+const PRIMARY_ADVISOR = "claude-haiku-4-5";
 const BACKUP_ADVISOR = "claude-opus-4-5";
 
 describe("headless advisor drain with a fallback reviewer", () => {

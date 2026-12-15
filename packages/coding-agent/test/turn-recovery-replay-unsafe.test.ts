@@ -27,12 +27,12 @@ function bundled(provider: string, id: string): Model {
 	return found;
 }
 
-const model = bundled("anthropic", "claude-sonnet-4-5");
+const model = bundled("anthropic", "claude-haiku-4-5");
 const mini = bundled("openai", "gpt-4o-mini");
 const codex = bundled("openai-codex", "gpt-6.1-sol");
-const SONNET = `${model.provider}/${model.id}`;
+const HAIKU = `${model.provider}/${model.id}`;
 const MINI = `${mini.provider}/${mini.id}`;
-const CHAIN = { [SONNET]: [MINI] };
+const CHAIN = { [HAIKU]: [MINI] };
 
 const USAGE: Usage = {
 	input: 0,
@@ -245,7 +245,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
 				"default",
 				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
+				HAIKU,
 				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 			);
 			return { state, entered: entered.promise, release: release.resolve, controller, applying };
@@ -687,7 +687,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"maps an ephemeral fallback hop to default instead of a shared later-listed role",
 			model,
 			"fallback",
-			{ default: SONNET, vision: SONNET },
+			{ default: HAIKU, vision: HAIKU },
 			{ vision: [MINI], default: [MINI] },
 			"default",
 		],
@@ -695,7 +695,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"uses the live vision role when it shares a model with default",
 			model,
 			"vision",
-			{ default: SONNET, vision: SONNET },
+			{ default: HAIKU, vision: HAIKU },
 			{ vision: [MINI], default: [MINI] },
 			"vision",
 		],
@@ -703,7 +703,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"ignores a recorded role whose assignment no longer matches",
 			model,
 			"vision",
-			{ default: SONNET, vision: MINI },
+			{ default: HAIKU, vision: MINI },
 			{ vision: [MINI], default: [MINI] },
 			"default",
 		],
@@ -713,8 +713,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"attaches the default chain to an ephemeral hop that is not default's primary (#12421)",
 			mini,
 			"fallback",
-			{ default: SONNET },
-			{ default: [SONNET] },
+			{ default: HAIKU },
+			{ default: [HAIKU] },
 			"default",
 		],
 	])("%s", (_label, current, lastModelChangeRole, modelRoles, fallbackChains, expected) => {
@@ -726,14 +726,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const recovery = new TurnRecovery(
 			createHost(model, {
 				fallbackChains: { default: ["openai/gpt-4o"], advisor: [MINI] },
-				modelRoles: { advisor: SONNET },
+				modelRoles: { advisor: HAIKU },
 			}),
-			{ initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined } },
+			{ initialRetryFallback: { role: "default", originalSelector: HAIKU, originalThinkingLevel: undefined } },
 		);
-		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
+		expect(recovery.retryFallbackChainKeys(HAIKU, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
 			"advisor",
 		]);
-		expect(recovery.retryFallbackChainKeys(SONNET, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+		expect(recovery.retryFallbackChainKeys(HAIKU, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
 	});
 
 	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text

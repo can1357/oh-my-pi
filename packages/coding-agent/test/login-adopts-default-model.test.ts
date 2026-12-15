@@ -49,11 +49,11 @@ test("sign-in on a model-less session adopts the signed-in provider's default, n
 
 test("sign-in through an OAuth alias refreshes the provider its credential is stored under", async () => {
 	const refreshed: string[] = [];
-	await loginWith("openai-codex-device", getBundledModel("anthropic", "claude-sonnet-4-5"), refreshed);
+	await loginWith("openai-codex-device", getBundledModel("anthropic", "claude-haiku-4-5"), refreshed);
 	expect(refreshed).toEqual(["openai-codex"]);
 });
 
 test("sign-in keeps a model the session already runs", async () => {
-	const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
-	expect(await loginWith("google", sonnet)).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+	const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
+	expect(await loginWith("google", haiku)).toMatchObject({ provider: "anthropic", id: "claude-haiku-4-5" });
 });
