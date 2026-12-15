@@ -108,9 +108,9 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 /**
  * One re-rooting step. Discovery accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms
  * it: it lists the worktree (`registered`), and the same folder of the primary checkout is not another repository's (a
- * submodule checked out there). jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace
- * belongs to its repository. The result is spelled like the cwd of a session in the primary checkout (see
- * {@link normalizeScopeCwd}).
+ * submodule checked out there, a bare repository kept there). jj workspaces are not re-rooted: the natives expose nothing
+ * that confirms a workspace belongs to its repository. The result is spelled like the cwd of a session in the primary
+ * checkout (see {@link normalizeScopeCwd}).
  */
 function rerootedPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	try {
@@ -132,13 +132,21 @@ function rerootedPath(cwd: string, platform: NodeJS.Platform): string | undefine
 	}
 }
 
-/** Whether `folder` of the primary checkout belongs to `git`'s repository rather than to one nested in it. */
+/** Whether two discovered repositories are one: they share a common dir. */
+function sameRepository(a: VcsGitRepo | null | undefined, b: VcsGitRepo | null | undefined): boolean {
+	return a != null && b != null && path.resolve(a.info().commonDir) === path.resolve(b.info().commonDir);
+}
+
+/**
+ * Whether `folder` of the primary checkout belongs to `git`'s repository rather than to another one kept in it: a checkout
+ * or jj workspace there (a submodule), or a git directory (a bare repository kept in the tree). `vcs.repo` finds the
+ * nearest checkout or jj workspace but climbs past a git directory, so the folder is also asked of the git-directory-aware
+ * discovery, which stops at one, as git does.
+ */
 function ownsFolder(git: VcsGitRepo, primaryRoot: string, folder: string): boolean {
-	const { commonDir } = git.info();
 	// A bare repository has no work tree to nest anything in.
-	if (path.resolve(primaryRoot) === path.resolve(commonDir)) return true;
-	const owner = vcs.repo(folder)?.asGit();
-	return owner != null && path.resolve(owner.info().commonDir) === path.resolve(commonDir);
+	if (path.resolve(primaryRoot) === path.resolve(git.info().commonDir)) return true;
+	return sameRepository(git, vcs.repo(folder)?.asGit()) && sameRepository(git, vcs.git(folder, { gitDirs: true }));
 }
 
 /**

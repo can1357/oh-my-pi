@@ -8,6 +8,15 @@ export function initRepository(gitDir: string): void {
 }
 
 /**
+ * A bare repository: what git's `is_git_directory` asks of a git directory (`HEAD`, `objects/`, `refs/`), which the
+ * git-directory-aware discovery stops at, where plain discovery climbs past it to an enclosing checkout.
+ */
+export function initBareRepository(gitDir: string): void {
+	initRepository(gitDir);
+	for (const dir of ["objects", "refs"]) fs.mkdirSync(path.join(gitDir, dir), { recursive: true });
+}
+
+/**
  * What `git worktree add` leaves behind: the worktree's `.git` pointer, and its entry under the common dir, which
  * records the worktree's `.git` file in `gitdir`. The test container has no git, so the layout is written by hand.
  */

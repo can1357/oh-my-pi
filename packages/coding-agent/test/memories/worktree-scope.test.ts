@@ -24,7 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
 import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
-import { initRepository, linkWorktree } from "../helpers/worktree-layout";
+import { initBareRepository, initRepository, linkWorktree } from "../helpers/worktree-layout";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
 
@@ -282,6 +282,30 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.mkdirSync(path.join(vendor, "src"), { recursive: true });
 
 		for (const cwd of [vendor, path.join(vendor, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+	});
+
+	it("keeps the cwd of a folder where the primary checkout keeps another repository's git directory", () => {
+		// Repository B is a bare repository kept in the primary checkout, and the worktree has an ordinary folder of that name.
+		// Plain discovery climbs past a git directory to the enclosing checkout, so only the git-directory-aware one tells them apart.
+		const bare = path.join(main, "inner.git");
+		initBareRepository(bare);
+		const checkout = path.join(root, "worktrees", "inner-checkout");
+		linkWorktree(bare, checkout);
+		const folder = path.join(worktree, "inner.git");
+		fs.mkdirSync(path.join(folder, "sub"), { recursive: true });
+
+		// B's checkout shares the bare repository's directory; the worktree's folder, and a folder in it, keep their own paths.
+		expect(scopeOf(checkout)).toBe(keyOf(bare));
+		for (const cwd of [folder, path.join(folder, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+	});
+
+	it("keeps the cwd of a folder where the primary checkout holds a jj workspace", () => {
+		// The nearest repository there is the workspace, which is not the primary checkout's repository.
+		fs.mkdirSync(path.join(main, "jjws", ".jj", "repo"), { recursive: true });
+		const folder = path.join(worktree, "jjws");
+		fs.mkdirSync(folder, { recursive: true });
+
+		expect(scopeOf(folder)).toBe(keyOf(folder));
 	});
 
 	it("keeps the cwd of a checkout whose repository cannot be read, and still records the other threads", () => {
