@@ -6,6 +6,7 @@
 //! unless the damage covers it.
 
 use std::{
+	collections::HashMap,
 	sync::Arc,
 	time::{Duration, Instant},
 };
@@ -34,7 +35,9 @@ const TYPE_MAX: f32 = 1.4;
 const EXIT: f32 = 0.18;
 const MOVE: f32 = 0.18;
 const HALO: f32 = 0.12;
-/// First presentation of existing marks reveals them one after another.
+/// Marks that appear together (a first presentation, an `addMany` batch)
+/// reveal one after another, this far apart, closer when the last would
+/// start after `STAGGER_MAX`.
 const STAGGER: f32 = 0.06;
 const STAGGER_MAX: f32 = 0.9;
 const HALO_PAD: f32 = 4.;
@@ -153,6 +156,11 @@ fn ease_in_out(t: f32) -> f32 {
 	} else {
 		1. - (2. * (1. - t)).powi(3) / 2.
 	}
+}
+
+/// Delay between consecutive marks of `count` entering together.
+fn stagger(count: usize) -> Duration {
+	Duration::from_secs_f32(STAGGER.min(STAGGER_MAX / count.max(1) as f32))
 }
 
 fn progress(now: Instant, start: Instant, seconds: f32) -> f32 {
@@ -344,16 +352,10 @@ impl Stage {
 		};
 		let mut stage = Self { grid, items: Vec::new(), pending: Vec::new(), clock: now };
 		let Snapshot { marks, preview, selected } = snapshot;
-		for (i, m) in marks.into_iter().enumerate() {
-			let delay = (i as f32 * STAGGER).min(STAGGER_MAX);
-			let mut item = Item::enter(
-				Key::Mark(m.id),
-				m.ink,
-				[m.dx, m.dy],
-				now + Duration::from_secs_f32(delay),
-				0.,
-			);
-			item.selected = selected.contains(&m.id);
+		let step = stagger(marks.len());
+		for (i, m) in (0u32..).zip(marks) {
+			let mut item = Item::enter(Key::Mark(m.id), m.ink, [m.dx, m.dy], now + step * i, 0.);
+			item.selected = selected.binary_search(&m.id).is_ok();
 			stage.items.push(item);
 		}
 		if let Some(ink) = preview {
@@ -379,31 +381,50 @@ impl Stage {
 	pub(in crate::desktop) fn sync(&mut self, snapshot: Snapshot, now: Instant) {
 		let now = self.tick(now);
 		let Snapshot { marks, preview, selected } = snapshot;
-		let mut old = std::mem::take(&mut self.items);
+		let items = std::mem::take(&mut self.items);
+		// Shown marks by ID (an exiting one never returns); previews are few.
+		let mut shown = HashMap::with_capacity(items.len());
+		let mut previews = Vec::new();
+		for (i, it) in items.iter().enumerate() {
+			match it.key {
+				Key::Mark(id) if it.exiting.is_none() => {
+					shown.entry(id).or_insert(i);
+				},
+				Key::Mark(_) => {},
+				Key::Preview => previews.push(i),
+			}
+		}
+		let mut old: Vec<_> = items.into_iter().map(Some).collect();
+		let step = stagger(marks.iter().filter(|m| !shown.contains_key(&m.id)).count());
+		let mut entered = 0u32;
 		let mut next = Vec::with_capacity(marks.len() + 1);
 		for m in marks {
 			let offset = [m.dx, m.dy];
-			let found = old
-				.iter()
-				.position(|it| it.key == Key::Mark(m.id) && it.exiting.is_none())
+			let found = shown
+				.get(&m.id)
+				.copied()
 				.or_else(|| {
 					// A commit promotes the shown preview without redrawing it.
-					old.iter()
-						.position(|it| it.key == Key::Preview && Arc::ptr_eq(&it.ink, &m.ink))
-				});
-			let mut item = match found {
-				Some(i) => {
-					let mut item = old.remove(i);
-					item.key = Key::Mark(m.id);
-					if item.offset != offset {
-						item.moved = Some((now, item.state(now).offset));
-						item.offset = offset;
-					}
-					item
-				},
-				None => Item::enter(Key::Mark(m.id), m.ink, offset, now, 0.),
+					previews.iter().copied().find(|&i| {
+						old[i]
+							.as_ref()
+							.is_some_and(|it| Arc::ptr_eq(&it.ink, &m.ink))
+					})
+				})
+				.and_then(|i| old[i].take());
+			let mut item = if let Some(mut item) = found {
+				item.key = Key::Mark(m.id);
+				if item.offset != offset {
+					item.moved = Some((now, item.state(now).offset));
+					item.offset = offset;
+				}
+				item
+			} else {
+				let born = now + step * entered;
+				entered += 1;
+				Item::enter(Key::Mark(m.id), m.ink, offset, born, 0.)
 			};
-			let chosen = selected.contains(&m.id);
+			let chosen = selected.binary_search(&m.id).is_ok();
 			if chosen != item.selected {
 				item.selection = Some((now, item.halo(now)));
 				item.selected = chosen;
@@ -411,16 +432,16 @@ impl Stage {
 			next.push(item);
 		}
 		let preview = preview.map(|ink| {
-			let same = old
+			let same = previews
 				.iter()
-				.position(|it| it.key == Key::Preview && Arc::ptr_eq(&it.ink, &ink));
-			if let Some(i) = same {
-				return old.remove(i);
+				.copied()
+				.find(|&i| old[i].as_ref().is_some_and(|it| Arc::ptr_eq(&it.ink, &ink)));
+			if let Some(item) = same.and_then(|i| old[i].take()) {
+				return item;
 			}
-			let from = old
+			let from = previews
 				.iter()
-				.position(|it| it.key == Key::Preview)
-				.map(|i| old.remove(i))
+				.find_map(|&i| old[i].take())
 				.map_or(0., |prev| {
 					let from = continuation(&prev, &ink, now);
 					self.forget(&prev);
@@ -428,7 +449,7 @@ impl Stage {
 				});
 			Item::enter(Key::Preview, ink, [0., 0.], now, from)
 		});
-		for mut item in old {
+		for mut item in old.into_iter().flatten() {
 			match item.key {
 				// Cancelled: the preview disappears at once.
 				Key::Preview => self.forget(&item),
@@ -876,6 +897,36 @@ mod tests {
 		let later = screen.inked();
 		assert!(stage.frame(ms(t0, 50)).is_none(), "an earlier instant changes nothing");
 		assert_eq!(screen.inked(), later);
+	}
+
+	#[test]
+	fn a_batch_reveals_in_order_and_every_mark_begins_within_the_stagger_bound() {
+		let marks: Vec<_> = (0..30)
+			.map(|y| {
+				let y = y as f32 + 0.5;
+				json!({"kind":"line","points":[[4., y], [60., y]],"strokeWidth":1})
+			})
+			.collect();
+		for presented_first in [false, true] {
+			let mut f = Fixture::new();
+			let t0 = Instant::now();
+			let early = presented_first.then(|| Stage::new(f.snapshot(), SIZE, SIZE, t0));
+			f.apply(json!({"op":"addMany","marks":marks}));
+			let mut stage = match early {
+				Some(mut stage) => {
+					stage.sync(f.snapshot(), t0);
+					stage
+				},
+				None => Stage::new(f.snapshot(), SIZE, SIZE, t0),
+			};
+			let mut screen = Screen::new(SIZE);
+			// 30 marks share the 0.9 s bound: one begins every 30 ms.
+			screen.show(stage.frame(ms(t0, 550)).unwrap());
+			assert!(screen.at(5, 16) > 0, "mark 16 has begun");
+			assert_eq!(screen.at(5, 20), 0, "mark 20 waits its turn");
+			settle(&mut stage, &mut screen, ms(t0, 3_000));
+			assert_eq!(screen.alpha(), f.alpha());
+		}
 	}
 
 	#[test]

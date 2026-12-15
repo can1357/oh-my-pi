@@ -17,9 +17,9 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-	CoreResult, DesktopDisplay, DesktopError, DesktopWindow, ErrorCode, FrameGeometry,
-	OperationToken, Target,
+	CoreResult, DesktopDisplay, DesktopError, DesktopWindow, ErrorCode, FrameGeometry, Target,
 	canvas::{Frame, Snapshot, Stage, frame_interval},
+	control::PresentationLease,
 };
 
 #[cfg(target_os = "macos")]
@@ -374,7 +374,8 @@ pub(super) struct Showing<'a> {
 	pub canvas:         u32,
 	pub preview:        bool,
 	pub snapshot:       Snapshot,
-	pub duration:       Option<Duration>,
+	/// How long it stays up before fading out.
+	pub duration:       Duration,
 	pub display_server: Option<&'a str>,
 }
 
@@ -390,13 +391,6 @@ pub(super) struct Presenter {
 	surface: Arc<Surface>,
 	watch:   Option<Watch>,
 }
-fn permitted(token: &OperationToken) -> CoreResult<()> {
-	token.check()?;
-	if token.deadline().is_some_and(|d| d <= Instant::now()) {
-		return Err(DesktopError::timeout("annotation presentation lease expired"));
-	}
-	Ok(())
-}
 /// Largest native surface, in pixels.
 const MAX_RASTER: u64 = 32 * 1024 * 1024;
 /// Native liveness and lease checks while presenting.
@@ -405,9 +399,9 @@ const LIVENESS: Duration = Duration::from_millis(100);
 const FADE_OUT: Duration = Duration::from_millis(300);
 
 impl Presenter {
-	pub(super) fn show(&mut self, s: Showing<'_>, token: OperationToken) -> CoreResult<()> {
+	pub(super) fn show(&mut self, s: Showing<'_>, token: PresentationLease) -> CoreResult<()> {
 		self.close();
-		permitted(&token)?;
+		token.check()?;
 		if s
 			.basis
 			.as_ref()
@@ -440,10 +434,10 @@ impl Presenter {
 					live.store(false, Ordering::Release);
 				}
 			})?;
-		permitted(&token)?;
+		token.check()?;
 		let now = Instant::now();
 		let stage = Stage::new(s.snapshot, size, raster, now);
-		let until = s.duration.map(|d| now + d);
+		let until = now + s.duration;
 		let (updates, rx) = mpsc::channel();
 		let surface = self.surface.clone();
 		let mut slot = self.surface.lock();
@@ -518,18 +512,18 @@ fn animate(
 	surface: &Surface,
 	updates: &mpsc::Receiver<Snapshot>,
 	mut stage: Stage,
-	token: &OperationToken,
-	until: Option<Instant>,
+	token: &PresentationLease,
+	until: Instant,
 ) {
 	let mut next_frame = Instant::now();
 	let mut checked = Instant::now();
 	let mut closing: Option<Instant> = None;
 	loop {
 		let now = Instant::now();
-		if permitted(token).is_err() {
+		if token.check().is_err() {
 			return;
 		}
-		if closing.is_none() && until.is_some_and(|end| now >= end) {
+		if closing.is_none() && now >= until {
 			stage.sync(Snapshot::empty(), now);
 			closing = Some(now + FADE_OUT);
 			match surface.lock().as_mut() {
@@ -565,12 +559,7 @@ fn animate(
 		if stage.animating(now) {
 			wake = wake.min(next_frame.max(now + Duration::from_millis(1)));
 		}
-		if let Some(end) = closing.or(until) {
-			wake = wake.min(end);
-		}
-		if let Some(deadline) = token.deadline() {
-			wake = wake.min(deadline);
-		}
+		wake = wake.min(closing.unwrap_or(until));
 		match updates.recv_timeout(wake.saturating_duration_since(Instant::now())) {
 			Ok(snapshot) => {
 				if closing.is_none() {
@@ -697,13 +686,20 @@ mod tests {
 		);
 	}
 	#[test]
-	fn a_retired_observation_lease_or_elapsed_deadline_cannot_keep_presenting() {
+	fn a_presentation_outlives_its_run_until_the_session_is_cancelled() {
 		let source = crate::desktop::control::CancellationSource::default();
-		let token = source.token();
-		permitted(&token).unwrap();
+		let lease = source.token().for_presentation().unwrap();
 		source.retire();
-		assert_eq!(permitted(&token).unwrap_err().code, crate::desktop::ErrorCode::Cancelled);
+		source.release_control();
 		source.set_deadline(Some(Instant::now()));
-		assert_eq!(permitted(&source.token()).unwrap_err().code, crate::desktop::ErrorCode::Timeout);
+		lease.check().unwrap();
+		let ended = source.token();
+		source.cancel();
+		assert_eq!(lease.check().unwrap_err().code, crate::desktop::ErrorCode::Cancelled);
+		assert_eq!(
+			ended.for_presentation().err().unwrap().code,
+			crate::desktop::ErrorCode::Cancelled
+		);
+		source.token().for_presentation().unwrap().check().unwrap();
 	}
 }

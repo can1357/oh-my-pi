@@ -267,7 +267,7 @@ enum Request {
 		observation_id: String,
 		canvas:         u32,
 		preview:        bool,
-		duration:       Option<Duration>,
+		duration:       Duration,
 		reply:          Reply,
 	},
 	DismissCanvas {
@@ -1287,7 +1287,7 @@ impl Worker {
 			};
 			if expected.is_some_and(|reviewed| !reviewed.matches(before.as_ref())) {
 				return Err(DesktopError::window_unavailable(
-					"approved window no longer matches its owner or title",
+					"approved window no longer matches its owner",
 				));
 			}
 			let state_before = self.backend()?.screen_state(selector.as_ref());
@@ -6419,7 +6419,6 @@ mod capture_tests {
 		for (changed, read_roster) in [
 			(DesktopWindow { x: w.x + 1, ..w.clone() }, true),
 			(DesktopWindow { height: w.height + 1, ..w.clone() }, false),
-			(DesktopWindow { title: "other document".into(), ..w.clone() }, false),
 			(DesktopWindow { pid: Some(owner.pid + 1), ..w }, false),
 		] {
 			let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
@@ -6439,6 +6438,23 @@ mod capture_tests {
 			worker.backend = Ok(Box::new(FakeWaylandBackend::new()));
 			assert!(worker.canvas_dimensions(&target, id).is_err());
 		}
+	}
+
+	#[test]
+	fn a_retitled_window_keeps_its_canvas_basis() {
+		let backend = FakeWaylandBackend::new();
+		let w = backend.window.clone();
+		let owner = reviewed_owner(&w);
+		let target = Target::Window(w.id.clone());
+		let mut worker = unlocked_worker(backend);
+		let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
+		let retitled = DesktopWindow { title: "⠙ working".into(), ..w };
+		worker.backend =
+			Ok(Box::new(FakeWaylandBackend { window: retitled, ..FakeWaylandBackend::new() }));
+		worker.windows().unwrap();
+		assert!(worker.canvas_dimensions(&target, &basis.basis_id).is_ok());
+		// The pre-rename descriptor still names this window.
+		assert!(bind_canvas(&mut worker, &target, &owner).is_ok());
 	}
 
 	#[test]
@@ -6463,7 +6479,7 @@ mod capture_tests {
 		assert!(worker.require_observation(&target, &basis).is_err());
 		let listed = scene(&mut worker, &target, &basis, json!({"op":"list"})).unwrap();
 		assert_eq!(listed.canvases[0].id, local);
-		// An undelivered renewal must not retire the basis used by the caller.
+		// Re-querying the same coordinate space must not retire its scenes.
 		let (reply, rx) = flume::bounded(1);
 		drop(rx);
 		worker.dispatch(
@@ -6472,8 +6488,8 @@ mod capture_tests {
 		);
 		assert!(scene(&mut worker, &target, &basis, json!({"op":"clear","canvas":local})).is_ok());
 		let next = bind_canvas(&mut worker, &target, &owner).unwrap().basis_id;
-		assert!(scene(&mut worker, &target, &basis, json!({"op":"list"})).is_err());
-		assert!(scene(&mut worker, &target, &next, json!({"op":"clear","canvas":local})).is_err());
+		assert_eq!(next, basis);
+		assert!(scene(&mut worker, &target, &next, json!({"op":"clear","canvas":local})).is_ok());
 		let listed = scene(&mut worker, &target, &obs, json!({"op":"list"})).unwrap();
 		assert_eq!(listed.canvases[0].id, pixel);
 	}
@@ -6487,10 +6503,7 @@ mod capture_tests {
 		let target = Target::Window(w.id.clone());
 		let mut worker = worker_with(backend);
 		let token = CancellationSource::default().token();
-		let wrong = DesktopObservationOwner {
-			title: "different approved document".to_owned(),
-			..expected.clone()
-		};
+		let wrong = DesktopObservationOwner { pid: expected.pid + 1, ..expected.clone() };
 		let err = worker
 			.capture_reviewed(&target, &CaptureCaps::default(), &token, true, Some(&wrong))
 			.err()

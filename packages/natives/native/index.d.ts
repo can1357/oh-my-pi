@@ -62,7 +62,8 @@ export declare class DesktopSession {
    *
    * `{"op":"create"}` returns a new canvas ID; `list` enumerates only
    * this coordinate space. Every remaining op takes `canvas` (that ID).
-   * `add` retains `mark`; `preview` replaces the uncommitted mark;
+   * `add` retains `mark`; `addMany` appends `marks` atomically in order.
+   * `preview` replaces the uncommitted mark;
    * `commit` promotes it to a stable ID and `cancel` rolls it back.
    * `clear` resets one canvas; `drop` disposes it.
    *
@@ -78,7 +79,12 @@ export declare class DesktopSession {
    * `text`/`label`/`platter` take `at`, `text`, and optional size, padding,
    * background, bold and italic. Colors are `[red,green,blue,alpha]` bytes.
    * Vector style uses `color`, `strokeWidth` in pixels and optional
-   * `fillColor` on closed shapes.
+   * `fillColor` on closed shapes; `strokeWidth: 0` leaves a filled
+   * `rect`/`box`/`circle` without an outline.
+   *
+   * A canvas holds at most 16,384 committed marks and 262,144 path points,
+   * label glyph outlines included; a path takes at most 2,048 points and a
+   * command at most 8 MiB of JSON.
    *
    * `select` and `erase` take mark `ids`; `pick` and `eraseAt` take an
    * `at` point and operate on the frontmost inked pixel. `move` translates
@@ -101,9 +107,11 @@ export declare class DesktopSession {
   /**
    * Present one annotation scene over its approved native target, without
    * activating it or intercepting input. Resolves once the overlay is
-   * placed; it stays until `durationMs` (1–600000) passes, `dismissCanvas`,
-   * revocation of its target, or the run ends. Edits to that canvas appear
-   * live and animated meanwhile. A new presentation replaces the last.
+   * placed; it stays for `durationMs` (1–600000, default 60000) unless
+   * `dismissCanvas`, a new presentation, drift or revocation of its target,
+   * or a session cancel (an interrupt, revocation, close) ends it first.
+   * The run that showed it may end meanwhile. Edits to that canvas appear
+   * live and animated.
    */
   presentCanvas(target: string, observationId: string, canvas: number, preview?: boolean | undefined | null, durationMs?: number | undefined | null): Promise<undefined>
   /**

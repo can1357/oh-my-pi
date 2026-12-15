@@ -5,7 +5,8 @@
 ### Added
 
 - `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
-- A presented canvas shows as a click-through layer above its window, until dismissed or for up to 10 minutes; edits made while it is shown animate in live.
+- A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
+- Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.
 - Desktop sessions show a separate animated agent cursor for pointer actions that never moves the user's pointer and is left out of captures (macOS, Windows, X11 with a compositor); `DesktopSessionOptions.agentCursor` turns it off and `DesktopFeatureCapabilities.agentCursor` reports availability.
 - On macOS, AX tree lines show where links, web areas and file rows lead (`url="…"`, inline `data:` URLs omitted), and `axSnapshotDelta` rows carry `url`, so a page navigation appears as a changed web area.
 - Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
@@ -13,6 +14,8 @@
 
 ### Fixed
 
+- A window's title is no longer part of its identity: a retitled window (a terminal spinner, an unsaved mark) keeps its canvas basis, scoped observations and owner checks, and repeating `canvasBasis` keeps its canvases.
+- macOS element clicks aim at a visible part of a control whose center is covered and refuse when no part is reachable; AX reads retry a briefly busy app once, stop walking an unresponsive one, prefer the visible rows of huge tables, and wait for Chromium/Electron renderers detected by their app class.
 - `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
 - Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
 

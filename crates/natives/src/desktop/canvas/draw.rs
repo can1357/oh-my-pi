@@ -21,6 +21,7 @@ const PRIMARY: Color = [255, 80, 36, 255];
 const MARKER: Color = [255, 209, 0, 96];
 const PLATTER: Color = [22, 24, 28, 220];
 const COORD_LIMIT: f32 = 32768.0;
+const MAX_PATH_POINTS: usize = 2048;
 
 pub(super) fn point(p: Point) -> CoreResult<()> {
 	if p
@@ -36,9 +37,38 @@ pub(super) fn point(p: Point) -> CoreResult<()> {
 fn stroke(value: Option<f32>, default: f32) -> CoreResult<f32> {
 	let v = value.unwrap_or(default);
 	if !(0.25..=256.0).contains(&v) {
-		return Err(invalid("strokeWidth must be in [0.25, 256] px"));
+		return Err(invalid(
+			"strokeWidth must be in [0.25, 256] px; rect, box and circle also take 0 for no outline",
+		));
 	}
 	Ok(v)
+}
+
+/// A closed shape: `strokeWidth: 0` drops the outline and leaves its fill.
+fn closed(path: Path, fill: Option<Color>, width: Option<f32>, color: Color) -> CoreResult<Ink> {
+	let outline = if width == Some(0.) {
+		None
+	} else {
+		Some((stroke(width, 2.)?, color))
+	};
+	if fill.is_none() && outline.is_none() {
+		return Err(invalid("strokeWidth 0 needs a fillColor"));
+	}
+	Ok(Ink::vector(path, fill, outline))
+}
+
+/// Outline points of every path in a shaped label.
+fn outline_points(group: &usvg::Group) -> usize {
+	group
+		.children()
+		.iter()
+		.map(|node| match node {
+			usvg::Node::Group(group) => outline_points(group),
+			usvg::Node::Path(path) => path.data().points().len(),
+			usvg::Node::Text(text) => outline_points(text.flattened()),
+			usvg::Node::Image(_) => 0,
+		})
+		.sum()
 }
 
 #[derive(Deserialize)]
@@ -132,6 +162,8 @@ enum Content {
 		origin:  Point,
 		platter: Option<(Rect, Color)>,
 		typing:  Typing,
+		/// Glyph outline points, counted once when shaped.
+		points:  usize,
 	},
 }
 
@@ -254,6 +286,15 @@ impl Ink {
 		match &self.content {
 			Content::Vector(_) => 0,
 			Content::Text { typing, .. } => typing.text.len(),
+		}
+	}
+
+	/// Path points this mark retains, a label's glyph outlines included; the
+	/// unit of a canvas's point budget.
+	pub(super) fn points(&self) -> usize {
+		match &self.content {
+			Content::Vector(v) => v.path.points().len(),
+			Content::Text { points, .. } => *points,
 		}
 	}
 
@@ -419,22 +460,17 @@ impl Mark {
 			Self::Rect(s) | Self::Box(s) | Self::Fill(s) => {
 				let path = PathBuilder::from_rect(rect(s.x, s.y, s.width, s.height)?);
 				let color = s.color.unwrap_or(PRIMARY);
-				let w = stroke(s.stroke_width, 2.)?;
-				Ok(if matches!(self, Self::Fill(_)) {
-					Ink::vector(path, Some(s.fill_color.unwrap_or(color)), None)
+				if matches!(self, Self::Fill(_)) {
+					Ok(Ink::vector(path, Some(s.fill_color.unwrap_or(color)), None))
 				} else {
-					Ink::vector(path, s.fill_color, Some((w, color)))
-				})
+					closed(path, s.fill_color, s.stroke_width, color)
+				}
 			},
 			Self::Circle(s) => {
 				radial(s.center, s.radius)?;
 				let path = PathBuilder::from_circle(s.center[0], s.center[1], s.radius)
 					.ok_or_else(|| invalid("invalid circle"))?;
-				Ok(Ink::vector(
-					path,
-					s.fill_color,
-					Some((stroke(s.stroke_width, 2.)?, s.color.unwrap_or(PRIMARY))),
-				))
+				closed(path, s.fill_color, s.stroke_width, s.color.unwrap_or(PRIMARY))
 			},
 			Self::Arc(s) => {
 				radial(s.center, s.radius)?;
@@ -465,11 +501,14 @@ impl Mark {
 				let valid_count = match self {
 					Self::Line(_) => count == 2,
 					Self::Angle(_) => count == 3,
-					Self::Marker(_) | Self::Freehand(_) => (1..=512).contains(&count),
-					_ => (2..=512).contains(&count),
+					Self::Marker(_) | Self::Freehand(_) => (1..=MAX_PATH_POINTS).contains(&count),
+					_ => (2..=MAX_PATH_POINTS).contains(&count),
 				};
 				if !valid_count {
-					return Err(invalid("invalid point count for canvas path"));
+					return Err(invalid(format!(
+						"invalid point count for canvas path ({count}); paths take at most \
+						 {MAX_PATH_POINTS} points and angle requires exactly three"
+					)));
 				}
 				for &p in &line.points {
 					point(p)?;
@@ -577,6 +616,7 @@ impl Label {
 		Ok(Ink {
 			bounds:  [x + left - 1., y + top - 1., x + right + 1., y + bottom + 1.],
 			content: Content::Text {
+				points:  outline_points(tree.root()),
 				tree:    Box::new(tree),
 				origin:  self.at,
 				platter: backdrop,
