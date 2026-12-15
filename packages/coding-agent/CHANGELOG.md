@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -70,7 +74,6 @@
 - Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
-- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
 - `/live` no longer sends completion notifications for every delegated turn. Short spoken answers carry their question context, and playback is smoother on unstable connections without noise from empty audio packets.
 - On macOS, a blocked microphone no longer freezes `/live` or dictation. Calls and dictation can still be canceled ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko)).
