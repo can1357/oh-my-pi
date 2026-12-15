@@ -31,6 +31,17 @@ describe("htmlToPaste", () => {
 			["first\nsecond\nlast\nafter break\nend"],
 		],
 		[
+			"mixed HTML with a leading block inside an inline preformatted run",
+			'<section>first<div style="display:inline;white-space:pre"><div>second</div></div>last<br>' +
+				'<span><div style="display:inline;white-space:pre"><div>after break</div></div></span>end</section>',
+			["first\nsecond\nlast\nafter break\nend"],
+		],
+		[
+			"mixed HTML with a whitespace-only inline preformatted run",
+			'<section>a<div style="display:inline;white-space:pre">\n\n</div>b</section>',
+			["a\n\nb"],
+		],
+		[
 			"mixed HTML with an inline preformatted run and a real preformatted block",
 			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div> next; ' +
 				'<div style="display:inline;white-space:pre">UI-02</div>-beta.</section>' +

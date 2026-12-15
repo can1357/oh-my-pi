@@ -148,10 +148,10 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 		filter: node => node.nodeName !== "PRE" && PREFORMATTED_STYLE.test(node.getAttribute("style") ?? ""),
 		isInline: node => !startsLine(node),
 		skipContent: true,
-		replacement: (_content, node) => {
-			const text = verbatim(node, images);
-			return startsLine(node) ? `\n\n${text.replace(/\n+$/, "")}\n\n` : text;
-		},
+		replacement: (_content, node, _options, atLineStart) =>
+			startsLine(node)
+				? `\n\n${verbatim(node, images).replace(/\n+$/, "")}\n\n`
+				: verbatim(node, images, "", atLineStart),
 	});
 	// Google Docs wraps a whole copy in `<b style="font-weight:normal">`.
 	turndown.addRule("normalWeight", {
@@ -172,7 +172,7 @@ function startsLine(node: TurndownNode): boolean {
 }
 
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
-function verbatim(node: TurndownNode, images: ImageContent[], out = ""): string {
+function verbatim(node: TurndownNode, images: ImageContent[], out = "", atLineStart = true): string {
 	for (const child of Array.from(node.childNodes)) {
 		if (child.nodeType === 3) {
 			out += child.textContent ?? "";
@@ -187,11 +187,11 @@ function verbatim(node: TurndownNode, images: ImageContent[], out = ""): string 
 		} else if (startsLine(child)) {
 			// A line's closing `<br>` ends it; it adds no line of its own.
 			const line = verbatim(child, images).replace(/\n$/, "");
-			if (out && !out.endsWith("\n")) out += "\n";
+			if (out ? !out.endsWith("\n") : !atLineStart) out += "\n";
 			out += `${line}\n`;
 		} else {
 			// Inline wrappers share the current line with their children, including any nested blocks.
-			out = verbatim(child, images, out);
+			out = verbatim(child, images, out, atLineStart);
 		}
 	}
 	return out;
