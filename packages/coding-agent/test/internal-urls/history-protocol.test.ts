@@ -828,6 +828,21 @@ describe("history:// protocol", () => {
 		expect(values).not.toContain("__advisor");
 	});
 
+	it("does not list, complete or resolve the change journal as an agent", async () => {
+		using tmp = TempDir.createSync("history-protocol-");
+		const artifacts = await diskRoot(tmp, "Sub1");
+		await Bun.write(path.join(artifacts, "changes.jsonl"), '{"type":"change","agent":"Main","tool":"write"}\n');
+
+		const router = InternalUrlRouter.instance();
+		const index = await router.resolve("history://");
+		expect(index.content).toContain("| Sub1 | on disk |");
+		expect(index.content).not.toContain("| changes |");
+		const values = (await new HistoryProtocolHandler().complete()).map(entry => entry.value);
+		expect(values).toContain("Sub1");
+		expect(values).not.toContain("changes");
+		await expect(router.resolve("history://changes")).rejects.toThrow("Unknown agent");
+	});
+
 	it("resolves a nested child transcript one level deeper on disk", async () => {
 		using tmp = TempDir.createSync("history-protocol-");
 		await diskRoot(tmp, "Parent/Parent.Child");
