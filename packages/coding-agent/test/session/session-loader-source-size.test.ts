@@ -19,29 +19,35 @@ it("loads a virtual journal through a file storage subclass without requiring a 
 	expect(loaded.sourceIdentity).toBeUndefined();
 });
 
-it("binds a streaming load to the file actually opened", async () => {
-	using dir = TempDir.createSync("omp-stream-inode-");
-	const file = dir.join("stream.jsonl");
-	const next = dir.join("new.jsonl");
-	fs.writeFileSync(file, "");
-	fs.truncateSync(file, 8 * 1024 * 1024);
-	fs.writeFileSync(
-		next,
-		JSON.stringify({ type: "session", id: "replacement", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
-	);
-	const open = fs.promises.open.bind(fs.promises);
-	const swap = spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
-		fs.renameSync(next, file);
-		return open(...args);
-	});
-	try {
-		const loaded = await loadSessionFile(file);
-		expect(loaded.entries[0]?.id).toBe("replacement");
-		expect(loaded.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
-	} finally {
-		swap.mockRestore();
-	}
-});
+it.each(["native", "wrapped read", "wrapped stat"])(
+	"binds a streaming load to the file actually opened: %s",
+	async mode => {
+		using dir = TempDir.createSync("omp-stream-inode-");
+		const file = dir.join("stream.jsonl");
+		const next = dir.join("new.jsonl");
+		fs.writeFileSync(file, "");
+		fs.truncateSync(file, 8 * 1024 * 1024);
+		fs.writeFileSync(
+			next,
+			JSON.stringify({ type: "session", id: "replacement", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
+		);
+		const open = fs.promises.open.bind(fs.promises);
+		const swap = spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
+			fs.renameSync(next, file);
+			return open(...args);
+		});
+		try {
+			const storage = new FileSessionStorage();
+			if (mode === "wrapped read") storage.readText = storage.readText.bind(storage);
+			if (mode === "wrapped stat") storage.statSync = storage.statSync.bind(storage);
+			const loaded = await loadSessionFile(file, storage);
+			expect(loaded.entries[0]?.id).toBe("replacement");
+			expect(loaded.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
+		} finally {
+			swap.mockRestore();
+		}
+	},
+);
 
 it("binds a small native load to the descriptor actually read when the journal is replaced at open", async () => {
 	using dir = TempDir.createSync("omp-small-inode-");

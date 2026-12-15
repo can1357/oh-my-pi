@@ -498,19 +498,9 @@ function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
 	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
 }
 
-async function loadWithKnownSize(
-	filePath: string,
-	storage: SessionStorage,
-	size: number,
-	options?: { throwIfMissing?: boolean },
-): Promise<SessionLoadResult> {
-	let loaded: SessionLoadResult;
-	if (shouldStreamEntries(storage, size)) {
-		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
-	} else {
-		const reader = sessionContentReader(await storage.readText(filePath));
-		loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
-	}
+async function parseStoredSession(content: string): Promise<SessionLoadResult> {
+	const reader = sessionContentReader(content);
+	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
 
@@ -534,10 +524,9 @@ async function loadFromOpenedFile(filePath: string): Promise<SessionLoadResult> 
 			if (bytesRead === 0) break;
 			offset += bytesRead;
 		}
-		const reader = sessionContentReader(buffer.subarray(0, offset).toString("utf8"));
-		const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+		const loaded = await parseStoredSession(buffer.subarray(0, offset).toString("utf8"));
 		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
-		return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
+		return loaded;
 	} finally {
 		await handle.close();
 	}
@@ -582,8 +571,9 @@ export async function loadSessionFile(
 				? fs.statSync(filePath, { bigint: true })
 				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
-		const loaded = await loadWithKnownSize(filePath, storage, size, options);
-		if (stat && !loaded.sourceIdentity) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		if (shouldStreamEntries(storage, size)) return await loadFromOpenedFile(filePath);
+		const loaded = await parseStoredSession(await storage.readText(filePath));
+		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
@@ -646,7 +636,7 @@ export async function visitEntriesFromFile(
 		return;
 	}
 
-	for (const entry of (await loadWithKnownSize(filePath, storage, size)).entries) {
+	for (const entry of (await parseStoredSession(await storage.readText(filePath))).entries) {
 		if (visit(entry) === false) return;
 	}
 }
