@@ -1062,6 +1062,8 @@ class AvailableSlashCommand:
     description: str | None = None
     input: SlashCommandInput | None = None
     subcommands: tuple[SlashSubcommand, ...] | None = None
+    icon: str | None = None
+    """Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2720,6 +2722,7 @@ def parse_available_slash_command(value: object, path: str = "AvailableSlashComm
         description=optional(payload, "description", decode_str, path),
         input=optional(payload, "input", parse_slash_command_input, path),
         subcommands=optional(payload, "subcommands", array(parse_slash_subcommand), path),
+        icon=optional(payload, "icon", decode_str, path),
     )
 
 

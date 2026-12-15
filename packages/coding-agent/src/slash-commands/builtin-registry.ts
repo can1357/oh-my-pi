@@ -3,6 +3,7 @@ import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplet
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
+import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { AgentSession } from "../session/agent-session";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
@@ -47,6 +48,11 @@ export interface TuiBuiltinSlashCommand
 	getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	getInlineHint?: (argumentText: string) => string | null;
 	getAutocompleteDescription?: () => string | undefined;
+}
+
+/** The icon the terminal's slash menu draws for a builtin: its own, or the generic `action`. */
+export function builtinSlashCommandIcon(command: Pick<BuiltinSlashCommand, "icon">): SlashCommandIconName {
+	return command.icon ?? "action";
 }
 
 const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [

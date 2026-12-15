@@ -278,6 +278,8 @@ export interface RpcAvailableSlashCommand {
 	input?: { hint?: string };
 	subcommands?: Array<{ name: string; description?: string; usage?: string }>;
 	source: AvailableSlashCommandSource;
+	/** Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon. */
+	icon?: string;
 }
 
 export interface RpcAvailableCommandsUpdateFrame {

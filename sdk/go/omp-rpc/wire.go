@@ -3699,6 +3699,8 @@ type AvailableSlashCommand struct {
 	Description *string            `json:"description,omitempty"`
 	Input       *SlashCommandInput `json:"input,omitempty"`
 	Subcommands []SlashSubcommand  `json:"subcommands,omitempty"`
+	// Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon.
+	Icon *string `json:"icon,omitempty"`
 }
 
 func (v *AvailableSlashCommand) UnmarshalJSON(data []byte) error {
@@ -3714,6 +3716,7 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 	d.optional("description", &out.Description)
 	d.optional("input", &out.Input)
 	d.optional("subcommands", &out.Subcommands)
+	d.optional("icon", &out.Icon)
 	if d.err != nil {
 		return d.err
 	}

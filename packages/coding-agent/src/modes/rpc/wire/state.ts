@@ -443,6 +443,10 @@ export const stateDefs = {
 		"input?": "SlashCommandInput",
 		"subcommands?": "SlashSubcommand[]",
 		source: "SlashCommandSource",
+		"icon?": doc(
+			"string",
+			"Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon.",
+		),
 	},
 	SessionEntries: doc(
 		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },

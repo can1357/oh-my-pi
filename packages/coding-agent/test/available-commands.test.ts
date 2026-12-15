@@ -66,6 +66,21 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName["git-sync"].input).toEqual({ hint: "[base]" });
 		expect(byName.notes.input).toBeUndefined();
 
+		// Each kind of command carries the icon the terminal's slash menu draws for it; MCP prompts differ from other custom commands.
+		const icons = Object.fromEntries(
+			["skill:reviewer", "ext:hello", "server:prompt", "custom:hello", "notes"].map(name => [
+				name,
+				byName[name].icon,
+			]),
+		);
+		expect(icons).toEqual({
+			"skill:reviewer": "skill",
+			"ext:hello": "extension",
+			"server:prompt": "mcp",
+			"custom:hello": "prompt",
+			notes: "prompt",
+		});
+
 		const sources = Object.fromEntries(
 			[
 				"model",
