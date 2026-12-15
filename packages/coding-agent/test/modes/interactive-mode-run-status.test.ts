@@ -1,9 +1,13 @@
-/** The run status (title separator + OSC 7501) between Enter and the run's `agent_start`. */
+/** OSC 7501 run status and prompt marks in the interactive terminal. */
 import { describe, expect, it, vi } from "bun:test";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { setRunStatus } from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
-import { useModeHarness } from "../helpers/tcodingagen19";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { findNode } from "../../src/ui/node-tree";
+import { createModeHarness, useModeHarness } from "../helpers/tcodingagen19";
+import { captureTerminalWrites, disableStartupChrome } from "../helpers/Ucodingagen27";
 
 describe("run status of an accepted prompt", () => {
 	const harness = useModeHarness({ terminal: { columns: 120, rows: 32 } });
@@ -48,5 +52,39 @@ describe("run status of an accepted prompt", () => {
 		const title = titleStates();
 		await submitInteractiveInput(mode, session, mode.startPendingSubmission({ text: "fix the build" }));
 		expect(title.mock.calls.map(([state]) => state)).toEqual(["working", "working", "idle"]);
+	});
+});
+
+describe("OSC 7501 negotiation under Zellij", () => {
+	it.each([
+		{ host: "Zellij", env: { ZELLIJ: "0" }, keepMarks: false },
+		{ host: "tmux inside Zellij", env: { ZELLIJ: "0", TMUX: "/tmp/tmux.sock,42,0" }, keepMarks: true },
+	])("keeps prompt navigation during a run in $host only without OSC 7501 support", async ({ env, keepMarks }) => {
+		const harness = await createModeHarness({ terminal: { env } });
+		const { mode, term } = harness;
+		const capture = captureTerminalWrites();
+		try {
+			disableStartupChrome(mode.settings);
+			await mode.init({ suppressWelcomeIntro: true });
+			const queried = term.memory.output.join("").includes("\x1b]7501;?\x1b\\");
+			if (keepMarks) expect(queried).toBe(false); // tmux must not forward a probe to the outer Zellij.
+			if (queried)
+				term.feed("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\");
+
+			setRunStatus({ state: "working" });
+			expect(term.memory.output.join("")).toContain("\x1b]7501;state=working:app=omp\x1b\\");
+			const prompt = mode.presentMessage({ role: "user", content: "Keep working", timestamp: 1 });
+			const card = prompt && findNode(prompt.node, node => node.props().role === "omp.user");
+			if (!card) throw new Error("User prompt was not rendered");
+			const { historyMark } = renderBlock(card, 80, { theme: PLAIN_THEME });
+			if (keepMarks) expect(historyMark?.before).toContain("\x1b]133;A\x07");
+			else expect(historyMark).toBeUndefined();
+		} finally {
+			try {
+				await harness.dispose();
+			} finally {
+				capture.restore();
+			}
+		}
 	});
 });
