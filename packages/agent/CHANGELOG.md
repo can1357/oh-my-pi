@@ -28,6 +28,7 @@
 - `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
 - `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate; the loop callback receives the provider context the request is built from.
 - `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.llm.provider` and `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 
 ### Fixed
 

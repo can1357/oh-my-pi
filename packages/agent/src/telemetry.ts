@@ -39,7 +39,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
-import { $flag, $otelEnv } from "@oh-my-pi/pi-utils";
+import { $env, $flag, $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
 	Attributes,
@@ -195,7 +195,11 @@ export const enum JudgmentAttr {
 	UsageNonCachedInputTokens = "judgment.usage.non_cached_input_tokens",
 	UsageCacheReadInputTokens = "judgment.usage.cache_read_input_tokens",
 	UsageCacheCreationInputTokens = "judgment.usage.cache_creation_input_tokens",
+	CustomerUserId = "judgment.customer_user_id",
 }
+
+/** OTel semconv key for {@link AgentTelemetryConfig.userId}. */
+const USER_ID_ATTR = "user.id";
 
 /** GenAI operation names — values for {@link GenAIAttr.OperationName}. */
 export const GenAIOperation = {
@@ -388,6 +392,12 @@ export interface AgentTelemetryConfig {
 	 * the `OMP_OTEL_JUDGMENT_ATTRIBUTES` env flag.
 	 */
 	readonly judgmentAttributes?: boolean;
+	/**
+	 * Who the spans belong to, stamped on every span as `user.id` (and as
+	 * `judgment.customer_user_id` when {@link judgmentAttributes} is on).
+	 * Defaults to the `OMP_OTEL_USER_ID` env var.
+	 */
+	readonly userId?: string;
 	/** Extra attributes merged onto every emitted span. */
 	readonly attributes?: Attributes;
 	/**
@@ -461,6 +471,7 @@ export interface AgentTelemetry {
 	readonly captureMessageContent: boolean;
 	readonly contentCapture: ResolvedTelemetryContentCapture;
 	readonly judgmentAttributes: boolean;
+	readonly userId: string | undefined;
 	readonly conversationId: string | undefined;
 	readonly agent: AgentIdentity | undefined;
 	/** Per-invocation event collector. See {@link AgentRunCollector}. */
@@ -481,6 +492,7 @@ export function resolveTelemetry(
 		captureMessageContent: contentCapture === "full",
 		contentCapture,
 		judgmentAttributes: config.judgmentAttributes ?? $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES"),
+		userId: config.userId ?? ($env.OMP_OTEL_USER_ID || undefined),
 		conversationId: config.conversationId ?? sessionId,
 		agent: config.agent,
 		collector: new AgentRunCollector(),
@@ -575,6 +587,10 @@ function startSpan(
 		attrs[GenAIAttr.ConversationId] = telemetry.conversationId;
 	}
 	if (attrCtx.agent) applyAgentAttributes(attrs, attrCtx.agent);
+	if (telemetry.userId) {
+		attrs[USER_ID_ATTR] = telemetry.userId;
+		if (telemetry.judgmentAttributes) attrs[JudgmentAttr.CustomerUserId] = telemetry.userId;
+	}
 	if (telemetry.config.attributes) Object.assign(attrs, telemetry.config.attributes);
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
