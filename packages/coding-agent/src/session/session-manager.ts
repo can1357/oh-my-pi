@@ -6179,6 +6179,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.cacheRetention !== undefined ? { cacheRetention: entry.cacheRetention } : undefined),
+			...(entry.shakeTool !== undefined ? { shakeTool: entry.shakeTool } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
 			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
 			...(entry.context !== undefined ? { context: entry.context } : undefined),

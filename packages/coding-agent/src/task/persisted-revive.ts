@@ -37,6 +37,7 @@ import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { shakeToolSettings } from "../config/shake-tool";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
@@ -422,6 +423,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		...shakeToolSettings(init.shakeTool),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and

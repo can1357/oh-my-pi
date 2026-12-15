@@ -11,6 +11,7 @@ import {
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import { type AgentShakeToolOverride, validateAgentShakeToolOverrides } from "../config/shake-tool";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
@@ -21,6 +22,7 @@ const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
+const EMPTY_AGENT_SHAKE_TOOL_OVERRIDES: Record<string, AgentShakeToolOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
@@ -792,6 +794,14 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	type: "record",
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
 	validate: validateAgentCacheRetentionOverrides,
+});
+
+export const cfgTaskAgentShakeToolOverrides = register({
+	id: "task.agentShakeToolOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_SHAKE_TOOL_OVERRIDES,
+	validate: validateAgentShakeToolOverrides,
 });
 
 export const cfgTaskAgentAccountPools = register({
