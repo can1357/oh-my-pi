@@ -41,6 +41,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		 * the returned release runs. Absent when nothing would background the run.
 		 */
 		awaitingVerdict?(): () => void;
+		/** Set when no approval prompt may open: a call that would need one fails, saying why (a reason clause). */
+		approvalUnavailable?: string;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */

@@ -558,7 +558,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Skill listing: ${cfgSkillful.get(runtime.ctx.session.settings) ? "on" : "off"}`,
+			`Skill listing: ${cfgSkillful.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /skillful [on|off|status]", async (args, session, _settings, tui) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "status") {
@@ -586,7 +586,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Extended context: ${cfgExtendedContext.get(runtime.ctx.settings) ? "on" : "off"}`,
+			`Extended context: ${cfgExtendedContext.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /extended-context [on|off|status]", (args, _session, settings) => {
 			const arg = args.trim().toLowerCase();
 			const current = cfgExtendedContext.get(settings);

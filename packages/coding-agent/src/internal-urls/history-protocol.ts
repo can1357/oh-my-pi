@@ -1,8 +1,9 @@
 /**
  * Protocol handler for history:// URLs.
  *
- * Exposes agent transcripts as concise markdown. Live refs render from the
- * in-memory message array; parked refs (session disposed, sessionFile
+ * Exposes agent transcripts as concise markdown, every turn on the branch
+ * included however often the context was compacted. Live refs render from the
+ * session's in-memory entries; parked refs (session disposed, sessionFile
  * retained) load read-only from the JSONL session file — no writer, no lock.
  *
  * Agents that are no longer in the `AgentRegistry` — one-shot helpers
@@ -27,6 +28,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
+import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import {
@@ -53,7 +55,7 @@ import {
 	type PythonExecutionMessage,
 } from "../session/messages";
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
-import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
@@ -115,7 +117,7 @@ const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
- * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
+ * every turn. `?detail=` (`brief`, `user:full,call:brief`, or `brief,user:full`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
  * (`-1`, `3,5`) work as in `archive.transcript`.
  * @throws {Error} when a parameter is malformed.
@@ -142,24 +144,38 @@ function historyViewOptions(
 	};
 }
 
-/** A global level controls visible records; thinking requires a per-kind request. */
+/**
+ * A global level controls visible records; thinking requires a per-kind request.
+ * `kind:level` pairs override the global level, else `defaults`.
+ */
 function parseDetail(text: string, defaults: HistoryDetail): HistoryDetail {
-	const all = TRANSCRIPT_LEVELS.find(level => level === text);
-	if (all === "auto") return COMPACT_DETAIL;
-	if (all) return { user: all, assistant: all, thinking: "omit", call: all, result: all };
-	const request = { ...defaults };
-	for (const pair of text.split(",")) {
+	let global: HistoryDetail | undefined;
+	const pairs: string[] = [];
+	for (const part of text.split(",")) {
+		if (part.includes(":")) {
+			pairs.push(part);
+			continue;
+		}
+		const all = TRANSCRIPT_LEVELS.find(level => level === part);
+		if (!all || global) throw detailError(text);
+		global =
+			all === "auto" ? COMPACT_DETAIL : { user: all, assistant: all, thinking: "omit", call: all, result: all };
+	}
+	const request = { ...(global ?? defaults) };
+	for (const pair of pairs) {
 		const [name, value] = pair.split(":");
 		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
 		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
-		if (!kind || !level) {
-			throw new Error(
-				`history:// detail takes a level (${TRANSCRIPT_LEVELS.join(", ")}) or kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, like user:full,call:brief; got "${text}"`,
-			);
-		}
+		if (!kind || !level) throw detailError(text);
 		request[kind] = level;
 	}
 	return request;
+}
+
+function detailError(text: string): Error {
+	return new Error(
+		`history:// detail takes one level (${TRANSCRIPT_LEVELS.join(", ")}), kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, or both, like brief,user:full; got "${text}"`,
+	);
 }
 
 function parseBudget(text: string): number {
@@ -465,6 +481,17 @@ function branchTranscriptMessages(entries: readonly SessionEntry[], includeThink
 }
 
 /**
+ * A live session's whole transcript, compacted turns included, with the calls
+ * of its running turn. A handle to a session homed on another thread exposes
+ * only the model context, which starts at the latest compaction.
+ */
+function liveTranscriptMessages(session: AgentSessionHandle): readonly AgentMessage[] {
+	return isAgentViewSession(session)
+		? session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages
+		: session.messages;
+}
+
+/**
  * Render every persisted entry on the caller's live branch without the
  * compaction filters that shape model context. Each block begins with the
  * durable session-entry id, making references unambiguous across compactions
@@ -631,10 +658,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const notes: string[] = [];
 		let messages: readonly AgentMessage[];
 		if (ref.session) {
-			messages = ref.session.messages;
+			messages = liveTranscriptMessages(ref.session);
 			notes.push("Source: live session");
 		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
+			messages = await loadSessionTranscriptReadOnly(ref.sessionFile, storage);
 			notes.push(`Source: session file (read-only, ${ref.status})`);
 		} else {
 			// No live session and no retained sessionFile: the transcript may still
@@ -689,7 +716,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findTranscript(agentId, root, storage);
 		if (!match) return undefined;
-		const messages = await loadSessionMessagesReadOnly(match.file, storage);
+		const messages = await loadSessionTranscriptReadOnly(match.file, storage);
 		const content = renderTranscriptMessages(
 			messages,
 			historyViewOptions(url, `# ${match.id} (${storage ? "stored" : "on disk"})`, reader),
