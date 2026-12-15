@@ -317,7 +317,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				<editor
 					key="input"
 					sendable={false}
-					maxLines={dropdown ? 3 : 1}
+					maxLines={3}
 					text={note.line.text}
 					cursor={note.line.cursor}
 					decor={editorDecor(note.document)}

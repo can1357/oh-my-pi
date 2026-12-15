@@ -77,6 +77,7 @@
 - Hovering a background job under the working row shows its whole command
 - omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
 - `/add-dir` takes paths copied from Finder or a shell, such as iCloud Drive's escaped `Mobile\ Documents` paths
+- Expanding a Learn call shows the lesson it stored, and long notes on a question's answer wrap inside their box
 
 ## [19.6.1] - 2026-12-14
 
