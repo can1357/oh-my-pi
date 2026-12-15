@@ -111,10 +111,10 @@ curl -fsSL https://omp.sh/install | sh -s -- --uninstall
 
 The uninstaller removes only what the install scripts installed:
 
-- **Standalone binary**: `~/.local/bin/omp` (`$PI_INSTALL_DIR/omp` when `$PI_INSTALL_DIR` is set)
-- **Windows**: `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added
-- **bun global package**; an npm global install of `@oh-my-pi/pi-coding-agent` is removed too
-- **Homebrew**: not uninstalled automatically; it prints `brew uninstall omp` for you to run
+- Standalone binary: `~/.local/bin/omp` (`$PI_INSTALL_DIR/omp` when `$PI_INSTALL_DIR` is set)
+- Windows: `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added
+- bun global package: removed, along with an npm global install of `@oh-my-pi/pi-coding-agent`
+- Homebrew: not uninstalled automatically; it prints `brew uninstall omp` for you to run
 
 omp's state — sessions, settings, credentials, caches, and the git worktrees omp created — lives in:
 

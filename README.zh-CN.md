@@ -108,10 +108,10 @@ curl -fsSL https://omp.sh/install | sh -s -- --uninstall
 
 卸载程序只移除安装脚本装过的内容：
 
-- **独立二进制**：`~/.local/bin/omp`（设置了 `$PI_INSTALL_DIR` 时为 `$PI_INSTALL_DIR/omp`）
-- **Windows**：`%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目
-- **bun 全局包**；npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除
-- **Homebrew**：不会自动卸载，只打印 `brew uninstall omp`，由你自己执行
+- 独立二进制：`~/.local/bin/omp`（设置了 `$PI_INSTALL_DIR` 时为 `$PI_INSTALL_DIR/omp`）
+- Windows：`%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目
+- bun 全局包：会被移除，npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也一并移除
+- Homebrew：不会自动卸载，只打印 `brew uninstall omp`，由你自己执行
 
 omp 的状态包括会话、设置、凭据、缓存，以及 omp 创建的 git worktree，存放在：
 
