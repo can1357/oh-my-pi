@@ -246,26 +246,31 @@ function publishStagedFileSync(from: string, to: string): void {
 	}
 }
 
-function publishStagedArtifactsSync(
-	stagingDir: string,
-	destinationArtifactsDir: string,
-	shouldPublish?: () => boolean,
-): void {
+function publishStagedEntry(operation: StagedOperation): void {
+	if (operation.kind === "dir") {
+		fs.mkdirSync(operation.to, { recursive: true });
+	} else if (operation.kind === "symlink") {
+		try {
+			fs.symlinkSync(operation.target, operation.to);
+		} catch (error) {
+			if (!isFsError(error) || error.code !== "EEXIST") throw error;
+		}
+	} else {
+		publishStagedFileSync(operation.from, operation.to);
+	}
+}
+
+function publishStagedArtifactsSync(stagingDir: string, destinationArtifactsDir: string): void {
 	for (const entry of fs.readdirSync(stagingDir, { withFileTypes: true })) {
-		if (shouldPublish && !shouldPublish()) return;
 		const from = path.join(stagingDir, entry.name);
 		const to = path.join(destinationArtifactsDir, entry.name);
 		if (entry.isDirectory()) {
-			fs.mkdirSync(to, { recursive: true });
-			publishStagedArtifactsSync(from, to, shouldPublish);
+			publishStagedEntry({ kind: "dir", to });
+			publishStagedArtifactsSync(from, to);
 		} else if (entry.isSymbolicLink()) {
-			try {
-				fs.symlinkSync(fs.readlinkSync(from), to);
-			} catch (error) {
-				if (!isFsError(error) || error.code !== "EEXIST") throw error;
-			}
+			publishStagedEntry({ kind: "symlink", to, target: fs.readlinkSync(from) });
 		} else if (entry.isFile()) {
-			publishStagedFileSync(from, to);
+			publishStagedEntry({ kind: "file", from, to });
 		}
 	}
 }
@@ -344,17 +349,7 @@ async function publishStagedArtifacts(
 	await collect(stagingDir, destinationArtifactsDir);
 	for (const operation of operations) {
 		if (shouldPublish && !shouldPublish()) return;
-		if (operation.kind === "dir") {
-			fs.mkdirSync(operation.to, { recursive: true });
-		} else if (operation.kind === "symlink") {
-			try {
-				fs.symlinkSync(operation.target, operation.to);
-			} catch (error) {
-				if (!isFsError(error) || error.code !== "EEXIST") throw error;
-			}
-		} else {
-			publishStagedFileSync(operation.from, operation.to);
-		}
+		publishStagedEntry(operation);
 	}
 }
 
