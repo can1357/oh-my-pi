@@ -285,7 +285,7 @@ import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
-import { SessionManager } from "./session/session-manager";
+import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -839,6 +839,11 @@ export interface CreateAgentSessionOptions {
 	 * then, incoming IRC messages queue for that prompt's turn instead of waking one without it.
 	 */
 	awaitingAssignment?: boolean;
+	/**
+	 * A workpool worker for the session's whole life: its `yield` keeps the pooled shape in and out of a
+	 * batch. Defaults to what the transcript's `session_init` records (a revived worker).
+	 */
+	workPoolWorker?: boolean;
 	/** Force read-only plan mode at start, auto-approve on the model's first resolve call, then switch to execute. */
 	planYolo?: PlanYolo;
 
@@ -3139,6 +3144,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
+			workPoolWorker:
+				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];

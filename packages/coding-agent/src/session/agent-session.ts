@@ -7773,9 +7773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
-				// An upgrade is a forced event: a head another omp version rendered is not kept, so the
-				// first request after a resume folds this version's head.
-				if (found.version === VERSION) head = found;
+				head = found;
 				break;
 			}
 		}
@@ -9279,7 +9277,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		cached.init = { ...init, systemPrompt: base, workPoolYieldItems: items.length > 0 ? [...items] : undefined };
+		// A worker keeps an (empty) item list between batches: a revival still knows it is one.
+		cached.init = {
+			...init,
+			systemPrompt: base,
+			workPoolYieldItems: items.length > 0 || init.workPoolYieldItems ? [...items] : undefined,
+		};
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 

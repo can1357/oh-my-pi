@@ -296,12 +296,18 @@ describe("tool roster changes against a warm prompt cache", () => {
 			},
 		);
 
-		it("folds the head a different omp version persisted, as a forced event", async () => {
+		/** A transcript whose committed heads another omp version wrote. */
+		async function upgradedTranscript() {
 			const transcript = await liveTranscript(READ);
 			for (const entry of transcript.sessionManager.getEntries()) {
 				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
 				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1" });
 			}
+			return transcript;
+		}
+
+		it("folds a head a different omp version persisted when this version renders other bytes", async () => {
+			const transcript = await upgradedTranscript();
 			const resumed = await resume(transcript.sessionManager);
 			await roster(resumed);
 			await resumed.session.prompt("second");
@@ -309,6 +315,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash"]);
 			expect(resumed.wireTools[0]).toEqual(BOTH);
 			expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
+		});
+
+		it("keeps the cache of a head a different omp version persisted when the render is identical", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await resume(transcript.sessionManager, { forkPromptCacheKey: "parent-cache-key" });
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(resumed.wireTools[0]).toEqual(READ);
+			// No byte change, no fold: the inherited cache key still routes to the cached prefix.
+			expect(resumed.promptCacheKeys[0]).toBe("parent-cache-key");
 		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {

@@ -253,15 +253,25 @@ function withSectionVariants(dataSchema: Record<string, unknown>): Record<string
 }
 
 /**
- * The workpool item number, optional in the one `yield` schema pooled and unpooled turns share. Mode- and
- * batch-independent on purpose: a retained worker enters and leaves pooled mode and runs many batches,
- * and a schema that changed with either rewrote the worker's whole conversation to its prompt cache.
- * The batch message lists the valid numbers; {@link YieldTool} enforces the mode and the numbers.
+ * A workpool worker's `yield` shape, for its whole life. Batch- and mode-independent on purpose: a
+ * retained worker runs many batches and idles between them, and a schema that changed with either
+ * rewrote the worker's whole conversation to its prompt cache. The batch message lists the valid
+ * numbers; {@link resolveWorkPoolYieldItem} enforces them, and a yield outside a batch is refused.
  */
-const WORK_POOL_KEY_SCHEMA: Record<string, unknown> = {
-	type: "integer",
-	minimum: 1,
-	description: "Workpool batches only: 1-based number of the batch item this submits. Omit outside a batch.",
+const WORK_POOL_YIELD_PARAMETERS: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	description: "submit one workpool item outcome",
+	properties: {
+		key: {
+			type: "integer",
+			minimum: 1,
+			description: "1-based number of an item in the current workpool batch",
+		},
+		data: { description: "Self-contained outcome and evidence for this item" },
+		error: { type: "string", description: "Failure reason for this item" },
+	},
+	required: ["key"],
 };
 
 function resolveWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem {
@@ -307,7 +317,6 @@ function buildYieldParameters(dataSchema: Record<string, unknown>): Record<strin
 			type: yieldTypeSchema,
 			data: dataSchema,
 			error: { type: "string", description: "Failure reason; mutually exclusive with data" },
-			key: WORK_POOL_KEY_SCHEMA,
 		},
 		required: [],
 	};
@@ -351,20 +360,25 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#hasIncrementalSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
+	/** A workpool worker: its `yield` is the pooled shape in and out of a batch (see {@link ToolSession.workPoolWorker}). */
+	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
 
 	get strict(): boolean {
-		return this.#schemaStrict;
+		return !this.#workPoolWorker && this.#schemaStrict;
 	}
 
 	get description(): string {
-		return prompt.render(yieldDescription, { hasOutputSchema: this.#validate !== undefined });
+		return prompt.render(yieldDescription, {
+			hasOutputSchema: this.#validate !== undefined,
+			workPoolItems: this.#workPoolWorker,
+		});
 	}
 
 	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
-		return this.#parameters;
+		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
 	}
 
 	constructor(session: ToolSession) {
@@ -453,6 +467,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#knownSectionLabels = knownSectionLabels;
 		this.#isKnownSection = isKnownSection;
 		this.#parameters = parameters;
+		this.#workPoolWorker = session.workPoolWorker === true;
 	}
 
 	/**
@@ -529,10 +544,10 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
-		assertSupportedRootFields(this.#parameters, raw);
-		if (workPoolItems.length === 0 && raw.key != null) {
+		assertSupportedRootFields(this.parameters, raw);
+		if (this.#workPoolWorker && workPoolItems.length === 0) {
 			throw new Error(
-				"yield `key` is only for workpool batches, and no batch is active; nothing was submitted. Resubmit without `key`.",
+				"No workpool batch is active, so there is no item to submit; nothing was submitted. Wait for the next batch message.",
 			);
 		}
 		let workPoolItemId: string | undefined;
