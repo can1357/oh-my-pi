@@ -17,14 +17,10 @@ import {
 	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
-import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
-import {
-	type CompactionThresholdPair,
-	validateAgentCompactionThresholdOverrides,
-} from "../config/compaction-threshold";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
-import type { Derived } from "../config/registry";
+import type { OAuthAccountPools } from "../config/account-pools";
+import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { CompactionThresholdPair } from "../config/compaction-threshold";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -81,19 +77,19 @@ import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
 
 import {
+	accountPoolsFor,
+	cacheRetentionFor,
 	cfgIsolationBackend,
-	cfgTaskAgentAccountPools,
-	cfgTaskAgentCacheRetentionOverrides,
-	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
-	cfgTaskAgentServiceTierOverrides,
 	cfgTaskDisabledAgents,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
 	cfgTaskPerCallModel,
+	compactionThresholdFor,
 	ovnfsCommand,
 	perCallModelEnabled,
+	serviceTierFor,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
@@ -488,27 +484,6 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 	return promise;
 }
 
-// Sibling spawns share normalization until the corresponding setting changes.
-function agentOverride<T>(setting: Derived<Record<string, unknown>>, validate: (value: unknown) => Record<string, T>) {
-	const overrides = setting.map(raw => {
-		// The default empty record needs neither a normalized copy nor a lookup per spawn.
-		for (const _ in raw) return validate(raw);
-		return undefined;
-	});
-	return (settings: Settings, name: string) => {
-		const values = overrides.get(settings);
-		return values && Object.hasOwn(values, name) ? values[name] : undefined;
-	};
-}
-
-const serviceTierFor = agentOverride(cfgTaskAgentServiceTierOverrides, validateAgentServiceTierOverrides);
-const compactionThresholdFor = agentOverride(
-	cfgTaskAgentCompactionThresholdOverrides,
-	validateAgentCompactionThresholdOverrides,
-);
-const cacheRetentionFor = agentOverride(cfgTaskAgentCacheRetentionOverrides, validateAgentCacheRetentionOverrides);
-const accountPoolsFor = agentOverride(cfgTaskAgentAccountPools, validateAgentAccountPools);
-
 /**
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
@@ -569,12 +544,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentModelOverrides = cfgTaskAgentModelOverrides.get(request.session.settings);
 	const configuredTier = serviceTierFor(request.session.settings, agentName);
 	const serviceTierOverride = agent.serviceTier ?? configuredTier;
-	// Each policy owns its threshold pair and provider map, not the cached records.
-	const threshold = compactionThresholdFor(request.session.settings, agentName);
-	const compactionThresholdOverride = threshold && { ...threshold };
+	const compactionThresholdOverride = compactionThresholdFor(request.session.settings, agentName);
 	const cacheRetentionOverride = cacheRetentionFor(request.session.settings, agentName);
-	const pools = accountPoolsFor(request.session.settings, agentName);
-	const oauthAccountPools: OAuthAccountPools | undefined = pools && Object.assign(Object.create(null), pools);
+	const oauthAccountPools = accountPoolsFor(request.session.settings, agentName);
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =

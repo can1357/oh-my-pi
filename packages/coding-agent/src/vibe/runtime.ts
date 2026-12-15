@@ -26,7 +26,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
-import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
@@ -59,7 +58,7 @@ import {
 } from "./lifecycle";
 import { type VibeCli } from "../tools/details/vibe";
 
-import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/settings";
+import { accountPoolsFor, cfgTaskAgentModelOverrides } from "../task/settings";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -1347,7 +1346,7 @@ export class VibeSessionRegistry {
 		const localProtocolOptions = sessionLocalProtocolOptions(session);
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
-		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
+		const oauthAccountPools = accountPoolsFor(session.settings, record.agent.name);
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1400,9 +1399,7 @@ export class VibeSessionRegistry {
 			rootSessionId: spawnRootSessionId(session),
 			parentPromptCacheKey: session.getPromptCacheKey?.(),
 			parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
-			oauthAccountPools: Object.hasOwn(agentAccountPools, record.agent.name)
-				? agentAccountPools[record.agent.name]
-				: undefined,
+			oauthAccountPools,
 			keepAlive: true,
 		};
 	}

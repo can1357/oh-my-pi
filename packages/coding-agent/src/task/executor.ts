@@ -59,7 +59,7 @@ import {
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import type { OAuthAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -192,7 +192,7 @@ import {
 	cfgTaskMaxRuntimeMs,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
-	cfgTaskAgentAccountPools,
+	accountPoolsFor,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
@@ -5306,7 +5306,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		let revived: AgentSession;
 		// Account pools are owner policy: take the live exact-name entry, as
 		// dispatch and persisted revival do, never the spawn-time copy.
-		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
+		const oauthAccountPools = accountPoolsFor(capture.settings.parent, capture.agentName);
 		capture.spec.prompt.reviving = true;
 		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
 		// transcript restores the effort, and the spawn selection only backs the model up when it is
@@ -5341,9 +5341,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 								thinkingLevel: undefined,
 							}
 						: undefined),
-					oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
-						? agentAccountPools[capture.agentName]
-						: undefined,
+					oauthAccountPools,
 				}));
 			} catch (error) {
 				mcpFollower?.dispose();

@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
@@ -61,7 +60,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { accountPoolsFor, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -431,9 +430,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	// Account pools are owner policy, like the extension roots below: take the
 	// live exact-name `task.agentAccountPools` entry, never a transcript copy.
-	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
-	const oauthAccountPools =
-		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
+	const oauthAccountPools = init.agent ? accountPoolsFor(spec.settings, init.agent) : undefined;
 	const spawnModelPattern =
 		init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
