@@ -284,4 +284,66 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title).toBe("Allowed");
 		await manager.close();
 	});
+
+	it("rechecks the commit guard at publish for a queued indexed title write", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		await storage.drain();
+		const file = manager.getSessionFile()!;
+		const backendTitle = () => parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title;
+		const indexTitle = async () => parseSessionContent(await storage.readText(file)).titleSlot?.title;
+		let allowed = true;
+		const commitGuard = () => allowed;
+		await storage.updateSessionTitle(
+			file,
+			{ title: "Before", source: "user", updatedAt: "t2" },
+			{
+				commitGuard: () => true,
+			},
+		);
+		await storage.drain();
+		expect(backendTitle()).toBe("Before");
+		const revoked = storage.updateSessionTitle(
+			file,
+			{ title: "Revoked", source: "user", updatedAt: "t3" },
+			{ commitGuard },
+		);
+		queueMicrotask(() => {
+			allowed = false;
+		});
+		await revoked;
+		await storage.drain();
+		expect(backendTitle()).toBe("Before");
+		expect(await indexTitle()).toBe("Before");
+		allowed = true;
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		const heldBody = backend.files.get(file)!;
+		const shadowed = storage.updateSessionTitle(
+			file,
+			{ title: "Shadowed", source: "user", updatedAt: "t4" },
+			{ commitGuard },
+		);
+		storage.writeTextSync(file, heldBody);
+		await backend.writeHeld.promise;
+		storage.writeTextSync(
+			file,
+			overlayTitleSlotContent(heldBody, { title: "Newer", source: "user", updatedAt: "t5" }),
+		);
+		allowed = false;
+		hold.resolve();
+		await shadowed;
+		await storage.drain();
+		expect(backendTitle()).toBe("Newer");
+		expect(await indexTitle()).toBe("Newer");
+		allowed = true;
+		await storage.updateSessionTitle(file, { title: "Allowed", source: "user", updatedAt: "t6" }, { commitGuard });
+		await storage.drain();
+		expect(backendTitle()).toBe("Allowed");
+		expect(await indexTitle()).toBe("Allowed");
+		await manager.close();
+	});
 });

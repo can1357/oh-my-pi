@@ -233,9 +233,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		options?: { commitGuard?: () => boolean },
 	): Promise<void> {
 		await this.#awaitPath(path);
+		const commitGuard = options?.commitGuard;
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
-		if (options?.commitGuard && !options.commitGuard()) return;
+		if (commitGuard && !commitGuard()) return;
 		const mtimeMs = this.#allocMtimeMs();
 		const next = {
 			...previous,
@@ -246,9 +247,17 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 		this.#index.set(path, next);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-			trackDrain: false,
-		});
+		const pending = this.#enqueuePath(
+			path,
+			async () => {
+				if (commitGuard && !commitGuard()) {
+					this.#discardUnpublishedFrame(path, mtimeMs, previous);
+					return;
+				}
+				await this.#backend.updateSessionTitle(path, title, mtimeMs);
+			},
+			{ trackDrain: false },
+		);
 		this.#trackFrame(path, mtimeMs, pending);
 		try {
 			await pending;
@@ -340,9 +349,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					// restore the pre-write snapshot so readers do not observe a
 					// body we never wrote.
 					if (commitGuard && !commitGuard()) {
-						const current = this.#index.get(path);
-						if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-						this.#abandonFrame(path, mtimeMs);
+						this.#discardUnpublishedFrame(path, mtimeMs, previous);
 						return;
 					}
 					await this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize);
@@ -607,6 +614,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	#abandonFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
 		if (dropped?.next) dropped.next.previous = dropped.frame.previous;
+	}
+
+	#discardUnpublishedFrame(path: string, mtimeMs: number, previous: IndexEntry | undefined): void {
+		const current = this.#index.get(path);
+		if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+		this.#abandonFrame(path, mtimeMs);
 	}
 
 	/**
