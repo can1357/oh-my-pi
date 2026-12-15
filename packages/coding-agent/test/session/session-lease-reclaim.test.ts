@@ -652,6 +652,50 @@ describe("session leases after a daemon restart", () => {
 		release?.();
 	}, 30_000);
 
+	it.each(["loaded replacement", "in-place rename"])(
+		"protects a peer's %s on the first rewrite",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-rebind-baseline-");
+			const storage = new FileSessionStorage();
+			const owner = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, original, entryId } = await openJournal(owner);
+				const loaded = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					const editing = kind === "loaded replacement" ? loaded : owner;
+					if (kind === "loaded replacement") {
+						await replaceOpenJournal(daemon, storage, file, original);
+					} else {
+						await daemon.restart();
+						await loaded.setSessionName("Peer rename", "user");
+						expect(parseSessionContent(await Bun.file(file).text()).titleSlot?.title).toBe("Peer rename");
+					}
+					const peer = await Bun.file(file).text();
+					const entry = editing.getEntry(entryId);
+					if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing turn");
+					entry.message.content = "local edit";
+					await editing.rewriteEntries();
+					await editing.close();
+					expect(await Bun.file(file).text()).toBe(peer);
+					const sibling = editing.getSessionFile();
+					if (!sibling) throw new Error("Missing continuation");
+					expect(journal(await Bun.file(sibling).text())).toMatchObject({
+						continuationOf: id,
+						turns: ["local edit"],
+					});
+				} finally {
+					await loaded.close();
+				}
+			} finally {
+				await owner.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["rewrite", "authoritative"])(
 		"preserves equal-size peer edits on a rebound %s",
 		async operation => {
