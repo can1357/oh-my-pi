@@ -259,15 +259,24 @@ function publishStagedFileSync(from: string, to: string): void {
 		if (isEexist(error)) return;
 		throw error;
 	}
+	let partial: fs.BigIntStats | undefined;
 	try {
 		copyToReservedFile(from, fd);
 	} catch (error) {
-		const held = fs.fstatSync(fd, { bigint: true });
-		const current = fs.lstatSync(to, { bigint: true, throwIfNoEntry: false });
-		if (current && current.ino === held.ino && current.dev === held.dev) fs.unlinkSync(to);
+		partial = fs.fstatSync(fd, { bigint: true });
 		throw error;
 	} finally {
 		fs.closeSync(fd);
+		if (partial) {
+			const current = fs.lstatSync(to, { bigint: true, throwIfNoEntry: false });
+			if (
+				current &&
+				current.ino === partial.ino &&
+				current.dev === partial.dev &&
+				current.birthtimeNs === partial.birthtimeNs
+			)
+				fs.unlinkSync(to);
+		}
 	}
 }
 

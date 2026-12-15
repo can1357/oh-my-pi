@@ -649,9 +649,24 @@ describe("continuation artifacts", () => {
 		const link = spyOn(fs, "linkSync").mockImplementation(() => {
 			throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
 		});
+		let writing: number | undefined;
+		const unlink = fs.unlinkSync.bind(fs);
+		const remove = spyOn(fs, "unlinkSync").mockImplementation(file => {
+			if (file === destination && writing !== undefined) {
+				let open = true;
+				try {
+					fs.fstatSync(writing);
+				} catch {
+					open = false;
+				}
+				if (open) throw Object.assign(new Error("file still open"), { code: "EBUSY" });
+			}
+			unlink(file);
+		});
 		const write = fs.writeFileSync.bind(fs);
 		const copying = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
 			if (typeof file !== "number" || !fs.existsSync(destination)) return write(file, data, options);
+			writing = file;
 			write(file, "incomplete");
 			if (state === "peer") {
 				write(destination + ".new", "peer");
@@ -666,6 +681,7 @@ describe("continuation artifacts", () => {
 		} finally {
 			copying.mockRestore();
 			link.mockRestore();
+			remove.mockRestore();
 		}
 	});
 
