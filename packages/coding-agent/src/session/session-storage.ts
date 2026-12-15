@@ -1039,12 +1039,19 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		let refused = false;
 		try {
 			// The publish lock spans the freshness check through the rename (and
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
+			// The guard rechecks inside the lock so a lease rebind during lock
+			// acquisition cannot publish under a peer's session ownership.
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				if (options?.commitGuard && !options.commitGuard()) {
+					refused = true;
+					return;
+				}
 				try {
 					this.renameSync(tempPath, target);
 					return;
@@ -1056,6 +1063,10 @@ export class FileSessionStorage implements SessionStorage {
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
+		}
+		if (refused) {
+			this.#discardTemp(tempPath, target);
+			return;
 		}
 	}
 
