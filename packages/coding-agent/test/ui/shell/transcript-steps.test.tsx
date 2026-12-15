@@ -38,6 +38,39 @@ function answer(transcript: Transcript) {
 const roles = (nodes: readonly NativeNode[]) => nodes.map(node => node.p.role);
 
 describe("native step groups", () => {
+	it("folds read notices with their caption but leaves unrelated siblings visible", async () => {
+		await using ui = await nativeShell(undefined, { features: ["styles"] });
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		transcript.append(() => [
+			<col role="omp.tool.read">
+				<tool name="read" title="Read" status="done" />
+				<tool name="read" title="Read" status="done" />
+			</col>,
+			<text role="omp.tool.spotlight" text="First result" />,
+			<text role="omp.tool.spotlight" text="Second result" />,
+		]);
+		usage(ui.shell).set("Checked both files");
+		transcript.append(() => [
+			<tool name="bash" title="Bash" status="done" />,
+			<text role="omp.notice.warning" text="Check the output" />,
+		]);
+		answer(transcript);
+		const main = ui.surface().main;
+		expect(roles(main)).toEqual(["omp.step", undefined, "omp.notice.warning", "omp.assistant"]);
+		const step = main[0]!;
+		expect(roles(ui.children(step))).toEqual(["omp.step.head"]);
+		expect(JSON.stringify(ui.tree(step.id))).toContain("Checked both files");
+		ui.send({ ev: "toggle", sf: ui.sf, id: step.id, collapsed: false });
+		expect(roles(ui.children(ui.get(step.id)))).toEqual([
+			"omp.step.head",
+			"omp.tool.read",
+			"omp.tool.spotlight",
+			"omp.tool.spotlight",
+			"omp.usage.turn",
+		]);
+	});
+
 	it("folds the completed step down to its heading, retaining errors, edit totals and a late caption", async () => {
 		await using ui = await nativeShell(undefined, { features: ["styles"] });
 		const { transcript } = ui.shell;

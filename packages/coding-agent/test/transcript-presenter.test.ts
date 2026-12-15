@@ -243,7 +243,12 @@ describe("extension transcript presenters", () => {
 			id: "job",
 			cwd: "/tmp",
 		});
-		card.updateResult({ content: [{ type: "text", text: "output" }] }, false, "job");
+		const spotlight = {
+			tool: "bash",
+			savedTokens: 286,
+			original: { url: "local://7.log", lines: 3, start: 1, heat: "129", kept: [[1, 1]] },
+		};
+		card.updateResult({ content: [{ type: "text", text: "output" }], details: { spotlight } }, false, "job");
 		card.seal();
 		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
 		await using ui = await nativeShell(mode.shell);
@@ -256,6 +261,8 @@ describe("extension transcript presenters", () => {
 		expect(step().p.collapsed).toBe(true);
 		card.call!.setThread({ reveal: 1, buttons: [] });
 		const tool = ui.children(step()).find(node => node.k === "tool")!;
+		const notice = ui.children(step()).find(node => node.p.role === "omp.tool.spotlight");
+		expect(notice?.p.actions).toEqual({ click: "spotlight" });
 		expect(ui.surface().reveals.at(-1)).toEqual([tool.id, "nearest"]);
 		const count = ui.surface().reveals.length;
 		card.call!.setThread({ reveal: 2, buttons: [] });

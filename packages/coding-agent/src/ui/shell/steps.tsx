@@ -11,6 +11,7 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -45,15 +46,21 @@ function line(text: TspText | undefined): string {
 
 export type StepKind = "reply" | "tool" | undefined;
 
-/** Only pure thinking or an empty tool-call reply may join the calls. Never fold prose or notices. */
+/** Only pure thinking or an empty tool-call reply may join the calls. */
 export function stepKind(block: TranscriptBlock): StepKind {
 	const nodes = block.native();
-	if (nodes.length !== 1) return undefined;
-	const node = nodes[0]!;
+	const node = nodes[0];
+	if (!node) return undefined;
 	const { role, hidden } = node.props();
 	if (hidden) return undefined;
-	if (node.kind === "tool" || (node.kind === "col" && role === "omp.tool.read")) return "tool";
-	if (role !== "omp.assistant") return undefined;
+	if (node.kind === "tool" || (node.kind === "col" && role === "omp.tool.read")) {
+		// A shaped result carries its Spotlight action after the card, one per result in a read group.
+		for (let i = 1; i < nodes.length; i++) {
+			if (nodes[i]!.props().role !== "omp.tool.spotlight") return undefined;
+		}
+		return "tool";
+	}
+	if (nodes.length !== 1 || role !== "omp.assistant") return undefined;
 	for (const child of node.children()) {
 		const props = child.props();
 		if (props.hidden) continue;
@@ -143,13 +150,14 @@ function members(step: Step): JSXNode {
 		// A newly mounted card needs a plain reveal. A numbered request only scrolls on change.
 		const card = nodes[0]!;
 		const initial = untrack(card.reveal);
-		return derivedNode(card, props => props, {
+		const revealed = derivedNode(card, props => props, {
 			reveal: () => {
 				const next = card.reveal();
 				if (typeof next === "object" && (typeof initial !== "object" || next.n !== initial.n)) return next;
 				return "nearest";
 			},
 		});
+		return nodes.length === 1 ? revealed : nodes.with(0, revealed);
 	});
 }
 
@@ -225,6 +233,12 @@ export class NativeSteps {
 
 	constructor(kind: (block: TranscriptBlock) => StepKind) {
 		this.#kind = kind;
+		// Keep each step independently settled. Only adjacent folded headings share tighter spacing.
+		installNativeStylesheet(
+			"omp-steps",
+			`[data-role="omp.step"].collapsed + [data-role="omp.step"].collapsed { margin-top: -0.75em; }
+			[data-role="omp.step"] > .sf-section-head > .sf-head { flex: 1; min-width: 0; }`,
+		);
 	}
 
 	clear(): void {
