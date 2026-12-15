@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `streamFunctionCallArguments` compat flag, on for Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API.
+
 ### Fixed
 
 - Fixed Claude models on GitHub Copilot losing prompt-cache warming, so their cache entries expire while idle instead of refreshing ([#22638](https://github.com/can1357/oh-my-pi/issues/22638)).
