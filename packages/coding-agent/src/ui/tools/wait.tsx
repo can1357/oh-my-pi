@@ -7,8 +7,10 @@
  * jobs`) over one wrapping row of job tiles (running first, then failed,
  * cancelled, done; longest first) and a row per agent outside job control.
  * A wait cut short by a message says so; a wait with nothing to show says
- * why. A click on a command or eval job's tile shows its output under the
- * tiles in a run box (live while the job runs, its result once it settled;
+ * why, unless it just ran out its time (`expired`): its card has no body and
+ * the head strikes its icon through. A click on a command or eval job's tile
+ * shows its output under the tiles in a run box (live while the job runs, its
+ * result once it settled;
  * the card's open console, `openJob`, lives on its tool call), and closes
  * it again; a task's tile or an agent row opens that agent's chat
  * (`fleet.open=<id>`).
@@ -216,27 +218,32 @@ function RunReport(props: { readonly report: AsyncNotifyReport }): JSXNode {
 
 /**
  * `view` as the card of wait run `run`: the waits counted in its head, the jobs' output leading its
- * body. Never folded, even while it waits: the output stays in view as the notices it replaced did.
+ * body. A card holding output is never folded, even while it waits: the output stays in view as the
+ * notices it replaced did. A run with no output leaves the view's shape as it was.
  */
 function withRun(view: ToolView, run: WaitRun | undefined): ToolView {
 	if (!run) return view;
 	const label: readonly TspSpan[] = typeof view.label === "string" ? [{ t: view.label }] : (view.label ?? []);
-	return {
+	const counted: ToolView = {
 		...view,
 		label: run.waits > 1 ? [...label, { s: "muted", t: ` · ${countText(run.waits, "wait")}` }] : label,
+		term: { ...view.term, run },
+	};
+	if (run.reports.length === 0) return counted;
+	return {
+		...counted,
 		inline: false,
 		folded: false,
 		// Each output box clamps itself, as a job's console does.
 		preview: "children",
 		body: [...run.reports.map(report => <RunReport report={report} />), ...[view.body].flat()],
-		term: { ...view.term, run },
 	};
 }
 
 function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewState): ToolView {
 	const run = (state.renderContext as WaitContext | undefined)?.run;
 	// The job output that cut the wait short is the card's own: no "interrupted by message".
-	if (run && result.details?.interrupted && !result.isError) {
+	if (run && run.reports.length > 0 && result.details?.interrupted && !result.isError) {
 		return withRun({ label: waitHead(), tone: "info", term: { look: "wait", wait: { kind: "run" } } }, run);
 	}
 	return withRun(jobsView(result, state), run);
@@ -265,6 +272,10 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 		};
 	}
 	if (jobs.length === 0 && agents.length === 0) {
+		// Ran out with nothing to show: the struck icon says so, with no body to unfold.
+		if (details?.expired) {
+			return { label: waitHead(), expired: true, term: { look: "wait", spinning, wait: jobsTerm(result) } };
+		}
 		return {
 			label: waitHead(),
 			tone: "warning",
