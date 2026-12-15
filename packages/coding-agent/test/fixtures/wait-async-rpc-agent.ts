@@ -109,13 +109,10 @@ await runRootCommand(parsed, rawArgs, {
 		result.session.subscribe(event => {
 			// Gate on the observed first loop end, whichever form it takes:
 			// agent_pause when a holding job keeps the run open awaiting a
-			// wake, agent_end when no job holds it. Let the idle transition
-			// settle briefly before opening the gate: completing inside the
-			// dispatch itself lands while the session is still leaving the
-			// turn, where the result drains without an idle wake.
+			// wake, agent_end when no job holds it.
 			if ((event.type === "agent_pause" || event.type === "agent_end") && !gateArmed) {
 				gateArmed = true;
-				setTimeout(() => fs.writeFileSync(gatePath, ""), 750);
+				fs.writeFileSync(gatePath, "");
 			}
 		});
 		return result;
