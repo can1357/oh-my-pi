@@ -146,6 +146,7 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 	});
 	turndown.addRule("preformattedStyle", {
 		filter: node => node.nodeName !== "PRE" && PREFORMATTED_STYLE.test(node.getAttribute("style") ?? ""),
+		isInline: node => !startsLine(node),
 		skipContent: true,
 		replacement: (_content, node) => {
 			const text = verbatim(node, images);

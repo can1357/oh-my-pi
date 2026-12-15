@@ -66,6 +66,8 @@ export type ReplacementFunction = (content: string, node: TurndownNode, options:
 export interface TurndownRule {
 	filter: RuleFilter;
 	replacement: ReplacementFunction;
+	/** Treat a matched node as inline when tracking whitespace, regardless of its tag. */
+	isInline?: (node: TurndownNode) => boolean;
 	/**
 	 * Set when `replacement` ignores its `content` argument; the service then skips
 	 * converting the node's children before calling it.

@@ -251,10 +251,12 @@ export default class TurndownService {
 			return node.parentNode?.nodeName === "CODE" ? collapsed : this.escape(collapsed);
 		}
 		if (node.nodeType !== 1) return this.#convertChildren(node);
-		const block = Boolean(BLOCK_ELEMENTS[node.nodeName]);
+		const name = node.nodeName.toLowerCase();
+		const custom = this.#rules.find(entry => matchesFilter(entry.filter, node, name, this.options));
+		const inline = custom?.rule.isInline?.(node);
+		const block = !inline && Boolean(BLOCK_ELEMENTS[node.nodeName]);
 		// Text after a block drops its leading space.
 		if (block) this.#previousSourceWhitespace = true;
-		const name = node.nodeName.toLowerCase();
 		if (!hasNonWhitespaceText(node) && !NONBLANK_EMPTY_ELEMENTS[node.nodeName] && !hasNonblankDescendant(node)) {
 			// Blank inline elements still separate words (and indent code inside `<pre>`) unless keep() or remove() claims them.
 			const filtered =
@@ -266,11 +268,17 @@ export default class TurndownService {
 			);
 		}
 
-		const custom = this.#rules.find(entry => matchesFilter(entry.filter, node, name, this.options));
 		const content = custom?.rule.skipContent ? "" : this.#convertChildren(node);
 		if (block) this.#previousSourceWhitespace = true;
 		if (node.nodeName === "CODE" || INLINE_VOID_ELEMENTS[node.nodeName]) this.#previousSourceWhitespace = false;
-		if (custom) return custom.rule.replacement(content, node, this.options);
+		if (custom) {
+			const replacement = custom.rule.replacement(content, node, this.options);
+			// A verbatim inline replacement bypasses the text nodes that normally update this state.
+			if (inline && custom.rule.skipContent && replacement) {
+				this.#previousSourceWhitespace = /[\t\r\n\f ]$/.test(replacement);
+			}
+			return replacement;
+		}
 		if (this.#keepFilters.some(filter => matchesFilter(filter, node, name, this.options))) {
 			return this.options.keepReplacement?.(content, node, this.options) ?? serializeNode(node);
 		}

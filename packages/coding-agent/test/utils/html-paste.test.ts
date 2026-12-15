@@ -26,9 +26,10 @@ describe("htmlToPaste", () => {
 		],
 		[
 			"mixed HTML with an inline preformatted run and a real preformatted block",
-			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div>.</section>' +
+			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div> next; ' +
+				'<div style="display:inline;white-space:pre">UI-02</div>-beta.</section>' +
 				'<div style="white-space: pre">Next\nLast</div>',
-			["Before\n\nSee UI-01.\n\nNext\nLast"],
+			["Before\n\nSee UI-01 next; UI-02-beta.\n\nNext\nLast"],
 		],
 		["a lone code block as its code, not a fence", "<pre><code>x = [1, 2]\n  y</code></pre>", ["x = [1, 2]\n  y"]],
 		[
