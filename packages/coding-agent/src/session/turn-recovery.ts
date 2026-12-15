@@ -3004,7 +3004,6 @@ export class TurnRecovery {
 					this.#activeRetryFallback = activeFallbackBeforeSwap;
 					this.#fallbackRoutedFor = fallbackRoutedBeforeSwap;
 					if (modelBeforeSwap && this.#host.model() !== modelBeforeSwap) {
-						const candidateEditMode = this.#host.resolveActiveEditMode();
 						await this.#host.setModelWithProviderSessionReset(modelBeforeSwap);
 						this.#host.sessionManager.appendModelChange(
 							formatModelStringWithRouting(modelBeforeSwap),
@@ -3022,13 +3021,13 @@ export class TurnRecovery {
 									},
 						);
 						this.#host.setThinkingLevel(thinkingLevelBeforeSwap);
-						await this.#host.syncAfterModelChange(candidateEditMode, { retryFallback: true });
+						await this.#host.reconcileHead();
 					}
-					// `syncAfterModelChange` keeps the cached prompt unless a key
-					// changed, and the swap may have rebuilt the surface without
-					// touching any key. Restore the pre-swap surface directly, or
-					// the refusal settles on the primary with the fallback's
-					// prompt and tools still active.
+					// A head reconcile keeps the cached prompt unless a key changed,
+					// and the swap may have rebuilt the surface without touching any
+					// key. Restore the pre-swap surface directly, or the refusal
+					// settles on the primary with the fallback's prompt and tools
+					// still active.
 					this.#host.agent.setSystemPrompt(previousSystemPrompt);
 					this.#host.agent.setTools(previousTools);
 					continue;
