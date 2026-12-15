@@ -44,6 +44,8 @@ export interface SearchSelectorProps<T> {
 	readonly maxVisible?: number;
 	/** Replaces the key hints. */
 	readonly helpText?: string;
+	/** Tern raises the sheet from the composer rather than over the pane's top. */
+	readonly anchor?: "composer";
 	/** The terminal windows picker lists (native host with the `window` feature): pages load on scroll. */
 	readonly windowed?: () => boolean;
 }
@@ -354,6 +356,7 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 				title={props.title}
 				noun={noun}
 				size="md"
+				anchor={props.anchor}
 				layout="rows"
 				preview="none"
 				query={() => search().text}
