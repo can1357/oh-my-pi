@@ -417,6 +417,13 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * of the time.
 		 */
 		"advertisedReasoning?": "boolean",
+		/**
+		 * Defaults to `false`. Fold a discovered id that repeats the provider's own prefix
+		 * (`<provider>/<model>`) onto the `models.yml` row for `<model>`: the local entry
+		 * keeps its id, metadata and overrides, and `requestModelId` keeps sending the
+		 * prefixed name the gateway routes on. Rows without a matching seed are untouched.
+		 */
+		"mergeProviderPrefix?": "boolean",
 	}).narrow((value, ctx) => {
 		if (value.injectV1 !== undefined && value.type !== "openai-models-list") {
 			return ctx.mustBe("injectV1 only on openai-models-list discovery");
@@ -428,6 +435,13 @@ export const getModelsConfigSchemaBundle = once(() => {
 			value.type !== "proxy"
 		) {
 			return ctx.mustBe("advertisedReasoning only on discovery that reads /v1/models rows");
+		}
+		if (
+			value.mergeProviderPrefix !== undefined &&
+			value.type !== "openai-models-list" &&
+			value.type !== "lm-studio"
+		) {
+			return ctx.mustBe("mergeProviderPrefix only on discovery that reads /v1/models rows");
 		}
 		if (
 			value.timeoutMs !== undefined &&

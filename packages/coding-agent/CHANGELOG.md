@@ -58,6 +58,7 @@
 
 ### Fixed
 
+- `discovery.mergeProviderPrefix` folds a discovered model listed under the provider's own prefix (`<provider>/<model>`) onto the `models.yml` row for `<model>`, so the row keeps its context window, modalities and overrides instead of being duplicated with discovery defaults. Off by default because the prefixed id is often the only routable name; when enabled, the prefixed name stays the request id and only the local entry is shared ([#22971](https://github.com/can1357/oh-my-pi/pull/22971) by [@lwar780](https://github.com/lwar780))
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line

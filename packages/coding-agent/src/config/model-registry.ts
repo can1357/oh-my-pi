@@ -3214,6 +3214,7 @@ export class ModelRegistry {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
+					seedModelIds: (providerConfig.models ?? []).map(model => model.id),
 					// Proxy discovery derives per-model api from /v1/models's
 					// supported_endpoint_types; the provider-level api is only a
 					// fallback for entries that don't advertise one.
@@ -3749,7 +3750,11 @@ export class ModelRegistry {
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			// `mergeProviderPrefix` splits off its own namespace too: folding rewrites the
+			// rows' local ids, so a row cached under the other mode must never satisfy this
+			// one's read — under the `offline` strategy nothing else would refetch it.
+			const folded = providerConfig.discovery.mergeProviderPrefix === true ? "fold-" : "";
+			return `${providerConfig.provider}:openai-models-list-${bare}${folded}${reasoning}context-v10`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
