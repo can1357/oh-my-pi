@@ -646,15 +646,18 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
 		let (_source, token) = token();
-		c.lead((10.0, 10.0), Scope::Window { id: 1, pid: 42 }, &token);
+		let first = Scope::Window { id: 1, pid: 42 };
+		c.lead((10.0, 10.0), first, &token);
+		c.lead((610.0, 10.0), first, &token);
 		c.click(1);
-		c.track((500.0, 10.0), Scope::Window { id: 2, pid: 42 });
+		c.track((900.0, 10.0), Scope::Window { id: 2, pid: 42 });
 		drop(c);
 		let frames = shown(&log);
+		assert!(frames.iter().any(|f| f.x > 10.0 && f.x < 610.0), "glide within a window");
+		assert!(frames.iter().all(|f| f.x <= 610.0 || f.x == 900.0), "jump between windows");
 		let last = frames.last().unwrap();
-		assert_eq!((last.x, last.y), (500.0, 10.0));
+		assert_eq!((last.x, last.y), (900.0, 10.0));
 		assert!(last.ripples.iter().all(Option::is_none));
-		assert!(frames.iter().all(|f| f.x == 10.0 || f.x == 500.0));
 	}
 
 	#[test]

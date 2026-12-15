@@ -23,7 +23,7 @@ use windows_sys::{
 	core::w,
 };
 
-use super::{CoreResult, Frame, Surface, sprite};
+use super::{CoreResult, Frame, Scope, Surface, sprite};
 use crate::desktop::DesktopError;
 
 pub(super) const fn available(_: Option<&str>) -> bool {
@@ -174,7 +174,7 @@ impl Overlay {
 }
 
 impl Surface for Overlay {
-	fn show(&mut self, frame: &Frame, _: super::Scope, _: bool) -> CoreResult<()> {
+	fn show(&mut self, frame: &Frame, _: Scope, _: bool) -> CoreResult<()> {
 		let (x, y) = (frame.x.round() as i32, frame.y.round() as i32);
 		let scale = Self::scale_at(x, y);
 		self.resize(sprite::side(scale))?;
