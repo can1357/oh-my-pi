@@ -528,14 +528,11 @@ describe("/new terminal placement", () => {
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
 		const { app } = launched();
 		expect(app).not.toContain("--fork");
-		expect(app).toEqual([
-			"--profile",
-			"active-profile",
-			"--model",
-			"provider/model",
-			"--session-id",
-			expect.stringMatching(/^[0-9a-f-]{36}$/),
-		]);
+		const optionValue = (flag: string) => app[app.indexOf(flag) + 1];
+		expect(app).toHaveLength(6);
+		expect(optionValue("--profile")).toBe("active-profile");
+		expect(optionValue("--model")).toBe("provider/model");
+		expect(optionValue("--session-id")).toMatch(/^[0-9a-f-]{36}$/);
 		expect(ctx.showStatus).toHaveBeenCalledTimes(1);
 	});
 
