@@ -1,9 +1,11 @@
+import * as path from "node:path";
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { seedModels } from "../src/compat/providers";
 import { tokenlaneModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch } from "./helpers/ucatalog2";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { seedModels } from "../src/compat/providers";
+import { listFetch, withTempDir } from "./helpers/ucatalog2";
 
 test("Tokenlane keeps workspace catalogs apart and only offers tool-capable chat models", async () => {
 	const { fetch } = listFetch([
@@ -49,17 +51,28 @@ test("Tokenlane keeps missing capabilities but respects explicit restrictions", 
 			architecture: { input_modalities: ["text"] },
 			reasoning: { mandatory: true, supported_efforts: ["high"] },
 		},
-		{ ...chat, id: "org/chat", reasoning: { mandatory: false, supported_efforts: ["low", "high"] } },
+		{
+			...chat,
+			id: "org/chat",
+			reasoning: { mandatory: false, default_effort: "none", supported_efforts: ["low", "high"] },
+		},
 	]);
-	const options = tokenlaneModelManagerOptions({ apiKey: "test", fetch });
-	const rows = await options.fetchDynamicModels?.();
-	const models = rows?.map(row => buildModel(row));
-	expect(models?.[0]?.input).toContain("image");
-	expect(models?.[0]?.thinking?.efforts).toContain(Effort.Low);
-	expect(models?.[1]?.input).toEqual(["text"]);
-	expect(models?.[1]?.thinking).toMatchObject({ requiresEffort: true, efforts: ["high"], defaultLevel: "high" });
-	expect(models?.[2]?.compat.reasoningDisableMode).toBe("none-effort");
-	expect(models?.[2]?.pricingStatus).toBe("unknown");
+	await withTempDir(async dir => {
+		const options = tokenlaneModelManagerOptions({ apiKey: "test", fetch });
+		for (const mode of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, mode);
+			const byId = new Map(models.map(model => [model.id, model]));
+			const deepseek = byId.get("deepseek/deepseek-v4.1-flash-1017");
+			expect(deepseek?.input).toContain("image");
+			expect(deepseek?.thinking?.efforts).toContain(Effort.Low);
+			const kimi = byId.get("moonshotai/kimi-k3.1-pro");
+			expect(kimi?.input).toEqual(["text"]);
+			expect(kimi?.thinking).toMatchObject({ requiresEffort: true, efforts: ["high"], defaultLevel: "high" });
+			expect(byId.get("org/chat")?.compat.reasoningDisableMode).toBe("none-effort");
+			expect(byId.get("org/chat")?.pricingStatus).toBe("unknown");
+			expect(byId.get("org/chat")?.thinking?.defaultLevel).toBeUndefined();
+		}
+	});
 });
 
 test("Tokenlane treats a missing ladder differently from an empty one", async () => {
@@ -67,10 +80,18 @@ test("Tokenlane treats a missing ladder differently from an empty one", async ()
 	const { fetch } = listFetch([
 		{ ...chat, id: "deepseek/deepseek-v4.1-flash-1017", reasoning: { mandatory: true } },
 		{ ...chat, id: "moonshotai/kimi-k3.1-pro", reasoning: { supported_efforts: [] } },
+		{ ...chat, id: "moonshotai/kimi-k3", reasoning: { mandatory: true } },
 	]);
-	const rows = await tokenlaneModelManagerOptions({ apiKey: "test", fetch }).fetchDynamicModels?.();
-	const models = rows?.map(row => buildModel(row));
-	expect(models?.[0]?.thinking?.requiresEffort).toBe(true);
-	expect(models?.[0]?.compat.reasoningDisableMode).toBe("lowest-effort");
-	expect(models?.[1]?.thinking).toBeUndefined();
+	await withTempDir(async dir => {
+		const options = tokenlaneModelManagerOptions({ apiKey: "test", fetch });
+		for (const mode of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, mode);
+			const byId = new Map(models.map(model => [model.id, model]));
+			expect(byId.get("deepseek/deepseek-v4.1-flash-1017")?.thinking?.requiresEffort).toBe(true);
+			expect(byId.get("deepseek/deepseek-v4.1-flash-1017")?.compat.reasoningDisableMode).toBe("lowest-effort");
+			expect(byId.get("moonshotai/kimi-k3.1-pro")?.reasoning).toBe(false);
+			expect(byId.get("moonshotai/kimi-k3.1-pro")?.thinking).toBeUndefined();
+			expect(byId.get("moonshotai/kimi-k3")?.thinking?.requiresEffort).toBe(true);
+		}
+	});
 });
