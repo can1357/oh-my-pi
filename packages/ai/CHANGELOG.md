@@ -15,6 +15,8 @@
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.
 - When an Anthropic API key runs out of credit, omp can switch to another key or a configured usage-limit fallback instead of stopping on HTTP 400 ([#22952](https://github.com/can1357/oh-my-pi/issues/22952)).
+- Fewer prompt-cache breaks on Claude when a conversation passes 20 images: earlier large images are downscaled once and stay that size, instead of growing back when older images are dropped.
+- Fewer prompt-cache breaks on models that require a thinking block on every turn (such as DeepSeek through an Anthropic-compatible endpoint): an assistant turn without reasoning keeps its placeholder after the next prompt is sent.
 
 ## [19.6.1] - 2026-12-14
 

@@ -550,9 +550,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
 	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
-	 * actually dispatched.
+	 * actually dispatched. `context` is the provider context the request is built from.
 	 */
-	onModelCallDispatch?: () => void;
+	onModelCallDispatch?: (context: Context) => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
