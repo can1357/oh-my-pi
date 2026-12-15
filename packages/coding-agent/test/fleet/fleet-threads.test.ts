@@ -292,6 +292,62 @@ describe("wait cards", () => {
 		node.handlers.onAction?.(name, { type: "action", key: "", act: name, mods: [] });
 	}
 
+	it("puts a single job's name in the header and its live output directly in the disclosure", () => {
+		const jobs = jobManager([job("bg_1", "running", { progressText: "Compiling 3/9" })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("bg_1", "bash", "running", { label: "Build Tern", step: "cargo build" })], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			const view = card.view();
+			expect(view?.label).toBe("Build Tern");
+			expect(view?.preview).toBe("none");
+			expect(byRole(view?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual(["Compiling 3/9"]);
+			expect(byRole(view?.body, "omp.job.tile")).toEqual([]);
+			expect(byRole(view?.body, "omp.wait.command")).toEqual([]);
+			jobs.set([job("bg_1", "running", { progressText: "Compiling 9/9" })]);
+			expect(byRole(card.view()?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
+				"Compiling 9/9",
+			]);
+			card.setRun({
+				waits: 2,
+				earlierMs: 1_000,
+				reports: [
+					{
+						id: "worker",
+						type: "service",
+						pattern: "ready",
+						lines: ["worker ready"],
+						omitted: 0,
+						running: true,
+						stopped: false,
+					},
+				],
+			});
+			const merged = card.view();
+			expect(merged?.preview).toBe("none");
+			expect(byRole(merged?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
+				"worker ready",
+				"Compiling 9/9",
+			]);
+			dispose();
+		});
+	});
+
+	it("puts a settled task's result, not its envelope, in a single-job disclosure", () => {
+		const card = waitCall(
+			[
+				snapshot("Scout", "task", "completed", {
+					resultText: '<task-result name="Scout">\n<output>\nFound the regression.\n</output>\n</task-result>',
+				}),
+			],
+			[],
+		);
+		expect(card.view()?.label).toBe("Scout");
+		expect(byRole(card.view()?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
+			"Found the regression.",
+		]);
+	});
+
 	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
 		const jobs = jobManager([job("bg_2", "running", { progressText: "compiling 3/9" })]);
 		const { threads } = fleet({ jobs: () => jobs.manager });
