@@ -4130,6 +4130,26 @@ describe("AgentSession retry fallback", () => {
 		expect(session.servingModel).toEqual(servedBy(MINI, false));
 	});
 
+	it("carries an explicit pick beside the served attribution until the pick answers", async () => {
+		const { session } = h.fallback({ chains: [MINI] });
+
+		await turn(session, "Do the work on the primary");
+		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+
+		// The user picks another model: the hub names it at once, still crediting the primary's work.
+		await session.setModelTemporary(bundled(MINI));
+		expect(session.servingModel).toMatchObject({
+			selector: SONNET,
+			isFallback: false,
+			picked: { modelIdentity: MINI },
+		});
+		expect(session.servingModel).toBe(session.servingModel);
+
+		await turn(session, "Answer on the pick");
+		expect(session.servingModel?.picked).toBeUndefined();
+		expect(session.servingModel).toMatchObject({ modelIdentity: MINI, isFallback: false });
+	});
+
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
 		const dir = path.join(h.tempDir.path(), "fork");
 		const { session, sessionManager } = h.fallback({
