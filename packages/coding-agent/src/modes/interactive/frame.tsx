@@ -370,8 +370,11 @@ export class AppFrame {
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const facts = composerFacts({
+			settings: view.settings,
+			facts: view.facts,
 			items: () => this.#barLive()?.bar?.(),
+		});
 		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(

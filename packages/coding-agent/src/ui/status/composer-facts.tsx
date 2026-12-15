@@ -15,21 +15,8 @@
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
-import type {
-	TspHostChip,
-	TspMeterMark,
-	TspMeterPart,
-	TspPropNode,
-	TspSpan,
-	TspText,
-	TspTone,
-} from "@oh-my-pi/pi-wire";
-import {
-	type ComposerBarItem,
-	DEFAULT_COMPOSER_BAR,
-	type StatusLineSegmentId,
-} from "../../config/status-line-schema";
+import type { TspHostChip, TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
