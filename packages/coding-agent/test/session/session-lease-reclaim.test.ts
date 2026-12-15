@@ -652,6 +652,36 @@ describe("session leases after a daemon restart", () => {
 		release?.();
 	}, 30_000);
 
+	it.each(["rewrite", "authoritative"])(
+		"preserves equal-size peer edits on a rebound %s",
+		async operation => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-rebound-rewrite-");
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, original, entryId } = await openJournal(manager);
+				const peer = await replaceOpenJournal(daemon, storage, file, original);
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing turn");
+				entry.message.content = "local edit";
+				if (operation === "rewrite") await manager.rewriteEntries();
+				else await manager.recoverPersistenceFromCurrentState();
+				await manager.flush();
+				expect(await Bun.file(file).text()).toBe(peer);
+				const sibling = manager.getSessionFile();
+				if (!sibling) throw new Error("Missing continuation");
+				expect(journal(await Bun.file(sibling).text())).toMatchObject({
+					continuationOf: id,
+					turns: ["local edit"],
+				});
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["revised", "after!", "edited"])(
 		"recovers the first manager after a second manager rewrites the journal to %s",
 		async revision => {

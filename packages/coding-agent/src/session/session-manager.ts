@@ -1504,6 +1504,7 @@ export class SessionManager {
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
+	#publishedIdentity?: { ino: bigint; dev: bigint };
 	/**
 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
 	 * backend. A deferred-rewrite confirmation older than the latest queued
@@ -2252,14 +2253,14 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		const reason = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
+		const reason = sessionFile === this.#sessionFile ? this.#rewriteContinuationReason() : undefined;
 		const target = reason ? this.#moveOffSessionFile(reason) : sessionFile;
 		const body = this.#serializeBody();
 		let refusal: SessionPersistenceNotice["reason"] | undefined;
 		const guardedCommit = () => {
 			if (commitGuard && !commitGuard()) return false;
 			if (target !== this.#sessionFile) return false;
-			refusal ??= this.#continuationReason();
+			refusal ??= this.#rewriteContinuationReason();
 			if (!refusal && !this.#released && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
 				refusal = "lease-lost";
 			}
@@ -2307,6 +2308,24 @@ export class SessionManager {
 		this.#refreshRelocationSourceIdentity(target);
 	}
 
+	#journalIdentity(file: string) {
+		if (!(this.#storage instanceof FileSessionStorage)) return undefined;
+		const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+		return stat && { ino: stat.ino, dev: stat.dev };
+	}
+
+	#rewriteContinuationReason(): SessionPersistenceNotice["reason"] | undefined {
+		const reason = this.#continuationReason();
+		if (reason || this.#released || this.#sessionFileRelocating || !this.#sessionFile) return reason;
+		const claim = this.#sessionClaim;
+		if (claim?.generation === undefined || this.#expectedDiskSize === null) return;
+		if (claim.generation === this.#storage.sessionGeneration?.(claim.sessionId)) return;
+		const current = this.#journalIdentity(this.#sessionFile);
+		if (current && (current.ino !== this.#publishedIdentity?.ino || current.dev !== this.#publishedIdentity.dev)) {
+			return "replaced";
+		}
+	}
+
 	#claimRebound(): boolean {
 		const claim = this.#sessionClaim;
 		if (claim?.generation === undefined) return false;
@@ -2338,6 +2357,7 @@ export class SessionManager {
 	}
 
 	#recordFullRewrite(sessionFile: string, bytes: number, { entryCount, lastEntry }: SessionBodyStamp): void {
+		this.#publishedIdentity = this.#journalIdentity(sessionFile);
 		if (this.#sessionClaim) this.#sessionClaim.generation = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#landedRewrite = { sessionFile, entryCount, lastEntry };
 		this.#expectedDiskSize = bytes;
@@ -2556,7 +2576,7 @@ export class SessionManager {
 		}
 
 		try {
-			const reason = observedLoss ?? this.#continuationReason();
+			const reason = observedLoss ?? this.#rewriteContinuationReason();
 			if (reason) targetPath = this.#moveOffSessionFile(reason);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
@@ -2570,7 +2590,7 @@ export class SessionManager {
 						expectedIdentity: targetPath === guardedPath ? expectedIdentity : undefined,
 						commitGuard: () => {
 							if (this.#released || this.#relocationOwnershipLost()) return false;
-							refused ??= this.#continuationReason();
+							refused ??= this.#rewriteContinuationReason();
 							if (!refused && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
 								refused = "lease-lost";
 							}
@@ -2583,7 +2603,7 @@ export class SessionManager {
 					break;
 				} catch (err) {
 					const lostReason =
-						err instanceof SessionFileReplacedError ? (refused ?? this.#continuationReason()) : undefined;
+						err instanceof SessionFileReplacedError ? (refused ?? this.#rewriteContinuationReason()) : undefined;
 					let identityRefused = false;
 					if (
 						err instanceof SessionFileReplacedError &&
@@ -2735,7 +2755,7 @@ export class SessionManager {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
 				if (this.#diskEpoch !== epoch) return false;
-				const reason = this.#continuationReason();
+				const reason = this.#rewriteContinuationReason();
 				if (reason) this.#moveOffSessionFile(reason);
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
@@ -2749,7 +2769,7 @@ export class SessionManager {
 					requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
 					commitGuard: () => {
 						if (this.#released || this.#diskEpoch !== epoch) return false;
-						if (this.#continuationReason() || this.#relocationOwnershipLost()) {
+						if (this.#rewriteContinuationReason() || this.#relocationOwnershipLost()) {
 							ownershipRefused = true;
 							return false;
 						}
@@ -2981,6 +3001,7 @@ export class SessionManager {
 		resolveBlobRefsInEntriesSync(entries, this.#blobs);
 		const history = entries.slice(1) as SessionEntry[];
 		history.push(...pending);
+		this.#publishedIdentity = this.#journalIdentity(file);
 		this.#entries = history;
 		this.#index.rebuild(history);
 		this.#bodyRevision++;
