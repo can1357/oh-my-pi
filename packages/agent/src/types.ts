@@ -23,10 +23,9 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
-import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
+import type { WireTools } from "./wire-tools";
 import type { AgentTelemetryConfig } from "./telemetry";
 
 /** Stream function - can return sync or Promise for async config lookup */
@@ -362,17 +361,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 
 	/**
-	 * Optional transform applied to the final provider context after conversion,
-	 * normalization, and append-only context handling, but before telemetry capture
-	 * and provider send.
+	 * Optional transform applied to the final provider context after conversion
+	 * and normalization, but before telemetry capture and provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
 
-	/** A fork's owner-worded tool descriptions; see {@link InheritedToolDescriptions}. */
-	inheritedToolDescriptions?: InheritedToolDescriptions;
+	/**
+	 * The committed tool head for `model`, or undefined to normalize the live tools. A request
+	 * sends these specs, dialect and intent mode verbatim; see {@link WireTools}.
+	 */
+	getWireTools?: (model: Model) => WireTools | undefined;
 
 	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
@@ -547,6 +548,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	beforeModelCall?: AgentBeforeModelCall;
 
 	/**
+	 * Called once per provider request, immediately before the stream function is invoked: after
+	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
+	 * actually dispatched. `context` is the provider context the request is built from.
+	 */
+	onModelCallDispatch?: (context: Context) => void;
+
+	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including
 	 * `undefined` = native tool calling) replaces the static {@link dialect}.
@@ -564,15 +572,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * owned dialect; native tool calling never fabricates results in text.
 	 */
 	abortOnFabricatedToolResult?: boolean;
-	/**
-	 * Append-only context mode — stabilizes system prompt + tool spec bytes
-	 * across turns so provider prefix caches hit at maximum rate.
-	 *
-	 * When set, the loop reads messages from the append-only log (stable
-	 * byte prefix) and caches system prompt + tools. Tools exclude per-turn
-	 * `i` intent fields.
-	 */
-	appendOnlyContext?: AppendOnlyContextManager;
 
 	/**
 	 * Inspect assistant streaming events before they are published to the outer agent event stream.

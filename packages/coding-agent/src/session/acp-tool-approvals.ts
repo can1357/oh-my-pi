@@ -83,7 +83,10 @@ export function createAcpToolApprovals(
 				if (!published && !signal?.aborted) {
 					call.onCardOpened?.(status => {
 						bridge.finishPermissionToolCall?.(toolCallId, status).catch(error => {
-							logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
+							logger.warn("Failed to finish ACP permission-only tool call", {
+								toolCallId,
+								error: String(error),
+							});
 						});
 					});
 				}
