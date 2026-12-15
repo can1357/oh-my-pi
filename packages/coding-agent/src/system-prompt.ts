@@ -46,72 +46,6 @@ import { quotePosixArgument } from "./utils/shell-quote";
 import { expandTilde } from "./tools/path-utils";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
-import { combine } from "./config/registry";
-import { cfgTtsrBuiltinRules, cfgTtsrDisabledRules, cfgTtsrEnabled } from "./export/ttsr-settings";
-import {
-	cfgTuiAutoGraph,
-	cfgTuiReactions,
-	cfgTuiRenderEmbeds,
-	cfgTuiRenderMermaid,
-	cfgTuiRenderSvg,
-} from "./modes/settings";
-import { cfgSecretsEnabled } from "./secrets/settings";
-import { cfgToolsFormat } from "./session/context-settings";
-import {
-	cfgIncludeModelInPrompt,
-	cfgIncludeWorkspaceTree,
-	cfgInlineToolDescriptors,
-	cfgPersonality,
-	cfgSystemPromptTemplates,
-} from "./session/settings";
-import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
-import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
-import {
-	cfgOutEnabled,
-	cfgToolsIntentTracing,
-	cfgToolsCommandDocs,
-	cfgToolsCommandInline,
-	cfgVaultEnabled,
-} from "./tools/settings";
-
-/**
- * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
- * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
- * roots rebuild through their own reconcile instead.
- */
-export const cfgSystemPromptInputs = combine({
-	personality: cfgPersonality,
-	systemPromptTemplates: cfgSystemPromptTemplates,
-	includeModelInPrompt: cfgIncludeModelInPrompt,
-	includeWorkspaceTree: cfgIncludeWorkspaceTree,
-	inlineToolDescriptors: cfgInlineToolDescriptors,
-	toolsFormat: cfgToolsFormat,
-	intentTracing: cfgToolsIntentTracing,
-	toolCommandDocs: cfgToolsCommandDocs,
-	toolCommandInline: cfgToolsCommandInline,
-	vaultEnabled: cfgVaultEnabled,
-	outEnabled: cfgOutEnabled,
-	crossInstanceAgents: cfgTaskCrossInstance,
-	renderMermaid: cfgTuiRenderMermaid,
-	renderSvg: cfgTuiRenderSvg,
-	renderEmbeds: cfgTuiRenderEmbeds,
-	autoGraph: cfgTuiAutoGraph,
-	reactions: cfgTuiReactions,
-	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
-	// the prompt builder (eager/batch delegation).
-	// Browser endpoint changes can enable pre-call platform safety guidance.
-	browserCdpUrl: cfgBrowserCdpUrl,
-	browserRelayUrl: cfgBrowserRelayUrl,
-	taskEager: cfgTaskEager,
-	taskBatch: cfgTaskBatch,
-	// Separate-checkout guidance names the ovnfs command.
-	ovnfsPath: cfgOvnfsPath,
-	// Rule bucketing (TTSR registrations, rulebook, always-apply) runs at rebuild time.
-	ttsrEnabled: cfgTtsrEnabled,
-	ttsrBuiltinRules: cfgTtsrBuiltinRules,
-	ttsrDisabledRules: cfgTtsrDisabledRules,
-	secretsEnabled: cfgSecretsEnabled,
-});
 
 /** Bundled personality specs, keyed by the `personality` setting value. */
 const PERSONALITY_SPECS: Record<Exclude<Personality, "none">, string> = {
@@ -603,8 +537,6 @@ export interface BuildSystemPromptOptions {
 	securityEnabled?: boolean;
 	/** Whether the user approves `cfg://` writes for this session; gates advertising `cfg://`. */
 	settingsApproval?: boolean;
-	/** Whether `out://` writes reach the user as transcript replies; gates advertising `out://`. */
-	outReplies?: boolean;
 	/** Advertise cross-instance agent addressing. */
 	crossInstanceAgents?: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
@@ -638,6 +570,8 @@ export interface BuildSystemPromptOptions {
 	renderEmbeds?: boolean;
 	/** Whether the reader's UI charts numeric Markdown tables, so the prompt routes data to tables and forbids duplicate charts. Default: false */
 	autoGraph?: boolean;
+	/** Whether the reader's UI draws `:::` directive blocks (callouts, folds, tabs, columns), so the prompt offers them. Default: false */
+	renderBlocks?: boolean;
 	/** Whether the TUI lifts an opening emoji into a reaction badge on the user's message. Default: false */
 	reactions?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
@@ -770,7 +704,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled = false,
 		settingsApproval = false,
-		outReplies = false,
 		crossInstanceAgents = false,
 		agentMessaging = true,
 		mcpUriAccess = true,
@@ -784,6 +717,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg = false,
 		renderEmbeds = false,
 		autoGraph = false,
+		renderBlocks = false,
 		reactions = false,
 		mountedCommands = [],
 		toolCommandDocs = "",
@@ -1090,7 +1024,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled,
 		settingsApproval,
-		outReplies,
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,
@@ -1181,6 +1114,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg,
 		renderEmbeds,
 		autoGraph,
+		renderBlocks,
 		reactions,
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),

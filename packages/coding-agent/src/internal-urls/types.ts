@@ -95,8 +95,6 @@ export interface SchemeWritePolicy {
 	scope: SchemeWriteScope;
 	/** Approval tier for `write`/`edit`/`ast_edit` targeting this URL. `session` is absent when approval is evaluated outside a tool session. */
 	tier(url: InternalUrl, content: string | undefined, session: ToolSession | undefined): ToolApprovalDecision;
-	/** Largest payload in UTF-8 bytes the scheme accepts; the shell refuses writes past it (EFBIG). Default: unbounded. */
-	maxBytes?: number;
 	/**
 	 * File-editing tools may patch this remote text through a local mirror, updating
 	 * existing files in place only: `edit` refuses creating, deleting, or moving such a
@@ -177,8 +175,6 @@ export interface SchemeHost {
 	securityEnabled: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session). */
 	settingsApproval: boolean;
-	/** `out://` writes reach the user as transcript replies: `out.enabled` is on in the top-level TUI session. */
-	outReplies: boolean;
 	/** Advertise PID-qualified agent URLs and same-folder peer discovery. */
 	crossInstanceAgents?: boolean;
 	/** The session is a subagent: `agent://all` broadcasts are refused, so they go unadvertised. */

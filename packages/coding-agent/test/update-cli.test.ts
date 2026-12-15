@@ -7,7 +7,7 @@ import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/c
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
-import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { $which, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 
 const miseBinary = Bun.env.MISE_BIN ?? $which("mise");
@@ -584,6 +584,31 @@ esac
 		await cleanup(brew);
 		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"reads past lsof's stat warnings for other mounts, but retains kegs on the warned mount",
+		async () => {
+			const { rack, brew } = await fixture();
+			// An unreachable Time Machine share makes lsof print this on every query.
+			let mount = await fs.realpath(rack);
+			const exec = ptree.exec;
+			vi.spyOn(ptree, "exec").mockImplementation((cmd, opts) =>
+				cmd[0] === "/usr/sbin/lsof"
+					? Promise.resolve({
+							stdout: "",
+							stderr: `lsof: WARNING: can't stat() smbfs file system ${mount}\n      Output information may be incomplete.\n      assuming "dev=36000151" from mount table\n`,
+							exitCode: 1,
+							ok: false,
+						})
+					: exec(cmd, opts),
+			);
+			await cleanup(brew);
+			expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+			mount = "/Volumes/.timemachine/nas/TimeMachine";
+			await cleanup(brew);
+			expect((await fs.readdir(rack)).sort()).toEqual([linked]);
+		},
+	);
 
 	it.skipIf(noLsof)("retains all older kegs when the inventory changes during the probes", async () => {
 		const { root, rack, brew } = await fixture();

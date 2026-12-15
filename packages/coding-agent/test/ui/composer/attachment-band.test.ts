@@ -122,19 +122,24 @@ describe("attachment band", () => {
 			const images = new TerminalImages({ capabilities: caps, placeholders });
 			const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
 			const glyph = currentTheme().symbols.symbol("chip.image");
-			/** The four rows between the card's top and bottom borders. */
-			const interior = (): string[] => paintNode(env, band, 40).rows.slice(1, 5);
+			/** The four rows between the card's top and bottom borders (under the band's blank row). */
+			const interior = (): string[] => paintNode(env, band, 40).rows.slice(2, 6);
+			/** What a write drawing the band sends. */
+			const sent = (): string => {
+				const { uploads, commands } = images.takeSequences("main", paintNode(env, band, 40).rows);
+				return uploads + commands;
+			};
 
 			// Placements address the screen and cannot sit between borders: the glyph, and nothing is sent.
 			expect(interior().join("\n")).toContain(glyph);
 			expect(interior().join("\n")).not.toContain(KITTY_PLACEHOLDER);
-			expect(images.takeSequences()).toBe("");
+			expect(sent()).toBe("");
 
 			// 640×480 px on 10×20 cells fits the 12×4 interior as 10×4 cells: every row is the picture's.
 			placeholders.set(true);
 			expect(interior().map(row => row.split(KITTY_PLACEHOLDER).length - 1)).toEqual([10, 10, 10, 10]);
 			expect(interior().join("\n")).not.toContain(glyph);
-			expect(images.takeSequences()).toContain("a=t");
+			expect(sent()).toContain("a=t");
 			dispose();
 		}));
 

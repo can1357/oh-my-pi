@@ -5,10 +5,10 @@
  *
  * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
  *   icon for a steering message or a `clock` icon for one waiting for the
- *   yield (role `omp.queue.icon.<kind>`), the text on one line, the total
- *   (`2 queued`) in the first pill when several wait, and an Edit control
- *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
- *   dequeue key (the messages go back into the editor).
+ *   yield (role `omp.queue.icon.<kind>`) and the text on one line; the first
+ *   pill also holds the Edit control (`omp.queue.edit`), whose click sends
+ *   `queue.edit` — answered like the dequeue key (the last queued message goes
+ *   back into the editor).
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): a blank row, then per
  *   group a muted `Steering · 1` heading over dim numbered rows, then the dim
  *   hint `└ ⌥↑ to edit`; every row cut to one line.
@@ -51,16 +51,13 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		if (groups.length === 0) return undefined;
 		const lines = { singleLine: true };
 		const key = model.dequeueKey();
-		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
 		const title = `Edit  ${formatTooltipKey(key)}`;
-		let first = true;
 		const pills: JSXNode[] = [];
 		for (const group of groups) {
 			const label = QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
 				const spans = richTextToSpans(message, lines);
-				const lead = first && count > 1;
-				first = false;
+				const first = pills.length === 0;
 				pills.push(
 					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
 						<icon
@@ -77,25 +74,19 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 							truncate="end"
 							grow={1}
 						/>
-						{lead && (
-							<badge
-								key="count"
-								text={`${count} queued`}
-								title={`${count} messages queued`}
-								role="omp.queue.count"
-							/>
+						{first && (
+							<row
+								key="edit"
+								role="omp.queue.edit"
+								gap="xs"
+								align="center"
+								title={title}
+								actions={{ click: "queue.edit" }}
+							>
+								<kbd keys={kbdKeys(key)} />
+								<text text="Edit" />
+							</row>
 						)}
-						<row
-							key="edit"
-							role="omp.queue.edit"
-							gap="xs"
-							align="center"
-							title={title}
-							actions={{ click: "queue.edit" }}
-						>
-							<kbd keys={kbdKeys(key)} />
-							<text text="Edit" />
-						</row>
 					</row>,
 				);
 			});

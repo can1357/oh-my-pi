@@ -70,7 +70,7 @@ describe("tree selector entry labels", () => {
 		try {
 			term.type("spotlight");
 			const rows = term.screen().join("\n");
-			expect(rows).toContain("Spotlighted · on model switch · 710 → 220 tokens");
+			expect(rows).toContain("Spotlit · on model switch · 710 → 220 tokens");
 			expect(rows).not.toContain("shake-delta-v1");
 		} finally {
 			term.dispose();

@@ -235,19 +235,39 @@ function clampImages(context: Context, state: ImageBudgetState): Context {
 	return { ...context, messages };
 }
 
+/** Default {@link steppedExcess} step: a quarter of the budget (`images.evictionStep`). */
+export const DEFAULT_EVICTION_STEP_PERCENT = 25;
+
 /**
- * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap.
+ * How much to evict for an `excess` over `budget`: rounded up to steps of `stepPercent` of the
+ * budget. The clamps drop the oldest images, so while new images add less than a step the same
+ * prefix stays dropped and every request extends the previous one; the sent prefix moves once per
+ * step instead of once per image. `0` evicts exactly the excess.
+ */
+export function steppedExcess(excess: number, budget: number, stepPercent = DEFAULT_EVICTION_STEP_PERCENT): number {
+	const step = Math.max(1, Math.floor((budget * Math.max(0, stepPercent)) / 100));
+	return Math.ceil(excess / step) * step;
+}
+
+/**
+ * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap,
+ * evicting in {@link steppedExcess} steps.
  *
  * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
  * budget is always fully spendable and the clamp never evicts an input image
  * on behalf of a model output.
  */
-export function clampProviderContextImages(context: Context, model: Model): Context {
+export function clampProviderContextImages(
+	context: Context,
+	model: Model,
+	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+): Context {
 	if (!model.input.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
 	const totalImages = countImages(context, metadataWire);
-	const remainingDrops = totalImages - providerImageBudget(model);
-	if (remainingDrops <= 0) return context;
+	const budget = providerImageBudget(model);
+	if (totalImages <= budget) return context;
+	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
 	return clampImages(context, {
 		remainingDrops,
 		inlineBytes: 0,
@@ -388,7 +408,11 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
  * budget and, where the host sets a `request-body-byte-limit`, what the request's other bytes leave of that limit.
  * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
  */
-export function clampProviderContextImageBytes(context: Context, model: Model): Context {
+export function clampProviderContextImageBytes(
+	context: Context,
+	model: Model,
+	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+): Context {
 	if (!model.input.includes("image")) return context;
 	const budgetedHost = reachesBudgetedHost(model);
 	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
@@ -403,7 +427,11 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);
 	if (bodyLimit === undefined) {
 		if (inlineBytes <= byteBudget) return context;
-		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget, model, metadataWire });
+		const target = Math.max(
+			0,
+			inlineBytes - steppedExcess(inlineBytes - byteBudget, byteBudget, evictionStepPercent),
+		);
+		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget: target, model, metadataWire });
 	}
 	// Only what the other bytes leave of the body limit may hold images, whatever the image budget allows.
 	let imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(context, model, metadataWire);
@@ -415,7 +443,7 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 		const state: ImageBudgetState = {
 			remainingDrops: 0,
 			inlineBytes,
-			byteBudget: budget,
+			byteBudget: Math.max(0, inlineBytes - steppedExcess(inlineBytes - budget, budget, evictionStepPercent)),
 			model,
 			metadataWire,
 			kept,

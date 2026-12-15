@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { cfgUsageRefreshInterval } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
 import { cfgTuiCodexResetFireworks } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -7,6 +8,7 @@ import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-coding-agent/modes/v
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { AgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	disposeStatusLines,
@@ -143,6 +145,20 @@ async function refreshTimingOut(line: SessionStatusLine): Promise<void> {
 	await flushStatus();
 }
 
+const observers: Array<() => void> = [];
+
+/** Keeps `line`'s facts observed, as the painted bar does, until `afterEach`: nothing else reads them. */
+function observe(line: SessionStatusLine): void {
+	observers.push(
+		createRoot(dispose => {
+			effect(() => {
+				line.facts();
+			});
+			return dispose;
+		}),
+	);
+}
+
 function fireworkEvents(line: SessionStatusLine): CodexResetFireworksEvent[] {
 	const events: CodexResetFireworksEvent[] = [];
 	line.onCodexResetFireworks = event => events.push(event);
@@ -157,6 +173,7 @@ describe("status line usage refresh", () => {
 	});
 
 	afterEach(() => {
+		for (const stop of observers.splice(0)) stop();
 		disposeStatusLines();
 		vi.useRealTimers();
 		resetSettingsForTest();
@@ -483,32 +500,67 @@ describe("status line usage refresh", () => {
 		expect(calls).toBe(2);
 	});
 
-	it("fetches the new model's usage when the model switches while a fetch is in flight", async () => {
-		const first = Promise.withResolvers<unknown>();
+	/**
+	 * A painted bar whose model switches from `model-a` to `model-b` while `model-a`'s usage fetch (`first`) is
+	 * pending; every later fetch answers 77%. No event or repaint request follows the switch.
+	 */
+	async function switchModelMidFetch(
+		first: Promise<unknown>,
+	): Promise<{ line: SessionStatusLine; calls: () => number }> {
 		let calls = 0;
 		const model = { id: "model-a", provider: "anthropic", contextWindow: 200_000, input: ["text"] };
 		const line = statusLine(
 			session(
 				() => {
 					calls++;
-					return calls === 1 ? first.promise : Promise.resolve([claudeReport(77)]);
+					return calls === 1 ? first : Promise.resolve([claudeReport(77)]);
 				},
 				"anthropic",
 				{ state: { messages: [], model }, model },
 			),
 			USAGE_ONLY,
 		);
+		observe(line);
 		await refresh(line);
 		expect(calls).toBe(1);
 		// The usage key changes while the first model's fetch is still pending.
 		model.id = "model-b";
 		await refresh(line);
 		expect(calls).toBe(1);
+		return { line, calls: () => calls };
+	}
+
+	it("fetches the new model's usage when the model switches while a fetch is in flight", async () => {
+		const first = Promise.withResolvers<unknown>();
+		const { line, calls } = await switchModelMidFetch(first.promise);
 		first.resolve([claudeReport(10)]);
 		await flushStatus();
 		// No time passes beyond the fetch delay: the superseded fetch must not start the new key's TTL.
-		await refresh(line);
-		expect(calls).toBe(2);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
+		await flushStatus();
+		expect(calls()).toBe(2);
+		expect(lineText(line, 120)).toContain("5h 77%");
+	});
+
+	it("fetches the new model's usage after a model switch when usage polling is off", async () => {
+		cfgUsageRefreshInterval.set(Settings.instance, "off");
+		const first = Promise.withResolvers<unknown>();
+		const { line, calls } = await switchModelMidFetch(first.promise);
+		first.resolve([claudeReport(10)]);
+		await flushStatus();
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
+		await flushStatus();
+		expect(calls()).toBe(2);
+		expect(lineText(line, 120)).toContain("5h 77%");
+	});
+
+	it("fetches the new model's usage once the superseded fetch passes its deadline", async () => {
+		const { line, calls } = await switchModelMidFetch(Promise.withResolvers<unknown>().promise);
+		vi.advanceTimersByTime(2_000);
+		await flushStatus();
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
+		await flushStatus();
+		expect(calls()).toBe(2);
 		expect(lineText(line, 120)).toContain("5h 77%");
 	});
 

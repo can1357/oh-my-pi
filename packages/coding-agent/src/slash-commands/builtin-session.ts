@@ -387,7 +387,13 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 		const store = await ctx.session.userSecretStore;
 		if (store.has(id) && store.get(id) !== value) {
-			if (!(await ctx.showHookConfirm("Overwrite secret?", `Replace the saved value for @s:${id}?`))) return;
+			const confirmed = await ctx.showHookConfirm(
+				"Overwrite secret?",
+				`Replace the saved value for @s:${id}?`,
+				undefined,
+				{ kind: "user" },
+			);
+			if (!confirmed) return;
 		}
 		store.set(id, value);
 		ctx.invalidateSecretsAutocomplete();

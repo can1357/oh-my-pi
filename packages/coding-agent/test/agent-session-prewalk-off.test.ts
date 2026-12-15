@@ -60,6 +60,7 @@ describe("AgentSession /prewalk off", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
+			showWarning: vi.fn(),
 			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;

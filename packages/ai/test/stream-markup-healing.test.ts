@@ -26,6 +26,8 @@ interface SseChoiceDelta {
 	role?: "assistant";
 	content?: string;
 	reasoning_content?: string;
+	reasoning?: string;
+	reasoning_text?: string;
 	tool_calls?: { index: number; id?: string; type?: "function"; function?: { name?: string; arguments?: string } }[];
 }
 
@@ -189,14 +191,17 @@ describe("openai-completions leaked thinking healing", () => {
 		expect(text.trim()).toBe("Final answer.");
 	});
 
-	it("keeps healed thinking from duplicating structured reasoning", async () => {
+	it("keeps distinct structured and inline reasoning even when they start alike", async () => {
 		const result = await complete(gemini, [
-			{ reasoning_content: "structured reasoning" },
-			{ content: "```thinking\nleaked copy\n```visible" },
+			{ reasoning_content: "Check the docs." },
+			{ content: "```thinking\nCheck " },
+			{ content: "the code.\n```\nVisible." },
 		]);
-		const { text, thinking } = summarize(result);
-		expect(thinking).toBe("structured reasoning");
-		expect(text.trim()).toBe("visible");
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Check the docs.", thinkingSignature: "reasoning_content" },
+			{ type: "thinking", thinking: "Check the code.\n" },
+			{ type: "text", text: "\nVisible." },
+		]);
 	});
 
 	// Official OpenAI returns structured reasoning, so neither the provider healer nor the central wrapper
@@ -560,7 +565,7 @@ describe("StreamMarkupHealing thinking pattern", () => {
 		const healing = new StreamMarkupHealing({ pattern: "thinking" });
 		expect(healing.feedEvents("visible <thin")).toEqual([{ type: "text", text: "visible " }]);
 		expect(healing.feedEvents("king>hidden</think")).toEqual([{ type: "thinking", thinking: "hidden" }]);
-		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "text", text: " answer" }]);
+		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "thinkingEnd" }, { type: "text", text: " answer" }]);
 	});
 
 	/** Visible text and recovered thinking for `chunks`; spread a string to stream per char. */
@@ -740,9 +745,75 @@ describe("Kimi K2 leaked markup healing", () => {
 		expect(calls.map(call => call.id)).toEqual(["call_structured"]);
 	});
 
-	it("does not duplicate leaked Kimi thinking when explicit reasoning is present", async () => {
-		const result = await complete(kimi, [{ reasoning_content: "plan", content: "<think>plan</think>answer" }]);
-		expect(summarize(result)).toMatchObject({ thinking: "plan", text: "answer" });
+	it.each<[string, string[]]>([
+		["explicit opener", ["<thi", "nk>Read ", "first.</think>Answer."]],
+		["template-prefilled opener", ["Read first.</th", "ink>Answer."]],
+	])("recovers thinking after a native dot placeholder (%s)", async (_name, chunks) => {
+		const target = getBundledModel<"openai-completions">("refuseless", "kimi-k3.1-pro-abliterated");
+		const events = stream(target, userContext(), {
+			apiKey: "test",
+			fetch: sseFetch([{ reasoning_content: "." }, ...contentDeltas(...chunks)]),
+		});
+		let live = "";
+		for await (const event of events) {
+			if (event.type === "thinking_delta") live += event.delta;
+		}
+		expect(live).toBe("Read first.");
+		expect(summarize(await events.result())).toMatchObject({ thinking: live, text: "Answer." });
+	});
+
+	it("preserves a leading dot when the next reasoning delta completes a word", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "." },
+			{ reasoning_content: "env is missing." },
+			{ content: "<think>.env is missing.</think>Answer." },
+		]);
+		expect(summarize(result)).toMatchObject({ thinking: ".env is missing.", text: "Answer." });
+	});
+
+	it("keeps unmarked content visible after a dot-only reasoning field", async () => {
+		const result = await complete(kimi, [{ reasoning_content: ".", content: "Ordinary answer." }]);
+		expect(summarize(result)).toMatchObject({ thinking: "", text: "Ordinary answer." });
+	});
+
+	it.each<[string, SseChoiceDelta[]]>([
+		["native first", [{ reasoning_content: "plan" }, ...contentDeltas("<think>\npl", "an\n</think>answer")]],
+		[
+			"inline first",
+			[
+				{ content: "<think>plan</think>" },
+				{ reasoning_content: "pl" },
+				{ reasoning_content: "an", content: "answer" },
+			],
+		],
+		["simultaneous", [{ reasoning_content: "plan", content: "<think>plan</think>answer" }]],
+	])("shows a mirrored Kimi trace once (%s)", async (_name, deltas) => {
+		expect(summarize(await complete(kimi, deltas))).toMatchObject({ thinking: "plan", text: "answer" });
+	});
+
+	it("does not mistake whitespace before a mirrored tag for the start of the answer", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "Plan." },
+			...contentDeltas("\n", "<think>Plan.</think>Answer."),
+		]);
+		expect(summarize(result)).toMatchObject({ thinking: "Plan.", text: "\nAnswer." });
+	});
+
+	it("hides placeholders without losing a sibling alias or a later inline section", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "...", reasoning: "Read.", reasoning_text: "Read." },
+			{ content: "<think>…</think><think>Check.</think>Answer." },
+		]);
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Read.", thinkingSignature: "reasoning" },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Answer." },
+		]);
+	});
+
+	it("does not attach a prior inline placeholder to a real section", async () => {
+		const result = await complete(kimi, contentDeltas("<think>.", "..</think><think>Verify.</think>Yes."));
+		expect(summarize(result)).toMatchObject({ thinking: "Verify.", text: "Yes." });
 	});
 
 	it("promotes a later healed call even if an earlier chunk had structured tool_calls", async () => {
@@ -762,10 +833,14 @@ describe("Kimi K2 leaked markup healing", () => {
 
 describe("Ollama provider DSML envelope healing", () => {
 	const deepseekCloud = model("ollama-chat", "ollama-cloud", "deepseek-v4-pro", "https://ollama.com");
-	/** Ollama NDJSON fetch: one content line per string, then a done line. */
-	const ndjsonFetch = (modelId: string, contents: string[]): FetchImpl => {
+	/** Ollama NDJSON fetch: one message per line, then a done line. */
+	const ndjsonFetch = (modelId: string, contents: (string | { thinking: string; content: string })[]): FetchImpl => {
 		const lines = [
-			...contents.map(content => ({ model: modelId, message: { role: "assistant", content }, done: false })),
+			...contents.map(content => ({
+				model: modelId,
+				message: { role: "assistant", ...(typeof content === "string" ? { content } : content) },
+				done: false,
+			})),
 			{ model: modelId, done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
 		];
 		return async () =>
@@ -791,6 +866,19 @@ describe("Ollama provider DSML envelope healing", () => {
 		expect(call?.arguments).toMatchObject(REPORTED_ARGS);
 		expect(String(call?.arguments.command)).toContain("docker run");
 		expect(result.stopReason).toBe("toolUse");
+	});
+
+	it("combines native and inline Ollama thinking without repeating a mirror", async () => {
+		const fetch = ndjsonFetch(deepseekCloud.id, [
+			{ thinking: "Plan.", content: "<think>Plan.</think>" },
+			"<think>Check.</think>Done.",
+		]);
+		const result = await stream(deepseekCloud, userContext(), { apiKey: "test-key", fetch }).result();
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Plan." },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Done." },
+		]);
 	});
 
 	it("leaves non-DeepSeek Ollama content untouched", async () => {

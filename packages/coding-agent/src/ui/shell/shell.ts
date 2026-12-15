@@ -142,6 +142,7 @@ export class Shell {
 			dock: () => (this.#native() ? nativeDock : terminalDock),
 			layer: this.overlays.nodes,
 			coverInline: this.transcript.parked,
+			holdDock: () => this.dock.held(),
 		}));
 	}
 

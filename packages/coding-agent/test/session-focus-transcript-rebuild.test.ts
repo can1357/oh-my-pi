@@ -690,37 +690,6 @@ describe("live Cursor focus recovery without another delta", () => {
 		expect(ctx.pendingTools.has("task-bg")).toBe(false);
 	});
 
-	it("adopts a running tool's replies without appending them twice when its result and cumulative frame both arrive", async () => {
-		const call = toolCallMessage("replying", "grep", { pattern: "match" });
-		const messages = [user("BEFORE_REPLIES", 1), call];
-		const main = makeSession(messages, true);
-		const { ctx, focus } = createFixture(main);
-		await ctx.renderInitialMessages();
-		const prefix = ctx.shell.transcript.blocks()[0];
-		const details = { replies: ["TOOL_REPLY_1", "TOOL_REPLY_1", "TOOL_REPLY_2"] };
-		await main.emitToolUpdate({
-			type: "tool_execution_update",
-			toolCallId: "replying",
-			toolName: "grep",
-			args: { pattern: "match" },
-			partialResult: { content: [text("working")], details },
-		});
-		await focus.focusAgent("Worker");
-		messages.push({
-			role: "toolResult",
-			toolCallId: "replying",
-			toolName: "grep",
-			content: [text("found")],
-			isError: false,
-			timestamp: 3,
-			details,
-		});
-		await focus.unfocus();
-		expect(ctx.shell.transcript.blocks()[0]).toBe(prefix);
-		expect(count(ctx, "TOOL_REPLY_1")).toBe(2);
-		expect(count(ctx, "TOOL_REPLY_2")).toBe(1);
-	});
-
 	it("keeps main's native history when a partial reply finishes off-screen and a newer reply is still live", async () => {
 		const messages = [user("ORIGINAL_PROMPT", 1)];
 		const main = makeSession(messages, true);

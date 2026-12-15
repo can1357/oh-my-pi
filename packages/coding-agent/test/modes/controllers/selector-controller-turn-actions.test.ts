@@ -92,7 +92,7 @@ describe("SelectorController turn actions", () => {
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
-		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
+		expect(h.statuses).toEqual([]);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {

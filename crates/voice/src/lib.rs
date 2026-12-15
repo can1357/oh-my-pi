@@ -21,6 +21,7 @@
 pub mod audio;
 pub(crate) mod device;
 pub mod live;
+pub mod loopback;
 
 /// Engine-level result: a human-readable failure message the N-API layer maps
 /// to a JS error verbatim.

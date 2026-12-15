@@ -19,7 +19,9 @@
  * - The live connection line (`omp.assistant.request`): a spinner frame and
  *   its `term` head, then its details, each span in its theme color, after a
  *   blank row.
- * - Markers draw as dividers; the rewound tag and usage line are native-only.
+ * - The turn's usage footer (`omp.turn.usage`): an accent clock, then its
+ *   text dim, right under the reply; the copy action stays native.
+ * - Markers draw as dividers; the rewound tag is native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
  */
@@ -325,6 +327,17 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const message = child.children().find(c => propsOf<{ role: string }>(c).role === "omp.error.message");
 			const lines = message ? propsOf<{ lines: number }>(message).lines : undefined;
 			rows.push("", ...errorRows(theme, term.preview ?? "", cx.width, lines ?? Number.POSITIVE_INFINITY));
+		} else if (role === "omp.turn.usage") {
+			pulse();
+			const label = child.children().find(c => c.key() === "text");
+			const text = label ? propsOf<{ text: string }>(label).text : undefined;
+			if (text)
+				rows.push(
+					...paddedText(
+						`${theme.fg("accent", theme.symbols.symbol("icon.time"))} ${theme.fg("dim", text)}`,
+						cx.width,
+					),
+				);
 		} else if (role.startsWith("omp.marker.")) {
 			pulse();
 			rows.push(...cx.paint(child, cx.width).rows);
