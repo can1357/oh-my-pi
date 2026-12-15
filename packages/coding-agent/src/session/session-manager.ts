@@ -1921,17 +1921,21 @@ export class SessionManager {
 			current &&
 			this.#publishedIdentity &&
 			(current.ino !== this.#publishedIdentity.ino || current.dev !== this.#publishedIdentity.dev);
-		const retained = replaced ? this.#publishedIdentity!.entryCount : 0;
+		const retained = this.#publishedIdentity?.entryCount ?? 0;
 		if (entries.length <= retained) return undefined;
 		const foreign: SessionEntry[] = [];
+		let matched = 0;
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as SessionEntry;
 			const existing = this.#index.get(entry.id);
-			if (i <= retained && (!existing || existing !== this.#entries[i - 1])) return undefined;
-			if (!existing) foreign.push(entry);
-			else if (replaced && this.#lineFor(existing) !== this.#lineFor(entry)) return undefined;
+			if (!existing) {
+				foreign.push(entry);
+				continue;
+			}
+			if (retained && this.#lineFor(existing) !== this.#lineFor(entry)) return undefined;
+			if (matched < retained && existing === this.#entries[matched]) matched++;
 		}
-		if (replaced && !foreign.length) return undefined;
+		if (matched !== retained || (replaced && !foreign.length)) return undefined;
 		return foreign;
 	}
 

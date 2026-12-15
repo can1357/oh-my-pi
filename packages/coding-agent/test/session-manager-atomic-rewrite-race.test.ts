@@ -467,6 +467,22 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	it("preserves peer changes when a journal is revised and grows in place", async () => {
+		using dir = TempDir.createSync("omp-in-place-growth-");
+		const { file } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		const original = await fs.readFile(file, "utf8");
+		const inode = (await fs.stat(file)).ino;
+		const peer = original.replace(before, "the peer expanded a previously saved turn");
+		await fs.writeFile(file, peer);
+		expect((await fs.stat(file)).ino).toBe(inode);
+		await manager.rewriteEntries();
+		await manager.close();
+		expect(await fs.readFile(file, "utf8")).toBe(peer);
+		expect(fileOf(manager)).not.toBe(file);
+		expect(await fs.readFile(fileOf(manager), "utf8")).toContain(before);
+	});
+
 	it("leaves a peer replacement that discarded a previously durable turn intact", async () => {
 		using dir = TempDir.createSync("omp-peer-discard-");
 		const { file } = await createSession(dir.path());
