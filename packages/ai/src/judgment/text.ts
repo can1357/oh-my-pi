@@ -291,8 +291,8 @@ export type AnswerSchema = {
 };
 
 export function buildAnswerSchema(questions: Questions): AnswerSchema {
-	// Null prototype: a question id such as `__proto__` must become an own property, not set the prototype.
-	const properties: Record<string, AnswerProperty> = Object.create(null);
+	// Null prototype via idMap: a question id such as `__proto__` must become an own property, not set the prototype.
+	const properties = idMap<AnswerProperty>();
 	for (const id in questions) {
 		const question = questions[id];
 		switch (question.type) {
