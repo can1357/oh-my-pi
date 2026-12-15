@@ -281,18 +281,54 @@ describe("normalizeAnthropicToolSchema — judgment question ids as property nam
 		expect(out.required).toEqual(["__proto__", "normal"]);
 	});
 
-	it("leaves a normal question batch unchanged", () => {
+	it("normalizes a normal question batch on the wire instead of passing it through", async () => {
 		const questions = JSON.parse(
 			'{"alpha":{"type":"noul","instructions":"Ok?"},"beta":{"type":"noul","instructions":"Fine?"}}',
 		) as Questions;
-		const out = normalizeAnthropicToolSchema(buildAnswerSchema(questions)) as {
-			properties: Record<string, unknown>;
-			required: string[];
-			additionalProperties: boolean;
+		// A batch that needs normalization: `minLength` is not an Anthropic-supported
+		// string keyword, and the root does not yet pin `additionalProperties`.
+		// Identity normalization would send both through unchanged.
+		const parameters = buildAnswerSchema(questions) as unknown as Record<string, unknown>;
+		const properties = parameters.properties as Record<string, Record<string, unknown>>;
+		properties.alpha = { ...properties.alpha, minLength: 2 };
+		delete parameters.additionalProperties;
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters }],
 		};
-		expect(Object.keys(out.properties)).toEqual(["alpha", "beta"]);
-		expect(out.required).toEqual(["alpha", "beta"]);
-		expect(out.additionalProperties).toBe(false);
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { fetch, requests } = captureFetch(
+			() =>
+				new Response('{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}', {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		await streamAnthropic(model, context, { apiKey: "sk-ant-api-test", isOAuth: false, fetch }).result();
+		const body = requests[0]?.body as {
+			tools: Array<{
+				name: string;
+				strict?: boolean;
+				input_schema: Record<string, unknown>;
+			}>;
+		};
+		const tool = body.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (!tool) throw new Error("No submit_judgment_answers tool sent on the wire");
+		expect(tool.strict).toBe(true);
+		expect(tool.input_schema).toEqual({
+			type: "object",
+			properties: {
+				alpha: { type: "string", enum: ["yes", "no"], description: "{minLength: 2}" },
+				beta: { type: "string", enum: ["yes", "no"] },
+			},
+			required: ["alpha", "beta"],
+			additionalProperties: false,
+		});
 	});
 });
 
