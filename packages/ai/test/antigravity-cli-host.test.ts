@@ -8,6 +8,7 @@ import {
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
@@ -320,6 +321,10 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 			{ signal: controller.signal },
 			harness.writer(),
 		);
+		// Wait until the steer prompt is actually in flight (#configure has resolved
+		// and #prompt started), otherwise the abort lands during setup, before the
+		// parked call is ever delivered a cancellation.
+		while (prompts < 2) await Promise.resolve();
 		// Attach the rejection expectation after aborting: `expect().rejects` must not
 		// run while the delivering step is parked on the call, or its lazy matcher
 		// spins the event loop and the abort below is never reached.
@@ -437,6 +442,200 @@ describe("AgyHost idle stop", () => {
 		expect(harness.transports[0].closed).toBe(false);
 		expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 	});
+});
+
+it("does not kill the transport when a cancel ack races the aborted step's retry", async () => {
+	const harness = new Harness();
+	const gate = Promise.withResolvers<void>();
+	let prompts = 0;
+	let cancels = 0;
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string }) => {
+					prompts++;
+					if (prompts === 2) {
+						// Hangs until the delayed cancel ack below releases it, then settles cancelled.
+						await gate.promise;
+						return { stopReason: "cancelled" };
+					}
+					harness.emitText(options, params.sessionId, "ok");
+					return { stopReason: "end_turn" };
+				},
+				// The cancel ack is delayed: it resolves only after this test releases the gate,
+				// by which time the aborted step has rejected and a retry has already started.
+				cancel: async () => {
+					cancels++;
+					await gate.promise;
+				},
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const firstMessages: Message[] = [user("first request")];
+		const first = await harness.step(firstMessages, host);
+		expect(first.output.stopReason).toBe("stop");
+		const conversationId = host.conversationId;
+		const controller = new AbortController();
+		const stepping = host.step(
+			harness.model,
+			{ messages: [...firstMessages, first.output, user("hanging request")] } as Context,
+			{ signal: controller.signal },
+			harness.writer(),
+		);
+		while (prompts < 2) await Promise.resolve();
+		controller.abort();
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		// Start the retry without awaiting the delayed cancel ack (gate still closed,
+		// cancels === 1 in flight). Old code: the late ack path threw through #fail
+		// and closed the transport under the retry.
+		expect(cancels).toBe(1);
+		const retriedPromise = harness.step([...firstMessages, first.output, user("after abort")], host);
+		gate.resolve();
+		// Flush the delayed ack so any #fail it triggers would land before these assertions.
+		for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+		const retried = await retriedPromise;
+		expect(retried.output.stopReason).toBe("stop");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+	} finally {
+		gate.resolve();
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("re-runs initialize after an abort during initialize instead of reusing an uninitialized connection", async () => {
+	const harness = new Harness();
+	const initGate = Promise.withResolvers<void>();
+	let initializes = 0;
+	let initialized = false;
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => {
+					initializes++;
+					if (initializes === 1) await initGate.promise;
+					initialized = true;
+					return {};
+				},
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string }) => {
+					// A real ACP connection refuses prompts before initialize completes;
+					// reusing the half-initialized connection would fail here.
+					if (!initialized) throw new Error("connection not initialized");
+					harness.emitText(options, params.sessionId, "ok");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => ({}),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const controller = new AbortController();
+		const stepping = host.step(
+			harness.model,
+			{ messages: [user("first request")] } as Context,
+			{ signal: controller.signal },
+			harness.writer(),
+		);
+		while (initializes < 1) await Promise.resolve();
+		controller.abort();
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		// Do NOT release the in-flight initialize: it never completes for the aborted
+		// attempt. The next step (same tools/cwd, so processMoves is false) must not
+		// reuse that uninitialized connection; it must re-run initialize.
+		const retried = await harness.step([user("first request")], host);
+		expect(retried.output.stopReason).toBe("stop");
+		expect(initializes).toBeGreaterThan(1);
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+	} finally {
+		initGate.resolve();
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("does not kill the transport or conversation when the stale-replay fallback is oversized", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		const first = await harness.step([user("first request")], host);
+		expect(first.output.stopReason).toBe("stop");
+		expect(harness.transports[0]!.closed).toBe(false);
+		const conversationId = host.conversationId;
+		// Forge a checkpoint-bearing assistant turn in the shape planTurn's restore scan
+		// accepts: the transcript digest matches and a checkpoint is present, so the step
+		// takes the restore path, forkConversation throws (no recorded store), and the
+		// fallback replays the whole transcript fresh. The oversized history must trip
+		// the byte limit at that fallback buildReplay, not tear down the live transport.
+		// The oversized history sits BEFORE the checkpoint turn, so the restore
+		// plan's own replay (just the trailing user message) is small and passes
+		// the first buildReplay; only the stale fallback's full-transcript replay
+		// trips the byte limit.
+		const oversized = assistantMessage([{ type: "text", text: "\u00e9".repeat(75_000) }], { stopReason: "stop" });
+		const small = assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" });
+		const prefix: Message[] = [oversized, small];
+		const payload = {
+			type: "antigravityCli" as const,
+			conversationId: conversationId!,
+			digest: transcriptDigest(prefix),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const forged = { ...small, providerPayload: payload };
+		const messages: Message[] = [oversized, forged, user("latest request")];
+		await expect(harness.step(messages, host)).rejects.toThrow(
+			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+		);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+		// The host is still usable on the same conversation for a small next step.
+		const next = await harness.step([user("first request"), first.output, user("small next request")], host);
+		expect(next.output.stopReason).toBe("stop");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
 });
 
 describe("AgyHost sibling tool calls", () => {
