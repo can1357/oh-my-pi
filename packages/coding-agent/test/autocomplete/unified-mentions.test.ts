@@ -430,7 +430,7 @@ describe("IntegrationsMentionSource & SshMentionSource", () => {
 		const result = source.querySync(ask("@computer"));
 		expect(inserts(result)).toEqual(["help://eval/computer"]);
 		expect(result.bestTier).toBe(MATCH_TIER.Exact);
-		expect(inserts(source.querySync(ask("@int:use")))).toEqual(["help://eval/computer"]);
+		expect(inserts(source.querySync(ask("@int:use")))).toEqual(["help://eval/computer", "help://eval/browser"]);
 	});
 
 	it("ranks configured SSH hosts and inserts ssh://<host>/", async () => {

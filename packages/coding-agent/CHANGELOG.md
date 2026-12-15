@@ -21,6 +21,8 @@
 ### Changed
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
+- Integration mentions (`@int:` chips such as Computer use, and MCP resources) show a link icon instead of a plug with Nerd Font symbols
+- Computer use and Browser use mention chips read "Computer use" and "Browser use" instead of `computer` and `browser`
 - Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
 
 ### Removed

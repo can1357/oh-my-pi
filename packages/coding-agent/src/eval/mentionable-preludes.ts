@@ -13,7 +13,7 @@ import type { EvalPreludeDefinition } from "./preludes";
 export interface MentionablePrelude {
 	/** Its {@link EvalPreludeDefinition.name}, eval global, and `help://eval/<name>` topic. */
 	readonly name: string;
-	/** Palette row title. */
+	/** Palette row title and mention chip label. */
 	readonly label: string;
 	readonly description: string;
 	/** Native icon name, also its theme glyph (`symbols.icon`). */
@@ -34,7 +34,7 @@ export const COMPUTER_PRELUDE: MentionablePrelude = {
 /** Scripted browser automation. */
 const BROWSER_PRELUDE: MentionablePrelude = {
 	name: "browser",
-	label: "Browser",
+	label: "Browser use",
 	description: "Scripted browser automation",
 	icon: "globe",
 	setting: cfgBrowserEnabled,
