@@ -766,6 +766,31 @@ async fn placeholder_section_does_not_borrow_a_same_path_tag() {
 }
 
 #[tokio::test]
+async fn multi_section_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#0000]\nPUT 1.=1:\n+B\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the unknown-tag section must reject the whole patch")
+		.to_string();
+	assert!(
+		error.contains(
+			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
+		),
+		"{error}"
+	);
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+#[tokio::test]
 async fn untagged_section_for_a_missing_file_points_at_write() {
 	let workspace = common::Workspace::new(EditMode::Hashline);
 	for input in

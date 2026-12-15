@@ -964,7 +964,7 @@ pub fn stage_patch(
 			Err(EditError::Rejected { reason: Rejection::UnseenLines, message }) => {
 				replies.push(message);
 			},
-			Err(err) if replies.is_empty() => return Err(err),
+			Err(err) if replies.is_empty() => return Err(append_rejection_trailer(err, patch)),
 			// Unseen-line replies name their file; `InFile` would repeat its
 			// atomicity trailer once per file.
 			Err(err @ EditError::Rejected { .. }) => {
@@ -974,7 +974,10 @@ pub fn stage_patch(
 		}
 	}
 	if !replies.is_empty() {
-		return Err(EditError::rejected(Rejection::UnseenLines, replies.join("\n\n")));
+		return Err(EditError::rejected(
+			Rejection::UnseenLines,
+			append_multi_section_trailer(replies.join("\n\n"), patch),
+		));
 	}
 	if let Some(item) = staged.iter_mut().find(|item| item.op == EngineFileOp::Noop) {
 		let canonical = item.location.canonical_key();
@@ -998,6 +1001,42 @@ pub fn stage_patch(
 		item.text_override = Some(no_change_diagnostic(&only.path));
 	}
 	Ok(staged)
+}
+
+/// Trailer appended to a multi-section rejection so a valid section is not
+/// mistaken for applied: staging is atomic, so every section was dropped.
+/// Single-section wording stays byte-identical (no trailer).
+fn multi_section_rejection_trailer(patch: &Patch) -> String {
+	if patch.sections.len() <= 1 {
+		return String::new();
+	}
+	let mut paths: Vec<&str> = Vec::with_capacity(patch.sections.len());
+	for section in &patch.sections {
+		if !paths.contains(&section.path.as_str()) {
+			paths.push(&section.path);
+		}
+	}
+	format!(
+		"No file was modified. Sections not applied: {}. Resend all of them.",
+		paths.join(", ")
+	)
+}
+
+fn append_multi_section_trailer(message: String, patch: &Patch) -> String {
+	let trailer = multi_section_rejection_trailer(patch);
+	if trailer.is_empty() {
+		return message;
+	}
+	format!("{message}\n{trailer}")
+}
+
+fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
+	match err {
+		EditError::Rejected { reason, message } => {
+			EditError::rejected(reason, append_multi_section_trailer(message, patch))
+		},
+		err => err,
+	},
 }
 
 /// Stage one section of [`stage_patch`].
