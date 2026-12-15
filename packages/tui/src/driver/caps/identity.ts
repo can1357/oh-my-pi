@@ -125,7 +125,7 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	// rectangles (warpdotdev/warp#16424), squashing sliced placements into
 	// full-image strips. No OSC 8; sync output left to the DECRQM probe.
 	warp: profile("warp", "iterm", true, false, false, "osc9", { jamoWidth: 1 }),
-	orca: profile("orca", null, true, false, false, "bell", { jamoWidth: 2 }),
+	orca: profile("orca", null, true, true, false, "bell", { jamoWidth: 2 }),
 	otty: profile("otty", "kitty", true, true, false, "osc99"),
 	// rio parses OSC 9/777, but Windows silently drops its unpackaged toast; BEL keeps the D-Bus fallback on Linux.
 	rio: profile("rio", "kitty", true, true, false, "bell", { emojiVs16: "wide" }),

@@ -231,6 +231,7 @@ describe("hyperlinks", () => {
 
 	it.each([
 		[{}, "wezterm", true],
+		[{}, "orca", true],
 		[{}, "trueColor", false],
 		[{ STY: "1.pts" }, "wezterm", false],
 		[{ TERM: "screen-256color" }, "kitty", false],

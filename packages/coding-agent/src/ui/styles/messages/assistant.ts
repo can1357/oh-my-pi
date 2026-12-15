@@ -121,6 +121,7 @@ interface MarkdownNode extends UiNode {
 		theme: Theme;
 		paddingX: number;
 		hyperlinks: boolean;
+		softWraps: boolean;
 		textStyle: string | undefined;
 		schemes: readonly string[] | undefined;
 		look: MarkdownLook;
@@ -131,7 +132,7 @@ interface MarkdownNode extends UiNode {
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean }>(child);
 	const term = termOf<ProseTerm>(child);
-	const { width, theme, hyperlinks } = cx;
+	const { width, theme, hyperlinks, softWraps } = cx;
 	const text = term.source ?? props.text ?? "";
 	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
 	const paddingX = terminalPaddingX();
@@ -154,6 +155,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			last.theme === theme &&
 			last.paddingX === paddingX &&
 			last.hyperlinks === hyperlinks &&
+			last.softWraps === softWraps &&
 			last.textStyle === textStyle &&
 			last.schemes === schemes &&
 			last.look === look
@@ -167,6 +169,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		textStyle,
 		stream: props.stream === true,
 		hyperlinks,
+		softWraps,
 		linkTarget: links?.size
 			? href => {
 					const target = links.get(href);
@@ -185,7 +188,8 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		});
 		frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
 	}
-	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
+	if (cacheable)
+		child[kCompleted] = { source, width, theme, paddingX, hyperlinks, softWraps, textStyle, schemes, look, frame };
 	return frame;
 }
 

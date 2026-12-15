@@ -7,6 +7,7 @@
  */
 import { forEachEscape } from "../../text/ansi";
 import { textSizedRows } from "../../text/osc";
+import { stripSoftWrapMarks } from "../../text/soft-wrap";
 import { replaceTabs, truncate, visibleWidth } from "../../text/width";
 
 export const CSI = "\x1b[";
@@ -75,7 +76,7 @@ export interface NormalizedRow {
  * cut to `width` cells, styles and hyperlinks closed at its end, plus cached metadata.
  */
 export function normalizeRowMeta(row: string, width: number): NormalizedRow {
-	let text = replaceTabs(row);
+	let text = stripSoftWrapMarks(replaceTabs(row));
 	if (text.includes("\n") || text.includes("\r")) text = text.replace(LINE_BREAKS, "");
 	let rowWidth = visibleWidth(text);
 	if (rowWidth > width) {

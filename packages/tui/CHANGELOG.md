@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `MarkdownOptions.softWraps` and `PaintContext.softWraps` mark the rows a wrapped paragraph, list item, quote or code line lands on, so hosts that copy rows themselves (fullscreen transcript) rejoin them into the original line.
+
+### Fixed
+
+- Fullscreen selections of wrapped markdown prose copy each paragraph, list item, quote and code line as one line instead of one line per wrapped row; a URL cut across rows copies intact. Tables still copy row by row.
+- Orca now shows OSC 8 hyperlinks under `tui.hyperlinks: auto`, so every wrapped fragment of a link opens the full URL.
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

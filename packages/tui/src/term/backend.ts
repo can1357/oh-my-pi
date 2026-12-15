@@ -605,6 +605,7 @@ export class TermBackend {
 			hover: this.#hover,
 			hyperlinks,
 			...(allowTextSizing ? { textSizing: () => allowTextSizing() && terminalTextSizing() } : {}),
+			softWraps: () => options.screen?.() === "fullscreen",
 			...(options.images ? { images: options.images } : {}),
 		};
 	}

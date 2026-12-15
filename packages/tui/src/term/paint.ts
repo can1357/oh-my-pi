@@ -150,6 +150,11 @@ export interface PaintContext {
 	 * a scale-`s` span must be followed by `s - 1` blank (whitespace-only) rows its glyphs extend into.
 	 */
 	readonly textSizing: boolean;
+	/**
+	 * The host copies selected rows itself: prose painters mark the rows a line wraps onto
+	 * (`text/soft-wrap`) so copying rejoins them. The frame writer removes the marks.
+	 */
+	readonly softWraps: boolean;
 	/** The terminal's inline images; undefined when it draws none (images show their text fallback). */
 	readonly images: PaintImages | undefined;
 }
@@ -252,6 +257,8 @@ export interface PaintEnvironment {
 	readonly hyperlinks: Accessor<boolean>;
 	/** Whether painters may draw OSC 66 sized text; absent: never. */
 	readonly textSizing?: Accessor<boolean>;
+	/** Whether the host copies selected rows itself and painters mark soft wraps; absent: never. */
+	readonly softWraps?: Accessor<boolean>;
 	/** Inline images the terminal draws; absent: none. */
 	readonly images?: PaintImages;
 	/** The hit under the pointer; absent: no pointer tracking. */
@@ -356,6 +363,9 @@ function createContext(env: PaintEnvironment, width: number, height: number | un
 		get textSizing() {
 			return env.textSizing?.() ?? false;
 		},
+		get softWraps() {
+			return env.softWraps?.() ?? false;
+		},
 		images: env.images,
 	};
 }
@@ -379,6 +389,7 @@ export function staticEnvironment(
 		spinnerInterval?: number;
 		hyperlinks?: boolean;
 		textSizing?: boolean;
+		softWraps?: boolean;
 		images?: PaintImages;
 	},
 ): StaticEnvironment {
@@ -396,6 +407,7 @@ export function staticEnvironment(
 		spinnerInterval,
 		hyperlinks,
 		...(options?.textSizing ? { textSizing: () => true } : {}),
+		...(options?.softWraps ? { softWraps: () => true } : {}),
 		...(options?.images ? { images: options.images } : {}),
 		setFocus: node => focus.set(node),
 		setNow: now => clock.set(now),

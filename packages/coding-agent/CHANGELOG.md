@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Copying a selection of assistant replies in `tui.screen: fullscreen` joins wrapped lines into one line, and a long URL copies intact. Tables still copy row by row; inline mode keeps terminal-native selection.
+- Wrapped links in Orca open the full URL from any fragment: `tui.hyperlinks: auto` now enables OSC 8 hyperlinks there.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
