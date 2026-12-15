@@ -25,7 +25,7 @@ import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-ut
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
-import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
+import { type BashResult, isPersistentShellCdCommand, willUsePty } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
 import { shareSession } from "../../export/share";
@@ -2117,8 +2117,11 @@ export class CommandController {
 		let detachInput: (() => void) | undefined;
 		let finished = false;
 		// The native onStdin callback fires only once the PTY spawns, after async
-		// extension-hook/preflight awaits, so register the interceptor up front and
-		// buffer keys typed in that window until the writer arrives (#21727).
+		// extension-hook/preflight awaits, so when this run will use a PTY,
+		// register the interceptor up front and buffer keys typed in that
+		// window until the writer arrives (#21727). A non-PTY run (bash shell,
+		// PI_NO_PTY=1, persistent-cd, unsupported shell, user_bash hook result)
+		// registers nothing: keys keep editing the composer's draft, as before.
 		let ptyWriter: ((data: string) => void) | null = null;
 		const bufferedPtyInput: string[] = [];
 		let bufferedPtyBytes = 0;
@@ -2132,30 +2135,41 @@ export class CommandController {
 			bufferedPtyBytes += data.length;
 			bufferedPtyInput.push(data);
 		};
+		const ptyViewport = this.#ptyViewport();
+		const usePty = willUsePty(command, this.ctx.settings, { useUserShell: true, pty: ptyViewport });
 
 		try {
-			detachInput = this.#forwardKeysToPty(run, writeToPty, () => finished);
-			// A TSP field without a mode handles printable keys itself and sends
-			// `edit` packets instead of raw input. Mark it while the PTY owns
-			// the keyboard so Tern delivers those keys to the interceptor.
-			this.ctx.composer.setKeyPassthrough(true);
+			if (usePty) {
+				detachInput = this.#forwardKeysToPty(run, writeToPty, () => finished);
+				// A TSP field without a mode handles printable keys itself and sends
+				// `edit` packets instead of raw input. Mark it while the PTY owns
+				// the keyboard so Tern delivers those keys to the interceptor.
+				this.ctx.composer.setKeyPassthrough(true);
+			}
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
 				// bytes render through the run's vterm replay (color-safe).
-				pty: {
-					...this.#ptyViewport(),
-					onChunk: chunk => void run.appendPtyChunk(chunk),
-					onStdin: write => {
-						if (finished) return;
-						ptyWriter = write;
-						for (const chunk of bufferedPtyInput) write(chunk);
-						bufferedPtyInput.length = 0;
-						bufferedPtyBytes = 0;
-					},
-				},
+				// `usePty` was decided by the same predicate the executor uses, so
+				// only a PTY run is handed PTY options. Edge: a user_bash hook can
+				// still replace the result after the interceptor registered, in
+				// which case onStdin never fires and buffered keys are dropped
+				// (bounded 64KB) when the finally detaches either way.
+				pty: usePty
+					? {
+							...ptyViewport,
+							onChunk: chunk => void run.appendPtyChunk(chunk),
+							onStdin: write => {
+								if (finished) return;
+								ptyWriter = write;
+								for (const chunk of bufferedPtyInput) write(chunk);
+								bufferedPtyInput.length = 0;
+								bufferedPtyBytes = 0;
+							},
+						}
+					: undefined,
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 			run.setComplete(result.exitCode, result.cancelled, {

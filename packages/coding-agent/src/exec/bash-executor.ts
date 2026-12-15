@@ -798,6 +798,24 @@ function resolveUserShellConfig(settings: Settings, baseConfig: ShellConfig): Sh
 }
 
 /**
+ * Whether this `!` run will execute on a PTY, decided from the same resolved
+ * user-shell config {@link executeBash} uses. The controller asks before the
+ * run starts so it forwards keys to that PTY (buffering early ones) only when
+ * one will exist; a non-PTY run must leave keystrokes to the composer.
+ */
+export function willUsePty(
+	command: string,
+	settings: Settings,
+	options?: Pick<BashExecutorOptions, "pty" | "useUserShell">,
+): boolean {
+	if (options?.pty === undefined || options.useUserShell !== true) return false;
+	if ($env.PI_NO_PTY === "1" || isPersistentShellCdCommand(command)) return false;
+	const baseShellConfig = settings.getShellConfig();
+	const { shell } = resolveUserShellConfig(settings, baseShellConfig);
+	return !isBashShell(shell) && supportsAutoUserShell(shell);
+}
+
+/**
  * Env for the user-shell PTY path: keep the non-interactive guards (pagers,
  * editors, credential prompts) but restore color — the PTY makes stdout a
  * TTY, so TERM/NO_COLOR/CI are all that keep tools monochrome.
@@ -910,14 +928,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
 	// color when stdout is one. bash keeps the snapshot + embedded-shell path;
 	// `cd` keeps the persistent shell so the session cwd can follow it.
-	const ptyRequest = options?.pty;
-	const usePty =
-		ptyRequest !== undefined &&
-		options?.useUserShell === true &&
-		!bashShell &&
-		supportsAutoUserShell(shell) &&
-		$env.PI_NO_PTY !== "1" &&
-		!isPersistentShellCdCommand(command);
+	const usePty = willUsePty(command, settings, options);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
 	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
