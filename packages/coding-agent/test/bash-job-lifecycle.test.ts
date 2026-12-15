@@ -192,10 +192,10 @@ it("external host with --wait-async opt-in: finite child holds and wakes (#22872
 	await job.promise;
 	expect(job.status).toBe("completed");
 	// `holdsRun: true` is what routes the completion through the session's
-	// "async-result" sink (AgentSession #deliverAsyncJobResult: passive =
-	// holdsRun === false) instead of "passive-job-result", which an external
-	// host drops at idle/run-close; `computeOwnerWake` above is the other half
-	// of that wake (a holding job counts as a wake source while running).
+	// "async-result" sink instead of "passive-job-result", which an external
+	// host drops at idle/run-close. This in-process assertion does not observe
+	// a wake; the observed model wake is covered end-to-end by
+	// test/modes/rpc-wait-async.test.ts through the launch guard.
 	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
 });
 
