@@ -160,6 +160,8 @@ interface ActiveStep {
 	messages: readonly Message[];
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
+	/** Resolves once an abort's turn cancellation has settled (acknowledged or failed); retries wait on it. */
+	aborting: PromiseWithResolvers<void>;
 	controller: AbortController;
 	aborted: boolean;
 }
@@ -256,13 +258,20 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
-		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
+		const prior = this.#step;
+		// A superseded step's cancellation may still be settling after its step() rejected;
+		// wait for its acknowledgement before touching the turn it is cancelling.
+		if (prior?.aborted) await prior.aborting.promise;
+		else if (prior) throw new Error("Antigravity CLI is already running a request for this session");
+		if (this.#step && this.#step !== prior)
+			throw new Error("Antigravity CLI is already running a request for this session");
 		this.#cancelIdleStop();
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
+			aborting: Promise.withResolvers<void>(),
 			controller: new AbortController(),
 			aborted: false,
 		};
@@ -278,14 +287,28 @@ export class AgyHost implements ProviderSessionState {
 			step.done.reject(error);
 			// Cancel the in-flight turn so agy settles, but keep the process and ledger:
 			// a caller abort says nothing about their health. Unresponsive agy cannot be trusted.
-			const cancelling = this.#turn ? this.#cancelTurn() : undefined;
-			// A parked MCP call outlives its step: settle it and its queued siblings with the
-			// cancelled output #stopProcess uses, or agy waits on them forever. A cancelling or
-			// detached call settles from its own drain instead.
+			// The parked call settles only after the cancellation is acknowledged, like
+			// #detach/#abandonTurn; a retry waits on `aborting` so it cannot race the ack.
 			const cancelled = errorOutput("Tool call cancelled: the host stopped this turn.");
-			if (this.#pending?.state === "parked") this.#releasePending()?.settle(cancelled);
-			this.#dropQueued(cancelled);
-			if (cancelling) void cancelling.catch(() => this.#fail(error));
+			void (async () => {
+				try {
+					if (this.#turn) await this.#cancelTurn();
+					// Keep the settled call as a detached token: the caller's actual tool
+					// result reaches agy exactly once via the late-result prompt on retry,
+					// instead of downgrading the retry to a fresh replay.
+					const pending = this.#pending;
+					if (pending?.state === "parked") {
+						pending.expiry.cancel();
+						pending.state = "detached";
+						pending.settle(cancelled);
+					}
+					this.#dropQueued(cancelled);
+				} catch {
+					this.#fail(error);
+				} finally {
+					step.aborting.resolve();
+				}
+			})();
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -327,8 +350,14 @@ export class AgyHost implements ProviderSessionState {
 				}
 			};
 			let replay: ContentBlock[] | undefined;
-			let replayStale = false;
-			if (plan.kind !== "resume") replay = buildReplay(plan.replay);
+			// The fallback replay (all supplied messages) is what a failed checkpoint fork
+			// or load falls back to; validate it before any teardown clears the ledger,
+			// so an oversized replay rejects while process and ledger are still live.
+			let fallbackReplay: ContentBlock[] | undefined;
+			if (plan.kind !== "resume") {
+				replay = buildReplay(plan.replay);
+				if (plan.kind === "restore") fallbackReplay = buildReplay(context.messages);
+			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -356,7 +385,7 @@ export class AgyHost implements ProviderSessionState {
 					loadId = forkId;
 				} else {
 					plan = { kind: "fresh", replay: [...context.messages] };
-					replayStale = true;
+					replay = fallbackReplay;
 				}
 			}
 			if (loadId) {
@@ -365,13 +394,15 @@ export class AgyHost implements ProviderSessionState {
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
+					// Validate the fallback replay before stopping the process, so an oversized
+					// replay rejects while the live process and ledger are still intact.
+					fallbackReplay ??= buildReplay(context.messages);
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
-					replayStale = true;
+					replay = fallbackReplay;
 				}
 			}
-			if (plan.kind !== "resume" && replayStale) replay = buildReplay(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -438,7 +469,16 @@ export class AgyHost implements ProviderSessionState {
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);
-			if (this.#step === step) this.#step = undefined;
+			if (this.#step === step) {
+				if (step.aborted) {
+					// Stay registered until the abort settles so a retry awaits `aborting`
+					// instead of racing the still-unacknowledged cancellation.
+					void step.aborting.promise.then(() => {
+						if (this.#step === step) this.#step = undefined;
+						this.#armIdleStop();
+					});
+				} else this.#step = undefined;
+			}
 			this.#armIdleStop();
 		}
 	}
@@ -552,7 +592,6 @@ export class AgyHost implements ProviderSessionState {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
 			},
 		};
-		this.#process = agy;
 		this.#exits.add(transport.exited);
 		void transport.exited.then(
 			code => {
@@ -563,15 +602,30 @@ export class AgyHost implements ProviderSessionState {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI process exit failed"));
 			},
 		);
+		// Assign #process only after initialize resolves: an abort during startup skips
+		// #fail, so a half-started process must never become the reusable live one.
+		// The token checks above keep callbacks inert while unassigned; if initialize
+		// fails (or the step aborts) the transport is closed and never exits-registered
+		// as the live process.
+		try {
+			await this.#setup(
+				agy.connection.initialize({
+					protocolVersion: 1,
+					clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+					clientInfo: { name: "bridge", title: "Host tool bridge", version: "1" },
+				}),
+			);
+		} catch (error) {
+			transport.close();
+			throw error;
+		}
+		if (step.controller.signal.aborted) {
+			transport.close();
+			throw new Error("Antigravity CLI startup was aborted");
+		}
+		this.#process = agy;
 		agy.connection.signal.addEventListener("abort", agy.onClosed, { once: true });
 		if (agy.connection.signal.aborted) agy.onClosed();
-		await this.#setup(
-			agy.connection.initialize({
-				protocolVersion: 1,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-				clientInfo: { name: "bridge", title: "Host tool bridge", version: "1" },
-			}),
-		);
 	}
 
 	#stopProcess(): void {
