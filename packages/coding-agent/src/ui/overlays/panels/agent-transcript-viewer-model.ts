@@ -123,6 +123,7 @@ export interface AgentTranscriptViewerDeps {
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 	/** The terminal's clock (`hour12`) prompt times follow; the locale default when undefined. */
 	readonly hour12?: Accessor<boolean | undefined>;
+	readonly native?: Accessor<boolean>;
 	/** Opens the inspector of a bash card's command. */
 	readonly inspectShell?: ToolCallOptions["inspectShell"];
 	/**
@@ -611,6 +612,7 @@ export class AgentTranscriptViewerModel {
 						if (part.type !== "toolCall") continue;
 						const call = new ToolCall({
 							obfuscator: this.deps.obfuscator,
+							native: this.deps.native,
 							id: part.id,
 							name: part.name,
 							args: part.arguments,

@@ -2965,6 +2965,7 @@ export class SelectorController {
 					initialEntryId: entryId,
 					actions: transcriptActions,
 					hour12: this.ctx.shell.hour12,
+					native: this.ctx.shell.native,
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
 					obfuscator: remote
 						? undefined

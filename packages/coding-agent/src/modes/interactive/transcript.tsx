@@ -140,7 +140,7 @@ export interface PresenterHost {
 	 * Where blocks mount (`transcript`), the host whose scrollback a changed presentation replays
 	 * (none: no scrollback), and where a block opens a page of its own (a bash card's inspector).
 	 */
-	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
+	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size" | "native">;
 	readonly viewSession: AgentViewSession;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
@@ -824,6 +824,7 @@ export class TranscriptPresenter {
 			obfuscator: this.#obfuscator,
 			...(presenter ? { presenter } : {}),
 			resolveToolCommand: toolCommandResolver(spec.tool),
+			native: this.#host.shell.native,
 			shellVisualization: display.shellVisualization.peek(),
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
 			mcpMarkdown: display.mcpMarkdown.peek(),

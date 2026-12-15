@@ -2,13 +2,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isSettled } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
+import { nativeShell } from "../../helpers/native-shell";
 
 /**
  * Run `command` and give its final result to a card, as a session does: the persisted trace is what
@@ -109,12 +110,48 @@ describe("a bash call's shell presentation", () => {
 		await nextPresentation(call, frame => !frame.executing);
 	});
 
-	it("paints a reconstructed command before its archived frame is ready and replays journal output", async () => {
+	async function archivedRun() {
 		const command = "printf 'first\\n'; printf 'second\\n'";
 		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
 		if (!run.trace) throw new Error("Expected a run trace");
 		const trace: unknown = JSON.parse(JSON.stringify(persistedShellTrace(run.trace)));
 		if (!isShellTrace(trace)) throw new Error("Expected a persisted trace");
+		return { command, trace };
+	}
+
+	it("settles a folded native run with its plain preview and opens the latest trace without a stale frame", async () => {
+		const { command, trace } = await archivedRun();
+		await using ui = await nativeShell();
+		const call = new ToolCall({ id: "native", name: "bash", args: { command }, native: ui.shell.native });
+		const block = ui.shell.transcript.append(() => ToolBlock({ call }));
+		const toggle = (collapsed: boolean) => ui.send({ ev: "toggle", sf: ui.sf, id: ui.node("tool").id, collapsed });
+		expect(ui.node("code", "input").p.text).toBe(command);
+		call.setExecutionStarted();
+		toggle(false);
+		ui.send({ ev: "action", sf: ui.sf, id: ui.node("shell").id, act: "shell-viz", value: "view:raw" });
+		toggle(true);
+		call.updateResult({ content: [{ type: "text", text: "first\nsecond\n" }], details: { trace } }, false);
+		ui.shell.transcript.settle(block);
+		expect(isSettled(block.node)).toBe(true);
+		expect(ui.children(ui.node("col", "run")).map(node => node.k)).not.toContain("shell");
+		expect(ui.node("ansi", "output").p).toMatchObject({ text: "first\nsecond", preview: { lines: 10 } });
+
+		toggle(false);
+		expect(call.facts.shellPending?.()).toBe(true);
+		expect(ui.node("code", "input").p.text).toBe(command);
+		toggle(true);
+		expect(call.facts.shellPending?.()).toBe(false);
+		toggle(false);
+		const frame = await nextPresentation(call, current => current.timeline.length > 0);
+		expect(ui.node("shell").p.presentation).toMatchObject({
+			preferences: { view: "raw" },
+			output: "first\nsecond\n",
+			timeline: { length: frame.timeline.length },
+		});
+	});
+
+	it("paints a reconstructed command before its archived frame is ready and replays journal output", async () => {
+		const { command, trace } = await archivedRun();
 		const firstOutput = (trace.history?.findIndex(event => event.kind === "Output") ?? -1) + 1;
 		expect(firstOutput).toBeGreaterThan(0);
 
