@@ -539,6 +539,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.systemPrompts[1]).toEqual(["tools:read;changed"]);
 	});
 
+	it("folds a held change with a history rewrite (shake)", async () => {
+		const harness = fixture();
+		await roster(harness, READ);
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+		await harness.session.prompt("first", { images: [{ type: "image", data: png, mimeType: "image/png" }] });
+		await harness.session.prompt("second");
+		harness.changePromptInputs();
+		await harness.session.proposeHeadRefresh();
+		expect(harness.session.headChangeHeld).toBe(true);
+
+		expect((await harness.session.shake("images")).imagesDropped).toBe(1);
+		await harness.session.prompt("third");
+
+		expect(harness.systemPrompts.at(-1)).toEqual(["tools:read;changed"]);
+	});
+
 	it.each([
 		["Anthropic tool controls", { supportsMidConversationToolChanges: true }],
 		["OpenAI additional_tools", { supportsAdditionalTools: true }],
