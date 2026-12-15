@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, moving the agent cursor over a window no longer dismisses its annotations or prevents new ones from appearing.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
