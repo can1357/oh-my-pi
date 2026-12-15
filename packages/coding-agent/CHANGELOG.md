@@ -28,6 +28,7 @@
 
 ### Changed
 
+- Agent and job chips in replies appear only where the agent writes `agent://<id>` or `proc://<id>`; a word that matches an agent or job name, including an old one, stays plain text
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
 - MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
 - In the terminal, the `@` palette's category tabs sit inside a dim rule above the list, so they no longer read as a list row
