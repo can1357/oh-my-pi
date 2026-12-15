@@ -109,6 +109,23 @@ function allowanceOf(limit: UsageLimit): StatusQuota["allowance"] {
 	return { percent: (usedFraction ?? used / cap) * 100, used, limit: cap };
 }
 
+/**
+ * Whether `report` is the serving member's own: the session's credential row, or
+ * its account id or email. Unknown attribution (no identity, as when a request
+ * falls back to an API key) and an org-only match both answer false.
+ */
+function memberOwnsReport(
+	report: UsageReport,
+	limit: UsageLimit,
+	identity: StatusAccountIdentity | undefined,
+	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
+): boolean {
+	if (!identity) return false;
+	if (identity.credentialId !== undefined) return host.limitMatchesActiveAccount(report, limit, identity);
+	if (!identity.accountId && !identity.email) return false;
+	return reportMatchesExactIdentity(report, identity);
+}
+
 function isUsageReport(value: unknown): value is UsageReport {
 	return (
 		!!value && typeof value === "object" && "provider" in value && "limits" in value && Array.isArray(value.limits)
@@ -140,9 +157,10 @@ export function quotaFromReports(
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
-			// A plan without windows meters against its spend allowance instead.
+			// A plan without windows meters against its spend allowance instead. Dollars are one
+			// member's own, so an org-wide match is not enough to attribute them.
 			if (limit === spendQuota) {
-				allowanceQuota ??= { report, limit };
+				if (memberOwnsReport(report, limit, context.identity, host)) allowanceQuota ??= { report, limit };
 				continue;
 			}
 			const fraction = limit.amount.usedFraction;
@@ -223,15 +241,12 @@ export function quotaFromReports(
 			}
 		}
 	}
-	// Without the active account's identity, another account's windows may fill the
-	// segment; an allowance is shown only when its account is the provider's only one.
-	const allowanceSource = context.identity || providerReports.length === 1 ? allowanceQuota : undefined;
-	const allowance = allowanceSource ? allowanceOf(allowanceSource.limit) : undefined;
+	const allowance = allowanceQuota ? allowanceOf(allowanceQuota.limit) : undefined;
 	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
 	if (!fiveHour && !daily && !sevenDay && !monthly && !allowance && !resetCredits && !limitedAccounts) {
 		return undefined;
 	}
-	const tier = selected?.tier ?? (allowance && allowanceSource ? reportPlan(allowanceSource.report) : undefined);
+	const tier = selected?.tier ?? (allowance && allowanceQuota ? reportPlan(allowanceQuota.report) : undefined);
 	return {
 		...(tier ? { tier } : {}),
 		...(fiveHour ? { fiveHour } : {}),

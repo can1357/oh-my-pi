@@ -5,6 +5,7 @@ import * as AIError from "../error";
 import {
 	type CredentialRankingContext,
 	type CredentialRankingStrategy,
+	EXTRA_USAGE_WINDOW_ID,
 	resolveUsedFraction,
 	type UsageAmount,
 	type UsageCredential,
@@ -615,7 +616,7 @@ function buildClaudeExtraUsageLimit(payload: ClaudeUsageResponse): UsageLimit | 
 		label: "Claude Extra Usage",
 		scope: {
 			provider: "anthropic",
-			windowId: "extra",
+			windowId: EXTRA_USAGE_WINDOW_ID,
 		},
 		amount,
 		...(status !== undefined ? { status } : {}),

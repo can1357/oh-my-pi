@@ -181,6 +181,12 @@ export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | nu
 }
 
 /**
+ * {@link UsageScope.windowId} of a usage-credit spend row ("Extra Usage"): dollars
+ * billed beyond, or on usage-billed plans instead of, the subscription windows.
+ */
+export const EXTRA_USAGE_WINDOW_ID = "extra";
+
+/**
  * {@link UsageReport.metadata} key set `true` when the account's plan includes
  * no windowed usage (e.g. usage-billed Claude seats), so its dollar spend
  * allowance is the quota rather than an overage wallet.
@@ -188,15 +194,15 @@ export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | nu
 export const USAGE_SPEND_ONLY_KEY = "spendOnly";
 
 /**
- * The dollar spend row that is the account's quota: the plan includes no
- * windowed usage ({@link USAGE_SPEND_ONLY_KEY}) and no shared window gates the
- * account. Undefined elsewhere, where a spend row is an overage wallet behind
- * the windows.
+ * The Extra Usage row ({@link EXTRA_USAGE_WINDOW_ID}) when it is the account's
+ * quota: the plan includes no windowed usage ({@link USAGE_SPEND_ONLY_KEY}) and
+ * no shared window gates the account. Undefined elsewhere, where Extra Usage is
+ * an overage wallet behind the windows.
  */
 export function usageSpendQuota(report: Pick<UsageReport, "metadata" | "limits">): UsageLimit | undefined {
 	if (report.metadata?.[USAGE_SPEND_ONLY_KEY] !== true) return undefined;
 	if (report.limits.some(limit => limit.scope.shared === true)) return undefined;
-	return report.limits.find(limit => limit.amount.unit === "usd");
+	return report.limits.find(limit => limit.scope.windowId === EXTRA_USAGE_WINDOW_ID);
 }
 
 /**

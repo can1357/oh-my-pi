@@ -39,7 +39,7 @@ function quotaText(quota?: StatusQuota): string | null {
 interface ScopeOptions {
 	provider?: string;
 	modelId?: string;
-	activeIdentity?: { accountId?: string };
+	activeIdentity?: { accountId?: string; orgId?: string };
 	/** Durable row id the session router is pinned to (API-key account path). */
 	stickyCredentialId?: number;
 }
@@ -91,7 +91,7 @@ function retryAfterReport(accountId: string, blockedForMs?: number) {
 }
 
 /** A Claude account report: a usage-billed seat (`spendOnly`) or a Max subscription with an Extra Usage wallet. */
-function claudeReport(accountId: string, kind: "seat" | "max", used: number, cap?: number) {
+function claudeReport(accountId: string, kind: "seat" | "max", used: number, cap?: number, orgId?: string) {
 	const extra = {
 		id: "anthropic:extra",
 		label: "Claude Extra Usage",
@@ -101,10 +101,13 @@ function claudeReport(accountId: string, kind: "seat" | "max", used: number, cap
 	const shared = { provider: "anthropic", shared: true };
 	return {
 		provider: "anthropic",
-		metadata:
-			kind === "seat"
-				? { accountId, subscriptionPlan: "Enterprise", spendOnly: true }
-				: { accountId, subscriptionPlan: "Max 5x", spendOnly: false },
+		metadata: {
+			accountId,
+			...(orgId ? { orgId } : {}),
+			...(kind === "seat"
+				? { subscriptionPlan: "Enterprise", spendOnly: true }
+				: { subscriptionPlan: "Max 5x", spendOnly: false }),
+		},
 		limits: kind === "seat" ? [extra] : [lim("5h", 0.02, shared), lim("7d", 0.21, shared), extra],
 	};
 }
@@ -450,17 +453,21 @@ describe("usage status-line segment", () => {
 			lacks: ["Max 5x", "5h", "7d"],
 		},
 		{
-			name: "keeps a seat's spend off another account's windows while the active account is unknown",
-			reports: [claudeReport("max", "max", 0, 100), claudeReport("seat", "seat", 347.25, 400)],
+			name: "hides a lone seat's spend while no account is attributed, as after an API-key fallback",
+			reports: [claudeReport("seat", "seat", 347.25, 400)],
 			options: { provider: "anthropic" },
-			has: ["5h"],
+			has: [],
 			lacks: ["$", "Enterprise"],
 		},
 		{
-			name: "shows a lone seat's spend while the active account is unknown",
-			reports: [claudeReport("seat", "seat", 12.5, 400)],
-			options: { provider: "anthropic" },
-			has: ["Enterprise", "$12.50/$400"],
+			name: "keeps a Team member's spend off another member's windows on an org-only identity",
+			reports: [
+				claudeReport("member-a", "max", 0, 100, "org"),
+				claudeReport("member-b", "seat", 347.25, 400, "org"),
+			],
+			options: { provider: "anthropic", activeIdentity: { orgId: "org" } },
+			has: ["5h"],
+			lacks: ["$", "Enterprise"],
 		},
 		{
 			name: "shows nothing for a seat whose spend has no cap",

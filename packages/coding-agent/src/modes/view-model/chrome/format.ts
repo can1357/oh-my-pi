@@ -19,6 +19,7 @@ export function formatProviderName(provider: string): string {
 	);
 }
 
+/** Whole-dollar number format (`1,234`) for cost labels. */
 export const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
 	maximumFractionDigits: 0,
 });
