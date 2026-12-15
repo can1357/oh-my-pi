@@ -1477,6 +1477,8 @@ export class SessionManager {
 	#fileIsCurrent = false;
 	/** In-memory entries diverged from disk (load-migration/sanitize) → next persist must full-rewrite. */
 	#rewriteRequired = false;
+	/** A writer rewrite was refused for ownership and its entries never published; close must persist or reject. Load-time normalization never sets this. */
+	#unpublishedRefusedRewrite = false;
 	/** Malformed records the loader skipped for the current session file; reported by `/dump anon`. */
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
@@ -2301,6 +2303,7 @@ export class SessionManager {
 
 	#recordFullRewrite(bytes: number): void {
 		this.#expectedDiskSize = bytes;
+		this.#unpublishedRefusedRewrite = false;
 	}
 
 	/**
@@ -2492,6 +2495,7 @@ export class SessionManager {
 			// the entry stays for the post-move rewrite.
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			this.#unpublishedRefusedRewrite = true;
 			return;
 		}
 
@@ -2737,6 +2741,7 @@ export class SessionManager {
 					// every entry still in memory.
 					this.#fileIsCurrent = false;
 					this.#rewriteRequired = true;
+					this.#unpublishedRefusedRewrite = true;
 					return false;
 				}
 				this.#recordFullRewrite(body.bytes);
@@ -2918,6 +2923,7 @@ export class SessionManager {
 				if (generationBefore !== undefined && this.#continuationReason()) {
 					this.#fileIsCurrent = false;
 					this.#rewriteRequired = true;
+					this.#unpublishedRefusedRewrite = true;
 					this.#rewriteSynchronously();
 					return;
 				}
@@ -2929,6 +2935,7 @@ export class SessionManager {
 				) {
 					this.#fileIsCurrent = false;
 					this.#rewriteRequired = true;
+					this.#unpublishedRefusedRewrite = true;
 					this.#rewriteSynchronously();
 					return;
 				}
@@ -4504,19 +4511,18 @@ export class SessionManager {
 			);
 			// An ownership-refused rewrite left revised entries only in memory:
 			// persist them (as a lease-lost continuation) before close succeeds.
-			if (this.#rewriteRequired && this.#sessionFile && this.#storage.existsSync(this.#sessionFile)) {
+			if (this.#unpublishedRefusedRewrite && this.#sessionFile) {
 				if (this.#released) {
 					// Sealed: the ordinary synchronous rewrite is a no-op, so surface
 					// the loss through the disk-failure latch instead of resolving
 					// close with the revised entries only in memory.
-					this.#noteDiskFailure(
-						new Error(
-							"Session lease lost before the refused rewrite could persist; revised entries were not saved.",
-						),
-					);
+					this.#noteDiskFailure(new Error("Session rewrite was refused and revised entries were not saved."));
 				} else {
 					this.#fileIsCurrent = false;
 					this.#rewriteSynchronously();
+					if (this.#unpublishedRefusedRewrite && this.#rewriteRequired) {
+						this.#noteDiskFailure(new Error("Session rewrite was refused and revised entries were not saved."));
+					}
 				}
 			}
 			await this.#drainArtifactCopies();

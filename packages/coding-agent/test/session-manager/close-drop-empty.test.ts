@@ -130,6 +130,19 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		expect([fs.existsSync(file), fs.existsSync(draftPath)]).toEqual([true, true]);
 	});
 
+	it("does not rewrite or reject a legacy journal opened only for inspection", async () => {
+		using tempDir = TempDir.createSync("pi-session-close-legacy-");
+		const source = SessionManager.createEmptySessionFile(tempDir.path());
+		const original = `${await Bun.file(source).text()}{malformed\n`;
+		await Bun.write(source, original);
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		await session.setSessionFile(source);
+
+		session.seal();
+		await session.close();
+		expect(await Bun.file(source).text()).toBe(original);
+	});
+
 	it("keeps an empty session while an /annotate overlay is open before its draft is written", async () => {
 		using tempDir = TempDir.createSync("pi-session-close-open-annotation-");
 		const { session, file } = await materialized(tempDir.path());
