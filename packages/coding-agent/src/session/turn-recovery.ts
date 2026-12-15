@@ -858,6 +858,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [
 				{
 					type: "text",
@@ -931,6 +932,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [
 				{
 					type: "text",
@@ -1674,6 +1676,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -3962,6 +3965,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),

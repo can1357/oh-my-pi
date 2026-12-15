@@ -141,6 +141,41 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn(reordered, ledger).kind).toBe("fresh");
 	});
 
+	it("resumes with a transient developer-only tail when the ledger holds a durable developer", () => {
+		const durable: DeveloperMessage = { role: "developer", content: "@file OLD", timestamp: 0, attribution: "user" };
+		const messages: Message[] = [user("check"), durable, assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" })];
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
+		const tail: DeveloperMessage = {
+			role: "developer",
+			content: "length stop reminder",
+			timestamp: 0,
+			attribution: "agent",
+			[kTransientControl]: "continuation",
+		};
+		expect(planTurn([...messages, tail], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [tail] });
+	});
+
+	it("excludes a transient-marked continuation sibling from checkpoint identity", () => {
+		const transient: DeveloperMessage = {
+			role: "developer",
+			content: "continue",
+			timestamp: 0,
+			attribution: "agent",
+			[kTransientControl]: "continuation",
+		};
+		const base: Message[] = [user("check"), assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" })];
+		const answer = base[1]!;
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(base),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const withTransient: Message[] = [base[0]!, transient, answer, user("next")];
+		expect(planTurn(withTransient, undefined).kind).toBe("restore");
+		expect(transcriptDigest(withTransient.slice(0, 3))).toBe(transcriptDigest(base));
+	});
+
 	it("resumes with a developer-only tail after a complete transcript", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };

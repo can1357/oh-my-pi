@@ -37,7 +37,8 @@ export interface LedgerEntry {
 	toolResult?: { id: string; name: string; isError: boolean };
 }
 /**
- * A transient developer row the live conversation holds, placed after `afterIndex` non-developer rows.
+ * A transient developer row the live conversation holds, placed after `afterIndex` durable rows
+ * (the rows {@link ledgerEntries} counts, durable developers included).
  * Only transient rows are recorded here: durable developers carry ledger entries, so a changed or
  * inserted durable row already fails the prefix walk. A recorded transient row absent from a rebuilt
  * transcript is tolerated (agy already holds it); every other mismatch reseeds.
@@ -164,7 +165,8 @@ function legacyTranscriptDigest(messages: readonly Message[]): string {
 /**
  * Raw single-message digest, developer rows included (the pre-#22793 per-message digest).
  * Session maintenance keys replayed-message lookups by this so a developer note agy holds
- * matches for every role; {@link transcriptDigest} alone digests a developer row to the empty hash.
+ * matches for every role; {@link transcriptDigest} skips transient-marked rows, so it alone
+ * cannot key a single transient developer row.
  */
 export function messageDigest(message: Message): string {
 	const hash = new Bun.SHA256();
@@ -178,9 +180,11 @@ export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[
 	const developers: LedgerDeveloper[] = [];
 	let afterIndex = 0;
 	for (const message of messages) {
+		// Count every durable row, durable developers included, so `afterIndex` shares the
+		// ledger-entry unit {@link midPrefixDevelopersMatch} compares it against.
 		const transient = transientControl(message);
 		if (transient) developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message), transient });
-		else if (message.role !== "developer") afterIndex++;
+		else afterIndex++;
 	}
 	return developers;
 }
