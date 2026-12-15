@@ -490,6 +490,22 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		expect(fileOf(manager)).not.toBe(file);
 	});
 
+	it.each(["rewrite", "append"])("retains a peer's in-place title before first %s", async operation => {
+		using dir = TempDir.createSync("omp-peer-title-");
+		const { file } = await createSession(dir.path());
+		const reader = await openFile(file, dir.path());
+		const peer = await openFile(file, dir.path());
+		const inode = (await fs.stat(file)).ino;
+		await peer.setSessionName("peer title", "user");
+		await peer.close();
+		expect((await fs.stat(file)).ino).toBe(inode);
+		if (operation === "append") reader.appendMessage(userTurn("new turn"));
+		await reader.rewriteEntries();
+		await reader.close();
+		expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.title).toBe("peer title");
+		if (operation === "append") expect(await fs.readFile(fileOf(reader), "utf8")).toContain("new turn");
+	});
+
 	it("does not pair bytes from a pending load with a replacement identity", async () => {
 		using dir = TempDir.createSync("omp-loading-replacement-");
 		const { file } = await createSession(dir.path());

@@ -1899,9 +1899,10 @@ export class SessionManager {
 
 	/** The entries `content` holds that this manager does not, or `undefined` when it is not this session's journal. */
 	#foreignEntriesIn(content: string): SessionEntry[] | undefined {
-		const { entries, invalidHeader } = parseSessionContent(content);
+		const { entries, invalidHeader, titleSlot } = parseSessionContent(content);
 		const header = entries[0];
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
+		if (titleSlot && titleSlot.title !== (this.#sessionName ?? "")) return undefined;
 		const current = this.#sessionFile && this.#journalIdentity(this.#sessionFile);
 		const replaced =
 			current &&
