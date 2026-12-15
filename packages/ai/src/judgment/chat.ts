@@ -61,6 +61,26 @@ function wireRenamedKey(id: string): string {
 	return match ? match[1].trim() : id;
 }
 
+/**
+ * Whether the forced answer schema can tell the questions apart on the wire.
+ * Two ids differing only in a trailing comment suffix collapse onto one
+ * wire property, and `answerText` joins batch answers as `<id>: <answer>`
+ * lines, which cannot round-trip an id containing a `splitAnswerLines`
+ * separator (`:`, `=`, ` - `) or a newline. Either way the literal ids are
+ * unrecoverable from the reply, so such a set stays on the keyword path,
+ * where the model echoes the literal ids and `splitAnswerLines` matches them.
+ */
+function schemaIdsUsable(ids: readonly string[]): boolean {
+	const renamed = new Set<string>();
+	for (const id of ids) {
+		if (/[:=\n\r]/.test(id) || id.includes(" - ")) return false;
+		const wire = wireRenamedKey(id);
+		if (renamed.has(wire)) return false;
+		renamed.add(wire);
+	}
+	return true;
+}
+
 /** Schema answers as the keyword text `TextJudge` parses: the bare answer for one question, `<id>: <answer>` lines for several. */
 function answerText(schema: AnswerSchema, args: Record<string, unknown>): string {
 	const ids = Object.keys(schema.properties);
@@ -139,7 +159,12 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
 				);
 			const schema =
-				prompt.answerSchema && !schemaRejectedFor.has(schemaKey) && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
+				prompt.answerSchema &&
+				!schemaRejectedFor.has(schemaKey) &&
+				sendsAnswerSchema(model) &&
+				schemaIdsUsable(Object.keys(prompt.answerSchema.properties))
+					? prompt.answerSchema
+					: undefined;
 			let answerSchema = schema;
 			let response: AssistantMessage | undefined;
 			try {

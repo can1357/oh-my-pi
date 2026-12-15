@@ -1727,6 +1727,47 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
 	});
 
+	it("falls back to the keyword path when two ids collapse onto one wire-renamed key", async () => {
+		// `risk` and `risk /** note */` both rename to the wire key `risk`, so one schema
+		// property cannot carry both answers; the model must answer under the literal ids.
+		const renamed = "risk /** note */" as const;
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: { risk: 1, ok: "yes" } }])
+				: anthropicReply([{ type: "text", text: `risk: 1\n${renamed}: 2\nok: yes` }]),
+		);
+		const result = await new TextJudge(
+			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({
+			state: { text: "a request" },
+			questions: { risk, [renamed]: risk, ok },
+		});
+		expect(transport.requests[0].tools).toBeUndefined();
+		expect(result.answers.risk).toMatchObject({ type: "score", score: 1 });
+		expect(result.answers[renamed]).toMatchObject({ type: "score", score: 2 });
+		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
+	});
+
+	it("falls back to the keyword path when a comment-suffixed id contains an answer-line delimiter", async () => {
+		// The `: ` inside the comment is an answer-line separator to a first-cut parser,
+		// so the literal id can only be recovered by matching the id itself.
+		const delimited = "risk /** note: check */" as const;
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: { risk: 2, ok: "yes" } }])
+				: anthropicReply([{ type: "text", text: `${delimited}: 2\nok: yes` }]),
+		);
+		const result = await new TextJudge(
+			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({
+			state: { text: "a request" },
+			questions: { [delimited]: risk, ok },
+		});
+		expect(transport.requests[0].tools).toBeUndefined();
+		expect(result.answers[delimited]).toMatchObject({ type: "score", score: 2 });
+		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
+	});
+
 	it("retries a parse failure without the answer schema tool, so the retry offers only submit_judgment", async () => {
 		const transport = recordAnthropic((index, _body) =>
 			anthropicReply([{ type: "text", text: index === 0 ? "unsure" : "high" }]),

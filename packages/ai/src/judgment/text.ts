@@ -215,13 +215,28 @@ export function parseScoreReply(text: string, levels: number): number | undefine
 /**
  * Split a multi-question reply into `id → answer text`. Lines are matched as
  * `<id>: <answer>` (also `=` / `-` separators and quoted ids); unknown ids are
- * ignored so a chatty preamble does not poison parsing.
+ * ignored so a chatty preamble does not poison parsing. A literal id is matched
+ * first (longest first, so a comment-suffixed id beats its prefix), because an
+ * id may itself contain a separator character — e.g. `: ` inside an Ark comment
+ * suffix — which the generic first-separator cut would mistake for the delimiter.
  */
 export function splitAnswerLines(text: string, ids: readonly string[]): Map<string, string> {
 	const byId = new Map<string, string>();
 	const wanted = new Set(ids);
+	const longestFirst = [...ids].sort((a, b) => b.length - a.length);
 	for (const rawLine of text.split("\n")) {
 		const line = rawLine.replace(/^[\s\-*•]+/, "").trim();
+		let assigned = false;
+		for (const id of longestFirst) {
+			if (byId.has(id) || !line.startsWith(id)) continue;
+			const rest = line.slice(id.length);
+			const separator = /^\s*[:=]\s*/.exec(rest) ?? /^\s+-\s+/.exec(rest);
+			if (!separator) continue;
+			byId.set(id, rest.slice(separator[0].length));
+			assigned = true;
+			break;
+		}
+		if (assigned) continue;
 		const separator = line.search(/\s*[:=]\s*|\s+-\s+/);
 		if (separator <= 0) continue;
 		const id = line.slice(0, separator).replace(/^[`"']|[`"']$/g, "");
