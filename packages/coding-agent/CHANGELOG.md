@@ -8,6 +8,34 @@
 
 - Replace `/reload-plugins` with `/reload keep` to reload the same sources without invalidating the prompt cache.
 - Import `splitBtwInject` and `BtwInjectParts` from `@oh-my-pi/pi-coding-agent/session/btw-inject` instead of `@oh-my-pi/pi-coding-agent/session/btw-history-model`. RPC hosts can bundle the new module without native or Bun-only dependencies ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95)).
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+- Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
+- In Tern, turn on `display.groupSteps` to fold earlier tool calls and thinking by step. Expand a step to inspect its output. Step captions are optional
+- `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
+- `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
+- `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
+- `images.evictionStep` sets how much of the provider's image limit is dropped at once when a conversation goes over it (default 25%; `0` drops exactly the excess and breaks the cache on every new image)
+- Computer use shows its own animated cursor gliding to where it clicks, drags and scrolls, separate from your pointer and left out of screenshots (macOS, Windows, X11 with a compositor). Turn it off with `computer.agentCursor`.
+- Computer use can draw annotations on a window-sized canvas and show them over that window as a click-through layer, without reading the screen or asking for capture or control. While shown (60 s by default, across later calls), new strokes draw on, labels type in and marks fade or glide live. A window retitle, a failed canvas call or releasing control keeps the drawing.
+- Computer use can read one window's private pixels with `win.captureScoped()` or sample a short live frame feed with `win.frames()`, each after you confirm the exact window.
+- `win.axDelta()` reports what changed in a window's accessibility tree since the last read.
+- On macOS, accessibility trees show where links, web areas and file rows lead (`url="…"`), and `win.axDelta()` reports a page navigation as a changed web area.
+- With foreground control, computer use can run a scoped gesture (press, move, hold keys, scroll) on one window after you confirm its exact steps, and look at the window between steps of a hold.
+- `win.paste()` pastes plain text, rendered Markdown or HTML into one field after you confirm the exact content.
+- Computer use can read an already-connected remote viewer window (such as Screen Sharing) after you confirm it, without sending it input.
+- `computer.systemAudio.record()` records machine-wide audio output in real time (quiet stretches stay as silence) after you confirm each recording, and saves it only to a new `.wav` you named.
+- `computer.features()` reports which of these the current platform supports; `tools.approval` keys such as `computer.paste: deny` refuse an operation without asking.
+- `/btw` notes in Tern have Follow up and Steer with this, and right-click copies the whole conversation
+- Typing `@` completes file paths, with ghost text, in ask form answers, `n` notes and other dialog editors, as in the main composer
+- In kitty and Ghostty, inline images are sent as paths of their files in the blob store instead of their data once the terminal confirms it can read them, so resizes and redraws with images stay fast. Not used over SSH or inside tmux, screen or zellij; `PI_NO_KITTY_FILES=1` turns it off
+- In Tern, the interactive Console can be minimized while its program runs; it becomes a line among the turn's background jobs that shows it again with a click, and right-click force-kills it
+- `composer.bar` (Settings › Appearance › Composer › Composer Bar) chooses and orders what Tern's composer bar shows
+- `glob` accepts `!glob` exclusion entries (`src/**/*.ts;!**/*.test.ts`) like `grep`; excluded folders are not walked
+- Extension select options take an `icon` (`file`, `lock`, `eye`, …) drawn before the label in the terminal and in Tern; the large-paste menu shows one per choice
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
 
 ### Added
 

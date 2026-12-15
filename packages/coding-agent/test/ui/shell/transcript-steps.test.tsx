@@ -1,0 +1,126 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import { describe, expect, it } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
+import { presentUsageRow } from "../../../src/modes/controllers/event-blocks";
+import type { Shell, Transcript } from "../../../src/ui/shell";
+import { type NativeNode, nativeShell } from "../../helpers/native-shell";
+
+function usage(shell: Shell) {
+	const summary = signal<string | undefined>(undefined);
+	presentUsageRow(
+		{ shell, present: (draw, options) => shell.transcript.append(draw, options) },
+		{
+			usage: { input: 1200, output: 40, cacheRead: 0, cacheWrite: 0 },
+			items: new Set(["request.input"]),
+			durationMs: 2000,
+			summary,
+		},
+	);
+	return summary;
+}
+
+function tool(transcript: Transcript) {
+	return transcript.append(() => <tool name="read" title="Read" target="src/a.ts" status="done" took={100} />);
+}
+
+function answer(transcript: Transcript) {
+	return transcript.append(() => (
+		<col role="omp.assistant">
+			<md text="The answer." />
+		</col>
+	));
+}
+
+const roles = (nodes: readonly NativeNode[]) => nodes.map(node => node.p.role);
+
+describe("native step groups", () => {
+	it("folds the completed step down to its heading, retaining errors, edit totals and a late caption", async () => {
+		await using ui = await nativeShell(undefined, { features: ["styles"] });
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		transcript.append(() => (
+			<col role="omp.assistant">
+				<section role="omp.thinking" collapsible collapsed />
+			</col>
+		));
+		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+8 −1"]} intent="Adjust retries" />);
+		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+4 −2"]} />);
+		transcript.append(() => <tool name="bash" title="Bash" status="error" exit={1} took={500} />);
+		const caption = usage(ui.shell);
+		const root = () => ui.surface().main[0]!;
+		expect(root().p).toMatchObject({ role: "omp.step", collapsed: false, tone: "error" });
+		expect(ui.children(root()).at(-1)?.p.role).toBe("omp.usage.turn");
+		expect(JSON.stringify(ui.tree(root().id))).toContain("Adjust retries");
+		answer(transcript);
+		caption.set("Updated retries; tests failed");
+		expect(roles(ui.surface().main)).toEqual(["omp.step", "omp.assistant"]);
+		expect(roles(ui.children(root()))).toEqual(["omp.step.head"]);
+		expect(root().p.collapsed).toBe(true);
+		const head = JSON.stringify(ui.tree(root().id)).replaceAll("\u00a0", " ");
+		for (const text of ["Updated retries; tests failed", "exit 1", "Edit ×2", "1 thought", "+12", "−3", "2.5s"])
+			expect(head).toContain(text);
+	});
+
+	it("keeps streaming calls open and honors a manual fold across insertions and nested toggles", async () => {
+		await using ui = await nativeShell(undefined, { features: ["styles"] });
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const running = signal(true);
+		const first = transcript.append(() => (
+			<tool
+				name="bash"
+				title="Bash"
+				status={() => (running() ? "running" : "done")}
+				target="bun test"
+				collapsible
+				collapsed
+			/>
+		));
+		const after = answer(transcript);
+		const step = () => ui.surface().main[0]!;
+		const toggle = (node: NativeNode, collapsed: boolean) =>
+			ui.send({ ev: "toggle", sf: ui.sf, id: node.id, collapsed });
+		expect(step().p.collapsed).toBe(false);
+		toggle(ui.node("tool"), false);
+		running.set(false);
+		expect(step().p.collapsed).toBe(true);
+		toggle(step(), false);
+		expect(step().p.collapsed).toBe(false);
+		transcript.setInsertionPoint(after);
+		tool(transcript);
+		transcript.setInsertionPoint(undefined);
+		expect(ui.children(step()).map(node => node.k)).toEqual(["row", "tool", "tool"]);
+		toggle(step(), true);
+		transcript.remove(after);
+		expect(roles(ui.children(step()))).toEqual(["omp.step.head"]);
+		expect(first.node.disposed).toBe(false);
+		toggle(step(), false);
+		expect(ui.children(step())[1]!.p.target).toBe("bun test");
+	});
+
+	it("separates model replies without usage rows and leaves the terminal, prose and hidden calls alone", async () => {
+		await using ui = await nativeShell(undefined, { features: ["styles"] });
+		const { transcript } = ui.shell;
+		tool(transcript);
+		transcript.append(() => <col role="omp.assistant" />);
+		tool(transcript);
+		answer(transcript);
+		transcript.append(() => <tool name="bash" title="Bash" target="hidden" hidden status="done" />);
+		const before = transcript.nodes();
+		expect(ui.surface().main[0]!.k).toBe("tool");
+		transcript.groupSteps.set(true);
+		expect(roles(ui.surface().main)).toEqual(["omp.step", "omp.step", "omp.assistant", undefined]);
+		expect(JSON.stringify(ui.tree(ui.surface().main[0]!.id))).toContain("Read src/a.ts");
+		expect(transcript.nodes()).toEqual(before);
+		transcript.groupSteps.set(false);
+		expect(ui.surface().main.map(node => node.k)).toEqual(["tool", "col", "tool", "col", "tool"]);
+	});
+
+	it("leaves the original cards on a peer without native styles", async () => {
+		await using ui = await nativeShell();
+		ui.shell.transcript.groupSteps.set(true);
+		tool(ui.shell.transcript);
+		usage(ui.shell);
+		expect(ui.surface().main.map(node => node.k)).toEqual(["tool", "col"]);
+	});
+});

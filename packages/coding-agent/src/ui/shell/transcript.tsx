@@ -43,6 +43,7 @@ import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { NativeSteps, type StepUsage } from "./steps";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 const replayIdentity = Symbol("transcript.replayIdentity");
@@ -56,6 +57,8 @@ interface BlockRepair {
 
 /** A block in the transcript. */
 export interface TranscriptBlock extends ViewEntry {
+	/** A standalone request row, also the end of a native tool step. */
+	readonly usage?: StepUsage;
 	/** Candidate identities for an authoritative focus replay. Presenters validate content separately. */
 	[replayIdentity]?: () => string | readonly string[] | undefined;
 	/** A real user prompt for transcript navigation, not a synthetic message. */
@@ -85,6 +88,8 @@ export function showsAnything(node: UiNode): boolean {
 
 /** Options of {@link Transcript.append}. */
 export interface BlockOptions {
+	/** The request facts and metrics of a standalone usage row. */
+	readonly usage?: StepUsage;
 	readonly prompt?: boolean;
 	/** Pack against compact neighbours (may change over time). */
 	readonly compact?: Accessor<boolean>;
@@ -117,6 +122,8 @@ export interface TranscriptHost {
 	redescribe(node: UiNode): void;
 	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
 	renew(): void;
+	/** Capabilities negotiated with the native peer. */
+	feature?(name: string): boolean;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -175,6 +182,9 @@ export class Transcript {
 		() => this.#wrappers,
 		() => this.#parkedWrappers,
 	);
+	/** Group native tool calls independently of caption generation and terminal packing. */
+	readonly groupSteps = signal(false);
+	#steps: NativeSteps | undefined;
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 
@@ -505,6 +515,7 @@ export class Transcript {
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
+		this.#steps?.clear();
 		if (options?.history) this.#host?.replayHistory();
 	}
 
@@ -522,7 +533,18 @@ export class Transcript {
 	 * reused while its run starts with the same block and settles with its
 	 * last member.
 	 */
-	readonly nativeNodes: Accessor<readonly UiNode[]> = () => this.#nativeRuns.nodes(this.#shown.entries());
+	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
+		const shown = this.#shown.entries();
+		if (this.groupSteps() && this.#host?.feature?.("styles")) {
+			this.#steps ??= new NativeSteps();
+			return this.#nativeRuns.nodes(this.#steps.project(shown));
+		}
+		if (this.#steps) {
+			this.#steps.clear();
+			this.#steps = undefined;
+		}
+		return this.#nativeRuns.nodes(shown);
+	};
 
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
@@ -576,6 +598,7 @@ export class Transcript {
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
+			...(options?.usage ? { usage: options.usage } : {}),
 			native: () => {
 				const nodes = native();
 				if (nodes !== fallen) {

@@ -1086,6 +1086,20 @@ export function usageItems(settings: Settings): ReadonlySet<UsageItem> {
 	return new Set(cfgDisplayUsageEnabled.get(settings) ? cfgDisplayUsageItems.get(settings) : []);
 }
 
+export const cfgDisplayGroupSteps = register({
+	id: "display.groupSteps",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Group Steps",
+		description:
+			"In Tern, group tool calls and thinking into collapsible steps. The latest step stays open, and earlier steps fold. Grouping makes no extra model requests.",
+		condition: "nativeRendering",
+	},
+});
+
 export const cfgDisplayStepSummaries = register({
 	id: "display.stepSummaries",
 	type: "boolean",
