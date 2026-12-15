@@ -351,7 +351,7 @@ test("native Other, saved option notes and their folded previews retain the comp
 	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
 	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
 	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
-	expectNativeImageEditor(ui.node("input").p, "");
+	expectNativeImageEditor(ui.node("editor", "other/input").p, "");
 	expectNativeImageSpans(ui.node("item", "other").p.label);
 
 	const option = ui.node("item", "o0");
