@@ -108,17 +108,17 @@ curl -fsSL https://omp.sh/install | sh -s -- --uninstall
 
 卸载程序只移除安装脚本装过的内容：
 
-- 独立二进制：`~/.local/bin/omp`（设置了 `$PI_INSTALL_DIR` 时为 `$PI_INSTALL_DIR/omp`）
-- Windows：`%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目
-- bun 全局包：会被移除，npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也一并移除
+- 可执行文件：默认在 `~/.local/bin/omp`；如果设置了 `$PI_INSTALL_DIR`，则在 `$PI_INSTALL_DIR/omp`
+- Windows：`%LOCALAPPDATA%\omp\omp.exe`，还有安装时添加到用户 `PATH` 里的那一条
+- bun 全局包：直接删除；用 npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也一并删除
 - Homebrew：不会自动卸载，只打印 `brew uninstall omp`，由你自己执行
 
-omp 的状态包括会话、设置、凭据、缓存，以及 omp 创建的 git worktree，存放在：
+omp 的状态数据（会话、设置、凭据、缓存，还有它创建的 git worktree）放在这些位置：
 
-- `~/.omp`；设置了 `$PI_CONFIG_DIR` 时为 `$HOME/$PI_CONFIG_DIR`
+- 默认是 `~/.omp`；如果设置了 `$PI_CONFIG_DIR`，则是 `$HOME/$PI_CONFIG_DIR`
 - 运行过 `omp config init-xdg` 的，还包括 `$XDG_*_HOME/omp`
 
-卸载时这些状态是否删除，取决于运行方式：
+卸载时删不删这些状态，要看你怎么运行：
 
 | 运行方式 | 状态 |
 | --- | --- |
