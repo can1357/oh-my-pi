@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Improved mobile ergonomics and WCAG AA accessibility across the collab web UI, including keyboard focus trapping and restoration for modal panels, skip navigation, touch-friendly targets, accessible live-region and ARIA landmark semantics, and reduced-motion support ([#20535](https://github.com/can1357/oh-my-pi/pull/20535) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
