@@ -2,7 +2,6 @@
 
 use std::{
 	ffi::c_void,
-	mem::size_of,
 	ptr::{null, null_mut},
 	slice,
 	sync::{
