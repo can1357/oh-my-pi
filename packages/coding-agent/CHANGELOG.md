@@ -78,6 +78,7 @@
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
+- `/live` and dictation no longer freeze omp when macOS holds the microphone (for example behind an unanswered permission prompt); Escape still ends the call and stopping cancels the dictation ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko))
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
 - The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
 - Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
