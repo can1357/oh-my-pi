@@ -67,6 +67,9 @@
 - When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
 - Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
 - `/debug` rows lead with an icon per tool, in the terminal and in Tern, where the menu opens as the same card over the composer as other menus
+- Provider labels use friendly names in model pickers, account screens, and usage reports, falling back to the provider ID for unknown providers
+- The terminal's `/switch` picker shows model display names followed by their providers, searches by name or ID, and shows the highlighted model's exact `provider/id` below the list
+- Searching `/tree` for Spotlight finds entries labeled “Spotlit”
 
 ### Removed
 

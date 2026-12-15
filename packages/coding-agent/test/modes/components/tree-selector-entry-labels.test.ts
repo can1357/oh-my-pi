@@ -81,7 +81,7 @@ describe("tree selector entry labels", () => {
 		const rows = visibleRows("alt+a");
 		for (const label of [
 			"[title: fork cleanup]",
-			"[credential pin: anthropic]",
+			"[credential pin: Anthropic]",
 			"[mode: plan]",
 			"[service tier: claude:priority]",
 			// A cleared tier is a real transition, so it says so rather than "null".
@@ -98,7 +98,7 @@ describe("tree selector entry labels", () => {
 
 	it.each([
 		["fork", "[title: fork cleanup]"],
-		["anthropic", "[credential pin: anthropic]"],
+		["anthropic", "[credential pin: Anthropic]"],
 		["priority", "[service tier: claude:priority]"],
 	])("searches bookkeeping entries by their rendered content (%s)", (query, expected) => {
 		expect(visibleRows("alt+a", query)).toContain(expected);
