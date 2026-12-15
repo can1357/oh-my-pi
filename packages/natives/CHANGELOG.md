@@ -28,6 +28,7 @@
 - macOS background element clicks scroll a clipped element that offers scroll-into-view into view once, re-check it and click the confirmed point; AX messaging timeouts are capped by the call's remaining time.
 - `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
 - Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
+- Stale native addon caches are reclaimed on macOS hosts running many processes, where the in-use probe used to time out and keep them
 
 ## [19.6.0] - 2026-12-12
 
