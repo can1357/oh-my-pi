@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise (`await tab.url()`), since it waits after an action like the other reads; cmux and Tern tabs still return a string ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Added
 
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
@@ -22,6 +26,7 @@
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
 - Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
+- Chromium tab, frame and element reads (`text`, `evaluate`, `screenshot` and the rest) now wait for the preceding action's effects, so `click()` then `text()` reads the result, not the loading state ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Removed
 
