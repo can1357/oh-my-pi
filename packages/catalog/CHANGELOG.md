@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Claude models on GitHub Copilot losing prompt-cache warming, so their cache entries expire while idle instead of refreshing ([#22638](https://github.com/can1357/oh-my-pi/issues/22638)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
