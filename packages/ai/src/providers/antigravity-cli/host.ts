@@ -278,7 +278,14 @@ export class AgyHost implements ProviderSessionState {
 			step.done.reject(error);
 			// Cancel the in-flight turn so agy settles, but keep the process and ledger:
 			// a caller abort says nothing about their health. Unresponsive agy cannot be trusted.
-			if (this.#turn) void this.#cancelTurn().catch(() => this.#fail(error));
+			const cancelling = this.#turn ? this.#cancelTurn() : undefined;
+			// A parked MCP call outlives its step: settle it and its queued siblings with the
+			// cancelled output #stopProcess uses, or agy waits on them forever. A cancelling or
+			// detached call settles from its own drain instead.
+			const cancelled = errorOutput("Tool call cancelled: the host stopped this turn.");
+			if (this.#pending?.state === "parked") this.#releasePending()?.settle(cancelled);
+			this.#dropQueued(cancelled);
+			if (cancelling) void cancelling.catch(() => this.#fail(error));
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		try {

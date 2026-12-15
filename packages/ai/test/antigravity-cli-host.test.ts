@@ -248,6 +248,110 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 	}
 });
 
+it("settles a parked tool call when the delivering step is aborted", async () => {
+	const harness = new Harness();
+	let prompts = 0;
+	let cancelled = false;
+	let callPromise: Promise<McpToolOutput> | undefined;
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string }) => {
+					prompts++;
+					if (prompts === 1) {
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						callPromise = options.onCall("read", { path: "foo" }, params.sessionId);
+						const out = await callPromise;
+						// agy holds one prompt at a time: the steer is accepted (end_turn) once
+						// the parked call settles, cancelled only if cancel() had marked it.
+						if (cancelled && out.isError) return { stopReason: "cancelled" };
+						return { stopReason: "end_turn" };
+					}
+					// The steering prompt waits for the parked call, like the prompt it steers.
+					await callPromise;
+					// A steer superseded by an abort is already the host's #turn and its
+					// cancellation is acknowledged off this response; never report cancelled
+					// for a superseded prompt, which #turnEnded would treat as a dead turn.
+					harness.emitText(options, params.sessionId, "done");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const messages: Message[] = [user("read the file")];
+		const parked = await harness.step(messages, host, [READ_TOOL]);
+		expect(parked.output.stopReason).toBe("toolUse");
+		expect(callPromise).toBeDefined();
+		const conversationId = host.conversationId;
+		expect(harness.transports[0]!.closed).toBe(false);
+
+		// The trailing user message makes the delivering step steer (a second prompt) and
+		// wait for the parked prompt to settle before releasing the tool result: abort
+		// lands in that window, with the call still parked.
+		const delivering: Message[] = [...messages, parked.output, readResult(parked, "A"), user("now also say done")];
+		const controller = new AbortController();
+		const stepping = host.step(
+			harness.model,
+			{ messages: delivering, tools: [READ_TOOL] } as Context,
+			{ signal: controller.signal },
+			harness.writer(),
+		);
+		// Attach the rejection expectation after aborting: `expect().rejects` must not
+		// run while the delivering step is parked on the call, or its lazy matcher
+		// spins the event loop and the abort below is never reached.
+		controller.abort();
+		const settled = await Promise.race([
+			callPromise!,
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("parked tool call did not settle on abort")), 500),
+			),
+		]);
+		expect(settled).toEqual({
+			content: [{ type: "text", text: "Tool call cancelled: the host stopped this turn." }],
+			isError: true,
+		});
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+
+		// The aborted step's partial output is discarded; retrying the delivering
+		// transcript completes on the same transport.
+		const retried = await harness.step(delivering, host, [READ_TOOL]);
+		expect(retried.output.stopReason).toBe("stop");
+		expect(retried.output.content).toEqual([{ type: "text", text: "done" }]);
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
 it("prices a turn's reported usage at the model's list rates", () => {
 	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {
 		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
