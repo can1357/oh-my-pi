@@ -19,7 +19,7 @@
 
 ### Changed
 
-- Built-in `sed` makes fewer allocations for substitutions such as `sed -E 's/[0-9]+/#/g'` on UTF-8 text ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Built-in `sed` makes fewer allocations for substitutions such as `sed -E 's/[0-9]+/#/g'` on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
