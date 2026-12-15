@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { completionsModel, deltaStream, replayToolTurn } from "./helpers/tai8";
+import { capturePayload, completionsModel, deltaStream, replayToolTurn, runStream, userContext } from "./helpers/tai8";
 
 // LiteLLM serving Anthropic with thinking streams `thinking_blocks` (plus a
 // `provider_specific_fields` mirror) and requires them back verbatim on the
@@ -91,5 +91,76 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 	it("leaves plain reasoning_content turns without thinking_blocks", async () => {
 		const { replayed } = await replay([{ role: "assistant", reasoning_content: "plain" }]);
 		expect(replayed.thinking_blocks).toBeUndefined();
+	});
+});
+
+describe("openai-completions LiteLLM Gemini thought signatures", () => {
+	it("replays trailing signatures only on the issuing LiteLLM wire, model and provider", async () => {
+		const spec = { id: "gemini-4-neon", provider: "workbench", baseUrl: "https://example.com/v1" };
+		const model = completionsModel({ ...spec, providerType: "litellm" });
+		const plain = completionsModel(spec);
+		const deltas = [
+			{ role: "assistant", content: "63" },
+			{ provider_specific_fields: { thought_signatures: ["SIG"], unrelated: true } },
+		];
+		const { result } = await runStream(model, userContext(), [deltaStream(deltas)]);
+		const context = { messages: [...userContext().messages, result, ...userContext("next").messages] };
+		const { messages } = await capturePayload(model, context);
+		expect(messages[1]).toEqual({
+			role: "assistant",
+			content: "63",
+			provider_specific_fields: { thought_signatures: ["SIG"] },
+		});
+		for (const target of [plain, { ...model, id: "other" }, liteLLM(model.id)]) {
+			expect((await capturePayload(target, context)).messages[1].provider_specific_fields).toBeUndefined();
+		}
+		const unsigned = await runStream(plain, userContext(), [deltaStream(deltas)]);
+		expect(unsigned.result.content).toEqual([{ type: "text", text: "63" }]);
+	});
+
+	it("keeps server-side call and response signatures off the following text", async () => {
+		const model = liteLLM("gemini-4-neon");
+		const { result } = await runStream(model, userContext(), [
+			deltaStream([
+				{
+					provider_specific_fields: {
+						thought_signatures: ["TOOL_SIG", "RESPONSE_SIG"],
+						server_side_tool_invocations: [
+							{
+								id: "search_1",
+								tool_type: "GOOGLE_SEARCH",
+								args: {},
+								response: {},
+								thought_signature: "TOOL_SIG",
+								response_thought_signature: "RESPONSE_SIG",
+							},
+						],
+					},
+				},
+				{ content: "63" },
+				{ provider_specific_fields: { thought_signatures: ["TEXT_SIG"] } },
+			]),
+		]);
+		expect(result.content).toMatchObject([{ type: "text", textSignature: JSON.stringify(["TEXT_SIG"]) }]);
+		const { messages } = await capturePayload(model, { messages: [...userContext().messages, result] });
+		expect(messages[1].provider_specific_fields).toEqual({ thought_signatures: ["TEXT_SIG"] });
+	});
+
+	it("keeps text and tool signatures on their respective parts", async () => {
+		const { replayed } = await replayToolTurn(
+			liteLLM("gemini-4-neon"),
+			deltaStream(
+				[
+					{ content: "Checking.", provider_specific_fields: { thought_signatures: ["TEXT"] } },
+					{
+						tool_calls: [{ ...toolCallDelta.tool_calls[0], id: "call_1__thought__SIG" }],
+						provider_specific_fields: { thought_signatures: ["SIG"] },
+					},
+				],
+				"tool_calls",
+			),
+		);
+		expect(replayed.tool_calls?.[0].id).toBe("call_1__thought__SIG");
+		expect(replayed.provider_specific_fields).toEqual({ thought_signatures: ["TEXT"] });
 	});
 });

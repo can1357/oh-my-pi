@@ -6,7 +6,14 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	logger,
+	parseJsonStringArray,
+	parseStreamingJson,
+	parseStreamingJsonThrottled,
+} from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -463,6 +470,7 @@ type OpenAICompletionsAssistantMessageParam = ChatCompletionAssistantMessagePara
 		reasoning_details?: unknown[];
 		reasoning_opaque?: string;
 		thinking_blocks?: LiteLLMThinkingBlock[];
+		provider_specific_fields?: { thought_signatures: string[] };
 	};
 
 type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
@@ -1085,7 +1093,7 @@ const streamOpenAICompletionsOnce = (
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
-			let reasoningOpaqueReplay = false;
+			let requestCompat = model.compat;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1101,7 +1109,7 @@ const streamOpenAICompletionsOnce = (
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
-				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				requestCompat = builtParams.compat;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1277,6 +1285,8 @@ const streamOpenAICompletionsOnce = (
 			};
 			let currentBlock: OpenAIStreamBlock | undefined;
 			let messageThoughtSignature: GeminiMessageThoughtSignature | undefined;
+			let liteLLMThoughtSignatures: string[] | undefined;
+			let serverToolSignatures: Set<string> | undefined;
 			let reasoningOpaque: string | undefined;
 			// Content blocks are append-only for the lifetime of the stream, so each
 			// block's index is stable once pushed. Map block → index to keep the
@@ -1449,7 +1459,7 @@ const streamOpenAICompletionsOnce = (
 			// below misses and the snapshot gets re-emitted as a fresh thinking
 			// block after the answer has started.
 			const lastCumulativeReasoning: Partial<Record<ReasoningField, string>> = {};
-			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
+			const reasoningFields: readonly ReasoningField[] = requestCompat.reasoningOpaqueReplay
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
 
@@ -1715,7 +1725,23 @@ const streamOpenAICompletionsOnce = (
 
 				if (choice.delta) {
 					const deltaRecord = choice.delta as Record<string, unknown>;
-					if (reasoningOpaqueReplay) {
+					const fields = deltaRecord.provider_specific_fields;
+					if (requestCompat.liteLLMThoughtSignatureReplay && isRecord(fields)) {
+						if (Array.isArray(fields.thought_signatures)) {
+							for (const sig of fields.thought_signatures) {
+								if (typeof sig === "string" && sig) (liteLLMThoughtSignatures ??= []).push(sig);
+							}
+						}
+						if (Array.isArray(fields.server_side_tool_invocations)) {
+							for (const invocation of fields.server_side_tool_invocations) {
+								if (!isRecord(invocation)) continue;
+								for (const sig of [invocation.thought_signature, invocation.response_thought_signature]) {
+									if (typeof sig === "string" && sig) (serverToolSignatures ??= new Set()).add(sig);
+								}
+							}
+						}
+					}
+					if (requestCompat.reasoningOpaqueReplay) {
 						const opaque = deltaRecord.reasoning_opaque;
 						// Interleaved reasoning can send a new state at each tool call, with
 						// or without its text. Empty values never clear the latest state.
@@ -2060,6 +2086,21 @@ const streamOpenAICompletionsOnce = (
 				output.stopReason === "aborted" ||
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
+			// LiteLLM can send Gemini signatures after the text, without a content delta.
+			// Only the first entry signs string content, so remove both server and client tool signatures.
+			if (!failedTurn && liteLLMThoughtSignatures) {
+				const text = output.content.find(
+					(block): block is TextContent => block.type === "text" && block.text.trim().length > 0,
+				);
+				if (text) {
+					const signatures = liteLLMThoughtSignatures.filter(
+						sig =>
+							!serverToolSignatures?.has(sig) &&
+							!output.content.some(block => block.type === "toolCall" && block.id.endsWith(`__thought__${sig}`)),
+					);
+					if (signatures.length) text.textSignature = JSON.stringify(signatures);
+				}
+			}
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
@@ -2388,7 +2429,7 @@ function buildParams(
 	toolStrictMode: AppliedToolStrictMode;
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
-	reasoningOpaqueReplay: boolean;
+	compat: ResolvedOpenAICompat;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2591,7 +2632,7 @@ function buildParams(
 		toolStrictMode,
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
-		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		compat,
 	};
 }
 
@@ -2954,6 +2995,11 @@ export function convertMessages(
 						return isDemotedThinking(b) && i < nonEmptyTextBlocks.length - 1 ? `${text}\n` : text;
 					})
 					.join("");
+				const signature = nonEmptyTextBlocks[0].textSignature;
+				if (compat.liteLLMThoughtSignatureReplay && signature && isSameModelTurn(msg, model)) {
+					const signatures = parseJsonStringArray(signature);
+					if (signatures?.length) assistantMsg.provider_specific_fields = { thought_signatures: signatures };
+				}
 			}
 
 			// Handle thinking blocks

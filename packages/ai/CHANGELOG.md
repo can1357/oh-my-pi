@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Gemini through LiteLLM Chat Completions now receives the thought signatures from its earlier text replies when you continue with the same model ([#23043](https://github.com/can1357/oh-my-pi/pull/23043) by [@cassfij](https://github.com/cassfij)).
 - Streamed custom tool input no longer shows the trailing `*** End Patch` row in live previews; it is dropped as the final input is
 - An OpenAI Codex tool call whose input keeps repeating the same few lines is cut off after about a thousand lines and retried, instead of streaming until the model's output budget runs out
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
