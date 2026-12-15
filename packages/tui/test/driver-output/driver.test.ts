@@ -557,6 +557,8 @@ describe("createTerminalDriver terminal quirks", () => {
 
 	it("prefers dropQueued() over syncWrites('drop') on a stalled stream, re-emits <restore>, and restarts cleanly", async () => {
 		vi.useFakeTimers();
+		let stalled = true;
+		let stopDriver: (() => Promise<void>) | undefined;
 		try {
 			let delivered = "";
 			let syncDropCalls = 0;
@@ -565,8 +567,8 @@ describe("createTerminalDriver terminal quirks", () => {
 				write: data => {
 					delivered += data;
 				},
-				flush: () => new Promise(() => {}),
-				pending: () => 4096,
+				flush: () => (stalled ? new Promise(() => {}) : Promise.resolve()),
+				pending: () => (stalled ? 4096 : 0),
 				onDrain: () => {},
 				syncWrites: mode => {
 					if (mode === "drop") syncDropCalls++;
@@ -582,6 +584,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			const { driver, input } = await setup({}, sink, {}, (_driver, fakeInput) => {
 				fakeInput.drainInput = async () => {};
 			});
+			stopDriver = () => driver.stop();
 			driver.present({ viewport: ["inline"], cursor: null });
 			const stopping = driver.stop();
 			for (let i = 0; i < 20; i++) {
@@ -600,6 +603,8 @@ describe("createTerminalDriver terminal quirks", () => {
 			expect(delivered).toContain("restarted");
 		} finally {
 			vi.useRealTimers();
+			stalled = false;
+			await stopDriver?.();
 		}
 	});
 });
