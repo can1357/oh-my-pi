@@ -2551,23 +2551,27 @@ export class SessionManager {
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
+				let refused: SessionPersistenceNotice["reason"] | undefined;
 				try {
 					const options = {
 						expectedSize: this.#expectedDiskSize,
 						expectedIdentity: targetPath === guardedPath ? expectedIdentity : undefined,
-						commitGuard: () =>
-							!this.#released &&
-							!this.#relocationOwnershipLost() &&
-							(targetPath !== guardedPath ||
-								(!this.#continuationReason() &&
-									this.#storage.sessionClaimRevalidated?.(this.#sessionId) !== false)),
+						commitGuard: () => {
+							if (this.#released || this.#relocationOwnershipLost()) return false;
+							refused ??= this.#continuationReason();
+							if (!refused && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
+								refused = "lease-lost";
+							}
+							return !refused;
+						},
 					};
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
 					this.#refreshRelocationSourceIdentity(targetPath);
 					break;
 				} catch (err) {
-					const lostReason = err instanceof SessionFileReplacedError ? this.#continuationReason() : undefined;
+					const lostReason =
+						err instanceof SessionFileReplacedError ? (refused ?? this.#continuationReason()) : undefined;
 					let identityRefused = false;
 					if (
 						err instanceof SessionFileReplacedError &&
@@ -2585,6 +2589,7 @@ export class SessionManager {
 						}
 					}
 					if (lostReason || identityRefused) {
+						if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) throw err;
 						targetPath = this.#moveOffSessionFile(lostReason ?? "lease-lost");
 						body = this.#serializeBody();
 						continue;

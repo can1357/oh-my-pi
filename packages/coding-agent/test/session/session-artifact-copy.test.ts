@@ -87,6 +87,39 @@ async function expectPending<T>(operation: Promise<T>) {
 }
 
 describe("continuation artifacts", () => {
+	it.each(["claim", "revalidation"])(
+		"fences a continuation that loses its %s while staging",
+		async loss => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-staging-loss-");
+			const { manager, storage, id } = await openContested(dir);
+			const write = storage.writeLinesSync.bind(storage);
+			let refusedPath = "";
+			let refusedId = "";
+			spyOn(storage, "writeLinesSync").mockImplementationOnce((file, lines, options) => {
+				refusedPath = file;
+				refusedId = manager.getSessionId();
+				if (loss === "claim") storage.contested = refusedId;
+				else spyOn(storage, "sessionClaimRevalidated").mockReturnValueOnce(false);
+				write(file, lines, options);
+			});
+			try {
+				manager.appendMessage({ role: "user", content: "keep this turn", timestamp: 1 });
+				manager.flushSync();
+				expect(refusedId).not.toBe(id);
+				expect(refusedPath).not.toBe("");
+				expect(fs.existsSync(refusedPath)).toBe(false);
+				expect(manager.getSessionFile()).not.toBe(refusedPath);
+				const saved = manager.getSessionFile();
+				if (!saved) throw new Error("Missing journal");
+				expect(fs.readFileSync(saved, "utf8")).toContain("keep this turn");
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");
 		const { manager, id } = await openContested(dir);
