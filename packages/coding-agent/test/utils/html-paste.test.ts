@@ -77,6 +77,12 @@ describe("htmlToPaste", () => {
 
 	it.each([
 		["display:inline-block", "firstsecondlast"],
+		["display:inline flow-root", "firstsecondlast"],
+		["display:grid  inline", "firstsecondlast"],
+		["display:inline;display:block flex", "first\nsecond\nlast"],
+		["display:inline flow !important;display:block", "firstsecondlast"],
+		["display:inline bogus", "first\nsecond\nlast"],
+		["display:inline flow-root bogus", "first\nsecond\nlast"],
 		["display:inline-flex", "firstsecondlast"],
 		["display:inline-grid", "firstsecondlast"],
 		["display:inline-table", "firstsecondlast"],
@@ -87,7 +93,7 @@ describe("htmlToPaste", () => {
 		["display:inline!important;display:block!important", "first\nsecond\nlast"],
 		["display:block;display:inline", "firstsecondlast"],
 		["display:INLINE ! IMPORTANT;display:block", "firstsecondlast"],
-	])("honors display precedence for %s", (style, text) => {
+	])("uses the effective line break for %s", (style, text) => {
 		const html = `<div style="white-space:pre">first<div style="${style}">second</div>last</div>`;
 		expect(htmlToPaste(html)).toEqual([text]);
 	});

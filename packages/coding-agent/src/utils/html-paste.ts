@@ -32,6 +32,7 @@ const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
 const DISPLAY_DECLARATION = /(?:^|;)\s*display\s*:([^;]+)/gi;
 const IMPORTANT = /!\s*important$/i;
+const DISPLAY_INSIDE = /^(?:flow|flow-root|flex|grid|table|ruby)$/;
 const DISPLAY_STARTS_LINE: Readonly<Record<string, boolean>> = {
 	inline: false,
 	"inline-block": false,
@@ -177,10 +178,18 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 	return turndown.turndown(root);
 }
 
-/**
- * Whether a node starts its own line in preformatted text. An explicit `display: inline`
- * keeps it on the current line, as with Ghostty's color runs.
- */
+/** In a two-keyword display value, only the outer type determines line breaks. */
+function displayStartsLine(value: string): boolean | undefined {
+	const single = DISPLAY_STARTS_LINE[value];
+	if (typeof single === "boolean") return single;
+	const [first, second, extra] = value.split(/\s+/, 3);
+	if (!first || !second || extra) return undefined;
+	if (first === "inline" || first === "block") return DISPLAY_INSIDE.test(second) ? first === "block" : undefined;
+	if (second === "inline" || second === "block") return DISPLAY_INSIDE.test(first) ? second === "block" : undefined;
+	return undefined;
+}
+
+/** In preformatted text, the winning recognized display declaration overrides the tag's line behavior. */
 function startsLine(node: TurndownNode): boolean {
 	let block = LINE_ELEMENTS[node.nodeName] === true;
 	const style = node.getAttribute("style");
@@ -192,8 +201,8 @@ function startsLine(node: TurndownNode): boolean {
 		const priority = IMPORTANT.exec(declaration);
 		if (important && !priority) continue;
 		const value = (priority ? declaration.slice(0, priority.index).trimEnd() : declaration).toLowerCase();
-		const display = DISPLAY_STARTS_LINE[value];
-		if (typeof display !== "boolean") continue;
+		const display = displayStartsLine(value);
+		if (display === undefined) continue;
 		block = display;
 		// Later recognized declarations win at equal priority.
 		important = priority !== null;
