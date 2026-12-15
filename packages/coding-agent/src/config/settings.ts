@@ -3437,6 +3437,15 @@ export class Settings {
 		// encourageEdits was retired: the system prompt always forbids python edits.
 		delete raw.encourageEdits;
 
+		// provider.appendOnlyContext was retired: every session now pins a committed
+		// request head and transforms messages prefix-causally.
+		if (isRecord(raw.provider)) {
+			const providerObj = raw.provider as Record<string, unknown>;
+			delete providerObj.appendOnlyContext;
+			if (Object.keys(providerObj).length === 0) delete raw.provider;
+		}
+		delete raw["provider.appendOnlyContext"];
+
 		// Migrate old flat "theme" string to nested theme.dark/theme.light
 		if (typeof raw.theme === "string") {
 			const oldTheme = raw.theme;

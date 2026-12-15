@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- Amazon Bedrock now discovers models and cross-region inference profiles available in your AWS region, including those released after this version, using your Bedrock API key or AWS credentials.
+- Added the `streamFunctionCallArguments` compatibility flag for on-request streaming of tool-call arguments on Gemini 3+ through Vertex AI (except Gemini 3.1 Flash-Lite) and the Gemini Interactions API.
+- Added the `drop-unparsed-tool-calls` compatibility flag. It is enabled for Gemini so replayed conversations omit tool calls whose arguments could not be parsed.
+- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go, enabling `additional_tools` input items.
+
+### Fixed
+
+- Model IDs with omitted version dots, such as Venice’s `openai-gpt-55` and `claude-opus-45`, now resolve to the correct model families and versions, restoring the expected reasoning effort options, image sizing, tokenizer selection, and delegation behavior.
+- Fixed requests to Bedrock Mantle models by using Anthropic Messages for Claude, Responses for Grok, Gemma 4, and OpenAI GPT-5 and GPT-6, and Chat Completions for other models.
+- Bedrock Mantle now shows model names, prices, and context limits, and hides models unavailable to your account. Models with unknown prices are shown as unpriced rather than free.
+- Amazon Bedrock cross-region inference profiles now use consistent region labels in their display names, including US and global profiles.
+- Standardized capitalization of GLM, DeepSeek, and MiniMax model names across providers.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
