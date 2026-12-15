@@ -110,11 +110,32 @@ class GatedAtomicStorage extends FileSessionStorage {
 	}
 }
 
-const PEER_STORAGE_MODULE = new URL("../../src/session/session-storage.ts", import.meta.url).pathname;
-const PEER_CLIENT_MODULE = new URL("../../src/daemon/client.ts", import.meta.url).pathname;
-const PEER_KIND_MODULE = new URL("../../src/session/move-control.ts", import.meta.url).pathname;
-const ORCHESTRATOR_PATHS_MODULE = new URL("../../src/daemon/paths.ts", import.meta.url).pathname;
-const PEER_CLAIM_SCRIPT = `import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [id, file, body, ready] = process.argv.slice(1); const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); const storage = new FileSessionStorage(); storage.writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
+const PEER_STORAGE_MODULE = new URL("../../src/session/session-storage.ts", import.meta.url).href;
+const PEER_CLIENT_MODULE = new URL("../../src/daemon/client.ts", import.meta.url).href;
+const PEER_KIND_MODULE = new URL("../../src/session/move-control.ts", import.meta.url).href;
+const PEER_SCRIPT = `
+import * as fs from "node:fs";
+import { FileSessionStorage } from "${PEER_STORAGE_MODULE}";
+import { daemonClient } from "${PEER_CLIENT_MODULE}";
+import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
+const [pid, id, file, body, ready] = process.argv.slice(1);
+try {
+	if (pid) process.kill(Number(pid), "SIGKILL");
+	const peer = await daemonClient();
+	if (peer.welcome.daemon.pid === Number(pid)) throw new Error("Peer reconnected to the previous daemon");
+	const granted = await peer.call(SESSION_LEASES_KIND, "claim", {
+		profile: getSessionsDir(), key: "session:" + id, session: { id, file }
+	});
+	if (granted !== true) throw new Error("Peer claim refused");
+	new FileSessionStorage().writeTextSync(file, body);
+	fs.writeFileSync(ready, "ready");
+	setInterval(() => {}, 1000);
+} catch (error) {
+	fs.writeFileSync(ready + ".failed", String(error));
+	process.exit(1);
+}
+`;
 
 class PeerClaimStorage extends FileSessionStorage {
 	armed = false;
@@ -172,24 +193,27 @@ async function replaceOpenJournal(daemon: IsolatedDaemon, storage: FileSessionSt
 	return replacement;
 }
 
-const ORCHESTRATOR_SCRIPT = `import * as fs from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (fs.existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); const storage = new FileSessionStorage(); storage.writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
-
 function launchPeer(
 	peer: { daemonPid?: number; peerId: string; peerBody: string; readyPath: string },
 	file: string,
 ): { kill(): void } {
-	const restart = peer.daemonPid !== undefined;
-	const script = restart ? [ORCHESTRATOR_SCRIPT, String(peer.daemonPid)] : [PEER_CLAIM_SCRIPT];
-	const child = Bun.spawn([process.execPath, "-e", ...script, peer.peerId, file, peer.peerBody, peer.readyPath], {
-		stdout: "ignore",
-		stderr: "ignore",
-	});
-	const deadline = performance.now() + (restart ? 20_000 : 10_000);
+	const { daemonPid, peerId, peerBody, readyPath } = peer;
+	const failure = readyPath + ".failed";
+	const child = Bun.spawn(
+		[process.execPath, "-e", PEER_SCRIPT, String(daemonPid ?? ""), peerId, file, peerBody, readyPath],
+		{
+			stdout: "ignore",
+			stderr: "inherit",
+		},
+	);
+	const deadline = performance.now() + (daemonPid ? 20_000 : 10_000);
 	const stamp = new Int32Array(new SharedArrayBuffer(4));
-	while (!fs.existsSync(peer.readyPath)) {
+	while (!fs.existsSync(readyPath)) {
+		if (fs.existsSync(failure)) throw new Error(fs.readFileSync(failure, "utf8"));
+		if (child.exitCode !== null) throw new Error(`Peer exited before taking the lease: ${child.exitCode}`);
 		if (performance.now() > deadline) {
 			child.kill();
-			throw new Error("Peer orchestrator did not become ready");
+			throw new Error("Peer did not become ready");
 		}
 		Atomics.wait(stamp, 0, 0, 5);
 	}
