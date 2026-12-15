@@ -2,10 +2,10 @@
 // the frames the addon streams on stdin. It never takes input, focus or key
 // status, never moves the real pointer and reads no pixels.
 //
-// stdin: records of 8 little-endian floats [op, x, y, opacity, press, r0, r1, r2]
-// in global display points (top-left origin of the primary display). op 1
-// shows the frame, op 2 hides and acknowledges one byte once the panel is off
-// screen. A ripple below 0 is absent. EOF or the parent's exit ends the helper.
+// stdin: 8 floats [op, x, y, opacity, press, r0, r1, r2] in global points,
+// then 3 uint32s [target, owner, anchor], all little endian. A zero owner
+// denotes display input. Op 1 places a new cue, 3 refreshes it, 2 hides and
+// acknowledges once off screen. Negative ripples are absent. EOF exits.
 // stdout: five ready bytes after launch (flags: bit 1 the user asked for
 // reduced motion, bit 2 ScreenCaptureKit display capture; then the panel's
 // window number), then one byte per hide.
@@ -26,11 +26,13 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 @interface CursorView : NSView
 @property(nonatomic) CGFloat press;
 @property(nonatomic) CGFloat r0, r1, r2;
+@property(nonatomic) NSRect clip;
 @end
 @implementation CursorView
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirty {
+	if (!NSIsEmptyRect(self.clip)) NSRectClip(self.clip);
 	NSColor *accent = [NSColor colorWithSRGBRed:0.23 green:0.51 blue:0.96 alpha:1];
 	CGFloat ripples[3] = { self.r0, self.r1, self.r2 };
 	for (int i = 0; i < 3; i++) {
@@ -66,23 +68,137 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 }
 @end
 
-typedef struct { float v[8]; } Record;
+typedef struct { float v[8]; uint32_t target, owner, anchor; } Record;
 
 static CursorPanel *panel;
 static CursorView *view;
 
 static void Exit(void) { _exit(0); }
 
-static void Show(const float *r) {
+static NSWindowCollectionBehavior displayBehavior;
+static CGWindowID lastTarget;
+static uint32_t lastOwner;
+static CGPoint lastPoint, localPoint;
+static BOOL anchored;
+
+static void Position(CGRect sprite) {
 	CGFloat primary = CGDisplayBounds(CGMainDisplayID()).size.height;
-	// Cocoa's y axis grows up from the primary display's lower edge.
-	NSPoint origin = NSMakePoint(round(r[1] - Hotspot), round(primary - (r[2] - Hotspot) - Side));
-	[panel setFrameOrigin:origin];
-	panel.alphaValue = r[3];
-	view.press = r[4];
-	view.r0 = r[5]; view.r1 = r[6]; view.r2 = r[7];
-	view.needsDisplay = YES;
-	if (!panel.visible) [panel orderFrontRegardless]; // never makeKey: no activation
+	NSPoint origin = NSMakePoint(sprite.origin.x, primary - CGRectGetMaxY(sprite));
+	if (!NSEqualPoints(panel.frame.origin, origin)) [panel setFrameOrigin:origin];
+}
+
+// Try once to get below each new neighbour. Two cursors parked on one
+// window must not endlessly trade places to be closest to the target.
+static NSMutableIndexSet *displaced;
+static BOOL ClearToAnchor(CFArrayRef above, CFIndex end, CGRect sprite, BOOL *reorder) {
+	CFRange range = CFRangeMake(0, end);
+	CFIndex i = CFArrayGetFirstIndexOfValue(above, range, (const void *)(uintptr_t)panel.windowNumber);
+	if (i == kCFNotFound) { *reorder = YES; return NO; }
+	if (++i == end) return YES;
+	NSUInteger below = (uintptr_t)CFArrayGetValueAtIndex(above, i);
+	if (![displaced containsIndex:below]) {
+		if (!displaced) displaced = [NSMutableIndexSet indexSet];
+		[displaced addIndex:below];
+		*reorder = YES;
+		return NO;
+	}
+	// An intervening panel is harmless only while it misses the whole sprite.
+	CFMutableArrayRef gap = CFArrayCreateMutable(NULL, end - i, NULL);
+	CFArrayAppendArray(gap, above, CFRangeMake(i, end - i));
+	NSArray *windows = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(gap));
+	CFRelease(gap);
+	if (windows.count != (NSUInteger)(end - i)) return NO;
+	for (NSDictionary *row in windows) {
+		CGRect rect;
+		if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &rect) ||
+			CGRectIntersectsRect(rect, sprite)) return NO;
+	}
+	return YES;
+}
+
+static BOOL Place(Record r, CGRect sprite) {
+	if (!r.target) return NO;
+	NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, r.target));
+	NSDictionary *row = rows.firstObject;
+	CGRect bounds;
+	if (!row || [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != r.target ||
+		[row[(__bridge NSString *)kCGWindowOwnerPID] unsignedIntValue] != r.owner ||
+		![row[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ||
+		![row[(__bridge NSString *)kCGWindowAlpha] doubleValue] ||
+		!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &bounds)) return NO;
+	NSInteger level = [row[(__bridge NSString *)kCGWindowLayer] integerValue];
+	// A drag that moves the window already includes that movement. Follow the
+	// window only when redrawing a point that has come to rest.
+	if (r.v[0] == 3 && anchored && CGPointEqualToPoint(sprite.origin, lastPoint)) {
+		sprite.origin = CGPointMake(bounds.origin.x + localPoint.x, bounds.origin.y + localPoint.y);
+	} else {
+		lastPoint = sprite.origin;
+		localPoint = CGPointMake(lastPoint.x - bounds.origin.x, lastPoint.y - bounds.origin.y);
+		anchored = YES;
+	}
+	if (level >= kCGDockWindowLevel || !CGRectContainsPoint(bounds, CGPointMake(sprite.origin.x + Hotspot, sprite.origin.y + Hotspot))) return NO;
+	CGRect clip = CGRectOffset(CGRectIntersection(bounds, sprite), -sprite.origin.x, -sprite.origin.y);
+	if (!CGRectEqualToRect(view.clip, clip)) { view.clip = clip; view.needsDisplay = YES; }
+
+	CFArrayRef above = CGWindowListCreate(kCGWindowListOptionOnScreenAboveWindow, r.target);
+	if (!above) return NO;
+	CFIndex n = CFArrayGetCount(above);
+	if (r.anchor && r.anchor != r.target) {
+		if (n == 0 || (uintptr_t)CFArrayGetValueAtIndex(above, n - 1) != r.anchor) {
+			CFRelease(above);
+			return NO;
+		}
+		n--;
+	}
+	BOOL reorder = panel.level != level;
+	BOOL placed = ClearToAnchor(above, n, sprite, &reorder);
+	CFRelease(above);
+	if (placed && panel.level == level) {
+		Position(sprite);
+		if (panel.alphaValue != r.v[3]) panel.alphaValue = r.v[3];
+		return YES;
+	}
+	// Never expose a new position until WindowServer confirms its order.
+	panel.alphaValue = 0;
+	if (!r.anchor || !reorder) return YES;
+	Position(sprite);
+	panel.level = level;
+	[panel orderWindow:NSWindowAbove relativeTo:r.anchor];
+	return YES;
+}
+
+static void Show(Record record) {
+	const float *r = record.v;
+	BOOL scoped = record.owner != 0;
+	if (r[0] == 1) [displaced removeAllIndexes];
+	if (lastTarget != record.target || lastOwner != record.owner) {
+		[panel orderOut:nil];
+		panel.collectionBehavior = scoped ? NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary : displayBehavior;
+		lastTarget = record.target;
+		lastOwner = record.owner;
+		anchored = NO;
+	}
+	CGRect sprite = CGRectMake(round(r[1] - Hotspot), round(r[2] - Hotspot), Side, Side);
+	if (scoped) {
+		if (!Place(record, sprite)) {
+			if (panel.visible) { panel.alphaValue = 0; [panel orderOut:nil]; }
+			anchored = NO;
+			return;
+		}
+	} else {
+		Position(sprite);
+		if (!NSIsEmptyRect(view.clip)) { view.clip = NSZeroRect; view.needsDisplay = YES; }
+		if (!panel.visible) {
+			panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
+			[panel orderFrontRegardless];
+		}
+		panel.alphaValue = r[3];
+	}
+	if (view.press != r[4] || view.r0 != r[5] || view.r1 != r[6] || view.r2 != r[7]) {
+		view.press = r[4];
+		view.r0 = r[5]; view.r1 = r[6]; view.r2 = r[7];
+		view.needsDisplay = YES;
+	}
 }
 
 static BOOL Onscreen(CGWindowID number) {
@@ -105,6 +221,7 @@ static void Acknowledge(CGWindowID number, int tries) {
 }
 
 static void Hide(void) {
+	anchored = NO;
 	[panel orderOut:nil];
 	Acknowledge((CGWindowID)panel.windowNumber, 100);
 }
@@ -118,6 +235,7 @@ int main(int argc, char **argv) {
 		if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return 4;
 		panel = [[CursorPanel alloc] initWithContentRect:NSMakeRect(0, 0, Side, Side) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
 		panel.releasedWhenClosed = NO;
+		panel.animationBehavior = NSWindowAnimationBehaviorNone;
 		panel.title = @"Pi agent cursor";
 		panel.opaque = NO; panel.backgroundColor = NSColor.clearColor; panel.hasShadow = NO;
 		panel.ignoresMouseEvents = YES; panel.acceptsMouseMovedEvents = NO; panel.hidesOnDeactivate = NO;
@@ -130,6 +248,7 @@ int main(int argc, char **argv) {
 		NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary
 			| NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary;
 		if (@available(macOS 13.0, *)) behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+		displayBehavior = behavior;
 		panel.collectionBehavior = behavior;
 		// Just below the real pointer, above menus and full-screen apps.
 		panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
@@ -151,19 +270,17 @@ int main(int argc, char **argv) {
 		dispatch_source_set_event_handler(watch, ^{ if (getppid() != parent) Exit(); });
 		dispatch_resume(watch);
 		[NSThread detachNewThreadWithBlock:^{
-			float record[8];
 			for (;;) {
+				Record record;
 				size_t got = 0;
 				while (got < sizeof record) {
-					ssize_t n = read(STDIN_FILENO, (char *)record + got, sizeof record - got);
+					ssize_t n = read(STDIN_FILENO, (char *)&record + got, sizeof record - got);
 					if (n <= 0) Exit();
 					got += (size_t)n;
 				}
-				Record copy;
-				memcpy(copy.v, record, sizeof copy.v);
 				dispatch_async(dispatch_get_main_queue(), ^{
-					if (copy.v[0] == 1) Show(copy.v);
-					else if (copy.v[0] == 2) Hide();
+					if (record.v[0] == 1 || record.v[0] == 3) Show(record);
+					else if (record.v[0] == 2) Hide();
 					else Exit();
 				});
 			}

@@ -1132,10 +1132,17 @@ impl Worker {
 		target: &Target,
 		x: f64,
 		y: f64,
-	) -> CoreResult<(f64, f64, FrameGeometry)> {
+	) -> CoreResult<(f64, f64, FrameGeometry, cursor::Scope)> {
 		let (frame, current) = self.validated_frame(target)?;
 		let (x, y) = frame.map_point(x, y, current.as_ref())?;
-		Ok((x, y, frame))
+		Ok((
+			x,
+			y,
+			frame,
+			current
+				.as_ref()
+				.map_or(cursor::Scope::Display, cursor::Scope::window),
+		))
 	}
 
 	fn minimized_root(&mut self, id: &str) -> CoreResult<Option<ax::WindowRoot>> {
@@ -2275,7 +2282,7 @@ impl Worker {
 				if !keys.is_empty() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
 				let event = PointerEvent::Hold {
 					x,
 					y,
@@ -2283,7 +2290,7 @@ impl Worker {
 					keys: keys.clone(),
 					duration: *duration,
 				};
-				self.cursor.lead((x, y), token);
+				self.cursor.lead((x, y), scope, token);
 				let _pressed = self.cursor.press();
 				let mode = takeover.mode();
 				self.sending = true;
@@ -2388,8 +2395,8 @@ impl Worker {
 				if options.modifiers != backend::Modifiers::default() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.cursor.click(options.count);
 				self.sending = true;
 				options.click(
@@ -2408,8 +2415,8 @@ impl Worker {
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::MoveMouse { target, x, y, takeover, .. } => {
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.sending = true;
 				self.backend()?.pointer(
 					target,
@@ -2429,8 +2436,11 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
+				let scope = current
+					.as_ref()
+					.map_or(cursor::Scope::Display, cursor::Scope::window);
 				if let Some(&first) = mapped.first() {
-					self.cursor.lead(first, token);
+					self.cursor.lead(first, scope, token);
 				}
 				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
@@ -2449,7 +2459,7 @@ impl Worker {
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
 					if let Some(end) = end {
-						self.cursor.track(end);
+						self.cursor.track(end, scope);
 					}
 					return Ok(Response::TextSelection(selection));
 				}
@@ -2466,8 +2476,8 @@ impl Worker {
 				if !dx.is_finite() || !dy.is_finite() {
 					return Err(DesktopError::input_failed("scroll deltas must be finite"));
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.sending = true;
 				self.backend()?.pointer(
 					target,

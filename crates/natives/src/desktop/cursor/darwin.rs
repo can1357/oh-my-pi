@@ -7,12 +7,13 @@ use std::{
 	process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
-use super::{CoreResult, Frame, Surface};
+use super::{CoreResult, Frame, Scope, Surface};
 use crate::desktop::{DesktopError, native_helper::HelperDirectory};
 
 const HELPER: &[u8] = include_bytes!(env!("OMP_AGENT_CURSOR_DARWIN_HELPER"));
 const SHOW: f32 = 1.0;
 const HIDE: f32 = 2.0;
+const REFRESH: f32 = 3.0;
 
 pub(super) const fn available(_: Option<&str>) -> bool {
 	!HELPER.is_empty()
@@ -61,9 +62,10 @@ struct Helper {
 }
 
 impl Helper {
-	fn send(&mut self, record: [f32; 8]) -> CoreResult<()> {
-		let mut bytes = [0u8; 32];
-		for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(record) {
+	fn send(&mut self, record: [f32; 8], placement: [u32; 3]) -> CoreResult<()> {
+		let mut bytes = [0u8; 44];
+		let words = record.map(f32::to_bits).into_iter().chain(placement);
+		for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
 			*chunk = value.to_le_bytes();
 		}
 		self
@@ -95,13 +97,22 @@ impl Helper {
 }
 
 impl Surface for Helper {
-	fn show(&mut self, f: &Frame) -> CoreResult<()> {
+	fn show(&mut self, f: &Frame, scope: Scope, refresh: bool) -> CoreResult<()> {
+		let placement = match scope {
+			Scope::Display => [0; 3],
+			Scope::Window { id, pid } => {
+				let id = u32::try_from(id).unwrap_or_default();
+				[id, pid, super::super::presenter::cursor_anchor(id, pid)]
+			},
+			Scope::Hidden => [0, u32::MAX, 0],
+		};
 		let [r0, r1, r2] = f.ripples.map(|r| r.unwrap_or(-1.0));
-		self.send([SHOW, f.x as f32, f.y as f32, f.opacity, f.press, r0, r1, r2])
+		let op = if refresh { REFRESH } else { SHOW };
+		self.send([op, f.x as f32, f.y as f32, f.opacity, f.press, r0, r1, r2], placement)
 	}
 
 	fn hide(&mut self) -> CoreResult<()> {
-		self.send([HIDE, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0])?;
+		self.send([HIDE, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0], [0; 3])?;
 		self.reply(1000).map(drop)
 	}
 

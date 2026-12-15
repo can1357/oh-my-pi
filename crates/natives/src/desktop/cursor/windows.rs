@@ -174,7 +174,7 @@ impl Overlay {
 }
 
 impl Surface for Overlay {
-	fn show(&mut self, frame: &Frame) -> CoreResult<()> {
+	fn show(&mut self, frame: &Frame, _: super::Scope, _: bool) -> CoreResult<()> {
 		let (x, y) = (frame.x.round() as i32, frame.y.round() as i32);
 		let scale = Self::scale_at(x, y);
 		self.resize(sprite::side(scale))?;
