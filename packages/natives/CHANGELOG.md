@@ -19,7 +19,7 @@
 
 ### Changed
 
-- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
