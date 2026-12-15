@@ -21,6 +21,7 @@ import {
 	parseJsonlLenient,
 	peekFile,
 	prompt,
+	withFileLock,
 } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -1568,7 +1569,7 @@ function normalizeLearnedText(text: string, maxChars: number): string {
 	return boundChars(redactSecrets(neutralizeInjection(text)).trim(), maxChars);
 }
 
-/** Per-path write chains serializing `learned.md` read-modify-write. */
+/** Per-path write chains serializing `learned.md` read-modify-write within this process. */
 const learnedWriteChains = new Map<string, Promise<unknown>>();
 
 /**
@@ -1592,7 +1593,12 @@ export async function saveLearnedLesson(
 	// Serialize the read-modify-write per file: parallel `learn` calls (sibling
 	// subagents, or two shared tool calls in one turn) share the project memory
 	// root, so an unguarded RMW would let the last writer drop the other's lesson.
-	const run = (learnedWriteChains.get(filePath) ?? Promise.resolve()).then(() => appendLearnedLine(filePath, line));
+	// Sessions in other checkouts of the repository write the same file from their
+	// own processes, so the write also holds a lock across processes.
+	const run = (learnedWriteChains.get(filePath) ?? Promise.resolve()).then(async () => {
+		await fs.mkdir(path.dirname(filePath), { recursive: true });
+		await withFileLock(filePath, () => appendLearnedLine(filePath, line));
+	});
 	const guarded = run.catch(() => {});
 	learnedWriteChains.set(filePath, guarded);
 	try {

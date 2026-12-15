@@ -31,7 +31,7 @@ If startup consolidation finishes after the first prompt build, the active sessi
 
 ### Project scope
 
-The local backend keeps one memory per project directory. For a linked git worktree (or a secondary jj workspace) that is the same directory in the repository's primary checkout, so sessions in a worktree read, feed and consolidate the same memory as the main checkout, and `/memory clear` clears it for both. The worktrees of a bare repository share one memory under the bare repository. Worktrees of a submodule or of a checkout made with `git init --separate-git-dir` resolve to that checkout's git directory instead, so they share with each other but not with the checkout. Anywhere else (a plain checkout, a submodule, a folder outside any repository) the project directory is the session's working directory.
+The local backend keeps one memory per project directory. For a linked git worktree that the repository lists, that is the same directory in the repository's primary checkout, so sessions in a worktree read, feed and consolidate the same memory as the main checkout, and `/memory clear` clears it for both. The worktrees of a bare repository share one memory under the bare repository. Worktrees of a submodule or of a checkout made with `git init --separate-git-dir` resolve to that checkout's git directory instead, so they share with each other but not with the checkout. Anywhere else (a plain checkout, a submodule, a jj workspace, a copy of a worktree or one moved without `git worktree move`, a folder outside any repository) the project directory is the session's working directory.
 
 ### Reading memory artifacts
 

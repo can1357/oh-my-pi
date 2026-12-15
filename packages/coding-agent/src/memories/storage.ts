@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, logger } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -43,13 +45,14 @@ const DEFAULT_RETRY_REMAINING = 3;
  * Fold a project cwd into its memory scope key.
  *
  * Memory belongs to the repository, not to one checkout: a linked git worktree
- * (or secondary jj workspace) and every directory inside it map to the same
- * path under the repository's primary checkout, so all checkouts of one
- * repository read, feed and consolidate one memory, the way Hindsight names its
- * project. A bare repository's worktrees map under the bare repository itself.
- * Plain checkouts, submodules, other directories and removed worktrees keep
- * their cwd (a thread recorded while its worktree existed already carries the
- * primary path).
+ * and every directory inside it map to the same path under the repository's
+ * primary checkout, so all checkouts of one repository read, feed and
+ * consolidate one memory, the way Hindsight names its project. A bare
+ * repository's worktrees map under the bare repository itself. Everything else
+ * keeps its cwd: plain checkouts, submodules, jj workspaces, other directories,
+ * removed worktrees, and any directory the repository does not confirm as one
+ * of its worktrees (a thread recorded while its worktree existed already
+ * carries the primary path).
  *
  * On win32 the key is also case-folded.
  *
@@ -70,17 +73,49 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
 	return platform === "win32" ? scope.toLowerCase() : scope;
 }
 
-/** `cwd` re-rooted under its repository's primary checkout, or `undefined` when that is the directory `cwd` already names. */
+/**
+ * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. Discovery
+ * accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms it: it lists the worktree, and
+ * the same folder of the primary checkout is not another repository's (a submodule checked out there). jj workspaces
+ * are not re-rooted: the natives expose nothing that confirms a workspace belongs to its repository.
+ */
 function primaryCheckoutPath(cwd: string): string | undefined {
 	// Discovery throws on "" (a session file without a header cwd) and reads a relative path against the process cwd.
 	if (!path.isAbsolute(cwd)) return undefined;
-	const repo = vcs.repo(cwd);
-	if (!repo) return undefined;
-	// No prefix when cwd was reached through a symlink out of the checkout's own path.
-	const prefix = repo.prefixOf(cwd);
-	if (prefix === null) return undefined;
-	const scope = path.resolve(repo.primaryRoot(), prefix);
-	return scope === path.resolve(cwd) ? undefined : scope;
+	try {
+		const git = vcs.repo(cwd)?.asGit();
+		const linked = git?.linkedWorktree();
+		if (!git || !linked) return undefined;
+		// No prefix when cwd was reached through a symlink out of the checkout's own path.
+		const prefix = git.prefixOf(cwd);
+		if (prefix === null) return undefined;
+		const scope = path.resolve(linked.primaryRoot, prefix);
+		return isListedWorktree(git) && ownsFolder(git, linked.primaryRoot, scope) ? scope : undefined;
+	} catch (error) {
+		// A `.git` pointer that cannot be read (or is not UTF-8) makes discovery throw: the cwd keeps its own scope.
+		logger.debug("Memory scope kept the cwd: its repository could not be confirmed", { cwd, error: String(error) });
+		return undefined;
+	}
+}
+
+/** Whether the repository lists `git`'s checkout: the `gitdir` file of its worktree entry records the checkout's own `.git` file. */
+function isListedWorktree(git: VcsGitRepo): boolean {
+	const { gitDir, gitEntryPath } = git.info();
+	const recorded = fs.readFileSync(path.join(gitDir, "gitdir"), "utf8").replace(/\r?\n$/, "");
+	return sameFile(path.resolve(gitDir, recorded), gitEntryPath);
+}
+
+/** Whether `folder` of the primary checkout belongs to `git`'s repository rather than to one nested in it. */
+function ownsFolder(git: VcsGitRepo, primaryRoot: string, folder: string): boolean {
+	const { commonDir } = git.info();
+	// A bare repository has no work tree to nest anything in.
+	if (path.resolve(primaryRoot) === path.resolve(commonDir)) return true;
+	const owner = vcs.repo(folder)?.asGit();
+	return owner != null && sameFile(owner.info().commonDir, commonDir);
+}
+
+function sameFile(a: string, b: string): boolean {
+	return fs.realpathSync.native(a) === fs.realpathSync.native(b);
 }
 
 /**
@@ -179,6 +214,11 @@ ON CONFLICT(id) DO UPDATE SET
 	cwd = excluded.cwd,
 	source_kind = excluded.source_kind
 `);
+	const stored = db.prepare<{ cwd: string; sourceUpdatedAt: number }, [string]>(`
+SELECT t.cwd AS cwd, o.source_updated_at AS sourceUpdatedAt
+FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
+WHERE t.id = ?
+`);
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
 	const scopes = new Map<string, string>();
 	const tx = db.transaction((rows: MemoryThread[]) => {
@@ -188,7 +228,13 @@ ON CONFLICT(id) DO UPDATE SET
 				scope = normalizeScopeCwd(row.cwd);
 				scopes.set(row.cwd, scope);
 			}
+			const before = stored.get(row.id);
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, scope, row.sourceKind);
+			// An extracted output that moves into another scope (a worktree's rows re-keyed onto the primary checkout)
+			// now belongs to that scope's consolidation, which nothing else marks dirty: the output is not re-extracted.
+			if (before && before.cwd !== scope) {
+				enqueueGlobalWatermark(db, before.sourceUpdatedAt, scope, { forceDirtyWhenNotAdvanced: true });
+			}
 		}
 	});
 	tx(threads);
