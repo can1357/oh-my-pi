@@ -209,7 +209,7 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
-	it.each(["during copy", "after flush"])(
+	it.each(["during copy", "after flush", "after rollback"])(
 		"keeps adopted child spills distinct %s",
 		async timing => {
 			using dir = TempDir.createSync("omp-adopted-spills-");
@@ -219,6 +219,12 @@ describe("continuation artifacts", () => {
 			child.adoptArtifactManager(shared);
 			const previous = shared.dir;
 			const inherited = await shared.save("inherited");
+			if (timing === "after rollback") {
+				const snapshot = manager.captureState();
+				await manager.newSession();
+				manager.getArtifactManager();
+				manager.restoreState(snapshot);
+			}
 			const release = Promise.withResolvers<void>();
 			const started = Promise.withResolvers<void>();
 			const cp = fs.promises.cp.bind(fs.promises);
@@ -233,7 +239,7 @@ describe("continuation artifacts", () => {
 			try {
 				await manager.rewriteEntries();
 				await started.promise;
-				if (timing === "after flush") {
+				if (timing !== "during copy") {
 					release.resolve();
 					await manager.flush();
 				}

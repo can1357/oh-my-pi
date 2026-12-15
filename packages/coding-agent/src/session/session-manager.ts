@@ -1615,6 +1615,7 @@ export class SessionManager {
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerLocalRoot: string | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
+	readonly #artifactSnapshots = new WeakMap<SessionManagerStateSnapshot, ArtifactManager>();
 
 	#suppressBreadcrumb = false;
 	/**
@@ -3528,7 +3529,7 @@ export class SessionManager {
 	}
 
 	captureState(): SessionManagerStateSnapshot {
-		return {
+		const snapshot = {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
 			sessionStorageDirs: this.#sessionStorageDirs,
@@ -3555,6 +3556,8 @@ export class SessionManager {
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
 		};
+		if (this.#artifactManager) this.#artifactSnapshots.set(snapshot, this.#artifactManager);
+		return snapshot;
 	}
 
 	/**
@@ -3607,8 +3610,8 @@ export class SessionManager {
 		this.#titleSource = snapshot.titleSource;
 		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
 		this.#hasTitleSlot = snapshot.hasTitleSlot;
-		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
+		this.#artifactManager = this.#artifactSnapshots.get(snapshot) ?? null;
+		this.#artifactManagerLocalRoot = this.#artifactManager?.dir ?? null;
 		this.#adoptedArtifactManager = null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
