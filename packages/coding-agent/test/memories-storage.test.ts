@@ -13,6 +13,7 @@ import {
 	enqueueGlobalWatermark,
 	markGlobalPhase2Failed,
 	markGlobalPhase2FailedUnowned,
+	normalizeScopeCwd,
 	openMemoryDb,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
@@ -23,7 +24,7 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const GLOBAL_KIND = "memory_consolidate_global";
 const PROJECT_CWD = "/repo";
-const GLOBAL_KEY = `global:${PROJECT_CWD}`;
+const GLOBAL_KEY = `global:${normalizeScopeCwd(PROJECT_CWD)}`;
 
 const NOW = 1_800_000_000;
 const thread = (id: string, updatedAt = NOW - 13 * 3600) => ({
@@ -184,7 +185,7 @@ describe("memories/storage", () => {
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		const rows = db.prepare("SELECT id, cwd FROM threads ORDER BY id").all() as Array<{ id: string; cwd: string }>;
 		closeMemoryDb(db);
-		expect(rows).toEqual([{ id: "rollout-header-id", cwd: PROJECT_CWD }]);
+		expect(rows).toEqual([{ id: "rollout-header-id", cwd: normalizeScopeCwd(PROJECT_CWD) }]);
 	});
 
 	test("clearMemoryData removes thread/output/job state", () =>

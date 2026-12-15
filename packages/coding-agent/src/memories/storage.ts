@@ -55,7 +55,7 @@ const DEFAULT_RETRY_REMAINING = 3;
  * (a thread recorded while its worktree existed already carries the primary
  * path, and {@link upsertThreads} keeps it there once the worktree is gone).
  *
- * On win32 the key is also case-folded.
+ * On win32 the key is also folded: separators to `\` and case to lower.
  *
  * Windows reports the same directory with drifting casing across launches
  * (`C:\Users\me\Documents\proj` vs `...\documents\proj`). The on-disk memory
@@ -68,10 +68,17 @@ const DEFAULT_RETRY_REMAINING = 3;
  * and advances its watermark, permanently stranding the other casing's outputs
  * (#12596). Fold to lower case on win32 so one physical directory maps to one
  * scope key, matching the filesystem's own case-insensitivity.
+ *
+ * Separators drift the same way: a session keeps the cwd it was created with
+ * (an embedding may hand over `C:/repos/app`), while a re-rooted worktree path
+ * comes out of `path.resolve` as `C:\repos\app`, and `encodeProjectPath` maps
+ * both separators to one memory root. Keys that differ only by separator would
+ * split that root across two scopes in the same way, so the key uses the
+ * separator `path.resolve` gives.
  */
 export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = process.platform): string {
 	const scope = primaryCheckoutPath(cwd) ?? cwd;
-	return platform === "win32" ? scope.toLowerCase() : scope;
+	return platform === "win32" ? scope.replaceAll("/", "\\").toLowerCase() : scope;
 }
 
 /**

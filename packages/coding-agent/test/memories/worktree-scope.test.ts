@@ -25,8 +25,8 @@ import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
 
-/** The key `normalizeScopeCwd` gives a path that keeps its own scope: win32 also folds the casing. */
-const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.toLowerCase() : cwd);
+/** The key `normalizeScopeCwd` gives a path that keeps its own scope: win32 also folds the separators and the casing. */
+const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.replaceAll("/", "\\").toLowerCase() : cwd);
 
 /** The git directory of a repository (`<checkout>/.git`, or a bare repository itself), as far as discovery looks. */
 function initRepository(gitDir: string): void {
@@ -163,6 +163,23 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		for (const cwd of [trailing, path.join(main, web), link, submodule, unrelated, worktree]) {
 			expect(scopeOf(cwd)).toBe(keyOf(cwd));
 		}
+	});
+
+	it("gives a Windows cwd one key whichever separators spell it", () => {
+		// A session keeps the cwd it was created with (an embedding may hand over `C:/repos/app`); `encodeProjectPath` maps both
+		// separators to one memory root, so two spellings with two keys would split that root across two scopes.
+		const keys: Array<[string, string]> = [
+			["C:/repos/app/packages/web", "c:\\repos\\app\\packages\\web"],
+			["C:\\repos\\app\\packages\\web", "c:\\repos\\app\\packages\\web"],
+			["C:\\Repos/app\\packages/web", "c:\\repos\\app\\packages\\web"],
+			["C:/repos/app/", "c:\\repos\\app\\"],
+			["C:\\repos\\app\\", "c:\\repos\\app\\"],
+		];
+		for (const [cwd, key] of keys) expect(normalizeScopeCwd(cwd, "win32")).toBe(key);
+		// A worktree folder re-rooted on Windows comes out of `path.resolve` with backslashes: the key its main checkout has when its
+		// session was created with forward slashes.
+		const rerooted = path.win32.resolve("C:/repos/app", web);
+		expect(normalizeScopeCwd("C:/repos/app/packages/web", "win32")).toBe(normalizeScopeCwd(rerooted, "win32"));
 	});
 
 	it("keeps the cwd of a worktree folder reached through a link", () => {

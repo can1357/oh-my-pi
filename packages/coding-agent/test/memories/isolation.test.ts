@@ -7,6 +7,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	listStage1OutputsForGlobal,
+	normalizeScopeCwd,
 	openMemoryDb,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
@@ -47,12 +48,12 @@ it("keeps stage1 outputs and Phase 2 jobs separate per project", () => {
 	withProjects([a, b], db => {
 		for (const cwd of [a, b]) {
 			expect(listStage1OutputsForGlobal(db, 100, cwd).map(output => [output.rawMemory, output.cwd])).toEqual([
-				[`raw ${cwd}`, cwd],
+				[`raw ${cwd}`, normalizeScopeCwd(cwd)],
 			]);
 		}
 		expect(
 			db.query("SELECT job_key FROM jobs WHERE kind = 'memory_consolidate_global' ORDER BY job_key").all(),
-		).toEqual([{ job_key: `global:${a}` }, { job_key: `global:${b}` }]);
+		).toEqual([{ job_key: `global:${normalizeScopeCwd(a)}` }, { job_key: `global:${normalizeScopeCwd(b)}` }]);
 		// Claiming A leaves B claimable; re-claiming A while it runs is skipped.
 		expect([claim(db, a), claim(db, b), claim(db, a, "test-worker-2")]).toEqual([
 			"claimed",
