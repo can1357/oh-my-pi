@@ -370,12 +370,10 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 		// run while the delivering step is parked on the call, or its lazy matcher
 		// spins the event loop and the abort below is never reached.
 		controller.abort();
-		const settled = await Promise.race([
-			callPromise!,
-			new Promise<never>((_, reject) =>
-				setTimeout(() => reject(new Error("parked tool call did not settle on abort")), 500),
-			),
-		]);
+		const timeout = Promise.withResolvers<never>();
+		const timer = setTimeout(() => timeout.reject(new Error("parked tool call did not settle on abort")), 500);
+		const settled = await Promise.race([callPromise!, timeout.promise]);
+		clearTimeout(timer);
 		expect(settled).toEqual({
 			content: [{ type: "text", text: "Tool call cancelled: the host stopped this turn." }],
 			isError: true,
