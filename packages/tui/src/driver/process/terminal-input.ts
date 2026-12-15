@@ -854,9 +854,13 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size: the native console reader's last report, else stdout's, keeping the current dimension where stdout reports none. */
+	/**
+	 * The pty size: the native console reader's last report, keeping the current size until it sends one.
+	 * Without that reader, stdout's size, keeping the current dimension where stdout reports none.
+	 */
 	#ptySize(): { columns: number; rows: number } {
-		if (this.#consoleSize) return this.#consoleSize;
+		// With the native reader, stdout can retain its startup size, so it cannot undo an in-band report.
+		if (this.#stopConsoleReader) return this.#consoleSize ?? this.#size;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {
