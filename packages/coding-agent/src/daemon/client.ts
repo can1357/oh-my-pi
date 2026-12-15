@@ -57,8 +57,11 @@ import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from
 
 export { canonicalProjectDir };
 
-/** Per-attempt dial timeout. */
-const DIAL_TIMEOUT_MS = 250;
+/**
+ * Per-attempt dial timeout. A local dial completes at once or fails at once (ENOENT,
+ * ECONNREFUSED); only a starved host makes it wait, and `probe` mode and `attach` dial once.
+ */
+const DIAL_TIMEOUT_MS = 2_000;
 /** How long a freshly spawned (or re-exec'ing, or exiting) daemon gets to start answering. */
 const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
