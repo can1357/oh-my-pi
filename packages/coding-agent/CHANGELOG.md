@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

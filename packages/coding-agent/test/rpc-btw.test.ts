@@ -23,12 +23,12 @@ describe("RPC /btw", () => {
 		directory = undefined;
 	});
 
-	async function start() {
+	async function start(env: Record<string, string> = {}) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-btw-"));
 		const rpc = new RpcClient({
 			command,
 			cwd: directory,
-			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", ...env },
 		});
 		client = rpc;
 		const deltas: string[] = [];
@@ -128,6 +128,22 @@ describe("RPC /btw", () => {
 			{ question: "and then?", status: "complete", answer: "Answer with 2 context messages." },
 		]);
 		expect(injects.slice(2)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	test("an omitted inject follows the btw.inject setting; an explicit false overrides it", async () => {
+		const { rpc, settled, injects } = await start({ BTW_INJECT_SETTING: "1" });
+		const first = await rpc.btw("what should I tell it?");
+		await settled(first.id);
+		const second = await rpc.btw("and explicitly not?", undefined, false);
+		await settled(second.id);
+		expect(injects).toEqual([undefined, "Fix the build first.", undefined, undefined]);
+	}, 30_000);
+
+	test("an omitted inject asks for no block while btw.inject is off", async () => {
+		const { rpc, settled, injects } = await start();
+		const record = await rpc.btw("what should I tell it?");
+		await settled(record.id);
+		expect(injects).toEqual([undefined, undefined]);
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {

@@ -444,7 +444,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"recordId?": "string",
 			"inject?": doc(
 				"boolean",
-				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
 			),
 		},
 		result: { record: "BtwHistoryRecord" },
