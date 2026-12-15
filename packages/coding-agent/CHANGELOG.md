@@ -75,6 +75,7 @@
 
 ### Fixed
 
+- `omp join --no-local-fallback` exits on a failed join or permanent disconnect instead of opening a local session.
 - Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
 - Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
 - Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held

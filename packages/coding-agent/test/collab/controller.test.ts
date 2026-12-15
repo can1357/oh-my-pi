@@ -329,7 +329,7 @@ describe("interactive collaboration startup", () => {
 		(await hosts()).filter(h => h.instanceId === local.collabController.instanceId);
 
 	/** Run the real CLI entry over the test session; resolves with its rejection (undefined if it resolved). */
-	async function runStartup(join?: string): Promise<unknown> {
+	async function runStartup(join?: string, noLocalFallback = true): Promise<unknown> {
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
@@ -343,7 +343,7 @@ describe("interactive collaboration startup", () => {
 		try {
 			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
 			const parsed = parseArgs(rawArgs);
-			if (join) parsed.join = join;
+			if (join) parsed.join = { link: join, noLocalFallback };
 			return await runRootCommand(parsed, rawArgs, {
 				settings: activeSettings,
 				discoverAuthStorage: async () => authStorage,
@@ -452,37 +452,73 @@ describe("interactive collaboration startup", () => {
 		expect(cfgAdvisorEnabled.get(settings)).toBe(true);
 	});
 
-	it("restores the local session and saved hosting policy after dedicated CLI join activation fails", async () => {
-		const finished = new Error("finished observing failed join");
-		testSession.sessionManager.appendMessage({ role: "user", content: "dedicated local transcript", timestamp: 0 });
-		await testSession.sessionManager.ensureOnDisk();
-		await testSession.sessionManager.flush();
-		const localFile = testSession.sessionManager.getSessionFile();
+	it("keeps the local prompt and hosting policy on a failed CLI join by default", async () => {
+		const reachedInput = new Error("local input reached");
+		const sessionId = testSession.sessionManager.getSessionId();
+		spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
+			mode = this;
+			await this.collabController.idle();
+			expect(this.sessionManager.getSessionId()).toBe(sessionId);
+			expect(await ownHosts(this)).toMatchObject([{ access: "view", sessionId }]);
+			throw reachedInput;
+		});
+		expect(await runStartup("not-a-collab-link", false)).toBe(reachedInput);
+	});
+
+	it("does not open a local prompt when the relay refuses a dedicated CLI join", async () => {
+		const remote = await startRemote();
+		globalThis.WebSocket = class extends FakeWebSocket {
+			constructor(url: string) {
+				super(url);
+				if (this.role === "guest") queueMicrotask(() => this.closeFatal());
+			}
+		} as unknown as typeof WebSocket;
+		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(
+			new Error("unexpected local prompt"),
+		);
+		const failure = await runStartup(remote.link);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("Failed to join collab session: room closed");
+		expect(input).not.toHaveBeenCalled();
+		expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);
+	});
+
+	it("fails a dedicated CLI join without opening or publishing a local session", async () => {
 		const remote = await startRemote();
 		const render = InteractiveMode.prototype.renderInitialMessages;
 		spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function (
 			this: InteractiveMode,
 			options,
 		) {
+			mode = this;
 			if (this.sessionManager.getHeader()?.parentSession === remote.sessionId) {
 				throw new Error("dedicated replica rendering failed");
 			}
 			await render.call(this, options);
 		});
+		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(
+			new Error("unexpected local prompt"),
+		);
+		const failure = await runStartup(remote.link);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("Failed to join collab session: dedicated replica rendering failed");
+		expect(input).not.toHaveBeenCalled();
+		expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);
+	});
+
+	it("ends a dedicated CLI guest on goodbye without switching to a new local session", async () => {
+		const remote = await startRemote();
 		spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
 			mode = this;
-			await this.collabController.idle();
-			expect(this.sessionManager.getSessionFile()).toBe(localFile);
-			expect(this.session.messages).toMatchObject([{ role: "user", content: "dedicated local transcript" }]);
-			expect(await ownHosts(this)).toMatchObject([{ access: "view", generation: 1 }]);
-			await this.session.newSession();
-			await this.collabController.idle();
-			expect(await ownHosts(this)).toMatchObject([
-				{ access: "view", generation: 2, sessionId: this.sessionManager.getSessionId() },
-			]);
-			throw finished;
+			expect(this.sessionManager.getHeader()?.parentSession).toBe(remote.sessionId);
+			await remote.stop("room retired");
+			return Promise.withResolvers<never>().promise;
 		});
-		expect(await runStartup(remote.link)).toBe(finished);
+		const failure = await runStartup(remote.link);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("Collab session ended (room retired)");
+		expect(testSession.sessionManager.getHeader()?.parentSession).toBe(remote.sessionId);
+		expect(await hosts()).toEqual([]);
 	});
 
 	it.each(["hooks", "replay", "cleanup rejection"] as const)(

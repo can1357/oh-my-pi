@@ -45,6 +45,7 @@ import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
+import { CollabGuestLink, CollabJoinError } from "./collab/guest";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
@@ -732,7 +733,7 @@ async function runInteractiveMode(
 	initialMessage?: string,
 	initialImages?: ImageContent[],
 	initialCommandStart?: number,
-	joinLink?: string,
+	join?: Args["join"],
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
 	startupLease?: ComposerLease,
 	startupGoal?: string,
@@ -742,6 +743,7 @@ async function runInteractiveMode(
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
+	const guestEnded = join?.noLocalFallback ? Promise.withResolvers<string>() : undefined;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
 	const { InteractiveMode: InteractiveModeConstructor } = await import("./modes/interactive-mode");
 	let mode: InteractiveMode;
@@ -792,7 +794,7 @@ async function runInteractiveMode(
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !resuming && joinLink === undefined;
+		const offersStartupWorktree = !resuming && join === undefined;
 		const foreignConfigTools = await pendingForeignConfigMigration([
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
@@ -819,7 +821,7 @@ async function runInteractiveMode(
 			mode.init({
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
-				autoStartCollab: joinLink === undefined,
+				autoStartCollab: join === undefined,
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -882,15 +884,29 @@ async function runInteractiveMode(
 			}
 		}
 
-		// `omp join <link>` dispatches like a typed `/join`, keeping collab guards and errors in one place.
-		if (joinLink !== undefined) {
-			const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
-			await executeBuiltinSlashCommand(`/join ${joinLink}`, { ctx: mode });
-			// Join failure returns to the local session; success still needs the controller observing its restoration.
-			mode.collabController.autoStart();
+		if (join) {
+			if (guestEnded) {
+				try {
+					if (mode.collabController.host) throw new Error("Stop hosting first (/collab stop)");
+					await mode.collabController.stop("joining another session");
+					if (mode.collabController.host) throw new Error("Stop hosting first (/collab stop)");
+					await new CollabGuestLink(mode, guestEnded.resolve).join(join.link);
+				} catch (error) {
+					throw new CollabJoinError(`Failed to join collab session: ${errorMessage(error)}`, { cause: error });
+				}
+			} else {
+				// Load the interactive slash-command registry only for the legacy join path.
+				const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
+				await executeBuiltinSlashCommand(`/join ${join.link}`, { ctx: mode });
+				mode.collabController.autoStart();
+			}
 		}
 		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
 		mode.collabController.startupComplete();
+		if (guestEnded) {
+			mode.settleStartupRun();
+			throw new CollabJoinError(await Promise.race([runInputLoop(), guestEnded.promise]));
+		}
 	} catch (error) {
 		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
 		try {
@@ -899,6 +915,12 @@ async function runInteractiveMode(
 			logger.warn("Failed to stop collaboration after startup failure", { error: String(cleanupError) });
 		} finally {
 			mode.stop();
+		}
+		if (guestEnded) {
+			await mode.shell.stop().catch(cleanupError => {
+				logger.warn("Terminal hand-back failed during join cleanup", { error: errorMessage(cleanupError) });
+			});
+			await disposeSessionQuietly(session);
 		}
 		throw error;
 	}
@@ -939,9 +961,12 @@ async function runInteractiveMode(
 		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
+	await runInputLoop();
 
-	while (true) {
-		await submitInteractiveInput(mode, session, await mode.getUserInput());
+	async function runInputLoop(): Promise<never> {
+		while (true) {
+			await submitInteractiveInput(mode, session, await mode.getUserInput());
+		}
 	}
 }
 
