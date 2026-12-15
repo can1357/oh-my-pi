@@ -1095,7 +1095,10 @@ export function transformMessages<TApi extends Api>(
 	// the history. Replaying them would 400 the target provider.
 	messages = sanitizeMalformedToolCalls(messages, model, declaredToolNames);
 
-	// Build a map of original tool call IDs to normalized IDs
+	// Tool-result rewrites are scoped to the most recent assistant occurrence of
+	// each raw id: a later occurrence replaces the entry, and one whose emitted id
+	// is the raw id clears it, so the following result replays verbatim instead of
+	// onto an earlier occurrence's rewritten id.
 	const toolCallIdMap = new Map<string, string>();
 	// Responses-family assistant composite ids (`call_id|item_id`) normalized for
 	// a cross-provider target keyed by their `call_id` component, so a paired
@@ -1534,12 +1537,20 @@ export function transformMessages<TApi extends Api>(
 						}
 					} else if (!isSameModel && normalizeToolCallId) {
 						normalizedId = normalizeToolCallId(toolCall.id, model, assistantMsg);
+					} else if (normalizeToolCallId) {
+						// The normalizer reported identity for this occurrence (or an
+						// Anthropic same-model occurrence preserved its id): clear any
+						// mapping an earlier occurrence of the same raw id left behind
+						// so its result is not rewritten onto that occurrence's id.
+						toolCallIdMap.delete(toolCall.id);
 					}
 
 					if (normalizedId !== undefined) {
 						if (normalizedId !== toolCall.id) {
 							toolCallIdMap.set(toolCall.id, normalizedId);
 							normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
+						} else {
+							toolCallIdMap.delete(toolCall.id);
 						}
 						// Record the Responses call-component → emitted-id mapping
 						// EVEN WHEN the assistant id is plain and normalization is
