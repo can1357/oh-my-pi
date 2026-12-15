@@ -145,6 +145,32 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
+	it.each(["rewrite", "rename"])("protects a journal when broker revalidation refuses the %s", async operation => {
+		using dir = TempDir.createSync("omp-revalidate-owner-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, original, entryId } = await openJournal(manager);
+			const revalidate = storage.sessionClaimRevalidated.bind(storage);
+			storage.sessionClaimRevalidated = current => current !== id && revalidate(current);
+			if (operation === "rename") await manager.setSessionName("local title", "user");
+			else {
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = "local revision";
+				await manager.rewriteEntries();
+			}
+			await manager.flush();
+			expect(await Bun.file(file).text()).toBe(original);
+			const continued = continuationRoot(manager, id);
+			expect(await Bun.file(continued + ".jsonl").text()).toContain(
+				operation === "rename" ? "local title" : "local revision",
+			);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("rechecks the selected continuation during authoritative repair", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-authoritative-continuation-");

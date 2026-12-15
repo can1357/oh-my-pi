@@ -2306,10 +2306,7 @@ export class SessionManager {
 		const guardedCommit = () => {
 			if (commitGuard && !commitGuard()) return false;
 			if (target !== this.#sessionFile) return false;
-			refusal ??= this.#rewriteContinuationReason();
-			if (!refusal && !this.#released && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
-				refusal = "lease-lost";
-			}
+			refusal ??= this.#publicationRefusal();
 			return !refusal;
 		};
 		const options = {
@@ -2374,6 +2371,12 @@ export class SessionManager {
 		)
 			return "replaced";
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
+	}
+
+	#publicationRefusal(): SessionPersistenceNotice["reason"] | undefined {
+		const reason = this.#rewriteContinuationReason();
+		if (reason || this.#released) return reason;
+		if (this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) return "lease-lost";
 	}
 
 	#claimRebound(): boolean {
@@ -2650,10 +2653,7 @@ export class SessionManager {
 						expectedIdentity: targetPath === guardedPath ? expectedIdentity : undefined,
 						commitGuard: () => {
 							if (this.#released || this.#relocationOwnershipLost()) return false;
-							refused ??= this.#rewriteContinuationReason();
-							if (!refused && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
-								refused = "lease-lost";
-							}
+							refused ??= this.#publicationRefusal();
 							return !refused;
 						},
 					};
@@ -2825,7 +2825,7 @@ export class SessionManager {
 					requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
 					commitGuard: () => {
 						if (this.#released || this.#diskEpoch !== epoch) return false;
-						if (this.#rewriteContinuationReason() || this.#relocationOwnershipLost()) {
+						if (this.#publicationRefusal() || this.#relocationOwnershipLost()) {
 							ownershipRefused = true;
 							return false;
 						}
@@ -3222,7 +3222,7 @@ export class SessionManager {
 					let moveRefused = false;
 					const canPublish = () => {
 						if (this.#released || this.#diskEpoch !== epoch) return false;
-						loss ??= this.#rewriteContinuationReason();
+						loss ??= this.#publicationRefusal();
 						moveRefused ||= this.#relocationOwnershipLost();
 						return !loss && !moveRefused;
 					};
