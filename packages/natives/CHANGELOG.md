@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- On Windows, moving the agent cursor over a window no longer dismisses its annotations or prevents new ones from appearing.
+- On Windows, moving the agent cursor over a window no longer dismisses its annotations or prevents new ones from appearing ([#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.7.0] - 2026-12-15
 
