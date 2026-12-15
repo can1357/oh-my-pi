@@ -443,6 +443,7 @@ type ManagedSessionRecord = {
 type ReplayableMessage = {
 	role: string;
 	content?: unknown;
+	display?: boolean;
 	errorMessage?: string;
 	toolCallId?: string;
 	toolName?: string;
@@ -3329,11 +3330,10 @@ export class AcpAgent implements Agent {
 		if (message.role === "assistant") {
 			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
 		}
+		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (
 			message.role === "user" ||
-			message.role === "developer" ||
-			message.role === "custom" ||
-			message.role === "hookMessage"
+			((message.role === "custom" || message.role === "hookMessage") && message.display === true)
 		) {
 			return this.#wrapReplayContent(
 				sessionId,
@@ -3540,7 +3540,7 @@ export class AcpAgent implements Agent {
 
 	#extractReplayContent(content: unknown, errorMessage: string | undefined): PromptRequest["prompt"] {
 		const replay: PromptRequest["prompt"] = [];
-		// User, developer and custom messages may store their body as a plain string.
+		// Stored prompts and extension messages may use a plain string instead of blocks.
 		if (typeof content === "string") {
 			if (content.length > 0) replay.push({ type: "text", text: content });
 		} else if (Array.isArray(content)) {

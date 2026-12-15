@@ -1144,7 +1144,7 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 			calling.mode = "ANY";
 			calling.allowedFunctionNames = [...choice.allowedFunctionNames];
 		}
-		if (model.compat.streamFunctionCallArguments && calling.mode !== "NONE") {
+		if (options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments && calling.mode !== "NONE") {
 			calling.streamFunctionCallArguments = true;
 		}
 		if (calling.mode || calling.streamFunctionCallArguments) config.toolConfig = { functionCallingConfig: calling };
