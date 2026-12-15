@@ -4448,7 +4448,14 @@ export class SessionManager {
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// The predicate runs under the publish lock: a lost lease or a
 				// replaced journal (foreign header) must skip cleanup even when
-				// this descriptor still holds its old publish binding.
+				// this descriptor still holds its old publish binding. The storage
+				// claim check stays live after seal(), when #continuationReason()
+				// returns early for released managers.
+				if (
+					this.#storage.hasSessionClaim?.(this.#sessionId, sessionFile) === false &&
+					this.#storage.isSessionClaimLost?.(this.#sessionId)
+				)
+					return false;
 				if (this.#continuationReason()) return false;
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
@@ -4498,8 +4505,19 @@ export class SessionManager {
 			// An ownership-refused rewrite left revised entries only in memory:
 			// persist them (as a lease-lost continuation) before close succeeds.
 			if (this.#rewriteRequired && this.#sessionFile && this.#storage.existsSync(this.#sessionFile)) {
-				this.#fileIsCurrent = false;
-				this.#rewriteSynchronously();
+				if (this.#released) {
+					// Sealed: the ordinary synchronous rewrite is a no-op, so surface
+					// the loss through the disk-failure latch instead of resolving
+					// close with the revised entries only in memory.
+					this.#noteDiskFailure(
+						new Error(
+							"Session lease lost before the refused rewrite could persist; revised entries were not saved.",
+						),
+					);
+				} else {
+					this.#fileIsCurrent = false;
+					this.#rewriteSynchronously();
+				}
 			}
 			await this.#drainArtifactCopies();
 			await this.#dropIfEmptyAndNoDraft();

@@ -98,6 +98,30 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		});
 	});
 
+	it("keeps a peer journal after seal() when the peer holds the session lease", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using tempDir = TempDir.createSync("pi-session-close-sealed-");
+		const { session, file } = await materialized(tempDir.path());
+		const id = session.getSessionId();
+		const original = fs.readFileSync(file, "utf8");
+		const artifactsDir = file.slice(0, -6);
+		fs.mkdirSync(artifactsDir, { recursive: true });
+		fs.writeFileSync(path.join(artifactsDir, "PLAN.md"), "peer plan");
+		const peer = await daemon.restart();
+		const granted = await peer.call(SESSION_LEASES_KIND, "claim", {
+			profile: getSessionsDir(),
+			key: `session:${id}`,
+			session: { id, file },
+		});
+		expect(granted).toBe(true);
+		new FileSessionStorage().writeTextSync(file, original);
+
+		session.seal();
+		await session.close();
+		expect(fs.existsSync(file)).toBe(true);
+		expect(fs.readFileSync(path.join(artifactsDir, "PLAN.md"), "utf8")).toBe("peer plan");
+	});
+
 	it("keeps the file and sidecar while a draft is still present", async () => {
 		using tempDir = TempDir.createSync("pi-session-close-keep-draft-");
 		const { session, file } = await materialized(tempDir.path(), { keepDraft: "queued" });
