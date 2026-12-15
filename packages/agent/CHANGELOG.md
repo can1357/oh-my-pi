@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.llm.provider` and `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -12,11 +17,6 @@
 
 - Added `WireTools` to manage the tool definitions sent with model requests. Use the `Agent` methods `commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()`, and `adoptWireTools()` to pin, carry forward, preview, restore, and inherit tool definitions, respectively. Compare committed request settings with `wireToolsHash`, `systemPromptHash`, `wireModelKey`, and `sameToolSchemas`.
 - Added `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` to observe model requests as they are handed to the provider, after the before-model-call gate. The loop callback also receives the provider context used to build the request.
-- `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
-- `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
-- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate; the loop callback receives the provider context the request is built from.
-- `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.llm.provider` and `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
-- `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 
 ### Fixed
 

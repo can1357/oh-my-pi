@@ -1215,7 +1215,7 @@ export async function finishChatSpan(
 ): Promise<void> {
 	if (!span) return;
 	applyChatResponseAttributes(span, message, options.modelId);
-	applyUsageAttributes(span, message.usage, telemetry?.judgmentAttributes);
+	applyUsageAttributes(telemetry, span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
 	const cost = applyCostEstimate(telemetry, span, message, options.serviceTier, options.stepNumber, options.modelId);
 	if (telemetry) {
@@ -1299,7 +1299,7 @@ function applyChatResponseAttributes(span: Span, message: AssistantMessage, requ
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
 }
 
-function applyUsageAttributes(span: Span, usage: Usage | undefined, judgmentAttributes = false): void {
+function applyUsageAttributes(telemetry: AgentTelemetry | undefined, span: Span, usage: Usage | undefined): void {
 	if (!usage) return;
 	const cacheReadTokens = usage.cacheRead ?? 0;
 	const cacheCreationTokens = usage.cacheWrite ?? 0;
@@ -1311,7 +1311,7 @@ function applyUsageAttributes(span: Span, usage: Usage | undefined, judgmentAttr
 	span.setAttribute(OmpGenAIAttr.UsageTotalTokens, total);
 	if (usage.cacheRead != null) span.setAttribute(GenAIAttr.UsageCacheReadInputTokens, usage.cacheRead);
 	if (usage.cacheWrite != null) span.setAttribute(GenAIAttr.UsageCacheCreationInputTokens, usage.cacheWrite);
-	if (judgmentAttributes) {
+	if (telemetry?.judgmentAttributes) {
 		span.setAttribute(JudgmentAttr.UsageNonCachedInputTokens, usage.input ?? 0);
 		span.setAttribute(JudgmentAttr.UsageCacheReadInputTokens, cacheReadTokens);
 		span.setAttribute(JudgmentAttr.UsageCacheCreationInputTokens, cacheCreationTokens);
@@ -1699,7 +1699,7 @@ export async function recordManualChatTelemetry(
 	if (options.responseId) span.setAttribute(GenAIAttr.ResponseId, options.responseId);
 	const finishReason = mapStopReason(options.finishReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(span, options.usage, telemetry?.judgmentAttributes);
+	applyUsageAttributes(telemetry, span, options.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.model.baseUrl);
 	if (telemetry) {
 		const applied = applyCostEstimateForUsage(telemetry, span, {
@@ -1803,7 +1803,7 @@ export async function recordJudgmentTelemetry(
 	span.setAttribute(GenAIAttr.ResponseModel, model);
 	const finishReason = mapStopReason(options.stopReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(span, options.usage, telemetry.judgmentAttributes);
+	applyUsageAttributes(telemetry, span, options.usage);
 	const { cost } = options.usage;
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);
