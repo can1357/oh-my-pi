@@ -2,7 +2,8 @@
  * A kept-alive subagent the parent messages again answers while a background bash job it started
  * still runs. Under `task.pendingJobs: handoff` the answer must reach the parent at once with the job
  * handed over, as a first run's result does; waiting for the job left the parent blocked on a
- * "running" agent that had already replied, and the agent's own view stuck on "Working…".
+ * "running" agent that had already replied, and the agent's own view stuck on "Working…". An
+ * isolated agent keeps its job: its workspace is captured and removed once the agent is released.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -57,14 +58,15 @@ describe("IRC wake turn that ends while its bash job runs", () => {
 		tempDir.removeSync();
 	});
 
-	it("reports the answer to the parent at once and hands the running job over", async () => {
+	/** The parent wakes the child, which starts `measure-job` and replies while the job still runs. */
+	async function wakeWithRunningJob(isolated: boolean) {
 		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
 		settings.setModelRole("default", "openai/gpt-test");
 		manager = new AsyncJobManager({});
 		const jobManager = manager;
-		// Never released: the job outlives the turn.
 		const gate = Promise.withResolvers<string>();
 		const measuring = Promise.withResolvers<void>();
+		const paused = Promise.withResolvers<void>();
 
 		const measure: AgentTool = {
 			name: "measure",
@@ -113,11 +115,18 @@ describe("IRC wake turn that ends while its bash job runs", () => {
 			status: "idle",
 		});
 		// No output schema: the turn's final message is its result.
-		attachIrcWakeTurnMonitor(session, { id: CHILD, agent: agentDef, artifactsDir: tempDir.path() });
+		attachIrcWakeTurnMonitor(session, { id: CHILD, agent: agentDef, artifactsDir: tempDir.path(), isolated });
+		session.subscribe(event => {
+			if (event.type === "agent_pause" && event.awaiting) paused.resolve();
+		});
 
 		await session.deliverIrcMessage({ id: "m1", from: PARENT, to: CHILD, body: "go on", ts: Date.now() });
 		await measuring.promise;
-		const wakeJob = manager.getJob(CHILD)!;
+		return { session, wakeJob: manager.getJob(CHILD)!, measureJob: manager.getJob("measure-job")!, gate, paused };
+	}
+
+	it("reports the answer to the parent at once and hands the running job over", async () => {
+		const { session, wakeJob, measureJob } = await wakeWithRunningJob(false);
 		await wakeJob.promise;
 		await session.waitForTurnObservations();
 
@@ -125,10 +134,23 @@ describe("IRC wake turn that ends while its bash job runs", () => {
 		expect(wakeJob.status).toBe("completed");
 		expect(wakeJob.resultText).toContain("I need your decision on the rest.");
 		expect(wakeJob.resultText).toContain("<handed-off-jobs>");
-		const measureJob = manager.getJob("measure-job");
-		expect(measureJob?.status).toBe("running");
-		expect(measureJob?.ownerId).toBe(PARENT);
+		expect(measureJob.status).toBe("running");
+		expect(measureJob.ownerId).toBe(PARENT);
 		// Nothing holds the child's run open any more, so its view stops showing "Working…".
+		expect(session.isRunActive).toBe(false);
+	});
+
+	it("keeps an isolated agent's job with it until the job ends", async () => {
+		const { session, wakeJob, measureJob, gate, paused } = await wakeWithRunningJob(true);
+		await paused.promise;
+		expect(session.isRunActive).toBe(true);
+
+		gate.resolve("measured");
+		await wakeJob.promise;
+		await session.waitForTurnObservations();
+
+		expect(measureJob.ownerId).toBe(CHILD);
+		expect(wakeJob.resultText).not.toContain("<handed-off-jobs>");
 		expect(session.isRunActive).toBe(false);
 	});
 });
