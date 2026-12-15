@@ -1378,7 +1378,7 @@ export async function discoverOpenAIModelsList(
 				reasoning: false,
 				input,
 				supportsTools: false,
-				cost: perTokenPricingCost(task.kind === "embedding" ? item.pricing : undefined),
+				cost: perTokenPricingCost(task.kind === "embedding" || task.kind === "judge" ? item.pricing : undefined),
 				// Embeddings, judges, speech and transcription cap their input by
 				// context; image jobs carry no token window. None produces output tokens.
 				contextWindow: task.kind === "image" ? null : reportedContextWindow,
