@@ -473,7 +473,7 @@ pub(super) fn after_cleanup<T>(result: CoreResult<T>, cleanup: CoreResult<()>) -
 /// window, while typing in their own window is not. Presses posted to the HID
 /// event tap advance these counters, omp's own included; events posted to a
 /// pid do not.
-fn hid_counter(event_type: u32) -> u32 {
+pub(super) fn hid_counter(event_type: u32) -> u32 {
 	// SAFETY: HIDSystemState (1) and these public CGEventType values are
 	// defined by CGEventSource.h / CGEventTypes.h; this is a read-only query.
 	unsafe { CGEventSourceCounterForEventType(1, event_type) }

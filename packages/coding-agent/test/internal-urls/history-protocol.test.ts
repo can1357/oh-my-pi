@@ -17,6 +17,7 @@ import {
 import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -263,6 +264,80 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
 			"kinds user, assistant, thinking, call, result",
 		);
+	});
+
+	it("history://<id> numbers every turn of a compacted session, live or parked", async () => {
+		using tmp = TempDir.createSync("history-compacted-");
+		// The compaction keeps only agent work: the model context holds no user turn.
+		const raw = [
+			{ type: "message", id: "u1", message: userMessage("first ask", 1) },
+			{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first reply" }]) },
+			{ type: "message", id: "u2", message: userMessage("second ask", 3) },
+			{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second reply" }]) },
+			{ type: "compaction", id: "c1", summary: "earlier work", firstKeptEntryId: "a2", tokensBefore: 100 },
+			{ type: "message", id: "a3", message: assistant([{ type: "text", text: "reply after compaction" }]) },
+		];
+		const entries = journalEntries(raw) as unknown as SessionEntry[];
+		AgentRegistry.global().register({
+			id: "Live",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: buildSessionContext(entries).messages,
+				activeToolExecutionUpdates: () => [],
+				buildTranscriptSessionContext: () =>
+					buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			} as unknown as AgentSession,
+			status: "running",
+		});
+		const sessionFile = path.join(tmp.path(), "parked.jsonl");
+		await Bun.write(sessionFile, sessionJsonl("compacted", raw));
+		AgentRegistry.global().register({
+			id: "Parked",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+		});
+
+		for (const id of ["Live", "Parked"]) {
+			const read = async (query: string) =>
+				(await InternalUrlRouter.instance().resolve(`history://${id}?${query}`)).content;
+			const first = await read("turns=1");
+			expect(first).toContain("turn 1 of 2");
+			expect(first).toContain("first ask");
+			expect(first).not.toContain("second ask");
+			const last = await read("turns=-1");
+			expect(last).toContain("turn 2 of 2");
+			expect(last).toContain("second ask");
+			expect(last).toContain("reply after compaction");
+			expect(last).not.toContain("first ask");
+		}
+	});
+
+	it("history://<id> overrides a global detail level with named kinds", async () => {
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([
+				{ type: "thinking", thinking: "private implementation plan" },
+				{ type: "text", text: "read the headers" },
+			]),
+		]);
+		const read = async (query: string) =>
+			(await InternalUrlRouter.instance().resolve(`history://Worker?${query}`)).content;
+
+		const userOnly = await read("detail=omit,user:full");
+		expect(userOnly).toContain("Implement the overlay engine");
+		expect(userOnly).not.toContain("read the headers");
+
+		const withoutUser = await read("detail=user:omit,full");
+		expect(withoutUser).not.toContain("Implement the overlay engine");
+		expect(withoutUser).toContain("read the headers");
+		// A global level still leaves thinking out.
+		expect(withoutUser).not.toContain("private implementation plan");
+
+		await expect(read("detail=brief,full")).rejects.toThrow("history:// detail takes one level");
 	});
 
 	it("history query options don't opt into thinking implicitly", async () => {
@@ -826,6 +901,21 @@ describe("history:// protocol", () => {
 		const values = completions.map(c => c.value);
 		expect(values).toContain("Sub1");
 		expect(values).not.toContain("__advisor");
+	});
+
+	it("does not list, complete or resolve the change journal as an agent", async () => {
+		using tmp = TempDir.createSync("history-protocol-");
+		const artifacts = await diskRoot(tmp, "Sub1");
+		await Bun.write(path.join(artifacts, "changes.jsonl"), '{"type":"change","agent":"Main","tool":"write"}\n');
+
+		const router = InternalUrlRouter.instance();
+		const index = await router.resolve("history://");
+		expect(index.content).toContain("| Sub1 | on disk |");
+		expect(index.content).not.toContain("| changes |");
+		const values = (await new HistoryProtocolHandler().complete()).map(entry => entry.value);
+		expect(values).toContain("Sub1");
+		expect(values).not.toContain("changes");
+		await expect(router.resolve("history://changes")).rejects.toThrow("Unknown agent");
 	});
 
 	it("resolves a nested child transcript one level deeper on disk", async () => {

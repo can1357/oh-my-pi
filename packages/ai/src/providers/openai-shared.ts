@@ -747,12 +747,17 @@ export function isStrictToolsDisabledForScope(
 	);
 }
 
+/** Latch strict tools off for `scope`; returns true when this call flipped the session latch. */
 export function disableStrictToolsForScope(
 	state: OpenAIStrictToolsState | undefined,
 	scope: OpenAIStrictToolsScope | undefined,
-): void {
-	if (!scope) return;
-	state?.strictTools.disabledModelScopes.add(`${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`);
+): boolean {
+	if (!scope || !state) return false;
+	const scopes = state.strictTools.disabledModelScopes;
+	const key = `${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`;
+	if (scopes.has(key)) return false;
+	scopes.add(key);
+	return true;
 }
 
 /**
@@ -2358,6 +2363,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
 	 */
 	dropEncryptedReasoning?: boolean;
+	/** Builds the `additional_tools` item a developer message carrying `additionalTools` stands for. */
+	additionalToolsItem?: (tools: Tool[]) => ResponseInput[number];
 }
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
@@ -2656,6 +2663,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const msg = transformedMessages[position];
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		if (msg.role === "developer" && msg.additionalTools) {
+			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
+			continue;
+		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory

@@ -7,8 +7,8 @@ const highEntropy = "aB9$kL2mN8pQ4rT7vW1xZ3";
 test("finds exact value spans in paste order, without consuming Unicode, quotes, or URL delimiters", () => {
 	const text = `🔒 postgres://u:supersecretpw@db\nexport API_TOKEN="${stripeKey}"`;
 	const expected = [
-		{ value: "supersecretpw", kind: "url-password", suggestedName: "postgres-password" },
-		{ value: stripeKey, kind: "pattern", suggestedName: "stripe-key" },
+		{ value: "supersecretpw", kind: "url-password" },
+		{ value: stripeKey, kind: "pattern" },
 	];
 	expect(detectPastedSecrets(text)).toEqual(
 		expected.map(span => {
@@ -39,9 +39,7 @@ test("keeps PEM armor and body together", () => {
 		"synthetic-pem-body",
 		["-----END ", "PRIVATE KEY", "-----"].join(""),
 	].join("\n");
-	expect(detectPastedSecrets(pem).map(({ value, kind, suggestedName }) => [value, kind, suggestedName])).toEqual([
-		[pem, "pattern", "private-key"],
-	]);
+	expect(detectPastedSecrets(pem).map(({ value, kind }) => [value, kind])).toEqual([[pem, "pattern"]]);
 });
 
 test("ignores arbitrary assignments that do not contain a credential pattern or URL password", () => {
@@ -110,6 +108,7 @@ test.each([
 	"Screenshot_2026-12-03_11-49-51.png",
 	"report-Q4_FINAL_v3.docx",
 	"PrayStation_POEM_6_DOME_1080p.mp4",
+	"nvidia-580xx-dkms-580.196.07-2",
 	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
