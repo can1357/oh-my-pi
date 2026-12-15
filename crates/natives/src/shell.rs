@@ -411,15 +411,16 @@ pub struct ShellRunOptions<'env> {
 	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:       Option<Unknown<'env>>,
-	/// Filesystem for this run only, replacing the session's; the session's
-	/// filesystem applies again to later runs.
+	/// Filesystem for this run and the background jobs it leaves, replacing
+	/// the session's; later runs see the session's filesystem again.
 	pub filesystem:   Option<ShellFilesystem>,
 	/// The application's speech synthesizer, which `say` speaks through when
 	/// it has one configured; absent leaves `say` to the system's.
 	pub speech:       Option<ShellSpeech>,
-	/// Host-provided commands installed for this run only, resolved after
-	/// the shell's builtins, pi's shell tools and in-process utilities, and
-	/// before shell functions, aliases and `PATH`.
+	/// Host-provided commands installed for this run and the background jobs
+	/// it leaves (until the last of them ends), resolved after the shell's
+	/// builtins, pi's shell tools and in-process utilities, and before shell
+	/// functions, aliases and `PATH`.
 	pub commands:     Option<ShellCommands>,
 	/// Receives a copy of every byte crossing the run's pipeline pipes.
 	pub streams:      Option<ClassInstance<'env, PipeStreams>>,

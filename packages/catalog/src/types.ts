@@ -1295,6 +1295,13 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
+	/**
+	 * Whether the model accepts developer-role `additional_tools` input items, which make tools
+	 * callable from their position in the conversation. Lets a request add tools mid-conversation
+	 * while top-level `tools` stays byte-stable. Rule-owned: GPT-5.4 and later; used on official
+	 * endpoints only.
+	 */
+	supportsAdditionalTools: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1491,9 +1498,10 @@ export interface GoogleCompat {
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
 	/**
-	 * Request `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
-	 * Gemini 3+), so a call's arguments stream as `partialArgs` instead of the
-	 * stream going silent until the whole call is generated.
+	 * Accepts `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
+	 * Gemini 3+), so a call's arguments can stream as `partialArgs` instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
 	 */
 	streamFunctionCallArguments?: boolean;
 	/** Stream-watchdog first-event timeout in ms; 0 disables it. */
@@ -1558,9 +1566,10 @@ export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHis
 /** Gemini Interactions API compatibility resolved by the catalog. */
 export interface GoogleInteractionsCompat {
 	/**
-	 * Request `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
-	 * so a call's arguments stream as `arguments_delta` chunks instead of the stream
-	 * going silent until the whole call is generated.
+	 * Accepts `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
+	 * so a call's arguments can stream as `arguments_delta` chunks instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
 	 */
 	streamFunctionCallArguments?: boolean;
 }
