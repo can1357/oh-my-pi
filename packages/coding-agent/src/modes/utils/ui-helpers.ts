@@ -1143,7 +1143,7 @@ export class UiHelpers {
 		// The first dropped message that draws is where the cut goes.
 		for (let i = common; i < shown.length; i++) {
 			const message = shown[i]!;
-			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context);
+			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context, shown);
 		}
 		return true;
 	}
@@ -1164,11 +1164,23 @@ export class UiHelpers {
 	}
 
 	/** Drop the blocks at/after `message`'s, leaving the transcript `context` draws. */
-	#truncateAt(message: AgentMessage, context: SessionContext): boolean {
+	#truncateAt(
+		message: AgentMessage,
+		context: SessionContext,
+		shown: readonly AgentMessage[] = context.messages,
+	): boolean {
 		const ctx = this.ctx;
 		const cut = ctx.transcriptBlocks.get(message);
 		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
 		if (!ctx.shell.transcript.truncate(cut, { replay: false })) return false;
+		// The session tree still owns the old branch's messages, so weak keys alone keep
+		// the disposed tail alive. A fork can also copy the surviving messages.
+		const kept = new WeakMap<AgentMessage, TranscriptBlock>();
+		for (let i = 0; i < context.messages.length && i < shown.length; i++) {
+			const block = ctx.transcriptBlocks.get(shown[i]!);
+			if (block && !block.node.disposed) kept.set(context.messages[i]!, block);
+		}
+		ctx.transcriptBlocks = kept;
 		// Reseed the cache-invalidation baseline from the surviving transcript
 		// (mirrors the replay path's billed-usage rule).
 		let baseline: Usage | undefined;
