@@ -137,6 +137,60 @@ describe("TermBackend animation", () => {
 });
 
 describe("TermBackend main surface", () => {
+	it("redraws the dock without reading retired blocks and replays the surviving prefix after removal", () => {
+		const dock = signal(["idle"]);
+		const tail = signal(["t0"]);
+		const surface = createSurface(() => ({
+			main: [<rows lines={["a"]} />, <rows lines={["b"]} />, <rows lines={tail} />],
+			dock: <rows lines={dock} />,
+		}));
+		const nodes = surface.main();
+		settle(nodes[0]!);
+		settle(nodes[1]!);
+		let reads = 0;
+		const observed = nodes.slice();
+		Object.defineProperty(observed, 0, {
+			get() {
+				reads++;
+				return nodes[0]!;
+			},
+		});
+		const main = signal<readonly UiNode[]>(observed);
+		const driver = new FakeDriver();
+		driver.rows = 3;
+		driver.ack = false;
+		const backend = new TermBackend({
+			surface: { ...surface, main },
+			driver,
+			theme: () => PLAIN_THEME,
+			separator: () => 0,
+		});
+		started.push({ backend, surface });
+		backend.start();
+		expect(driver.history).toEqual([]);
+		driver.ack = true;
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.history).toEqual(["a"]);
+		expect(reads).toBeGreaterThan(0);
+
+		reads = 0;
+		dock.set(["\x1b[32mready\x1b[0m"]);
+		backend.renderNow();
+		expect(reads).toBe(0);
+		expect(driver.frames.at(-1)?.viewport).toEqual(["b", "t0", "\x1b[32mready\x1b[0m"]);
+
+		tail.set(["t0", "t1"]);
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.transcript).toEqual(["a", "b", "t0", "t1", "ready"]);
+
+		main.set(nodes.slice(1));
+		backend.renderNow();
+		expect(driver.frames.at(-1)?.history?.kind).toBe("replay");
+		expect(driver.transcript).toEqual(["b", "t0", "t1", "ready"]);
+	});
+
 	it("moves settled rows into history exactly once, only the rows the live tail cannot fit", () => {
 		const a = signal(lines("a", 4));
 		const b = signal(lines("b", 4));
