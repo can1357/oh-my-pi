@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 static const CGFloat Side = 56, Hotspot = 24;
-static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
+static const CGFloat RippleRadius = 15, RippleFrom = 0.45, RippleWidth = 1.7, RippleOutline = 3.5;
 
 @interface CursorPanel : NSPanel
 @end
@@ -31,38 +31,49 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirty {
-	NSColor *accent = [NSColor colorWithSRGBRed:0.23 green:0.51 blue:0.96 alpha:1];
+	CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+	CGContextSaveGState(context);
+	CGContextTranslateCTM(context, Hotspot, Hotspot);
+	NSColor *accent = [NSColor colorWithSRGBRed:0x66 / 255.0 green:0xdd / 255.0 blue:0xd9 / 255.0 alpha:1];
 	CGFloat ripples[3] = { self.r0, self.r1, self.r2 };
 	for (int i = 0; i < 3; i++) {
 		CGFloat t = ripples[i];
 		if (t < 0) continue;
-		CGFloat radius = RippleFrom + RippleGrowth * t;
-		NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(Hotspot - radius, Hotspot - radius, radius * 2, radius * 2)];
-		ring.lineWidth = RippleWidth * (1 - 0.5 * t);
-		[[accent colorWithAlphaComponent:0.85 * (1 - t)] setStroke];
-		[ring stroke];
+		CGFloat scale = RippleFrom + (1 - RippleFrom) * t;
+		CGFloat radius = RippleRadius * scale;
+		CGRect ring = CGRectMake(-radius, -radius, radius * 2, radius * 2);
+		// Fade both strokes together so the dark edge never bleeds through the cyan.
+		CGContextSaveGState(context);
+		CGContextSetAlpha(context, 1 - t);
+		CGContextBeginTransparencyLayer(context, NULL);
+		CGContextSetLineWidth(context, RippleOutline * scale);
+		CGContextSetRGBStrokeColor(context, 0x11 / 255.0, 0x12 / 255.0, 0x1a / 255.0, 1);
+		CGContextStrokeEllipseInRect(context, ring);
+		CGContextSetLineWidth(context, RippleWidth * scale);
+		[accent setStroke];
+		CGContextStrokeEllipseInRect(context, ring);
+		CGContextEndTransparencyLayer(context);
+		CGContextRestoreGState(context);
 	}
-	static const CGFloat arrow[7][2] = { {0,0}, {0,19.2}, {4.3,15.1}, {7.7,22.8}, {11.0,21.4}, {7.8,13.9}, {13.7,13.9} };
-	CGFloat shrink = 1 - 0.2 * self.press;
+	static const CGPoint arrow[] = { {0,0}, {17,13}, {10,13}, {14.5,22}, {9,22}, {5.5,15}, {0,20} };
+	CGFloat shrink = 1 - 0.13 * self.press;
+	CGContextScaleCTM(context, shrink, shrink);
 	NSBezierPath *path = [NSBezierPath bezierPath];
-	for (int i = 0; i < 7; i++) {
-		NSPoint p = NSMakePoint(Hotspot + arrow[i][0] * shrink, Hotspot + arrow[i][1] * shrink);
-		if (i == 0) [path moveToPoint:p]; else [path lineToPoint:p];
-	}
+	[path moveToPoint:arrow[0]];
+	for (int i = 1; i < 7; i++) [path lineToPoint:arrow[i]];
 	[path closePath];
 	path.lineJoinStyle = NSLineJoinStyleRound;
-	[NSGraphicsContext saveGraphicsState];
-	NSShadow *shadow = [NSShadow new];
-	shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.35];
-	shadow.shadowBlurRadius = 3;
-	shadow.shadowOffset = NSMakeSize(0, -1);
-	[shadow set];
-	path.lineWidth = 3.2; // a 1.6 pt white rim outside the fill
-	[NSColor.whiteColor setStroke];
+	path.lineWidth = 2.6;
+	CGContextSetRGBStrokeColor(context, 0x11 / 255.0, 0x13 / 255.0, 0x1b / 255.0, 1);
 	[path stroke];
-	[NSGraphicsContext restoreGraphicsState];
+	CGContextSetRGBFillColor(context, 0xfc / 255.0, 0xfc / 255.0, 1, 1);
+	[path fill];
+	// Fill the same outline from the flat heel up, without moving the tip.
+	CGFloat heel = 3 + 3 * self.press;
+	NSRectClip(NSMakeRect(6, 22 - heel, 9, heel));
 	[accent setFill];
 	[path fill];
+	CGContextRestoreGState(context);
 }
 @end
 

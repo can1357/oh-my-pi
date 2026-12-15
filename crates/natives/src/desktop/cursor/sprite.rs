@@ -1,6 +1,6 @@
 //! Software rendering of the cursor for overlays that take a bitmap (Windows
-//! layered windows, X11 ARGB windows): an accent arrow with a white rim and
-//! click ripples, antialiased from signed distances.
+//! layered windows, X11 ARGB windows): a white arrow with a cyan heel and
+//! click ripples, matching `CursorView` in `helper.m`.
 
 use super::motion::Frame;
 
@@ -10,14 +10,17 @@ pub(super) const SIDE: f64 = 56.0;
 pub(super) const HOTSPOT: f64 = 24.0;
 /// The arrow outline, tip at the hotspot, in points.
 const ARROW: [(f64, f64); 7] =
-	[(0.0, 0.0), (0.0, 19.2), (4.3, 15.1), (7.7, 22.8), (11.0, 21.4), (7.8, 13.9), (13.7, 13.9)];
-const RIM: f64 = 1.6;
-/// Accent (straight RGB) of the agent's arrow and ripples.
-pub(super) const ACCENT: [f32; 3] = [0.23, 0.51, 0.96];
-const PRESS_SHRINK: f64 = 0.2;
-const RIPPLE_FROM: f64 = 5.0;
-const RIPPLE_GROWTH: f64 = 17.0;
-const RIPPLE_WIDTH: f64 = 2.2;
+	[(0.0, 0.0), (17.0, 13.0), (10.0, 13.0), (14.5, 22.0), (9.0, 22.0), (5.5, 15.0), (0.0, 20.0)];
+const RIM: f64 = 1.3;
+const BODY: [f32; 3] = [252.0 / 255.0, 252.0 / 255.0, 1.0];
+const KEYLINE: [f32; 3] = [17.0 / 255.0, 19.0 / 255.0, 27.0 / 255.0];
+const ACCENT: [f32; 3] = [102.0 / 255.0, 221.0 / 255.0, 217.0 / 255.0];
+const PRESS_SHRINK: f64 = 0.13;
+const RIPPLE_RADIUS: f64 = 15.0;
+const RIPPLE_FROM: f64 = 0.45;
+const RIPPLE_WIDTH: f64 = 1.7;
+const RIPPLE_OUTLINE: f64 = 3.5;
+const RIPPLE_EDGE: [f32; 3] = [17.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0];
 
 /// Overlay side in device pixels at `scale` (pixels per point).
 pub(super) fn side(scale: f64) -> u32 {
@@ -61,27 +64,50 @@ pub(super) fn render(frame: &Frame, scale: f64, out: &mut Vec<u8>) {
 	let pixels = side(scale);
 	out.clear();
 	out.reserve(pixels as usize * pixels as usize * 4);
-	let shrink = PRESS_SHRINK.mul_add(-f64::from(frame.press), 1.0);
+	let press = f64::from(frame.press);
+	let shrink = PRESS_SHRINK.mul_add(-press, 1.0);
+	let heel_top = 3.0f64.mul_add(-press, 19.0) * shrink;
+	let rings = frame.ripples.map(|progress| {
+		progress.map(|t| ((1.0 - RIPPLE_FROM).mul_add(f64::from(t), RIPPLE_FROM), 1.0 - t))
+	});
 	let opacity = frame.opacity.clamp(0.0, 1.0);
 	let half_pixel = 0.5 / scale;
+	let coverage = |outside: f64| ((half_pixel - outside) * scale).clamp(0.0, 1.0) as f32;
+	let margin = RIM.mul_add(shrink, half_pixel);
+	let arrow_x = -margin..=17.0f64.mul_add(shrink, margin);
+	let arrow_y = -margin..=22.0f64.mul_add(shrink, margin);
+	let has_rings = rings.iter().any(Option::is_some);
 	for row in 0..pixels {
 		for column in 0..pixels {
 			let point =
 				((f64::from(column) + 0.5) / scale - HOTSPOT, (f64::from(row) + 0.5) / scale - HOTSPOT);
 			let mut color = [0.0f32; 4];
-			let radius = point.0.hypot(point.1);
-			for progress in frame.ripples.iter().flatten() {
-				let grown = f64::from(*progress);
-				let width = RIPPLE_WIDTH * 0.5f64.mul_add(-grown, 1.0);
-				let off_ring = (radius - RIPPLE_GROWTH.mul_add(grown, RIPPLE_FROM)).abs() - width / 2.0;
-				let coverage = ((half_pixel - off_ring) * scale).clamp(0.0, 1.0) as f32;
-				over(&mut color, ACCENT, coverage * 0.85 * (1.0 - *progress));
+			if has_rings {
+				let radius = point.0.hypot(point.1);
+				for &(size, fade) in rings.iter().flatten() {
+					let distance = RIPPLE_RADIUS.mul_add(-size, radius).abs();
+					let edge = coverage((RIPPLE_OUTLINE / 2.0).mul_add(-size, distance));
+					if edge == 0.0 {
+						continue;
+					}
+					let cyan = coverage((RIPPLE_WIDTH / 2.0).mul_add(-size, distance));
+					// Fade both strokes as one layer.
+					let rgb = std::array::from_fn(|i| {
+						(ACCENT[i] - RIPPLE_EDGE[i]).mul_add(cyan, RIPPLE_EDGE[i])
+					});
+					over(&mut color, rgb, edge * fade);
+				}
 			}
-			let outside = arrow_distance(point, shrink);
-			let rim = ((half_pixel - (outside - RIM)) * scale).clamp(0.0, 1.0) as f32;
-			over(&mut color, [1.0, 1.0, 1.0], rim);
-			let fill = ((half_pixel - outside) * scale).clamp(0.0, 1.0) as f32;
-			over(&mut color, ACCENT, fill);
+			if arrow_x.contains(&point.0) && arrow_y.contains(&point.1) {
+				let outside = arrow_distance(point, shrink);
+				over(&mut color, KEYLINE, coverage(RIM.mul_add(-shrink, outside)));
+				let fill = coverage(outside);
+				over(&mut color, BODY, fill);
+				// Only the heel intersects the outline below this cut.
+				if point.0 >= 6.0 * shrink {
+					over(&mut color, ACCENT, fill * coverage(heel_top - point.1));
+				}
+			}
 			let [red, green, blue, alpha] =
 				color.map(|channel| (channel * opacity).mul_add(255.0, 0.5) as u8);
 			out.extend_from_slice(&[blue, green, red, alpha]);
@@ -106,15 +132,19 @@ mod tests {
 	}
 
 	#[test]
-	fn arrow_is_accent_inside_white_on_the_rim_and_clear_elsewhere() {
+	fn white_arrow_has_a_dark_keyline_and_a_flush_cyan_heel() {
 		let mut out = Vec::new();
 		render(&frame(0.0, [None; 3]), 2.0, &mut out);
 		assert_eq!(out.len(), 112 * 112 * 4);
 		let inside = pixel(&out, 2.0, (3.0, 9.0));
-		assert_eq!(inside[3], 255);
-		assert!(inside[0] > inside[2], "accent is blue: {inside:?}");
+		assert!(inside.iter().all(|&c| c > 245), "white body: {inside:?}");
 		let rim = pixel(&out, 2.0, (-1.0, 9.0));
-		assert!(rim[..3].iter().all(|&c| c > 200) && rim[3] > 200, "white rim: {rim:?}");
+		assert!(rim[..3].iter().all(|&c| c < 40) && rim[3] == 255, "dark keyline: {rim:?}");
+		for x in [9.5, 13.0] {
+			let [b, g, r, a] = pixel(&out, 2.0, (x, 21.5));
+			assert!(b > 200 && g > 200 && r < 130 && a == 255, "cyan to the flat edge at {x}");
+			assert_eq!(pixel(&out, 2.0, (x, 22.5)), rim);
+		}
 		assert_eq!(pixel(&out, 2.0, (-15.0, -15.0)), [0; 4]);
 	}
 
@@ -124,12 +154,16 @@ mod tests {
 		let mut pressed = Vec::new();
 		render(&frame(0.0, [None; 3]), 1.0, &mut rest);
 		render(&frame(1.0, [Some(0.0), None, None]), 1.0, &mut pressed);
-		let tail = (8.5, 20.5);
+		let tail = (10.5, 21.5);
 		assert_eq!(pixel(&rest, 1.0, tail)[3], 255);
 		assert_eq!(pixel(&pressed, 1.0, tail)[3], 0, "tail pulled in while pressed");
-		// A fresh ripple sits at its starting radius left of the tip.
-		assert!(pixel(&pressed, 1.0, (-RIPPLE_FROM, 0.0))[3] > 100);
-		assert_eq!(pixel(&rest, 1.0, (-RIPPLE_FROM, 0.0))[3], 0);
+		let shaft = (9.5, 16.5);
+		assert!(pixel(&rest, 1.0, shaft)[2] > 240);
+		assert!(pixel(&pressed, 1.0, shaft)[2] < 130, "cyan rises up the shaft");
+		assert_eq!(pixel(&rest, 1.0, (0.0, 0.0)), pixel(&pressed, 1.0, (0.0, 0.0)));
+		let ring = (-RIPPLE_RADIUS * RIPPLE_FROM, 0.0);
+		assert!(pixel(&pressed, 1.0, ring)[3] > 100);
+		assert_eq!(pixel(&rest, 1.0, ring)[3], 0);
 	}
 
 	#[test]
