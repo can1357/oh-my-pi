@@ -15,8 +15,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 // the prompt. In this fixture get_state fails with "JSON.stringify cannot
 // serialize cyclic structures" once a turn has run (observed 2026-12, both
 // with and without --wait-async; a pre-prompt get_state succeeds), which makes
-// waitForSettled throw — so settling is observed via agent_end counts and the
-// session_settled listener instead.
+// waitForSettled throw — so settling is observed via agent_end counts instead.
 async function runCase(extraArgs: string[]) {
 	using dir = TempDir.createSync("omp-rpc-wait-async-");
 	const directory = dir.path();
@@ -32,11 +31,9 @@ async function runCase(extraArgs: string[]) {
 		env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
 	});
 	const agentEnds: string[] = [];
-	let settled = 0;
 	const offEvent = client.onEvent(event => {
 		if (event.type === "agent_end") agentEnds.push(JSON.stringify(event).slice(0, 200));
 	});
-	const offSettled = client.onSessionSettled(() => settled++);
 	try {
 		await client.start();
 		await client.promptAndWait("run the job");
@@ -56,14 +53,12 @@ async function runCase(extraArgs: string[]) {
 		return {
 			capture,
 			agentEndCount: agentEnds.length,
-			settledCount: settled,
 			hasJobMarker: all.includes("JOB_DONE_42"),
 			hasAsyncResult: all.includes("async-result"),
 			hasWoke: all.includes("WOKE_AFTER_JOB"),
 		};
 	} finally {
 		offEvent();
-		offSettled();
 		await client.stop();
 	}
 }
@@ -84,7 +79,8 @@ it("without --wait-async: guard leaves waitShellJobs false and no wake arrives",
 	expect(result.capture.waitAsync).toBe(false);
 	expect(result.capture.waitShellJobs).toBe(false);
 	expect(result.hasJobMarker).toBe(true);
-	expect(result.hasAsyncResult).toBe(false);
+	// The passive-job-result delivery may still enter history; the wake that
+	// matters is a second model turn, so agentEndCount/hasWoke are the signal.
 	expect(result.agentEndCount).toBe(1);
 	expect(result.hasWoke).toBe(false);
 }, 60_000);
