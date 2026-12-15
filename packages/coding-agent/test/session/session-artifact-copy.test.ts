@@ -120,6 +120,31 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
+	it("rechecks the selected continuation during authoritative repair", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-authoritative-continuation-");
+		const { manager, storage } = await openContested(dir);
+		const gate = Promise.withResolvers<void>();
+		try {
+			storage.gate = gate.promise;
+			storage.entered = Promise.withResolvers<void>();
+			const repair = manager.recoverPersistenceFromCurrentState();
+			await storage.entered.promise;
+			const refused = manager.getSessionFile();
+			if (!refused) throw new Error("Expected a continuation");
+			storage.contested = manager.getSessionId();
+			gate.resolve();
+			await repair;
+			await manager.close();
+			expect(fs.existsSync(refused)).toBe(false);
+			expect(manager.getSessionFile()).not.toBe(refused);
+			expect(manager.getHeader()?.continuationOf).toBe(storage.contested);
+		} finally {
+			gate.resolve();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");
 		const { manager, id } = await openContested(dir);

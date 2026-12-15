@@ -2255,14 +2255,15 @@ export class SessionManager {
 		const reason = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
 		const target = reason ? this.#moveOffSessionFile(reason) : sessionFile;
 		const body = this.#serializeBody();
-		let ownershipRefused = false;
+		let refusal: SessionPersistenceNotice["reason"] | undefined;
 		const guardedCommit = () => {
 			if (commitGuard && !commitGuard()) return false;
-			if (sessionFile === this.#sessionFile && this.#continuationReason()) {
-				ownershipRefused = true;
-				return false;
+			if (target !== this.#sessionFile) return false;
+			refusal ??= this.#continuationReason();
+			if (!refusal && !this.#released && this.#storage.sessionClaimRevalidated?.(this.#sessionId) === false) {
+				refusal = "lease-lost";
 			}
-			return true;
+			return !refusal;
 		};
 		const options = {
 			expectedSize: this.#expectedDiskSize,
@@ -2273,14 +2274,13 @@ export class SessionManager {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
-			if (ownershipRefused) {
-				// Ownership moved to a peer while this body staged: retry so the
-				// start-of-publish continuation check moves the repair off the
-				// peer-owned journal instead of overwriting it.
-				if (recoveries < MAX_WRITE_CONFLICT_RECOVERIES) {
-					return this.#publishAuthoritativeBody(sessionFile, operationError, commitGuard, recoveries + 1);
+			if (target !== this.#sessionFile || (commitGuard && !commitGuard())) return;
+			if (refusal) {
+				if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) {
+					throw new Error("Session ownership was lost during authoritative repair.");
 				}
-				throw new Error("Session ownership was lost during authoritative repair.");
+				const sibling = this.#moveOffSessionFile(refusal);
+				return this.#publishAuthoritativeBody(sibling, operationError, commitGuard, recoveries + 1);
 			}
 		} catch (error) {
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
