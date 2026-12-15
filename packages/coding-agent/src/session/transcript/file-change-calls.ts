@@ -8,9 +8,7 @@
  */
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
-
-/** Tools whose results list the files they changed. */
-const REPORTERS: Readonly<Record<string, true>> = { bash: true, eval: true };
+import { boundLoadedFileChanges, reportsFileChanges } from "../../tools/file-change-limits";
 
 /** Keep individual diffs visible until one call has this many file previews. */
 const BATCH_MIN_FILES = 10;
@@ -45,7 +43,8 @@ export interface FileChangeCall {
  * edits and writes in order, or one `changes` card for a batch; none for other tools.
  */
 export function fileChangeCalls(toolCallId: string, toolName: string, details: unknown): FileChangeCall[] {
-	if (REPORTERS[toolName] !== true || !isRecord(details) || !Array.isArray(details.changes)) return [];
+	if (!reportsFileChanges(toolName) || !isRecord(details) || !Array.isArray(details.changes)) return [];
+	boundLoadedFileChanges(toolName, details);
 	const changes: { index: number; dispatch: FileChangeDispatch }[] = [];
 	details.changes.forEach((change: unknown, index: number) => {
 		if (!isRecord(change) || (change.tool !== "edit" && change.tool !== "write") || !isRecord(change.args)) return;

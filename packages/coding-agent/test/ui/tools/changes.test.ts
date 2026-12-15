@@ -43,6 +43,21 @@ describe("file change cards", () => {
 		expect(cards[0]!.args.changes).toEqual(changes.map(({ tool, args, inner }) => ({ tool, args, inner })));
 	});
 
+	it("bounds a legacy oversized saved changes list to 32 cards", () => {
+		const details = {
+			changes: Array.from({ length: 100 }, (_, i) => ({
+				tool: "edit",
+				args: { path: outside(`legacy/${i}.rs`) },
+				inner: { diff: "+x\n" },
+			})),
+		};
+		const cards = fileChangeCalls("call", "bash", details);
+		const shown = cards.reduce((sum, card) => sum + (Array.isArray(card.args.changes) ? card.args.changes.length : 1), 0);
+		expect(shown).toBeLessThanOrEqual(32);
+		expect(details.changes).toHaveLength(32);
+		expect(details).toMatchObject({ changesOmitted: 68 });
+	});
+
 	it("names no directory when the files share only the working directory", () => {
 		const cards = fileChangeCalls("call", "bash", {
 			changes: [
