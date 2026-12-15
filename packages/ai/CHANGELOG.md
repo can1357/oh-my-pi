@@ -12,6 +12,7 @@
 ### Fixed
 
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
+- Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 
 ## [19.6.1] - 2026-12-14
 
