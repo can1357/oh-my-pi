@@ -16,6 +16,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Loaded shared skills, rules, prompts, commands, AGENTS.md and SYSTEM.md from `$XDG_CONFIG_HOME/agents` (default `~/.config/agents`) in addition to `~/.agent` & `~/.agents` ([#22770](https://github.com/can1357/oh-my-pi/issues/22770), [#22930](https://github.com/can1357/oh-my-pi/pull/22930) by [@Jorenar](https://github.com/Jorenar))
 
 ### Fixed
 

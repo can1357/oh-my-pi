@@ -1,8 +1,9 @@
 /**
- * Agent Dirs (.agent/.agents) Provider
+ * Agent Dirs (.agent, .agents, $XDG_CONFIG_HOME/agents) Provider
  *
  * Loads skills, rules, prompts, commands, context files, and system prompts
- * from .agent/ and .agents/ directories at both user (~/) and project levels.
+ * from $XDG_CONFIG_HOME/agents, and from .agent/ and .agents/ directories
+ * at both user (~/) and project levels.
  * Project-level discovery walks up from cwd to repoRoot.
  */
 import * as path from "node:path";
@@ -26,7 +27,7 @@ import {
 } from "./helpers";
 
 const PROVIDER_ID = "agents";
-const DISPLAY_NAME = "Agent Dirs (.agent/.agents)";
+const DISPLAY_NAME = "Agent Dirs (.agent, .agents, $XDG_CONFIG_HOME/agents)";
 const PRIORITY = 70;
 const AGENT_DIR_CANDIDATES = [".agent", ".agents"] as const;
 
@@ -121,11 +122,19 @@ function getUserHomeCandidates(ctx: LoadContext): string[] {
 	return homes;
 }
 
-/** User-level paths: ~/.agent[s]/<segments>, plus the Windows host profile under WSL. */
+/**
+ *  User-level paths:
+ *  - $HOME/.agent[s]/<segments>
+ *  - $USERPROFILE/.agent[s]/<segments>  (under WSL)
+ *  - $XDG_CONFIG_HOME/agents/<segments>
+ */
 export function getUserPathCandidates(ctx: LoadContext, ...segments: string[]): string[] {
-	return getUserHomeCandidates(ctx).flatMap(home =>
-		AGENT_DIR_CANDIDATES.map(baseDir => path.join(home, baseDir, ...segments)),
+	const candidates = getUserHomeCandidates(ctx).flatMap(home =>
+		AGENT_DIR_CANDIDATES.map(baseDir => path.join(home, baseDir)),
 	);
+	const xdgConfigHome = ctx.xdgConfigHome ?? path.join(ctx.home, ".config");
+	candidates.push(path.join(xdgConfigHome, "agents"));
+	return candidates.map(base => path.join(base, ...segments));
 }
 
 /**
@@ -172,7 +181,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 registerProvider<Skill>(skillCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load skills from .agent/skills and .agents/skills (project walk-up + user home)",
+	description: "Load skills from $XDG_CONFIG_HOME/agents/skills/, and from .agent/skills/ and .agents/skills/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadSkills,
 });
@@ -197,7 +206,7 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 registerProvider<Rule>(ruleCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load rules from .agent/rules and .agents/rules (project walk-up + user home)",
+	description: "Load rules from $XDG_CONFIG_HOME/agents/rules/, and from .agent/rules/ and .agents/rules/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadRules,
 });
@@ -226,7 +235,7 @@ async function loadPrompts(ctx: LoadContext): Promise<LoadResult<Prompt>> {
 registerProvider<Prompt>(promptCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load prompts from .agent/prompts and .agents/prompts (project walk-up + user home)",
+	description: "Load prompts from $XDG_CONFIG_HOME/agents/prompts/, and from .agent/prompts/ and .agents/prompts/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadPrompts,
 });
@@ -256,7 +265,7 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 registerProvider<SlashCommand>(slashCommandCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load commands from .agent/commands and .agents/commands (project walk-up + user home)",
+	description: "Load commands from $XDG_CONFIG_HOME/agents/commands/, and from .agent/commands/ and .agents/commands/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadSlashCommands,
 });
@@ -283,7 +292,7 @@ async function loadContextFiles(ctx: LoadContext): Promise<LoadResult<ContextFil
 registerProvider<ContextFile>(contextFileCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load AGENTS.md from .agent and .agents (project walk-up + user home)",
+	description: "Load AGENTS.md from $XDG_CONFIG_HOME/agents/, and from .agent/ and .agents/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadContextFiles,
 });
@@ -313,7 +322,7 @@ async function loadSystemPrompt(ctx: LoadContext): Promise<LoadResult<SystemProm
 registerProvider<SystemPrompt>(systemPromptCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load SYSTEM.md and SYSTEM_TEMPLATE.md from .agent and .agents (project walk-up + user home)",
+	description: "Load SYSTEM.md and SYSTEM_TEMPLATE.md from $XDG_CONFIG_HOME/agents/, and from .agent/ and .agents/ (project walk-up + user home)",
 	priority: PRIORITY,
 	load: loadSystemPrompt,
 });
