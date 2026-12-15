@@ -5,6 +5,13 @@
 ### Fixed
 
 - Fixed Antigravity CLI killing the live process and conversation when a replay exceeded the byte limit or a request was aborted; those now reject only the current step and preserve the live conversation for the next turn ([#22791](https://github.com/can1357/oh-my-pi/issues/22791)).
+### Changed
+
+- Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
+
+### Fixed
+
+- A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 
 ## [19.6.1] - 2026-12-14
 
