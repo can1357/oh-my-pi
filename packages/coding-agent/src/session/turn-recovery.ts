@@ -376,10 +376,12 @@ export interface TurnRecoveryHost {
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
-	 * Rebuilds the model-dependent base system prompt after a swap. Retry fallback passes
-	 * `retryFallback`, which rebuilds only for an edit-mode change so the cached prompt survives.
+	 * Makes the new model's request head current after a swap: its kept head while its cache is
+	 * warm (a return from a fallback hop), else a fold for it.
 	 */
-	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
+	reconcileHead(): Promise<void>;
+	/** A forced head-fold event (account failover): held head changes fold at the next request. */
+	forceHeadFold(): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
@@ -2700,7 +2702,6 @@ export class TurnRecovery {
 		// can be re-synced once the swap commits — `edit.modelVariants` and other
 		// model-dependent prompt policy would otherwise stay pinned to the
 		// chain-head model after an auto-fallback (issue #11983).
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Mark routing BEFORE the swap: `setModelWithProviderSessionReset` moves the
 		// model and fans `model_changed` out to subscribers synchronously, and a
 		// listener reading attribution in that window must already see the incoming
@@ -2741,7 +2742,7 @@ export class TurnRecovery {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -2888,6 +2889,7 @@ export class TurnRecovery {
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
+				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
 					cause: failedTurnFallbackCause(failedMessage),
@@ -2900,7 +2902,8 @@ export class TurnRecovery {
 					this.#host.resolveActiveEditMode() === previousEditMode &&
 					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
 					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
+					tools.every((tool, index) => tool === previousTools[index]) &&
+					Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
 				if (
 					applied &&
 					options?.pinFallback === true &&
@@ -3029,7 +3032,6 @@ export class TurnRecovery {
 		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
 		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// A capability degrade is fallback routing too, even though it arms no
 		// chain: the base model must not be reported as the configured primary.
 		this.#markFallbackRouted();
@@ -3039,7 +3041,7 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -3104,7 +3106,6 @@ export class TurnRecovery {
 		const thinkingToApply =
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
@@ -3114,9 +3115,8 @@ export class TurnRecovery {
 		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
 		this.#host.setThinkingLevel(thinkingToApply);
-		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
-		// while on the fallback rendered the fallback's policy, which the primary must not keep.
-		await this.#host.syncAfterModelChange(previousEditMode);
+		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
+		await this.#host.reconcileHead();
 		return true;
 	}
 
@@ -3437,6 +3437,8 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
+		// Another account's prompt cache starts cold: the retry may fold held head changes for free.
+		if (switchedCredential) await this.#host.forceHeadFold();
 		// A thinking-loop failure is not a provider failure: the model looped even
 		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`
 		// (or parking the selector on a cooldown) would swap a healthy planning
