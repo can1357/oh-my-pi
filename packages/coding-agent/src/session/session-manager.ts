@@ -363,6 +363,7 @@ async function publishStagedArtifacts(
 
 interface ArtifactCopyHop {
 	from: string;
+	waitingForChanges?: boolean;
 	staged?: { directory: string; destination: string } | "copying";
 }
 
@@ -2011,9 +2012,11 @@ export class SessionManager {
 		queue.hops.set(to, entry);
 		const source = artifactsDirectoryFor(from);
 		const changes = source && ChangeJournal.pending(source);
+		entry.waitingForChanges = !!changes;
 		const previous = changes ? Promise.all([queue.done, changes]) : queue.done;
 		queue.done = previous.then(async () => {
 			if (queue.hops.get(to) !== entry) return;
+			entry.waitingForChanges = false;
 			try {
 				await stageSessionArtifacts(from, to, () => queue.hops.get(to) === entry, entry);
 			} finally {
@@ -2033,6 +2036,7 @@ export class SessionManager {
 		if (!queue) return;
 		// Removing a published hop cancels its async publisher. A pending hop keeps its successors ordered.
 		for (const [to, entry] of queue.hops) {
+			if (entry.waitingForChanges) return;
 			if (entry.staged && entry.staged !== "copying") {
 				publishStagedArtifactsSync(entry.staged.directory, entry.staged.destination);
 			} else if (!copySessionArtifactsSync(entry.from, to) && entry.staged === "copying") {

@@ -30,7 +30,7 @@ async function bytesUnder(dir: string): Promise<number> {
 }
 
 describe("change journal", () => {
-	it("copies edits queued between successive artifact handoffs", async () => {
+	it.each(["async", "sync"])("copies edits queued between successive artifact handoffs with %s drain", async drain => {
 		const dir = await artifactsDir();
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dir, dir, storage);
@@ -55,6 +55,7 @@ describe("change journal", () => {
 			artifacts.recordChange({ agent: "child", tool: "edit", path: FILE, before: "first", after: "second" });
 			contested = manager.getSessionId();
 			manager.appendCustomEntry("second-hop");
+			if (drain === "sync") manager.flushSync();
 			await Promise.all([journal.flush(), manager.flush()]);
 			const final = manager.getArtifactsDir();
 			if (!final) throw new Error("Missing destination directory");

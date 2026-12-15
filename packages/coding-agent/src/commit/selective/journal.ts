@@ -171,7 +171,7 @@ const journals = new Map<string, ChangeJournal>();
 /** Journal for one artifacts directory, shared by every session writing to it. */
 export class ChangeJournal {
 	readonly dir: string;
-	#queue: Promise<void> = Promise.resolve();
+	#queue?: Promise<void>;
 	#dirReady = false;
 	#storedBlobs = new Set<string>();
 	/**
@@ -196,7 +196,8 @@ export class ChangeJournal {
 	}
 
 	static pending(dir: string): Promise<void> | undefined {
-		return journals.get(dir)?.flush();
+		const journal = journals.get(dir);
+		return journal && journal.#queue;
 	}
 
 	/**
@@ -207,8 +208,8 @@ export class ChangeJournal {
 		if (input.before === input.after) return;
 		const at = Date.now();
 		const history = waitForHistory?.();
-		if (history) this.#queue = Promise.all([this.#queue, history]).then(() => undefined);
 		this.#enqueue(async () => {
+			if (history) await history;
 			const record: ChangeRecord = {
 				type: "change",
 				at,
@@ -241,7 +242,7 @@ export class ChangeJournal {
 
 	/** Resolve once every queued record is on disk. */
 	flush(): Promise<void> {
-		return this.#queue;
+		return this.#queue ?? Promise.resolve();
 	}
 
 	/** Every record, oldest first. Waits for queued appends. */
@@ -298,9 +299,15 @@ export class ChangeJournal {
 	}
 
 	#enqueue(task: () => Promise<void>): void {
-		this.#queue = this.#queue.then(task).catch(error => {
-			logger.warn("Change journal append failed", { dir: this.dir, error: String(error) });
-		});
+		const tail = this.flush()
+			.then(task)
+			.catch(error => {
+				logger.warn("Change journal append failed", { dir: this.dir, error: String(error) });
+			})
+			.finally(() => {
+				if (this.#queue === tail) this.#queue = undefined;
+			});
+		this.#queue = tail;
 	}
 
 	async #append(record: ChangeRecord): Promise<void> {
