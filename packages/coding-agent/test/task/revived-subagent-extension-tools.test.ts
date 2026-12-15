@@ -97,6 +97,28 @@ const namedSessionStartTools: ExtensionFactory = pi => {
 	});
 };
 
+/**
+ * Registers a named (`late_x`) and an unnamed (`demo_x`) tool at `before_agent_start`, the hook
+ * cold revival replays after `initializeExtensions`. The named one must activate on the fresh spawn
+ * and on cold revive; the unnamed one must stay gated on both.
+ */
+const namedBeforeAgentStartTools: ExtensionFactory = pi => {
+	pi.on("before_agent_start", () => {
+		for (const name of ["late_x", "demo_x"]) {
+			pi.registerTool({
+				name,
+				loadMode: "essential",
+				label: name,
+				description: `Tool registered at before_agent_start: ${name}`,
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: `${name} ok` }] };
+				},
+			});
+		}
+	});
+};
+
 interface RecordedRequest {
 	tools: string[];
 	systemPrompt: string;
@@ -302,6 +324,70 @@ it("cold-revives a named session_start tool without widening the unnamed one", a
 		// tools snapshot predates `session_start`), while `demo_x` is not widened in.
 		expect(wake.tools).toContain("late_x");
 		expect(wake.tools).not.toContain("demo_x");
+	} finally {
+		await revived?.dispose();
+		run.close();
+	}
+}, 30_000);
+
+it("cold-revives a named before_agent_start tool without widening the unnamed one", async () => {
+	const run = await spawnAndPark({
+		agentTools: ["read", "late_x"],
+		factory: namedBeforeAgentStartTools,
+		wakeTool: "late_x",
+	});
+	let revived: AgentSession | undefined;
+	try {
+		expect(run.parked.tools).toContain("late_x");
+		expect(run.parked.tools).not.toContain("demo_x");
+
+		revived = await run.coldRevive();
+		const wake = await run.wake(revived);
+
+		expect(wake.tools).toContain("late_x");
+		expect(wake.tools).not.toContain("demo_x");
+	} finally {
+		await revived?.dispose();
+		run.close();
+	}
+}, 30_000);
+
+it("keeps a named before_agent_start tool callable after cold revival", async () => {
+	const run = await spawnAndPark({
+		agentTools: ["read", "late_x"],
+		factory: namedBeforeAgentStartTools,
+		wakeTool: "late_x",
+	});
+	let revived: AgentSession | undefined;
+	try {
+		revived = await run.coldRevive();
+		const wake = await run.wake(revived);
+		expect(wake.tools).toContain("late_x");
+		const result = revived.agent.state.messages.findLast(
+			message => message.role === "toolResult" && message.toolName === "late_x",
+		);
+		if (result?.role !== "toolResult") throw new Error("expected a late_x tool result after cold revival");
+		const [first] = result.content;
+		expect(first?.type === "text" ? first.text : undefined).toBe("late_x ok");
+	} finally {
+		await revived?.dispose();
+		run.close();
+	}
+}, 30_000);
+
+it("activates a named before_agent_start tool at cold revival, before any wake turn", async () => {
+	const run = await spawnAndPark({
+		agentTools: ["read", "late_x"],
+		factory: namedBeforeAgentStartTools,
+		wakeTool: "late_x",
+	});
+	let revived: AgentSession | undefined;
+	try {
+		revived = await run.coldRevive();
+		// The revived session's first request is built from this set: the named tool must already
+		// be enabled by the replay, not only after a wake turn re-runs the hook.
+		expect(revived.getEnabledToolNames()).toContain("late_x");
+		expect(revived.getEnabledToolNames()).not.toContain("demo_x");
 	} finally {
 		await revived?.dispose();
 		run.close();

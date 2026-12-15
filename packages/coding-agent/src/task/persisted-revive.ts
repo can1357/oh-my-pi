@@ -599,8 +599,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	mcpFollower?.bind(session);
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
-	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+	// the original run didn't carry. Unknown/missing names are ignored. The
+	// clamp replays the same union handed to `createAgentSession` above, so a
+	// named tool registered after the spawn snapshot is not discarded here.
+	await session.setActiveToolsByName([
+		...(init.namedTools ? [...new Set([...init.tools, ...init.namedTools])] : init.tools),
+		...session.getMountedToolCommandNames(),
+	]);
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 	// Wire the extension runtime exactly as the live executor does. Without

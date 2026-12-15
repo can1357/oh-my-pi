@@ -517,6 +517,8 @@ describe("TanCommandController", () => {
 			systemPrompt: ["system prompt"],
 			task: "park me",
 			tools: ["read", "bash"],
+			namedTools: ["read", "bash"],
+			limitExtensionToolsToNamed: true,
 			mountedTools: [],
 		});
 		// Parked (not unregistered) before dispose; the hub reads its transcript from the session file.
