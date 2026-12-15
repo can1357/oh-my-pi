@@ -575,10 +575,18 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			// own UI reach — so `createCustomToolContext` leaves `ui`/`hasUI`/
 			// `toolCall` undefined when it is absent and `pty` falls back with its
 			// unavailable notice. Never forward the extension's own `ui`/`hasUI`.
-			const agentContext = ctx ? createCustomToolContext(ctx) : undefined;
+			// `hasUI` alone is not a terminal: ACP form-only and RPC tool contexts
+			// carry `ui`/`hasUI` whose `custom()` resolves `undefined` without
+			// spawning, which would select the overlay and never run the command.
+			// The interactive TUI is the only host that marks its UI with both
+			// `supportsEditor` and `timeoutStartsOnPresentation`, so gate the
+			// forwarded `pty` on those and let other hosts fall back visibly.
+			const bridged = ctx ? createCustomToolContext(ctx) : undefined;
+			const canHostPty = bridged?.ui?.supportsEditor === true && bridged.ui.timeoutStartsOnPresentation === true;
+			const agentContext = bridged && canHostPty ? bridged : { ...bridged, ui: undefined, hasUI: false };
 			return runner.execute(
 				toolCallId,
-				{ command: spawn?.command ?? command, timeout, pty },
+				{ command: spawn?.command ?? command, timeout, pty: canHostPty ? pty : undefined },
 				signal,
 				onUpdate,
 				agentContext,

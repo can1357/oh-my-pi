@@ -144,12 +144,14 @@ discovery {
     canonical-family-token "claude" "gemini" "gpt"
     wrapper-prefix "duo-chat-"
     synthetic-prefix "hf:"
+    display-token "GLM" "DeepSeek" "MiniMax"
 }
 ```
 
 `recover-canonical-params` names providers whose runtime discovery recovers intrinsic base-model parameters from the bundled canonical reference index. `borrow-responses-route` declares sibling-gateway groups whose bundled catalogs hint the responses route; a provider may belong to at most one group. `responses-route-models` pins exact ids onto a provider's responses route. `billing-variant-suffix` declares suffixes (`-free`, `-contributor`) that share a transport with their base id; nothing else — pricing in particular — is derived from the base SKU.
 `trailing-marker` declares routing/quantization markers (`[-:]<marker>$`) a reseller appends without changing model identity; `reference-only-trailing-marker` markers are stripped only when recovering bundled metadata for a proxied id or matching catalog metrics (`int`/`tps`), never during canonical coalescing. `frontier-fold-trailing-marker` names the reference-only markers, declared before it, whose routes the model frontier chart plots as the model they serve; these routes are separately priced, so a custom model's cost fallback never borrows a price across one. A reference-only marker left out (`search`) keeps its own point and still lends pricing. `pro-reasoning-alias` names the reviewed base ids the generator projects `-pro` reasoning aliases from, per provider; `pro-reasoning-sweep` names providers swept for stale generated aliases during regeneration.
 `canonical-family-token` lists the vendor-lineage tokens that anchor generator-side canonical-family extraction and attached-version separator insertion (`gpt5` → `gpt-5`) — deliberately broader than the class taxonomy so open-weight lineages without a compat class still coalesce. `wrapper-prefix` and `synthetic-prefix` declare reseller wrapper (`duo-chat-`) and synthetic namespace (`hf:`) prefixes stripped during canonical candidate expansion; the candidate-generation and scoring algorithms stay in `scripts/equivalence.ts`, but every authored token they consume lives here.
+`display-token` lists alphabetic brand tokens in their canonical spelling; `cleanModelName` rewrites every case variant bounded by non-letters in a display name (`Glm 5.3`, `deepseek-chat` → `GLM 5.3`, `DeepSeek-chat`), so bundled, discovered, and custom names agree.
 
 ## Cascade grammar
 
@@ -346,7 +348,6 @@ behavior {
         exclude-substring "embedding"
     }
     model-operations provider="openai" { exact "o3"; prefix "gpt-"; operation "generate_image" }
-    append-only-context-providers "deepseek" "ollama" "google" "google-vertex"
     cursor-effort family-marker="gpt-" { tier "minimal" "low" "medium" "high" "xhigh" "max" }
     cursor-model-parameter model="composer-2.5" id="fast" value="false"
     quota-tiers provider="openai-codex" {
@@ -378,8 +379,6 @@ behavior {
 `exclude-discovery-modes` takes one or more exact, case-sensitive upstream mode strings plus `provider=`; discovery mappers preserve missing, malformed, and unknown modes unless the provider policy explicitly lists them. Matcher properties on `route` / `exclude-models` / `tier` nodes are `exact=` / `prefix=` / `substring=` / `glob=`, repeatable. `strip-prefix=#true` on a prefix route strips the matched prefix off the wire id. Values are copied verbatim from the TS constants they replaced; runtime accessors live in `src/compat/behavior.ts`.
 
 `model-tokenizer "<family>" "<id>" …` assigns a raw-text tokenizer to exact wire IDs, compared case-insensitively after the last `/`. A nested gateway prefix does not change the tokenizer, but an unlisted variant or rolling alias does not inherit it. `ModelSpec.tokenizer` takes precedence, followed by `requestModelId` when it differs from the catalog ID.
-
-`append-only-context-providers` names hosts whose prefix caches benefit from append-only message history. The coding agent uses this list for `provider.appendOnlyContext: auto`; user `on`/`off` always takes precedence, and URL/explicit stored-request signals remain separate.
 
 `role-defaults "<role>"` declares one agent role's built-in default model selector chain, one `model "<selector>"` child per entry, most preferred first. Selectors are copied verbatim (`provider/id`, bare ids, fuzzy fragments such as `-mini`, and `@role` references); duplicates within a role and repeated roles are compile errors. `roleDefaultModels()` returns every chain keyed by role in declaration order.
 
@@ -441,7 +440,7 @@ auth "anthropic" {
     disabled "Why it is paused, shown to users" from="2026-12-18T00:00:00Z" // turns the provider off: no login, no credential reaches it; from= optional
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
     logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
-    connected-name "Acme Pro plan"               // what linked-account surfaces call the provider; `name` stays the `/login` label
+    connected-name "Acme Pro plan"               // display label override; unlinked sign-in prompts still use `name`
     active-notice "Using your Acme Pro plan"     // transcript line when a session starts using one of the provider's models
     login-notice "Requests follow Acme's terms"  // shown once after each successful sign-in
     manage-url "https://acme.example/apps" label="Acme Account Connections" // the host page for managing this app's access
@@ -461,11 +460,13 @@ auth "anthropic" {
 
 `listed-from "<instant>"` (ISO UTC, `YYYY-MM-DDTHH:mm:ssZ` or with three fractional-second digits) holds a launch: until that instant the provider is left out of every login picker — `/login`, setup, `omp login`, `omp auth-broker login`/`list` and RPC `get_login_providers`. A machine that already holds a login for it lists it as before. Nothing else waits: `/login <id>` still reaches it, and stored logins, token refresh, requests and `/logout` work as usual. An extension that registers its own OAuth login under the id is listed at once. A login group left with one listed member shows that member in its place.
 
-`login-group "<id>" "<id>" … title="<menu title>" label="<row label>"` in `auth/_order.kdl` puts one vendor's sign-in methods, regions and plans under one row of the interactive picker, placed where the first member sits in `login-order`; opening it lists the members in the order given under `title`. The row shows the first member's logo and the first configured member's credential state. Members must have a listed login and belong to one group; a group needs two. A linked member uses its `connected-name`; before sign-in it uses `name`. A group left with one listed member shows that member in its place.
+`login-group "<id>" "<id>" … title="<menu title>" label="<row label>"` in `auth/_order.kdl` puts one vendor's sign-in methods, regions and plans under one row of the interactive picker, placed where the first member sits in `login-order`; opening it lists the members in the order given under `title`. The row shows the first member's logo and the first configured member's credential state. Members must have a listed login and belong to one group; a group needs two. A linked member uses its provider display label; before sign-in it uses `name`. A group left with one listed member shows that member in its place.
 
 `logo "<provider id>"` makes the provider show another provider's brand logo wherever provider marks appear (pickers, the composer chip, notices), for a regional or alternate deployment whose own id has no logo (`kimi-code-global` → `kimi-code`, `siliconflow-cn` → `siliconflow`). Absent, the provider's own id names its logo.
 
-`connected-name "<text>"` names the provider on every surface after an account is linked — login success lines, model picker provider scopes, logout and account rows, usage and status output — while `name` stays the pre-sign-in label in the `/login` list. Absent, those surfaces keep showing the provider id (title-cased where they already did). `active-notice "<text>"` adds one dim transcript line, `<text> · <model name>`, when the session switches to one of the provider's models or first runs a turn on one; it shows once per model per session.
+Provider displays — login success lines, model picker provider scopes, logout and account rows, usage and status output — use `connected-name "<text>"` when set, then the auth `name`, then the provider id verbatim if no auth entry exists. Set `connected-name` only when `name` includes sign-in details that do not belong in the display label. Sign-in prompts for unlinked accounts still use `name`.
+
+`active-notice "<text>"` adds one dim transcript line, `<text> · <model name>`, when the session switches to one of the provider's models or first runs a turn on one; it shows once per model per session.
 
 `login-notice "<text>"` adds a warning-toned line under the login success line. `manage-url "<url>" label="<text>"` is the host's page where the user turns the app's access on or off; `label` is optional. Login output links it, and the model picker can open it. A `label` on `sign-out hook="…"` tells the account picker to offer two distinct actions: signing out on this device (without running the hook) and disconnecting the account (running the hook and removing the stored login). The same picker links to `manage-url`. Without a sign-out label, the existing sign-out action still runs the hook when present. `required-scope "<scope>"` names the OAuth scope a login must hold to serve requests; a login whose granted `scope` lacks it stays signed in, but the provider appears off.
 

@@ -572,16 +572,23 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 			"index.ts": src(
 				'import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";',
 				"const tool = createBashToolDefinition(process.cwd());",
-				"const withToolContext = await tool.execute('id-a', { command: 'true', pty: true }, undefined, undefined, { toolContext: { hasUI: false } });",
+				"const withToolContext = await tool.execute('id-a', { command: 'true', pty: true }, undefined, undefined, { toolContext: { hasUI: false, supportsEditor: false } });",
 				"const withoutToolContext = await tool.execute('id-b', { command: 'true', pty: true }, undefined, undefined, { hasUI: true, ui: {} });",
+				"const formOnlyToolContext = await tool.execute('id-c', { command: 'true', pty: true }, undefined, undefined, { toolContext: { hasUI: true, ui: { supportsEditor: false, custom: async () => undefined } } });",
 				"const text = r => r.content.find(block => block.type === 'text')?.text ?? '';",
-				"export const observed = { withToolContext: text(withToolContext), withoutToolContext: text(withoutToolContext) };",
+				"export const observed = { withToolContext: text(withToolContext), withoutToolContext: text(withoutToolContext), formOnlyToolContext: text(formOnlyToolContext) };",
 				"export default function (pi) { pi.registerTool(tool); }",
 			),
 		});
-		const { observed } = await loadLegacy<{ observed: { withToolContext: string; withoutToolContext: string } }>(dir);
+		const { observed } = await loadLegacy<{
+			observed: { withToolContext: string; withoutToolContext: string; formOnlyToolContext: string };
+		}>(dir);
 		expect(observed.withToolContext).toContain("[pty unavailable; ran without]");
 		expect(observed.withoutToolContext).toContain("[pty unavailable; ran without]");
+		// ACP form-only regression (chatgpt-codex-connector P2 on #22929): a toolContext
+		// whose `custom()` returns undefined must not select the PTY overlay; the
+		// command runs without a PTY instead of never spawning.
+		expect(observed.formOnlyToolContext).toContain("[pty unavailable; ran without]");
 	});
 
 	it("preserves relative paths from legacy find operations", async () => {
