@@ -985,11 +985,14 @@ pub fn stage_patch(
 		let [only] = patch.sections.as_slice() else {
 			return Err(EditError::rejected(
 				Rejection::NoChange,
-				if escalate {
-					no_change_loop_diagnostic(&item.display, count)
-				} else {
-					no_change_diagnostic(&item.display)
-				},
+				append_multi_section_trailer(
+					if escalate {
+						no_change_loop_diagnostic(&item.display, count)
+					} else {
+						no_change_diagnostic(&item.display)
+					},
+					patch,
+				),
 			));
 		};
 		if escalate {
@@ -1034,6 +1037,20 @@ fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
 	match err {
 		EditError::Rejected { reason, message } => {
 			EditError::rejected(reason, append_multi_section_trailer(message, patch))
+		},
+		// Keep the `InvalidUtf8` variant (and its `invalid_utf8` kind) intact:
+		// the trailer rides in its own field, displayed after the original
+		// message, instead of converting the error to `Rejected`.
+		EditError::InvalidUtf8 { display, valid_up_to, trailer } => {
+			let trailer_text = multi_section_rejection_trailer(patch);
+			let trailer = if trailer_text.is_empty() {
+				trailer
+			} else if trailer.is_empty() {
+				format!("\n{trailer_text}")
+			} else {
+				format!("{trailer}\n{trailer_text}")
+			};
+			EditError::InvalidUtf8 { display, valid_up_to, trailer }
 		},
 		err => err,
 	}
