@@ -84,6 +84,8 @@
 - Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
 - Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
 - In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
+- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
+- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 

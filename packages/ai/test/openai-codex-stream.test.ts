@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
 import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
@@ -24,6 +25,7 @@ import type {
 	CodexCompactionRequestContext,
 	Context,
 	Model,
+	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -96,9 +98,9 @@ const argsDelta = (item_id: string | undefined, delta: string, output_index?: nu
 });
 
 /** Streams `events` as one SSE response per request and collects the emitted stream events. */
-async function runCodexSseEvents(events: unknown[]) {
+async function runCodexSseEvents(events: unknown[], context = createCodexTestContext()) {
 	const fetchImpl = captureFetch(() => sseResponse(toSse(events)));
-	const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+	const stream = streamOpenAICodexResponses(createSseTestModel(), context, {
 		apiKey: createCodexTestToken(),
 		fetch: fetchImpl,
 	});
@@ -850,6 +852,35 @@ describe("openai-codex streaming", () => {
 		expect(calls.get("task")?.arguments).toEqual({ tasks: [{ assignment: "fix it" }] });
 		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
 		expect(toolcallEndIndexes(emitted)).toEqual({ task: 0, apply_patch: 1 });
+	});
+
+	it("reads custom calls through their format: drops an admitted closer, keeps an owned one", async () => {
+		const parameters = type({ input: "string" });
+		const tools: Tool[] = [
+			{ name: "edit", description: "", parameters, customFormat: { syntax: "lark", definition: "start: /.+/s" } },
+			{
+				name: "apply_patch",
+				description: "",
+				parameters,
+				customFormat: { syntax: "lark", definition: 'start: "*** Begin Patch\\n*** End Patch"' },
+			},
+		];
+		const patchInput = "*** Begin Patch\n*** End Patch";
+		const edit = { type: "custom_tool_call", call_id: "call_edit", name: "edit", input: "" };
+		const patch = { type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: "" };
+		const { result } = await runCodexSseEvents(
+			[
+				itemAdded(edit, 0),
+				itemAdded(patch, 1),
+				itemDone({ ...edit, input: "@@:open a.ts\n*** End Patch\n" }, 0),
+				itemDone({ ...patch, input: patchInput }, 1),
+				completed(),
+			],
+			{ ...createCodexTestContext(), tools },
+		);
+		const calls = toolCallsByName(result.content);
+		expect(calls.get("edit")?.arguments).toEqual({ input: "@@:open a.ts\n" });
+		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
 	});
 
 	it("routes fully keyless deltas/done to the latest open item via currentEntry", async () => {

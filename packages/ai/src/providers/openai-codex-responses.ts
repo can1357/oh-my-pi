@@ -83,7 +83,9 @@ import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } fro
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
-import { compactGrammarDefinition } from "./grammar";
+import { reportProviderLatch } from "../utils/provider-latch";
+import { sendsAdditionalTools } from "../utils/tool-carry";
+import { customToolInput, wireGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
 	type CodexReasoningContext,
@@ -2111,6 +2113,8 @@ class CodexStreamProcessor {
 	requestSetup: CodexRequestSetup;
 	requestContext: CodexRequestContext;
 	startTime: number;
+	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
+	tools: readonly Tool[] | undefined;
 	firstTokenTime?: number;
 	/** Submits caller steering to the response currently streaming. */
 	#steerPump?: CodexSteerPump;
@@ -2128,6 +2132,7 @@ class CodexStreamProcessor {
 		requestSetup: CodexRequestSetup;
 		requestContext: CodexRequestContext;
 		startTime: number;
+		tools: readonly Tool[] | undefined;
 	}) {
 		this.runtime = init.runtime;
 		this.model = init.model;
@@ -2137,6 +2142,7 @@ class CodexStreamProcessor {
 		this.requestSetup = init.requestSetup;
 		this.requestContext = init.requestContext;
 		this.startTime = init.startTime;
+		this.tools = init.tools;
 	}
 
 	/**
@@ -2650,16 +2656,18 @@ class CodexStreamProcessor {
 		if (item.type === "custom_tool_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
 			const rawInput = partial && partial.length > 0 ? partial : (item.input ?? "");
+			const format = this.tools?.find(tool => (tool.customWireName ?? tool.name) === item.name)?.customFormat;
+			const input = format ? customToolInput(format, rawInput) : rawInput;
 			const toolCall: ToolCall = {
 				type: "toolCall",
 				id: encodeResponsesToolCallId(item.call_id, item.id),
 				name: item.name,
-				arguments: { input: rawInput },
+				arguments: { input },
 				customWireName: item.name,
 				...(item.namespace ? { namespace: item.namespace } : {}),
 			};
 			if (block?.type === "toolCall") {
-				block.arguments = { input: rawInput };
+				block.arguments = { input };
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
@@ -3327,6 +3335,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				requestSetup,
 				requestContext,
 				startTime,
+				tools: context.tools,
 			});
 
 			const completion = await processingContext.process();
@@ -4722,7 +4731,7 @@ export function convertOpenAICodexResponsesTools(
 				format: {
 					type: "grammar",
 					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
+					definition: wireGrammarDefinition(tool.customFormat),
 				},
 			});
 			continue;

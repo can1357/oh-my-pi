@@ -125,6 +125,7 @@ import {
 } from "./github-copilot-headers";
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { customToolInput } from "./grammar";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { ChatCompletionCreateParamsStreaming } from "./openai-chat-wire";
 import { type InputItem, sanitizeCodexCallId } from "./openai-codex/request-transformer";
@@ -4059,6 +4060,8 @@ export interface ProcessResponsesStreamOptions {
 	 * the map lacks passes through unchanged.
 	 */
 	toolNamesByWire?: ReadonlyMap<string, string>;
+	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
+	tools?: readonly Tool[];
 }
 
 export function computerCallMetadata(item: ResponseComputerToolCall): ComputerToolCallMetadata {
@@ -4680,17 +4683,19 @@ export async function processResponsesStream<TApi extends Api>(
 							: streamedInput !== undefined && streamedInput.length > 0
 								? streamedInput
 								: "";
+				const format = options?.tools?.find(tool => (tool.customWireName ?? tool.name) === item.name)?.customFormat;
+				const input = format ? customToolInput(format, rawInput) : rawInput;
 				const toolCall: ToolCall = {
 					type: "toolCall",
 					id: encodeResponsesToolCallId(item.call_id, item.id),
 					name: item.name,
-					arguments: { input: rawInput },
+					arguments: { input },
 					customWireName: item.name,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
 				if (block) {
 					// Persist the final input on the stored block, mirroring the function_call branch above.
-					block.arguments = { input: rawInput };
+					block.arguments = { input };
 					if (item.namespace) block.namespace = item.namespace;
 				}
 				endToolCall(
