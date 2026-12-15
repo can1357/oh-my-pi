@@ -43,7 +43,7 @@ import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { NativeSteps, type StepUsage } from "./steps";
+import { NativeSteps, type StepKind, stepKind, type StepUsage } from "./steps";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 const replayIdentity = Symbol("transcript.replayIdentity");
@@ -122,8 +122,6 @@ export interface TranscriptHost {
 	redescribe(node: UiNode): void;
 	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
 	renew(): void;
-	/** Capabilities negotiated with the native peer. */
-	feature?(name: string): boolean;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -158,6 +156,7 @@ export function settledRevision(): () => void {
 interface BlockHolds {
 	readonly owner: Owner | null;
 	readonly pending: Signal<readonly Accessor<boolean>[]>;
+	stepKind?: Accessor<StepKind>;
 	/** {@link Transcript.settle} was asked. */
 	requested: boolean;
 }
@@ -535,8 +534,13 @@ export class Transcript {
 	 */
 	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
 		const shown = this.#shown.entries();
-		if (this.groupSteps() && this.#host?.feature?.("styles")) {
-			this.#steps ??= new NativeSteps();
+		if (this.groupSteps()) {
+			this.#steps ??= new NativeSteps(block => {
+				// Track membership changes, not every token or tool status update.
+				const holds = this.#holds.get(block.node)!;
+				holds.stepKind ??= runWithOwner(holds.owner, () => computed(() => stepKind(block)));
+				return holds.stepKind();
+			});
 			return this.#nativeRuns.nodes(this.#steps.project(shown));
 		}
 		if (this.#steps) {

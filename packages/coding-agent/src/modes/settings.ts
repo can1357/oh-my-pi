@@ -1095,7 +1095,7 @@ export const cfgDisplayGroupSteps = register({
 		group: "Display",
 		label: "Group Steps",
 		description:
-			"In Tern, group tool calls and thinking into collapsible steps. The latest step stays open, and earlier steps fold. Grouping makes no extra model requests.",
+			"In Tern, group tool calls and thinking into collapsible steps. Keep the current step open and fold earlier steps without extra model requests.",
 		condition: "nativeRendering",
 	},
 });

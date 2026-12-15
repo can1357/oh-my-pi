@@ -332,6 +332,22 @@ test("assistant Markdown masks placeholders in prose and inline code in both ren
 	expect(rows).not.toContain("never-shown-secret-value");
 });
 
+test("toggle finished thinking inside a native tool step without folding the step", async () => {
+	await using ui = await nativeShell(undefined, { features: ["styles"] });
+	const { transcript } = ui.shell;
+	transcript.groupSteps.set(true);
+	const message = assistant([{ type: "thinking", thinking: "Check the inputs.", duration: 500 }], 10);
+	transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
+	transcript.append(() => <tool name="read" title="Read" status="running" />);
+	const thought = ui.node("section", "k0");
+	expect(thought.p.collapsed).toBe(true);
+	for (const collapsed of [false, true]) {
+		ui.send({ ev: "toggle", sf: ui.sf, id: thought.id, collapsed });
+		expect(ui.get(thought.id).p.collapsed).toBe(collapsed);
+		expect(ui.surface().main[0]!.p).toMatchObject({ role: "omp.step", collapsed: false });
+	}
+});
+
 test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
 	await using ui = await nativeShell();
 	const first: Content = { type: "thinking", thinking: "**Designing the server**\n\n<!-- -->", itemId: "rs_1" };

@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, it } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { computed, createRoot, isSettled, signal } from "@oh-my-pi/pi-tui";
 import { presentUsageRow } from "../../../src/modes/controllers/event-blocks";
 import type { Shell, Transcript } from "../../../src/ui/shell";
 import { type NativeNode, nativeShell } from "../../helpers/native-shell";
@@ -45,12 +45,16 @@ describe("native step groups", () => {
 		));
 		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+8 −1"]} intent="Adjust retries" />);
 		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+4 −2"]} />);
+		transcript.append(() => (
+			<tool name="ast_edit" title="AST Edit" status="done" badges={[{ text: "proposed" }]} meta={["+100 −200"]} />
+		));
 		transcript.append(() => <tool name="bash" title="Bash" status="error" exit={1} took={500} />);
 		const caption = usage(ui.shell);
 		const root = () => ui.surface().main[0]!;
 		expect(root().p).toMatchObject({ role: "omp.step", collapsed: false, tone: "error" });
 		expect(ui.children(root()).at(-1)?.p.role).toBe("omp.usage.turn");
-		expect(JSON.stringify(ui.tree(root().id))).toContain("Adjust retries");
+		const header = ui.children(root())[0]!;
+		expect(ui.children(header)[0]!.p).toMatchObject({ role: "omp.step.summary", spans: [{ t: "Adjust retries" }] });
 		answer(transcript);
 		caption.set("Updated retries; tests failed");
 		expect(roles(ui.surface().main)).toEqual(["omp.step", "omp.assistant"]);
@@ -116,11 +120,50 @@ describe("native step groups", () => {
 		expect(ui.surface().main.map(node => node.k)).toEqual(["tool", "col", "tool", "col", "tool"]);
 	});
 
-	it("leaves the original cards on a peer without native styles", async () => {
+	it("settles earlier steps with their last member and still lets the user reopen them", async () => {
 		await using ui = await nativeShell();
-		ui.shell.transcript.groupSteps.set(true);
-		tool(ui.shell.transcript);
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const first = tool(transcript);
 		usage(ui.shell);
-		expect(ui.surface().main.map(node => node.k)).toEqual(["tool", "col"]);
+		const row = transcript.at(1)!;
+		answer(transcript);
+		transcript.settle(first);
+		const step = () => transcript.nativeNodes()[0]!;
+		expect(isSettled(step())).toBe(false);
+		transcript.settle(row);
+		expect(isSettled(step())).toBe(true);
+		const root = ui.surface().main[0]!;
+		expect(root.p).toMatchObject({ role: "omp.step", collapsed: true });
+		ui.send({ ev: "toggle", sf: ui.sf, id: root.id, collapsed: false });
+		const opened = ui.children(ui.get(root.id));
+		expect(opened[1]?.k).toBe("tool");
+		expect(opened[2]?.p.role).toBe("omp.usage.turn");
+	});
+
+	it("keeps the native region stable while streaming text and regroups when prose disappears", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const text = signal("A");
+		transcript.append(() => (
+			<col role="omp.assistant">
+				<md text={text} hidden={() => !text()} />
+			</col>
+		));
+		tool(transcript);
+		createRoot(dispose => {
+			try {
+				const nodes = computed(transcript.nativeNodes);
+				const initial = nodes();
+				expect(initial).toHaveLength(2);
+				text.set("Answer");
+				expect(nodes()).toBe(initial);
+				text.set("");
+				expect(nodes()).toHaveLength(1);
+			} finally {
+				dispose();
+			}
+		});
 	});
 });

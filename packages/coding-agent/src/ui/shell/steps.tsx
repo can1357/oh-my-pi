@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** A native view over the transcript. The terminal and replay still own individual blocks. */
-import { computed, type JSXNode, Show, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { computed, isSettled, type JSXNode, settle, Show, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
-import type { TspSpan, TspText, TspToolProps } from "@oh-my-pi/pi-wire";
+import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UsageRowProps } from "../overlays/panels/usage-row";
 import type { TranscriptBlock } from "./transcript";
 import { mountNode } from "./views";
@@ -22,6 +22,7 @@ interface Step {
 
 interface Section extends TranscriptBlock {
 	readonly step: Signal<Step>;
+	settled: boolean;
 }
 
 function line(text: TspText | undefined): string {
@@ -29,8 +30,10 @@ function line(text: TspText | undefined): string {
 	return flattenLine(stripControl(plain)).trim();
 }
 
+export type StepKind = "reply" | "tool" | undefined;
+
 /** Only pure thinking or an empty tool-call reply may join the calls. Never fold prose or notices. */
-function kind(block: TranscriptBlock): "reply" | "tool" | undefined {
+export function stepKind(block: TranscriptBlock): StepKind {
 	const nodes = block.native();
 	if (nodes.length !== 1) return undefined;
 	const node = nodes[0]!;
@@ -53,6 +56,10 @@ function duration(ms: number): string {
 	return `${Math.floor(seconds / 60)}m\u00a0${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+function isTool(node: UiNode): node is UiNode<"tool"> {
+	return node.kind === "tool";
+}
+
 /** Read only the card heads. A read group can have a separate card for each compact read. */
 function heading(step: Step) {
 	const counts = new Map<string, number>();
@@ -72,8 +79,9 @@ function heading(step: Step) {
 			continue;
 		}
 		for (const node of root.kind === "tool" ? block.native() : root.children()) {
-			if (node.kind !== "tool" || node.props().hidden) continue;
-			const tool: TspToolProps = (node as UiNode<"tool">).props();
+			if (!isTool(node)) continue;
+			const tool = node.props();
+			if (tool.hidden) continue;
 			const label = line(tool.title) || tool.name;
 			counts.set(label, (counts.get(label) ?? 0) + 1);
 			intent ||= line(tool.intent);
@@ -84,7 +92,10 @@ function heading(step: Step) {
 				failed++;
 				if (tool.exit) exit = tool.exit;
 			}
-			if (tool.name === "edit" || tool.name === "write" || tool.name === "ast_edit") {
+			if (
+				tool.name === "edit" ||
+				(tool.name === "ast_edit" && !tool.badges?.some(badge => badge.text === "proposed"))
+			) {
 				for (const meta of tool.meta ?? []) {
 					const match = /^(?:\+(\d+))?(?:\s?−(\d+))?$/.exec(line(meta));
 					if (!match) continue;
@@ -158,13 +169,27 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 		);
 	}, "A native step");
 	const nodes = [entry.node];
-	return { ...entry, step, native: () => nodes, compact: () => false, head: false, spacedBelow: false };
+	return {
+		...entry,
+		step,
+		settled: false,
+		native: () => nodes,
+		compact: () => false,
+		head: false,
+		spacedBelow: false,
+	};
 }
 
 /** Reuse sections by their first block. Manual folds survive parking; disposed blocks retain nothing. */
 export class NativeSteps {
 	readonly #folds = new WeakMap<TranscriptBlock, Signal<boolean | undefined>>();
 	#shown = new Map<TranscriptBlock, Section>();
+
+	readonly #kind: (block: TranscriptBlock) => StepKind;
+
+	constructor(kind: (block: TranscriptBlock) => StepKind) {
+		this.#kind = kind;
+	}
 
 	clear(): void {
 		for (const run of this.#shown.values()) run.dispose();
@@ -190,12 +215,26 @@ export class NativeSteps {
 					old.blocks.some((block, index) => block !== blocks[start + index])
 				) {
 					const state = { blocks: blocks.slice(start, end), usage, tail };
+					// A settled wrapper cannot take on new, still-streaming members.
+					if (run?.settled) {
+						run.dispose();
+						run = undefined;
+					}
 					if (run) run.step.set(state);
 					else {
 						let fold = this.#folds.get(lead);
 						if (!fold) this.#folds.set(lead, (fold = signal<boolean | undefined>(undefined)));
 						run = section(state, fold);
 					}
+				}
+				if (
+					!tail &&
+					!run!.settled &&
+					run!.step.peek().blocks.every(block => isSettled(block.node)) &&
+					(!usage || isSettled(blocks[end]!.node))
+				) {
+					run!.settled = true;
+					settle(run!.node);
 				}
 				next.set(lead, run!);
 				out.push(run!);
@@ -207,7 +246,7 @@ export class NativeSteps {
 		};
 		for (let i = 0; i < blocks.length; i++) {
 			const block = blocks[i]!;
-			const type = block.usage ? undefined : kind(block);
+			const type = block.usage ? undefined : this.#kind(block);
 			if (type === "tool") tools = true;
 			else if (type === "reply") {
 				if (tools) {
