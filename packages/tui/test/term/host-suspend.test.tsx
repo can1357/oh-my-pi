@@ -21,15 +21,25 @@ it("host.suspend runs the callback without restarting when stopped before suspen
 
 it("host.suspend awaits an in-flight host.stop() before running the callback", async () => {
 	await using s = await memoryHost(() => ({ main: <rows lines={["hello"]} /> }));
-	const outputBefore = s.term.output.length;
-	let outputAtRun = 0;
+	const originalStop = s.host.driver.stop.bind(s.host.driver);
+	const { promise: stopGate, resolve: releaseStop } = Promise.withResolvers<void>();
+	let stopFinished = false;
+	s.host.driver.stop = async () => {
+		await stopGate;
+		await originalStop();
+		stopFinished = true;
+	};
+
+	let finishedBeforeRun = false;
 	const stopPromise = s.host.stop();
-	const result = await s.host.suspend(async () => {
-		outputAtRun = s.term.output.length;
+	const suspendPromise = s.host.suspend(async () => {
+		finishedBeforeRun = stopFinished;
 		return "ran-after-stop";
 	});
-	await stopPromise;
-	expect(outputAtRun).toBeGreaterThan(outputBefore);
-	expect(outputAtRun).toBe(s.term.output.length);
+	await Promise.resolve();
+	expect(stopFinished).toBe(false);
+	releaseStop();
+	const [result] = await Promise.all([suspendPromise, stopPromise]);
+	expect(finishedBeforeRun).toBe(true);
 	expect(result).toBe("ran-after-stop");
 });
