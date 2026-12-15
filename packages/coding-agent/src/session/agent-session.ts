@@ -4008,6 +4008,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
+		// An agent handed in already holding queued messages shows them from the start (`get_state` lists them),
+		// so `queue_update` announces changes against that queue, not against an empty one.
+		this.#lastEmittedQueueSnapshot = this.getQueuedMessages();
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
@@ -14252,17 +14255,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { steering: steering.map(queueChipText), followUp: followUp.map(queueChipText), liveSteered };
 	}
 
-	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event; empty until one is.
+	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event, or the queue the agent held when
+	 *  this session was built until one is: what an observer reading the queue sees first.
 	 *  Coalesces the agent's internal `onQueueChange` notification down to the
 	 *  externally observable transitions RPC/ACP/TUI subscribers actually care
 	 *  about, so a mutation that leaves the displayable queue unchanged (e.g. an
 	 *  agent-authored aside, or a claim/restore round-trip) never re-emits. */
-	#lastEmittedQueueSnapshot: QueueSnapshot = {
-		steering: [],
-		followUp: [],
-		liveSteered: 0,
-		richText: { steering: [], followUp: [] },
-	};
+	#lastEmittedQueueSnapshot: QueueSnapshot;
 
 	#handleAgentQueueChange(): void {
 		this.#wakeQueueDrainWaiters();

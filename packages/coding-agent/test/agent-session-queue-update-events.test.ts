@@ -29,6 +29,18 @@ function recordUpdates(session: AgentSession): QueueSnapshot[] {
 	return updates;
 }
 
+/** A session over an agent that already holds `text` in `queue`, as an embedder passing `AgentSessionConfig.agent` builds one. */
+function sessionOverQueuedAgent(queue: "steering" | "followUp", text: string) {
+	const { session } = createTestSession({
+		prepareAgent: agent => {
+			const message = { role: "user" as const, content: text, timestamp: Date.now() };
+			if (queue === "steering") agent.steer(message);
+			else agent.followUp(message);
+		},
+	});
+	return { session, updates: recordUpdates(session) };
+}
+
 function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
 	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
 	return { target: session, updates: recordUpdates(session) };
@@ -275,5 +287,27 @@ describe("AgentSession queue_update events", () => {
 		await compacting;
 
 		expect(updates).toEqual([]);
+	});
+
+	it.each(["steering", "followUp"] as const)(
+		"announces the withdrawal of the last message of a %s queue the session was handed with its agent",
+		async queue => {
+			const { session, updates } = sessionOverQueuedAgent(queue, "queued before the session");
+			// What an RPC client's get_state lists before the withdrawal.
+			expect(session.getQueuedMessages()[queue]).toEqual(["queued before the session"]);
+
+			expect(session.popLastQueuedMessage()).toMatchObject({ text: "queued before the session", queue });
+
+			expect(updates).toEqual([EMPTY]);
+		},
+	);
+
+	it("announces nothing for a change that leaves the queue the session was handed with its agent as it was", async () => {
+		const { session, updates } = sessionOverQueuedAgent("followUp", "queued before the session");
+		// Tells the session's queue listener something changed, without changing what the queue lists.
+		session.agent.clearSteeringQueue();
+
+		expect(updates).toEqual([]);
+		expect(session.getQueuedMessages().followUp).toEqual(["queued before the session"]);
 	});
 });

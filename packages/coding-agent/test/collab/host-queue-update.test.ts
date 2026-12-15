@@ -14,7 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
-import { createParkedCompactionSession, disposeTestSessions } from "../helpers/t-agent-session-7";
+import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { waitFor } from "./helpers/throttled-host";
 
@@ -221,6 +221,23 @@ it("drops a prompt the host took back during a foreground compaction from the st
 		"the guest never saw the compaction end",
 	);
 
+	expect(queues(guest).at(-1)).toEqual(EMPTY);
+	expect((await welcomedWith(host.viewLink, "late")).queue).toEqual(EMPTY);
+});
+
+it("drops the last message of a queue the session was handed with its agent from the state once the host withdraws it", async () => {
+	const { session, sessionManager } = createTestSession({
+		prepareAgent: agent =>
+			agent.followUp({ role: "user", content: "queued before the session", timestamp: Date.now() }),
+	});
+	const host = await startHost(hostContext({ session, sessionManager }));
+	const guest = await join(host.link, "reader");
+	await waitFor(() => queues(guest).length > 0, "the guest got no welcome");
+	expect(queues(guest).at(-1)).toEqual({ steering: [], followUp: ["queued before the session"], liveSteered: 0 });
+
+	expect(session.popLastQueuedMessage()).toMatchObject({ text: "queued before the session", queue: "followUp" });
+
+	await waitFor(() => queues(guest).at(-1)?.followUp.length === 0, "the guest never saw the withdrawal");
 	expect(queues(guest).at(-1)).toEqual(EMPTY);
 	expect((await welcomedWith(host.viewLink, "late")).queue).toEqual(EMPTY);
 });
