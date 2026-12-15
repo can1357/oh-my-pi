@@ -851,6 +851,15 @@ describe("TermBackend main surface", () => {
 		expect(render()).toEqual(["base", "dock"]);
 	});
 
+	it("keeps a styled right border in its column when the sheet cuts a wide character", () => {
+		const { driver } = mount(() => ({
+			main: <rows role="test.image" lines={["12345         \x1b[31m文abc│\x1b[0m"]} />,
+			layer: <overlay anchor="top" size="sm" />,
+		}));
+		expect(driver.viewport[0]).toBe("12345╭────────╮ abc│");
+		expect(driver.frames.at(-1)?.viewport[0]).toContain("\x1b[31mabc│");
+	});
+
 	it("places a screen by its terminal-only anchor", () => {
 		const { driver } = mount(() => ({
 			main: <rows lines={["base"]} />,

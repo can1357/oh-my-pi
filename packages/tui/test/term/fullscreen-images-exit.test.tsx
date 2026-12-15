@@ -17,9 +17,14 @@ const blue = Array<number>(6).fill(2);
 const pixels = png(stripes([...Array<number>(6).fill(1), ...blue]));
 const shell = "old shell output\r\npartial> ";
 
-async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = true, placeholders = false) {
+async function session(
+	protocol: "kitty" | "sixel" | "iterm",
+	exitTranscript = true,
+	placeholders = false,
+	screen: "inline" | "fullscreen" = "fullscreen",
+) {
 	const vt = KittyTerminal.createSync({ columns: 16, rows: 6, scrollback: 100 });
-	vt.write(shell);
+	if (screen === "fullscreen") vt.write(shell);
 	const tail = signal<readonly string[]>([]);
 	const sheet = signal(false);
 	const repeat = signal(false);
@@ -47,7 +52,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 				cursor: () => vt.cursor,
 			},
 			host: {
-				screen: () => "fullscreen",
+				screen: () => screen,
 				exitTranscript: () => exitTranscript,
 				separator: () => 0,
 				frameInterval: 0,
@@ -112,6 +117,34 @@ function expectUploadAfterSwitch(bytes: string, change: string): void {
 
 /** Rows of one-row placements `cols` cells wide. */
 const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row, cols, 1]);
+
+describe("inline sheets over images", () => {
+	it("redraws an image when a sheet which only covered the upper rows closes", async () => {
+		await using s = await session("sixel", true, false, "inline");
+		const raster = (bytes: string) => /\x1bP[\d;]*q[\s\S]*?\x1b\\/.exec(bytes)?.[0];
+		await s.host.driver.images.whenEncoded();
+		await s.next();
+		expect(raster(s.terminal.output.join(""))).toBeDefined();
+		expect(raster(await s.next(() => s.sheet.set(true)))).toBeUndefined();
+		expect(s.vt.line(0)).toContain("sheet");
+		const restored = raster(await s.next(() => s.sheet.set(false)));
+		expect(restored).toBeDefined();
+		expect(png(restored!)).toEqual(pixels);
+	});
+
+	it("preserves the image and placement IDs to the right of a narrow sheet", async () => {
+		await using s = await session("kitty", true, true, "inline");
+		s.resize(10, 6);
+		await s.next();
+		const right = s.vt.cell(7, 0);
+		expect(right?.ch).toBe("\u{10EEEE}");
+		expect(right?.fg).not.toBeNull();
+		expect(right?.decorationFg).not.toBeNull();
+		await s.next(() => s.sheet.set(true));
+		expect(s.vt.cell(3, 0)?.ch).not.toBe(right?.ch);
+		expect(s.vt.cell(7, 0)).toEqual(right);
+	});
+});
 
 describe("fullscreen image frames on a real terminal grid", () => {
 	it("uploads Kitty images into the destination buffer and retires only hidden bands when scrolling, resizing or opening a sheet", async () => {
