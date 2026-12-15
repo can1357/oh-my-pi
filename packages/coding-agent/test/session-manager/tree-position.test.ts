@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
 
 /** Three answered turns: [prompt, reply] ids per turn. */
@@ -11,6 +12,75 @@ function threeTurns(session: SessionManager): [string, string][] {
 }
 
 describe("SessionManager.getTreePosition", () => {
+	it("keeps the same fork without rereading ancestors when replies extend the tip", () => {
+		const session = SessionManager.inMemory();
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		let ancestorReads = 0;
+		session.ingestReplicatedEntry({ type: "message", id: "a", parentId: null, timestamp, message: userMsg("first") });
+		session.ingestReplicatedEntry({
+			type: "message",
+			id: "b",
+			get parentId() {
+				ancestorReads++;
+				return null;
+			},
+			timestamp,
+			message: userMsg("second"),
+		});
+		const fork = session.getTreePosition();
+		expect(fork).toEqual({ branch: { index: 2, count: 2 }, ahead: 0 });
+		ancestorReads = 0;
+		session.appendMessage(assistantMsg("reply"));
+		session.appendCustomEntry("note");
+		expect(session.getTreePosition()).toBe(fork);
+		expect(ancestorReads).toBe(0);
+
+		// Replication can select the other root's first child without a separate leaf move.
+		session.ingestReplicatedEntry({ type: "thinking_level_change", id: "c", parentId: "a", timestamp });
+		expect(session.getTreePosition()).toEqual({ branch: { index: 1, count: 2 }, ahead: 0 });
+	});
+
+	it("replaces a rewind count with a compaction fork and restores that fork on reload", async () => {
+		using dir = TempDir.createSync("omp-tree-position-");
+		const session = SessionManager.create(dir.path(), dir.path());
+		try {
+			const turns = threeTurns(session);
+			session.branch(turns[0]![1]);
+			expect(session.getTreePosition()).toEqual({ ahead: 2 });
+			session.appendCompaction("summary", undefined, turns[0]![0], 1000);
+			const fork = { branch: { index: 2, count: 2 }, ahead: 0 };
+			expect(session.getTreePosition()).toEqual(fork);
+			await session.ensureOnDisk();
+
+			// From the original tip the compaction has no user turn, so it does not count as a sibling.
+			session.branch(turns[2]![1]);
+			expect(session.getTreePosition()).toBeUndefined();
+			await session.setSessionFile(session.getSessionFile()!);
+			expect(session.getCompactionCount()).toBe(1);
+			session.appendThinkingLevelChange("low");
+			expect(session.getTreePosition()).toEqual(fork);
+		} finally {
+			await session.close();
+		}
+	});
+
+	it("counts a user turn delivered before its parent when that parent extends the tip", () => {
+		const session = SessionManager.inMemory();
+		const root = session.appendMessage(userMsg("start"));
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		session.ingestReplicatedEntry({
+			type: "message",
+			id: "child",
+			parentId: "pending",
+			activeLeafId: root,
+			timestamp,
+			message: userMsg("later"),
+		});
+		expect(session.getTreePosition()).toBeUndefined();
+		session.ingestReplicatedEntry({ type: "thinking_level_change", id: "pending", parentId: root, timestamp });
+		expect(session.getTreePosition()).toEqual({ ahead: 1 });
+	});
+
 	it("counts the turns a rewind left past the leaf", () => {
 		const session = SessionManager.inMemory();
 		const turns = threeTurns(session);

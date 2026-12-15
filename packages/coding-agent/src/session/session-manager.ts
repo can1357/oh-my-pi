@@ -740,13 +740,13 @@ export class SessionEntryIndex {
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
-		this.#generation++;
+		const previousGeneration = this.#generation++;
 		const cache = this.#branchCache;
 		if (
 			isNew &&
 			nextLeaf === entry.id &&
 			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
+			cache.generation === previousGeneration &&
 			cache.leaf === previousLeaf &&
 			entry.parentId === previousLeaf &&
 			entry.parentId !== null
@@ -764,6 +764,10 @@ export class SessionEntryIndex {
 		// A child indexed before its parent (an out-of-order journal) already holds a user turn.
 		if (isUserRequestEntry(entry) || this.#children.get(entry.id)?.some(child => this.#withUserTurn.has(child.id))) {
 			this.#markUserTurn(entry);
+		} else if (!bucket && this.#branchCache && this.#treePositionMemo?.generation === previousGeneration) {
+			// The cached path grew by an only child. Neither tip has a turn ahead,
+			// and no fork on the path gained a user turn.
+			this.#treePositionMemo.generation = this.#generation;
 		}
 
 		if (entry.type === "label") {
