@@ -4,6 +4,7 @@
 
 ### Added
 
+- Commit hashes written as code spans draw as commit chips, with the `icon.commit` glyph before the hash, like file:line chips
 - `SurfaceTemplate.holdDock`: while it reads false, an inline dock rises under content that shrank instead of being held at the screen bottom over blank rows.
 - Kitty images can be sent as file paths (`t=f`) instead of base64 data: install `BlobFiles` with `setBlobFiles` (`@oh-my-pi/pi-tui/native/blobs`) and the driver asks the terminal at startup whether it reads them. `PI_NO_KITTY_FILES=1` turns it off.
 
