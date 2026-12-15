@@ -24,7 +24,7 @@ import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { LocalFileEntry } from "../../internal-urls/local-protocol";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { AsyncJobSnapshotItem, RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { CompactionBoundaries } from "../../session/context-usage";
 import type { FileEntry, SessionTreeNode } from "../../session/session-entries";
@@ -110,6 +110,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "get_jobs" }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string; instructions?: string }
@@ -269,6 +270,8 @@ export interface RpcSessionState {
 	queuedMessageCount: number;
 	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork: boolean;
+	/** Running background jobs: the `running` rows of `get_jobs`. */
+	asyncJobCount: number;
 	/** Same predicate as `session_settled`: idle with nothing queued or pending. */
 	isSettled: boolean;
 	/** Displayable queue-chip text for pending user-authored messages, mirroring
@@ -505,6 +508,35 @@ export interface RpcSubagentSnapshot {
 	parentToolCallId?: string;
 }
 
+/** One background job as `/jobs` lists it (`get_jobs`), with how long it has run. */
+export interface RpcAsyncJob {
+	id: string;
+	/** Kind of work (`bash`, `task`, `eval` or `extension` today). Kinds keep being added: map one you do not know to a generic job. */
+	type: AsyncJobSnapshotItem["type"];
+	status: AsyncJobSnapshotItem["status"];
+	label: string;
+	/** What the model said the call is for; `/jobs` leads its rows with it. */
+	intent?: string;
+	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
+	command?: string;
+	/** One line on what a long command does and when it ends, while job widgets are on. */
+	caption?: string;
+	/** Registry id of the agent that owns the job; a subagent's jobs name the subagent. */
+	ownerId?: string;
+	/** Subagent a task job runs. */
+	agentId?: string;
+	/** A running task's current step in its own words, one line. */
+	stage?: string;
+	/** A running task's latest completion self-estimate, 0–100. */
+	completionPercent?: number;
+	/** Epoch ms the job started. */
+	startTime: number;
+	/** Epoch ms the job settled; absent while it runs. */
+	endTime?: number;
+	/** How long the job has run: until `endTime` once settled, else until this snapshot. */
+	elapsedMs: number;
+}
+
 export interface RpcSubagentMessagesResult {
 	sessionFile: string;
 	fromByte: number;
@@ -629,6 +661,7 @@ export type RpcResponse =
 			data: { cancelled: boolean };
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
+	| { id?: string; type: "response"; command: "get_jobs"; success: true; data: { jobs: RpcAsyncJob[] } }
 
 	// Model
 	| {

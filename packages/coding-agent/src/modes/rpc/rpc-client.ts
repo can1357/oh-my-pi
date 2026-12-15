@@ -35,6 +35,7 @@ import {
 } from "./rpc-messages";
 import type {
 	RpcAbortAndRestoreQueueResult,
+	RpcAsyncJob,
 	RpcAvailableCommandsUpdateFrame,
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
@@ -1054,6 +1055,14 @@ export class RpcClient {
 	async getSubagents(): Promise<RpcSubagentSnapshot[]> {
 		const response = await this.#send({ type: "get_subagents" });
 		return this.#getData<{ subagents: RpcSubagentSnapshot[] }>(response).subagents;
+	}
+
+	/**
+	 * Return the background jobs `/jobs` lists, subagents' included: running first, then recent.
+	 */
+	async getJobs(): Promise<RpcAsyncJob[]> {
+		const response = await this.#send({ type: "get_jobs" });
+		return this.#getData<{ jobs: RpcAsyncJob[] }>(response).jobs;
 	}
 
 	/**
