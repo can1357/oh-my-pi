@@ -258,6 +258,24 @@ describe("native step groups", () => {
 		expect(opened[2]?.p.role).toBe("omp.usage.turn");
 	});
 
+	it("keeps evicted steps out of the transcript after switching agents and back", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const first = tool(transcript);
+		usage(ui.shell);
+		answer(transcript);
+		transcript.settle(first);
+		transcript.settle(transcript.at(1)!);
+		ui.evict(ui.surface().main[0]!.id);
+		transcript.stage();
+		tool(transcript);
+		transcript.commit({ parkExcept: new Set(), renew: true });
+		expect(roles(ui.surface().main)).toEqual(["omp.step"]);
+		transcript.unpark({ renew: true });
+		expect(roles(ui.surface().main)).toEqual(["omp.assistant"]);
+	});
+
 	it("keeps the native region stable while streaming text and regroups when prose disappears", async () => {
 		await using ui = await nativeShell();
 		const { transcript } = ui.shell;

@@ -306,6 +306,7 @@ export class Transcript {
 				}
 				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 				this.#parkedWrappers.clear();
+				this.#steps?.unpark();
 				for (const { finish } of finalizers.values()) finish();
 			}
 			const retired = this.#swap(built, options?.preserve ? "keep" : (options?.parkExcept ?? "dispose"));
@@ -327,6 +328,7 @@ export class Transcript {
 			this.#target.set(this.#shown);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 			this.#parkedWrappers = new Map();
+			this.#steps?.unpark();
 			const retired = this.#swap(parked, "dispose", tail);
 			if (options?.renew) this.#host?.renew();
 			if (options?.history || retired) this.#host?.replayHistory();
@@ -344,6 +346,7 @@ export class Transcript {
 		} else this.#parked.clear();
 		for (const wrapper of this.#parkedWrappers.values()) wrapper.dispose();
 		this.#parkedWrappers.clear();
+		this.#steps?.dropParked();
 	}
 
 	/**
@@ -370,6 +373,7 @@ export class Transcript {
 				if (previousGo.has(block)) block.dispose();
 				else this.#parked.push(block);
 			}
+			this.#steps?.park(previousGo);
 			// Their compact runs' wrappers go with them, so Tern keeps the same nodes.
 			for (const block of previous) {
 				if (previousGo.has(block)) continue;
@@ -549,6 +553,7 @@ export class Transcript {
 		}
 		if (this.#steps) {
 			this.#steps.clear();
+			this.#steps.dropParked();
 			this.#steps = undefined;
 		}
 		return this.#nativeRuns.nodes(shown);

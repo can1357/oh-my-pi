@@ -228,6 +228,7 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 export class NativeSteps {
 	readonly #folds = new WeakMap<TranscriptBlock, Signal<boolean | undefined>>();
 	#shown = new Map<TranscriptBlock, Section>();
+	#parked: Map<TranscriptBlock, Section> | undefined;
 
 	readonly #kind: (block: TranscriptBlock) => StepKind;
 
@@ -239,6 +240,30 @@ export class NativeSteps {
 			`[data-role="omp.step"].collapsed + [data-role="omp.step"].collapsed { margin-top: -0.75em; }
 			[data-role="omp.step"] > .sf-section-head > .sf-head { flex: 1; min-width: 0; }`,
 		);
+	}
+
+	/** Tern remembers evicted sections by node identity, even across agent focus changes. */
+	park(except: ReadonlySet<TranscriptBlock>): void {
+		for (const [lead, run] of this.#shown) {
+			if (!lead.head && !except.has(lead)) continue;
+			this.#shown.delete(lead);
+			run.dispose();
+		}
+		this.#parked = this.#shown;
+		this.#shown = new Map();
+	}
+
+	unpark(): void {
+		if (!this.#parked) return;
+		this.clear();
+		this.#shown = this.#parked;
+		this.#parked = undefined;
+	}
+
+	dropParked(): void {
+		if (!this.#parked) return;
+		for (const run of this.#parked.values()) run.dispose();
+		this.#parked = undefined;
 	}
 
 	clear(): void {
