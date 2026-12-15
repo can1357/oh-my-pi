@@ -74,6 +74,7 @@
 
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+- Local memory no longer extracts a resumed session that is still being written when omp starts in another project, and stamps extractions with the session's latest write ([#22997](https://github.com/can1357/oh-my-pi/issues/22997))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
 - The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
