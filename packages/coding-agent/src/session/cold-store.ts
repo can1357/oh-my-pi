@@ -18,6 +18,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { logger } from "@oh-my-pi/pi-utils";
 
 /** Fields shorter than this, as JSON, stay in memory: their accessor would cost about as much. */
@@ -128,7 +130,7 @@ export class ColdStore {
 	 * Move `holder[key]` to the spill file, leaving an accessor that loads it back. No-op for a field that
 	 * is absent, stowed already, small, or not JSON-serializable, and once a spill write has failed.
 	 */
-	stow(holder: object, key: string): void {
+	stow(holder: AgentMessage, key: string): void {
 		if (this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return;
 		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
 		if (!descriptor || !("value" in descriptor) || !descriptor.configurable) return;
@@ -168,6 +170,9 @@ export class ColdStore {
 			enumerable: descriptor.enumerable,
 			configurable: true,
 		});
+		// The journal keeps the message key alive. Its cached model conversion
+		// can still point at the payload we just moved to disk.
+		invalidateMessageCache(holder);
 	}
 
 	#append(json: string): { offset: number; bytes: number } | undefined {
