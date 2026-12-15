@@ -630,7 +630,7 @@ export class FrameWriter {
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
-		const deferred = emergency && this.#alt ? undefined : this.#deferred;
+		const deferred = emergency && (this.#alt || this.#deferred?.history?.kind === "replay") ? undefined : this.#deferred;
 		this.#deferred = undefined;
 		const fill = emergency ? undefined : this.#fill;
 		this.#fill = undefined;
