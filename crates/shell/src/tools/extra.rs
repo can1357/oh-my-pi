@@ -15,7 +15,11 @@
 //! its source runs verbatim in the subshell, with no positional parameters,
 //! so pi's builtins and `scheme://` paths work in it and a missing command is
 //! the shell's own diagnostic and status 127. Environment changes (`env -i`,
-//! `-u`, `NAME=VALUE`) apply in the subshell before the command, in order.
+//! `-u`, `NAME=VALUE`) apply in the subshell: before the command, in order,
+//! except behind a single external program, which `exec`s the subshell that
+//! already carries them at its fork — so `env FOO=1 server &` is known by
+//! the server's OS pid, like `nohup server &` (`env -i` needs its masking
+//! commands, and a backgrounded call of that shape keeps its virtual pid).
 //!
 //! The subshell's stdin is what the utility asks for (the null device by
 //! default; `env`'s own stdin is the caller's fd 0). Stdout is the caller's
@@ -125,6 +129,9 @@ pub(super) struct Extra {
 	/// Labels of ended signalled commands, for the next one: a utility
 	/// restarting its command for days holds one label, not one per run.
 	spare:            Vec<u32>,
+	/// The call [holds](ShellApi::hold_callout) its background job's pid
+	/// until its one command starts: `env`, which stands for that command.
+	holds:            bool,
 }
 
 impl Extra {
@@ -136,6 +143,7 @@ impl Extra {
 			runs:    Vec::new(),
 			ended:   Vec::new(),
 			spare:   Vec::new(),
+			holds:   false,
 		}
 	}
 
@@ -149,6 +157,14 @@ impl Extra {
 				return Some(CallOutcome::Error("pi's extras need a runtime".into()));
 			};
 			self.child.label = turn.labels.fresh(api.lineage().label);
+			// `env` runs one command in its place, as `nohup` does, so a
+			// backgrounded `env … server &` may be known by the server's OS pid.
+			// Utilities that run many commands (`xargs`, `find -exec`) keep the
+			// virtual pid: no one child stands for the job.
+			if call.argv.first().is_some_and(|name| name == "env") {
+				api.hold_callout();
+				self.holds = true;
+			}
 			let (requests, received) = flume::unbounded();
 			let cancel = CancellationToken::new();
 			let mut invocation = crate::extras::invocation(
@@ -194,10 +210,22 @@ impl Extra {
 						(id, label)
 					});
 					let label = own.map_or(self.child.label, |(_, label)| label);
-					let lineage = Lineage { label, detached: false };
+					let lineage = Lineage { label, detached: false, unit: None };
 					let builtin = matches!(program, Program::Builtin);
-					let id =
-						api.run_subshell_in(script(*command, &program, &running.env_names), lineage);
+					let (script, lone_program) = script(*command, &program, &running.env_names);
+					// A held job passes to the subshell of a command that is one
+					// external program, so `$!` is its OS pid (`env FOO=1 server
+					// &`); any other command settles the job on its virtual pid now.
+					let id = if std::mem::take(&mut self.holds) {
+						if lone_program {
+							api.exec_subshell_in(script, lineage)
+						} else {
+							api.release_callout();
+							api.run_subshell_in(script, lineage)
+						}
+					} else {
+						api.run_subshell_in(script, lineage)
+					};
 					self.runs.push(Run { id, reply, own, builtin });
 				},
 				Request::Signal { id, signal } => {
@@ -283,18 +311,32 @@ fn signal_tree(turn: &Turn<'_>, label: u32, signal: Signal) {
 /// The script of one command: its environment changes, then the command,
 /// with the argv as the positional parameters (a command line runs verbatim,
 /// with none).
-fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -> Script {
+///
+/// Returns whether the script is just the one `exec`'d external
+/// ([`Program::Path`]) whose environment changes were applied to the
+/// subshell at its fork ([`Script::env`], [`Script::unexport_env`]): a
+/// background job's lone callout may then hand the job to this subshell
+/// ([`ShellApi::exec_subshell_in`]), so `$!` is the program's OS pid.
+fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -> (Script, bool) {
 	let stdin = child_stdin(command.take_stdin());
 	let stdout = child_output(command.take_stdout());
 	let stderr = child_output(command.take_stderr());
 	let mut source = Vec::new();
 	let mut foreign_env = Vec::new();
 	let mut unexport_env = Vec::new();
+	let mut sets = Vec::new();
+	// A single external program leaves the script bare (`exec …`): no
+	// leading `export`/`unset` command runs before it, which would settle
+	// the job of `env FOO=1 server &` on its virtual pid. Its changes go
+	// into the subshell's forked state instead. `Clear` needs commands to
+	// mask every exported name, so it keeps the plain script out of reach.
+	let mut plain = matches!(program, Program::Path(_));
 	for change in command.env_changes() {
 		match change {
 			// Every variable goes (a readonly one stops being exported), and
 			// every function, so no `BASH_FUNC_` export is left either.
 			EnvChange::Clear => {
+				plain = false;
 				foreign_env.push((None, None));
 				// Unsetting a command-prefix or local binding would uncover
 				// an exported outer one, so every name in the call's
@@ -328,12 +370,16 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				);
 			},
 			EnvChange::Remove(name) if is_name(name) => {
+				plain = false;
 				unexport_env.push(BString::from(name.as_bytes()));
 				source.extend_from_slice(b"unset -v ");
 				source.extend_from_slice(name.as_bytes());
 				source.extend_from_slice(b" 2>/dev/null || export -n ");
 				source.extend_from_slice(name.as_bytes());
 				source.extend_from_slice(b" 2>/dev/null; ");
+			},
+			EnvChange::Set(name, value) if plain && is_name(name) => {
+				sets.push((BString::from(name.as_bytes()), BString::from(value.as_bytes())));
 			},
 			EnvChange::Set(name, value) if is_name(name) => {
 				source.extend_from_slice(b"export ");
@@ -366,6 +412,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		},
 	}
 	let mut script = Script::command(source);
+	script.env = sets;
 	script.foreign_env = foreign_env;
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
@@ -376,7 +423,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		.dir()
 		.map(|dir| os_bytes(omp_vfs::normalize_lexically(dir).as_os_str()));
 	script.vproc = VprocSel::NewSubshellWithStdio([stdin, stdout, stderr]);
-	script
+	(script, plain)
 }
 
 /// fd 0 of a command: the null device unless the utility gave one. A host

@@ -3,11 +3,12 @@
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashSet},
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read, Write},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
+	sync::OnceLock,
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -17,8 +18,8 @@ use super::{
 	filter::WorktreeFilter,
 	normalize_path,
 	open::{
-		load_index_at, load_index_or_empty, load_index_or_head, status_with_fresh_index,
-		status_with_index,
+		load_index_at, load_index_or_empty, load_index_or_head, lock_index, status_with_fresh_index,
+		status_with_index, write_index_to_lock,
 	},
 	read::literal_pathspec,
 };
@@ -138,6 +139,7 @@ impl GitRepo {
 	/// and distinct NFC/NFD files when precompose is off stay separate.
 	pub fn stage_files(&self, files: &[String]) -> Result<()> {
 		let repo = self.gix()?;
+		let lock = lock_index(&repo, None)?;
 		let mut index = load_index_or_head(&repo, "git add")?;
 		// Whole seconds since the epoch before any file is stat'ed (see
 		// `stage_one`).
@@ -212,9 +214,10 @@ impl GitRepo {
 			);
 		}
 		index.sort_entries();
-		index
-			.write(INDEX_WRITE)
-			.map_err(|err| Error::backend("git add", err))
+		write_index_to_lock(&index, lock, INDEX_WRITE, "git add")?
+			.commit()
+			.map_err(|err| Error::backend("git add", err.error))?;
+		Ok(())
 	}
 
 	/// Reset selected index entries to HEAD while preserving the worktree.
@@ -263,7 +266,7 @@ impl GitRepo {
 		options: &CommitOptions,
 		reconcile: Option<&str>,
 	) -> Result<(String, Vec<String>)> {
-		let repo = self.gix()?;
+		let repo = self.gix_commit()?;
 		// Git rejects a malformed value before doing any work; reading it as
 		// `false` would silently write unsigned commits.
 		let sign = repo
@@ -292,23 +295,14 @@ impl GitRepo {
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, "pre-commit", &[], options)?;
+			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
 		}
-		let mut head = repo
-			.head()
-			.map_err(|err| Error::backend("git commit", err))?;
-		let old_commit = head
-			.try_peel_to_id()
-			.map_err(|err| Error::backend("git commit", err))?
-			.map(|id| id.detach());
+		let old_commit = self.head_commit(&repo)?;
 		if let Some(expected) = options.expected_head.as_deref() {
-			let expected = repo
-				.rev_parse_single(expected)
-				.map_err(|err| Error::backend("git commit resolve expected HEAD", err))?
-				.detach();
+			let expected = self.commit_id(&repo, expected)?;
 			if old_commit != Some(expected) {
 				return Err(Error::HeadMoved {
 					expected: commit_head_label(Some(expected)),
@@ -393,6 +387,7 @@ impl GitRepo {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
 				self,
+				&repo,
 				"prepare-commit-msg",
 				&[message_file.path.as_os_str(), OsStr::new("message")],
 				options,
@@ -402,7 +397,7 @@ impl GitRepo {
 			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
 		if !options.no_verify {
-			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
+			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
 		}
 		let mut message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
@@ -444,39 +439,16 @@ impl GitRepo {
 		} else {
 			None
 		};
-		let expected = old_commit
-			.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
-				gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
-			});
-		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
-			change: gix::refs::transaction::Change::Update {
-				log: gix::refs::transaction::LogChange {
-					mode:                gix::refs::transaction::RefLog::AndReference,
-					force_create_reflog: false,
-					message:             if options.amend {
-						"commit (amend)"
-					} else {
-						"commit"
-					}
-					.into(),
-				},
-				expected,
-				new: gix::refs::Target::Object(id),
+		self.swap_head(
+			&repo,
+			id,
+			old_commit,
+			if options.amend {
+				"commit (amend)"
+			} else {
+				"commit"
 			},
-			name:   "HEAD"
-				.try_into()
-				.map_err(|err| Error::backend("git commit", err))?,
-			deref:  true,
-		});
-		if let Err(err) = edit {
-			// HEAD moved after the check above, inside the hook/signing window:
-			// the swap lost, which is the `HeadMoved` this option documents, not
-			// a backend failure. Everything else keeps its backend error.
-			if let Some(moved) = head_moved_at_commit(old_commit, &err) {
-				return Err(moved);
-			}
-			return Err(Error::backend("git commit", err));
-		}
+		)?;
 		let notes = if let Some((lock, mut notes)) = prepared_index {
 			// As in Git, publish the written index after the ref swap succeeds.
 			// A failed swap drops the lock and leaves the original index in place.
@@ -491,8 +463,113 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, "post-commit", &[], options);
+		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
 		Ok((id.to_hex().to_string(), notes))
+	}
+
+	/// The commit `HEAD` names, `None` while it is unborn.
+	fn head_commit(&self, repo: &gix::Repository) -> Result<Option<gix::hash::ObjectId>> {
+		if self.is_reftable() {
+			return self
+				.head_sha()?
+				.map(|sha| parse_object_id(&sha, "git commit read HEAD"))
+				.transpose();
+		}
+		Ok(repo
+			.head()
+			.map_err(|err| Error::backend("git commit", err))?
+			.try_peel_to_id()
+			.map_err(|err| Error::backend("git commit", err))?
+			.map(|id| id.detach()))
+	}
+
+	/// The commit object `rev` names.
+	fn commit_id(&self, repo: &gix::Repository, rev: &str) -> Result<gix::hash::ObjectId> {
+		if self.is_reftable() {
+			let sha = self
+				.resolve_ref(&format!("{rev}^{{commit}}"))?
+				.ok_or_else(|| Error::ObjectNotFound { spec: rev.to_owned() })?;
+			return parse_object_id(&sha, "git commit resolve expected HEAD");
+		}
+		Ok(repo
+			.rev_parse_single(rev)
+			.map_err(|err| Error::backend("git commit resolve expected HEAD", err))?
+			.detach())
+	}
+
+	/// The tree object `treeish` names.
+	fn tree_id(&self, repo: &gix::Repository, treeish: &str) -> Result<gix::hash::ObjectId> {
+		if !self.is_reftable() {
+			return resolve_tree(repo, treeish);
+		}
+		let sha = self
+			.resolve_ref(&format!("{treeish}^{{tree}}"))?
+			.ok_or_else(|| Error::ObjectNotFound { spec: treeish.to_owned() })?;
+		parse_object_id(&sha, "git read-tree")
+	}
+
+	/// Move `HEAD` (through its branch) from `old` to `new`, failing with
+	/// [`Error::HeadMoved`] when it no longer names `old`.
+	fn swap_head(
+		&self,
+		repo: &gix::Repository,
+		new: gix::hash::ObjectId,
+		old: Option<gix::hash::ObjectId>,
+		message: &str,
+	) -> Result<()> {
+		if self.is_reftable() {
+			// The null id as the old value requires `HEAD` to be unborn.
+			let old_value = old.unwrap_or_else(|| repo.object_hash().null());
+			let args = vec![
+				"update-ref".to_owned(),
+				"-m".to_owned(),
+				message.to_owned(),
+				"HEAD".to_owned(),
+				new.to_hex().to_string(),
+				old_value.to_hex().to_string(),
+			];
+			let input = super::cli::SyncWrite { stdin: &[], env: &[] };
+			let output =
+				super::cli::run_sync_write(self.root(), &args, super::cli::COMMAND_TIMEOUT, &input)?;
+			if output.exit_code == 0 {
+				return Ok(());
+			}
+			// Only a lost swap moves HEAD; anything else keeps git's error.
+			let actual = self.head_sha()?;
+			if actual != old.map(|id| id.to_hex().to_string()) {
+				return Err(Error::HeadMoved { expected: commit_head_label(old), actual });
+			}
+			output.into_checked(&args)?;
+			return Ok(());
+		}
+		let expected = old.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
+			gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
+		});
+		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
+			change: gix::refs::transaction::Change::Update {
+				log: gix::refs::transaction::LogChange {
+					mode:                gix::refs::transaction::RefLog::AndReference,
+					force_create_reflog: false,
+					message:             message.into(),
+				},
+				expected,
+				new: gix::refs::Target::Object(new),
+			},
+			name:   "HEAD"
+				.try_into()
+				.map_err(|err| Error::backend("git commit", err))?,
+			deref:  true,
+		});
+		if let Err(err) = edit {
+			// HEAD moved after the check above, inside the hook/signing window:
+			// the swap lost, which is the `HeadMoved` this option documents, not
+			// a backend failure. Everything else keeps its backend error.
+			if let Some(moved) = head_moved_at_commit(old, &err) {
+				return Err(moved);
+			}
+			return Err(Error::backend("git commit", err));
+		}
+		Ok(())
 	}
 
 	/// Write a commit object for `tree` on top of `parents` without touching
@@ -545,7 +622,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, start)?;
 		let full = format!("refs/heads/{name}");
-		if force && branch_is_checked_out(&self.info().common_dir, &full) {
+		if force && self.branch_is_checked_out(&full)? {
 			return Err(Error::backend(
 				"git branch",
 				format!(
@@ -578,7 +655,7 @@ impl GitRepo {
 	pub fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
 		let repo = self.gix()?;
 		let full = format!("refs/heads/{name}");
-		if branch_is_checked_out(&self.info().common_dir, &full) {
+		if self.branch_is_checked_out(&full)? {
 			return Ok(false);
 		}
 		let Ok(mut reference) = repo.find_reference(&full) else {
@@ -780,7 +857,7 @@ impl GitRepo {
 	/// Write bytes as a blob and return its full object id.
 	pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
 		self
-			.gix()?
+			.gix_objects()?
 			.write_blob(bytes)
 			.map(|id| id.detach().to_hex().to_string())
 			.map_err(|err| Error::backend("git write blob", err))
@@ -792,8 +869,8 @@ impl GitRepo {
 	/// Hooks run against the private index; without skip-worktree bits they see
 	/// excluded paths as deletions.
 	pub fn read_tree_keeping_sparse(&self, treeish: &str, index_path: &Path) -> Result<()> {
-		let repo = self.gix()?;
-		let tree = resolve_tree(&repo, treeish)?;
+		let repo = self.gix_objects()?;
+		let tree = self.tree_id(&repo, treeish)?;
 		let mut index = repo
 			.index_from_tree(&tree)
 			.map_err(|e| Error::backend("git read-tree", e))?;
@@ -856,6 +933,12 @@ impl GitRepo {
 			));
 		}
 		if options.keep_changes {
+			if !self.has_worktree() {
+				return Err(Error::backend(
+					"git worktree add",
+					"keeping uncommitted changes needs a source work tree",
+				));
+			}
 			let source_head = repo
 				.head_id()
 				.map_err(|e| Error::backend("git worktree add", e))?
@@ -875,7 +958,7 @@ impl GitRepo {
 			} else {
 				format!("refs/heads/{ref_name}")
 			};
-			if branch_is_checked_out(&self.info().common_dir, &full) {
+			if self.branch_is_checked_out(&full)? {
 				return Err(Error::backend(
 					"git worktree add",
 					format!("'{full}' is already checked out"),
@@ -899,7 +982,9 @@ impl GitRepo {
 			format!("ref: {full}")
 		};
 
+		// Without a work tree there is no checkout to clone from.
 		let preferred = match options.clone {
+			_ if !self.has_worktree() => None,
 			WorktreeClone::Off => None,
 			WorktreeClone::Auto => Some(None),
 			WorktreeClone::Prefer(kind) => Some(Some(kind)),
@@ -1194,18 +1279,35 @@ impl GitRepo {
 	}
 
 	/// Resolve the executable hook `name` as git's `find_hook` does: under
-	/// `core.hooksPath` (a relative value resolves against the checkout root)
-	/// or else the shared `hooks` directory, which linked worktrees read from
-	/// the common dir. `None` when the hook is missing or not executable.
+	/// `core.hooksPath`, read as a git pathname (`~/`, `~user/` and
+	/// `%(prefix)/` expand; a relative value resolves against the checkout
+	/// root), or else the shared `hooks` directory, which linked worktrees read
+	/// from the common dir. `None` when the hook is missing or not executable.
+	///
+	/// # Errors
+	/// [`Error::Backend`] when `core.hooksPath` cannot be interpolated (e.g.
+	/// `~/` without a home directory, unknown `~user`), where git also fails.
 	pub fn hook_path(&self, name: &str) -> Result<Option<PathBuf>> {
-		let dir = self
-			.gix()?
-			.config_snapshot()
+		self.hook_path_in(&self.gix()?, name)
+	}
+
+	/// [`Self::hook_path`] read through `repo`'s config; the commit path passes
+	/// its handle so a `core.hooksPath` from `GIT_CONFIG_GLOBAL` applies.
+	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Result<Option<PathBuf>> {
+		let config = repo.config_snapshot();
+		// Git looks up `/<name>` for an empty value, so no hooks-directory
+		// hook runs; gix refuses to interpolate an empty path.
+		if config
 			.string("core.hooksPath")
-			.map_or_else(
-				|| self.info().common_dir.join("hooks"),
-				|value| self.root().join(value.to_str_lossy().as_ref()),
-			);
+			.is_some_and(|value| value.is_empty())
+		{
+			return Ok(None);
+		}
+		let configured = config
+			.trusted_path("core.hooksPath")
+			.map_err(|err| Error::backend("git core.hooksPath", err))?;
+		let dir = configured
+			.map_or_else(|| self.info().common_dir.join("hooks"), |path| self.root().join(path));
 		let hook = dir.join(name);
 		Ok(hook_is_executable(&hook).then_some(hook))
 	}
@@ -1227,7 +1329,12 @@ impl GitRepo {
 	}
 
 	/// Prune linked-worktree administration entries whose back-reference
-	/// vanished.
+	/// vanished. As `git worktree prune`, a locked entry is kept and a
+	/// relative `gitdir` is read from the entry's own directory. Stricter
+	/// than git, a final symlink is never followed (git follows one in a
+	/// relative `gitdir`), and an entry it cannot judge (an unreadable
+	/// `gitdir`, a target whose lookup fails other than with "not found")
+	/// and a file in place of an entry's directory are kept.
 	pub fn worktree_prune(&self) -> Result<()> {
 		let root = self.info().common_dir.join("worktrees");
 		let Ok(entries) = fs::read_dir(&root) else {
@@ -1235,13 +1342,41 @@ impl GitRepo {
 		};
 		for entry in entries {
 			let entry = entry?;
-			let back = fs::read_to_string(entry.path().join("gitdir")).unwrap_or_default();
-			if back.trim().is_empty() || !Path::new(back.trim()).exists() {
+			if worktree_entry_is_dead(&entry.path()) {
 				fs::remove_dir_all(entry.path())?;
 			}
 		}
 		Ok(())
 	}
+}
+
+/// Whether a `worktrees/<id>` administration entry may be pruned.
+///
+/// `locked` and the `gitdir` target are tested without following a final
+/// symlink: a dangling link is something there, not something gone. Git does
+/// the same for `locked` and an absolute target, but resolves a relative
+/// target through its last symlink first. A relative `gitdir` (git writes one
+/// with `worktree.useRelativePaths`) is joined to the entry's directory, as
+/// git joins it. Anything under `worktrees/` that is not a directory is kept.
+fn worktree_entry_is_dead(entry: &Path) -> bool {
+	if !entry.is_dir() || !is_not_found(fs::symlink_metadata(entry.join("locked"))) {
+		return false;
+	}
+	let back = match fs::read_to_string(entry.join("gitdir")) {
+		Ok(back) => back,
+		Err(err) => return err.kind() == io::ErrorKind::NotFound,
+	};
+	let back = Path::new(back.trim());
+	if back.as_os_str().is_empty() {
+		return true;
+	}
+	is_not_found(fs::symlink_metadata(entry.join(back)))
+}
+
+/// Whether a metadata lookup found nothing at its path (any other error means
+/// it cannot tell).
+fn is_not_found(metadata: io::Result<fs::Metadata>) -> bool {
+	matches!(metadata, Err(err) if err.kind() == io::ErrorKind::NotFound)
 }
 
 /// One call's commit message. Dropped on every exit, including hook, signer,
@@ -1302,14 +1437,19 @@ const SESSION_HOOK_ENV: [(&str, &str); 3] =
 /// failure.
 fn run_commit_hook(
 	repository: &GitRepo,
+	repo: &gix::Repository,
 	name: &str,
 	args: &[&OsStr],
 	options: &CommitOptions,
 ) -> Result<()> {
-	let configured = hook_configured(repository, name)?;
-	let mut command = match repository.hook_path(name)? {
+	let configured = hook_configured(repo, name);
+	let mut command = match repository.hook_path_in(repo, name)? {
 		// Windows CreateProcess cannot execute a shebang script directly.
-		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
+		Some(hook) if !configured && !cfg!(windows) => {
+			let mut command = Command::new(hook);
+			export_git_exec_path(&mut command, repository.root());
+			command
+		},
 		None if !configured => return Ok(()),
 		// Only git runs config-defined hooks, together with the hooks-directory
 		// file in its own order, and through its own shell on Windows, exactly
@@ -1369,17 +1509,56 @@ fn run_commit_hook(
 	})
 }
 
+/// Give a hook the helper executes itself what git's `setup_path()` exports to
+/// every hook `git commit` runs: `GIT_EXEC_PATH`, and that directory first on
+/// `PATH`. Formatters test the variable to detect hook mode and otherwise stage
+/// the whole worktree diff. Both stay inherited when [`git_exec_path`] has no
+/// answer.
+fn export_git_exec_path(command: &mut Command, cwd: &Path) {
+	let Some(exec_path) = git_exec_path(cwd) else {
+		return;
+	};
+	// Git keeps the exported value verbatim, but anchors the PATH entry
+	// before starting the hook so it survives a change of directory.
+	let mut path = cwd.join(&exec_path).into_os_string();
+	if let Some(inherited) = std::env::var_os("PATH") {
+		path.push(if cfg!(windows) { ";" } else { ":" });
+		path.push(inherited);
+	}
+	command.env("GIT_EXEC_PATH", exec_path).env("PATH", path);
+}
+
+/// Git's exec directory as `git --exec-path` resolves it: a non-empty
+/// `GIT_EXEC_PATH` verbatim, bytes intact, else the installation's built-in
+/// directory. `None` when git cannot report the built-in directory or reports
+/// one that is not UTF-8, which the captured output can only hold lossily.
+fn git_exec_path(cwd: &Path) -> Option<OsString> {
+	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
+		return Some(path);
+	}
+	static BUILT_IN: OnceLock<Option<String>> = OnceLock::new();
+	BUILT_IN
+		.get_or_init(|| {
+			let args = ["--exec-path".to_owned()];
+			let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
+			let path = out.stdout.trim_end_matches(['\r', '\n']);
+			(out.exit_code == 0 && !path.is_empty() && !path.contains(char::REPLACEMENT_CHARACTER))
+				.then(|| path.to_owned())
+		})
+		.as_ref()
+		.map(OsString::from)
+}
+
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
 /// config-defined hooks in addition to the hooks-directory file; whether one is
 /// disabled or lacks a command is left to `git hook run`.
-fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
-	Ok(repository
-		.gix()?
+fn hook_configured(repo: &gix::Repository, name: &str) -> bool {
+	repo
 		.config_snapshot()
 		.sections_by_name("hook")
 		.into_iter()
 		.flatten()
-		.any(|section| section.values("event").iter().any(|event| event == name)))
+		.any(|section| section.values("event").iter().any(|event| event == name))
 }
 
 /// Write a signed commit object through `git commit-tree -S`, which runs the
@@ -1596,6 +1775,11 @@ fn resolve_commit(repo: &gix::Repository, spec: &str) -> Result<gix::hash::Objec
 		.peel_to_commit()
 		.map(|commit| commit.id)
 		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })
+}
+
+/// An object id the git CLI printed.
+fn parse_object_id(hex: &str, op: &'static str) -> Result<gix::hash::ObjectId> {
+	gix::hash::ObjectId::from_hex(hex.trim().as_bytes()).map_err(|err| Error::backend(op, err))
 }
 
 fn resolve_tree(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
@@ -2638,17 +2822,25 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 	name
 }
 
-fn branch_is_checked_out(common: &Path, full_ref: &str) -> bool {
-	let expected = format!("ref: {full_ref}");
-	if fs::read_to_string(common.join("HEAD")).is_ok_and(|head| head.trim() == expected) {
-		return true;
+impl GitRepo {
+	/// Whether a worktree of the repository has `full_ref` checked out. A bare
+	/// repository's own `HEAD` checks nothing out, as git's `is_shared_symref`
+	/// skips a bare main worktree.
+	fn branch_is_checked_out(&self, full_ref: &str) -> Result<bool> {
+		let common = &self.info().common_dir;
+		let expected = format!("ref: {full_ref}");
+		let points_at =
+			|head: &Path| fs::read_to_string(head).is_ok_and(|head| head.trim() == expected);
+		if points_at(&common.join("HEAD")) && !self.is_common_repo_bare()? {
+			return Ok(true);
+		}
+		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+			return Ok(false);
+		};
+		Ok(entries
+			.filter_map(std::result::Result::ok)
+			.any(|entry| points_at(&entry.path().join("HEAD"))))
 	}
-	let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-		return false;
-	};
-	entries.filter_map(std::result::Result::ok).any(|entry| {
-		fs::read_to_string(entry.path().join("HEAD")).is_ok_and(|head| head.trim() == expected)
-	})
 }
 
 fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
@@ -3143,6 +3335,65 @@ mod tests {
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}
 
+	/// Compare native and helper hook environments with an unset, relative, or
+	/// non-UTF-8 `GIT_EXEC_PATH`. The PATH entry must work even after the hook
+	/// changes directories, and the exported bytes must stay intact.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_see_git_exec_path_like_git_commit() {
+		use std::os::unix::ffi::OsStrExt;
+		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
+		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
+			let relative = OsStr::new("relative-git-exec");
+			let non_utf8 = OsStr::from_bytes(b"/tmp/git-exec-\xff");
+			for exec_path in [None, Some(relative), Some(non_utf8)] {
+				let mut command = Command::new(std::env::current_exe().unwrap());
+				command
+					.args(["--exact", TEST])
+					.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
+					.env_remove("GIT_EXEC_PATH");
+				if let Some(exec_path) = exec_path {
+					command.env("GIT_EXEC_PATH", exec_path);
+				}
+				let output = command.output().unwrap();
+				let stdout = String::from_utf8_lossy(&output.stdout);
+				// A renamed test would run nothing and pass.
+				assert!(
+					output.status.success() && stdout.contains(" 1 passed;"),
+					"GIT_EXEC_PATH={exec_path:?}: {stdout}{}",
+					String::from_utf8_lossy(&output.stderr)
+				);
+			}
+			return;
+		}
+		let (temp, _) = fixture();
+		// Git can spell a symlinked temp root (such as /var on macOS)
+		// differently.
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let repo = GitRepo::require(&root).unwrap();
+		let log = temp.path().join(".git").join("env");
+		install_hook(
+			&temp,
+			"pre-commit",
+			&format!(
+				"printf '%s\\n%s\\n' \"${{GIT_EXEC_PATH-unset}}\" \"$PATH\" > '{}'",
+				log.display()
+			),
+		);
+		git(&root, &["commit", "-q", "--allow-empty", "-m", "native"]);
+		let native = fs::read(&log).unwrap();
+		assert!(!native.starts_with(b"unset\n"), "{}", String::from_utf8_lossy(&native));
+		let alt = alternate_index(&temp);
+		repo
+			.commit_create("helper", &CommitOptions {
+				allow_empty: true,
+				index_path: Some(alt),
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(fs::read(&log).unwrap(), native);
+	}
+
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
 	/// `git commit` runs them; older git ignores them on both paths.
 	#[cfg(unix)]
@@ -3171,6 +3422,44 @@ mod tests {
 		let repo = GitRepo::require(temp.path()).unwrap();
 		assert_eq!(repo.commit_create("policy", &options).is_err(), git_rejects);
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]) == head, git_rejects);
+	}
+
+	/// `core.hooksPath` is a git pathname: `~/` expands to `$HOME` (#22113).
+	/// The test re-runs itself with a temporary `HOME` holding the hook.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_path_expands_home() {
+		const TEST: &str = "git::mutate::tests::commit_hooks_path_expands_home";
+		if std::env::var_os("OMP_VCS_HOOKS_PATH_HOME_CHILD").is_none() {
+			let home = tempfile::tempdir().unwrap();
+			let output = Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", TEST])
+				.env("OMP_VCS_HOOKS_PATH_HOME_CHILD", "1")
+				.env("HOME", home.path())
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			// A renamed test would run nothing and pass.
+			assert!(
+				output.status.success() && stdout.contains(" 1 passed;"),
+				"{stdout}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			return;
+		}
+		let hooks = PathBuf::from(std::env::var_os("HOME").unwrap()).join("hooks");
+		fs::create_dir_all(&hooks).unwrap();
+		let log = hooks.join("calls.log");
+		for name in ["pre-commit", "commit-msg"] {
+			write_hook(&hooks.join(name), &format!("echo {name} >> '{}'", log.display()), true);
+		}
+		let (temp, _) = fixture();
+		git(temp.path(), &["config", "core.hooksPath", "~/hooks"]);
+		let repo = GitRepo::require(temp.path()).unwrap();
+		repo
+			.commit_create("hooked", &CommitOptions { allow_empty: true, ..Default::default() })
+			.unwrap();
+		assert_eq!(fs::read_to_string(&log).unwrap(), "pre-commit\ncommit-msg\n");
 	}
 
 	#[cfg(unix)]
@@ -3305,6 +3594,26 @@ mod tests {
 		assert_ne!(stat("a").mtime, gix::index::entry::stat::Time::default(), "a records its mtime");
 		assert_eq!(stat("b"), gix::index::entry::Stat::default(), "a racy stat is not recorded");
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  a");
+	}
+
+	#[test]
+	fn stage_files_waits_for_another_process_to_release_the_index_lock() {
+		// Regression: `git add` gave up at once on a held `index.lock` (an
+		// agent's `git status`), so AI staging left its new files unstaged.
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("new.txt"), "new\n").unwrap();
+		let lock = temp.path().join(".git/index.lock");
+		fs::write(&lock, b"").unwrap();
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				std::thread::sleep(std::time::Duration::from_millis(150));
+				fs::remove_file(&lock).unwrap();
+			});
+			repo
+				.stage_files(&["new.txt".to_owned()])
+				.expect("stage once the lock is free");
+		});
+		assert_eq!(git(temp.path(), &["status", "--porcelain", "new.txt"]), "A  new.txt");
 	}
 
 	#[test]
@@ -3958,6 +4267,110 @@ mod tests {
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
 	}
 
+	/// `worktree_prune` drops only an entry whose checkout is known to be
+	/// gone and that nobody locked. As `git worktree prune`, it keeps a
+	/// locked entry (a worktree on a disk that is not mounted here) and
+	/// reads a relative `gitdir` from the entry's directory. It does not
+	/// follow a final symlink: a dangling `locked`, or a dangling `.git`
+	/// where the checkout's `.git` was, keeps the entry (git keeps both as
+	/// well for an absolute `gitdir`). Stricter than git, it also keeps an
+	/// entry it cannot judge: a `gitdir` it cannot read, a target it cannot
+	/// check, or a file in place of the entry's directory.
+	#[test]
+	fn worktree_prune_keeps_locked_and_unsure_entries() {
+		let (_temp, repo) = fixture();
+		let add = |name: &str| {
+			let dir = tempfile::tempdir().unwrap();
+			let linked = dir.path().join(name);
+			repo
+				.worktree_add(&linked, "main", WorktreeAddOptions {
+					detach:       true,
+					clone:        WorktreeClone::Off,
+					keep_changes: false,
+				})
+				.unwrap();
+			let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
+			// Set the lock state here, whatever an add-time wrapper did.
+			let _ = fs::remove_file(admin.join("locked"));
+			(dir, linked, admin)
+		};
+		let (_live_dir, _live, live) = add("live");
+		let (dead_dir, _dead, dead) = add("dead");
+		let (locked_dir, _locked, locked) = add("locked");
+		fs::write(locked.join("locked"), "on a disk that is not mounted\n").unwrap();
+		drop(dead_dir);
+		drop(locked_dir);
+		#[cfg(unix)]
+		let (dangling_lock, dangling_git, _dangling_git_dir) = {
+			let nowhere = tempfile::tempdir().unwrap().path().join("nowhere");
+			let (dangling_lock_dir, _, dangling_lock) = add("dangling-lock");
+			std::os::unix::fs::symlink(&nowhere, dangling_lock.join("locked")).unwrap();
+			drop(dangling_lock_dir);
+			let (dangling_git_dir, dangling_git_worktree, dangling_git) = add("dangling-git");
+			fs::remove_file(dangling_git_worktree.join(".git")).unwrap();
+			std::os::unix::fs::symlink(&nowhere, dangling_git_worktree.join(".git")).unwrap();
+			(dangling_lock, dangling_git, dangling_git_dir)
+		};
+		let worktrees = repo.info().common_dir.join("worktrees");
+		let relative = worktrees.join("relative");
+		fs::create_dir_all(&relative).unwrap();
+		fs::write(relative.join("gitdir"), "../../elsewhere/.git\n").unwrap();
+		// A relative `gitdir` that names, from the entry's directory, a
+		// checkout which is there.
+		let relative_live = worktrees.join("relative-live");
+		fs::create_dir_all(&relative_live).unwrap();
+		let relative_checkout = repo.info().common_dir.join("relative-checkout");
+		fs::create_dir_all(&relative_checkout).unwrap();
+		fs::write(relative_checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+		fs::write(relative_live.join("gitdir"), "../../relative-checkout/.git\n").unwrap();
+		let no_gitdir = worktrees.join("no-gitdir");
+		fs::create_dir_all(&no_gitdir).unwrap();
+		let empty_gitdir = worktrees.join("empty-gitdir");
+		fs::create_dir_all(&empty_gitdir).unwrap();
+		fs::write(empty_gitdir.join("gitdir"), "\n").unwrap();
+		// A directory in place of the `gitdir` file cannot be read as one.
+		let unreadable_gitdir = worktrees.join("unreadable-gitdir");
+		fs::create_dir_all(unreadable_gitdir.join("gitdir")).unwrap();
+		let not_a_directory = worktrees.join("not-a-directory");
+		fs::write(&not_a_directory, "").unwrap();
+		#[cfg(unix)]
+		let (unknowable, _loop_dir) = {
+			// A lookup through a link to itself fails with ELOOP, not "not found".
+			let loop_dir = tempfile::tempdir().unwrap();
+			let looped = loop_dir.path().join("loop");
+			std::os::unix::fs::symlink(&looped, &looped).unwrap();
+			let unknowable = worktrees.join("unknowable-target");
+			fs::create_dir_all(&unknowable).unwrap();
+			let target = looped.join("checkout/.git");
+			fs::write(unknowable.join("gitdir"), format!("{}\n", target.display())).unwrap();
+			(unknowable, loop_dir)
+		};
+
+		repo.worktree_prune().unwrap();
+
+		assert!(live.exists(), "a live worktree's entry was pruned");
+		assert!(!dead.exists(), "a dead worktree's entry was kept");
+		assert!(locked.exists(), "a locked dead worktree's entry was pruned");
+		assert!(!relative.exists(), "an entry whose relative gitdir names nothing was kept");
+		assert!(relative_live.exists(), "an entry whose relative gitdir names a checkout was pruned");
+		assert!(!no_gitdir.exists(), "an entry with no gitdir file was kept");
+		assert!(!empty_gitdir.exists(), "an entry with an empty gitdir was kept");
+		assert!(unreadable_gitdir.exists(), "an entry whose gitdir cannot be read was pruned");
+		assert!(not_a_directory.exists(), "a file in place of an entry was pruned");
+		#[cfg(unix)]
+		{
+			assert!(
+				dangling_lock.exists(),
+				"a dead worktree's entry whose `locked` is a dangling link was pruned"
+			);
+			assert!(
+				dangling_git.exists(),
+				"an entry whose checkout's `.git` is a dangling link was pruned"
+			);
+			assert!(unknowable.exists(), "an entry whose target cannot be checked was pruned");
+		}
+	}
+
 	#[test]
 	fn clone_first_worktree_reconciles_source_state_to_target_tree() {
 		let (temp, repo) = fixture();
@@ -4265,6 +4678,38 @@ mod tests {
 		assert_eq!(git(&linked, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 		assert_eq!(git(&linked, &["status", "--porcelain"]), "");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	// `git -C <bare> worktree add` must use the bare repository even when it is
+	// nested in a checkout, and the bare `HEAD` checks out nothing (git's rule).
+	#[test]
+	fn worktree_add_from_a_bare_repository_nested_in_a_checkout() {
+		let (temp, _) = fixture();
+		let bare = temp.path().join("mirrors").join("bare.git");
+		git(temp.path(), &["clone", "-q", "--bare", ".", &bare.to_string_lossy()]);
+		git(&bare, &["config", "core.autocrlf", "false"]);
+
+		let enclosing = GitRepo::discover(&bare).unwrap().unwrap();
+		assert_eq!(enclosing.root(), temp.path(), "plain discovery climbs to the checkout");
+		let repo = GitRepo::discover_with_git_dirs(&bare.join("refs"))
+			.unwrap()
+			.unwrap();
+		assert_eq!(repo.root(), bare);
+		assert!(!repo.has_worktree());
+
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("wt");
+		let result = repo
+			.worktree_add(&linked, "main", WorktreeAddOptions {
+				detach:       false,
+				clone:        WorktreeClone::Auto,
+				keep_changes: false,
+			})
+			.unwrap();
+		assert_eq!(result.cloned_with, None);
+		assert_eq!(git(&linked, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+		assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "one\n");
+		assert!(git(&bare, &["worktree", "list"]).contains("[main]"));
 	}
 
 	#[test]

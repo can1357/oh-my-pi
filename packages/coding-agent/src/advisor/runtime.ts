@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -13,12 +13,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import { ADVISOR_RENDER_OPTIONS, advisorToolIOTransform, renderAdvisorDeltaChunks } from "./delta-split";
+import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -41,6 +42,12 @@ export interface AdvisorAgent {
 	 * turn `Agent.#runLoop` records on its internal state.
 	 */
 	rollbackTo?(count: number): void;
+	/**
+	 * Index in `state.messages` where the latest `prompt()`'s messages begin,
+	 * when maintenance inside the prompt can rewrite the history before it.
+	 * Defaults to the message count taken before the prompt.
+	 */
+	reviewStart?(): number;
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
@@ -96,10 +103,10 @@ export interface AdvisorRuntimeHost {
 	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
 	notifyFailure?(error: unknown): void;
-	/** Signal that the advisor paused on a quota/rate-limit after host-level
-	 *  recovery (credential switch, fallback chain) declined. Cleared only by
-	 *  an explicit reset (`/new`, config rebuild, session restart). */
+	/** Signal that the advisor paused on a quota/rate-limit after host-level recovery declined. */
 	notifyQuotaExhausted?(): void;
+	/** Watch for an available credential while quota-paused. Return the watcher cleanup. */
+	watchQuotaRecovery?(resume: () => void): () => void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
 	/** Called once the runtime finishes draining its review backlog (or
@@ -367,13 +374,9 @@ export class AdvisorRuntime {
 	 *  being retried/requeued into the post-reset conversation. */
 	#epoch = 0;
 	disposed = false;
-	/** Quota/usage-limit pause state. When `true`, the advisor stops processing
-	 *  turns and drops new deltas until a {@link reset} clears it (compaction,
-	 *  image drop, shake, session switch, rebuild, or restart). There is no
-	 *  timer-based auto-resume: provider quota windows (5h/7d) are far longer
-	 *  than any reasonable timer, and premature retries waste calls and
-	 *  re-trigger the same error. */
+	/** Keep the failed batch queued until credential recovery or an explicit reset. */
 	#quotaExhausted = false;
+	#stopWatchingQuotaRecovery: (() => void) | undefined;
 
 	constructor(
 		private readonly agent: AdvisorAgent,
@@ -599,20 +602,7 @@ export class AdvisorRuntime {
 		options?: { waitThroughRecovery?: boolean },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
-		if (
-			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
-			this.#quotaExhausted ||
-			this.#halted ||
-			// A paused runtime cannot drain until the transition resumes; release
-			// every waiter, as `pauseForSessionTransition` does for existing ones.
-			this.#sessionTransitionPaused ||
-			// An advisor mid-failure/retry must NEVER gate the primary agent:
-			// its backlog cannot drain until the retry cycle resolves, and the
-			// primary would otherwise park for the full catch-up budget.
-			(this.#failing && !waitThroughRecovery)
-		)
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
 			return Promise.resolve(this.#backlog < threshold);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const finish = (caughtUp: boolean): void => {
@@ -636,10 +626,33 @@ export class AdvisorRuntime {
 		return promise;
 	}
 
+	/** Whether {@link waitForCatchup} with these arguments would park its caller instead of returning at once. */
+	parksCatchup(threshold: number, signal?: AbortSignal): boolean {
+		return this.#parksCatchup(threshold, signal, false);
+	}
+
+	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !(
+			this.disposed ||
+			signal?.aborted ||
+			this.#backlog < threshold ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			// A paused runtime cannot drain until the transition resumes; release
+			// every waiter, as `pauseForSessionTransition` does for existing ones.
+			this.#sessionTransitionPaused ||
+			// An advisor mid-failure/retry must NEVER gate the primary agent:
+			// its backlog cannot drain until the retry cycle resolves, and the
+			// primary would otherwise park for the full catch-up budget.
+			(this.#failing && !waitThroughRecovery)
+		);
+	}
+
 	dispose(): void {
 		this.#iterationAbort?.abort("advisor disposed");
 		this.disposed = true;
 		this.#epoch++;
+		this.#clearQuotaRecoveryWatcher();
 		this.#pending = [];
 		this.#held = [];
 		this.#backlog = 0;
@@ -739,6 +752,25 @@ export class AdvisorRuntime {
 		if (!this.#quotaExhausted && !this.#halted) void this.#drain();
 	}
 
+	#clearQuotaRecoveryWatcher(): void {
+		const stop = this.#stopWatchingQuotaRecovery;
+		this.#stopWatchingQuotaRecovery = undefined;
+		stop?.();
+	}
+
+	#watchQuotaRecovery(epoch: number): void {
+		this.#stopWatchingQuotaRecovery = this.host.watchQuotaRecovery?.(() => {
+			// A host may signal during registration, while the failed drain still owns
+			// the busy flag. Defer until the latch and watcher are fully installed.
+			queueMicrotask(() => {
+				if (this.disposed || this.#epoch !== epoch || !this.#quotaExhausted) return;
+				this.#clearQuotaRecoveryWatcher();
+				this.#quotaExhausted = false;
+				void this.#drain();
+			});
+		});
+	}
+
 	/**
 	 * Re-prime the advisor after a history rewrite (compaction, session
 	 * switch/resume, branch). Clears the advisor's own (non-persisted) context
@@ -753,6 +785,7 @@ export class AdvisorRuntime {
 		// inferring it from payload markers after the fact.
 		this.#iterationAbort?.abort("advisor reset");
 		this.#epoch++;
+		this.#clearQuotaRecoveryWatcher();
 		this.#sessionTransitionPaused = false;
 		this.#quotaExhausted = false;
 		this.#halted = false;
@@ -1016,7 +1049,7 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
-				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -1058,7 +1091,7 @@ export class AdvisorRuntime {
 					const newMsg: Record<string, unknown> = current as unknown as Record<string, unknown>;
 					const differingFields: string[] = [];
 					for (const key of new Set([...Object.keys(oldMsg), ...Object.keys(newMsg)])) {
-						if (JSON.stringify(oldMsg[key]) !== JSON.stringify(newMsg[key])) differingFields.push(key);
+						if (!Bun.deepEquals(oldMsg[key], newMsg[key])) differingFields.push(key);
 					}
 					logger.debug("advisor delivered prefix changed", { index: i, role: newMsg.role, differingFields });
 				} catch {}
@@ -1137,9 +1170,8 @@ export class AdvisorRuntime {
 	 * Drop the user batch + synthetic assistant-error turn `Agent.#runLoop`
 	 * appended for a failed prompt so a retry replays a clean baseline and the
 	 * dropped-after-3 path never leaks orphan failures into the next successful
-	 * run. Prefers the agent's own `rollbackTo` (which also re-syncs its
-	 * append-only context); falls back to truncating `state.messages` for tests
-	 * that hand-roll a minimal facade.
+	 * run. Prefers the agent's own `rollbackTo`; falls back to truncating
+	 * `state.messages` for tests that hand-roll a minimal facade.
 	 */
 	#restoreSeenContextInFlight(): void {
 		if (!this.#seenContextInFlight) return;
@@ -1461,6 +1493,10 @@ export class AdvisorRuntime {
 				// orphan failures into the next successful run's context.
 				const messageSnapshot = this.agent.state.messages.length;
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
+				// Maintenance inside the prompt can rewrite the history before the
+				// review; the agent then reports where the review now begins.
+				let prompted = false;
+				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
 				try {
 					this.host.beginAdvisorUpdate?.(wip);
 					// Candidate 4 (multi-message split): deliver the Session update as
@@ -1474,6 +1510,7 @@ export class AdvisorRuntime {
 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
 					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
 					const prompt = this.agent.prompt(promptInput);
+					prompted = true;
 					this.#promptInFlight = prompt;
 					try {
 						await prompt;
@@ -1491,7 +1528,7 @@ export class AdvisorRuntime {
 					// completes the turn. Sessions can legitimately have nothing to advise
 					// on for any number of consecutive turns, so silence is never warned
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
-					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(messageSnapshot));
+					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
 					if (turnError) throw turnError;
 					success = true;
 					this.#seenContextInFlight = undefined;
@@ -1511,12 +1548,12 @@ export class AdvisorRuntime {
 					}
 				} catch (err) {
 					if (this.#sessionTransitionPaused) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#pending.unshift(...popped);
 						continue;
 					}
 					if (this.#superseded) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
@@ -1531,8 +1568,9 @@ export class AdvisorRuntime {
 					// the fallback switch below.
 					this.#failing = true;
 					this.#releaseFailureWaiters();
-					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
-					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
+					const failedStart = reviewStart();
+					const failedMessages = this.agent.state.messages.slice(failedStart);
+					const terminalFailure = this.#terminalAssistantFailure(failedStart);
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
@@ -1551,7 +1589,7 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
-					this.#rollbackFailedTurn(messageSnapshot);
+					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
@@ -1682,20 +1720,16 @@ export class AdvisorRuntime {
 						continue;
 					}
 					if (AIError.isUsageLimit(err)) {
-						// Host recovery (credential switch / fallback chain) declined:
-						// pause on the quota latch instead of burning retries — provider
-						// quota windows (5h/7d) outlast any retry budget. The batch is
-						// requeued and the backlog stays visible so reset() replays it.
+						// Host recovery declined. Keep the failed review queued without
+						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });
 						this.#quotaExhausted = true;
 						this.#consecutiveFailures = 0;
 						this.#failureNotified = false;
-						// Render before clearing: the requeued text must be obfuscated
-						// against the full advisor value set this batch was prepared under.
-						const text = batch();
-						this.#clearSeenContext();
+						// Rollback restored the pre-turn dedup state. Preserve it and the
+						// advisor transcript for the retry, just as for immediate recovery.
 						this.#pending.unshift({
-							text,
+							text: batch(),
 							rawMessages,
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
@@ -1703,6 +1737,11 @@ export class AdvisorRuntime {
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						this.#wakeAllWaiters();
+						try {
+							this.#watchQuotaRecovery(epoch);
+						} catch (watchErr) {
+							logger.warn("advisor quota recovery watcher failed", { err: String(watchErr) });
+						}
 						try {
 							this.host.notifyQuotaExhausted?.();
 						} catch (notifyErr) {
@@ -1832,7 +1871,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,
@@ -1943,7 +1982,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { command: string };
 			const command = formatExecutionSourcePreview(
 				msg.command,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
@@ -1951,7 +1990,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { code: string };
 			const code = formatExecutionSourcePreview(
 				msg.code,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}

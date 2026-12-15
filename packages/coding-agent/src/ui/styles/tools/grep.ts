@@ -19,52 +19,43 @@ import { moreItem, pathText, type SearchHead, searchHeadRows, type TreeItem, tre
 /** Rows of output (tree rows, notes, the summary) shown collapsed / expanded. */
 const COLLAPSED_ROWS = 6;
 const EXPANDED_ROWS = 24;
+/** Context rows kept above the first match when an oversized expanded file starts at it. */
+const MATCH_LEAD_ROWS = 2;
 
-/** A group's rows: its path, then `*N│` / ` N│` rows; undefined when they take more than `room` rows. */
-function groupItem(
-	cx: PaintContext,
-	{ links, headerlessFile }: GrepTerm,
-	group: GrepGroup,
-	compact: boolean,
-	marked: boolean,
-	room: number,
-): { readonly rows: string[]; readonly matches: number } | undefined {
-	const theme = cx.theme;
+/** Paint admitted rows. Hidden predecessors in the same source run still set lexer state. */
+function groupItem(cx: PaintContext, term: GrepTerm, group: GrepGroup, shown: readonly number[]): string[] {
+	const { theme } = cx;
 	const { lines } = group;
-	// Count and pick rows before highlighting: a group that does not fit is never painted.
-	const shown: number[] = [];
-	let matches = 0;
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]!;
-		if (line.match || !marked) matches++;
-		else if (compact) continue;
-		shown.push(i);
-	}
-	if ((group.path ? 1 : 0) + shown.length > room) return undefined;
-	const owner = group.path ?? links?.scope ?? headerlessFile;
-	const lang = languageFromPath(group.path ?? headerlessFile ?? "");
-	let code: string[] | undefined;
-	if (lang && supportsLanguage(lang) && shown.length > 0) {
-		// Gaps may hide a closing delimiter: only adjacent source lines share lexer state, and
-		// each run is its own cache entry, so runs a repaint leaves unchanged stay cached.
-		// Hidden context rows still feed the lexer; rows past the last shown one do not.
-		code = [];
-		const last = shown[shown.length - 1]!;
-		for (let first = 0; first <= last;) {
+	const owner = group.path ?? term.links?.scope ?? term.headerlessFile;
+	const lang = languageFromPath(group.path ?? term.headerlessFile ?? "");
+	const highlight = lang && supportsLanguage(lang);
+	const rows = group.path ? [groupedLink(cx, term.links, owner, pathText(theme, group.path))] : [];
+	for (let i = 0; i < shown.length;) {
+		const index = shown[i]!;
+		let first = index;
+		let last = index;
+		let end = i + 1;
+		let code: string[] | undefined;
+		if (highlight) {
+			while (first > 0 && lines[first - 1]!.line + 1 === lines[first]!.line) first--;
+			for (let j = index + 1; end < shown.length && lines[j]!.line === lines[j - 1]!.line + 1; j++) {
+				if (j === shown[end]) {
+					last = j;
+					end++;
+				}
+			}
 			let source = lines[first]!.text;
-			let end = first + 1;
-			while (end <= last && lines[end]!.line === lines[end - 1]!.line + 1) source += `\n${lines[end++]!.text}`;
-			code.push(...highlightCode(source, lang, theme));
-			first = end;
+			for (let j = first + 1; j <= last; j++) source += `\n${lines[j]!.text}`;
+			code = highlightCode(source, lang, theme);
+		}
+		for (; i < end; i++) {
+			const j = shown[i]!;
+			const line = lines[j]!;
+			const text = code?.[j - first] ?? theme.fg("muted", line.text);
+			rows.push(groupedLink(cx, term.links, owner, theme.fg("muted", line.prefix) + replaceTabs(text), line.line));
 		}
 	}
-	const rows: string[] = group.path ? [groupedLink(cx, links, owner, pathText(theme, group.path))] : [];
-	for (const i of shown) {
-		const line = lines[i]!;
-		const text = code ? code[i]! : theme.fg("muted", line.text);
-		rows.push(groupedLink(cx, links, owner, theme.fg("muted", line.prefix) + replaceTabs(text), line.line));
-	}
-	return { rows, matches };
+	return rows;
 }
 
 function paintGrep(node: UiNode, cx: PaintContext): Block {
@@ -82,9 +73,9 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const isResult = term.error !== undefined || term.output !== undefined || term.detailed === true;
 	const truncated = props.badges?.some(badge => badge.text === "truncated") ?? false;
 	const meta: string[] = [];
+	const plain = !term.detailed ? term.output?.split("\n").filter(line => line.trim() !== "") : undefined;
 	if (term.detailed && term.matchCount === 0) meta.push(theme.fg("warning", "0 matches"));
-	else if (term.output !== undefined && !term.detailed)
-		meta.push(`${term.output.split("\n").filter(line => line.trim() !== "").length} items`);
+	else if (plain) meta.push(`${plain.length} items`);
 	else if (term.detailed)
 		for (const fact of props.meta ?? []) if (typeof fact === "string" && !fact.startsWith("in ")) meta.push(fact);
 	if (truncated) meta.push(theme.fg("warning", "truncated"));
@@ -112,13 +103,11 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const notes = term.notes ?? [];
 	const noteRows = notes.flatMap(note => wrap(theme.fg("warning", note), cx.width));
 	if (term.output === undefined) return { rows: [...rows, ...noteRows], heading };
-	if (!term.detailed) {
-		const lines = term.output.split("\n").filter(line => line.trim() !== "");
-		const items: TreeItem[] = lines.map(line => [theme.fg("muted", replaceTabs(line))]);
-		const shown =
-			!expanded && items.length > COLLAPSED_ROWS
-				? [...items.slice(0, COLLAPSED_ROWS - 1), moreItem(theme, items.length - (COLLAPSED_ROWS - 1), "items")]
-				: items;
+	if (plain) {
+		const count = !expanded && plain.length > COLLAPSED_ROWS ? COLLAPSED_ROWS - 1 : plain.length;
+		const shown: TreeItem[] = [];
+		for (let i = 0; i < count; i++) shown.push([theme.fg("muted", replaceTabs(plain[i]!))]);
+		if (count < plain.length) shown.push(moreItem(theme, plain.length - count, "items"));
 		return { rows: [...rows, ...treeRows(theme, shown, cx.width)], heading };
 	}
 	const groups = parseGrepOutput(term.output);
@@ -128,17 +117,47 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const items: TreeItem[] = [];
 	let used = 0;
 	let shownMatches = 0;
-	for (let i = 0; i < groups.length; i++) {
-		const item = groupItem(cx, term, groups[i]!, !expanded, marked, budget - used);
-		if (!item) break;
-		const more = i < groups.length - 1 || shownMatches + item.matches < total;
-		if (used + item.rows.length + (more ? 1 : 0) > budget) break;
-		items.push(item.rows);
-		used += item.rows.length;
-		shownMatches += item.matches;
+	let shownLines = 0;
+	let i = 0;
+	for (; i < groups.length; i++) {
+		const group = groups[i]!;
+		const { lines } = group;
+		const matches = marked ? lines.reduce((n, line) => n + Number(line.match), 0) : lines.length;
+		const compact = !expanded && marked;
+		const count = compact ? matches : lines.length;
+		const more = i < groups.length - 1 || shownMatches + matches < total;
+		const room = budget - used - Number(Boolean(group.path));
+		let take = count;
+		let start = 0;
+		if (count + Number(more) > room) {
+			if (!expanded || items.length || room <= 1) break;
+			take = room - 1;
+			// Long leading context must not crowd the first match out of the preview.
+			const firstMatch = lines.findIndex(line => line.match);
+			if (firstMatch >= take) {
+				const lead = Math.min(MATCH_LEAD_ROWS, take - 1);
+				start = Math.max(0, Math.min(firstMatch - lead, count - take));
+			}
+		}
+		const shown: number[] = [];
+		for (let j = start; j < lines.length && shown.length < take; j++) {
+			if (compact && !lines[j]!.match) continue;
+			shown.push(j);
+			if (!marked || lines[j]!.match) shownMatches++;
+		}
+		shownLines += shown.length;
+		const item = groupItem(cx, term, group, shown);
+		items.push(item);
+		used += item.length;
+		if (take < count) break;
 	}
 	if (shownMatches < total)
 		items.push(moreItem(theme, total - shownMatches, total - shownMatches === 1 ? "match" : "matches"));
+	else if (expanded && i < groups.length) {
+		// All matches fit, but some context did not; file headers are not source lines.
+		const hidden = groups.reduce((n, group) => n + group.lines.length, 0) - shownLines;
+		items.push(moreItem(theme, hidden, hidden === 1 ? "line" : "lines"));
+	}
 	return { rows: [...rows, ...treeRows(theme, items, cx.width), ...noteRows], heading };
 }
 

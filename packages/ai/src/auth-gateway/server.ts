@@ -34,6 +34,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
@@ -74,6 +75,7 @@ import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
+import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
@@ -193,6 +195,28 @@ function normalizeGatewayThinking(model: Model<Api>, options: SimpleStreamOption
 	}
 }
 
+/**
+ * The client's `response_format` when it asks for structured output
+ * (`json_object` / `json_schema`), or `undefined` when absent or `{type:"text"}`
+ * (the default every API already serves).
+ */
+function structuredResponseFormat(responseFormat: unknown): unknown {
+	if (responseFormat === undefined) return undefined;
+	if (typeof responseFormat === "object" && responseFormat !== null && "type" in responseFormat) {
+		if (responseFormat.type === "text") return undefined;
+	}
+	return responseFormat;
+}
+
+/**
+ * Structured output is forwarded only to Chat Completions upstreams, which take
+ * `response_format` verbatim. Any other wire would return unconstrained text as
+ * a 200, so the request is rejected and the caller can fall back on purpose.
+ */
+function responseFormatUnsupported(model: Model<Api>): string {
+	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
+}
+
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
 	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
 	const { options } = parsed;
@@ -231,6 +255,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.forceReasoningOff = options.forceReasoningOff;
 	}
 	if (options.hideThinkingSummary !== undefined) opts.hideThinkingSummary = options.hideThinkingSummary;
+	if (options.reasoningSummary !== undefined) opts.reasoningSummary = options.reasoningSummary;
 	if (options.taskBudget !== undefined) opts.taskBudget = options.taskBudget;
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
@@ -249,7 +274,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.thinkingBudgets = { ...opts.thinkingBudgets, ...options.thinkingBudgets };
 	}
 	normalizeGatewayThinking(model, opts);
-	if (options.explicitThinkingBudgetTokens !== undefined) {
+	if (options.explicitThinkingBudgetTokens !== undefined && opts.reasoning !== Effort.Persistent) {
 		// Mirror Rust's `resolve_thinking_budget`: explicit budget pins onto
 		// whichever effort the client requested (or High when unspecified) and
 		// ALSO sets the effort so providers that gate on `reasoning` actually
@@ -261,6 +286,18 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		};
 		opts.reasoning ??= effort;
 	}
+	const responseFormat = structuredResponseFormat(options.responseFormat);
+	if (responseFormat !== undefined) {
+		// The route already rejected non-Chat-Completions models; a provider
+		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
+		// check the model the payload is actually built for.
+		opts.onPayload = (payload, payloadModel = model) => {
+			if (payloadModel.api !== "openai-completions") {
+				throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
+			}
+			return { ...(payload as Record<string, unknown>), response_format: responseFormat };
+		};
+	}
 	// Fields that don't yet have a matching pi-ai `SimpleStreamOptions` slot.
 	// Surfaced once in debug logs so they show up when wiring a new provider,
 	// but NEVER widened into `options.extra` — every consumer would have to
@@ -271,8 +308,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		options.previousResponseId !== undefined ||
 		options.seed !== undefined ||
 		options.logitBias !== undefined ||
-		options.user !== undefined ||
-		options.responseFormat !== undefined
+		options.user !== undefined
 	) {
 		logger.debug("auth-gateway dropped unsupported typed options", {
 			api: model.api,
@@ -281,7 +317,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 			seed: options.seed,
 			hasLogitBias: options.logitBias !== undefined,
 			user: options.user,
-			hasResponseFormat: options.responseFormat !== undefined,
 		});
 	}
 	return opts;
@@ -497,6 +532,9 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
+	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
+	}
 
 	const supportsOpenAIImageFileReferences =
 		model.api === "openai-responses" ||
@@ -781,7 +819,7 @@ interface ModelListRow {
 	display_name: string;
 	context_length?: number;
 	max_output_tokens?: number;
-	input_modalities: ("text" | "image")[];
+	input_modalities: ("text" | "image" | "audio")[];
 	supports_tools?: boolean;
 }
 
@@ -840,6 +878,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/audio/transcriptions": true,
 	"/v1/embeddings": true,
 	"/v1/rerank": true,
+	"/v1/spotlight": true,
 	"/v1/videos": true,
 	"/v1/models": true,
 	"/v1/pi/models": true,
@@ -962,6 +1001,12 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Rerank, OpenRouter wire.
 			if (req.method === "POST" && pathname === "/v1/rerank") {
 				return await handleRerank(opts, req, peer);
+			}
+
+			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
+			// under the gateway's stencil.so credential.
+			if (req.method === "POST" && pathname === "/v1/spotlight") {
+				return await handleSpotlight(opts, req, peer);
 			}
 
 			// Video generation, OpenRouter's asynchronous wire: submit, then poll

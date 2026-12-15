@@ -44,7 +44,7 @@ export class LeanSessionKit {
 	readonly modelRegistry: ModelRegistry;
 	readonly sessions: AgentSession[] = [];
 
-	constructor(prefix = "@pi-sdk-lean-", { keys = [], registry }: LeanKitOptions = {}) {
+	constructor(prefix = "pi-sdk-lean-", { keys = [], registry }: LeanKitOptions = {}) {
 		this.dir = TempDir.createSync(prefix);
 		this.authStorage = createInMemoryAuthStorage();
 		for (const provider of keys) this.authStorage.keys.setRuntime(provider, "test-key");
@@ -88,13 +88,20 @@ export class LeanSessionKit {
 	}
 }
 
-/** Answers every `fetch` with {@link sseOk} and returns the request bodies; undo with `vi.restoreAllMocks()`. */
-export function captureFetchBodies(onRequest?: (bodies: string[]) => void): string[] {
+/**
+ * Answers every `fetch` with {@link sseOk} and returns the bodies of requests sent under `options.url`
+ * (every request without it), so a stray request from other work cannot take a slot; undo with
+ * `vi.restoreAllMocks()`.
+ */
+export function captureFetchBodies(onRequest?: (bodies: string[]) => void, options?: { url?: string }): string[] {
 	const bodies: string[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
-		asGlobalFetch((_input, init) => {
-			bodies.push(String(init?.body ?? ""));
-			onRequest?.(bodies);
+		asGlobalFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (!options?.url || url.startsWith(options.url)) {
+				bodies.push(String(init?.body ?? ""));
+				onRequest?.(bodies);
+			}
 			return sseOk();
 		}),
 	);

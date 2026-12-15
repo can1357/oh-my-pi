@@ -5,8 +5,13 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { startService } from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 let tempDir: string;
 let localRoot: string;
@@ -23,8 +28,6 @@ beforeEach(async () => {
 		getSessionFile: () => null,
 		localProtocolOptions,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 		}),
 		getClientBridge: () => undefined,
@@ -156,7 +159,7 @@ describe("bash internal URLs through the shell filesystem", () => {
 	});
 });
 
-describe("bash writes to handler-written URLs", () => {
+describe("bash proc:// and other handler-written URLs", () => {
 	let manager: AsyncJobManager;
 
 	beforeEach(() => {
@@ -165,14 +168,84 @@ describe("bash writes to handler-written URLs", () => {
 			...session,
 			getSessionId: () => tempDir,
 			asyncJobManager: manager,
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": false, "launch.enabled": false }),
 		} as unknown as ToolSession;
 	});
 
 	afterEach(() => manager.dispose());
 
+	it("lists and recursively searches a background job's retained streams", async () => {
+		const started = await new BashTool(session).execute("bg", {
+			command: "printf 'pipe-needle\\n' | wc -l; printf 'file-needle\\n' > capture.log",
+			timeout: 1,
+		});
+		const id = started.details?.async?.jobId;
+		if (!id) throw new Error("expected a background job");
+		await manager.waitForAll();
+
+		const streams = `proc://${id}/streams`;
+		const found = await run(`rg -nH needle ${streams}`);
+		expect(found.text).toContain(`${streams}/1:1:pipe-needle`);
+		expect(found.text).toContain(`${streams}/2:1:file-needle`);
+		expect(found.isError).toBeUndefined();
+
+		const listed = await run(`ls -1 ${streams}`);
+		expect(listed.text.trim().split("\n")).toEqual(["0", "1", "2"]);
+		expect(listed.isError).toBeUndefined();
+		const root = await run("ls -1 proc://");
+		expect(root.text.trim()).toBe(id);
+		expect(root.isError).toBeUndefined();
+
+		const filesystem = new InternalUrlFilesystem({ context: { session, cwd: tempDir }, tier: "read" });
+		const listingError = async (jobId: string) =>
+			(await filesystem.handle({ op: ShellFsOp.ReadDir, path: `proc://${jobId}/streams` })).error?.message;
+		expect(await listingError("not-a-job")).toBe("Background job not found: not-a-job");
+		const noStreams = manager.register("eval", "not a bash job", async () => "done");
+		expect(await listingError(noStreams)).toContain("has no streams: only bash jobs");
+		manager.evictCompletedJobs();
+		expect(await listingError(id)).toContain("No streams kept:");
+	});
+
+	it("omits ambiguous job and service IDs from proc:// shell traversal", async () => {
+		cfgLaunchEnabled.override(session.settings, true);
+		const daemon = await IsolatedDaemon.create();
+		try {
+			const collision = manager.register("bash", "colliding job", async () => "traversal-needle", {
+				id: "collision",
+			});
+			const job = manager.register("bash", "unique job", async () => "traversal-needle", { id: "unique-job" });
+			const service = "unique-service";
+			await manager.waitForAll();
+			for (const name of [collision, service]) {
+				const started = await startService(session, {
+					name,
+					command: "printf 'traversal-needle\\n'; sleep 30",
+					pty: false,
+					ready: { log: "traversal-needle" },
+				});
+				daemon.track(...started.daemon.pids);
+			}
+
+			const filesystem = new InternalUrlFilesystem({ context: { session, cwd: tempDir }, tier: "read" });
+			await expect(filesystem.readPrefix(`proc://${collision}`, 64)).rejects.toThrow("is ambiguous");
+
+			const found = await run("rg -H traversal-needle proc://");
+			expect(found.text.trim().split("\n").sort()).toEqual([
+				`proc://${job}:traversal-needle`,
+				`proc://${service}:traversal-needle`,
+			]);
+			expect(found.isError).toBeUndefined();
+
+			const listed = await run("ls -1 proc://");
+			expect(listed.text.trim().split("\n").sort()).toEqual([job, service]);
+			expect(listed.isError).toBeUndefined();
+		} finally {
+			await daemon.dispose();
+		}
+	});
+
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
-		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true, timeout: 0 });
+		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
 
@@ -192,33 +265,5 @@ describe("bash writes to handler-written URLs", () => {
 		const appended = await run("echo true >> cfg://async/enabled; echo status=$?");
 		expect(appended.text).toContain("status=1");
 		expect(appended.text).toContain("truncate (>) instead of appending (>>)");
-	});
-});
-
-describe("bash replies through out://", () => {
-	it("carries each closed redirect as a reply, live and in the final result, without touching the output", async () => {
-		const frames: unknown[] = [];
-		const result = await new BashTool({ ...session, tuiTranscript: true }).execute(
-			"call",
-			{ command: "printf '**first**\\n' > out://; echo between; echo second >> out://" },
-			undefined,
-			update => frames.push(update.details),
-		);
-		expect(textOf(result)).toBe("between\n");
-		expect(result.details?.replies).toEqual(["**first**\n", "second\n"]);
-		// The first reply reaches the card while the command still runs.
-		expect(frames).toContainEqual({ replies: ["**first**\n"] });
-	});
-
-	it("drops an oversize reply instead of showing a truncated one, and refuses reads", async () => {
-		const big = await new BashTool({ ...session, tuiTranscript: true }).execute("call", {
-			// `yes` rather than /dev/zero, which Windows lacks.
-			command: "yes a | head -c 70000 | tr '\\n' a > out://; echo status=$?",
-		});
-		// Unix spells the rejected write by its errno text; Windows has no EFBIG errno and keeps the code.
-		expect(textOf(big)).toMatch(/File too large|EFBIG/);
-		expect(textOf(big)).toContain("status=1");
-		expect(big.details?.replies).toBeUndefined();
-		expect((await run("cat out://; echo status=$?")).text).toContain("status=1");
 	});
 });

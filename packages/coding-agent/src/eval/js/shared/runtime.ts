@@ -20,17 +20,24 @@ import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
 import { JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
+import type { RunTouchLog } from "../worker-protocol";
+import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
 import type { JsStatusEvent } from "./types";
+
+/** The run's print sites (see {@link admitView}), kept on its hooks. */
+const kViewSites: unique symbol = Symbol("eval.viewSites");
 
 /**
  * Per-run callbacks. Runtime globals resolve these from AsyncLocalStorage so
  * overlapping async cells can route output/tool calls back to their own run.
  */
 export interface RuntimeHooks {
+	/** The small views each print site sent this run, or -1 once it sent a full-size one. */
+	[kViewSites]?: Map<string, number>;
 	onText(chunk: string): void;
 	onDisplay(output: EvalDisplayOutput): void;
-	callTool(name: string, args: unknown): Promise<unknown>;
+	callTool(name: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
 	/**
 	 * Called by `run` right before the cell's code is evaluated, once compiling it (which may load Babel) finished;
 	 * a throw fails the run without evaluating the cell.
@@ -68,8 +75,12 @@ export interface RunContext {
 	/** Internal-URL roots the run started with; a later run's {@link JsRuntime.setLocalRoots} must not move them. */
 	localRoots: Record<string, string>;
 	filename?: string;
+	/** Where the run logs what it changes (`file-tracking.ts`). */
+	touchLog?: RunTouchLog;
 	finalExpressionSet: boolean;
 	finalExpressionValue: unknown;
+	/** False once the cell returns, even in async work that inherited its context. */
+	active: boolean;
 }
 
 export interface RuntimeOptions {
@@ -97,11 +108,11 @@ const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const DECIMAL_CSV_RE = /^\d{1,3}(?:,\d{1,3})*$/;
 
 const PRELUDE_GLOBAL_KEYS = [
-	"__omp_js_prelude_loaded__",
 	"__omp_tools__",
 	"console",
 	"print",
 	"tool",
+	"functions",
 	"completion",
 	"output",
 	"agent",
@@ -199,7 +210,7 @@ export class JsRuntime {
 	#reservedGlobalKeys = new Set<string>();
 	#installedPreludes = new Map<string, EvalPreludeSource>();
 	#disposed = false;
-	#runHookResolver = () => this.#als.getStore()?.hooks;
+	#guestConsole: OutputProperty = { value: undefined };
 
 	#ownGlobal(key: string): void {
 		if (this.#ownedGlobalKeys.has(key)) return;
@@ -250,9 +261,21 @@ export class JsRuntime {
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
 			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			writeText: async (filePath, text) => {
+				const hooks = this.#activeHooks("write");
+				// Outside a run there is no host session to journal it under; write in place.
+				// `__write__`: host handler in `eval/write-bridge.ts`.
+				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
+				else await Bun.write(filePath, text);
+			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
 		this.#install(opts.extraGlobals);
+	}
+
+	/** The touch log of the run whose code is executing now; undefined outside a run or when it keeps none. */
+	touchLog(): RunTouchLog | undefined {
+		return this.#als.getStore()?.touchLog;
 	}
 
 	get cwd(): string {
@@ -270,7 +293,7 @@ export class JsRuntime {
 		// runtime's next run; run()/setRunScope still assert exclusive ownership.
 		this.#cwd = cwd;
 		this.#session.cwd = cwd;
-		if (activeGlobalRunOwner === null || activeGlobalRunOwner === this.#globalOwner) {
+		if (!activeGlobalRun || activeGlobalRun.owner === this.#globalOwner) {
 			this.#activateGlobals("set cwd");
 		}
 	}
@@ -293,6 +316,10 @@ export class JsRuntime {
 	setRunScope(scope: Record<string, unknown>): void {
 		this.#activateGlobals("set run scope");
 		for (const key in scope) {
+			if (key === "console") {
+				this.#guestConsole.value = scope[key];
+				continue;
+			}
 			this.#ownGlobal(key);
 			(globalThis as Record<string, unknown>)[key] = scope[key];
 			recordGlobalValue(key, this.#globalOwner);
@@ -337,89 +364,118 @@ export class JsRuntime {
 	/** Read a prelude-owned global from this runtime's active global set. */
 	getGlobal(name: string): unknown {
 		this.#activateGlobals("read runtime global");
-		return Reflect.get(globalThis, name);
+		return name === "console" ? this.#guestConsole.value : Reflect.get(globalThis, name);
 	}
 
 	/** Invoke a callback inside this runtime's async run context. */
-	async runCallback<T>(runId: string, hooks: RuntimeHooks, callback: () => T | Promise<T>): Promise<T> {
-		this.#activateGlobals("run callback");
-		const leaveRun = enterGlobalRun(this.#globalOwner, "run callback");
-		const context: RunContext = {
-			runId,
-			hooks,
-			cwd: this.#cwd,
-			localRoots: this.#localRoots,
-			finalExpressionSet: false,
-			finalExpressionValue: undefined,
-		};
-		try {
-			return await this.#als.run(context, callback);
-		} finally {
-			this.#recordGlobals();
-			leaveRun();
-		}
+	runCallback<T>(runId: string, hooks: RuntimeHooks, callback: () => T | Promise<T>): Promise<T> {
+		return this.#withRun(
+			"run callback",
+			{
+				runId,
+				hooks,
+				cwd: this.#cwd,
+				localRoots: this.#localRoots,
+				finalExpressionSet: false,
+				finalExpressionValue: undefined,
+				active: true,
+			},
+			callback,
+		);
 	}
 
-	async run(
+	run(
 		code: string,
 		filename: string | undefined,
 		hooks: RuntimeHooks,
-		options: { runId?: string; cwd?: string; localRoots?: Record<string, string> } = {},
+		options: { runId?: string; cwd?: string; localRoots?: Record<string, string>; touchLog?: RunTouchLog } = {},
 	): Promise<unknown> {
-		this.#activateGlobals("run code");
-		const leaveRun = enterGlobalRun(this.#globalOwner, "run code");
 		const context: RunContext = {
 			runId: options.runId ?? crypto.randomUUID(),
 			hooks,
 			cwd: options.cwd ?? this.#cwd,
 			localRoots: options.localRoots ?? this.#localRoots,
 			filename,
+			touchLog: options.touchLog,
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
+			active: true,
 		};
+		return this.#withRun("run code", context, async () => {
+			const wrapped = await wrapCode(code);
+			let value: unknown;
+			hooks.onEvaluate?.();
+			try {
+				value = indirectEval(wrapped.source, filename);
+			} catch (error) {
+				// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
+				// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
+				// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
+				if (error instanceof SyntaxError && !compiles(wrapped.source)) {
+					throw (await diagnoseCellSyntaxError(code)) ?? error;
+				}
+				throw error;
+			}
+			if (wrapped.finalExpressionReturned) {
+				const awaited = await awaitMaybePromise(value);
+				if (context.finalExpressionSet) {
+					const finalValue = context.finalExpressionValue;
+					context.finalExpressionSet = false;
+					context.finalExpressionValue = undefined;
+					const settled = await awaitMaybePromise(finalValue);
+					return wrapped.finalExpressionSuppressed ? undefined : settled;
+				}
+				return awaited;
+			}
+			// Classification is best-effort; keep the engine's completion for valid syntax
+			// the parser does not understand rather than silently dropping its result.
+			if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
+			// The async wrapper's value is an explicit top-level `return`. A plain script's completion
+			// value is whatever statement ran last (an `if` body, the expression before a trailing
+			// `const`); as in Python, that is not the cell's result.
+			if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
+			// Discard the displayed value, not its failure: assigned promises must still
+			// settle inside this run instead of rejecting unhandled in a persistent worker.
+			await awaitMaybePromise(value);
+			return undefined;
+		});
+	}
+
+	async #withRun<T>(action: string, context: RunContext, callback: () => T | Promise<T>): Promise<T> {
+		this.#activateGlobals(action);
+		const run = (activeGlobalRun ??= this.#captureOutput());
+		run.depth++;
 		try {
-			return await this.#als.run(context, async () => {
-				const wrapped = await wrapCode(code);
-				let value: unknown;
-				hooks.onEvaluate?.();
-				try {
-					value = indirectEval(wrapped.source, filename);
-				} catch (error) {
-					// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
-					// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
-					// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
-					if (error instanceof SyntaxError && !compiles(wrapped.source)) {
-						throw (await diagnoseCellSyntaxError(code)) ?? error;
-					}
-					throw error;
-				}
-				if (wrapped.finalExpressionReturned) {
-					const awaited = await awaitMaybePromise(value);
-					if (context.finalExpressionSet) {
-						const finalValue = context.finalExpressionValue;
-						context.finalExpressionSet = false;
-						context.finalExpressionValue = undefined;
-						const settled = await awaitMaybePromise(finalValue);
-						return wrapped.finalExpressionSuppressed ? undefined : settled;
-					}
-					return awaited;
-				}
-				// Classification is best-effort; keep the engine's completion for valid syntax
-				// the parser does not understand rather than silently dropping its result.
-				if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
-				// The async wrapper's value is an explicit top-level `return`. A plain script's completion
-				// value is whatever statement ran last (an `if` body, the expression before a trailing
-				// `const`); as in Python, that is not the cell's result.
-				if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
-				// Discard the displayed value, not its failure: assigned promises must still
-				// settle inside this run instead of rejecting unhandled in a persistent worker.
-				await awaitMaybePromise(value);
-				return undefined;
-			});
+			return await this.#als.run(context, callback);
 		} finally {
-			this.#recordGlobals();
-			leaveRun();
+			context.active = false;
+			try {
+				this.#recordGlobals();
+			} finally {
+				// A disposed owner's late leave must not touch another owner's output or depth.
+				if (activeGlobalRun === run && --run.depth === 0) closeGlobalRun(run);
+			}
 		}
+	}
+
+	#captureOutput(): GlobalRun {
+		const activeHooks = () => {
+			const run = this.#als.getStore();
+			return !this.#disposed && run?.active ? run.hooks : undefined;
+		};
+		const restoreConsole = scopeOutputProperty(globalThis, "console", this.#guestConsole, activeHooks);
+		const restoreStdout = captureStream(process.stdout, activeHooks);
+		const restoreStderr = captureStream(process.stderr, activeHooks);
+		return {
+			owner: this.#globalOwner,
+			depth: 0,
+			activeHooks,
+			restoreOutput() {
+				restoreStderr();
+				restoreStdout();
+				restoreConsole();
+			},
+		};
 	}
 
 	/** Echoes a cell's final value exactly as `console.log(value)` would; `undefined` prints nothing. */
@@ -484,11 +540,17 @@ export class JsRuntime {
 		assertCanUseGlobalOwner(this.#globalOwner, "initialize a JS runtime");
 		const injected: Record<string, unknown> = {
 			__omp_session__: this.#session,
+			// A previous runtime may still own its initialized prelude globals.
+			// This runtime needs its own console bridge, not the restored host console.
+			__omp_js_prelude_loaded__: false,
 			__omp_helpers__: this.helpers,
-			__omp_call_tool__: async (name: string, args: unknown) => {
+			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
 				if (!hooks) return undefined;
-				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks);
+				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
+				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
+				signal?.throwIfAborted();
+				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), hooks);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
@@ -502,13 +564,13 @@ export class JsRuntime {
 				const resolved = await this.#moduleLoader.resolveForRun(baseDir, source);
 				if (resolved.mode === "local") return resolved.value;
 				const target = resolved.target;
-				return options !== undefined ? await import(target, options) : await import(target);
+				return trackedBuiltin(target, options !== undefined ? await import(target, options) : await import(target));
 			},
 			__omp_import_from__: async (moduleUrl: string, source: string, options?: ImportCallOptions) => {
 				const resolved = await this.#moduleLoader.resolveForModule(moduleUrl, source, this.#activeCwd());
 				if (resolved.mode === "local") return resolved.value;
 				const target = resolved.target;
-				return options !== undefined ? await import(target, options) : await import(target);
+				return trackedBuiltin(target, options !== undefined ? await import(target, options) : await import(target));
 			},
 			__omp_get_require__: (moduleUrl?: string) => this.#activeRequire(moduleUrl),
 			__omp_get_filename__: (moduleUrl?: string) => this.#moduleFilename(moduleUrl),
@@ -519,7 +581,7 @@ export class JsRuntime {
 			},
 			__omp_log__: (level: string, ...args: unknown[]) => {
 				const hooks = this.#activeHooks("log");
-				if (hooks) logConsoleArgs(level, args, hooks);
+				if (hooks) logConsoleArgs(level, args, hooks, callSite);
 			},
 			__omp_table__: (...args: unknown[]) => {
 				const hooks = this.#activeHooks("table");
@@ -566,27 +628,26 @@ export class JsRuntime {
 
 		this.#reservedGlobalKeys = allGlobalKeys;
 		for (const key of allGlobalKeys) {
-			this.#ownGlobal(key);
+			if (key !== "console") this.#ownGlobal(key);
 		}
 
-		Object.assign(globalThis, injected, extraGlobals ?? {});
-		// Prelude assigns console bridge + short aliases (`read`, `write`, `tool`, `print`, ...)
-		// onto globalThis. Must run after helpers are in place.
-		indirectEval(JAVASCRIPT_PRELUDE_SOURCE);
-		for (const key of allGlobalKeys) recordGlobalValue(key, this.#globalOwner);
-		RUN_HOOK_RESOLVERS.add(this.#runHookResolver);
-		patchStdioOnce();
+		const hostConsole = globalThis.console;
+		try {
+			Object.assign(globalThis, injected, extraGlobals ?? {});
+			// The prelude assigns its console bridge and aliases after helpers are in place.
+			indirectEval(JAVASCRIPT_PRELUDE_SOURCE);
+			this.#guestConsole.value = globalThis.console;
+		} finally {
+			globalThis.console = hostConsole;
+		}
+		this.#recordGlobals();
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		// Disposal releases realm run ownership, so a run abandoned by timeout cannot hold it forever.
-		if (activeGlobalRunOwner === this.#globalOwner) {
-			activeGlobalRunOwner = null;
-			activeGlobalRunDepth = 0;
-		}
-		RUN_HOOK_RESOLVERS.delete(this.#runHookResolver);
+		if (activeGlobalRun?.owner === this.#globalOwner) closeGlobalRun(activeGlobalRun);
 		for (const key of this.#ownedGlobalKeys) releaseGlobalKey(key, this.#globalOwner);
 		this.#ownedGlobalKeys.clear();
 		this.#reservedGlobalKeys.clear();
@@ -664,11 +725,17 @@ function releaseGlobalKey(key: string, owner: symbol): void {
 // Plain globalThis cannot safely serve two different runtimes at the same instant:
 // helpers dereference reserved globals on every call. Sequential cmux tab revisits
 // re-activate their owner stack; overlapping cross-runtime runs fail explicitly.
-let activeGlobalRunOwner: symbol | null = null;
-let activeGlobalRunDepth = 0;
+interface GlobalRun {
+	owner: symbol;
+	depth: number;
+	activeHooks: () => RuntimeHooks | undefined;
+	restoreOutput: () => void;
+}
+
+let activeGlobalRun: GlobalRun | undefined;
 
 function assertCanUseGlobalOwner(owner: symbol, action: string): void {
-	if (activeGlobalRunOwner === null || activeGlobalRunOwner === owner) return;
+	if (!activeGlobalRun || activeGlobalRun.owner === owner) return;
 	throw new Error(`Cannot ${action} while another same-realm JS runtime is running`);
 }
 
@@ -685,64 +752,61 @@ function activateGlobalOwner(owner: symbol, keys: Iterable<string>, action: stri
 	}
 }
 
-function enterGlobalRun(owner: symbol, action: string): () => void {
-	assertCanUseGlobalOwner(owner, action);
-	activeGlobalRunOwner = owner;
-	activeGlobalRunDepth++;
-	let left = false;
+function closeGlobalRun(run: GlobalRun): void {
+	activeGlobalRun = undefined;
+	run.restoreOutput();
+}
+
+interface OutputProperty {
+	value: unknown;
+}
+
+/** Present the guest binding only in an active cell; unrelated host tasks still see their original binding. */
+function scopeOutputProperty(
+	target: object,
+	key: string,
+	guest: OutputProperty,
+	activeHooks: () => RuntimeHooks | undefined,
+): () => void {
+	let host = Object.getOwnPropertyDescriptor(target, key);
+	const inherited = host ? undefined : Reflect.get(target, key);
+	Object.defineProperty(target, key, {
+		configurable: true,
+		enumerable: host?.enumerable ?? false,
+		get() {
+			if (activeHooks()) return guest.value;
+			if (!host) return inherited;
+			return "value" in host ? host.value : host.get?.call(target);
+		},
+		set(value: unknown) {
+			if (activeHooks()) guest.value = value;
+			else if (host && !("value" in host)) host.set?.call(target, value);
+			else {
+				host ??= { configurable: true, enumerable: true, writable: true };
+				host.value = value;
+			}
+		},
+	});
 	return () => {
-		if (left) return;
-		left = true;
-		// A disposed owner's late leave must not touch another owner's depth.
-		if (activeGlobalRunOwner !== owner) return;
-		activeGlobalRunDepth--;
-		if (activeGlobalRunDepth === 0) activeGlobalRunOwner = null;
+		if (host) Object.defineProperty(target, key, host);
+		else Reflect.deleteProperty(target, key);
 	};
 }
 
-/** Resolvers for each live runtime's active-run hooks (one per JsRuntime instance). */
-const RUN_HOOK_RESOLVERS = new Set<() => RuntimeHooks | undefined>();
-
-/** Streams whose `write` the runtime has already wrapped (patch-once guard). */
-const PATCHED_STDIO_STREAMS = new WeakSet<NodeJS.WriteStream>();
-
-/** Hooks for whichever registered runtime currently has an active run, if any. */
-function activeRunHooks(): RuntimeHooks | undefined {
-	for (const resolve of RUN_HOOK_RESOLVERS) {
-		const hooks = resolve();
-		if (hooks) return hooks;
-	}
-	return undefined;
-}
-
-/**
- * Wrap `process.stdout` / `process.stderr` `write` exactly once per process so
- * user `process.stdout.write(...)` lands in the active run's text sink. Models
- * reach for it out of Node habit, but `process` is intentionally the host
- * worker's real object (see {@link JsRuntime} `#install`), so unrouted writes
- * escape to the worker's own stdio and never reach the cell — and `write()`
- * returns a boolean, so a cell ending in `process.stdout.write("x")` captured
- * `true` while losing the text. Patch only the `write` method (never replace
- * `process`), preserve exact bytes (no trailing newline), and fall through to
- * the real stream when no run is active so the worker's own logging is intact.
- */
-function patchStdioOnce(): void {
-	const streams: NodeJS.WriteStream[] = [process.stdout, process.stderr];
-	for (const stream of streams) {
-		if (!stream || PATCHED_STDIO_STREAMS.has(stream)) continue;
-		PATCHED_STDIO_STREAMS.add(stream);
-		const original = stream.write.bind(stream) as (...args: unknown[]) => boolean;
-		const routed = (chunk: unknown, encoding?: unknown, callback?: unknown): boolean => {
-			const hooks = activeRunHooks();
-			if (!hooks) return original(chunk, encoding, callback);
-			const cb = typeof encoding === "function" ? encoding : callback;
-			const enc = typeof encoding === "string" ? (encoding as BufferEncoding) : undefined;
-			hooks.onText(chunkToString(chunk, enc));
-			if (typeof cb === "function") (cb as (error?: Error | null) => void)();
-			return true;
-		};
-		stream.write = routed as unknown as typeof stream.write;
-	}
+/** Route explicit writes without replacing the real `process` object or adding a newline. */
+function captureStream(stream: NodeJS.WriteStream, activeHooks: () => RuntimeHooks | undefined): () => void {
+	const original = stream.write;
+	const write = function (chunk: unknown, encoding?: unknown, callback?: unknown): boolean {
+		// A module may retain this function across cells and runtime owners.
+		const hooks = activeGlobalRun?.activeHooks();
+		if (!hooks) return Reflect.apply(original, stream, arguments);
+		const cb = typeof encoding === "function" ? encoding : callback;
+		const enc = typeof encoding === "string" ? (encoding as BufferEncoding) : undefined;
+		hooks.onText(chunkToString(chunk, enc));
+		if (typeof cb === "function") (cb as (error?: Error | null) => void)();
+		return true;
+	};
+	return scopeOutputProperty(stream, "write", { value: write }, activeHooks);
 }
 
 /** Coerce a `write()` chunk to text, honoring an explicit encoding for byte chunks. */
@@ -752,8 +816,12 @@ function chunkToString(chunk: unknown, encoding?: BufferEncoding): string {
 	return String(chunk);
 }
 
-/** Inspect text or JSON text longer than this (or spanning lines) also gets a JSON tree view. */
+/** Inspect text or JSON text printed on one line this short is a small view (see `EvalDisplayOutput`). */
 const JSON_VIEW_MIN_CHARS = 80;
+/** Small views a print site sends before it sends a full-size one; past that its values stay text. */
+const SMALL_VIEWS_PER_SITE = 64;
+/** Blank to the end of the line: what may follow a view a print keeps. */
+const LINE_END = /[ \t]*\r?\n/y;
 /** The host drops views whose JSON exceeds 32 KiB; longer JSON text is not parsed for one. */
 const JSON_TEXT_VIEW_MAX_CHARS = 32 * 1024;
 const JSON_TEXT_START = /^\s*[[{]/;
@@ -780,12 +848,17 @@ function toJsonValue(value: unknown): unknown {
 	}
 }
 
-/** A JSON view of a printed string holding a JSON object or array, when long or multi-line. */
+/** A JSON view of `text`, printed for `value`; small when `text` is short and on one line. */
+function jsonView(text: string, value: unknown): EvalDisplayOutput {
+	const small = text.length <= JSON_VIEW_MIN_CHARS && !text.includes("\n");
+	return { type: "view", text, view: { kind: "json", value }, ...(small ? { small } : {}) };
+}
+
+/** A JSON view of a printed string holding a JSON object or array. */
 function jsonTextView(text: string): EvalDisplayOutput | undefined {
-	if (text.length <= JSON_VIEW_MIN_CHARS && !text.includes("\n")) return undefined;
 	if (text.length > JSON_TEXT_VIEW_MAX_CHARS || !JSON_TEXT_START.test(text)) return undefined;
 	try {
-		return { type: "view", text, view: { kind: "json", value: JSON.parse(text) } };
+		return jsonView(text, JSON.parse(text));
 	} catch {
 		return undefined;
 	}
@@ -806,29 +879,63 @@ function formatConsoleArg(arg: unknown): ConsolePiece {
 		}
 	}
 	const text = util.inspect(arg, { depth: 6, colors: false, breakLength: 120 });
-	if (
-		arg !== null &&
-		typeof arg === "object" &&
-		isPlainStructure(arg) &&
-		(text.length > JSON_VIEW_MIN_CHARS || text.includes("\n"))
-	) {
+	if (arg !== null && typeof arg === "object" && isPlainStructure(arg)) {
 		const value = toJsonValue(arg);
-		if (value !== undefined) return { text, output: { type: "view", text, view: { kind: "json", value } } };
+		if (value !== undefined) return { text, output: jsonView(text, value) };
 	}
 	return { text };
 }
 
 /**
- * Prints `args` as one console line (space-joined, `[warn]`/`[error]` prefixed), then emits
- * each argument's image or JSON view. A view's `text` is exactly its argument's piece of the line.
+ * Whether a print site may send a view now: a full-size one always, a small one once the site
+ * sent a full-size view or while it has sent fewer than {@link SMALL_VIEWS_PER_SITE} small ones.
  */
-function logConsoleArgs(level: string, args: unknown[], hooks: RuntimeHooks): void {
+function admitView(hooks: RuntimeHooks, site: string, small: boolean): boolean {
+	const sites = (hooks[kViewSites] ??= new Map());
+	if (!small) {
+		sites.set(site, -1);
+		return true;
+	}
+	const sent = sites.get(site) ?? 0;
+	if (sent >= SMALL_VIEWS_PER_SITE) return false;
+	if (sent >= 0) sites.set(site, sent + 1);
+	return true;
+}
+
+/** The calling statement of a console call, from its stack: every call from one statement shares it. */
+function callSite(): string {
+	return Bun.hash(new Error().stack ?? "").toString(36);
+}
+
+/**
+ * Prints `args` as one console line (space-joined, `[warn]`/`[error]` prefixed), then emits
+ * each argument's image, and the JSON view of an argument ending its line alone (a label may
+ * lead it): a view beside another or before more text would tear the line apart. A view's
+ * `text` is exactly its argument's piece of the line; its `site` names the calling statement.
+ * Without `site` (the final-value echo), small views stay text.
+ */
+function logConsoleArgs(level: string, args: unknown[], hooks: RuntimeHooks, site?: () => string): void {
 	const pieces = args.map(formatConsoleArg);
 	const prefix = level === "error" ? "[error] " : level === "warn" ? "[warn] " : "";
-	const text = `${prefix}${pieces.map(piece => piece.text).join(" ")}`;
-	hooks.onText(text.endsWith("\n") ? text : `${text}\n`);
+	const joined = `${prefix}${pieces.map(piece => piece.text).join(" ")}`;
+	const line = joined.endsWith("\n") ? joined : `${joined}\n`;
+	hooks.onText(line);
+	let printSite: string | undefined;
+	let start = prefix.length;
+	let lastViewStop = -1;
 	for (const piece of pieces) {
-		if (piece.output) hooks.onDisplay(piece.output);
+		const stop = start + piece.text.length;
+		const output = piece.output;
+		if (output?.type === "view") {
+			LINE_END.lastIndex = stop;
+			const whole = lastViewStop < line.lastIndexOf("\n", start - 1) + 1 && LINE_END.test(line);
+			lastViewStop = stop;
+			if (whole && site) {
+				printSite ??= site();
+				if (admitView(hooks, printSite, output.small === true)) hooks.onDisplay({ ...output, site: printSite });
+			} else if (whole && !output.small) hooks.onDisplay(output);
+		} else if (output) hooks.onDisplay(output);
+		start = stop + 1;
 	}
 }
 

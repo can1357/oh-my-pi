@@ -250,7 +250,12 @@ describe("Qwen chat-template wire shape", () => {
 			{ id: "qwen3.8-27b", ...VLLM },
 			{ reasoning: Effort.Medium },
 			{
-				chat_template_kwargs: { preserve_thinking: true, enable_thinking: true, reasoning_effort: Effort.Medium },
+				chat_template_kwargs: {
+					preserve_thinking: true,
+					thinking: true,
+					enable_thinking: true,
+					reasoning_effort: Effort.Medium,
+				},
 			},
 		],
 		[
@@ -318,4 +323,117 @@ describe("Qwen chat-template wire shape", () => {
 		const wire: QwenWire = { enable_thinking, reasoning_effort, preserve_thinking, chat_template_kwargs };
 		expect(wire).toEqual(expected);
 	});
+});
+
+describe("serving-engine endpoint types", () => {
+	type EngineWire = Pick<OpenAICompletionsParams, "reasoning_effort" | "enable_thinking" | "chat_template_kwargs">;
+	const HOSTED = { provider: "hosted-deepseek", baseUrl: "https://llm.example.com/acme/deepseek/v1" };
+
+	function engineModel(id: string, overrides: Partial<ModelSpec<"openai-completions">>): Model<"openai-completions"> {
+		return buildModel({
+			id,
+			name: id,
+			api: "openai-completions",
+			provider: "custom-engine",
+			baseUrl: "https://engine.example.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8192,
+			...overrides,
+		} satisfies ModelSpec<"openai-completions">);
+	}
+
+	function wire(model: Model<"openai-completions">, options: ChatCompletionsReasoningOptions): EngineWire {
+		const params = chatParams();
+		applyChatCompletionsReasoningParams(params, model, model.compat, options);
+		const { reasoning_effort, enable_thinking, chat_template_kwargs } = params;
+		return { reasoning_effort, enable_thinking, chat_template_kwargs };
+	}
+
+	const off = { disableReasoning: true } as const;
+
+	it("SGLang DeepSeek turns thinking off through both template keys, never a low effort", () => {
+		const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType: "sglang" });
+		expect(wire(model, off)).toEqual({ chat_template_kwargs: { thinking: false, enable_thinking: false } });
+	});
+
+	it.each([Effort.Low, Effort.Max])("SGLang DeepSeek sends %s effort inside the template kwargs", effort => {
+		const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType: "sglang" });
+		expect(wire(model, { reasoning: effort })).toEqual({
+			chat_template_kwargs: { thinking: true, enable_thinking: true, reasoning_effort: effort },
+		});
+	});
+
+	it("the same custom provider without an endpoint type keeps the generic OpenAI dialect", () => {
+		const model = engineModel("deepseek-v4.1-flash", HOSTED);
+		expect(wire(model, off)).toEqual({ reasoning_effort: Effort.Low });
+	});
+
+	it("vLLM Qwen 3.8 keeps preserve_thinking beside both template keys and the effort", () => {
+		const model = engineModel("qwen3.8-27b", {
+			provider: "workstation",
+			providerType: "vllm",
+			baseUrl: "http://127.0.0.1:8000/v1",
+		});
+		expect(wire(model, { reasoning: Effort.Low })).toEqual({
+			chat_template_kwargs: {
+				preserve_thinking: true,
+				thinking: true,
+				enable_thinking: true,
+				reasoning_effort: Effort.Low,
+			},
+		});
+		expect(wire(model, off)).toEqual({
+			chat_template_kwargs: { preserve_thinking: true, thinking: false, enable_thinking: false },
+		});
+	});
+
+	it.each(["vllm", "sglang"])("%s gpt-oss keeps Harmony's top-level reasoning_effort", providerType => {
+		const model = engineModel("gpt-oss-120b", { providerType });
+		expect(wire(model, { reasoning: Effort.Medium })).toEqual({ reasoning_effort: Effort.Medium });
+	});
+
+	it.each(["tensorrt-llm", "mistral.rs"])(
+		"%s turns DeepSeek thinking off with a top-level none effort, never template kwargs",
+		providerType => {
+			const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType });
+			expect(wire(model, off)).toEqual({ reasoning_effort: "none" });
+			expect(wire(model, { reasoning: Effort.Low })).toEqual({ reasoning_effort: Effort.Low });
+		},
+	);
+
+	it("mistral.rs clamps efforts outside its off/low/medium/high/xhigh vocabulary", () => {
+		const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType: "mistral.rs" });
+		expect(wire(model, { reasoning: Effort.Max })).toEqual({ reasoning_effort: Effort.XHigh });
+		expect(wire(model, { reasoning: Effort.Minimal })).toEqual({ reasoning_effort: Effort.Low });
+	});
+
+	it("koboldcpp keeps a class ladder over its own, and sends the top rung as the engine's highest budget", () => {
+		const deepseek = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType: "koboldcpp" });
+		expect(deepseek.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		expect(wire(deepseek, { reasoning: Effort.Max })).toEqual({ reasoning_effort: Effort.High });
+		expect(wire(deepseek, off)).toEqual({ reasoning_effort: "none" });
+
+		const unclassified = engineModel("my-finetune", { providerType: "koboldcpp" });
+		expect(unclassified.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
+	});
+
+	it("xinference toggles top-level enable_thinking and never sends an effort", () => {
+		const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType: "xinference" });
+		expect(wire(model, off)).toEqual({ enable_thinking: false });
+		expect(wire(model, { reasoning: Effort.Max })).toEqual({ enable_thinking: true });
+	});
+
+	it.each(["dynamo", "lmdeploy", "mlx-lm", "tabbyapi", "localai"])(
+		"%s sends DeepSeek thinking and effort inside the template kwargs",
+		providerType => {
+			const model = engineModel("deepseek-v4.1-flash", { ...HOSTED, providerType });
+			expect(wire(model, off)).toEqual({ chat_template_kwargs: { thinking: false, enable_thinking: false } });
+			expect(wire(model, { reasoning: Effort.Low })).toEqual({
+				chat_template_kwargs: { thinking: true, enable_thinking: true, reasoning_effort: Effort.Low },
+			});
+		},
+	);
 });

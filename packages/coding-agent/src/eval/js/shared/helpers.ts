@@ -21,6 +21,11 @@ export interface HelperContext {
 	 * `<root>/x.md` before any filesystem op; unknown schemes are rejected.
 	 */
 	localRoots(): Record<string, string>;
+	/**
+	 * Write text to an absolute path through the host, which journals it for `commit.draft()`;
+	 * binary writes stay local, since the journal records only text.
+	 */
+	writeText(filePath: string, text: string): Promise<void>;
 	emitStatus(event: JsStatusEvent): void;
 }
 
@@ -63,7 +68,9 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 				throw new ToolError("write() expects string, Blob, ArrayBuffer, or TypedArray data");
 			}
 			const filePath = resolveHelperPath(ctx, rawPath, "write");
-			if (typeof data === "string" || data instanceof Blob || data instanceof ArrayBuffer) {
+			if (typeof data === "string") {
+				await ctx.writeText(filePath, data);
+			} else if (data instanceof Blob || data instanceof ArrayBuffer) {
 				await Bun.write(filePath, data);
 			} else {
 				await Bun.write(filePath, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));

@@ -826,7 +826,7 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 	};
 }
 
-/** Whether a Content-Type carries text (text/*, JSON, XML, JavaScript, form-encoded, SVG). */
+/** Whether a Content-Type carries text (text/*, JSON, NDJSON, GraphQL, XML, JavaScript, form-encoded, SVG). */
 export function isTextualContentType(contentType: string): boolean {
 	const type = contentType.split(";", 1)[0]!.trim().toLowerCase();
 	return (
@@ -834,6 +834,8 @@ export function isTextualContentType(contentType: string): boolean {
 		type.endsWith("+json") ||
 		type.endsWith("+xml") ||
 		type === "application/json" ||
+		type === "application/x-ndjson" ||
+		type === "application/graphql" ||
 		type === "application/javascript" ||
 		type === "application/xml" ||
 		type === "application/x-www-form-urlencoded" ||

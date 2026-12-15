@@ -15,16 +15,17 @@ use std::{
 
 #[cfg(unix)]
 pub(crate) use self::unix::{
-	access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
+	Stamp, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
 	file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count, list_xattr, make_node,
-	remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr, stat_fs, symlink,
+	read_at, regular_stamp, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
+	stamp, stat_fs, symlink, write_at,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
-	HandleInfo, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
+	HandleInfo, Stamp, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
 	file_metadata, file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count,
-	list_xattr, make_node, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
-	stat_fs, symlink,
+	list_xattr, make_node, read_at, regular_stamp, remove_xattr, set_dir_mode, set_permissions,
+	set_times, set_xattr, stamp, stat_fs, symlink, write_at,
 };
 use crate::{
 	canonicalize::{Resolver, canonicalize},
@@ -32,12 +33,19 @@ use crate::{
 	error::not_a_directory,
 	file::File,
 	metadata::Metadata,
+	msys::with_exe,
 	options::{CanonicalizeOptions, OpenOptions},
 	runtime::park_on,
 };
 
+/// Opens `path`; a read-only open is a lookup and finds `name.exe` for a
+/// missing `name` on Windows ([`with_exe`]).
 pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
-	options.to_std().open(path).map(File::from)
+	let std_options = options.to_std();
+	if options.is_writable() || options.is_create() || options.is_truncate() {
+		return std_options.open(path).map(File::from);
+	}
+	with_exe(path, |path| std_options.open(path)).map(File::from)
 }
 
 // Windows path stats carry handle identity when the object can be opened for
@@ -45,12 +53,17 @@ pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
 // work the way the unix dev/ino pair does.
 #[cfg(windows)]
 pub(crate) fn metadata(path: &Path) -> io::Result<Metadata> {
-	windows::path_metadata(path, true)
+	with_exe(path, |path| windows::path_metadata(path, true))
 }
 
 #[cfg(windows)]
 pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
-	windows::path_metadata(path, false)
+	with_exe(path, |path| windows::path_metadata(path, false))
+}
+
+#[cfg(windows)]
+pub(crate) fn access(path: &Path, read: bool, write: bool, execute: bool) -> io::Result<()> {
+	with_exe(path, |path| windows::access(path, read, write, execute))
 }
 
 #[cfg(not(windows))]

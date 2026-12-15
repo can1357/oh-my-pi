@@ -404,6 +404,11 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
 		serverInstructions: manager => manager.getServerInstructions(),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
+		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
+		unmountServer: (manager, name) => manager.unmountServer(name),
+		restartServer: (manager, name) => manager.restartServer(name),
+		listServers: manager => manager.listServers(),
+		describeServer: (manager, name) => manager.describeServer(name),
 	};
 }
 

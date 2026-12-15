@@ -104,6 +104,15 @@ describe("custom themes", () => {
 		);
 	});
 
+	it("loads a theme without btwMode and paints it with accent", async () => {
+		const json = darkJson();
+		json.colors.accent = "#123456";
+		delete json.colors.btwMode;
+		await writeCustom("no-btw", json);
+		const theme = await loadTheme("no-btw");
+		expect(theme.fg("btwMode", "x")).toBe(theme.fg("accent", "x"));
+	});
+
 	it("rejects missing and circular variable references", async () => {
 		const missing = darkJson();
 		missing.colors.accent = "nowhere";

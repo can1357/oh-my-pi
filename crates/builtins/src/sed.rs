@@ -1375,7 +1375,10 @@ fn compile_regex(
 	let translated = if context.regex_extended {
 		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case, crate::bre::Encoding::Utf8)
+		// Under --posix GNU sed reads `\|` as an ordinary `|`; the check of a
+		// back-reference's group follows it (`crate::bre::EscapedBar`).
+		let bar = if context.posix { crate::bre::EscapedBar::Ordinary } else { crate::bre::EscapedBar::Alternation };
+		crate::bre::bre_to_ere_with_bar(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, bar, case, crate::bre::Encoding::Utf8)
 			.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
@@ -2654,6 +2657,15 @@ mod tests {
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
 		assert!(msg.contains(ERR_UNTERMINATED_ADDRESS));
+	}
+
+	#[test]
+	fn malformed_address_ranges_report_unexpected_comma() {
+		for script in ["1,", "1,p"] {
+			let err = compile(vec![ScriptValue::StringVal(script.to_owned())], &mut ctx())
+				.unwrap_err();
+			assert!(err.to_string().contains("unexpected `,'"), "{script:?}: {err}");
+		}
 	}
 
 	// compile_sequence
@@ -5721,7 +5733,7 @@ impl<'a> LineReader<'a> {
 		// SIGBUS and kills the host. Provider files and non-regular host files
 		// (pipes, process substitution) stream.
 		#[cfg(unix)]
-		if !unbuffered && file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
+		if !unbuffered && file.is_native() && file.metadata().is_ok_and(|meta| meta.is_file()) {
 			return line_reader_slice_input(file, separator);
 		}
 
@@ -6904,27 +6916,28 @@ pub struct LiteralMatcher {
 }
 
 impl LiteralMatcher {
-	/// Construct a new matcher based on a needle possible with anchors.
-	pub fn new(needle: &str) -> Self {
-		let needle_bytes = needle.as_bytes();
-		if needle_bytes[0] == b'^' && needle_bytes[needle_bytes.len() - 1] == b'$' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::Both,
-				needle:     needle_bytes[1..needle_bytes.len() - 1].to_vec(),
-			}
-		} else if needle_bytes[0] == b'^' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::Begin,
-				needle:     needle_bytes[1..needle_bytes.len()].to_vec(),
-			}
-		} else if needle_bytes[needle_bytes.len() - 1] == b'$' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::End,
-				needle:     needle_bytes[0..needle_bytes.len() - 1].to_vec(),
-			}
-		} else {
-			LiteralMatcher { match_type: AnchoredMatch::Free, needle: needle_bytes.to_vec() }
-		}
+	/// Construct a matcher for `pattern`, a translated regex with no
+	/// metacharacters but anchors and backslash escapes: an unescaped leading
+	/// `^` or trailing `$` anchors it; `\^` and `\$` match the literal byte.
+	pub fn new(pattern: &str) -> Self {
+		let (begin, rest) = match pattern.strip_prefix('^') {
+			Some(rest) => (true, rest),
+			None => (false, pattern),
+		};
+		let (end, body) = match rest.strip_suffix('$') {
+			// An odd run of backslashes before the `$` escapes it.
+			Some(body) if body.bytes().rev().take_while(|&b| b == b'\\').count().is_multiple_of(2) => {
+				(true, body)
+			},
+			_ => (false, rest),
+		};
+		let match_type = match (begin, end) {
+			(true, true) => AnchoredMatch::Both,
+			(true, false) => AnchoredMatch::Begin,
+			(false, true) => AnchoredMatch::End,
+			(false, false) => AnchoredMatch::Free,
+		};
+		LiteralMatcher { match_type, needle: remove_escapes(body).into_bytes() }
 	}
 
 	/// Returns the start index of a match, if any
@@ -7084,7 +7097,7 @@ impl Regex {
 			let pattern = ensure_dotall(pattern);
 			Ok(Self::Unicode(RustRegex::new(&pattern)?, RawRegex::new(pattern)))
 		} else {
-			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
+			Ok(Self::Literal(LiteralMatcher::new(pattern)))
 		}
 	}
 
@@ -10491,6 +10504,18 @@ mod tests {
 	}
 
 	#[test]
+	fn builtin_reads_escaped_anchors_as_literals() {
+		// `\$` and `\^` are literal characters; `\\$` is a backslash at the end.
+		let (code, capture) = crate::host::run_util::<Sed>(
+			&["-e", r"s/\$/\\$/g", "-e", r"s/\^/X/", "-e", r"s/b\\$/Y/"],
+			"SELECT 1 LIMIT 5;\na$b^c\nb\\\nb\\x\n",
+			"/",
+		);
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(capture.out(), "SELECT 1 LIMIT 5;\na\\$bXc\nY\nb\\x\n");
+	}
+
+	#[test]
 	fn builtin_propagates_q_status() {
 		let (code, capture) = crate::host::run_util::<Sed>(&["2q42"], "one\ntwo\nthree\n", "/");
 		assert_eq!(code, 42);
@@ -11086,6 +11111,95 @@ mod tests {
 				"{args:?}"
 			);
 			assert_eq!(capture.out(), "", "{args:?}");
+		}
+	}
+
+	/// GNU sed 4.9, measured in C.UTF-8, refuses a back-reference to a group
+	/// closed in another alternative, as GNU grep does. Failure mode: the
+	/// script ran and printed `bb` with status 0.
+	#[test]
+	fn a_back_reference_to_a_group_of_another_alternative_is_refused() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		let (mut host, capture) = Host::for_test("sed", "bb\n", "/");
+		host.set_test_var("LC_ALL", "C.UTF-8");
+		let status = Sed { matches: test_matches(&[r"s/\(a\)\|\(b\)\1/X/"]) }.run(&mut host);
+		assert_eq!(
+			(status, capture.stdout().as_slice(), capture.err().as_str()),
+			(1, &b""[..], "sed: -e expression #1, char 19: Invalid back reference\n")
+		);
+	}
+
+	/// Under `--posix`, GNU sed 4.9 reads `\|` as an ordinary `|`, so it starts
+	/// no alternative and `\1` in `\(a\)\|\(b\)\1` names a group closed before
+	/// it: GNU takes the script, measured in C and in C.UTF-8. Failure mode:
+	/// the script was refused with "Invalid back reference".
+	#[test]
+	fn under_posix_a_back_reference_to_a_group_before_an_escaped_bar_is_taken() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (stdin, expected) in [
+				// GNU's answer.
+				("bb\n", "bb\n"),
+				// GNU prints `X`. Under `--posix` the engine still reads `\|` as
+				// alternation, which is outside this change, so this row holds
+				// that reading's answer.
+				("a|ba\n", "X|ba\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(&["--posix", r"s/\(a\)\|\(b\)\1/X/"]) }.run(&mut host);
+				assert_eq!(
+					(status, capture.stdout().as_slice(), capture.err().as_str()),
+					(0, expected.as_bytes(), ""),
+					"LC_ALL={locale} sed --posix on {stdin:?}"
+				);
+			}
+		}
+	}
+
+	/// A group closed before the alternation that holds a back-reference is
+	/// named from each of its alternatives: GNU sed 4.9 turns `aa` into `X`
+	/// with `s/\(a\)\(b\|\1\)/X/` and with `-E 's/(a)(b|\1)/X/'`, measured in
+	/// C and in C.UTF-8.
+	#[test]
+	fn a_back_reference_to_a_group_closed_before_its_alternation_is_taken() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for args in [&[r"s/\(a\)\(b\|\1\)/X/"][..], &["-E", r"s/(a)(b|\1)/X/"]] {
+				let (mut host, capture) = Host::for_test("sed", "aa\n", "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				assert_eq!(
+					(status, capture.stdout().as_slice(), capture.err().as_str()),
+					(0, &b"X\n"[..], ""),
+					"LC_ALL={locale} sed {args:?}"
+				);
+			}
 		}
 	}
 

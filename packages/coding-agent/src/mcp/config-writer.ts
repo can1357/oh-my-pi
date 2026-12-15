@@ -317,6 +317,8 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 		const config = await readMCPConfigFile(filePath);
 		const server = config.mcpServers?.[name];
 		if (server === undefined) continue;
+		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
+		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) break;
 
 		await updateMCPServer(filePath, name, { ...server, enabled });
 		updatedInConfig = true;

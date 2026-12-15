@@ -1,28 +1,52 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
-import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
-import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	type Agent,
+	type AgentMessage,
+	type AgentTool,
+	type AgentToolContext,
+	systemPromptHash,
+	type WireTools,
+	wireModelKey,
+	wireToolsHash,
+} from "@oh-my-pi/pi-agent-core";
+import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import {
+	isRecord,
+	logger,
+	prompt,
+	stringProperty,
+	structuredCloneJSON,
+	untilAborted,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
-import type { ExtensionRunner, SourceInfo, ToolInfo } from "../extensibility/extensions";
+import type {
+	ExtensionRunner,
+	SourceInfo,
+	ToolApprovalRequestedEvent,
+	ToolApprovalResolvedEvent,
+	ToolInfo,
+} from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
+	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
@@ -33,6 +57,7 @@ import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memo
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
+import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
@@ -41,6 +66,7 @@ import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md"
 import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
+	type ApprovalMode,
 	approvalRestrictions,
 	denyError,
 	resolveApproval,
@@ -51,7 +77,9 @@ import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
+import { supportsVideoRead } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
+import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -70,13 +98,15 @@ import {
 	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
-import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
-import { matchModelPattern } from "../utils/model-patterns";
+import type { ClientBridge } from "./client-bridge";
+import { requestPermissionWithSteering } from "./acp-permission-steering";
+import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
+import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
 	cfgExternalThinking,
@@ -85,8 +115,14 @@ import {
 	cfgSkillful,
 	systemPromptTemplatePatterns,
 } from "./settings";
+import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
+import { matchModelPattern } from "../utils/model-patterns";
+import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
+	cfgSecurityEnabled,
+	cfgToolInterceptorEnabled,
+	cfgToolInterceptorRules,
 	cfgToolsApproval,
 	cfgToolsApprovalMode,
 	cfgToolsCommandDocs,
@@ -126,36 +162,24 @@ export interface SessionToolsHost {
 	 * races it against its elicit so a steer supersedes an open dialog.
 	 */
 	steeringArrivalSignal(): AbortSignal;
-	/**
-	 * Monotonic count of steering arrivals fired so far. The permission gate
-	 * snapshots it when it parks, so its read of
-	 * {@link steeringArrivalAdmitted} covers exactly the arrivals inside its
-	 * own wait window — never a group that fired before the dialog opened.
-	 */
-	steeringArrivalSeq(): number;
-	/**
-	 * The user-message groups admitted by the steering arrivals after `since`
-	 * (a snapshot from {@link steeringArrivalSeq}), flattened in admission
-	 * order — first post-park arrival first — or `undefined` when none. The
-	 * permission gate promotes exactly these messages: an agent-authored
-	 * steer enqueued in the same window never fired the signal and must not
-	 * ride the promotion ahead of the user's superseding message, and an
-	 * earlier pre-dialog steer must not be re-promoted by a later dialog.
-	 */
-	steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined;
-	/**
-	 * Release a park snapshot taken by {@link steeringArrivalSeq} once its
-	 * dialog ends without superseding (the read in
-	 * {@link steeringArrivalAdmitted} releases it on the supersede path).
-	 * Without this, sessions that steer often but rarely supersede a dialog
-	 * would pin every arrival group since that stale snapshot forever.
-	 */
-	steeringArrivalRelease(seq: number): void;
+	/** Promotes every still-queued user steer in admission order; false when none is queued. */
+	steeringArrivalPromote(): boolean;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;
 	model(): Model | undefined;
 	memoryBackendSession(): MemoryBackendStartOptions["session"];
-	clearInheritedProviderPromptCacheKey(): void;
+	/** Monotonic count of forced events (security, explicit rebuilds, mode changes, compaction); see {@link CommittedHead.foldedAtSeq}. */
+	forcedSeq(): number;
+	/**
+	 * Whether a head folded at `foldedAtSeq` for `modelKey` may be replaced now without costing a
+	 * warm cache: the transcript has no reply yet, the model's cache is cold, or a forced event
+	 * happened since that fold.
+	 */
+	headFoldAllowed(modelKey: string, foldedAtSeq: number): boolean;
+	/** Called after every fold; persists the head and clears an inherited cache key when its bytes changed. */
+	onHeadFolded(fold: HeadFold): void;
+	/** The newest head the branch persisted for `model` (see {@link PersistedHead}), if any. */
+	persistedHead(model: Model): PersistedHead | undefined;
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(prompt: string[]): void;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -181,14 +205,30 @@ export interface SettingsGatedToolDelta {
 
 /**
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
- * to render: the live state, or a frozen prefix's committed roster when a
- * rebuild re-renders it. Supplied by `sdk.ts`; called on every prompt rebuild.
+ * to render: the live state, or the committed head's roster when a fold
+ * re-renders it. `hiddenSkillNames` is the visibility selected for this render.
+ * Supplied by `sdk.ts`; called on every head render.
  */
 export type SystemPromptRebuilder = (
 	toolNames: string[],
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
+	hiddenSkillNames: ReadonlySet<string> | undefined,
 ) => Promise<BuildSystemPromptResult>;
+
+/** Session-local skill visibility retained across a warm park/revive. */
+export interface SkillVisibilitySnapshot {
+	readonly hiddenNames: ReadonlySet<string>;
+	/** May lag behind live visibility until the base prompt is rebuilt. */
+	readonly promptHiddenNames: ReadonlySet<string>;
+}
+
+const NO_HIDDEN_SKILLS: ReadonlySet<string> = new Set();
+/** A warm revival with no hides still holds the parked listing until its first model call. */
+export const EMPTY_SKILL_VISIBILITY: SkillVisibilitySnapshot = {
+	hiddenNames: NO_HIDDEN_SKILLS,
+	promptHiddenNames: NO_HIDDEN_SKILLS,
+};
 
 interface SessionToolsOptions {
 	autoApprove?: boolean;
@@ -196,6 +236,8 @@ interface SessionToolsOptions {
 	createVibeTools?: () => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
+	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
+	createVideoReadTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
@@ -225,7 +267,11 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
+	restoredHead?: PersistedHead;
 	skills?: Skill[];
+	initialSkillVisibility?: SkillVisibilitySnapshot;
+	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
@@ -312,11 +358,9 @@ export function projectMountedMCPToolCommandGuidance(
 const TOOL_ROSTER_NOTICE_MESSAGE_TYPE = "tool-roster-notice";
 const TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE = "tool-command-mount-notice";
 const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
+const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
-
-/** Custom entry holding the digest of the base prompt the branch's primary model calls are built from. */
-const SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE = "system-prompt-digest";
 
 /**
  * Least time between two rediscoveries started by `skill://` names no loaded skill owns, so a typo
@@ -325,28 +369,54 @@ const SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE = "system-prompt-digest";
  */
 const UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS = 2_000;
 
-/** Equal digests mean equal prompt blocks. */
-function systemPromptDigest(blocks: readonly string[]): string {
-	let hash = BigInt(blocks.length);
-	for (const block of blocks) hash = Bun.hash.wyhash(block, hash);
-	return hash.toString(16);
+/** Folds `addedNames`/`removedNames` into a pending delta: a removal cancels a pending addition and vice versa. */
+function coalesceNameDelta(
+	pending: { added: Set<string>; removed: Set<string> } | undefined,
+	addedNames: readonly string[],
+	removedNames: readonly string[],
+): { added: Set<string>; removed: Set<string> } | undefined {
+	const next = pending ?? { added: new Set<string>(), removed: new Set<string>() };
+	for (const name of addedNames) {
+		if (!next.removed.delete(name)) next.added.add(name);
+	}
+	for (const name of removedNames) {
+		if (!next.added.delete(name)) next.removed.add(name);
+	}
+	return next.added.size > 0 || next.removed.size > 0 ? next : undefined;
 }
 
 /** Whether two prompts carry the same blocks in the same order. */
-function samePromptBlocks(left: readonly string[], right: readonly string[]): boolean {
+export function samePromptBlocks(left: readonly string[], right: readonly string[]): boolean {
 	return left.length === right.length && left.every((block, index) => block === right[index]);
-}
-
-/** The digest a branch entry records, `undefined` for a malformed record, or `null` when it is not a record. */
-export function promptDigestOfEntry(entry: SessionEntry): string | undefined | null {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE) return null;
-	return typeof entry.data === "string" ? entry.data : undefined;
 }
 
 /** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
 interface ToolRosterNoticeDetails {
 	added: string[];
 	removed: string[];
+	/** Declared tools whose live parameters differ from the declared ones. */
+	changed: string[];
+	/** Declared tools an earlier notice called removed or changed that are callable as declared again. */
+	restored?: string[];
+}
+
+const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
+
+const parameterHashes = new WeakMap<object, string>();
+
+/** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
+function parameterHash(tool: AgentTool): string {
+	const parameters = tool.parameters as object;
+	let hash = parameterHashes.get(parameters);
+	if (hash === undefined) {
+		try {
+			hash = Bun.hash(JSON.stringify(toolWireSchema(tool))).toString(36);
+		} catch {
+			hash = "";
+		}
+		parameterHashes.set(parameters, hash);
+	}
+	return hash;
 }
 
 /**
@@ -367,6 +437,19 @@ interface EvalPreludeNoticeDetails {
 	removed: string[];
 }
 
+/** Server instructions one hidden {@link MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
+interface McpInstructionsNoticeDetails {
+	announced: Array<{ server: string; instructions: string }>;
+	removed: string[];
+}
+
+/** Order-independent signature of MCP server instructions, as the prompt's instructions section renders them. */
+function mcpInstructionsSignature(instructions: ReadonlyMap<string, string>): string {
+	const entries: string[] = [];
+	for (const [server, text] of instructions) entries.push(`${server}=${text}`);
+	return entries.sort().join("\u0006");
+}
+
 /** Preludes whose first-call guide one hidden {@link EVAL_PRELUDE_GUIDE_MESSAGE_TYPE} message carries. */
 interface EvalPreludeGuideDetails {
 	names: string[];
@@ -385,12 +468,14 @@ interface SessionAgentNoticeDetails {
 }
 
 /**
- * Prompt-affecting state frozen at each base rebuild. Tools render their
+ * Prompt-affecting state committed with each head. Tools render their
  * provider-visible text from this snapshot instead of live settings, so
  * mid-session toggles leave the cached prefix byte-stable and ride hidden
- * notices until the next rebuild absorbs them.
+ * notices until the next fold absorbs them.
  */
 interface PromptSurface {
+	/** Skill names omitted from the rendered listing. */
+	hiddenSkillNames: ReadonlySet<string>;
 	/** Skill-URI hints in `bash`/`read` (mid-session `/skillful` toggles). */
 	skillHintVisible: boolean;
 	/** `find` hints in `grep`/`glob`/`bash` (mid-session `find.enabled: auto` withdrawals after a judge rejection). */
@@ -403,20 +488,149 @@ interface PromptSurface {
 	evalToolNames: readonly string[];
 	/** Per-call model roles the task/eval descriptions advertise (mid-session role edits). */
 	perCallModelAdvertisement: PerCallModelAdvertisement;
+	/** MCP server instructions the system prompt's instructions section renders, by server. */
+	mcpInstructions: ReadonlyMap<string, string>;
+	/** Signature of the mounted MCP route guidance the system prompt renders. */
+	mcpRoutes: string;
+	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
+	securityEnabled: boolean;
+	/**
+	 * What the system prompt renders from the model: its id (with `includeModelInPrompt`), delegation
+	 * policy, inline-descriptor choice and matched template. Equal across a model switch ⇒ the new
+	 * model's head reuses the rendered prompt.
+	 */
+	modelPrompt: string | undefined;
 }
 
 /**
- * Tool roster a committed base prompt rendered, captured for prefix-bound
- * models. While a roster change is held out of that prompt, a forced rebuild
- * re-renders this roster first (see `SessionTools.#prepareHeldRosterPrompt`).
+ * The request head committed for one model: the base system prompt and pinned tool specs every
+ * request to that model sends, plus what they were rendered from, so the notices diff live state
+ * against what the model was actually shown. Replaced only by a fold (see {@link SessionTools}).
  */
-interface PromptRoster {
-	/** Active tool names the render listed. */
-	readonly toolNames: string[];
-	/** Registry entries the render could read. */
-	readonly tools: Map<string, AgentTool>;
-	/** Tool command state over {@link tools} with the mounts the render listed. */
-	readonly toolCommands: ToolCommandState | undefined;
+interface CommittedHead {
+	readonly modelKey: string;
+	readonly systemPrompt: string[];
+	readonly sources: SystemPromptSources | undefined;
+	readonly wire: WireTools | undefined;
+	readonly surface: PromptSurface;
+	readonly promptSkills: Skill[];
+	readonly signature: string | undefined;
+	readonly toolCommandNames: ReadonlySet<string>;
+	readonly routedToolCommandNames: ReadonlySet<string>;
+	/** Active tool names the head declares. */
+	readonly activeToolNames: readonly string[];
+	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
+	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
+	readonly foldedAtSeq: number;
+	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
+	readonly sent: boolean;
+	readonly promptHash: string;
+	readonly toolsHash: string;
+}
+
+/** Content hashes of a head's two halves: equal hashes, equal bytes on the wire. */
+export function headHashes(
+	systemPrompt: readonly string[],
+	wire: WireTools | undefined,
+): { promptHash: string; toolsHash: string } {
+	return { promptHash: systemPromptHash(systemPrompt), toolsHash: wire ? wireToolsHash(wire) : "" };
+}
+
+/** A base prompt rendered for a candidate surface, not yet committed. */
+interface RenderedHead {
+	readonly built: BuildSystemPromptResult;
+	readonly candidate: PromptSurface;
+	readonly signature: string;
+	readonly activeToolNames: string[];
+}
+
+/** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
+export interface PersistedHeadData {
+	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
+	readonly version?: string;
+	readonly modelKey: string;
+	readonly systemPrompt: string[];
+	readonly wire: WireTools | undefined;
+	/**
+	 * {@link parameterHash} of each declared tool's schema when it was declared, so a restored head
+	 * still tells the model about a schema that changed under the same name. Absent in older entries.
+	 */
+	readonly parameterHashes?: Readonly<Record<string, string>>;
+}
+
+/** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
+export interface PersistedHead extends PersistedHeadData {
+	readonly promptHash: string;
+	readonly toolsHash: string;
+}
+
+/** The head a `committed-head` session entry carries, or undefined when its data is malformed. */
+export function persistedHeadOf(data: unknown): PersistedHead | undefined {
+	if (!isRecord(data) || typeof data.modelKey !== "string" || !Array.isArray(data.systemPrompt)) return undefined;
+	const systemPrompt = data.systemPrompt.filter((block): block is string => typeof block === "string");
+	if (systemPrompt.length !== data.systemPrompt.length) return undefined;
+	let parameterHashes: Record<string, string> | undefined;
+	if (isRecord(data.parameterHashes)) {
+		parameterHashes = {};
+		for (const [name, hash] of Object.entries(data.parameterHashes)) {
+			if (typeof hash !== "string") return undefined;
+			parameterHashes[name] = hash;
+		}
+	}
+	const version = typeof data.version === "string" ? data.version : undefined;
+	const wire = data.wire;
+	if (wire === undefined) {
+		return {
+			version,
+			modelKey: data.modelKey,
+			systemPrompt,
+			wire: undefined,
+			parameterHashes,
+			...headHashes(systemPrompt, undefined),
+		};
+	}
+	if (
+		!isRecord(wire) ||
+		typeof wire.modelKey !== "string" ||
+		!Array.isArray(wire.tools) ||
+		!Array.isArray(wire.standby) ||
+		typeof wire.intentTracing !== "boolean" ||
+		typeof wire.pruned !== "boolean"
+	) {
+		return undefined;
+	}
+	// Written by this module from `Agent.commitWireTools()`; the specs are replayed verbatim, not interpreted.
+	const restored = wire as unknown as WireTools;
+	return {
+		version,
+		modelKey: data.modelKey,
+		systemPrompt,
+		wire: restored,
+		parameterHashes,
+		...headHashes(systemPrompt, restored),
+	};
+}
+
+/** Opaque head state from {@link SessionTools.captureHeads}. */
+export interface HeadsSnapshot {
+	readonly heads: ReadonlyMap<string, CommittedHead>;
+	readonly headModelKey: string | undefined;
+	readonly drift: boolean;
+}
+
+/** What a fold reports to the host. */
+export interface HeadFold {
+	readonly modelKey: string;
+	readonly systemPrompt: readonly string[];
+	readonly wire: WireTools | undefined;
+	readonly promptHash: string;
+	readonly toolsHash: string;
+	/** See {@link PersistedHeadData.parameterHashes}. */
+	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** Whether the head's bytes differ from the head it replaced for the same model. */
+	readonly changed: boolean;
+	readonly cause: string;
 }
 
 interface PendingNoticePreview<T> {
@@ -435,13 +649,22 @@ interface ToolCommandMountNoticeProjection {
 	announcedMounts: Set<string>;
 }
 
-/** Owns tool registration, presentation, prompt rebuilding, skills, and permissions. */
+/**
+ * Owns tool registration, presentation, prompt rendering, skills, and permissions.
+ *
+ * The request head (base system prompt + pinned tool specs) only changes at a **fold**. Any live
+ * change (settings, roster, MCP, skills, memory, workspace roots) proposes one: it folds when the
+ * host allows (`headFoldAllowed`: empty transcript, cold cache, or a forced event since this head
+ * was folded) and is otherwise held, riding hidden notices until the next allowed fold. Each model
+ * keeps its own head, so switching back to a model whose cache is still warm reuses it unchanged.
+ */
 export class SessionTools {
 	readonly #host: SessionToolsHost;
 	#autoApprove: boolean;
 	#toolRegistry: Map<string, AgentTool>;
 	#createVibeTools: (() => AgentTool[]) | undefined;
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
+	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#installedVibeToolNames = new Set<string>();
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
@@ -451,35 +674,31 @@ export class SessionTools {
 	#mcpManagerToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
-	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
-	#pendingToolRosterDeltaAfterBase: { added: Set<string>; removed: Set<string> } | undefined;
 	#pendingToolCommandMountDelta: { added: Set<string>; removed: Set<string> } | undefined;
+	/** Committed head per model (see {@link CommittedHead}); the current model's mirrors the fields below. */
+	readonly #heads = new Map<string, CommittedHead>();
+	/** Model the current committed head was folded for; undefined before the first fold. */
+	#headModelKey: string | undefined;
+	/** Live state changed since the current head was folded, and the change is held. */
+	#headDrift = false;
+	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
+	readonly #carryRefused = new Set<string>();
 	/**
-	 * Whether the current {@link #baseSystemPrompt} is a newer roster snapshot than
-	 * the provider has received. Changes after that rebuild are tracked separately:
-	 * if the base is delivered, only those changes need a notice; if a per-turn
-	 * override hides it, the complete pending delta still does.
+	 * {@link SessionToolsHost.forcedSeq} when the heads were last started over (construction or
+	 * {@link restartHeads}): the fold sequence of a head the branch persisted before then.
 	 */
-	#basePromptReflectsRosterDelta = false;
+	#restartSeq: number;
 	/**
-	 * Newest assistant reply restored with the transcript this session was
-	 * created with, and the recorded digest of the prompt that transcript was
-	 * sent with, until this session's first primary model call; see
-	 * {@link #implicitRebuildBinding}.
+	 * Roster difference the last roster notice told the model, so each is told once and a reversal
+	 * (a removed tool enabled again before a fold) is told too. Empty once a fold declares the roster.
 	 */
-	#restoredTranscript: { reply: AgentMessage; promptDigest: string } | undefined;
-	/** Base-prompt digest of the last primary model call, until its reply ends. */
-	#capturedPromptDigest: string | undefined;
-	/** Base-prompt digest each primary reply with provider output was produced under. */
-	readonly #replyPromptDigests = new WeakMap<AgentMessage, string>();
+	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
 	/**
-	 * Newest digest found in a branch view and how much of it was scanned. The
-	 * session manager's memoized view only grows in place, so a later read of
-	 * the same array scans just the appended entries.
+	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
+	 * would change bytes that request is about to send, so it counts as sent until the request goes
+	 * out ({@link markHeadSent}) or its run ends without sending it ({@link clearHeadInFlight}).
 	 */
-	#recordedDigestScan: { branch: readonly SessionEntry[]; scanned: number; digest: string | undefined } | undefined;
-	/** {@link currentPromptDigest} for the base prompt array it hashed. */
-	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
+	#inFlightHead: { modelKey: string; promptHash: string; foldedAtSeq: number } | undefined;
 	/**
 	 * Tool commands the model has already been told are mounted.
 	 * Seeded lazily from persisted history on resume (see
@@ -503,11 +722,9 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
-	#lastAppliedToolSignature: string | undefined;
-	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
-	#basePromptRoster: PromptRoster | undefined;
-	/** A frozen roster change is held out of {@link #baseSystemPrompt}, riding notices instead. */
-	#promptRosterHeld = false;
+	#headSignature: string | undefined;
+	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
+	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
 	#enabledToolNames = new Set<string>();
 	/** Enabled MCP tools presented only as eval namespace methods: neither top-level nor a tool command. */
@@ -526,7 +743,7 @@ export class SessionTools {
 	/**
 	 * Mounted MCP commands whose route line, with its catalog summary, the
 	 * committed base prompt renders. A command mounted since needs a notice even
-	 * when the live route projection lists it: a frozen prompt never shipped it.
+	 * when the live route projection lists it: the committed head never declared it.
 	 */
 	#basePromptRoutedToolCommandNames: ReadonlySet<string> = new Set();
 	#toolRegistryMutationScope = new AsyncLocalStorage<boolean>();
@@ -539,11 +756,6 @@ export class SessionTools {
 	 */
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
-	#promptModelKey: string | undefined;
-	/** Inline-descriptor decision of the model the base prompt was rendered for. */
-	#promptInlineDescriptors: boolean | undefined;
-	/** `systemPromptTemplates` path selected for the model the base prompt was rendered for. */
-	#promptTemplate: string | undefined;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
@@ -571,6 +783,12 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
+	#explicitSkills: Skill[];
+	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
+	#hiddenSkillNames: ReadonlySet<string>;
+	/** On warm revival, the parked prompt's hides until the first primary call captures the prompt. */
+	#restoredPromptHiddenSkillNames: ReadonlySet<string> | undefined;
 	/** The skill rediscovery in flight, shared by concurrent misses (see {@link shareSkillRediscovery}). */
 	#skillsRediscovery: Promise<readonly Skill[]> | undefined;
 	/** Earliest time (ms since epoch) a name no loaded skill owns may start another rediscovery. */
@@ -580,9 +798,9 @@ export class SessionTools {
 	 * provider-visible system prompt is deliberately byte-stable across
 	 * mid-session `/skillful` and eval-prelude toggles (a notice rides the next
 	 * turn instead), so the provider-side text in `BashTool.description`,
-	 * `ReadTool.parameters`, and `EvalTool.description` must freeze to the same
-	 * state — reading live settings per request would mutate the provider tool
-	 * prefix without the intended prompt refresh. The refresh lifecycle updates it.
+	 * `ReadTool.parameters`, and `EvalTool.description` must render from the same
+	 * committed state — reading live settings per request would move the provider
+	 * tool prefix without a fold. Only a fold updates it.
 	 */
 	#promptSurface: PromptSurface;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
@@ -593,6 +811,7 @@ export class SessionTools {
 		this.#toolRegistry = options.toolRegistry ?? new Map();
 		this.#createVibeTools = options.createVibeTools;
 		this.#createThinkTool = options.createThinkTool;
+		this.#createVideoReadTool = options.createVideoReadTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
@@ -620,17 +839,14 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
-		const restoredReply = this.#latestReply();
-		const restoredPromptDigest = restoredReply && this.recordedPromptDigest();
-		this.#restoredTranscript =
-			restoredReply && restoredPromptDigest
-				? { reply: restoredReply, promptDigest: restoredPromptDigest }
-				: undefined;
 		this.#skills = options.skills ?? [];
 		this.#promptSkills = this.#skills;
+		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
+		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#explicitSkills = options.explicitSkills ?? [];
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -645,9 +861,44 @@ export class SessionTools {
 		}
 		this.#promptSurface = this.#derivePromptSurface();
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
-		this.#promptModelKey = this.#currentPromptModelKey();
-		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-		this.#promptTemplate = this.#currentPromptTemplate();
+		this.#restartSeq = host.forcedSeq();
+		const restored = options.restoredHead;
+		const model = host.model();
+		if (restored && model && restored.modelKey === wireModelKey(model)) {
+			// A resumed transcript was sent with this head: keep its bytes, and let the first
+			// allowed fold absorb whatever the fresh startup render changed.
+			this.#adoptPersistedHead(restored);
+		} else {
+			// Tool specs pinned before session wiring finished (e.g. eval's session tool list): the
+			// head is unsent, so the first reconcile pins them again for free.
+			const head = this.#recordCommittedHead(
+				host.agent.commitWireTools(),
+				host.agent.state.tools.map(tool => tool.name),
+				false,
+			);
+			// Nothing was sent from this process yet: an inherited key still matches.
+			if (head) host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "start" });
+		}
+	}
+
+	/**
+	 * Seeds the head signature of the startup head once host closures referencing the session
+	 * have bound (no-op afterwards), so a no-op reconcile before the first fold does not
+	 * re-render it.
+	 */
+	seedHeadSignature(): void {
+		if (this.#headSignature !== undefined) return;
+		const initialMountedTools = [...(this.#toolCommands?.mountedNames ?? [])].flatMap(name => {
+			const tool = this.#toolRegistry.get(name);
+			return tool ? [tool] : [];
+		});
+		this.#headSignature = this.#computeAppliedToolSignature(
+			this.#host.agent.state.tools.map(tool => tool.name),
+			this.#host.agent.state.tools,
+			initialMountedTools,
+		);
+		const head = this.#headModelKey && this.#heads.get(this.#headModelKey);
+		if (head) this.#heads.set(head.modelKey, { ...head, signature: this.#headSignature });
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -714,9 +965,42 @@ export class SessionTools {
 		return this.#skills;
 	}
 
-	/** Skills the system prompt renders; behind {@link skills} after {@link reloadSkills}. */
-	get promptSkills(): Skill[] {
-		return this.#promptSkills;
+	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
+	get hiddenSkillNames(): ReadonlySet<string> {
+		return this.#hiddenSkillNames;
+	}
+
+	/** Captures the live hides and the hides rendered by the committed base; undefined means both are empty. */
+	snapshotSkillVisibility(): SkillVisibilitySnapshot | undefined {
+		const promptHiddenNames = this.#promptSurface.hiddenSkillNames;
+		if (this.#hiddenSkillNames.size === 0 && promptHiddenNames.size === 0) return undefined;
+		return { hiddenNames: this.#hiddenSkillNames, promptHiddenNames };
+	}
+
+	/**
+	 * Hides (or shows again) skill `name` in the `<skills>` listing and skill notices, for this session
+	 * only. The listing follows at the next allowed fold; a skill shown again meanwhile is announced by
+	 * the skill notice.
+	 */
+	setSkillHidden(name: string, hidden: boolean): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			if (this.#hiddenSkillNames.has(name) === hidden) return;
+			const next = new Set(this.#hiddenSkillNames);
+			if (hidden) next.add(name);
+			else next.delete(name);
+			this.#hiddenSkillNames = next;
+			await this.proposeHeadRefresh();
+		});
+	}
+
+	/**
+	 * Forgets every skill hidden in the previous logical session (`/new`, session switch, tree navigation).
+	 * The prompt's snapshot is left alone: a path that rebuilds the prompt syncs it, and one that does not
+	 * (a branch) announces the re-shown skills through the skill notice.
+	 */
+	clearHiddenSkills(): void {
+		this.#restoredPromptHiddenSkillNames = undefined;
+		this.#hiddenSkillNames = NO_HIDDEN_SKILLS;
 	}
 
 	/** Whether {@link refreshSkills} rediscovers the list; false when it was fixed at creation (a subagent's). */
@@ -724,14 +1008,16 @@ export class SessionTools {
 		return this.#skillsReloadable;
 	}
 
-	/** Stores a re-pointed fixed skill list (see `rediscoverSkills`) and refreshes prompt metadata. */
+	/**
+	 * Stores a re-pointed fixed skill list (see `rediscoverSkills`): lookups follow at once, the
+	 * prompt's skill list at the next allowed fold.
+	 */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
 		this.#skills = [...skills];
-		this.#promptSkills = this.#skills;
 		if (this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
-		await this.refreshBaseSystemPrompt();
+		await this.proposeHeadRefresh();
 		this.#host.notifyCommandMetadataChanged();
 	}
 
@@ -760,8 +1046,10 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
+	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
+	 * The process snapshot follows only while it is this session's list, so another session's stays
+	 * published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -780,7 +1068,6 @@ export class SessionTools {
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
 			if (published) setActiveSkills(this.#skills);
-			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -795,7 +1082,10 @@ export class SessionTools {
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
-		return { discovered, skillsSettings };
+		return {
+			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
+			skillsSettings,
+		};
 	}
 
 	/** Diagnostics produced while loading the current skills. */
@@ -824,8 +1114,8 @@ export class SessionTools {
 	/**
 	 * Whether `grep`/`glob`/`bash` descriptions point at `find` (see
 	 * {@link #promptSurface}); the candidate inside a rebuild frame. Withdrawing
-	 * `find` from a prefix-bound transcript leaves these descriptions as the
-	 * bound prefix rendered them until a rebuild absorbs the change.
+	 * `find` while the cache is warm leaves these descriptions as the committed
+	 * head rendered them until a fold absorbs the change.
 	 */
 	get findHintVisible(): boolean {
 		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).findHintVisible;
@@ -863,9 +1153,10 @@ export class SessionTools {
 		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).evalToolNames;
 	}
 
-	/** Derives the candidate surface from live state without publishing it. */
+	/** Derives the candidate surface without publishing it. */
 	#derivePromptSurface(): PromptSurface {
 		return {
+			hiddenSkillNames: this.#restoredPromptHiddenSkillNames ?? this.#hiddenSkillNames,
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
 			evalPreludes: this.#host.evalPreludes(),
@@ -877,7 +1168,36 @@ export class SessionTools {
 				this.#host.model(),
 				this.#host.modelRegistry,
 			),
+			// A copy: the committed snapshot must not follow a source that mutates its map.
+			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
+			mcpRoutes: this.#mountedMCPRouteSignature(),
+			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
+			modelPrompt: this.#modelPromptKey(),
 		};
+	}
+
+	#modelPromptKey(): string | undefined {
+		const model = this.#host.model();
+		if (!model) return undefined;
+		const settings = this.#host.settings;
+		const id = formatModelString(model);
+		const template = matchModelPattern(systemPromptTemplatePatterns.get(settings), id) ?? "";
+		const shown = cfgIncludeModelInPrompt.get(settings) ? id : "";
+		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id);
+		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}`;
+	}
+
+	/** The bounded mounted-MCP projection the route guidance renders: labels, command names, omission flag. */
+	#mountedMCPRouteSignature(): string {
+		const projection = projectMountedMCPToolCommandGuidance(
+			collectMountedMCPToolRoutes(this.#toolCommands ? listToolCommands(this.#toolCommands) : []),
+		);
+		return (
+			JSON.stringify({
+				mappings: projection.mappings.map(mapping => [mapping.label, mapping.path] as const),
+				hasOmittedMappings: projection.hasOmittedMappings,
+			}) ?? "{}"
+		);
 	}
 	/** Drops cached per-session ACP `allow_always`/`reject_always` decisions. */
 	clearAcpPermissionDecisions(): void {
@@ -1088,7 +1408,24 @@ export class SessionTools {
 				scope: "temporary",
 				origin: "top-level",
 			};
-			const info: ToolInfo = { name, description: tool.description, parameters: tool.parameters, sourceInfo };
+			const info: ToolInfo = {
+				name,
+				// Lazy: some descriptions are rendered on read (eval); listing tools must not pay for that.
+				get description() {
+					return tool.description;
+				},
+				// `ToolInfo` is public and mutable: an assignment replaces the getter with a plain value.
+				set description(value) {
+					Object.defineProperty(this, "description", {
+						value,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+				},
+				parameters: tool.parameters,
+				sourceInfo,
+			};
 			// MCP-backed tools (MCPTool and its adapters) carry the
 			// server, original name and read-only annotation; expose them so
 			// extensions can act on the hint the runtime already keeps.
@@ -1180,59 +1517,6 @@ export class SessionTools {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
-	/** Whether the active model inlines tool descriptors into the prompt and prunes them from the provider schemas. */
-	#currentInlineDescriptors(): boolean | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), activeModel.id);
-	}
-
-	/** `systemPromptTemplates` path the active model selects; a change replaces the whole instruction block. */
-	#currentPromptTemplate(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return matchModelPattern(systemPromptTemplatePatterns.get(this.#host.settings), formatModelString(activeModel));
-	}
-
-	#currentPromptModelKey(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
-		// The inline-descriptor decision is per model and selects both the prompt's
-		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
-	}
-
-	/**
-	 * Rebuilds model-dependent tool prompts after a model change.
-	 *
-	 * `retryFallback` marks a hop down the retry fallback chain. It keeps the Model line and the
-	 * Delegation wording the prompt was rendered with: re-rendering them changed the prompt's bytes,
-	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
-	 * when the hop changes what the request must carry for the new model: the edit-mode policy
-	 * (#11983), the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200), or the `systemPromptTemplates` entry the model selects. The kept key makes a
-	 * later switch back to the rendered model a no-op, and a deliberate switch (`/model`, `setModel`)
-	 * compares against the model the prompt describes.
-	 */
-	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
-		const currentEditMode = this.resolveActiveEditMode();
-		const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
-		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
-				await this.refreshBaseSystemPrompt();
-			}
-			return;
-		}
-		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
-		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged || templateChanged) {
-			await this.refreshBaseSystemPrompt();
-		}
-	}
-
 	/** Enabled MCP tools in their current presentation partition. */
 	getSelectedMCPToolNames(): string[] {
 		// Every connected MCP tool is enabled; presentation (top-level vs tool command) is
@@ -1275,29 +1559,29 @@ export class SessionTools {
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
+					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
+					const { approvalMode, userPolicies } = resolveApprovalFromContext({
+						autoApprove: this.#autoApprove,
+						settings: this.#host.settings,
+					});
+					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
+					const acpResolved = resolveApproval(
+						target,
+						isRecord(args) ? { ...args } : args,
+						mode,
+						userPolicies,
+						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
+						restrictions,
+						ctx,
+					);
+					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
 					if (target.name === "bash") {
-						const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-						const { approvalMode, userPolicies } = resolveApprovalFromContext({
-							autoApprove: this.#autoApprove,
-							settings: this.#host.settings,
-						});
-						const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
-						const resolved = resolveApproval(
-							target,
-							args,
-							mode,
-							userPolicies,
-							getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
-							restrictions,
-							ctx,
-						);
-						if (resolved.policy === "deny") throw denyError(resolved, target.name);
-						if (resolved.policy === "allow") {
+						if (acpResolved.policy === "allow") {
 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 						}
 						// A prompt forced by a critical command or an explicit pattern
 						// remains per-call, even after the client selects Always allow.
-						cacheable = !resolved.override;
+						cacheable = !acpResolved.override;
 					}
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
@@ -1315,171 +1599,104 @@ export class SessionTools {
 						: undefined;
 					// Short-circuit on persisted decisions.
 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
-					if (persisted === "allow_always") {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
-					}
 					if (persisted === "reject_always") {
 						throw new ToolError(`Tool call rejected by user (preference)`);
 					}
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
 					}
-					type PermissionRaceResult =
-						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
-						| { kind: "aborted" }
-						| { kind: "steered" };
-					const { promise: abortPromise, resolve: resolveAbort } = Promise.withResolvers<PermissionRaceResult>();
-					const onAbort = () => resolveAbort({ kind: "aborted" });
-					signal?.addEventListener("abort", onAbort, { once: true });
-					// The tool call's loop-owned steer signal: aborted when a
-					// queued steer is detected while this batch runs, gated on
-					// `interruptMode` ("wait" spares side-effecting work — the
-					// dialog then simply waits, and the message injects at the
-					// next boundary). Racing it instead of a session-level third
-					// signal keeps the gate on the loop's own policy. Direct
-					// executors without a loop context (e.g. the Cursor bridge)
-					// fall back to the session's steering-arrival signal.
-					const steeringSignal = ctx?.toolCall?.steeringSignal ?? this.#host.steeringArrivalSignal();
-					// Park marker: only arrivals fired after this snapshot
-					// belong to this dialog's supersede window — a steer
-					// that fired before the dialog opened must keep its
-					// natural queue position, not ride this promotion.
-					const arrivalParkSeq = this.#host.steeringArrivalSeq();
-					// The message that supersedes this dialog delivers at the
-					// next batch boundary ahead of older queued steers, so the
-					// agent reads the question that stopped the call first —
-					// the same "denying steer first" semantics as the TUI
-					// approval dialog (agent.prioritizeSteering, #15642).
-					// Promote exactly the group whose admission fired the
-					// session arrival signal — never whatever else appeared on
-					// the queue in the same window: an agent-authored steer
-					// enqueued after the dialog opened does not fire it, and
-					// promoting it along would deliver it first under the
-					// one-at-a-time boundary, making the user's superseding
-					// message wait another boundary. Identity-based promotion:
-					// text matching could hit an older equal-looking steer.
-					const { promise: steerPromise, resolve: resolveSteer } = Promise.withResolvers<PermissionRaceResult>();
-					// Only user steering may supersede the dialog. The
-					// loop-owned signal aborts — once per run — for ANY queued
-					// steering source (agent-authored asides, IRC interrupts
-					// included), none of which the user asked to preempt
-					// their own dialog, so re-check the arrival channel at
-					// the loop abort and only then classify the dialog as
-					// superseded. The loop's own interruptMode policy is
-					// untouched: a queued non-user steer still injects at
-					// the next batch boundary once the call this dialog
-					// guards finishes normally.
-					const userSteering = new AbortController();
-					let superseded = false;
-					const finishSteer = (arrived: readonly AgentMessage[]): void => {
-						const queued = new Set(this.#host.agent.peekSteeringQueue());
-						const promotable = arrived.filter(message => queued.has(message));
-						if (promotable.length > 0) {
-							this.#host.agent.prioritizeSteering(promotable);
-						}
-						userSteering.abort();
-						resolveSteer({ kind: "steered" });
-						superseded = true;
-					};
-					const onLoopSteer = () => {
-						if (superseded) return;
-						const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-						// Empty window: agent-authored or IRC steering. Keep
-						// waiting — the arrival listener below still catches a
-						// user steer admitted later.
-						if (arrived.length === 0) {
-							return;
-						}
-						finishSteer(arrived);
-					};
-					// The arrival channel re-arms on every user-steering
-					// admission, so it also covers the case where an
-					// agent-authored steer already spent the loop's single
-					// soft abort: the loop signal being aborted is the proof
-					// the interruptMode policy allowed an interrupt this
-					// batch, so a user steer admitted afterwards still
-					// supersedes. In "wait" mode the loop signal never
-					// aborts and this listener stays inert, preserving the
-					// policy.
-					const arrivalSignal = this.#host.steeringArrivalSignal();
-					const onArrival = () => {
-						if (superseded) return;
-						if (!steeringSignal.aborted) return;
-						const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-						if (arrived.length === 0) return;
-						finishSteer(arrived);
-					};
-					if (steeringSignal.aborted) {
-						onLoopSteer();
-					} else {
-						steeringSignal.addEventListener("abort", onLoopSteer);
-					}
-					if (arrivalSignal.aborted) {
-						onArrival();
-					} else {
-						arrivalSignal.addEventListener("abort", onArrival);
-					}
-					let raced: PermissionRaceResult;
-					try {
-						raced = await this.#host.waitForUser(() => {
-							const permissionPromise = bridge.requestPermission!(
-								{
-									toolCallId,
-									toolName: target.name,
-									title: permissionIntent.title,
-									...(target.name === "bash" ? { kind: "execute" } : {}),
-									status: "pending",
-									rawInput: args,
-									...(commandContent ? { content: commandContent } : {}),
-									locations: extractPermissionLocations(
-										args,
-										this.#host.sessionManager.getCwd(),
-										permissionIntent.paths,
-									),
-								},
-								PERMISSION_OPTIONS,
+					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
+						const aliases = [acpResolved.policyKey, target.customWireName].filter(
+							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
+						);
+						const interception = await untilAborted(signal, () =>
+							checkToolInterception(target.name, args, {
+								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
+								toolAliases: aliases,
+								policy: persisted === "allow_always" ? "allow" : "prompt",
+								rules: cfgToolInterceptorRules.get(this.#host.settings),
+								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
+								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
+								warnScope: this.#host.settings,
 								signal,
-								// The bridge cancels its pending wire dialog when the
-								// steer wins; the gate's own race above classifies the
-								// outcome either way. The derived signal keeps the wire
-								// cancel on user steering only — an agent-authored or
-								// IRC steer that aborted the loop signal leaves the
-								// client's dialog open.
-								userSteering.signal,
-							).then(outcome => ({ kind: "permission" as const, outcome }));
-							return Promise.race([permissionPromise, abortPromise, steerPromise]);
-						});
-					} finally {
-						signal?.removeEventListener("abort", onAbort);
-						steeringSignal.removeEventListener("abort", onLoopSteer);
-						arrivalSignal.removeEventListener("abort", onArrival);
-						// The dialog is over; its park window can no longer
-						// read. Idempotent when a supersede's drain already
-						// released it.
-						this.#host.steeringArrivalRelease(arrivalParkSeq);
+							}),
+						);
+						if (interception.block) {
+							throw denyError(
+								{
+									policy: "deny",
+									tier: acpResolved.tier,
+									override: true,
+									source: "tool",
+									reason: formatInterceptionDenyReason(interception),
+									...(acpResolved.policyKey ? { policyKey: acpResolved.policyKey } : {}),
+								},
+								target.name,
+							);
+						}
 					}
-					if (raced.kind === "steered") {
-						throw new ToolAbortError("Permission request superseded by user steering");
+					if (persisted === "allow_always") {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
-					if (raced.kind === "aborted" || signal?.aborted) {
-						throw new ToolAbortError("Permission request cancelled");
+					if (ctx?.approvalUnavailable) {
+						throw new ToolError(`Tool "${target.name}" requires approval, but ${ctx.approvalUnavailable}.`);
 					}
-					const outcome = raced.outcome;
-					if (outcome.outcome === "cancelled") {
-						throw new ToolAbortError("Permission request cancelled");
+					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
+					try {
+						const outcome = await requestPermissionWithSteering(
+							this.#host,
+							signal,
+							ctx,
+							requestSignal =>
+								this.#host.waitForUser(() =>
+									bridge.requestPermission!(
+										{
+											toolCallId,
+											toolName: target.name,
+											title: permissionIntent.title,
+											...(target.name === "bash" ? { kind: "execute" } : {}),
+											status: "pending",
+											rawInput: args,
+											...(commandContent ? { content: commandContent } : {}),
+											locations: extractPermissionLocations(
+												args,
+												this.#host.sessionManager.getCwd(),
+												permissionIntent.paths,
+											),
+										},
+										PERMISSION_OPTIONS,
+										requestSignal,
+									),
+								),
+							async () => {
+								settleApproval = await this.#announceAcpApproval(
+									toolCallId,
+									target.name,
+									mode,
+									acpResolved.reason,
+									permissionIntent.title,
+									ctx,
+								);
+							},
+						);
+						if (outcome.outcome === "cancelled") throw new ToolAbortError("Permission request cancelled");
+						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
+						if (!selectedOption) {
+							throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
+						}
+						if (cacheable && selectedOption.kind === "allow_always") {
+							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
+						} else if (cacheable && selectedOption.kind === "reject_always") {
+							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
+						}
+						if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
+							throw new ToolError(`Tool call rejected by user (${target.name})`);
+						}
+					} catch (error) {
+						await settleApproval(false, error instanceof Error ? error.message : String(error));
+						throw error;
 					}
-					const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
-					if (!selectedOption) {
-						throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
-					}
-					if (cacheable && selectedOption.kind === "allow_always") {
-						this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
-					} else if (cacheable && selectedOption.kind === "reject_always") {
-						this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
-					}
-					if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
-						throw new ToolError(`Tool call rejected by user (${target.name})`);
-					}
+					await settleApproval(true);
 					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 				};
 			},
@@ -1494,15 +1711,95 @@ export class SessionTools {
 		);
 	}
 
-	/** Applies an enabled tool set and reconciles its tool command partition. */
-	applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
-		return this.runToolRegistryMutation(
-			() => this.#applyActiveToolsByName(toolNames, forcePromptRefresh, signal),
-			signal,
-		);
+	/**
+	 * Records an ACP permission wait in the session journal and reports it to extensions as
+	 * `tool_approval_requested`, returning the reporter for its resolution, so journal readers and
+	 * status/hook extensions see the wait the same way they see the interactive gate in
+	 * `ExtensionToolWrapper`. The requested record is on disk before this returns, so before the
+	 * client's dialog opens; journal reasons are redacted like the interactive gate's. Neither event
+	 * emission is awaited: a handler that holds its turn must not delay the client's dialog or the
+	 * approved call. The runner's per-extension delivery order still hands each extension the
+	 * resolution after the request. The ACP client owns the dialog, so the event is not `answerable`
+	 * and its prompt is the client's title.
+	 */
+	async #announceAcpApproval(
+		toolCallId: string,
+		toolName: string,
+		approvalMode: ApprovalMode,
+		reason: string | undefined,
+		title: string,
+		ctx: AgentToolContext | undefined,
+	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
+		const records = this.#host.sessionManager;
+		const secrets = ctx?.toolSecrets;
+		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
+		await recordToolApprovalRequested(records, {
+			toolCallId,
+			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
+			toolName,
+			approvalMode,
+			...(requestedReason ? { reason: requestedReason } : {}),
+		});
+		const recordResolved = async (approved: boolean, resolvedReason: string | undefined): Promise<void> => {
+			const journalReason =
+				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
+			await recordToolApprovalResolved(records, {
+				toolCallId,
+				toolName,
+				approved,
+				...(journalReason ? { reason: journalReason } : {}),
+				by: "local",
+			});
+		};
+		const runner = this.#host.extensionRunner();
+		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
+			return recordResolved;
+		}
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const approvalId = crypto.randomUUID();
+		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
+			runner.emit(event).catch(error => {
+				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
+			});
+		};
+		report({
+			type: "tool_approval_requested",
+			sessionId,
+			approvalId,
+			toolCallId,
+			toolName,
+			...(reason ? { reason } : {}),
+			approvalMode,
+			prompt: { full: title, compact: title },
+			safetyChecks: false,
+			answerable: false,
+		});
+		return async (approved, resolvedReason) => {
+			report({
+				type: "tool_approval_resolved",
+				sessionId,
+				approvalId,
+				toolCallId,
+				toolName,
+				approved,
+				...(resolvedReason ? { reason: resolvedReason } : {}),
+				by: "local",
+			});
+			await recordResolved(approved, resolvedReason);
+		};
 	}
 
-	async #applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
+	/** Applies an enabled tool set and reconciles its tool command partition. */
+	applyActiveToolsByName(toolNames: string[], signal?: AbortSignal): Promise<void> {
+		return this.runToolRegistryMutation(() => this.#applyActiveToolsByName(toolNames, undefined, signal), signal);
+	}
+
+	/**
+	 * Applies an enabled tool set: executable tools follow at once; the head folds only when
+	 * `foldCause` is given or a fold is allowed (see {@link #headFoldAllowed}), else the change is held.
+	 */
+	async #applyActiveToolsByName(toolNames: string[], foldCause?: string, signal?: AbortSignal): Promise<void> {
+		const force = foldCause !== undefined;
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
@@ -1572,64 +1869,29 @@ export class SessionTools {
 		this.#setMountedNames(mountNames);
 		this.#setActiveToolNames?.(validToolNames);
 
-		let rebuiltSystemPrompt: string[] | undefined;
-		let rebuiltSources: SystemPromptSources | undefined;
-		let rebuiltSignature: string | undefined;
-		let frozenSignature: string | undefined;
-		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
-		let implicitRebuildSignature: string | undefined;
-		let rebuiltToolCommandCatalogNames: readonly string[] | undefined;
-		let candidateSurface: PromptSurface | undefined;
+		// Executable tools follow live state at once; the wire head only moves at a fold.
+		const candidate = this.#derivePromptSurface();
+		const mountedTools = [...mountNames].flatMap(name => {
+			const tool = this.#toolRegistry.get(name);
+			return tool ? [tool] : [];
+		});
+		const signature = this.#promptSurfaceScope.run(candidate, () =>
+			this.#computeAppliedToolSignature(validToolNames, tools, mountedTools),
+		);
+		const changed = signature !== this.#headSignature;
+		// `context.applyToolChangesImmediately` trades the cached prefix for tools that apply at once,
+		// where the provider cannot carry the change after the prefix for free.
+		const model = this.#host.model();
+		const immediate =
+			cfgApplyToolChangesImmediately.get(this.#host.settings) === true && !(model && this.#carries(model));
+		const fold = (force || changed) && (this.#headFoldAllowed(force) || immediate);
+		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
+		const reusePrompt =
+			foldCause === "model" && !changed && candidate.modelPrompt === this.#promptSurface.modelPrompt;
+		let rendered: RenderedHead | undefined;
 		try {
-			if (this.#rebuildSystemPrompt) {
-				// Local alias: closures below cannot observe the field narrowing.
-				const rebuildSystemPrompt = this.#rebuildSystemPrompt;
-				const mountedSignatureTools = [...mountNames].flatMap(name => {
-					const tool = this.#toolRegistry.get(name);
-					return tool ? [tool] : [];
-				});
-				// Derive the candidate surface and run both the signature
-				// computation and the awaited render inside its scope: the tool
-				// getters read the candidate, so prompt, signature and provider
-				// schemas describe the same state. Nothing publishes outside this
-				// frame until the commit below.
-				const candidate = this.#derivePromptSurface();
-				const computeSignature = (surface: PromptSurface): string =>
-					this.#promptSurfaceScope.run(surface, () =>
-						this.#computeAppliedToolSignature(validToolNames, tools, mountedSignatureTools),
-					);
-				// Eval-prelude, eval tool-name, model-mention and per-call-model advertisement
-				// changes alone never trigger a rebuild: they ride their hidden notices. The trigger keeps
-				// the committed sets; a rebuild caused by anything else absorbs the
-				// live ones.
-				const triggerSignature = computeSignature({
-					...candidate,
-					evalPreludes: this.#promptSurface.evalPreludes,
-					sessionAgents: this.#promptSurface.sessionAgents,
-					evalToolNames: this.#promptSurface.evalToolNames,
-					perCallModelAdvertisement: this.#promptSurface.perCallModelAdvertisement,
-				});
-				const freezeImplicitPromptRefresh =
-					!forcePromptRefresh &&
-					triggerSignature !== this.#lastAppliedToolSignature &&
-					this.#implicitRebuildBinding() === "frozen";
-				if (freezeImplicitPromptRefresh) {
-					frozenSignature = triggerSignature;
-				} else if (forcePromptRefresh || triggerSignature !== this.#lastAppliedToolSignature) {
-					const signature = computeSignature(candidate);
-					const built = await untilAborted(
-						signal,
-						this.#promptSurfaceScope.run(candidate, () =>
-							rebuildSystemPrompt(validToolNames, this.#toolRegistry, this.#toolCommands),
-						),
-					);
-					rebuiltSystemPrompt = built.systemPrompt;
-					rebuiltSources = built.sources;
-					if (!forcePromptRefresh) implicitRebuildSignature = triggerSignature;
-					rebuiltSignature = signature;
-					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
-					candidateSurface = candidate;
-				}
+			if (fold && !reusePrompt && this.#rebuildSystemPrompt) {
+				rendered = await untilAborted(signal, this.#renderHead(validToolNames, candidate, signature));
 			}
 			signal?.throwIfAborted();
 		} catch (error) {
@@ -1656,50 +1918,18 @@ export class SessionTools {
 			this.#host.agent.setTools(tools);
 		}
 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
-		// The first primary model call can capture the prompt while the rebuild
-		// awaits; that prompt is bound from then on, so an implicit rebuild ends
-		// exactly as if it had frozen up front. Before that call, a resumed
-		// transcript binds the prompt it was sent with: only a rebuild that
-		// reproduces it commits.
-		let restoresTranscriptPrompt = false;
-		if (rebuiltSystemPrompt && implicitRebuildSignature !== undefined) {
-			const binding = this.#implicitRebuildBinding();
-			restoresTranscriptPrompt =
-				typeof binding === "object" && systemPromptDigest(rebuiltSystemPrompt) === binding.promptDigest;
-			if (binding !== "free" && !restoresTranscriptPrompt) {
-				rebuiltSystemPrompt = undefined;
-				frozenSignature = implicitRebuildSignature;
-			}
+		if (rendered) {
+			this.#commitHead(rendered, foldCause ?? "roster");
+		} else if (fold) {
+			// No prompt renderer, or a model switch that renders the same prompt: only the tool half moves.
+			this.#headSignature = signature;
+			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
+			this.#commitHead(undefined, foldCause ?? "roster");
+		} else if (changed) {
+			this.#headDrift = true;
+			this.#commitHead(undefined, "tool-change", true);
 		}
-		if (rebuiltSystemPrompt && rebuiltSignature) {
-			// The restored transcript was sent with this prompt under the inherited cache key.
-			if (this.#lastAppliedToolSignature !== undefined && !restoresTranscriptPrompt) {
-				this.#host.clearInheritedProviderPromptCacheKey();
-			}
-			this.#baseSystemPrompt = rebuiltSystemPrompt;
-			this.#systemPromptSources = rebuiltSources;
-			this.#host.clearMemoryPromotionSnapshot();
-			this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-			invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-			this.#lastAppliedToolSignature = rebuiltSignature;
-			this.#recordPromptRoster(validToolNames);
-			this.#promptModelKey = this.#currentPromptModelKey();
-			this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-			this.#promptTemplate = this.#currentPromptTemplate();
-			this.#setBasePromptToolCommandNames(rebuiltToolCommandCatalogNames);
-			// The rebuilt prompt is a fresh roster snapshot. Keep the complete
-			// pending delta for a turn override that hides it, while separately
-			// tracking any later frozen changes that must follow a delivered base.
-			this.#basePromptReflectsRosterDelta = true;
-			this.#pendingToolRosterDeltaAfterBase = undefined;
-			// Publish the exact surface the prompt rendered with — never
-			// re-derive from live settings, which could diverge mid-flight.
-			this.#promptSurface = candidateSurface ?? this.#promptSurface;
-		} else if (frozenSignature) {
-			this.#notifyToolRosterDelta(previousActiveToolNames, validToolNames);
-			this.#lastAppliedToolSignature = frozenSignature;
-			this.#promptRosterHeld = true;
-		}
+		this.#stepNoticesDue = true;
 	}
 
 	#setMountedNames(names: Iterable<string>): void {
@@ -1729,172 +1959,351 @@ export class SessionTools {
 		);
 	}
 
-	#latestReply(): AgentMessage | undefined {
-		return this.#host.agent.state.messages.findLast(message => message.role === "assistant");
+	/**
+	 * Whether the current head may be replaced now. `force` folds regardless (explicit user
+	 * rebuilds and forced events); otherwise the host decides from the transcript, the model's
+	 * cache state and the forced-event sequence.
+	 */
+	#headFoldAllowed(force: boolean): boolean {
+		if (force) return true;
+		const model = this.#host.model();
+		if (!model) return true;
+		const key = wireModelKey(model);
+		const head = this.#heads.get(key);
+		if (key !== this.#headModelKey) {
+			// A model change not yet reconciled (a model-dependent tool reconciling first): the incoming
+			// model's kept head decides, so a still-warm one is not overwritten.
+			if (head) return this.#host.headFoldAllowed(key, head.foldedAtSeq);
+			const persisted = this.#host.persistedHead(model);
+			return !persisted || this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted));
+		}
+		// A head no request has sent can be replaced for free.
+		return !head || !this.#headSent(head) || this.#host.headFoldAllowed(key, head.foldedAtSeq);
 	}
 
-	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
-	recordedPromptDigest(): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		const scan = this.#recordedDigestScan;
-		if (scan?.branch === branch) {
-			for (let index = scan.scanned; index < branch.length; index++) {
-				const digest = promptDigestOfEntry(branch[index]);
-				if (digest !== null) scan.digest = digest;
-			}
-			scan.scanned = branch.length;
-			return scan.digest;
-		}
-		let digest: string | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const found = promptDigestOfEntry(branch[index]);
-			if (found !== null) {
-				digest = found;
-				break;
-			}
-		}
-		this.#recordedDigestScan = { branch, scanned: branch.length, digest };
-		return digest;
+	/** Whether a request sent `head`, or captured it and is about to. */
+	#headSent(head: CommittedHead): boolean {
+		const inFlight = this.#inFlightHead;
+		return (
+			head.sent ||
+			(inFlight?.modelKey === head.modelKey &&
+				inFlight.promptHash === head.promptHash &&
+				inFlight.foldedAtSeq === head.foldedAtSeq)
+		);
 	}
 
-	/** Digest of the agent's current base prompt, comparable with the digests recorded on the branch. */
-	currentPromptDigest(): string {
-		const base = this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt);
-		const memo = this.#currentPromptDigest;
-		if (memo?.base === base) return memo.digest;
-		const digest = systemPromptDigest(base);
-		this.#currentPromptDigest = { base, digest };
-		return digest;
+	/** Renders the base prompt for `activeToolNames` against `candidate`, without publishing anything. */
+	async #renderHead(
+		activeToolNames: string[],
+		candidate: PromptSurface,
+		signature: string,
+	): Promise<RenderedHead | undefined> {
+		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
+		if (!rebuildSystemPrompt) return undefined;
+		const built = await this.#promptSurfaceScope.run(candidate, () =>
+			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
+		);
+		return { built, candidate, signature, activeToolNames };
 	}
 
 	/**
-	 * Called with the prompt a primary model call captures, before the request is
-	 * sent. From then on the transcript's signed thinking may be bound to that
-	 * prompt, whatever later history edits (`/tree`, fork, recovery) leave as the
-	 * newest reply, so the restored transcript is dropped for good. The capture
-	 * is not recorded yet: the call may still stop before it is sent; see
-	 * {@link bindReplyToCapturedPrompt}. Side requests (`runEphemeralTurn`) do
-	 * not count.
+	 * Publishes a rendered head (or, without a renderer, the live tools alone) as the committed
+	 * head for the current model: base prompt, pinned wire tools, and the surface the notices diff
+	 * against. The only writer of a fold.
+	 *
+	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
+	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
+	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are.
 	 */
-	recordPrimaryModelCall(prompt: string[]): void {
-		this.#restoredTranscript = undefined;
-		this.#capturedPromptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
-	}
-
-	/**
-	 * Called synchronously when a primary reply ends. A reply carrying provider
-	 * output was produced under the last captured prompt; one without (a call
-	 * stopped before it was sent, an abort before the first event) binds nothing,
-	 * so the replies before it keep their prompt.
-	 */
-	bindReplyToCapturedPrompt(reply: AgentMessage): void {
-		const digest = this.#capturedPromptDigest;
-		this.#capturedPromptDigest = undefined;
-		if (digest === undefined || reply.role !== "assistant") return;
-		if (reply.content.some(block => block.type !== "text" || block.text.length > 0)) {
-			this.#replyPromptDigests.set(reply, digest);
-		}
-	}
-
-	/**
-	 * Called just before a primary reply is appended to the branch: records the
-	 * digest of the prompt it was produced under when it differs from the
-	 * branch's, ahead of the reply so every path to the reply carries it.
-	 */
-	recordReplyPrompt(reply: AgentMessage): void {
-		this.recordPromptDigest(this.#replyPromptDigests.get(reply));
-	}
-
-	/** Records `digest` on the current branch unless it is already the branch's newest record. */
-	recordPromptDigest(digest: string | undefined): void {
-		if (digest !== undefined && digest !== this.recordedPromptDigest()) {
-			this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE, digest);
-		}
-	}
-
-	/** Drops retained transcript references when the session is disposed. */
-	releaseRestoredTranscript(): void {
-		this.#restoredTranscript = undefined;
-		this.#recordedDigestScan = undefined;
-	}
-
-	/**
-	 * What an implicit prompt rebuild must keep when the model binds signed
-	 * thinking to its prompt prefix. `"free"`: no prompt is committed yet, the
-	 * model does not bind, or the transcript holds no reply. `"frozen"`: the
-	 * transcript may be bound to the current prompt. Otherwise the newest reply is
-	 * the restored one and no primary model call has run: a resumed process builds
-	 * its base prompt before tools that register late (extension tools, MCP
-	 * servers), so a rebuild may commit only when it reproduces the prompt the
-	 * transcript was sent with. A transcript restored without a recorded digest,
-	 * or switched in later, stays frozen.
-	 */
-	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
-		if (this.#lastAppliedToolSignature === undefined || this.#host.model()?.thinking?.prefixBinding !== true) {
-			return "free";
-		}
-		const latest = this.#latestReply();
-		if (latest === undefined) return "free";
-		return latest === this.#restoredTranscript?.reply ? this.#restoredTranscript : "frozen";
-	}
-
-	/**
-	 * Records the roster a just-committed base prompt rendered and ends any hold.
-	 * Only prefix-bound models hold roster changes, so others skip the copy.
-	 */
-	#recordPromptRoster(toolNames: readonly string[]): void {
-		this.#promptRosterHeld = false;
-		if (this.#host.model()?.thinking?.prefixBinding !== true) {
-			this.#basePromptRoster = undefined;
+	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
+		const model = this.#host.model();
+		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
+		if (toolsOnly) {
+			if (!model || !previous || previous.modelKey !== this.#headModelKey || !this.#carries(model)) return;
+			const wire = this.#host.agent.carryWireTools();
+			// Declared tools keep their pinned specs, so they keep the parameters they were declared with.
+			const head: CommittedHead = {
+				...previous,
+				wire,
+				activeToolNames: this.getActiveToolNames(),
+				parameterHashes: this.#liveParameterHashes(previous.parameterHashes),
+				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
+			};
+			this.#heads.set(head.modelKey, head);
+			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
+			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
+			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
-		const tools = new Map(this.#toolRegistry);
-		const toolCommands = this.#toolCommands;
-		this.#basePromptRoster = {
-			toolNames: [...toolNames],
-			tools,
-			toolCommands: toolCommands && {
-				tools,
-				mountedNames: new Set(toolCommands.mountedNames),
-				builtInNames: toolCommands.builtInNames,
-				isActive: toolCommands.isActive,
-			},
+		if (rendered) {
+			const { built } = rendered;
+			this.#baseSystemPrompt = built.systemPrompt;
+			this.#systemPromptSources = built.sources;
+			this.#promptSurface = rendered.candidate;
+			this.#headSignature = rendered.signature;
+			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
+			this.#host.clearMemoryPromotionSnapshot();
+		}
+		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
+		if (rendered || !this.#rebuildSystemPrompt) {
+			this.#promptSkills = this.#skills;
+		}
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+		const wire = this.#host.agent.commitWireTools();
+		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
+		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
+		if (!head) return;
+		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
+		// nothing to differ from (a model switch retires the inherited key on its own).
+		const changed =
+			previous !== undefined &&
+			this.#headSent(previous) &&
+			(previous.promptHash !== head.promptHash || previous.toolsHash !== head.toolsHash);
+		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
+	}
+
+	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
+	#liveParameterHashes(kept?: ReadonlyMap<string, string>): Map<string, string> {
+		return new Map(
+			this.#host.agent.state.tools.map(tool => [tool.name, kept?.get(tool.name) ?? parameterHash(tool)]),
+		);
+	}
+
+	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		return {
+			modelKey,
+			systemPrompt,
+			wire,
+			promptHash,
+			toolsHash,
+			parameterHashes: Object.fromEntries(parameterHashes),
 		};
 	}
 
-	#notifyToolRosterDelta(previousActiveToolNames: readonly string[], appliedNames: readonly string[]): void {
-		const previous = new Set(previousActiveToolNames);
-		const current = new Set(appliedNames);
-		const addedNames = appliedNames.filter(name => !previous.has(name));
-		const removedNames = previousActiveToolNames.filter(name => !current.has(name));
-		if (addedNames.length === 0 && removedNames.length === 0) return;
-		this.#pendingToolRosterDelta = this.#coalesceToolRosterDelta(
-			this.#pendingToolRosterDelta,
-			addedNames,
-			removedNames,
+	/**
+	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 */
+	#recordCommittedHead(
+		wire: WireTools | undefined,
+		activeToolNames: readonly string[],
+		sent: boolean,
+		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+	): CommittedHead | undefined {
+		const model = this.#host.model();
+		if (!model) return undefined;
+		const head: CommittedHead = {
+			modelKey: wireModelKey(model),
+			systemPrompt: this.#baseSystemPrompt,
+			sources: this.#systemPromptSources,
+			wire,
+			surface: this.#promptSurface,
+			promptSkills: this.#promptSkills,
+			signature: this.#headSignature,
+			toolCommandNames: this.#basePromptToolCommandNames,
+			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
+			activeToolNames: [...activeToolNames],
+			// Older entries did not persist the declared schemas: the live ones are the best guess.
+			parameterHashes: restored?.parameterHashes
+				? new Map(Object.entries(restored.parameterHashes))
+				: this.#liveParameterHashes(),
+			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
+			sent,
+			...headHashes(this.#baseSystemPrompt, wire),
+		};
+		this.#heads.set(head.modelKey, head);
+		this.#headModelKey = head.modelKey;
+		this.#headDrift = false;
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		return head;
+	}
+
+	/**
+	 * Makes a head the branch persisted for the current model its committed head, bytes unchanged:
+	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
+	 */
+	#adoptPersistedHead(restored: PersistedHead): void {
+		this.#baseSystemPrompt = restored.systemPrompt;
+		this.#applyAgentSystemPrompt(restored.systemPrompt);
+		this.#host.agent.setWireTools(restored.wire);
+		this.#recordCommittedHead(
+			restored.wire,
+			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
+			true,
+			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
 		);
-		if (this.#basePromptReflectsRosterDelta) {
-			this.#pendingToolRosterDeltaAfterBase = this.#coalesceToolRosterDelta(
-				this.#pendingToolRosterDeltaAfterBase,
-				addedNames,
-				removedNames,
-			);
+		this.#headDrift = true;
+	}
+
+	/**
+	 * The fold sequence a persisted head counts as folded at: the restart, so a fold needs a forced event
+	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
+	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
+	 * this version renders different bytes, and an identical render keeps its cache.
+	 */
+	#persistedFoldedAtSeq(persisted: PersistedHead): number {
+		return persisted.version === VERSION ? this.#restartSeq : this.#restartSeq - 1;
+	}
+
+	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
+	#restoreCommittedHead(head: CommittedHead): void {
+		this.#baseSystemPrompt = head.systemPrompt;
+		this.#systemPromptSources = head.sources;
+		this.#promptSurface = head.surface;
+		this.#promptSkills = head.promptSkills;
+		this.#headSignature = head.signature;
+		this.#basePromptToolCommandNames = head.toolCommandNames;
+		this.#basePromptRoutedToolCommandNames = head.routedToolCommandNames;
+		this.#headModelKey = head.modelKey;
+		this.#applyAgentSystemPrompt(head.systemPrompt);
+		this.#host.agent.setWireTools(head.wire);
+		this.#headDrift = true;
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+	}
+
+	/**
+	 * Folds held drift when that has become allowed: called before each model call, after a model
+	 * change and after a forced event. A no-op while the head is current or the change must stay held.
+	 */
+	reconcileHead(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			if (this.#host.isDisposed()) return;
+			const model = this.#host.model();
+			// Hosts without an explicit capture still fold the startup head against its own tools.
+			this.seedHeadSignature();
+			const switched = model !== undefined && wireModelKey(model) !== this.#headModelKey;
+			// Drift held on the head being left must be rendered, not reused, for the new model.
+			const reusable = switched && !this.#headDrift;
+			if (switched) this.#switchHead(model);
+			// A head no request has sent re-pins the live tool specs for free (the startup head is
+			// pinned before session wiring finishes).
+			const current = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+			if (!this.#headDrift && current && !this.#headSent(current)) {
+				this.#commitHead(undefined, "start");
+				return;
+			}
+			if (!this.#headDrift || !this.#headFoldAllowed(false)) return;
+			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
+		});
+	}
+
+	/**
+	 * Pins the live tools with `owner`'s spec for every tool whose schema matches, so a fork opens
+	 * with its owner's cached prefix, and records that as the committed head.
+	 */
+	adoptWireTools(owner: WireTools): void {
+		this.#host.agent.adoptWireTools(owner);
+		// The owner's wording is already in its cache: the fork's head counts as sent.
+		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
+		// Persisted, so a revived or resumed fork keeps the owner's wording.
+		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+	}
+
+	/** Every model's head and the current one, for a caller that may roll a transcript change back. */
+	captureHeads(): HeadsSnapshot {
+		return {
+			heads: new Map(this.#heads),
+			headModelKey: this.#headModelKey,
+			drift: this.#headDrift,
+		};
+	}
+
+	/** Reinstates {@link captureHeads}' state, re-applying the current model's head to the agent. */
+	restoreHeads(snapshot: HeadsSnapshot): void {
+		this.#heads.clear();
+		for (const [key, head] of snapshot.heads) this.#heads.set(key, head);
+		const head = snapshot.headModelKey === undefined ? undefined : snapshot.heads.get(snapshot.headModelKey);
+		if (head) this.#restoreCommittedHead(head);
+		this.#headModelKey = snapshot.headModelKey;
+		this.#headDrift = snapshot.drift;
+	}
+
+	/** The current model's committed head, as persisted. */
+	get committedHead(): PersistedHead | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		return {
+			modelKey,
+			systemPrompt,
+			wire,
+			promptHash,
+			toolsHash,
+			parameterHashes: Object.fromEntries(parameterHashes),
+		};
+	}
+
+	/**
+	 * A request captured the committed head for its model call. It is not sent yet: the call may
+	 * still be gated, cancelled or fail its setup, which {@link clearHeadInFlight} reports.
+	 */
+	noteHeadInFlight(): void {
+		// A warm revival renders the parked listing's hides until its first request captured it.
+		this.#restoredPromptHiddenSkillNames = undefined;
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		this.#inFlightHead =
+			head && !head.sent
+				? { modelKey: head.modelKey, promptHash: head.promptHash, foldedAtSeq: head.foldedAtSeq }
+				: undefined;
+	}
+
+	/** The request that captured the head went out: from now on replacing it changes sent bytes. */
+	markHeadSent(): void {
+		const inFlight = this.#inFlightHead;
+		this.#inFlightHead = undefined;
+		const head = inFlight && this.#heads.get(inFlight.modelKey);
+		// A forced fold while the request was in flight replaced the head it sent; the new one is unsent.
+		if (head && !head.sent && head.promptHash === inFlight.promptHash && head.foldedAtSeq === inFlight.foldedAtSeq) {
+			this.#heads.set(head.modelKey, { ...head, sent: true });
 		}
 	}
 
-	#coalesceToolRosterDelta(
-		pending: { added: Set<string>; removed: Set<string> } | undefined,
-		addedNames: readonly string[],
-		removedNames: readonly string[],
-	): { added: Set<string>; removed: Set<string> } | undefined {
-		const next = pending ?? { added: new Set<string>(), removed: new Set<string>() };
-		for (const name of addedNames) {
-			if (!next.removed.delete(name)) next.added.add(name);
+	/** The run ended: a head a request captured but never sent is replaceable again. */
+	clearHeadInFlight(): void {
+		this.#inFlightHead = undefined;
+	}
+
+	/**
+	 * Forgets every model's head after the transcript changed underneath (new session, reset,
+	 * switch, branch move): heads describe what a transcript was sent with. `restored` is the new
+	 * transcript's persisted head for the current model; it stays committed until a fold is allowed.
+	 */
+	restartHeads(restored: PersistedHead | undefined): void {
+		this.#heads.clear();
+		this.#headDrift = true;
+		this.#restartSeq = this.#host.forcedSeq();
+		const model = this.#host.model();
+		if (!restored || !model || restored.modelKey !== wireModelKey(model)) {
+			this.#headModelKey = undefined;
+			return;
 		}
-		for (const name of removedNames) {
-			if (!next.added.delete(name)) next.removed.add(name);
+		this.#adoptPersistedHead(restored);
+	}
+
+	/**
+	 * Makes the current model's head current after a model change: its own head when one is kept
+	 * (folded in this process, else persisted on the branch before a resume) and still warm, so a
+	 * round trip back to it reads its cache; otherwise the next reconcile folds one for it (first
+	 * use, cold cache, or a forced event since its fold).
+	 */
+	#switchHead(model: Model): void {
+		const key = wireModelKey(model);
+		const kept = this.#heads.get(key);
+		if (kept) {
+			if (!this.#host.headFoldAllowed(key, kept.foldedAtSeq)) {
+				this.#restoreCommittedHead(kept);
+				return;
+			}
+		} else {
+			const persisted = this.#host.persistedHead(model);
+			if (persisted && !this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))) {
+				this.#adoptPersistedHead(persisted);
+				return;
+			}
 		}
-		return next.added.size > 0 || next.removed.size > 0 ? next : undefined;
+		this.#headModelKey = undefined;
+		this.#headDrift = true;
 	}
 
 	/**
@@ -1917,7 +2326,7 @@ export class SessionTools {
 		// Coalesce against the unannounced delta: an unmount cancels a pending
 		// mount the model never learned about, and a remount cancels a pending
 		// unmount.
-		this.#pendingToolCommandMountDelta = this.#coalesceToolRosterDelta(
+		this.#pendingToolCommandMountDelta = coalesceNameDelta(
 			this.#pendingToolCommandMountDelta,
 			addedNames,
 			removedNames,
@@ -1976,45 +2385,62 @@ export class SessionTools {
 	}
 
 	/**
-	 * Consumes the hidden provider-visible roster notice for the current pending
-	 * delta. This carries no meaningful payload (a short tool-name list), so it is
-	 * never previewed or deferred for context budgeting: it is re-derived from the
-	 * live delta after pre-prompt maintenance, keeping the model's stated
-	 * availability in lockstep with the wire tool list.
-	 *
-	 * When a rebuilt base is delivered, the notice includes only changes made after
-	 * that snapshot. A per-turn `before_agent_start` override that hides the rebuilt
-	 * base instead receives the complete delta from the provider's last known
-	 * roster.
+	 * The hidden notice for a held roster change: tools enabled since the committed head (callable
+	 * once a fold declares them), tools no longer enabled (refused when called), declared tools whose
+	 * parameters changed, and what an earlier notice said that no longer holds (a removed tool enabled
+	 * again). Derived from the committed head, the live roster and the last notice, and told once per
+	 * difference.
 	 */
-	takePendingToolRosterNotice(options: {
-		baseDelivered: boolean;
-	}): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		const pending =
-			options.baseDelivered && this.#basePromptReflectsRosterDelta
-				? this.#pendingToolRosterDeltaAfterBase
-				: this.#pendingToolRosterDelta;
-		const notice = this.#buildPendingToolRosterNotice(pending);
-		this.#pendingToolRosterDelta = undefined;
-		this.#pendingToolRosterDeltaAfterBase = undefined;
-		this.#basePromptReflectsRosterDelta = false;
-		return notice;
-	}
-
-	#buildPendingToolRosterNotice(
-		pending: { added: Set<string>; removed: Set<string> } | undefined,
-	): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		if (!pending) return undefined;
-		const added = [...pending.added];
-		const removed = [...pending.removed];
+	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
+		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
+		// request's model call: it declares the live roster itself, so there is nothing to tell.
+		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		const declared = new Set(head.activeToolNames);
+		const liveTools = this.#host.agent.state.tools;
+		const live = liveTools.map(tool => tool.name);
+		const liveSet = new Set(live);
+		const added = live.filter(name => !declared.has(name));
+		// Calls are checked against the live schema while the model still sees the declared one.
+		const changed = liveTools
+			.filter(tool => {
+				const declaredHash = head.parameterHashes.get(tool.name);
+				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
+			})
+			.map(tool => tool.name);
+		const advertised = this.#rosterAdvertised;
+		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
+		const removed = [
+			...head.activeToolNames.filter(name => !liveSet.has(name)),
+			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
+		];
+		if (
+			samePromptBlocks(added, advertised.added) &&
+			samePromptBlocks(removed, advertised.removed) &&
+			samePromptBlocks(changed, advertised.changed)
+		) {
+			return undefined;
+		}
+		const changedSet = new Set(changed);
+		const restored = [...advertised.removed, ...advertised.changed].filter(
+			(name, index, names) =>
+				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
+		);
+		this.#rosterAdvertised = { added, removed, changed };
+		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
+			return undefined;
+		}
 		return {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(toolRosterNoticePrompt, {
 				added: added.length > 0 ? added.join(", ") : undefined,
 				removed: removed.length > 0 ? removed.join(", ") : undefined,
+				changed: changed.length > 0 ? changed.join(", ") : undefined,
+				restored: restored.length > 0 ? restored.join(", ") : undefined,
 			}),
-			details: { added, removed },
+			details: { added, removed, changed, ...(restored.length > 0 ? { restored } : {}) },
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -2077,6 +2503,67 @@ export class SessionTools {
 			display: false,
 			timestamp: Date.now(),
 		};
+	}
+
+	/**
+	 * Builds the hidden notice of MCP server instructions the live servers send that the
+	 * model has not seen: new or changed instructions in full, and servers whose
+	 * instructions were withdrawn. Mid-session the system prompt's instructions section
+	 * stays byte-stable, so a server mounted or reconnected after the conversation
+	 * started is announced here. Known instructions are the committed base snapshot,
+	 * then every such notice still in context, applied in order, as in
+	 * {@link takeEvalPreludeNotice}.
+	 */
+	takeMcpInstructionsNotice(): CustomMessage<McpInstructionsNoticeDetails> | undefined {
+		const known = new Map(this.#promptSurface.mcpInstructions);
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "custom" || message.customType !== MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE) continue;
+			const details = message.details;
+			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
+			for (const entry of details.announced) {
+				if (isRecord(entry) && typeof entry.server === "string" && typeof entry.instructions === "string") {
+					known.set(entry.server, entry.instructions);
+				}
+			}
+			for (const server of details.removed) if (typeof server === "string") known.delete(server);
+		}
+		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
+		const announced = [...live]
+			.filter(([server, instructions]) => known.get(server) !== instructions)
+			.map(([server, instructions]) => ({ server, instructions }));
+		const removed = [...known.keys()].filter(server => !live.has(server));
+		if (announced.length === 0 && removed.length === 0) return undefined;
+		return {
+			role: "custom",
+			customType: MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(mcpInstructionsNoticePrompt, { announced, removed }),
+			details: { announced, removed },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Hidden notices for the tool-surface changes committed since the last delivery,
+	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
+	 * that connected mid-run) is explained before the next model call rather than with
+	 * the next user prompt. Same message types as the user-prompt path, so nothing is
+	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 */
+	takeStepNotices(): CustomMessage[] {
+		if (!this.#stepNoticesDue) return [];
+		this.#stepNoticesDue = false;
+		const baseDelivered = this.#turnSystemPromptOverride === undefined;
+		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
+		if (mount) this.#consumeToolCommandMountProjection(mount);
+		const notices: Array<CustomMessage | undefined> = [
+			mount?.notice,
+			this.takePendingToolRosterNotice(),
+			this.takeEvalPreludeNotice(),
+			this.takeMcpInstructionsNotice(),
+		];
+		return notices.filter(notice => notice !== undefined);
 	}
 
 	/** Preludes with a first-call guide that this conversation has called; cleared when the conversation changes. */
@@ -2210,8 +2697,12 @@ export class SessionTools {
 	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
-		const listed = (skills: readonly Skill[]) => skills.filter(skill => skill.hide !== true);
-		const known = new Map(listed(this.#promptSkills).map(skill => [skill.name, skill.description]));
+		const promptHidden = this.#promptSurface.hiddenSkillNames;
+		const known = new Map(
+			this.#promptSkills
+				.filter(skill => isSkillListed(skill, promptHidden))
+				.map(skill => [skill.name, skill.description]),
+		);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2223,11 +2714,15 @@ export class SessionTools {
 			}
 			for (const name of details.removed) if (typeof name === "string") known.delete(name);
 		}
-		const live = listed(this.#skills);
+		const live = this.#skills.filter(skill => isSkillListed(skill, this.#hiddenSkillNames));
 		const liveNames = new Set(live.map(skill => skill.name));
 		const added = live.filter(skill => !known.has(skill.name));
 		const updated = live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
-		const removed = [...known.keys()].filter(name => !liveNames.has(name));
+		// A skill an extension hid is still loadable: hiding it never tells the model it is gone.
+		const stillLoadable = new Set(
+			this.#skills.filter(skill => this.#hiddenSkillNames.has(skill.name)).map(skill => skill.name),
+		);
+		const removed = [...known.keys()].filter(name => !liveNames.has(name) && !stillLoadable.has(name));
 		if (added.length === 0 && updated.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
@@ -2246,8 +2741,12 @@ export class SessionTools {
 	/** Previews the hidden tool command mount notice and its rendered-content fingerprint. */
 	peekPendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 	}): PendingNoticePreview<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		return {
 			notice: projection.notice,
@@ -2261,9 +2760,13 @@ export class SessionTools {
 	 */
 	takePendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 		expectedContentKey: string;
 	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
 		if (!contentMatches) {
@@ -2278,9 +2781,14 @@ export class SessionTools {
 		// A hidden base rebuild can leave the projected notice byte-identical. The
 		// exact content was already budgeted, so consume it rather than withholding
 		// both the catalog and its availability notice from this request.
+		this.#consumeToolCommandMountProjection(projection);
+		return projection.notice;
+	}
+
+	/** Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. */
+	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
-		return projection.notice;
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -2306,20 +2814,29 @@ export class SessionTools {
 		this.#pendingToolCommandMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
 	}
 
-	#projectPendingToolCommandMountNotice(baseCatalogDelivered: boolean): ToolCommandMountNoticeProjection | undefined {
+	/**
+	 * `baseCatalogDelivered`: the request carries the base prompt's tool-command catalog;
+	 * `baseRoutesDelivered`: it carries the base's route lines too, which ride a later block (the
+	 * append prompt), so an override can keep one and drop the other.
+	 */
+	#projectPendingToolCommandMountNotice(
+		baseCatalogDelivered: boolean,
+		baseRoutesDelivered: boolean,
+	): ToolCommandMountNoticeProjection | undefined {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return undefined;
 		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
 		// A pending add for a command the outgoing base prompt already lists in its
 		// catalog needs no notice line — but only when the final provider prompt
-		// still carries that base catalog. A `before_agent_start` replacement drops
-		// it, so its additions must remain in the notice. Record prompt-carried
-		// commands announced here, after the final prompt is known and immediately
-		// before delivery. The pending delta remains untouched by rebuilds, letting
+		// still carries that base catalog. A `before_agent_start` replacement that
+		// drops the base's first block drops it, so its additions must remain in
+		// the notice. Record prompt-carried commands announced here, after the
+		// final prompt is known and immediately before delivery. The pending
+		// delta remains untouched by rebuilds, letting
 		// {@link #notifyToolCommandMountDelta} cancel a mount followed by an unmount before
 		// any request is sent (issue #7139 reviews).
-		if (baseCatalogDelivered) {
+		if (baseCatalogDelivered || baseRoutesDelivered) {
 			// Route guidance ships in the same request's append prompt: a pending
 			// add whose route line the committed base prompt already carries with
 			// its catalog summary needs no notice line — the route renders the
@@ -2331,9 +2848,12 @@ export class SessionTools {
 			// bounded route projection omits (no shipped route line to lean on),
 			// ones whose docs the prompt inlines (their route line has no summary;
 			// the notice is what delivers their docs), and ones mounted after the
-			// base prompt was committed (a frozen prompt never shipped their route).
+			// head was committed (the committed head never declared their route).
 			for (const name of pending.added) {
-				if (this.#basePromptToolCommandNames.has(name) || this.#basePromptRoutedToolCommandNames.has(name)) {
+				if (
+					(baseCatalogDelivered && this.#basePromptToolCommandNames.has(name)) ||
+					(baseRoutesDelivered && this.#basePromptRoutedToolCommandNames.has(name))
+				) {
 					announcedMounts.add(name);
 				}
 			}
@@ -2377,23 +2897,15 @@ export class SessionTools {
 		};
 	}
 
-	/** Rediscovers reloadable skills and rebuilds the system prompt's skill list. */
+	/**
+	 * Rediscovers reloadable skills and proposes the new list for the head: the registry follows at
+	 * once, the system prompt's skill list at the next allowed fold, and {@link takeSkillNotice}
+	 * tells the model meanwhile.
+	 */
 	refreshSkills(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			await this.#rediscoverSkills();
-			this.#promptSkills = this.#skills;
-			await this.refreshBaseSystemPrompt();
-			this.#host.notifyCommandMetadataChanged();
-		});
-	}
-
-	/**
-	 * Rediscovers skills for the registry only, after a tool wrote or deleted one. The system prompt keeps
-	 * its list so the provider cache prefix survives; {@link takeSkillNotice} tells the model instead.
-	 */
-	reloadSkills(): Promise<void> {
-		return this.runToolRegistryMutation(async () => {
-			await this.#rediscoverSkills();
+			await this.proposeHeadRefresh();
 			this.#host.notifyCommandMetadataChanged();
 		});
 	}
@@ -2430,24 +2942,17 @@ export class SessionTools {
 	 * commands remain mount-eligible, even when the live mount set has drifted.
 	 *
 	 * Names outside `mountedToolNames` are pinned top-level for this application;
-	 * names in the mounted subset remain eligible for toolCommands mounting. Set
-	 * `forcePromptRefresh` when an enabled tool's schema or prompt-visible metadata
-	 * changed without changing its name or presentation.
+	 * names in the mounted subset remain eligible for toolCommands mounting. A changed
+	 * tool schema or prompt-visible metadata reaches the wire at the next fold.
 	 *
 	 * Delegates the actual apply through {@link applyActiveToolsByName} and restores
 	 * the prior runtime selection if that apply throws.
 	 */
-	setActiveToolPresentation(
-		toolNames: string[],
-		mountedToolNames: string[],
-		forcePromptRefresh = false,
-		signal?: AbortSignal,
-	): Promise<void> {
+	setActiveToolPresentation(toolNames: string[], mountedToolNames: string[], signal?: AbortSignal): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			await this.#applyToolPresentation(
 				normalizeToolNames(toolNames),
 				new Set(normalizeToolNames(mountedToolNames)),
-				forcePromptRefresh,
 				signal,
 			);
 		}, signal);
@@ -2485,7 +2990,6 @@ export class SessionTools {
 	async #applyToolPresentation(
 		normalized: string[],
 		mounted: ReadonlySet<string>,
-		forcePromptRefresh = false,
 		signal?: AbortSignal,
 	): Promise<void> {
 		const previousRuntimeSelectedToolNames = this.#runtimeSelectedToolNames;
@@ -2493,7 +2997,7 @@ export class SessionTools {
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, forcePromptRefresh, signal);
+			await this.#applyActiveToolsByName(normalized, undefined, signal);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;
@@ -2531,29 +3035,46 @@ export class SessionTools {
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
 	reconcileThinkTool(): Promise<boolean> {
-		return this.#setThinkToolActive(
+		return this.#setGatedToolActive(
+			"think",
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
+			this.#createThinkTool,
 		);
 	}
 
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
+	/**
+	 * Keeps the native `video_read` tool active exactly while the active model can call it, so a
+	 * model without native video reads is never told about a tool its requests do not carry.
+	 *
+	 * @returns false when enabling was requested but this session cannot build the tool.
+	 */
+	reconcileVideoReadTool(): Promise<boolean> {
+		return this.#setGatedToolActive("video_read", supportsVideoRead(this.#host.model()), this.#createVideoReadTool);
+	}
+
+	/** Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled. */
+	#setGatedToolActive(
+		name: string,
+		enabled: boolean,
+		create: (() => Promise<AgentTool | null>) | undefined,
+	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
-				if (active.includes("think")) {
-					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
+				if (active.includes(name)) {
+					await this.#applyActiveToolsByName(active.filter(tool => tool !== name));
 				}
 				return true;
 			}
-			if (!this.#toolRegistry.has("think")) {
-				const tool = await this.#createThinkTool?.();
-				if (tool?.name !== "think") return false;
+			if (!this.#toolRegistry.has(name)) {
+				const tool = await create?.();
+				if (tool?.name !== name) return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
-			if (!active.includes("think")) {
-				await this.#applyActiveToolsByName([...active, "think"]);
+			if (!active.includes(name)) {
+				await this.#applyActiveToolsByName([...active, name]);
 			}
 			return true;
 		});
@@ -2562,11 +3083,14 @@ export class SessionTools {
 	/**
 	 * Re-resolves settings-gated tools (built-in factories, image/speech generation,
 	 * tool command mounting) against live settings: registers newly allowed tools,
-	 * unregisters disallowed ones, and reapplies the enabled set. By default the
-	 * prompt is rebuilt unconditionally (an explicit settings change). With
-	 * `refreshPrompt: false` (judge rejections, role edits) the change is applied
-	 * as an implicit one: a no-op delta returns early, and a prefix-bound
-	 * transcript keeps its prompt while the roster change rides its notices.
+	 * unregisters disallowed ones, and reapplies the enabled set. By default, any
+	 * registry or tool-command delta forces a single prompt rebuild (keeping mounted
+	 * command catalogs, inactive built-in provenance, and inline hints in sync),
+	 * while empty-delta reconciles use `"on-change"` so live tool metadata and
+	 * reconcile-owned prompt flags (`security.enabled`) still rebuild without
+	 * rebuilding on true no-ops. With `refreshPrompt: false` (judge rejections,
+	 * role edits) the change is applied as an implicit one: a no-op delta returns
+	 * early, and a warm head stays held while the roster change rides its notices.
 	 * Unrelated selections and MCP/extension tools are preserved.
 	 */
 	reconcileBuiltinTools({ refreshPrompt = true }: { refreshPrompt?: boolean } = {}): Promise<void> {
@@ -2590,128 +3114,109 @@ export class SessionTools {
 				this.#toolCommands = delta.toolCommands;
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
-			if (!refreshPrompt && !toolCommandChanged && delta.added.length === 0 && delta.removed.length === 0) return;
-			await this.#applyActiveToolsByName([...enabled], refreshPrompt);
+			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
+			if (!refreshPrompt && !hasDelta) return;
+			await this.#applyActiveToolsByName([...enabled]);
 		});
 	}
 
 	/**
-	 * Rebuilds the stable base prompt for the current tools and model.
-	 * `commitIf` lets asynchronous producers discard a stale rebuild atomically
-	 * after its inputs have been superseded.
+	 * Proposes a head re-render after prompt inputs changed (settings, skills, memory, workspace
+	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
+	 * change is held for the next allowed fold. `commitIf` lets an asynchronous producer discard
+	 * a stale render after its inputs were superseded.
 	 */
-	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
+	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (!this.#headFoldAllowed(false)) {
+				// Held only when it would change what the head sends: a theme or keybinding change
+				// renders the same bytes, and reverting a setting clears what it held.
+				this.#headDrift = await this.#liveHeadDiffers();
+				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
+				if (this.#headDrift) this.#stepNoticesDue = true;
+				return;
+			}
+			// Without a prompt renderer the head is the fixed prompt plus the live tools.
+			if (!this.#rebuildSystemPrompt) {
+				if (!this.#host.isDisposed() && (!commitIf || commitIf())) this.#commitHead(undefined, "refresh");
+				return;
+			}
 			const prepared = await this.#prepareBaseSystemPrompt();
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
 		});
 	}
 
+	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */
+	#carries(model: Model): boolean {
+		if (!carriesToolChanges(model) || this.#carryRefused.has(`${model.provider}\0${model.id}`)) return false;
+		const wire = this.#heads.get(wireModelKey(model))?.wire;
+		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it. Pruned
+		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed.
+		return wire?.dialect === undefined && wire?.pruned !== true;
+	}
+
+	/**
+	 * The provider refused to carry tool changes for a model (OpenAI rejected `additional_tools`) and
+	 * redeclares its tools from now on: later tool changes on it are held like any uncarried model's.
+	 */
+	noteToolCarryRefused(provider: string, modelId: string): void {
+		this.#carryRefused.add(`${provider}\0${modelId}`);
+	}
+
+	/** Whether live state differs from the committed head and the change is held for a warm cache. */
+	get headChangeHeld(): boolean {
+		return this.#headDrift;
+	}
+
+	/** Whether committing now would change what the current model's head sends. Renders; commits nothing. */
+	liveHeadDiffers(): Promise<boolean> {
+		return this.runToolRegistryMutation(() => this.#liveHeadDiffers());
+	}
+
+	async #liveHeadDiffers(): Promise<boolean> {
+		const model = this.#host.model();
+		const head = model ? this.#heads.get(wireModelKey(model)) : undefined;
+		if (!head || head.modelKey !== this.#headModelKey) return true;
+		const prepared = await this.#prepareBaseSystemPrompt();
+		let wire: WireTools | undefined;
+		try {
+			wire = this.#host.agent.liveWireTools();
+		} catch {
+			// An unserializable schema cannot be compared; a fold reports it.
+			return true;
+		}
+		const live = headHashes(prepared?.systemPrompt ?? this.#baseSystemPrompt, wire);
+		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
+	}
+
+	/** Renders the base prompt for the live tools; committing it folds the head. */
 	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
-		// Local alias: closures below cannot observe the field narrowing.
-		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
-		const heldRoster =
-			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
-		if (heldRoster) {
-			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
-			if (kept) return kept;
-		}
-		// Derive the candidate and run the awaited render inside its scope: the
-		// tool getters read the candidate while the prompt renders, so the built
-		// prompt and the captured signature describe the same state. Nothing is
-		// published to {@link #promptSurface} here — an abandoned, stale or
-		// throwing preparation leaves the committed snapshot untouched, and the
-		// scope frame (not a rollback write) guarantees no clobbering of a newer
-		// winner.
 		const candidate = this.#derivePromptSurface();
-		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands),
-		);
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
 			.filter((tool): tool is AgentTool => tool != null);
-		const mountedSignatureTools = [...(this.#toolCommands?.mountedNames ?? [])].flatMap(name => {
+		const mountedTools = [...(this.#toolCommands?.mountedNames ?? [])].flatMap(name => {
 			const tool = this.#toolRegistry.get(name);
 			return tool ? [tool] : [];
 		});
 		const signature = this.#promptSurfaceScope.run(candidate, () =>
-			this.#computeAppliedToolSignature(activeToolNames, promptTools, mountedSignatureTools),
+			this.#computeAppliedToolSignature(activeToolNames, promptTools, mountedTools),
 		);
+		const rendered = await this.#renderHead(activeToolNames, candidate, signature);
+		if (!rendered) return;
 		return {
-			systemPrompt: built.systemPrompt,
+			systemPrompt: rendered.built.systemPrompt,
 			commit: () => {
-				// Publish only to a live, current session whose base this
-				// preparation still owns.
-				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
-				// A handler may have rebuilt policy while this preparation was
-				// awaiting its final commit: its own lifecycle published its own
-				// snapshot, so only carry the prompt forward.
-				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				this.#baseSystemPrompt = built.systemPrompt;
-				this.#systemPromptSources = built.sources;
-				this.#promptSurface = candidate;
-				this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
-				this.#host.clearMemoryPromotionSnapshot();
-				if (!samePromptBlocks(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
-					this.#host.clearInheritedProviderPromptCacheKey();
-				}
-				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				// The rebuilt prompt is a fresh roster snapshot. Keep the complete pending
-				// delta for a turn override that hides it, while separately tracking any
-				// later frozen changes that must follow a delivered base.
-				this.#basePromptReflectsRosterDelta = true;
-				this.#pendingToolRosterDeltaAfterBase = undefined;
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-				this.#promptTemplate = this.#currentPromptTemplate();
-				this.#lastAppliedToolSignature = signature;
-				this.#recordPromptRoster(activeToolNames);
-				return true;
-			},
-		};
-	}
-
-	/**
-	 * Re-renders a frozen prefix's base prompt against the roster it was
-	 * committed with, so a forced rebuild that changes nothing else (a body-only
-	 * skill update, an unchanged memory refresh) keeps the held roster change
-	 * out of the bound prefix — eval description included — and leaves it to its
-	 * notices. Returns `undefined` when the rebuild changes the prompt anyway:
-	 * the prefix breaks regardless, so the caller absorbs the live roster.
-	 */
-	async #prepareHeldRosterPrompt(
-		roster: PromptRoster,
-		rebuildSystemPrompt: SystemPromptRebuilder,
-		isCurrent: (() => boolean) | undefined,
-	): Promise<SystemPromptPreparation | undefined> {
-		const previousBaseSystemPrompt = this.#baseSystemPrompt;
-		const candidate: PromptSurface = {
-			...this.#derivePromptSurface(),
-			findHintVisible: roster.toolNames.includes("find"),
-			evalToolNames: this.#promptSurface.evalToolNames,
-			perCallModelAdvertisement: this.#promptSurface.perCallModelAdvertisement,
-		};
-		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(roster.toolNames, roster.tools, roster.toolCommands),
-		);
-		if (!samePromptBlocks(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return {
-			systemPrompt: previousBaseSystemPrompt,
-			commit: () => {
+				// Publish only to a live, current session whose base this preparation still owns: a
+				// handler may have folded while this preparation awaited its commit.
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				this.#promptSurface = candidate;
-				this.#host.clearMemoryPromotionSnapshot();
-				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#commitHead(rendered, "refresh");
 				return true;
 			},
 		};
@@ -2730,7 +3235,9 @@ export class SessionTools {
 			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
 			if (!isCurrent() || !memory) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory.context;
-			if (!injected) {
+			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
+			// first turn); a warm resumed transcript keeps its head and gets the notice alone.
+			if (!injected || !this.#headFoldAllowed(false)) {
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
@@ -2762,7 +3269,7 @@ export class SessionTools {
 					const currentBase = this.#baseSystemPrompt;
 					this.#host.captureMemoryPromotionSnapshot(currentBase);
 					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
-					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+					this.#commitHead(undefined, "memory");
 					return true;
 				},
 			};
@@ -2810,12 +3317,10 @@ export class SessionTools {
 	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
 	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: tool input schemas; memory instructions read from disk;
-	 * and SDK-init-time closure constants in `sdk.ts` (`inlineToolDescriptors`,
-	 * `eagerTasks`, `intentField`, `mcpDiscoveryEnabled`). The
-	 * closure-captured ones cannot change at runtime regardless of skip behavior.
-	 * For everything else, callers must explicitly call {@link refreshBaseSystemPrompt}
-	 * after side-effecting changes; see the memory hooks and {@link syncAfterModelChange}.
+	 * Inputs NOT covered: tool input schemas and other settings-driven render inputs
+	 * (their setting listeners propose through {@link proposeHeadRefresh}); memory
+	 * instructions read from disk; and SDK-init-time closure constants in `sdk.ts`.
+	 * A fold re-renders everything regardless of the signature.
 	 *
 	 * The calendar date is deliberately NOT part of the signature: the date/cwd
 	 * reminder rides on the first user turn at request time (`date-cwd-reminder`),
@@ -2833,25 +3338,11 @@ export class SessionTools {
 		const describeTool = (tool: AgentTool): string =>
 			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
-		const mountedMCPProjection = projectMountedMCPToolCommandGuidance(
-			collectMountedMCPToolRoutes(this.#toolCommands ? listToolCommands(this.#toolCommands) : []),
-		);
-		const mountedMCPRouteSegment =
-			JSON.stringify({
-				mappings: mountedMCPProjection.mappings.map(mapping => [mapping.label, mapping.path] as const),
-				hasOmittedMappings: mountedMCPProjection.hasOmittedMappings,
-			}) ?? "{}";
-		const serverInstructions = this.#getMcpServerInstructions?.();
-		let instructionsSegment = "";
-		if (serverInstructions && serverInstructions.size > 0) {
-			// Sort by server name so transport flap order does not perturb the signature.
-			const entries: string[] = [];
-			for (const [server, instructions] of serverInstructions) {
-				entries.push(`${server}=${instructions}`);
-			}
-			entries.sort();
-			instructionsSegment = entries.join("\u0006");
-		}
+		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
+		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
+		const mountedMCPRouteSegment = surface.mcpRoutes;
+		// Sorted by server name so transport flap order does not perturb the signature.
+		const instructionsSegment = mcpInstructionsSignature(surface.mcpInstructions);
 		// The non-MCP remainder of the tool command inventory is deliberately NOT part
 		// of the signature: its mount/unmount announces itself through
 		// `#notifyToolCommandMountDelta` rather than rewriting the system prompt, keeping
@@ -2867,7 +3358,8 @@ export class SessionTools {
 			.map(tool => tool.name)
 			.sort()
 			.join("\u0002");
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}`;
+		const securitySegment = surface.securityEnabled ? "1" : "0";
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
 	}
 
 	/**

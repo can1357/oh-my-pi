@@ -10,6 +10,7 @@ use std::{
 	ffi::{c_char, c_int, c_void},
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
 	os::unix::fs::MetadataExt,
+	path::Path,
 };
 
 use super::{Device, Entry, Fd, Inet, Listing, Node, Proto};
@@ -46,6 +47,17 @@ pub(super) fn command_name(process: &ProcInfo) -> String {
 /// `dev_t` is 32 bits; std sign-extends it.
 pub(super) const fn normalize_dev(dev: u64) -> u64 {
 	dev as u32 as u64
+}
+
+/// Not asked of the kernel here: the device rule decides
+/// (`lsof::is_mount_point`).
+pub(super) const fn mount_root(_path: &Path) -> Option<bool> {
+	None
+}
+
+/// No mount IDs here: a file-system operand matches by device alone.
+pub(super) const fn mount_id(_path: &Path) -> Option<u64> {
+	None
 }
 
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;

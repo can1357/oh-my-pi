@@ -18,7 +18,6 @@ function makeEchoTool(executed: string[], beforeExecute?: (message: string) => v
 		label: "Echo",
 		description: "Echo a message back",
 		parameters: echoSchema,
-		concurrency: beforeExecute ? "shared" : undefined,
 		async execute(_toolCallId, params) {
 			await beforeExecute?.(params.msg);
 			executed.push(params.msg);

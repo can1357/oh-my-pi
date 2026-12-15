@@ -23,6 +23,7 @@ import {
 	AuthStorage,
 	getEnvApiKey,
 	getOAuthProviders,
+	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
@@ -189,7 +190,12 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	let providerArg: string;
 	try {
-		providerArg = flags.provider ?? (await pickOAuthProvider(rl, providers));
+		providerArg =
+			flags.provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p)),
+			));
 		if (!providers.some(p => p.id === providerArg)) {
 			throw new Error(
 				`Unknown OAuth provider '${providerArg}'. Known: ${providers
@@ -236,14 +242,13 @@ export function remoteLoginSshArgs(provider: string, via: string): string[] {
 			`No known OAuth callback port for '${provider}'. Use device-code flow on the broker host directly.`,
 		);
 	}
-	const env = configurable ? `env ${BROKER_CALLBACK_PORT_ENV}=${port} ` : "";
 	return [
 		"-L",
 		`${port}:127.0.0.1:${port}`,
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`${env}${APP_NAME} auth-broker login ${provider}`,
+		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}`,
 	];
 }
 
@@ -295,7 +300,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	applyUnpausedProviders(await resolveEffectiveSettings());
-	const providers = getOAuthProviders();
+	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
 		return;
@@ -745,9 +750,13 @@ async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	try {
 		const health = await client.healthz();
 		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ url: cfg.url, ...health })}\n`);
+			process.stdout.write(`${JSON.stringify({ url: cfg.url, ...health, clientVersion: VERSION })}\n`);
 		} else {
-			process.stdout.write(`${chalk.green("OK")} ${cfg.url} (version=${health.version ?? "unknown"})\n`);
+			const skew =
+				health.version !== undefined && health.version !== VERSION
+					? ` ${chalk.yellow(`differs from this omp (${VERSION})`)}`
+					: "";
+			process.stdout.write(`${chalk.green("OK")} ${cfg.url} (version=${health.version ?? "unknown"})${skew}\n`);
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

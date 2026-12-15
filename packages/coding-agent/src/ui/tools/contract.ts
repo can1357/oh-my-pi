@@ -64,6 +64,8 @@ export interface ToolView {
 	readonly body?: JSXNode;
 	/** Tone override; otherwise derived from the call status. */
 	readonly tone?: TspTone;
+	/** The call ran out its time with nothing to show (the `tool` node's `expired`). */
+	readonly expired?: boolean;
 	/** Body clamp while collapsed. */
 	readonly preview?: TspPreview | { readonly tail: number } | "none" | "children";
 	/** Starts expanded whatever the transcript's expand state. */
@@ -74,6 +76,8 @@ export interface ToolView {
 	readonly inline?: boolean;
 	/** Head actions offered on hover (`copy`, `retry`). */
 	readonly tools?: readonly TspPickerAction[];
+	/** What a shell call did through its filesystem (the `tool` node's `access`). */
+	readonly access?: TspToolProps["access"];
 	/**
 	 * Facts only the terminal look needs (a bash timeout, a grep scope): the
 	 * tool block puts them on the node's `term` prop, which the native backend

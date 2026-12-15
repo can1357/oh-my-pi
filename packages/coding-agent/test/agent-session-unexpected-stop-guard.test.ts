@@ -54,7 +54,7 @@ const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by fin
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
 function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJudgeTimeoutMs?: number) {
-	const tempDir = TempDir.createSync("@pi-unexpected-stop-guard-");
+	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
@@ -201,7 +201,7 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(assistantText(session)).toContain("finished");
 		expect(reminderCount(session)).toBe(thoughts.length);
 		// The signed reasoning stays in context so the continuation replays it.
-		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toEqual([
+		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
 	});

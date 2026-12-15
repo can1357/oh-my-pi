@@ -129,6 +129,7 @@ describe("createSettingsAwareStreamFn", () => {
 			"providers.streamIdleTimeoutSeconds": 300,
 			"retry.maxDelayMs": 300_000,
 			"providers.cacheRetention": "long",
+			"providers.geminiStreamToolArguments": true,
 			omitThinking: true,
 		});
 		expect(send({ apiKey: "k" })).toMatchObject({
@@ -140,6 +141,7 @@ describe("createSettingsAwareStreamFn", () => {
 			streamIdleTimeoutMs: 300_000,
 			maxRetryDelayMs: 300_000,
 			cacheRetention: "long",
+			streamFunctionCallArguments: true,
 			hideThinkingSummary: true,
 		});
 		const overrides: SimpleStreamOptions = {
@@ -150,6 +152,7 @@ describe("createSettingsAwareStreamFn", () => {
 			streamIdleTimeoutMs: 10_000,
 			maxRetryDelayMs: 5_000,
 			cacheRetention: "none",
+			streamFunctionCallArguments: false,
 			hideThinkingSummary: false,
 		};
 		expect(send(overrides)).toMatchObject({
@@ -238,7 +241,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("does not fit the output cap over reasoning a cold Responses session leaves out", () => {
 		const copilot: Model = {
-			...getBundledModel("github-copilot", "gpt-5.4"),
+			...getBundledModel("github-copilot", "gpt-5.2"),
 			contextWindow: 10_000,
 			maxTokens: 9_000,
 		};
@@ -258,7 +261,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("fits a cold request that may wait for a provider slot as replaying", () => {
 		const copilot: Model = {
-			...getBundledModel("github-copilot", "gpt-5.4"),
+			...getBundledModel("github-copilot", "gpt-5.2"),
 			contextWindow: 10_000,
 			maxTokens: 9_000,
 		};

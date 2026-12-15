@@ -1,5 +1,6 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { github } from "../utils/github";
@@ -171,6 +172,21 @@ async function unrelatedOrigin(cwd: string, picked: string, signal?: AbortSignal
 	for (const name of remotes) {
 		if (await repository.configGet(`remote.${name}.gh-resolved`, signal)) return undefined;
 	}
+	const origin = await viewOriginRepo(repository, cwd, signal);
+	if (!origin || githubRepoSlugEquals(origin.repo, picked)) return undefined;
+	if (origin.parent && githubRepoSlugEquals(origin.parent, picked)) return undefined;
+	return origin.repo;
+}
+
+/**
+ * The `origin` remote's repository and fork parent as `[HOST/]OWNER/REPO`, resolved by `gh` from the remote URL (so
+ * SSH host aliases map like any other `gh` remote); undefined without an `origin` URL. Rejects when `gh` cannot answer.
+ */
+async function viewOriginRepo(
+	repository: VcsGitRepo,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ repo: string; parent?: string } | undefined> {
 	const originUrl = await repository.remoteUrl("origin", signal);
 	if (!originUrl) return undefined;
 	const view = await github.json<{ url: string; parent: { name: string; owner: { login: string } } | null }>(
@@ -178,13 +194,21 @@ async function unrelatedOrigin(cwd: string, picked: string, signal?: AbortSignal
 		["repo", "view", originUrl, "--json", "url,parent"],
 		signal,
 	);
-	const origin = repoFromUrl(view.url);
-	if (!origin || githubRepoSlugEquals(origin, picked)) return undefined;
-	if (view.parent) {
-		const parent = formatRepoRef(parseRepoRef(origin).host, `${view.parent.owner.login}/${view.parent.name}`);
-		if (githubRepoSlugEquals(parent, picked)) return undefined;
-	}
-	return origin;
+	const repo = repoFromUrl(view.url);
+	if (!repo) return undefined;
+	const parent = view.parent
+		? formatRepoRef(parseRepoRef(repo).host, `${view.parent.owner.login}/${view.parent.name}`)
+		: undefined;
+	return { repo, parent };
+}
+
+/** {@link viewOriginRepo} for `cwd`'s checkout; undefined outside a git checkout. */
+export async function resolveOriginRepo(
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ repo: string; parent?: string } | undefined> {
+	const repository = vcs.git(cwd);
+	return repository ? viewOriginRepo(repository, cwd, signal) : undefined;
 }
 
 export async function resolveGitHubRepo(

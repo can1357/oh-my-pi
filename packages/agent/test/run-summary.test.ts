@@ -18,7 +18,7 @@ import type { AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-m
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AttributeValue, Span, SpanOptions, SpanStatus, Tracer } from "@opentelemetry/api";
-import { createUserMessage } from "./helpers";
+import { createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 interface RecordedSpan {
 	name: string;
@@ -348,7 +348,7 @@ describe("run summary edge cases", () => {
 			fastDone = true;
 			return { content: [{ type: "text", text: "fast-ok" }], details: {} };
 		});
-		// Shared concurrency runs both in parallel; queued steering hard-aborts only interruptible waits.
+		// Exec calls run in parallel; queued steering hard-aborts only interruptible waits.
 		const slow = tool(
 			"slow",
 			async (_id, _args, signal) => {
@@ -372,17 +372,19 @@ describe("run summary edge cases", () => {
 		expect((telemetry?.tools.skipped ?? 0) + (telemetry?.tools.aborted ?? 0)).toBe(1);
 	});
 
-	it("counts each interrupted tool call exactly once (no double-counting via tail sweep)", async () => {
-		// Exclusive concurrency serializes the batch so the second and third calls deterministically
-		// reach `runTool`'s interrupted early-return; pre-fix that path and the tail sweep both counted them.
+	it("counts each interrupted tool call exactly once", async () => {
+		// Each call waits for the calls before it, so the steer the first one raises aborts the
+		// second and third while they wait; each counts once, as aborted.
 		let firstDone = false;
 		const fast = tool(
 			"fast",
-			async () => {
+			async (_id, _args, signal, _onUpdate, context) => {
+				await earlierSettledOf(context)(() => true);
+				signal?.throwIfAborted();
 				firstDone = true;
 				return { content: [{ type: "text", text: "ok" }], details: {} };
 			},
-			{ concurrency: "exclusive", interruptible: true },
+			{ interruptible: true },
 		);
 		const { telemetry } = await runDetailed(
 			[
@@ -391,9 +393,9 @@ describe("run summary edge cases", () => {
 				{ content: ["after-steering"] },
 			],
 			[fast],
-			steerOnce(() => firstDone),
+			{ ...steerOnce(() => firstDone), getToolContext: withToolCall },
 		);
-		expect(telemetry?.tools).toMatchObject({ total: 3, ok: 1, skipped: 2 });
+		expect(telemetry?.tools).toMatchObject({ total: 3, ok: 1, skipped: 0, aborted: 2 });
 	});
 
 	it("records aborted assistant tool calls in coverage.toolsInvoked + tools.aborted", async () => {

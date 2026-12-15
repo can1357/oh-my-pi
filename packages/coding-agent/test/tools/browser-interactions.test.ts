@@ -380,7 +380,8 @@ const tern = await tab.evaluate(async () => {
 return { open, covered, clicked: await tab.evaluate(() => window.clicked), tern };`;
 		expect(await runInTab(slottedHtml, code)).toEqual({
 			open: "clicked",
-			covered: 'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>',
+			covered:
+				'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>; pass { waitUnobscured: ms } to wait for it to clear',
 			clicked: ["open-inner"],
 			tern: { open: "ok", covered: "<div#overlay>" },
 		});
@@ -413,6 +414,48 @@ return {
 			fixed: "kept",
 			lockedOnFocus: "kept",
 			other: "",
+		});
+	}, 40_000);
+
+	test("refuses typing into an inert field while another field already holds focus", async () => {
+		// Focus another field held before the target was focused is no picker handoff: the target never took it.
+		const html = `<!doctype html><input id="other"><div inert><input id="name"></div>
+<script>document.querySelector("#other").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), other: await tab.value("#other") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			name: "",
+			other: "",
+		});
+	}, 40_000);
+
+	test("refuses typing when a field's focus handler opens a modal dialog in its shadow root", async () => {
+		// The page-level modal check cannot see into a shadow root; a modal's field is still no picker handoff.
+		const html = `<!doctype html><div id="host"></div>
+<script>
+const root = document.querySelector("#host").attachShadow({ mode: "open" });
+root.innerHTML = '<input id="name"><dialog id="modal"><input id="code"></dialog>';
+root.querySelector("#name").addEventListener("focus", () => { root.querySelector("#modal").showModal(); root.querySelector("#code").focus(); });
+</script>`;
+		const code = `const refused = await tab.type("#host >>> #name", "abc").then(() => "", error => error.message);
+return { refused, code: await tab.evaluate(() => document.querySelector("#host").shadowRoot.querySelector("#code").value) };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			code: "",
+		});
+	}, 40_000);
+
+	test("refuses typing into a field behind a modal dialog whose own field holds focus", async () => {
+		// Focus leaving for another text field is a picker handing it on only when no modal dialog covers the target.
+		const html = `<!doctype html><input id="name"><dialog id="modal"><input id="code"></dialog>
+<script>document.querySelector("#modal").showModal(); document.querySelector("#code").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), code: await tab.value("#code") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("covered by <dialog#modal>"),
+			name: "",
+			code: "",
 		});
 	}, 40_000);
 
@@ -483,6 +526,8 @@ const refused = {
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
 return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
+		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
 			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
 			banner: {
@@ -497,20 +542,88 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			offscreenPressScrolled: false,
 			farDrag: "sent",
 			farDragMisses: [],
-			fill: 'tab.fill("#name") blocked: covered by <dialog#modal>',
-			type: 'tab.type("#name") blocked: covered by <dialog#modal>',
-			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal>',
-			handleFill: "handle.fill() blocked: covered by <dialog#modal>",
-			handleType: "handle.type() blocked: covered by <dialog#modal>",
-			handlePress: "handle.press() blocked: covered by <dialog#modal>",
-			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed>',
-			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed>',
-			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal>',
+			fill: `tab.fill("#name") blocked: covered by ${modal}`,
+			type: `tab.type("#name") blocked: covered by ${modal}`,
+			press: `tab.press("Enter", { selector: "#name" }) blocked: covered by ${modal}`,
+			handleFill: `handle.fill() blocked: covered by ${modal}`,
+			handleType: `handle.type() blocked: covered by ${modal}`,
+			handlePress: `handle.press() blocked: covered by ${modal}`,
+			frameFill: `frame.fill("#deep") blocked: covered by ${framed}`,
+			framePress: `frame.press("Enter", { selector: "#deep" }) blocked: covered by ${framed}`,
+			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+			tern: { fill: modal, type: modal, press: modal },
 		});
 	});
+
+	test("a click under a backdrop names its hidden dialog's text, and waitUnobscured clicks once the backdrop goes", async () => {
+		const html = `<!doctype html><meta charset="utf-8">
+<div class="modal fade" role="dialog" style="display:none"><p>Uzun süredir işlem yapmadınız.</p><button>Devam</button></div>
+<button id="target" style="position:absolute;left:20px;top:20px;width:120px;height:40px">Target</button>
+<div class="modal-backdrop fade" style="position:fixed;inset:0;z-index:10"></div>
+<script>window.clicks = 0; document.querySelector("#target").addEventListener("click", () => clicks++);</script>`;
+		await withTab(html, async ({ run }) => {
+			const blocked = await run<string>(
+				`return await tab.click("#target").then(() => "clicked", error => error.message);`,
+			);
+			expect(blocked).toStartWith(
+				'tab.click("#target") blocked: covered by <div.modal-backdrop.fade>; nearby dialog (hidden) says "Uzun süredir işlem yapmadınız.',
+			);
+			expect(blocked).toContain("waitUnobscured");
+			// The page's own timer takes the backdrop away while the click waits: the wait itself is what is tested.
+			expect(
+				await run(`await tab.evaluate(() => setTimeout(() => document.querySelector(".modal-backdrop").remove(), 800));
+await tab.click("#target", { waitUnobscured: 10_000 });
+return await tab.evaluate(() => window.clicks);`),
+			).toBe(1);
+		});
+	}, 30_000);
+
+	test("reports an in-page dialog the page shows mid-run while the run goes on, and lists it", async () => {
+		const session = makeSession();
+		const prelude = createBrowserPrelude(session);
+		const notices: { text: string; at: number }[] = [];
+		const context = {
+			session,
+			toolCallId: `browser-${crypto.randomUUID()}`,
+			print: (text: string) => notices.push({ text, at: Date.now() }),
+		};
+		const name = `tab-${crypto.randomUUID()}`;
+		const invoke = (parameters: Record<string, unknown>) => prelude.invoke({ name, ...parameters }, context);
+		await invoke({ action: "open", url: `data:text/html,${encodeURIComponent("<!doctype html><p>Page</p>")}` });
+		try {
+			// The run holds on for a second after its listener saw the dialog, so a notice printed during the run
+			// arrives well before the result.
+			const code = `const seen = [];
+tab.onDialog(dialog => seen.push(dialog.text));
+await tab.evaluate(() => {
+	const dialog = document.createElement("div");
+	dialog.id = "timeout";
+	dialog.setAttribute("role", "alertdialog");
+	dialog.innerHTML = "Session expires soon <button>Stay</button>";
+	document.body.append(dialog);
+});
+await wait(() => seen.length > 0);
+await wait(1_000);
+return { seen, listed: await tab.pageDialogs() };`;
+			const result = await invoke({ action: "run", code, timeout: 20 });
+			const finishedAt = Date.now();
+			expect(valueFrom(result)).toEqual({
+				seen: ["Session expires soon Stay"],
+				listed: [{ selector: "#timeout", text: "Session expires soon Stay", buttons: ["Stay"] }],
+			});
+			const notice = notices.find(entry => entry.text.includes("the page opened a dialog"));
+			expect(notice?.text).toBe('the page opened a dialog: "Session expires soon Stay" (#timeout; buttons: Stay)\n');
+			// It printed while the run still waited, not with its result.
+			expect(finishedAt - (notice?.at ?? finishedAt)).toBeGreaterThanOrEqual(900);
+			// Still shown on the next call: reported once per appearance, not again.
+			await invoke({ action: "run", code: "return 1;", timeout: 20 });
+			expect(notices.filter(entry => entry.text.includes("the page opened a dialog"))).toHaveLength(1);
+		} finally {
+			await invoke({ action: "close", kill: true }).catch(() => undefined);
+		}
+	}, 30_000);
 
 	test("guards covered clicks and drives keyboard, pointer, drop-zone, checked-state, and highlight interactions", async () => {
 		const html = `<!doctype html>
@@ -541,7 +654,7 @@ document.querySelector("#drop").addEventListener("drop", event => {
 			const call = async (method: string, ...args: unknown[]) =>
 				valueFrom<unknown>(await invoke({ action: "call", chain: [{ method, args }] }));
 			expect(await run(`return await tab.click("#covered").then(() => "clicked", error => error.message);`)).toBe(
-				'tab.click("#covered") blocked: covered by <div#overlay>',
+				'tab.click("#covered") blocked: covered by <div#overlay>; pass { waitUnobscured: ms } to wait for it to clear',
 			);
 			await call("evaluate", "document.querySelector('#overlay').remove()");
 			await call("click", "#covered");
@@ -581,7 +694,7 @@ return { during, after };`);
 	}, 30_000);
 
 	test("selects options by explicit label, value, or index while preserving string matching and failed selections", async () => {
-		const selectHtml = `<!doctype html>
+		const selectHtml = `<!doctype html><meta charset="utf-8">
 <select id="country"><option value="">Choose…</option><option value="us">United States</option><option value="ca">Canada</option></select>
 <select id="size"><option value="m">Large</option><option value="Large">Extra large</option></select>
 <select id="extras" multiple><option value="cheese">Cheese</option><option value="ham">Ham</option><option value="olives">Olives</option><option value="priority" label="Priority">  Priority   boarding + $15  </option><option value="2">Two</option><option value="true">Enabled</option></select>
@@ -642,34 +755,45 @@ return {
 };`;
 		await withTab(selectHtml, async ({ run, invoke }) => {
 			const selection = await run<Record<string, unknown> & { eventsBefore: string[]; eventsAfter: string[] }>(code);
+			const us = { value: "us", label: "United States", index: 1 };
+			const ca = { value: "ca", label: "Canada", index: 2 };
+			const choose = { value: "", label: "Choose…", index: 0 };
+			const large = { value: "m", label: "Large", index: 0 };
+			const extraLarge = { value: "Large", label: "Extra large", index: 1 };
+			const cheese = { value: "cheese", label: "Cheese", index: 0 };
+			const ham = { value: "ham", label: "Ham", index: 1 };
+			const olives = { value: "olives", label: "Olives", index: 2 };
+			const priority = { value: "priority", label: "Priority", index: 3 };
+			const jump = { value: "", label: "Jump to…", index: 0 };
+			const z = { value: "z", label: "Z", index: 0 };
 			expect(selection).toEqual({
-				byLabel: ["us"],
+				byLabel: us,
 				afterLabel: "us",
-				byValue: ["ca"],
-				handleByLabel: ["us"],
+				byValue: ca,
+				handleByLabel: us,
 				afterHandle: "us",
-				valueWins: ["Large"],
+				valueWins: extraLarge,
 				// A drop-down select with nothing selected selects its first option again.
-				cleared: ["m"],
+				cleared: large,
 				afterCleared: "m",
-				firstOnSingle: ["ca"],
-				handleFirstOnSingle: ["us"],
+				firstOnSingle: ca,
+				handleFirstOnSingle: us,
 				afterFirst: "us",
 				noMatch: expect.stringContaining('No <select> option matches "Mexico"'),
 				handleNoMatch: expect.stringContaining('No <select> option matches "Mexico"'),
 				afterNoMatch: "us",
-				multiple: ["cheese", "olives"],
-				reset: [""],
-				handleReset: [""],
+				multiple: [cheese, olives],
+				reset: jump,
+				handleReset: jump,
 				afterReset: "",
-				swapped: ["z"],
-				ternSwapped: ["z"],
-				explicitLabel: ["m"],
-				explicitValue: ["Large"],
-				firstIndex: [""],
-				laterIndex: ["ca"],
-				mixed: ["cheese", "ham", "olives", "priority"],
-				fullLabel: ["priority"],
+				swapped: z,
+				ternSwapped: z,
+				explicitLabel: large,
+				explicitValue: extraLarge,
+				firstIndex: choose,
+				laterIndex: ca,
+				mixed: [cheese, ham, olives, priority],
+				fullLabel: [priority],
 				invalid: Array.from({ length: 9 }, () => expect.stringMatching(/label.*value.*index/i)),
 				valueDoesNotMatchLabel: expect.stringContaining("Extra large"),
 				missingIndex: expect.stringContaining("99"),
@@ -709,16 +833,19 @@ return {
 				swapped: await cmux.select("#swap", { value: "b" }),
 				primitives: await Reflect.apply(cmux.select, cmux, ["#extras", 2, true]),
 			}).toEqual({
-				byLabel: ["m"],
-				stringLabel: ["us"],
-				firstOnSingle: ["ca"],
-				byValue: ["Large"],
-				firstIndex: [""],
-				laterIndex: ["ca"],
-				multiple: ["cheese", "ham", "olives"],
-				fullLabel: ["priority"],
-				swapped: ["z"],
-				primitives: ["2", "true"],
+				byLabel: large,
+				stringLabel: us,
+				firstOnSingle: ca,
+				byValue: extraLarge,
+				firstIndex: choose,
+				laterIndex: ca,
+				multiple: [cheese, ham, olives],
+				fullLabel: [priority],
+				swapped: z,
+				primitives: [
+					{ value: "2", label: "Two", index: 4 },
+					{ value: "true", label: "Enabled", index: 5 },
+				],
 			});
 			const events = () => cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)");
 			const beforeRefusal = await events();
@@ -730,20 +857,27 @@ return {
 			expect(await events()).toBe(beforeRefusal);
 
 			const ternSelect = (selector: string, options: unknown[], coercePrimitives = false) =>
-				cmux.evaluate<string[], []>(
+				cmux.evaluate<unknown, []>(
 					`globalThis.__ompTernKit.select(${JSON.stringify({ engine: "css", query: selector })}, ${JSON.stringify(normalizeSelectOptions(options, { coercePrimitives }))})`,
 				);
 			await cmux.evaluate(`(function () {\n${TERN_KIT_SOURCE}\n})()`);
 			for (const [selector, options, expected] of [
-				["#size", [{ label: "Large" }], ["m"]],
-				["#size", [{ value: "Large" }], ["Large"]],
-				["#country", [{ index: 0 }], [""]],
-				["#country", [{ index: 2 }], ["ca"]],
-				["#extras", ["Cheese", { value: "ham" }, { index: 2 }], ["cheese", "ham", "olives"]],
-				["#extras", [{ label: "Priority boarding + $15" }], ["priority"]],
-				["#extras", [2, true], ["2", "true"]],
+				["#size", [{ label: "Large" }], large],
+				["#size", [{ value: "Large" }], extraLarge],
+				["#country", [{ index: 0 }], choose],
+				["#country", [{ index: 2 }], ca],
+				["#extras", ["Cheese", { value: "ham" }, { index: 2 }], [cheese, ham, olives]],
+				["#extras", [{ label: "Priority boarding + $15" }], [priority]],
+				[
+					"#extras",
+					[2, true],
+					[
+						{ value: "2", label: "Two", index: 4 },
+						{ value: "true", label: "Enabled", index: 5 },
+					],
+				],
 			] as const) {
-				expect(await ternSelect(selector, [...options], true)).toEqual([...expected]);
+				expect(await ternSelect(selector, [...options], true)).toEqual(expected);
 			}
 			const ternBefore = await events();
 			const ternRefusal = await ternSelect("#country", [{ value: "us" }, { value: "Canada" }]).catch(
@@ -833,10 +967,11 @@ await tab.fill("#q", "to base64");
 const results = await tab.text("#results");
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
-await tab.fill("#flip", "x");
-return { boxKeys, results, events: await tab.evaluate(() => window.events) };`;
+const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);
+return { boxKeys, results, flip, events: await tab.evaluate(() => window.events) };`;
 		expect(await runInTab(html, code, 25)).toEqual({
 			results: "to base64 active:false",
+			flip: expect.stringContaining("could not verify the value"),
 			events: [
 				"beforeinput:q::",
 				"input:q::to base64",
@@ -882,6 +1017,127 @@ await tab.fill("#q", "");
 return { value: await tab.value("#q"), reported: await tab.evaluate(() => window.reported) };`;
 		expect(await runInTab(clearedHtml, code, 25)).toEqual({ value: "", reported: ["input:", "change:"] });
 	}, 40_000);
+
+	test("reports when Chromium text input is blocked, redirected, or only partly typed", async () => {
+		const html = `<!doctype html>
+<input id="blocked" onbeforeinput="event.preventDefault()">
+<input id="partial" value="99" onfocus="this.setSelectionRange(1, 1)" onbeforeinput="if (event.data === 'b') event.preventDefault()">
+<div id="editor" contenteditable><input id="redirect" value="keep me" onfocus="this.parentElement.focus()">Keep the editor</div>
+<iframe id="inner" srcdoc="<textarea id='field' onbeforeinput='event.preventDefault()'></textarea>"></iframe>`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+const handle = await tab.waitFor("#partial");
+const frame = await tab.frame("#inner");
+return {
+  blockedFill: await refusal(() => tab.fill("#blocked", "hello")),
+  partialType: await refusal(() => handle.type("abc")),
+  frameType: await refusal(() => frame.type("#field", "hello")),
+  redirectFill: await refusal(() => tab.fill("#redirect", "hello")),
+  redirectType: await refusal(() => tab.type("#redirect", "hello")),
+  partial: await tab.value("#partial"),
+  redirected: await tab.value("#redirect"),
+  editor: await tab.text("#editor"),
+};`;
+		const mismatch = expect.stringContaining("did not retain the requested value");
+		const unfocused = expect.stringContaining("did not take focus");
+		expect(await runInTab(html, code)).toEqual({
+			blockedFill: mismatch,
+			partialType: mismatch,
+			frameType: mismatch,
+			redirectFill: unfocused,
+			redirectType: unfocused,
+			partial: "9ac9",
+			redirected: "keep me",
+			editor: "Keep the editor",
+		});
+	}, 30_000);
+
+	test("checks React-controlled inputs after their handlers, without faking a declined update", async () => {
+		const fixtures = path.join(import.meta.dir, "../fixtures");
+		const [react, reactDom] = await Promise.all([
+			Bun.file(path.join(fixtures, "react-18.3.1.production.min.js")).text(),
+			Bun.file(path.join(fixtures, "react-dom-18.3.1.production.min.js")).text(),
+		]);
+		const html = `<!doctype html><div id="root"></div>
+<script>${react}</script><script>${reactDom}</script>
+<script>
+window.events = [];
+const h = React.createElement;
+function Form() {
+	const [text, setText] = React.useState("60");
+	const [checked, setChecked] = React.useState(false);
+	const update = (label, setter, key) => e => {
+		events.push([label, e.target[key], e.nativeEvent.isTrusted]);
+		setter(e.target[key]);
+	};
+	return h("div", null,
+		h("input", { id: "text", value: text, onChange: update("text", setText, "value") }),
+		h("input", { id: "fixed", value: "kept", onChange: () => {} }),
+		h("input", { id: "check", type: "checkbox", checked, onChange: update("check", setChecked, "checked") }),
+		h("input", { id: "fixed-check", type: "checkbox", checked: true, onChange: () => {} }),
+		h("output", { id: "model" }, JSON.stringify({ text, checked }))
+	);
+}
+ReactDOM.createRoot(document.querySelector("#root")).render(h(Form));
+</script>`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+const field = await tab.waitFor("#text");
+await field.fill("96");
+await field.fill("");
+await tab.type("#text", "7");
+await tab.check("#check");
+await tab.check("#check");
+const fixed = await refusal(() => tab.fill("#fixed", "ignored"));
+const clear = await refusal(() => tab.fill("#fixed", ""));
+const fixedCheck = await refusal(async () => (await tab.waitFor("#fixed-check")).uncheck());
+return {
+  fixed, clear, fixedCheck,
+  model: JSON.parse(await tab.text("#model")),
+  text: await tab.value("#fixed"),
+  checked: await tab.evaluate(() => document.querySelector("#fixed-check").checked),
+  events: await tab.evaluate(() => window.events),
+};`;
+		expect(await runInTab(html, code)).toEqual({
+			fixed: expect.stringContaining("did not retain the requested value"),
+			clear: expect.stringContaining("did not retain the requested value"),
+			fixedCheck: expect.stringContaining("did not become unchecked"),
+			model: { text: "7", checked: true },
+			text: "kept",
+			checked: true,
+			events: [
+				["text", "96", true],
+				["text", "", false], // Empty fill uses the native setter and bubbles input to React.
+				["text", "7", true],
+				["check", true, true],
+			],
+		});
+	}, 30_000);
+
+	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
+		const html = `<!doctype html>
+<input id="number" type="number"><input id="text"><input id="email" type="email" multiple>
+<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">
+<input id="reset-number" type="number" value="1" oninput="queueMicrotask(() => this.value = '1')">`;
+		const code = `await tab.fill("#number", " +.5 ");
+const decimal = await tab.value("#number");
+await tab.fill("#number", " +1e+2 ");
+const exponent = await tab.value("#number");
+const malformed = await tab.fill("#number", "1.2.3").then(() => "", error => error.message);
+await tab.fill("#text", "one\\r\\ntwo\\n");
+await tab.fill("#email", " a@b , c@d ");
+const reset = await tab.fill("#date", "2026-10-12").then(() => "", error => error.message);
+const resetNumber = await tab.fill("#reset-number", " +.5 ").then(() => "", error => error.message);
+return [decimal, exponent, malformed, await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset, resetNumber];`;
+		expect(await runInTab(html, code)).toEqual([
+			".5",
+			"1e+2",
+			expect.stringContaining("did not retain the requested value"),
+			"one two",
+			"a@b,c@d",
+			"2026-01-01",
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not retain the requested value"),
+		]);
+	}, 30_000);
 
 	test("fills and clears a rich-text editor that keeps its own model", async () => {
 		// Like Slate and Lexical, the editor applies input to its own model through beforeinput, renders
@@ -1281,6 +1537,32 @@ return { ...state, nested, shadowed, rightClick };`;
 			nested: expect.stringContaining("covered by <button.box>"),
 			shadowed: expect.stringContaining("covered by"),
 			rightClick: expect.stringContaining("covered by <span.box>"),
+		});
+	}, 30_000);
+
+	test("does not overwrite page-owned switches or a cancelled checkbox click", async () => {
+		const html = `<!doctype html>
+<input id="cancel" type="checkbox" onclick="event.preventDefault()">
+<button id="fixed" role="switch" aria-checked="false">Fixed</button>
+<button id="switch" role="switch" aria-checked="false"
+  onclick="if (event.isTrusted) this.setAttribute('aria-checked', 'true')">Toggle</button>
+<input id="radio" type="radio" checked oninput="this.checked = true">`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+await tab.check("#switch");
+return {
+  cancelled: await refusal(() => tab.check("#cancel")),
+  fixed: await refusal(() => tab.check("#fixed")),
+  radio: await refusal(() => tab.uncheck("#radio")),
+  state: await tab.evaluate(() => [document.querySelector("#cancel").checked,
+    document.querySelector("#fixed").getAttribute("aria-checked"),
+    document.querySelector("#switch").getAttribute("aria-checked"),
+    document.querySelector("#radio").checked]),
+};`;
+		expect(await runInTab(html, code)).toEqual({
+			cancelled: expect.stringContaining("did not become checked"),
+			fixed: expect.stringContaining("did not become checked"),
+			radio: expect.stringContaining("did not become unchecked"),
+			state: [false, "false", "true", true],
 		});
 	}, 30_000);
 
@@ -1751,6 +2033,54 @@ return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(c
 			`await tab.fill('input[name="projectName"], label/Project name', "omp");`,
 			20,
 			["is not a valid selector", "a label/ prefix applies to the whole selector and cannot join a CSS list"],
+			"timed out",
+		],
+		[
+			"a wait given a timeout fails at once on a selector the page cannot parse, even one spanning lines",
+			"<p>page</p>",
+			`await tab.waitFor("window.app &&\\n window.app.ready === true", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed wait on an empty selector fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("", { timeout: 60000 });`,
+			20,
+			["The provided selector is empty"],
+			"timed out",
+		],
+		[
+			"a timed wait on a slash prefix no query handler owns fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("foo/bar", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed waitForSelector fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a wait for hidden fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { hidden: true });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed frame wait fails at once on a selector the page cannot parse",
+			'<iframe id="f" srcdoc="<p>inner</p>"></iframe>',
+			`await (await tab.frame("#f")).waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
 			"timed out",
 		],
 	])(

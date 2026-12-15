@@ -13,14 +13,14 @@ Rust client for the omp RPC protocol: JSON lines over the stdio of `omp --mode r
    - shut down with `close` (or by dropping the client)
 
    Every other frame reaches you through the event receiver as an `Event`.
+- `src/launch.rs` holds `LaunchOptions`: typed `omp --mode rpc` startup flags (`session_id`, `model`, …) that `process()` turns into the command for `Client::spawn`.
 
 ```rust
-use std::process::Command as Process;
 use omp_rpc::*;
 
-let mut process = Process::new("omp");
-process.args(["--mode", "rpc", "--no-session"]);
-let (client, events) = Client::spawn(process, ClientOptions::default())?; // waits for `ready`, negotiates v2
+// Opens the session with this id, or starts one under it; `process()` builds `omp --mode rpc ...`.
+let options = LaunchOptions { session_id: Some(host_id), ..LaunchOptions::default() };
+let (client, events) = Client::spawn(options.process(), ClientOptions::default())?; // waits for `ready`, negotiates v2
 let state = client.call(&GetStateCommand {})?;
 let turn = client.prompt_and_wait(
     &PromptCommand { message: "say hi".into(), images: None, streaming_behavior: None },

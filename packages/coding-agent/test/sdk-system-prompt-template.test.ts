@@ -14,7 +14,7 @@ const CONFLICT = "systemPromptTemplate cannot be combined with a literal custom 
 let kit: LeanSessionKit;
 const originalAgentDir = getAgentDir();
 beforeEach(() => {
-	kit = new LeanSessionKit("@omp-sdk-system-prompt-template-", { keys: ["openai"] });
+	kit = new LeanSessionKit("omp-sdk-system-prompt-template-", { keys: ["openai"] });
 	// User-level SYSTEM.md / SYSTEM_TEMPLATE.md come from the global agent dir and outrank the templates under test.
 	setAgentDir(kit.dir.join("global-agent"));
 });
@@ -125,26 +125,20 @@ describe("SDK per-model system prompt templates", () => {
 		const session = await start({});
 		expect(session.agent.state.systemPrompt[0]).not.toContain("EDITED TEMPLATE");
 		await Bun.write(kit.dir.join("edited.md"), "EDITED TEMPLATE");
-		const refresh = session.refreshBaseSystemPrompt.bind(session);
-		const rebuilds: Promise<void>[] = [];
-		const refreshSpy = spyOn(session, "refreshBaseSystemPrompt").mockImplementation(commitIf => {
-			const rebuild = refresh(commitIf);
-			rebuilds.push(rebuild);
+		// Every effective settings change proposes one head refresh; with no cached reply it folds at once.
+		const propose = session.proposeHeadRefresh.bind(session);
+		const proposed = Promise.withResolvers<void>();
+		const proposeSpy = spyOn(session, "proposeHeadRefresh").mockImplementation(commitIf => {
+			const rebuild = propose(commitIf);
+			proposed.resolve(rebuild);
 			return rebuild;
 		});
-		// Setting listeners fire in registration order, one queued microtask each, and the session's prompt-input
-		// listener starts its rebuild before its first await. Once this later-registered probe fires, that listener
-		// has already run, so a missing rebuild fails here, not by timeout.
-		const delivered = Promise.withResolvers<void>();
-		const stopProbe = cfgSystemPromptTemplates.listen(session.settings, () => delivered.resolve());
 		try {
 			cfgSystemPromptTemplates.override(session.settings, { "gpt-4o-mini": kit.dir.join("edited.md") });
-			await delivered.promise;
-			expect(rebuilds).toHaveLength(1);
-			await rebuilds[0];
+			await proposed.promise;
+			expect(session.headChangeHeld).toBe(false);
 		} finally {
-			stopProbe();
-			refreshSpy.mockRestore();
+			proposeSpy.mockRestore();
 		}
 		expect(session.agent.state.systemPrompt[0]).toBe("EDITED TEMPLATE");
 	});

@@ -15,13 +15,18 @@ import { columnOf, layoutText, offsetAt, rowOf } from "@oh-my-pi/pi-tui/term/pai
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { applyEdit, applyMaskedEdit } from "../../overlays/panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
+import { formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
+import { AtomDocument } from "../../composer/atom-doc";
+import { compactImageAtoms } from "../../../atoms/transform";
+import { imageAttachmentSource } from "../../../utils/image-source";
 import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
 import {
 	choiceValue,
 	fieldError,
 	fieldQuestions,
+	type FormImages,
 	type HtmlFormData,
+	type HtmlFormResult,
 	type HtmlFormValue,
 	type OptionNote,
 	textValue,
@@ -37,8 +42,26 @@ import { listKeyId, matchesSelectCancel } from "../../../config/keybindings/matc
 /** The free-text answer row of a choice field. */
 export const OTHER_ROW = -1;
 
+/** Action id prefix of an {@link HtmlFormAction} button: `action:<id>`. */
+export const ACTION_ACT = "action:";
+
+const WHEEL_ROWS = 3;
+
 /** Where the dialog's keys go: a field (by index) or the Submit row. */
 export type Active = number | "submit";
+
+/** Where the terminal card last painted the highlight, in rows: see {@link HtmlFormModel.painted}. */
+interface Painted {
+	active: Active;
+	row: number;
+	rows: number;
+	above: number;
+	below: number;
+	questionAbove: number;
+	questionBelow: number;
+	upReveal: number;
+	downReveal: number;
+}
 
 /** One field's answer. */
 export interface FieldAnswer {
@@ -49,10 +72,12 @@ export interface FieldAnswer {
 	otherChosen: boolean;
 	/** Text fields: the text. */
 	text: LineState;
+	/** Image atoms in the text field or Other answer, with their display ranges and payloads. */
+	document?: AtomDocument;
 	/** Saved notes by option index. */
 	notes: ReadonlyMap<number, string>;
-	/** Images pasted into saved notes, by option index (`[Image #N…]` in the note is `images[N-1]`). */
-	noteImages: ReadonlyMap<number, readonly ImageContent[]>;
+	/** Atom ownership in saved notes, by option index. */
+	noteDocuments: ReadonlyMap<number, AtomDocument>;
 }
 
 /** A note being written for one option. */
@@ -60,27 +85,39 @@ export interface NoteDraft {
 	readonly field: number;
 	readonly option: number;
 	readonly line: LineState;
-	/** Images pasted into the note (see {@link HtmlFormModel.attachNoteImage}). */
-	readonly images: readonly ImageContent[];
+	/** Image atoms in the draft; discarded with the draft on Escape. */
+	readonly document?: AtomDocument;
 }
+
+/** A button beside Cancel and Submit that ends the form without submitting it (e.g. Decline): its `label`, and the `id` {@link HtmlFormCallbacks.onAction} receives. */
+export interface HtmlFormAction {
+	readonly id: string;
+	readonly label: string;
+}
+
+/** The form's own Cancel button as a Submit-row entry: once a form has actions, ←/→ reaches it too. */
+export const CANCEL_ENTRY: HtmlFormAction = { id: "cancel", label: "Cancel" };
 
 /** How the host hears from the dialog. */
 export interface HtmlFormCallbacks {
-	onSubmit(data: HtmlFormData, notes: OptionNote[]): void;
+	onSubmit(result: HtmlFormResult): void;
 	onCancel(): void;
+	/** One of the form's {@link HtmlFormAction}s was pressed. */
+	onAction?(id: string): void;
 	/** The dialog gives keys back to the composer (Escape, Tab past Submit). */
 	releaseKeys?(): void;
 	/** A pointer event in the dialog: it takes keys again. */
 	claimKeys?(): void;
 	/** The countdown ran out: the draft is sent as it is. */
-	onTimeout?(data: HtmlFormData, notes: OptionNote[]): void;
+	onTimeout?(result: HtmlFormResult): void;
 	/**
-	 * Notes take pasted images: called for the image-paste key and an empty bracketed paste (the
-	 * terminal's cue for an image-only clipboard) while a note is open. The host attaches what it
-	 * reads with {@link HtmlFormModel.attachNoteImage}.
+	 * The form takes pasted images: called for the image-paste key and an empty bracketed paste (the
+	 * terminal's cue for an image-only clipboard) while a box that takes them is open — a note, a
+	 * free-text field, or a choice's Other answer. The host attaches what it reads with
+	 * {@link HtmlFormModel.attachImage}.
 	 */
 	onPasteImage?(): void;
-	/** With {@link onPasteImage}: each path of a paste made only of image paths, while a note is open. */
+	/** With {@link onPasteImage}: each path of a paste made only of image paths, into an image-taking box. */
 	onPasteImagePath?(path: string): void;
 	/**
 	 * The paste key on a text box (a text field, an Other answer, a note without image support): the
@@ -114,15 +151,23 @@ function emptyAnswer(field: FormField): FieldAnswer {
 		otherChosen: false,
 		text: { text, cursor: 0 },
 		notes: new Map(),
-		noteImages: new Map(),
+		noteDocuments: new Map(),
 	};
 }
 
-/** `text` with markers of deleted images dropped and the rest renumbered by appearance, and the images they keep. */
-function compactNote(text: string, images: readonly ImageContent[]): { text: string; images: ImageContent[] } {
-	const compacted = compactImageMarkers(text, images.length, { byAppearance: true });
-	if (!compacted) return { text, images: [...images] };
-	return { text: compacted.text, images: compacted.keep.map(index => images[index]!) };
+/** Serialize only owned atoms as attachment references, never text that happens to look like a chip. */
+function submissionText(text: string, document?: AtomDocument): string {
+	if (!document?.atoms.length) return text;
+	let wire = "";
+	let offset = 0;
+	for (const { from, to, data } of document.atoms) {
+		if (data.type !== "image") continue;
+		wire +=
+			text.slice(offset, from) +
+			formatVisionMarker("image", data.n, data.dims && { width: data.dims.w, height: data.dims.h });
+		offset = to;
+	}
+	return wire + text.slice(offset);
 }
 
 /** Whether `value` leaves its field unanswered, as {@link fieldError} counts emptiness. */
@@ -164,9 +209,7 @@ export class HtmlFormModel {
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
-	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
-		| undefined;
+	painted: Painted | undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
 	/**
@@ -176,6 +219,10 @@ export class HtmlFormModel {
 	 */
 	wrapWidth: number | undefined;
 	readonly focused: Signal<boolean>;
+	/** The buttons beside Cancel and Submit; empty when the host passed none. */
+	readonly actions: readonly HtmlFormAction[];
+	/** The Submit row's button Enter presses: undefined for Submit, else an action or {@link CANCEL_ENTRY}. */
+	readonly pressed = signal<HtmlFormAction | undefined>(undefined);
 	readonly #callbacks: HtmlFormCallbacks;
 	#done = false;
 	/** Clipboard pastes still reading, oldest first; a submit waits for them. */
@@ -195,8 +242,14 @@ export class HtmlFormModel {
 			vim?: DialogVim;
 			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
+			/**
+			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
+			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
+			 */
+			actions?: readonly HtmlFormAction[];
 		} = {},
 	) {
+		this.actions = options.actions ?? [];
 		this.form = form;
 		this.questions = fieldQuestions(form);
 		this.layout = formLayout(form);
@@ -228,6 +281,17 @@ export class HtmlFormModel {
 			text: () => this.#line(box).text,
 			cursor: () => this.#line(box).cursor,
 			set: (text, cursor) => this.#setLine(box, { text, cursor }),
+			document: () => this.#document(box) ?? new AtomDocument(this.#line(box).text),
+			setDocument: (doc, cursor) => this.#setDocument(box, doc, cursor),
+			clipboardDocument: payload => AtomDocument.fromRichText(payload.richText, undefined, payload.images),
+			clipboardSlice: (doc, from, to) => {
+				const richText = doc.sliceRichText(from, to);
+				const images = doc.atoms.map(atom => atom.image);
+				const compacted = compactImageAtoms(richText, images);
+				return compacted
+					? { richText: compacted.richText, images: compacted.keep.map(i => images[i]) }
+					: { richText, images };
+			},
 			history,
 			// `k`/`j` past a field's first or last line step to the previous or next row, as ↑/↓.
 			...(box.kind === "note"
@@ -252,19 +316,50 @@ export class HtmlFormModel {
 		return box.kind === "text" ? answer.text : answer.other;
 	}
 
-	#setLine(box: TextBox, line: LineState): void {
-		if (box.kind === "note") {
-			const note = untrack(this.note);
-			if (note) this.note.set({ ...note, line });
-		} else if (box.kind === "text") this.#editText(box.field, line);
-		else this.#editOther(box.field, line);
+	#document(box: TextBox): AtomDocument | undefined {
+		if (box.kind === "note") return this.note.peek()?.document;
+		return this.answers.peek()[box.field]?.document;
 	}
 
-	/** An edit typed or pasted into `box`; its Vim editor records it for undo and `.`. */
-	#editBox(box: TextBox, line: LineState): void {
-		const before = this.#line(box);
-		this.#setLine(box, line);
-		this.vim(box)?.edited(before);
+	#setLine(box: TextBox, line: LineState, document?: AtomDocument): void {
+		if (box.kind === "note") {
+			const note = this.note.peek();
+			if (note) this.note.set({ ...note, line, document });
+		} else if (box.kind === "text") this.#update(box.field, answer => ({ ...answer, text: line, document }));
+		else this.#editOther(box.field, line, document);
+	}
+
+	/** Display numbering follows surviving atoms, including Vim puts and undo; remap the caret when a label changes width. */
+	#setDocument(box: TextBox, doc: AtomDocument, cursor: number): void {
+		if (doc.atoms.some((atom, i) => atom.data.type === "image" && atom.data.n !== i + 1)) {
+			let n = 0;
+			const numbered = doc.updateAtom(
+				() => true,
+				atom => ({ data: atom.data.type === "image" ? { ...atom.data, n: ++n } : atom.data, image: atom.image }),
+			);
+			doc = numbered.document;
+			cursor = numbered.offset(cursor);
+		}
+		this.#setLine(box, { text: doc.text, cursor: doc.clampCursor(cursor, this.#line(box).cursor) }, doc);
+	}
+
+	/** Record one input operation in the box's Vim history, including ownership of the previous image chips. */
+	#editBox(box: TextBox, next: LineState | { document: AtomDocument; cursor: number }): void {
+		const vim = this.vim(box);
+		const before = vim && { ...this.#line(box), document: this.#document(box) };
+		if ("document" in next) this.#setDocument(box, next.document, next.cursor);
+		else this.#setLine(box, next);
+		if (before) vim?.edited(before);
+	}
+
+	#splice(box: TextBox, from: number, to: number, insert: string, cursor: number): void {
+		const doc = this.#document(box);
+		if (doc) {
+			this.#editBox(box, doc.applyEdit(from, to, insert, cursor));
+		} else {
+			const { text } = this.#line(box);
+			this.#editBox(box, { text: text.slice(0, from) + insert + text.slice(to), cursor });
+		}
 	}
 
 	/** An edit from the mounted native field, against the text the terminal actually drew. */
@@ -273,19 +368,37 @@ export class HtmlFormModel {
 		if (!active || boxKey(box) !== boxKey(active)) return;
 		const field = box.kind === "text" ? this.field(box.field) : undefined;
 		const apply = field?.kind === "text" && field.type === "password" ? applyMaskedEdit : applyEdit;
-		const next = apply(this.#line(box), edit);
-		if (next) this.#editBox(box, next);
+		const line = this.#line(box);
+		const document = this.#document(box);
+		if (document) {
+			if (edit.len !== line.text.length) return;
+			if (edit.from === edit.to && !edit.text) this.#editBox(box, { document, cursor: edit.cursor });
+			else this.#splice(box, edit.from, edit.to, edit.text, edit.cursor);
+		} else {
+			const next = apply(line, edit);
+			if (next) this.#editBox(box, next);
+		}
 	}
 
 	/**
-	 * A key typed into `box`: Vim takes it first in Vim mode, else it edits the line (`accept` may
-	 * refuse). False when the key is neither, so an app shortcut passes on.
+	 * A key typed into `box`: Vim takes it first in Vim mode, else it edits the line.
+	 * False when the key is neither, so an app shortcut passes on.
 	 */
-	#typeKey(box: TextBox, key: KeyEvent, accept?: (next: LineState) => boolean): boolean {
+	#typeKey(box: TextBox, key: KeyEvent): boolean {
 		if (this.vim(box)?.handle(key)) return true;
-		const next = editLine(this.#line(box), key);
+		const line = this.#line(box);
+		const next = editLine(line, key);
 		if (!next) return false;
-		if (accept?.(next) ?? true) this.#editBox(box, next);
+		const document = this.#document(box);
+		if (!document) this.#editBox(box, next);
+		else if (line.text === next.text) this.#editBox(box, { document, cursor: next.cursor });
+		else {
+			// editLine inserts at the caret or deletes towards it. Use those offsets, not a string diff:
+			// identical characters beside an atom may belong to ordinary text.
+			const from = Math.min(line.cursor, next.cursor);
+			const removed = Math.max(0, line.text.length - next.text.length);
+			this.#splice(box, from, from + removed, next.text.slice(from, next.cursor), next.cursor);
+		}
 		return true;
 	}
 
@@ -307,12 +420,13 @@ export class HtmlFormModel {
 
 	// ─── Answers ────────────────────────────────────────────────────────────
 
-	/** The value field `index` submits (undefined: nothing). */
+	/** The value field `index` submits (undefined: nothing), its images renumbered to the markers it keeps. */
 	value(index: number): HtmlFormValue | undefined {
 		const field = this.field(index);
 		const answer = this.answer(index);
-		if (field.kind === "text") return textValue(field, answer.text.text);
-		return choiceValue(field, answer.checked, answer.otherChosen ? answer.other.text : undefined);
+		if (field.kind === "text") return textValue(field, submissionText(answer.text.text, answer.document));
+		const other = answer.otherChosen ? submissionText(answer.other.text, answer.document) : undefined;
+		return choiceValue(field, answer.checked, other);
 	}
 
 	/** Whether field `index` holds an acceptable, non-empty answer. */
@@ -341,9 +455,9 @@ export class HtmlFormModel {
 
 	/**
 	 * What choice field `index` shows folded: its options as pills (a disabled one only while it is
-	 * checked), its chosen Other answer, and the note on its answer (the first checked option's).
+	 * checked), its chosen Other answer, and one note: the first checked option's, else the first one written.
 	 */
-	foldChoice(index: number): { pills: AskPill[]; note: string | undefined } {
+	foldChoice(index: number): { pills: AskPill[]; note: string | undefined; noteDocument?: AtomDocument } {
 		const field = this.field(index);
 		const answer = this.answer(index);
 		if (field.kind !== "choice") return { pills: [], note: undefined };
@@ -361,8 +475,11 @@ export class HtmlFormModel {
 		const typed = flattenLine(answer.other.text);
 		if (field.other && answer.otherChosen && typed !== "")
 			pills.push({ label: `Other: ${typed}`, chosen: true, act: `open:${index}` });
-		const note = [...answer.checked].map(option => answer.notes.get(option)?.trim()).find(Boolean);
-		return { pills, note: note === undefined ? undefined : flattenLine(note) };
+		for (const option of [...answer.checked, ...answer.notes.keys()]) {
+			const note = answer.notes.get(option)?.trim();
+			if (note) return { pills, note: flattenLine(note), noteDocument: answer.noteDocuments.get(option) };
+		}
+		return { pills, note: undefined };
 	}
 
 	/** `2 of 5 answered`, for forms of two or more named questions the keyboard reaches. */
@@ -402,17 +519,18 @@ export class HtmlFormModel {
 		);
 	}
 
-	#editOther(index: number, next: LineState): void {
+	#editOther(index: number, next: LineState, document?: AtomDocument): void {
 		const field = this.field(index) as ChoiceField;
 		this.#update(index, answer => {
 			const typed = next.text.trim() !== "";
-			if (field.multi) return { ...answer, other: next, otherChosen: typed || answer.otherChosen };
-			return { ...answer, other: next, ...(typed ? { checked: new Set<number>(), otherChosen: true } : {}) };
+			if (field.multi) return { ...answer, other: next, document, otherChosen: typed || answer.otherChosen };
+			return {
+				...answer,
+				other: next,
+				document,
+				...(typed ? { checked: new Set<number>(), otherChosen: true } : {}),
+			};
 		});
-	}
-
-	#editText(index: number, next: LineState): void {
-		this.#update(index, answer => ({ ...answer, text: next }));
 	}
 
 	// ─── Navigation ─────────────────────────────────────────────────────────
@@ -460,6 +578,8 @@ export class HtmlFormModel {
 			this.active.set(index);
 			this.row.set(row);
 			this.dropdown.set(undefined);
+			// Leaving the Submit row forgets the button picked on it: back on it, Enter submits again.
+			this.pressed.set(undefined);
 		});
 	}
 
@@ -503,6 +623,42 @@ export class HtmlFormModel {
 		}
 		const field = groups[target]?.fields.find(index => this.reachable(index));
 		if (field !== undefined) this.#enter(field);
+	}
+
+	/** Page through the open question, then open the neighbouring one. */
+	#page(delta: 1 | -1): void {
+		const painted = this.painted;
+		if (painted !== undefined) {
+			const here = this.#paintedHere();
+			const step = Math.max(1, painted.rows - 1);
+			if (!here) {
+				this.scroll.set(untrack(this.scroll) - delta * step);
+				this.#keepScroll = true;
+				return;
+			}
+			if (this.#scrollQuestion(here, delta, step)) {
+				this.#keepScroll = true;
+				return;
+			}
+		}
+		const active = untrack(this.active);
+		this.jumpQuestion(delta);
+		if (untrack(this.active) === active) this.#keepScroll = true;
+	}
+
+	/** A mouse-wheel tick over the terminal card; false once nothing more of the open question is hidden that way. */
+	wheel(delta: 1 | -1): boolean {
+		const here = this.#paintedHere();
+		return here !== undefined && this.#scrollQuestion(here, delta, WHEEL_ROWS);
+	}
+
+	/** Scroll `rows` toward `delta` within the open question's painted bounds; false when already at its edge. */
+	#scrollQuestion(here: Painted, delta: 1 | -1, rows: number): boolean {
+		const shown = Math.max(-here.questionBelow, Math.min(untrack(this.scroll), here.questionAbove));
+		const next = Math.max(-here.questionBelow, Math.min(shown - delta * rows, here.questionAbove));
+		if (next === shown) return false;
+		this.scroll.set(next);
+		return true;
 	}
 
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
@@ -561,26 +717,53 @@ export class HtmlFormModel {
 		return data;
 	}
 
-	/** Notes on checked options. */
+	/** Notes on options, checked or not, in option order. */
 	notes(): OptionNote[] {
 		const out: OptionNote[] = [];
 		this.fields.forEach((field, index) => {
 			if (field.kind !== "choice") return;
 			const answer = untrack(() => this.answer(index));
-			for (const [option, text] of answer.notes) {
-				if (!answer.checked.has(option)) continue;
-				const images = answer.noteImages.get(option);
+			for (const option of [...answer.notes.keys()].sort((a, b) => a - b)) {
+				const text = answer.notes.get(option)!;
+				const chosen = answer.checked.has(option);
+				const document = answer.noteDocuments.get(option);
 				out.push({
 					name: field.name,
 					question: untrack(() => this.question(index)),
 					option: spansText(field.options[option]!.label),
-					value: field.options[option]!.value,
-					text,
-					...(images?.length ? { images: [...images] } : {}),
+					...(chosen ? { value: field.options[option]!.value } : { unchosen: true }),
+					text: submissionText(text, document),
+					...(document?.atoms.length ? { images: document.atoms.map(atom => atom.image!) } : {}),
 				});
 			}
 		});
 		return out;
+	}
+
+	/** Images pasted into free-text answers, by control name, each only when that field answers with their text. */
+	images(): FormImages {
+		const out = new Map<string, readonly ImageContent[]>();
+		this.fields.forEach((field, index) => {
+			if (!field.name) return;
+			const answer = untrack(() => this.answer(index));
+			if (answer.document?.atoms.length && (field.kind === "text" || answer.otherChosen))
+				out.set(
+					field.name,
+					answer.document.atoms.map(atom => atom.image!),
+				);
+		});
+		return out;
+	}
+
+	/** The answers as submitted: values, plus the option notes and free-text images that ride beside them. */
+	result(): HtmlFormResult {
+		const notes = this.notes();
+		const images = this.images();
+		return {
+			data: this.data(),
+			...(notes.length > 0 ? { notes } : {}),
+			...(images.size > 0 ? { images } : {}),
+		};
 	}
 
 	/** Send the answers as entered, rule breaks included (they were flagged, never blocking). */
@@ -590,18 +773,31 @@ export class HtmlFormModel {
 			this.#submitAfterPastes = true;
 			return;
 		}
-		this.#callbacks.onSubmit(this.data(), this.notes());
+		if (this.#end()) this.#callbacks.onSubmit(this.result());
 	}
 
+	/** End the form unanswered. */
 	cancel(): void {
-		this.#submitAfterPastes = false;
-		this.#callbacks.onCancel();
+		if (this.#end()) this.#callbacks.onCancel();
+	}
+
+	/** End the form with one of its {@link actions}, whatever the fields hold. */
+	act(id: string): void {
+		if (this.#end()) this.#callbacks.onAction?.(id);
 	}
 
 	timeout(): void {
-		if (this.#done) return;
+		if (this.#end()) this.#callbacks.onTimeout?.(this.result());
+	}
+
+	/**
+	 * Mark the form ended: true only the first time, so however it ends (Submit, Cancel, an action, the
+	 * countdown) it reports once and ignores what follows, such as a double Enter or an Esc right after.
+	 */
+	#end(): boolean {
+		if (this.#done) return false;
 		this.#done = true;
-		this.#callbacks.onTimeout?.(this.data(), this.notes());
+		return true;
 	}
 
 	// ─── Notes ──────────────────────────────────────────────────────────────
@@ -613,38 +809,58 @@ export class HtmlFormModel {
 		const field = this.field(active);
 		const option = target ?? untrack(this.dropdown) ?? untrack(this.row);
 		if (field.kind !== "choice" || field.options[option]?.disabled !== false) return;
+		const draft = untrack(this.note);
+		if (draft?.field === active && draft.option === option) return;
+		if (draft) this.saveNote();
 		if (target !== undefined) {
 			this.row.set(target);
 			if (untrack(this.dropdown) !== undefined) this.dropdown.set(target);
 		}
 		const answer = untrack(() => this.answer(active));
 		const text = answer.notes.get(option) ?? "";
-		const images = answer.noteImages.get(option) ?? [];
-		this.note.set({ field: active, option, line: { text, cursor: text.length }, images });
+		const document = answer.noteDocuments.get(option);
+		this.note.set({ field: active, option, line: { text, cursor: text.length }, document });
 		// Each note opens in the start mode with its own undo, wherever the last one was left.
 		this.#noteHistory?.clear();
 		this.vim({ kind: "note" })?.begin();
 	}
 
-	/** Replace the open note's text (a history pick); false without an open note. */
-	setNoteText(text: string): boolean {
-		if (!untrack(this.note)) return false;
-		this.#editBox({ kind: "note" }, { text, cursor: text.length });
+	/** Replace the open box's text (a history pick); false without one. */
+	setBoxText(text: string): boolean {
+		const box = this.#activeBox();
+		if (!box) return false;
+		this.#editBox(box, { text, cursor: text.length });
 		return true;
 	}
 
-	/** Attach `image` to the open note at its caret; false without an open note. */
-	attachNoteImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): boolean {
-		const note = untrack(this.note);
-		if (!note) return false;
-		const images = [...note.images, image];
-		const marker = formatVisionMarker("image", images.length, dims);
-		const { text, cursor } = note.line;
-		this.note.set({ ...note, images });
-		this.#editBox(
-			{ kind: "note" },
-			{ text: text.slice(0, cursor) + marker + text.slice(cursor), cursor: cursor + marker.length },
+	/** Type `text` at the caret of the open box as it is, without {@link paste}'s attachment-path detection. */
+	insertText(text: string): void {
+		const box = this.#activeBox();
+		if (box) this.#pasteInto(box, text);
+	}
+
+	/**
+	 * Insert an image atom at the caret of the open box (see
+	 * {@link HtmlFormCallbacks.onPasteImage}); false when the box takes no images.
+	 */
+	attachImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): boolean {
+		const box = this.#activeBox();
+		if (!box || !this.#takesImages(box)) return false;
+		const { text, cursor } = this.#line(box);
+		const doc = this.#document(box) ?? new AtomDocument(text);
+		const atom = AtomDocument.fromRichText(
+			[
+				{
+					type: "image",
+					n: 1,
+					dims: dims && { w: dims.width, h: dims.height },
+					link: imageAttachmentSource(image)?.path,
+				},
+			],
+			undefined,
+			[image],
 		);
+		this.#editBox(box, doc.insertDocument(cursor, cursor, atom));
 		return true;
 	}
 
@@ -655,13 +871,12 @@ export class HtmlFormModel {
 		batch(() => {
 			this.#update(note.field, answer => {
 				const notes = new Map(answer.notes);
-				const noteImages = new Map(answer.noteImages);
-				const saved = compactNote(note.line.text, note.images);
-				if (note.line.text.trim() === "") notes.delete(note.option);
-				else notes.set(note.option, saved.text);
-				if (note.line.text.trim() === "" || saved.images.length === 0) noteImages.delete(note.option);
-				else noteImages.set(note.option, saved.images);
-				return { ...answer, notes, noteImages };
+				const noteDocuments = new Map(answer.noteDocuments);
+				if (!note.line.text.trim()) notes.delete(note.option);
+				else notes.set(note.option, note.line.text);
+				if (note.document?.atoms.length) noteDocuments.set(note.option, note.document);
+				else noteDocuments.delete(note.option);
+				return { ...answer, notes, noteDocuments };
 			});
 			this.note.set(undefined);
 		});
@@ -687,7 +902,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -758,7 +973,7 @@ export class HtmlFormModel {
 			if (untrack(this.note)) return this.#noteKey(key);
 			if (untrack(this.dropdown) !== undefined) return this.#dropdownKey(key);
 		}
-		// Esc hands the keys to the composer, where Esc interrupts the turn and so cancels the ask.
+		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;
@@ -770,7 +985,7 @@ export class HtmlFormModel {
 		}
 		const active = untrack(this.active);
 		if (id === "pageUp" || id === "pageDown") {
-			this.jumpQuestion(id === "pageDown" ? 1 : -1);
+			this.#page(id === "pageDown" ? 1 : -1);
 			return true;
 		}
 		if (active === "submit") return this.#submitKey(key);
@@ -790,10 +1005,20 @@ export class HtmlFormModel {
 
 	#submitKey(key: KeyEvent): boolean {
 		const id = listKeyId(key);
+		if (this.actions.length > 0 && (id === "left" || id === "right")) {
+			const row = [undefined, ...this.actions, CANCEL_ENTRY];
+			const at = row.indexOf(untrack(this.pressed));
+			this.pressed.set(row[(at + (id === "right" ? 1 : row.length - 1)) % row.length]);
+			return true;
+		}
 		switch (id) {
-			case "enter":
-				this.submit();
+			case "enter": {
+				const pressed = untrack(this.pressed);
+				if (pressed === CANCEL_ENTRY) this.cancel();
+				else if (pressed) this.act(pressed.id);
+				else this.submit();
 				return true;
+			}
 			case "tab":
 				this.#callbacks.releaseKeys?.();
 				return true;
@@ -946,16 +1171,17 @@ export class HtmlFormModel {
 			const rows = field.multiline ? layoutText(text, this.wrapWidth ?? Number.MAX_SAFE_INTEGER) : [];
 			const row = rowOf(rows, cursor);
 			const target = row + (id === "up" ? -1 : 1);
-			if (target >= 0 && target < rows.length)
-				this.#setLine(box, { text, cursor: offsetAt(text, rows, target, columnOf(text, rows[row]!, cursor)) });
-			else this.#move(id === "up" ? -1 : 1);
+			if (target >= 0 && target < rows.length) {
+				const at = offsetAt(text, rows, target, columnOf(text, rows[row]!, cursor));
+				const document = this.#document(box);
+				this.#editBox(box, document ? { document, cursor: at } : { text, cursor: at });
+			} else this.#move(id === "up" ? -1 : 1);
 			return true;
 		}
 		const keybindings = getKeybindings();
 		if (field.multiline && keybindings.matches(key, "tui.input.newLine")) {
-			const { text, cursor } = this.#line(box);
-			if (!this.vim(box)?.handle(key))
-				this.#editBox(box, { text: `${text.slice(0, cursor)}\n${text.slice(cursor)}`, cursor: cursor + 1 });
+			const { cursor } = this.#line(box);
+			if (!this.vim(box)?.handle(key)) this.#splice(box, cursor, cursor, "\n", cursor + 1);
 			return true;
 		}
 		if (!keybindings.matches(key, "tui.input.submit")) return this.#typeKey(box, key);
@@ -964,7 +1190,29 @@ export class HtmlFormModel {
 	}
 
 	#noteKey(key: KeyEvent): boolean {
-		if (getKeybindings().matches(key, "tui.input.submit")) {
+		const box: TextBox = { kind: "note" };
+		const id = listKeyId(key);
+		if (id === "up" || id === "down") {
+			// The caret moves between the note's lines; past its first or last it stays.
+			const { text, cursor } = this.#line(box);
+			const rows = layoutText(text, Number.MAX_SAFE_INTEGER);
+			const row = rowOf(rows, cursor);
+			const target = row + (id === "up" ? -1 : 1);
+			if (target >= 0 && target < rows.length) {
+				const at = offsetAt(text, rows, target, columnOf(text, rows[row]!, cursor));
+				const document = this.#document(box);
+				this.#editBox(box, document ? { document, cursor: at } : { text, cursor: at });
+			}
+			return true;
+		}
+		const keybindings = getKeybindings();
+		// A note takes line breaks, as a textarea does.
+		if (keybindings.matches(key, "tui.input.newLine")) {
+			const { cursor } = this.#line(box);
+			if (!this.vim(box)?.handle(key)) this.#splice(box, cursor, cursor, "\n", cursor + 1);
+			return true;
+		}
+		if (keybindings.matches(key, "tui.input.submit")) {
 			this.saveNote();
 			return true;
 		}
@@ -972,7 +1220,7 @@ export class HtmlFormModel {
 			this.keepNote();
 			return true;
 		}
-		return this.#typeKey({ kind: "note" }, key);
+		return this.#typeKey(box, key);
 	}
 
 	/** A paste into the focused editor (text field, Other answer, note). */
@@ -984,56 +1232,82 @@ export class HtmlFormModel {
 			if (text !== "") this.#pasteInto(reserved.target, text);
 			return;
 		}
-		const note = untrack(this.note);
-		if (note && this.#callbacks.onPasteImage) {
+		const target = this.#activeBox();
+		if (target && this.#takesImages(target)) {
 			// An empty paste is an image-only clipboard; a paste of image paths attaches them.
-			if (text === "") return this.#callbacks.onPasteImage();
+			if (text === "") return this.#callbacks.onPasteImage?.();
 			const paths = extractImagePastePathsFromText(text);
 			if (paths && this.#callbacks.onPasteImagePath) {
 				for (const path of paths) this.#callbacks.onPasteImagePath(path);
 				return;
 			}
 		}
-		const target = this.#activeBox();
 		if (target) this.#pasteInto(target, text);
 	}
 
-	/** The box taking keys and pastes: the open note, the open text field, or the highlighted Other answer. */
-	#activeBox(): TextBox | undefined {
-		if (untrack(this.hidden)) return undefined;
-		if (untrack(this.note)) return { kind: "note" };
-		const active = untrack(this.active);
+	/**
+	 * The box taking keys and pastes, read reactively: the open note, the open text field, or the
+	 * highlighted Other answer. Undefined while the form is hidden or the Submit row holds the keys.
+	 */
+	#openBox(): TextBox | undefined {
+		if (this.hidden()) return undefined;
+		if (this.note()) return { kind: "note" };
+		const active = this.active();
 		if (active === "submit") return undefined;
 		const field = this.field(active);
 		if (field.kind === "text") return { kind: "text", field: active };
-		if (!isDropdown(field) && untrack(this.dropdown) === undefined && untrack(this.row) === OTHER_ROW)
+		if (!isDropdown(field) && this.dropdown() === undefined && this.row() === OTHER_ROW)
 			return { kind: "other", field: active };
 		return undefined;
+	}
+
+	/** {@link openBox} for the key and paste paths, where a read must not subscribe. */
+	#activeBox(): TextBox | undefined {
+		return untrack(() => this.#openBox());
+	}
+
+	/** Whether `box` takes pasted images: a note, a free-text field, or a choice's Other answer. */
+	#takesImages(box: TextBox): boolean {
+		if (!this.#callbacks.onPasteImage) return false;
+		if (box.kind === "note") return untrack(this.note) !== undefined;
+		if (box.kind === "other") return true;
+		const field = this.field(box.field);
+		return field.kind === "text" && field.type !== "password";
+	}
+
+	/** Whether the open box takes pasted images right now, so the host points its image-paste target at the form. */
+	imagesTaken(): boolean {
+		const box = this.#openBox();
+		return box !== undefined && this.#takesImages(box);
 	}
 
 	#pasteInto(target: TextBox, text: string): void {
 		if (target.kind === "note" && !untrack(this.note)) return;
 		const field = target.kind === "note" ? undefined : this.field(target.field);
-		// Only a textarea keeps line breaks.
+		// Only a textarea and a note keep line breaks; a note keeps a lone carriage return as pasted.
 		const flat =
-			field?.kind === "text" && field.multiline ? text.replace(/\r\n?/g, "\n") : text.replace(/\r?\n/g, " ");
-		const line = this.#line(target);
-		this.#editBox(target, {
-			text: line.text.slice(0, line.cursor) + flat + line.text.slice(line.cursor),
-			cursor: line.cursor + flat.length,
-		});
+			target.kind === "note"
+				? text.replace(/\r\n/g, "\n")
+				: field?.kind === "text" && field.multiline
+					? text.replace(/\r\n?/g, "\n")
+					: text.replace(/\r?\n/g, " ");
+		const { cursor } = this.#line(target);
+		this.#splice(target, cursor, cursor, flat, cursor + flat.length);
+		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
+		const active = this.#activeBox();
+		if (active && boxKey(active) === boxKey(target)) this.scroll.set(0);
 	}
 
 	/**
-	 * The paste key: a note that takes images reads the clipboard through the host's image paste;
+	 * The paste key: a box that takes images reads the clipboard through the host's image paste;
 	 * any other text box asks the host for the clipboard's text, reserving the box until it arrives.
 	 */
 	#pasteKey(): void {
-		const pasteImage = this.#callbacks.onPasteImage;
-		if (untrack(this.note) && pasteImage) return pasteImage();
 		const target = this.#activeBox();
+		if (!target) return;
+		if (this.#takesImages(target)) return this.#callbacks.onPasteImage?.();
 		const read = this.#callbacks.onPasteClipboard;
-		if (!target || !read) return;
+		if (!read) return;
 		const reservation: PasteReservation = { target, open: true };
 		this.#pastes.push(reservation);
 		read().then(
@@ -1059,23 +1333,29 @@ export class HtmlFormModel {
 
 	/** A UI action (`open:<field>`, `pick:<field>:<option>`, `note`, `save-note`, `submit`, `cancel`). */
 	action(act: string, key: string): void {
+		const note = untrack(this.note);
+		if (act === "save-note") {
+			// An outside click belongs to its editor, not to the note or focus that the click opened next.
+			const editor = /(?:^|\/)f(\d+)\/note(\d+)\/input$/.exec(key);
+			if (editor && note && note.field === Number(editor[1]) && note.option === Number(editor[2])) this.saveNote();
+			return;
+		}
 		this.#callbacks.claimKeys?.();
-		if (untrack(this.note)) {
-			if (act === "save-note") this.saveNote();
-			else if (act === "cancel") this.keepNote();
+		if (act === "note") {
+			const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
+			if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
+			return;
+		}
+		if (note) {
+			if (act === "cancel") this.keepNote();
 			return;
 		}
 		const open = /^open:(\d+)$/.exec(act);
 		if (open) return this.open(Number(open[1]));
 		const pick = /^pick:(\d+):(\d+)$/.exec(act);
 		if (pick) return this.pick(Number(pick[1]), Number(pick[2]));
+		if (act.startsWith(ACTION_ACT)) return this.act(act.slice(ACTION_ACT.length));
 		switch (act) {
-			case "note": {
-				const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
-				if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
-				else if (key.split("/").at(-1) === "note") this.startNote();
-				return;
-			}
 			case "submit":
 				return this.submit();
 			case "cancel":

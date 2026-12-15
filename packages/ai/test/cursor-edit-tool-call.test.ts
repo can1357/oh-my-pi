@@ -64,8 +64,8 @@ const execRead = (value: { path: string; toolCallId: string; offset?: number; li
 	exec({ case: "readArgs", value: create(ReadArgsSchema, value) });
 const execWrite = (fileText = "orange\n") =>
 	exec({ case: "writeArgs", value: create(WriteArgsSchema, { path: TARGET, toolCallId: EDIT_ID, fileText }) });
-const execShell = (command: string) =>
-	exec({ case: "shellArgs", value: create(ShellArgsSchema, { toolCallId: "call-shell", command }) });
+const execShell = (command: string, toolCallId = "call-shell") =>
+	exec({ case: "shellArgs", value: create(ShellArgsSchema, { toolCallId, command }) });
 
 /**
  * One Cursor run with production exec ordering: default handlers log their kind; captures tool results,
@@ -335,6 +335,42 @@ describe("cursor exec frames keep tool-batch order", () => {
 		expect(run.log).toEqual(["shell"]);
 
 		openShell();
+		await Promise.all([shell, read]);
+		expect(run.log).toEqual(["shell", "shell done", "read"]);
+	});
+
+	it("runs two shell frames together", async () => {
+		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+		const run = harness({
+			async shell(args) {
+				run.log.push(`start ${args.toolCallId}`);
+				await gate;
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		const first = run.dispatch(execShell("sleep 1", "call-a"));
+		const second = run.dispatch(execShell("sleep 1", "call-b"));
+		await Bun.sleep(0); // one macrotask: a frame free to start reaches its handler
+		expect(run.log).toEqual(["start call-a", "start call-b"]);
+		open();
+		await Promise.all([first, second]);
+	});
+
+	it("runs a plain read frame only after an earlier shell frame finished", async () => {
+		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+		const run = harness({
+			async shell(args) {
+				run.log.push("shell");
+				await gate;
+				run.log.push("shell done");
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		const shell = run.dispatch(execShell("echo hi > note.txt"));
+		const read = run.dispatch(execRead({ path: TARGET, toolCallId: "call-read" }));
+		await Bun.sleep(0);
+		expect(run.log).toEqual(["shell"]);
+		open();
 		await Promise.all([shell, read]);
 		expect(run.log).toEqual(["shell", "shell done", "read"]);
 	});

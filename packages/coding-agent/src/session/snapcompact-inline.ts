@@ -15,7 +15,15 @@
  */
 
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	TextContent,
+	UserContentBlock,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	HL_FILE_HASH_LENGTH,
@@ -35,6 +43,7 @@ import systemFramesNote from "../prompts/system/snapcompact-system-frames-note.m
 import systemStub from "../prompts/system/snapcompact-system-stub.md" with { type: "text" };
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
+import { steppedExcess } from "./provider-image-budget";
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -43,6 +52,8 @@ export interface SnapcompactInlineOptions {
 	renderToolResults: boolean;
 	/** Frame variant override; `"auto"`/omitted picks the provider's eval winner. */
 	shape?: snapcompact.ShapeVariantName | "auto";
+	/** Percent of the image cap swaps are given back in when images push them over it (`images.evictionStep`). */
+	evictionStepPercent?: number;
 }
 
 /**
@@ -344,9 +355,14 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 	// Images that arrived after a swapped item (a pasted screenshot, an image
 	// tool result) can push the request over the cap. Give back the newest
 	// swaps first: reverting them to text keeps every real image, whereas the
-	// downstream clamp would drop the oldest ones.
+	// downstream clamp would drop the oldest ones. Frames are given back in
+	// quarter-cap steps (`steppedExcess`), so the next few images fit without
+	// retracting, and rewriting, another sent item each time.
 	const retracted: InlineSwapPlan["retracted"] = { toolResults: [], systemPrompt: undefined };
-	while (input.existingImages + frames > imageLimit) {
+	const over = input.existingImages + frames - imageLimit;
+	const step = input.options.evictionStepPercent;
+	const target = over > 0 ? imageLimit - (steppedExcess(over, imageLimit, step) - over) : imageLimit;
+	while (input.existingImages + frames > target) {
 		const swap = toolResults.pop();
 		if (!swap) break;
 		retracted.toolResults.push({ id: swap.id, frames: swap.frames });
@@ -380,7 +396,14 @@ function stampCapRetractions(
 		plan,
 		scan,
 		imageLimit,
-	}: { original: readonly Message[]; plan: InlineSwapPlan; scan: InlineContextScan; imageLimit: number },
+		evictionStepPercent,
+	}: {
+		original: readonly Message[];
+		plan: InlineSwapPlan;
+		scan: InlineContextScan;
+		imageLimit: number;
+		evictionStepPercent: number | undefined;
+	},
 ): boolean {
 	if (plan.retracted.toolResults.length === 0 && !plan.retracted.systemPrompt) return false;
 	const toolResultIndex = new Map(scan.toolResults.map(built => [built.candidate.id, built.index]));
@@ -408,8 +431,11 @@ function stampCapRetractions(
 		images += messageImageCount(original[end]);
 		if (prompt && end === promptIndex) images += prompt.frames;
 		while (next < swaps.length && swaps[next].index === end) images += swaps[next++].frames;
+		// Mirrors `planInlineSwaps`: tool results give back a stepped excess, the prompt only the real one.
 		let excess = images - imageLimit;
-		for (let swap = next - 1; swap >= 0 && excess > 0; swap--) {
+		let toFree = excess > 0 ? steppedExcess(excess, imageLimit, evictionStepPercent) : excess;
+		for (let swap = next - 1; swap >= 0 && toFree > 0; swap--) {
+			toFree -= swaps[swap].frames;
 			excess -= swaps[swap].frames;
 			if (swaps[swap].retracted && !retractedBy.has(swaps[swap].index)) retractedBy.set(swaps[swap].index, end);
 		}
@@ -470,7 +496,7 @@ interface BuiltInlineToolResultCandidate {
  * are counted on the payload the swap renders; `textTokens` is the text the
  * swap removes, so the savings gate and journal see the net trade.
  */
-function buildInlineToolResultCandidate(
+async function buildInlineToolResultCandidate(
 	toolCallId: string,
 	toolName: string | undefined,
 	content: unknown,
@@ -480,7 +506,7 @@ function buildInlineToolResultCandidate(
 	tokenizer: Tokenizer,
 	shape: snapcompact.Shape,
 	imageReadResults: boolean,
-): BuiltInlineToolResultCandidate {
+): Promise<BuiltInlineToolResultCandidate> {
 	const blocks: BlockViews = Array.isArray(content) ? (content as BlockViews) : [];
 	const textBlocks: string[] = [];
 	let sourceImageIndex = 0;
@@ -512,7 +538,7 @@ function buildInlineToolResultCandidate(
 		candidate: {
 			id: toolCallId,
 			textTokens: textTokens - keptTokens,
-			frames: eligible ? snapcompact.frames(frameText, { shape }) : 0,
+			frames: eligible ? await snapcompact.frames(frameText, { shape }) : 0,
 			isError,
 			...(toolName !== undefined && { toolName }),
 			imagesThrough,
@@ -535,13 +561,13 @@ interface InlineContextScan {
  * One pass over the outgoing history, stamping each tool result with the
  * images that precede it so the planner can decide from the prefix alone.
  */
-function scanInlineContext(
+async function scanInlineContext(
 	messages: readonly InlineMessageView[],
 	renderToolResults: boolean,
 	tokenizer: Tokenizer,
 	shape: snapcompact.Shape,
 	imageReadResults: boolean,
-): InlineContextScan {
+): Promise<InlineContextScan> {
 	const toolResults: InlineContextScan["toolResults"] = [];
 	let images = 0;
 	let firstUserIndex = -1;
@@ -554,7 +580,7 @@ function scanInlineContext(
 			imagesThroughFirstUser = images;
 		}
 		if (!renderToolResults || message.role !== "toolResult" || typeof message.toolCallId !== "string") continue;
-		const built = buildInlineToolResultCandidate(
+		const built = await buildInlineToolResultCandidate(
 			message.toolCallId,
 			message.toolName,
 			message.content,
@@ -614,12 +640,12 @@ export interface SnapcompactSavingsEstimate {
  * estimated is always triggered by a user prompt — even when the current
  * history is still empty.
  */
-export function estimateInlineSavings(input: {
+export async function estimateInlineSavings(input: {
 	options: SnapcompactInlineOptions;
 	model: Model | undefined;
 	systemPrompt: readonly string[];
 	messages: readonly InlineMessageView[];
-}): SnapcompactSavingsEstimate {
+}): Promise<SnapcompactSavingsEstimate> {
 	const { options, model } = input;
 	if (!model || !sendsImageInputOnWire(model)) {
 		return { visionCapable: false, savedTokens: 0 };
@@ -629,7 +655,7 @@ export function estimateInlineSavings(input: {
 	const tokenizer = new Tokenizer(model);
 	const imageLimit = snapcompact.providerImageBudget(model);
 	const imageReadResults = snapcompact.readerImagesReadResults(model);
-	const scan = scanInlineContext(input.messages, options.renderToolResults, tokenizer, shape, imageReadResults);
+	const scan = await scanInlineContext(input.messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 	const candidates = scan.toolResults.map(built => built.candidate);
 
 	let systemPromptTarget: SystemPromptImageTarget | undefined;
@@ -639,7 +665,7 @@ export function estimateInlineSavings(input: {
 		if (systemPromptTarget) {
 			systemPromptCandidate = {
 				textTokens: tokenizer.countTokens(systemPromptTarget.text),
-				frames: snapcompact.frames(systemPromptTarget.text, { shape }),
+				frames: await snapcompact.frames(systemPromptTarget.text, { shape }),
 				imagesThrough: scan.imagesThroughFirstUser,
 			};
 		}
@@ -751,6 +777,7 @@ export class SnapcompactInlineTransformer {
 			renderSystemPrompt: this.options.renderSystemPrompt,
 			renderToolResults: this.options.renderToolResults,
 			shape: this.options.shape,
+			evictionStepPercent: this.options.evictionStepPercent,
 		};
 		if (!options.renderToolResults) this.#toolCache.clear();
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
@@ -768,7 +795,7 @@ export class SnapcompactInlineTransformer {
 		// Tool-result candidates (in order) for the planner, plus the text/index
 		// needed to apply swaps and the live ids for cache eviction.
 		const imageReadResults = snapcompact.readerImagesReadResults(model);
-		const scan = scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
+		const scan = await scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 		const targets = new Map(scan.toolResults.map(built => [built.candidate.id, built]));
 
 		let systemPromptTarget: SystemPromptImageTarget | undefined;
@@ -778,7 +805,7 @@ export class SnapcompactInlineTransformer {
 			if (systemPromptTarget) {
 				systemPromptCandidate = {
 					textTokens: tokenizer.countTokens(systemPromptTarget.text),
-					frames: snapcompact.frames(systemPromptTarget.text, { shape }),
+					frames: await snapcompact.frames(systemPromptTarget.text, { shape }),
 					imagesThrough: scan.imagesThroughFirstUser,
 				};
 			}
@@ -855,7 +882,7 @@ export class SnapcompactInlineTransformer {
 			const frames = cached.frames;
 			if (frames.length > 0) {
 				const original = messages[userIndex] as UserMessage;
-				const originalContent: (TextContent | ImageContent)[] =
+				const originalContent: UserContentBlock[] =
 					typeof original.content === "string" ? [{ type: "text", text: original.content }] : original.content;
 				messages[userIndex] = {
 					...original,
@@ -866,7 +893,17 @@ export class SnapcompactInlineTransformer {
 			}
 		}
 
-		if (stampCapRetractions(messages, { original: context.messages, plan, scan, imageLimit })) changed = true;
+		if (
+			stampCapRetractions(messages, {
+				original: context.messages,
+				plan,
+				scan,
+				imageLimit,
+				evictionStepPercent: options.evictionStepPercent,
+			})
+		) {
+			changed = true;
+		}
 
 		if (!changed) return context;
 		return { ...context, systemPrompt, messages };

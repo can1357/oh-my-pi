@@ -17,7 +17,6 @@
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
  */
-import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -77,22 +76,32 @@ const runtime: {
 
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
- * and optional on-disk `sessionFile` (`--restore`). Shared by `/restart` and
- * OSC 7577 reporting.
+ * current working directory (when `--cwd` was supplied at launch), and optional
+ * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
+	cwd: string,
 	options?: { launchArgs?: string[]; baseCmd?: string[] },
 ): string[] {
+	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
+	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
+		// `--restore <file>` goes directly after the base command so trust rules can match
+		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
+		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
-			options?.launchArgs ?? process.argv.slice(2),
-			sessionFile ? path.resolve(sessionFile) : undefined,
-			activeProfile ? { "--profile": true } : undefined,
+			launchArgs,
+			{
+				"--cwd": true,
+				...(activeProfile ? { "--profile": true } : undefined),
+			},
+			dropped,
 		),
 	];
+	if (dropped.get("--cwd")) cmd.push("--cwd", path.resolve(cwd));
 	if (activeProfile) cmd.push("--profile", activeProfile);
 	return cmd;
 }
@@ -105,7 +114,7 @@ function isValidProgram(arg0: string): boolean {
 }
 
 function signBody(body: string, token: string): string {
-	const mac = crypto.createHash("sha256").update(`${body}:${token}`).digest("hex");
+	const mac = Bun.SHA256.hash(`${body}:${token}`, "hex");
 	return `${OSC_7577}${body}:mac=${mac}${ST}`;
 }
 
@@ -179,7 +188,7 @@ export function reportProgramResume(): void {
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const sessionFile = runtime.source.sessionFile();
 	const cwd = path.resolve(runtime.source.cwd());
-	const argv = buildResumeArgv(sessionFile, {
+	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
 	});

@@ -155,6 +155,8 @@ Then `init()` calls `refreshSlashCommandState(...)`, reusing the session's start
 `refreshSlashCommandState(...)` also updates `session.setSlashCommands(...)` so prompt expansion uses the same discovered file command set.
 Extension-registered autocomplete factories wrap this base provider in registration order; malformed or throwing factories are skipped.
 
+While writing a prompt, type a space and a slash prefix such as `/ultrafas`. Enter runs the highlighted bare command. Tab completes its name without running it and opens any inline subcommand choices. You can also type `/advisor sta` directly: press Enter or Tab, or click `status`, to run `/advisor status`. Only the invocation disappears; the rest of the draft stays untouched. Free-form arguments and destructive subcommands are not offered. Skills still insert a `/skill:<name>` token for the eventual prompt.
+
 ### Refresh lifecycle
 
 Slash command state is refreshed:
@@ -378,13 +380,18 @@ than a byte-for-byte native provider transcript.
   Narrow terminals show one pane at a time.
 - In Tern, the answer is a note in the transcript, after what was on screen when it was
   asked, instead of the inline panel; it is display-only, never a session message. Clicking
-  the note points the composer at it (role `omp.editor.btw`, a `btw` chip, the note ringed):
+  the note's head or its Follow up tool points the composer at it (role `omp.editor.btw`, a
+  `btw` chip, the note ringed):
   plain drafts go to its topic as follow-ups, which answer in the same note, while `/`
   commands and `!`/`$` shell drafts run as usual. `Esc`, the chip, or another click on the
   note points the composer back at the chat without cancelling a running answer. Its `×`
-  folds it to one line, which a click opens again with the composer on it. Right-click (a
-  long press on a phone) offers copy, inject, branch, stop, opening it in history, and
-  fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
+  folds it to one line, which a click opens again with the composer on it. Its Steer with
+  this tool sends every question and answer of the topic to the main session as one message
+  (a steer while a turn runs, else a new turn), once per answer; a follow-up may steer
+  again. It needs no `btw.inject` and is unavailable in focused subagent views and to collab
+  guests. Right-click (a long press on a phone) offers follow up, steer with this, inject,
+  copy answer, copy conversation (every question and answer), branch, stop, opening it in
+  history, and fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
 - New questions and follow-ups are refused while any BTW request is running.
   There is no implicit cancellation or queue.
@@ -488,7 +495,7 @@ The annotation pane syntax-highlights supported file types, selected code blocks
 
 Without an interactive UI, `code-review` delegates to `/review` instead of opening the annotation overlay; text-source annotation refuses to send a message.
 
-**Text sources.** Feedback is always pasted into the composer, never submitted. File and literal sources are embedded verbatim. The latest reply is referenced as "your last reply" and only the annotated lines are quoted. An older session prose message longer than 1,000 characters is condensed by one call to the current session model (its credentials, no fallback model); if that call fails or returns an unusable result, the full source is embedded with a warning.
+**Text sources.** Feedback is always pasted into the composer, never submitted. A local file is referenced, not embedded: each note becomes a `path:line — note` line (`path — note` for a general note). Literal sources are embedded verbatim. The latest reply is referenced as "your last reply" and only the annotated lines are quoted. An older session prose message longer than 1,000 characters is condensed by one call to the current session model (its credentials, no fallback model); if that call fails or returns an unusable result, the full source is embedded with a warning.
 
 **Extension API.** Extensions reach the same pipeline through `ctx.annotations.submit` (caller-supplied notes, no UI, any mode) and `ctx.annotations.open` (the overlay on a chosen source, TUI only); see `docs/extensions.md`. The command and the API share `buildTextReviewPrompt`, `buildCodeReviewFeedback`, and the throwing source readers in `annotate/direct-source.ts`, `annotate/text-source.ts`, and `review/index.ts` (`fetchPrReviewTarget`); the interactive wrappers only translate their errors into notifications. `submit` re-derives each note's quote or hunk row from the source. `text`/`diff` sources are frozen snapshots of the caller's input; `file`, `last`, `uncommitted`, and `pr` are re-read at call time, so a line number is matched against current content and only out-of-range lines fail on their own. Callers pin content with the optional `quote` (text) or `rawLine` (diff row with prefix) anchors; a mismatch rejects with an error naming the note instead of quoting the wrong line. `open` checks the supplied-patch review bound before mounting the overlay. A supplied diff is a `patch` target: it never opens the working-tree file from the overlay.
 
@@ -520,7 +527,7 @@ Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm 
 
 **Target.** `/review [<dir>] [<ref> | #N | !N] [instructions]`. A ref is a GitHub PR URL, `pr://owner/repo/N`, `owner/repo#N`, a GitLab MR URL, or a fully qualified `mr://host/group/project/iid`; it needs no checkout, and the remaining words become extra instructions. URL and scheme refs count anywhere in the arguments; `owner/repo#N` only in the leading position, so prose citing a related PR stays an instruction. A first argument shaped like a path (`.`, `..`, `~`, absolute, or starting with one of those plus a separator) that is an existing directory names the review checkout instead of the session cwd; any other path stays instruction text. Directly after it (or first, without one), `#N` is a GitHub PR and `!N` a GitLab MR in that checkout's repository; later `#N` text stays an instruction.
 
-**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
+**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). The open PR/MR picker searches the forge as you type (from two characters, after a pause), loads further pages through **Load more…**, and offers `#N`/`!N` or a pasted PR/MR reference directly. When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
 
 **Fan-out.** The prompt asks for one reviewer task when the diff has fewer than 100 changed lines or at most two files. Larger diffs ask for more reviewers, up to 16 once a diff reaches 5000 changed lines, grouped by locality. A diff over 50,000 characters or 20 files is not inlined. The prompt then carries a short preview per file and tells each reviewer to read its own diff.
 

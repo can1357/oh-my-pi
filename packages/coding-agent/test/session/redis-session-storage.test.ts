@@ -147,4 +147,22 @@ describe("RedisSessionStorage", () => {
 
 		await expect(storage.unlink("/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
 	});
+
+	// Each Redis glob construct in a prefix, with the SCAN MATCH pattern Redis parses as that prefix literally.
+	// Outside a character class, the closing bracket may be literal or redundantly escaped.
+	for (const [prefix, match] of [
+		["project*:", ["project\\*:file:*"]],
+		["project?:", ["project\\?:file:*"]],
+		["project[qa]:", ["project\\[qa]:file:*", "project\\[qa\\]:file:*"]],
+		["project\\:", ["project\\\\:file:*"]],
+	] as ReadonlyArray<readonly [string, readonly string[]]>) {
+		it(`refresh sends SCAN MATCH for literal prefix ${prefix}`, async () => {
+			const prefixed = await RedisSessionStorage.create({ client: redis, prefix });
+			redis.calls.length = 0;
+			await prefixed.refresh();
+			const scans = redis.calls.filter(call => call.method === "scan");
+			expect(scans).toHaveLength(1);
+			expect(match).toContain(String(scans[0].args[scans[0].args.indexOf("MATCH") + 1]));
+		});
+	}
 });

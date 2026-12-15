@@ -81,7 +81,7 @@ function makeCompleteStub(text: string) {
 
 let artifacts: TempDir;
 beforeEach(() => {
-	artifacts = TempDir.createSync("@vision-fallback-");
+	artifacts = TempDir.createSync("vision-fallback-");
 });
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -251,8 +251,10 @@ describe("ImageDescriptions", () => {
 	});
 	const shown = (context: Context) => JSON.stringify(context.messages);
 	/** A transform over a fresh deps factory. */
-	const transformer = (available: () => Model<Api>[], complete: typeof completeSimple) =>
-		new ImageDescriptions(() => makeDeps(available(), complete)).transform;
+	const transformer = (available: () => Model<Api>[], complete: typeof completeSimple, epoch?: () => number) =>
+		describer(available, complete, epoch).transform;
+	const describer = (available: () => Model<Api>[], complete: typeof completeSimple, epoch?: () => number) =>
+		new ImageDescriptions(() => ({ ...makeDeps(available(), complete), sentFormEpoch: epoch }));
 
 	it("falls back for a wire-stripped model that declares image input, not for an opted-out one", async () => {
 		const stub = makeCompleteStub("should not be used");
@@ -297,7 +299,7 @@ describe("ImageDescriptions", () => {
 		expect(stub.calls).toHaveLength(0);
 	});
 
-	it("asks again after a failed description, once the retry delay has passed", async () => {
+	it("asks again after a failed description, and hands the late one over as a notice, not a rewrite", async () => {
 		let fail = true;
 		const stub = makeCompleteStub("A red pixel.");
 		const flaky = (async (...args: CompleteArgs) => {
@@ -306,30 +308,127 @@ describe("ImageDescriptions", () => {
 		}) as typeof completeSimple;
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
-		const transform = transformer(() => [textModel, visionModel], flaky);
+		let epoch = 0;
+		const descriptions = describer(
+			() => [textModel, visionModel],
+			flaky,
+			() => epoch,
+		);
+		const { transform } = descriptions;
 
 		const failed = await transform(imageContext(), textModel);
 		fail = false;
 		const meanwhile = await transform(imageContext(), textModel);
+		// Another failure note is not news.
+		expect(descriptions.takeLateDescriptions(textModel)).toEqual([]);
 		now += 61_000;
+		// The retry succeeds, but the image keeps the form it was sent in: no sent message is rewritten.
 		const retried = await transform(imageContext(), textModel);
+		const late = descriptions.takeLateDescriptions(textModel);
+		epoch++;
+		const folded = await transform(imageContext(), textModel);
 
 		expect(shown(failed)).toContain("Image description unavailable");
 		expect(shown(meanwhile)).toContain("Image description unavailable");
-		expect(shown(retried)).toContain("A red pixel.");
+		expect(shown(retried)).toContain("Image description unavailable");
+		// The model gets the description once, appended after the history.
+		expect(late).toHaveLength(1);
+		expect(late[0]).toContain("A red pixel.");
+		expect(descriptions.takeLateDescriptions(textModel)).toEqual([]);
+		expect(shown(folded)).toContain("A red pixel.");
 		expect(stub.calls).toHaveLength(2);
+	});
+
+	it("freezes each model's form apart, so a round trip back keeps what the first model was sent", async () => {
+		let fail = true;
+		const stub = makeCompleteStub("A red pixel.");
+		const flaky = (async (...args: CompleteArgs) => {
+			const message = await stub.fn(...args);
+			return fail ? { ...message, stopReason: "error" as const } : message;
+		}) as typeof completeSimple;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const otherTextModel: Model<"openai-responses"> = { ...textModel, id: "gpt-4.1-nano" };
+		// Each model's own epoch; neither moves across the switches.
+		const descriptions = describer(
+			() => [textModel, otherTextModel, visionModel],
+			flaky,
+			() => 0,
+		);
+		const { transform } = descriptions;
+
+		const first = await transform(imageContext(), textModel);
+		fail = false;
+		now += 61_000;
+		const other = await transform(imageContext(), otherTextModel);
+		const back = await transform(imageContext(), textModel);
+
+		expect(shown(first)).toContain("Image description unavailable");
+		// The other model was never sent the image: it gets the newest form.
+		expect(shown(other)).toContain("A red pixel.");
+		// Back on the first model, the image keeps the form its cache holds; the description is a notice.
+		expect(shown(back)).toContain("Image description unavailable");
+		expect(descriptions.takeLateDescriptions(textModel)).toHaveLength(1);
+		expect(descriptions.takeLateDescriptions(otherTextModel)).toEqual([]);
+	});
+
+	it("never announces a late description of an image only a side request sent to the main conversation", async () => {
+		let fail = true;
+		const stub = makeCompleteStub("A red pixel.");
+		const flaky = (async (...args: CompleteArgs) => {
+			const message = await stub.fn(...args);
+			return fail ? { ...message, stopReason: "error" as const } : message;
+		}) as typeof completeSimple;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const descriptions = describer(
+			() => [textModel, visionModel],
+			flaky,
+			() => 0,
+		);
+		const { transform } = descriptions;
+
+		const failed = await descriptions.sideRequest(() => transform(imageContext(), textModel));
+		fail = false;
+		now += 61_000;
+		// A side follow-up's retry describes the image; the main conversation never sent it.
+		await descriptions.sideRequest(() => transform(imageContext(), textModel));
+		await transform({ systemPrompt: [], messages: [{ role: "user", content: "hi", timestamp: 0 }] }, textModel);
+		const mainLate = descriptions.takeLateDescriptions(textModel);
+		// Once the main conversation sends the image (in the form already sent), it is owed the description.
+		const mainSent = await transform(imageContext(), textModel);
+		const late = descriptions.takeLateDescriptions(textModel);
+
+		expect(shown(failed)).toContain("Image description unavailable");
+		expect(mainLate).toEqual([]);
+		expect(shown(mainSent)).toContain("Image description unavailable");
+		expect(late).toHaveLength(1);
+		expect(late[0]).toContain("A red pixel.");
 	});
 
 	it("describes an image once a vision model becomes available, not before", async () => {
 		const stub = makeCompleteStub("A red pixel.");
 		let available: Model<Api>[] = [textModel];
-		const transform = transformer(() => available, stub.fn);
+		let epoch = 0;
+		const descriptions = describer(
+			() => available,
+			stub.fn,
+			() => epoch,
+		);
+		const { transform } = descriptions;
 
 		const unavailable = await transform(imageContext(), textModel);
 		await transform(imageContext(), textModel);
 		available = [textModel, visionModel];
+		// Described now: the sent message keeps its note, and the description arrives as a notice.
+		const held = await transform(imageContext(), textModel);
+		const late = descriptions.takeLateDescriptions(textModel);
+		epoch++;
 		const described = await transform(imageContext(), textModel);
 
+		expect(shown(held)).toContain("No vision-capable model");
+		expect(late).toHaveLength(1);
+		expect(late[0]).toContain("A red pixel.");
 		expect(shown(unavailable)).toContain("No vision-capable model");
 		expect(shown(described)).toContain("A red pixel.");
 		expect(stub.calls).toHaveLength(1);
@@ -362,8 +461,17 @@ describe("ImageDescriptions", () => {
 	it("describes the newest images first, so a history backlog cannot delay the current prompt's", async () => {
 		const stub = makeCompleteStub("A pixel.");
 		const current = image(Buffer.from("current prompt").toString("base64"));
+		// Requests hold until four are in flight, so the first four asked are the four started first,
+		// however long saving each image to disk takes.
+		let inFlight = 0;
+		const full = Promise.withResolvers<void>();
+		const gated = (async (...args: CompleteArgs) => {
+			if (++inFlight === 4) full.resolve();
+			await full.promise;
+			return stub.fn(...args);
+		}) as typeof completeSimple;
 
-		await transformer(() => [textModel, visionModel], stub.fn)(
+		await transformer(() => [textModel, visionModel], gated)(
 			{
 				systemPrompt: [],
 				messages: [
@@ -386,6 +494,8 @@ describe("ImageDescriptions", () => {
 		let requests = 0;
 		const hang = (async (_model, _context, options) => {
 			requests++;
+			// Saving the image can outlast the 30 ms timeout; a real request rejects on an already-aborted signal.
+			if (options?.signal?.aborted) throw options.signal.reason;
 			const { promise, reject } = Promise.withResolvers<never>();
 			options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
 			return promise;

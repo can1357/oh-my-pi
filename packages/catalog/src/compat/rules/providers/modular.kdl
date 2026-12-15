@@ -19,10 +19,10 @@ provider "modular" {
 		thinking-requires-effort #true
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
 	}
-	// MiniMax M3 and Gemma 4 31B switch reasoning with `reasoning.enabled` and
-	// ignore any effort, so the ladder is one on-rung beside off: off sends
+	// Gemma 4 31B switches reasoning with `reasoning.enabled` and ignores any
+	// effort, so the ladder is one on-rung beside off: off sends
 	// `enabled: false`, and on replaces the effort with `enabled: true`.
-	models "minimax/minimax-m3" "google/gemma-4-31b-it" {
+	models "google/gemma-4-31b-it" {
 		thinking-efforts "high"
 		when-thinking {
 			extra-body {

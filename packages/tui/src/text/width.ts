@@ -8,7 +8,9 @@
  * OSC 66 text-sizing span is its declared width times its scale, and Hangul
  * Compatibility Jamo follow the runtime profile (`setJamoWidth`). Slicing,
  * truncation and wrapping run on the native width engine; `visibleWidth`
- * measures in JS and stays in exact parity with it.
+ * counts one-cell text (printable ASCII, Latin-1, Greek, punctuation, arrows,
+ * math operators, box drawing) between escapes in JS and defers everything
+ * else to the native engine, so the two always agree.
  */
 import {
 	Ellipsis,
@@ -20,7 +22,8 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, forEachEscape, SgrState, stripEscapes, tokens } from "./ansi";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
+import { SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -36,20 +39,12 @@ const RESET = "\x1b[0m";
  */
 export type JamoWidth = "platform" | "unicode" | 1 | 2;
 
-const JAMO = /[\u3131-\u318e]/;
-const JAMO_FILLER = 0x3164;
-
 let jamoProfile: JamoWidth = "platform";
 let widthConfig = 0;
-/** Cells of a visible jamo and of the filler under the current profile (read from the native engine). */
-let jamoCells = 0;
-let fillerCells = 0;
 
 function syncJamo(): void {
 	// Wire encoding: 0 = platform default, 1 = narrow, 2 = wide, 3 = unicode.
 	setHangulCompatJamoWidthOverride(jamoProfile === "unicode" ? 3 : jamoProfile === "platform" ? 0 : jamoProfile);
-	jamoCells = nativeVisibleWidth("\u3141", TAB_WIDTH);
-	fillerCells = nativeVisibleWidth("\u3164", TAB_WIDTH);
 }
 syncJamo();
 
@@ -77,8 +72,16 @@ export function widthEpoch(): number {
 
 // ─── Measuring ──────────────────────────────────────────────────────────────
 
-const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+/**
+ * Text of single-unit characters the native engine draws one cell wide and never joins into a
+ * larger grapheme: printable ASCII, Latin-1 (no soft hyphen), Greek capitals and small letters,
+ * general punctuation, arrows, math operators, box drawing, block elements, geometric shapes
+ * (the two wide squares excluded) and angle brackets. Framed rows are mostly these.
+ */
+const NARROW_TEXT =
+	/^[\x20-\x7e\u00a0-\u00ac\u00ae-\u00ff\u0391-\u03c9\u2010-\u2027\u2030-\u205e\u2190-\u22ff\u2500-\u25fc\u25ff\u27e8-\u27eb]*$/;
 const OSC66 = "\x1b]66;";
+const OSC8 = "\x1b]8;";
 
 /** Cells of an OSC 66 span: its `w=` (else its payload's width) times its `s=` scale. */
 function sizedWidth(span: string): number {
@@ -97,58 +100,35 @@ function sizedWidth(span: string): number {
 
 /** Cells `text` occupies on a terminal row. */
 export function visibleWidth(text: string): number {
-	if (PRINTABLE_ASCII.test(text)) return text.length;
-	// Most styled rows are printable ASCII between complete escape sequences (prose, code): one
-	// cell per character. Anything else (wide or combining text, tabs, controls, OSC 66 spans,
-	// incomplete escapes) is measured in full.
+	return narrowWidth(text) ?? nativeVisibleWidth(text, TAB_WIDTH);
+}
+
+/**
+ * Cells of `text` when it is narrow text between complete escape sequences, the common case
+ * (prose, code, frames): one cell per character. Anything else (wide or combining text, tabs,
+ * controls, OSC 66 spans, incomplete escapes) is undefined: the native engine measures it, so
+ * measuring agrees with slicing and truncation (`Bun.stringWidth` sums the code points of Indic
+ * conjuncts and other clusters the native engine draws narrower).
+ */
+function narrowWidth(text: string): number | undefined {
+	if (NARROW_TEXT.test(text)) return text.length;
 	let width = 0;
 	let start = 0;
 	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
 		const length = text.startsWith(OSC66, i) ? 0 : escapeLength(text, i);
-		if (length === 0) return measureWidth(text);
+		if (length === 0) return undefined;
 		if (i > start) {
 			const run = text.slice(start, i);
-			if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+			if (!NARROW_TEXT.test(run)) return undefined;
 			width += run.length;
 		}
 		i += length;
 		start = i;
 	}
-	if (start === 0) return measureWidth(text);
+	if (start === 0) return undefined;
 	const run = text.slice(start);
-	if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+	if (!NARROW_TEXT.test(run)) return undefined;
 	return width + run.length;
-}
-
-function measureWidth(text: string): number {
-	let measured = text;
-	let sized = 0;
-	if (text.includes("\x1b")) {
-		// `Bun.stringWidth` misreads string escapes (APC/DCS payloads count as
-		// text, OSC 66 payloads vanish): drop every complete escape and add
-		// OSC 66 spans back by their metadata.
-		measured = "";
-		let start = 0;
-		forEachEscape(text, (at, length) => {
-			if (at > start) measured += text.slice(start, at);
-			if (text.startsWith(OSC66, at)) sized += sizedWidth(text.slice(at, at + length));
-			start = at + length;
-		});
-		if (start < text.length) measured += text.slice(start);
-	}
-	let width = Bun.stringWidth(measured, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }) + sized;
-	if (measured.includes("\t")) {
-		for (let i = measured.indexOf("\t"); i !== -1; i = measured.indexOf("\t", i + 1)) width += TAB_WIDTH;
-	}
-	if (JAMO.test(measured)) {
-		// `Bun.stringWidth` draws every compatibility jamo (the filler included) wide.
-		for (let i = 0; i < measured.length; i++) {
-			const code = measured.charCodeAt(i);
-			if (code < 0x3131 || code > 0x318e) continue;
-			width += (code === JAMO_FILLER ? fillerCells : jamoCells) - 2;
-		}
-	}
-	return width;
 }
 
 /** One grapheme, or one escape sequence, of styled text. */
@@ -168,7 +148,7 @@ export function pieces(text: string): Piece[] {
 			out.push({ text: token.text, width: sized ? sizedWidth(token.text) : 0, escape: !sized });
 			continue;
 		}
-		if (PRINTABLE_ASCII.test(token.text)) {
+		if (NARROW_TEXT.test(token.text)) {
 			for (let i = 0; i < token.text.length; i++) out.push({ text: token.text[i]!, width: 1, escape: false });
 			continue;
 		}
@@ -239,6 +219,9 @@ export function truncate(text: string, width: number, ellipsis = "…", pad = fa
 	const cells = Math.max(0, Math.trunc(width));
 	// No UTF-16 unit is wider than 3 cells; OSC 66 spans are sized by metadata.
 	if (!pad && text.length * 3 <= cells && !text.includes(OSC66)) return text;
+	// Text that fits comes back whole (padded when asked), as the native engine returns it.
+	const narrow = narrowWidth(text);
+	if (narrow !== undefined && narrow <= cells) return pad ? `${text}${spaces(cells - narrow)}` : text;
 	const kind = nativeEllipsis(ellipsis);
 	if (kind !== undefined) return keepBackground(text, truncateToWidth(text, cells, kind, pad, TAB_WIDTH), ellipsis);
 	// A custom ellipsis: cut without one, then append it.
@@ -320,6 +303,11 @@ export function replaceTabs(text: string): string {
  */
 export function wrap(text: string, width: number): string[] {
 	if (width <= 0) return [];
+	// One line that fits comes back whole (the engine closes only an open hyperlink, and only OSC 8 opens one).
+	if (!text.includes("\n") && !text.includes(OSC8)) {
+		const narrow = narrowWidth(text);
+		if (narrow !== undefined && narrow <= width) return [text];
+	}
 	return wrapTextWithAnsi(text, width, TAB_WIDTH);
 }
 
@@ -345,51 +333,4 @@ export function wrapChars(text: string, width: number): string[] {
 		}
 	}
 	return rows;
-}
-
-/** Leading spaces and tabs of styled text, in cells. */
-function indentWidth(text: string): number {
-	const plain = stripEscapes(text);
-	let cells = 0;
-	for (const char of plain) {
-		if (char === " ") cells++;
-		else if (char === "\t") cells += TAB_WIDTH;
-		else break;
-	}
-	return cells;
-}
-
-/**
- * Wrap with a hanging indent: continuation rows line up under the first row's
- * text after its first `hang` cells (default: the line's own leading
- * whitespace). A hang wider than half the row falls back to `wrap`.
- */
-export function wrapHanging(text: string, width: number, hang?: number): string[] {
-	if (width <= 0) return [];
-	const rows: string[] = [];
-	for (const line of text.split("\n")) {
-		const indent = hang ?? indentWidth(line);
-		const lineWidth = indent > 0 ? visibleWidth(line) : 0;
-		if (indent <= 0 || indent * 2 > width || lineWidth <= width) {
-			rows.push(...wrap(line, width));
-			continue;
-		}
-		const prefix = sliceCells(line, 0, indent, false);
-		const body = sliceCells(line, prefix.width, lineWidth - prefix.width, false).text;
-		rows.push(...wrapBeside(prefix.text, body, width));
-	}
-	return rows;
-}
-
-/**
- * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
- * others with `continuation` (default: blank cells as wide as `prefix`).
- * Content gets the width the prefix leaves (at least one cell).
- */
-export function wrapBeside(prefix: string, content: string, width: number, continuation?: string): string[] {
-	const prefixWidth = visibleWidth(prefix);
-	const next = continuation ?? spaces(prefixWidth);
-	const rows = wrap(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
-	if (rows.length === 0) return [prefix];
-	return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
 }

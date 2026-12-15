@@ -30,7 +30,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	const writeConfig = (content: string) => Bun.write(path.join(agentDir, "config.yml"), content);
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@pi-ai-auth-broker-config-");
+		temp = await TempDir.create("pi-ai-auth-broker-config-");
 		agentDir = temp.path();
 		savedEnv = Object.fromEntries(BROKER_ENV_KEYS.map(key => [key, Bun.env[key]]));
 		for (const key of BROKER_ENV_KEYS) delete Bun.env[key];

@@ -9,13 +9,16 @@ import { type Accessor, createRoot, type JSXNode, structuralEffect, type UiNode,
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
-/** Options of {@link Overlays.open}. */
+/** Options of {@link Overlays.show}. */
 export interface OverlayOptions {
 	/**
 	 * Take keyboard focus: the overlay (default), a node inside it, or none (toasts).
-	 * A selector follows replacements of its focused target without taking focus from another view.
+	 * A selector keeps focus on its pick ({@link followFocus}): a rebuild that replaces the pick, or takes it out
+	 * of the tree, hands focus to the new pick; focus that moved elsewhere stays there.
 	 */
 	readonly focus?: boolean | ((root: UiNode) => UiNode);
+	/** Defer terminal focus requests from views this fullscreen overlay hides until it closes. */
+	readonly blockUnderlyingFocus?: boolean;
 	/**
 	 * Mouse reporting while this screen is on top; omitted overlays inherit the underlying setting.
 	 * Read-only text screens that take no pointer input pass `off`: the terminal then selects
@@ -45,6 +48,8 @@ export interface FocusHost {
 
 interface OverlayEntry extends ViewEntry {
 	readonly mouse: MouseTracking | undefined;
+	readonly blockUnderlyingFocus: boolean;
+	previous: UiNode | null;
 	readonly handle: OverlayHandle;
 }
 
@@ -67,10 +72,23 @@ export class Overlays {
 		this.#focus = focus;
 	}
 
+	/** Move focus, or remember the request under the first overlay covering the target. */
+	focusTerminal(node: UiNode | null): void {
+		const entries = this.#list.peek();
+		const first = entries.findIndex(entry => entry.blockUnderlyingFocus);
+		let cover: OverlayEntry | undefined;
+		for (let i = entries.length - 1; first >= 0 && i >= first; i--) {
+			const entry = entries[i]!;
+			if (node && (node === entry.node || within(node, entry.node))) break;
+			if (entry.blockUnderlyingFocus) cover = entry;
+		}
+		if (cover) cover.previous = node;
+		else this.#focus.focus(node);
+	}
+
 	/** Mount an overlay on top; `factory` must build exactly one node. */
 	show(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		const view = mountNode(factory, "An overlay");
-		const previous = this.#focus.focused();
 		let closed = false;
 		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
@@ -84,27 +102,30 @@ export class Overlays {
 				const holder = this.#focus.focused();
 				const held = holder !== null && (holder === view.node || within(holder, view.node));
 				stopFocus?.();
+				const previous = entry.previous;
+				// A layer that outlives this one inherits its return target, not its disposed focus node.
+				for (const other of this.#list.peek()) {
+					const target = other.previous;
+					if (other !== entry && target && (target === view.node || within(target, view.node))) {
+						other.previous = previous;
+					}
+				}
 				this.#list.remove(entry);
 				if (held) this.#focus.focus(previous && !previous.disposed ? previous : this.#focus.fallback());
 				options?.onClose?.();
 			},
 		};
-		const entry: OverlayEntry = { ...view, handle, mouse: options?.mouse };
+		const entry: OverlayEntry = {
+			...view,
+			handle,
+			mouse: options?.mouse,
+			blockUnderlyingFocus: options?.blockUnderlyingFocus ?? false,
+			previous: this.#focus.focused(),
+		};
 		this.#list.push(entry);
 		const focus = options?.focus ?? true;
 		if (focus === true) this.#focus.focus(view.node);
-		else if (focus) {
-			stopFocus = createRoot(dispose => {
-				let target: UiNode | undefined;
-				structuralEffect(() => {
-					const next = focus(view.node);
-					const holder = untrack(this.#focus.focused);
-					if (!target || (target.disposed && holder === target)) this.#focus.focus(next);
-					target = next;
-				});
-				return dispose;
-			});
-		}
+		else if (focus) stopFocus = followFocus(view.node, focus, this.#focus);
 		return handle;
 	}
 
@@ -125,6 +146,28 @@ export class Overlays {
 	closeAll(): void {
 		for (const entry of this.#list.peek().toReversed()) entry.handle.close();
 	}
+}
+
+/**
+ * Focus what `select` picks under `root`, then keep following it: the selector re-runs whenever the nodes it read
+ * change, and a new pick takes focus while the previous pick still holds it. A pick that was replaced, or only taken
+ * out of the tree, would otherwise keep focus on a node no key reaches; focus another view or node took is left
+ * alone. Returns the stop.
+ */
+export function followFocus(
+	root: UiNode,
+	select: (root: UiNode) => UiNode,
+	host: Pick<FocusHost, "focused" | "focus">,
+): () => void {
+	return createRoot(dispose => {
+		let target: UiNode | undefined;
+		structuralEffect(() => {
+			const next = select(root);
+			if (next !== target && (!target || untrack(host.focused) === target)) host.focus(next);
+			target = next;
+		});
+		return dispose;
+	});
 }
 
 /** Whether `node` is a descendant of `root` (a node inside an overlay's tree). */

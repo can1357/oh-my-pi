@@ -16,6 +16,11 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
 
+/** Host side of the helpers' text writes, without a session to journal them. */
+async function writeText(file: string, text: string): Promise<void> {
+	await Bun.write(file, text);
+}
+
 /**
  * Runs the shipped JS prelude against a stubbed host bridge and returns an evaluator for prelude code
  * plus the bridge calls it made. Unknown bridge names fail loudly.
@@ -143,13 +148,14 @@ describe("eval js read() URI delegation", () => {
 		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
 			"\n",
 		);
-		using tmp = TempDir.createSync("@eval-prelude-spill-");
+		using tmp = TempDir.createSync("eval-prelude-spill-");
 		await Bun.write(tmp.join("7.log"), largeSpill);
 		const { sandbox, calls, run } = prelude({});
 		sandbox.__omp_helpers__ = createHelpers({
 			cwd: () => process.cwd(),
 			env: new Map(),
 			localRoots: () => ({ local: tmp.path() }),
+			writeText,
 			emitStatus: () => {},
 		});
 
@@ -204,13 +210,14 @@ describe("eval js output() options (issue #17455)", () => {
 			cwd: () => tmp.path(),
 			env: new Map(),
 			localRoots: () => ({}),
+			writeText,
 			emitStatus: () => {},
 		});
 		return (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
 	}
 
 	it("selects windows, queries JSON, and formats output", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-");
+		using tmp = TempDir.createSync("eval-prelude-output-");
 		const out = await outputPrelude(tmp);
 
 		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
@@ -241,7 +248,7 @@ describe("eval js output() options (issue #17455)", () => {
 	});
 
 	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-superseded-");
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
 		const out = await outputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {

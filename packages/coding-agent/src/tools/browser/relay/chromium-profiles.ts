@@ -5,15 +5,33 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { chromiumExit, chromiumProcesses } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { RelayBrowserId, RelayBrowserPreference } from "../settings";
 
 /** A supported Chromium browser; directories are `/`-separated and relative to each platform's base. */
 interface BrowserDefinition {
+	/** The `browser.relayBrowser` value that selects it. */
+	id: RelayBrowserId;
 	name: string;
 	darwin: string;
+	/** Linux user data directory under `$XDG_CONFIG_HOME`, and the launcher on `PATH` unless {@link linuxCommands} names it. */
 	linux: string;
-	/** Windows install directory under Program Files; its user data is `<win>/User Data` under `%LOCALAPPDATA%`. */
+	/** Linux launchers on `PATH`, tried in order, when packages name them apart from {@link linux}. */
+	linuxCommands?: readonly string[];
+	/**
+	 * Windows install directory under Program Files, or `%LOCALAPPDATA%` for per-user installs; its user data is
+	 * `<win>/User Data` under `%LOCALAPPDATA%`.
+	 */
 	win: string;
+	/** Windows executable name in `<win>/Application`. */
+	winExe: string;
+	/**
+	 * Linux binary name, the image the browser's own processes run. The command in {@link linux} is
+	 * usually a launcher: `/usr/bin/google-chrome-stable` is a symlink to a wrapper script beside
+	 * `/opt/google/chrome/chrome`.
+	 */
+	linuxExe: string;
 	/** macOS bundle name and id. */
 	app: string;
 	bundleId: string;
@@ -21,12 +39,21 @@ interface BrowserDefinition {
 	keychain: string;
 }
 
-function googleChrome(channel: string, linux: string, bundle: string, winDir = `Chrome${channel}`): BrowserDefinition {
+function googleChrome(
+	id: RelayBrowserId,
+	channel: string,
+	linux: string,
+	bundle: string,
+	winDir = `Chrome${channel}`,
+): BrowserDefinition {
 	return {
+		id,
 		name: `Google Chrome${channel}`,
 		darwin: `Google/Chrome${channel}`,
 		linux,
 		win: `Google/${winDir}`,
+		winExe: "chrome.exe",
+		linuxExe: "chrome",
 		app: `Google Chrome${channel}.app`,
 		bundleId: `com.google.Chrome${bundle}`,
 		keychain: "Chrome Safe Storage",
@@ -34,27 +61,49 @@ function googleChrome(channel: string, linux: string, bundle: string, winDir = `
 }
 
 const BROWSERS: readonly BrowserDefinition[] = [
-	googleChrome("", "google-chrome", ""),
-	googleChrome(" Beta", "google-chrome-beta", ".beta"),
-	googleChrome(" Dev", "google-chrome-unstable", ".dev"),
-	googleChrome(" Canary", "google-chrome-canary", ".canary", "Chrome SxS"),
+	googleChrome("chrome", "", "google-chrome", ""),
+	googleChrome("chrome-beta", " Beta", "google-chrome-beta", ".beta"),
+	googleChrome("chrome-dev", " Dev", "google-chrome-unstable", ".dev"),
+	googleChrome("chrome-canary", " Canary", "google-chrome-canary", ".canary", "Chrome SxS"),
 	{
+		id: "chromium",
 		name: "Chromium",
 		darwin: "Chromium",
 		linux: "chromium",
 		win: "Chromium",
+		winExe: "chrome.exe",
+		linuxExe: "chromium",
 		app: "Chromium.app",
 		bundleId: "org.chromium.Chromium",
 		keychain: "Chromium Safe Storage",
 	},
 	{
+		id: "brave",
 		name: "Brave",
 		darwin: "BraveSoftware/Brave-Browser",
 		linux: "BraveSoftware/Brave-Browser",
+		// Brave's deb and rpm packages install `brave-browser`; Arch and others, `brave`.
+		linuxCommands: ["brave-browser", "brave"],
 		win: "BraveSoftware/Brave-Browser",
+		winExe: "brave.exe",
+		linuxExe: "brave",
 		app: "Brave Browser.app",
 		bundleId: "com.brave.Browser",
 		keychain: "Brave Safe Storage",
+	},
+	{
+		id: "helium",
+		name: "Helium",
+		darwin: "net.imput.helium",
+		linux: "net.imput.helium",
+		// Helium's own packages install `helium`; the AUR package, `helium-browser`.
+		linuxCommands: ["helium", "helium-browser"],
+		win: "imput/Helium",
+		winExe: "chrome.exe",
+		linuxExe: "helium",
+		app: "Helium.app",
+		bundleId: "net.imput.helium",
+		keychain: "Helium Storage Key",
 	},
 ];
 
@@ -114,47 +163,83 @@ export interface ChromiumProfileInstall {
 const UNPACKED_LOCATION = 4;
 
 /**
- * Every profile of every installed supported browser, with whether it loads the unpacked extension `extensionId`.
- * Reads `Local State` and each profile's `Preferences` and `Secure Preferences`, which Chrome rewrites a few seconds
- * after a change; unreadable files count as absent.
+ * Every profile of every installed supported browser (only `preference`'s when it names one), with whether it loads
+ * the unpacked extension `extensionId`. Reads `Local State` and each profile's `Preferences` and `Secure Preferences`,
+ * which Chrome rewrites a few seconds after a change; unreadable files count as absent.
  */
 export async function findUnpackedInstalls(
 	extensionId: string,
 	options: ChromiumLocations = {},
+	preference: RelayBrowserPreference = "auto",
 ): Promise<ChromiumProfileInstall[]> {
+	const found: ChromiumProfileInstall[] = [];
+	for (const { definition, dir } of userDataDirs(options)) {
+		if (preference !== "auto" && definition.id !== preference) continue;
+		const browser = definition.name;
+		const profiles = jsonAt(await readJson(path.join(dir, "Local State")), "profile", "info_cache");
+		if (!isRecord(profiles)) continue;
+		for (const profileDir in profiles) {
+			const name = jsonAt(profiles, profileDir, "name");
+			found.push(
+				await readProfileInstall(
+					extensionId,
+					path.join(dir, profileDir),
+					browser,
+					typeof name === "string" ? name : profileDir,
+				),
+			);
+		}
+	}
+	return found;
+}
+
+/** Read the selected profile's extension status even if Chrome has not yet listed it in Local State. */
+export async function readUnpackedInstall(
+	extensionId: string,
+	browser: ChromiumBrowser,
+	profileDir: string,
+): Promise<ChromiumProfileInstall> {
+	const name = path.basename(profileDir);
+	const state = await readJson(path.join(browser.dir, "Local State"));
+	const displayName = jsonAt(state, "profile", "info_cache", name, "name");
+	return readProfileInstall(
+		extensionId,
+		profileDir,
+		browser.name,
+		typeof displayName === "string" ? displayName : name,
+	);
+}
+
+async function readProfileInstall(
+	extensionId: string,
+	profileDir: string,
+	browser: string,
+	profile: string,
+): Promise<ChromiumProfileInstall> {
+	const prefs = await readJson(path.join(profileDir, "Preferences"));
+	const secure = await readJson(path.join(profileDir, "Secure Preferences"));
 	const settingsOf = (file: unknown) => {
 		const value = jsonAt(file, "extensions", "settings", extensionId);
 		return isRecord(value) ? value : undefined;
 	};
-	const developerModeOf = (file: unknown) => {
-		const value = jsonAt(file, "extensions", "ui", "developer_mode");
-		return typeof value === "boolean" ? value : undefined;
+	const settings = settingsOf(secure) ?? settingsOf(prefs);
+	const loaded = settings?.location === UNPACKED_LOCATION;
+	const reasons = settings?.disable_reasons;
+	const disabled =
+		settings?.state === 0 ||
+		(Array.isArray(reasons) ? reasons.length > 0 : typeof reasons === "number" && reasons !== 0);
+	const secureDeveloperMode = jsonAt(secure, "extensions", "ui", "developer_mode");
+	return {
+		browser,
+		profile,
+		loaded,
+		enabled: loaded && !disabled,
+		// A protected pref: Secure Preferences holds it where Chrome tracks prefs (macOS, Windows).
+		developerMode:
+			typeof secureDeveloperMode === "boolean"
+				? secureDeveloperMode
+				: jsonAt(prefs, "extensions", "ui", "developer_mode") === true,
 	};
-	const found: ChromiumProfileInstall[] = [];
-	for (const { browser, dir } of chromiumUserDataDirs(options)) {
-		const profiles = jsonAt(await readJson(path.join(dir, "Local State")), "profile", "info_cache");
-		if (!isRecord(profiles)) continue;
-		for (const profileDir in profiles) {
-			const info = profiles[profileDir];
-			const prefs = await readJson(path.join(dir, profileDir, "Preferences"));
-			const secure = await readJson(path.join(dir, profileDir, "Secure Preferences"));
-			const settings = settingsOf(secure) ?? settingsOf(prefs);
-			const loaded = settings?.location === UNPACKED_LOCATION;
-			const reasons = settings?.disable_reasons;
-			const disabled =
-				settings?.state === 0 ||
-				(Array.isArray(reasons) ? reasons.length > 0 : typeof reasons === "number" && reasons !== 0);
-			found.push({
-				browser,
-				profile: isRecord(info) && typeof info.name === "string" ? info.name : profileDir,
-				loaded,
-				enabled: loaded && !disabled,
-				// A protected pref: Secure Preferences holds it where Chrome tracks prefs (macOS, Windows).
-				developerMode: developerModeOf(secure) ?? developerModeOf(prefs) ?? false,
-			});
-		}
-	}
-	return found;
 }
 
 /** The value at `keys` inside nested JSON objects, or undefined where the path breaks. */
@@ -180,11 +265,15 @@ function listDir(dir: string): Promise<string[]> {
 
 /** An installed Chromium browser with the paths needed to stop, restart and seed-extract it. */
 export interface ChromiumBrowser {
+	/** The `browser.relayBrowser` value that selects it. */
+	id: RelayBrowserId;
 	name: string;
 	/** Profile root holding `Local State`. */
 	dir: string;
-	/** Browser executable, the anchor for both process matching and resource packs. */
+	/** Browser executable or launcher; the anchor for spawning it and for its resource packs. */
 	executable: string;
+	/** The browser's own Linux binary name; see {@link BrowserDefinition.linuxExe}. */
+	linuxExe: string;
 	app?: string;
 	bundleId?: string;
 	/** macOS OSCrypt keychain entry. */
@@ -193,18 +282,33 @@ export interface ChromiumBrowser {
 	resourceDirs: string[];
 }
 
-/** Resolves the browser executable on this platform, or undefined when it is not installed. */
-async function browserExecutable(browser: BrowserDefinition, platform: NodeJS.Platform): Promise<string | undefined> {
-	if (platform === "linux") return Bun.which(browser.linux) ?? undefined;
+/**
+ * Resolves the browser executable on this platform, or undefined when it is not installed; `userDataDir` locates
+ * per-user Windows installs.
+ */
+async function browserExecutable(
+	browser: BrowserDefinition,
+	platform: NodeJS.Platform,
+	userDataDir: string,
+): Promise<string | undefined> {
+	if (platform === "linux") {
+		for (const command of browser.linuxCommands ?? [browser.linux]) {
+			const executable = Bun.which(command);
+			if (executable) return executable;
+		}
+		return undefined;
+	}
 	let candidates: string[] = [];
 	if (platform === "darwin") {
 		const relative = path.join(browser.app, "Contents", "MacOS", browser.app.replace(/\.app$/, ""));
 		candidates = [path.join(os.homedir(), "Applications", relative), path.join("/Applications", relative)];
 	} else if (platform === "win32") {
-		const relative = path.join(...browser.win.split("/"), "Application", "chrome.exe");
+		const relative = path.join(...browser.win.split("/"), "Application", browser.winExe);
 		candidates = [
 			path.join(process.env.ProgramFiles ?? "C:\\Program Files", relative),
 			path.join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", relative),
+			// Per-user installs (Canary always, Chrome without admin rights) sit beside the user data.
+			path.join(path.dirname(userDataDir), "Application", browser.winExe),
 		];
 	}
 	for (const candidate of candidates) {
@@ -218,12 +322,14 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 	const platform = options.platform ?? process.platform;
 	const installed: ChromiumBrowser[] = [];
 	for (const { definition, dir } of userDataDirs(options)) {
-		const executable = await browserExecutable(definition, platform);
+		const executable = await browserExecutable(definition, platform, dir);
 		if (!executable || !(await Bun.file(path.join(dir, "Local State")).exists())) continue;
 		installed.push({
+			id: definition.id,
 			name: definition.name,
 			dir,
 			executable,
+			linuxExe: definition.linuxExe,
 			app: definition.app,
 			bundleId: definition.bundleId,
 			keychain: definition.keychain,
@@ -231,6 +337,25 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 		});
 	}
 	return installed;
+}
+
+/**
+ * The browser `omp browser-relay` installs into and restarts: the one `preference` names, or for `auto` Google Chrome
+ * when installed, else the first supported browser. Undefined when that browser is not installed; a named browser
+ * never falls back to another.
+ */
+export async function relayChromiumBrowser(
+	preference: RelayBrowserPreference,
+	options: ChromiumLocations = {},
+): Promise<ChromiumBrowser | undefined> {
+	const browsers = await installedChromiumBrowsers(options);
+	if (preference !== "auto") return browsers.find(browser => browser.id === preference);
+	return browsers.find(browser => browser.id === "chrome") ?? browsers[0];
+}
+
+/** Display name of the browser `id` selects, for reporting that it is not installed. */
+export function relayBrowserName(id: RelayBrowserId): string {
+	return BROWSERS.find(definition => definition.id === id)?.name ?? id;
 }
 
 /** The profile Chrome itself used last, falling back to `Default`. */
@@ -246,55 +371,62 @@ export async function lastUsedProfile(userDataDir: string): Promise<string> {
 	return "Default";
 }
 
-/** Process ids of `browser`, matched on its executable path (or macOS application name). */
-async function browserProcessIds(browser: ChromiumBrowser): Promise<number[]> {
-	const result =
-		process.platform === "win32"
-			? await Bun.$`tasklist /FI ${`IMAGENAME eq ${path.basename(browser.executable)}`} /FO CSV /NH`
-					.quiet()
-					.nothrow()
-			: await Bun.$`ps -Ao pid=,command=`.quiet().nothrow();
-	if (result.exitCode !== 0) return [];
-	const pids: number[] = [];
-	for (const line of result.stdout.toString().split("\n")) {
-		if (!line.includes(browser.executable) && !(browser.app && line.includes(browser.app))) continue;
-		const pid = Number.parseInt(line.trim().split(/\s+/)[0] ?? "", 10);
-		if (Number.isFinite(pid)) pids.push(pid);
-	}
-	return pids;
+/** Whether a running instance of `browser` was launched with command-line switch `flag`. */
+export function browserRunsWith(browser: ChromiumBrowser, flag: string): boolean {
+	return chromiumProcesses(browser.executable, browser.linuxExe).some(({ command }) => command.includes(flag));
+}
+
+/** How {@link stopBrowser} treats a browser that is slow to quit. */
+export interface StopBrowserOptions {
+	/** Grace period for the graceful quit (default 15s). */
+	timeoutMs?: number;
+	/** Kill the browser once the grace period ends (default); `false` throws instead and leaves it running. */
+	force?: boolean;
 }
 
 /**
  * Gracefully stops every instance of `browser`, forcing it after `timeoutMs`. Chrome rewrites preference files from
  * memory, so a profile must not be edited while its browser runs. Returns whether the browser was running.
+ *
+ * @throws When `force` is `false` and the browser is still running after `timeoutMs`, e.g. held by a "Leave site?"
+ * dialog.
  */
-export async function stopBrowser(browser: ChromiumBrowser, timeoutMs = 15_000): Promise<boolean> {
-	if ((await browserProcessIds(browser)).length === 0) return false;
-	if (process.platform === "darwin" && browser.app) {
-		const name = browser.app.replace(/\.app$/, "");
-		await Bun.$`osascript -e ${`tell application "${name}" to quit`}`.quiet().nothrow();
-	} else if (process.platform === "win32") {
-		await Bun.$`taskkill /IM ${path.basename(browser.executable)}`.quiet().nothrow();
-	} else {
-		await Bun.$`pkill -TERM -f ${browser.executable}`.quiet().nothrow();
-	}
+export async function stopBrowser(
+	browser: ChromiumBrowser,
+	{ timeoutMs = 15_000, force = true }: StopBrowserOptions = {},
+): Promise<boolean> {
+	if (chromiumProcesses(browser.executable, browser.linuxExe).length === 0) return false;
+	chromiumExit(browser.executable, browser.linuxExe);
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if ((await browserProcessIds(browser)).length === 0) return true;
+		if (chromiumProcesses(browser.executable, browser.linuxExe).length === 0) return true;
 		await Bun.sleep(150);
 	}
-	await Bun.$`pkill -KILL -f ${browser.executable}`.quiet().nothrow();
+	if (!force) {
+		throw new Error(`${browser.name} did not quit within ${timeoutMs / 1000}s; close any open dialog and retry`);
+	}
+	for (const { pid } of chromiumProcesses(browser.executable, browser.linuxExe)) {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			// Exited since the listing.
+		}
+	}
 	return true;
 }
 
-/** Starts `browser` again after a preference write. */
-export async function startBrowser(browser: ChromiumBrowser): Promise<void> {
+/**
+ * Starts `browser` with command-line `args`; a running instance ignores them (on Windows and Linux it opens a window
+ * instead), so stop it first. Detached, so the browser outlives omp: Windows kills attached children with the parent.
+ */
+export async function startBrowser(browser: ChromiumBrowser, args: readonly string[] = []): Promise<void> {
 	if (process.platform === "darwin") {
-		if (browser.bundleId) await Bun.$`open -b ${browser.bundleId}`.quiet().nothrow();
-		else if (browser.app) await Bun.$`open -a ${path.join("/Applications", browser.app)}`.quiet().nothrow();
+		const extra = args.length > 0 ? ["--args", ...args] : [];
+		if (browser.bundleId) await Bun.$`open -b ${browser.bundleId} ${extra}`.quiet().nothrow();
+		else if (browser.app) await Bun.$`open -a ${path.join("/Applications", browser.app)} ${extra}`.quiet().nothrow();
 		return;
 	}
-	Bun.spawn([browser.executable], { stdio: ["ignore", "ignore", "ignore"] }).unref();
+	Bun.spawn([browser.executable, ...args], { stdio: ["ignore", "ignore", "ignore"], detached: true }).unref();
 }
 
 /** Resource packs that may carry the pref-hash seed; on macOS they sit in the framework's versioned Resources. */

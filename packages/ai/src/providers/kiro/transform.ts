@@ -5,6 +5,7 @@ import * as AIError from "../../error";
 import type { Context, DeveloperMessage, ImageContent, Model, ToolResultMessage, UserMessage } from "../../types";
 import { toolWireSchema } from "../../utils/schema/wire";
 import { normalizeToolCallId, transformMessages } from "../transform-messages";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import continuationPrompt from "./prompts/continuation.md" with { type: "text" };
 import historicalToolDescriptionPrompt from "./prompts/historical-tool-description.md" with { type: "text" };
 import joinedContentPrompt from "./prompts/joined-content.md" with { type: "text" };
@@ -61,7 +62,7 @@ export interface KiroRequest {
 				max_tokens?: number;
 		  }
 		| { thinking: { type: "disabled" } }
-		| { reasoning: { mode: "standard"; effort: string } };
+		| { reasoning: { effort: string } };
 }
 
 const CONTINUATION_PROMPT = prompt.render(continuationPrompt);
@@ -116,12 +117,14 @@ function joinPromptContent(prefix: string, content: string): string {
 function textOf(message: UserMessage | DeveloperMessage | ToolResultMessage): string {
 	if (typeof message.content === "string") return message.content.toWellFormed();
 	let text = "";
-	for (const part of message.content) if (part.type === "text") text += part.text;
+	for (const part of flattenFallbackMediaBlocks(message.content)) if (part.type === "text") text += part.text;
 	return text.toWellFormed();
 }
 
 function imagesOf(message: UserMessage | DeveloperMessage | ToolResultMessage): ImageContent[] {
-	return typeof message.content === "string" ? [] : message.content.filter(part => part.type === "image");
+	return typeof message.content === "string"
+		? []
+		: flattenFallbackMediaBlocks(message.content).filter((part): part is ImageContent => part.type === "image");
 }
 
 function imageBlock(image: ImageContent): KiroImageBlock {
@@ -169,7 +172,7 @@ function requestFields(
 		if (!thinking.suppressWhenOff) return undefined;
 		if (thinking.mode === "anthropic-adaptive") return { thinking: { type: "disabled" } };
 		// Discovery sets `suppressWhenOff` on an effort ladder only when it advertises `none`.
-		if (thinking.mode === "effort") return { reasoning: { mode: "standard", effort: "none" } };
+		if (thinking.mode === "effort") return { reasoning: { effort: "none" } };
 		return undefined;
 	}
 	if (thinking.mode === "anthropic-adaptive") {
@@ -184,7 +187,9 @@ function requestFields(
 		};
 	}
 	if (thinking.mode === "effort") {
-		return { reasoning: { mode: "standard", effort: thinking.effortMap?.[effort] ?? effort } };
+		// Only `effort`: schemas that list `reasoning.mode` default it to `standard`,
+		// and the others forbid extra properties, so sending `mode` 400s there.
+		return { reasoning: { effort: thinking.effortMap?.[effort] ?? effort } };
 	}
 	return undefined;
 }

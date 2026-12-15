@@ -203,11 +203,6 @@ export class AnnotationReviewModel {
 		return viewportSource(frame.rowBySource, top, rows, this.viewportTowardEnd, frame.maxOffset);
 	}
 
-	/** Whether the file rail is shown (diffs, wide enough). */
-	railShown(): boolean {
-		return !this.textSource && canShowRail(this.terminal.size().columns);
-	}
-
 	/** A face drawn `width` wide: without room for the rail, the files cannot have focus. */
 	drawnAt(width: number): void {
 		if ((this.textSource || !canShowRail(width)) && this.focus === "files") this.focus = "diff";

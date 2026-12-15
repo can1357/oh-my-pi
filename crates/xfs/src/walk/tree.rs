@@ -7,15 +7,15 @@
 //! it one event at a time, deciding each entry (and, with
 //! [`Tree::skip_dir`], pruning each directory) before its subtree is read.
 //!
-//! Native walks read ahead while listings are slow (a network filesystem, a
-//! cold cache): the subdirectories the traversal will descend into next (in
-//! its order: the current directory's, then its ancestors' remaining ones)
-//! are opened and listed by the traversal's own blocking-pool workers,
-//! several at a time, so their latencies overlap. Fast listings stay on the
-//! traversal, where a hand-off would cost more than the listing. Reports and
-//! pruning are unaffected; a pruned directory's listing is dropped. Network
-//! mounts met below a local root are reported but not descended into
-//! ([`crate::fs::mounts`]).
+//! Native walks read ahead: the subdirectories the traversal will descend
+//! into next (in its order: the current directory's, then its ancestors'
+//! remaining ones) are opened and listed by the traversal's own
+//! blocking-pool workers, several at a time, so their latencies overlap.
+//! Even warm local listings pay for the hand-off: opening a directory
+//! dominates, and the traversal finds most listings done when it gets there.
+//! Reports and pruning are unaffected; a pruned directory's listing is
+//! dropped. Network mounts met below a local root are reported but not
+//! descended into ([`crate::fs::mounts`]).
 //!
 //! ```ignore
 //! let opts = TreeOptions { emit_root: true, ..Default::default() };
@@ -43,7 +43,7 @@ use std::{
 	},
 	task::{Context, Poll, Waker},
 	thread::{self, ThreadId},
-	time::{Duration, Instant},
+	time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -249,8 +249,6 @@ struct Listed {
 	ignores: DirIgnores,
 	/// Its identity, under [`Follow::Always`].
 	id:      Option<FileId>,
-	/// How long opening and listing it took.
-	took:    Duration,
 }
 
 /// How [`list`] reaches a directory.
@@ -322,7 +320,6 @@ async fn list(
 	spec: &ListSpec,
 	mut listing: Listing,
 ) -> io::Result<Option<Listed>> {
-	let started = Instant::now();
 	let dir = match open {
 		Open::Opened(dir) => dir,
 		Open::Child(parent, name) => session.open_child(parent, name).await?,
@@ -353,7 +350,7 @@ async fn list(
 	} else {
 		None
 	};
-	Ok(Some(Listed { dir, listing, names, ignores, id, took: started.elapsed() }))
+	Ok(Some(Listed { dir, listing, names, ignores, id }))
 }
 
 /// Puts `listing` in `order`.
@@ -379,14 +376,14 @@ fn sort(listing: &mut Listing, order: Order) {
 /// is mostly a round trip, not disk or CPU work.
 const REMOTE_WINDOW: usize = 32;
 
-/// Listing time past which reading ahead pays for its hand-offs. Warm local
-/// listings take a few microseconds; a cold disk or a network round trip,
-/// milliseconds.
-const SLOW_LISTING: Duration = Duration::from_micros(100);
-
-/// Listings read ahead and not yet walked, per listing in flight: finished
-/// ones wait for the traversal holding a descriptor and a listing each.
-const HELD_PER_ACTIVE: usize = 8;
+/// Most listings read ahead and not yet walked; finished ones wait for the
+/// traversal holding a descriptor and a listing each. With the frames'
+/// [`MAX_OPEN_DIRS`], a traversal stays well under the handles a parallel
+/// walk retains. A small budget starves reading ahead: far siblings, listed
+/// first, fill it, and the subdirectories the traversal needs next wait.
+/// Walking a 2.5M-file tree, budgets of 32 to 128 left the traversal no
+/// faster than listing inline; 256 cut it by a quarter.
+const MAX_HELD: usize = 256;
 
 /// Counts a read-ahead listing as running until it finishes or is
 /// dropped unstarted.
@@ -705,13 +702,6 @@ impl Tree {
 			Some(_) if workers > 1 => workers,
 			_ => 0,
 		};
-		let held_cap = window * HELD_PER_ACTIVE;
-		// Network listings are presumed slow until measured.
-		let latency = if fences.remote_root() {
-			SLOW_LISTING * 2
-		} else {
-			Duration::ZERO
-		};
 		Ok(Self {
 			stack: Stack(Vec::new()),
 			phase,
@@ -739,12 +729,9 @@ impl Tree {
 				fences,
 				crew: runtime.filter(|_| window > 0).map(Crew::new),
 				window,
-				held_cap,
 				active: Arc::default(),
 				held: 0,
 				exhausted: false,
-				latency,
-				slow: SLOW_LISTING,
 				scratch: Vec::new(),
 			},
 		})
@@ -757,12 +744,6 @@ impl Tree {
 			Emit::Entry(post) => Event::Entry(self.cx.entry(post)),
 			Emit::Error => Event::Error(self.cx.error.as_ref().expect("an error was just recorded")),
 		})
-	}
-
-	/// Reads ahead whatever listings cost.
-	#[cfg(test)]
-	pub(crate) const fn read_ahead_always(&mut self) {
-		self.cx.slow = Duration::ZERO;
 	}
 
 	/// Do not descend into the directory [`Tree::next`] just reported (no
@@ -925,8 +906,6 @@ struct Cx {
 	crew:      Option<Crew>,
 	/// Most listings running ahead of the traversal; 0 reads none ahead.
 	window:    usize,
-	/// Most [`Ahead`]s held, running or finished.
-	held_cap:  usize,
 	/// Read-ahead listings running.
 	active:    Arc<AtomicUsize>,
 	/// [`Ahead`]s held by the stack's frames.
@@ -934,11 +913,6 @@ struct Cx {
 	/// Every subdirectory of the stack's frames was considered for reading
 	/// ahead; a new frame brings more.
 	exhausted: bool,
-	/// Moving average of how long a listing takes; reading ahead runs while
-	/// it exceeds `slow`.
-	latency:   Duration,
-	/// [`SLOW_LISTING`]; tests lower it to read ahead on fast disks.
-	slow:      Duration,
 	/// Walk-relative path of a subdirectory considered for reading ahead.
 	scratch:   Vec<u8>,
 }
@@ -1043,9 +1017,7 @@ impl Cx {
 
 	/// Whether another listing may start ahead of the traversal.
 	fn room(&self) -> bool {
-		self.latency > self.slow
-			&& self.held < self.held_cap
-			&& self.active.load(Ordering::Relaxed) < self.window
+		self.held < MAX_HELD && self.active.load(Ordering::Relaxed) < self.window
 	}
 
 	/// The read-ahead of `parent`'s `index`th record, if any; earlier ones
@@ -1167,8 +1139,7 @@ impl Cx {
 		post: Option<Post>,
 		saved: (usize, usize),
 	) -> Frame {
-		let Listed { dir, listing, names, ignores, id, took } = listed;
-		self.latency = (self.latency * 7 + took) / 8;
+		let Listed { dir, listing, names, ignores, id } = listed;
 		let ignore = if self.ignorer.is_some() {
 			ignores.frame(parent_ignore, names, &self.rel)
 		} else {

@@ -242,6 +242,10 @@ _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None
         default=None,
     )
 )
+# Per run: the small views each print site sent, or -1 once it sent a full-size one.
+_CURRENT_VIEW_SITES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "omp_view_sites", default=None
+)
 
 
 _STATE = _RunnerState()
@@ -1231,15 +1235,25 @@ def __omp_shell(cmd: str) -> _ShellResult:
 #
 # `print` and the trailing-expression echo write plain text to stdout, which is
 # all the model sees. Images additionally go out as `image` frames (model and
-# user); data frames, Markdown objects, large structures and strings holding a
-# JSON object or array go out as `view` frames carrying the exact text they
-# printed, which the host shows in place of that text.
+# user); data frames, Markdown objects, structures and strings holding a JSON
+# object or array go out as `view` frames carrying the exact text they printed,
+# which the host shows in place of that text.
+#
+# A view replaces a span of a line, so a print keeps only a view that ends its
+# line alone (a label may lead it); one beside another view or before more text
+# would tear the line apart. Each view names the print statement (`site`) that
+# printed it. A short one-line structure is `small`: the host shows it only
+# beside a full-size view of the same site, so a loop's values render alike.
 
 
 _REAL_PRINT = builtins.print
 _PLAIN_TEXT_TYPES = frozenset({str, int, float, complex, bool, bytes, type(None)})
-# Structured values and JSON text get a JSON view only when their text is long or multi-line.
+# Structured values and JSON text printed on one line this short are small views.
 _JSON_VIEW_MIN_CHARS = 80
+# Small views a print site sends before it sends a full-size one; past that its values stay text.
+_SMALL_VIEWS_PER_SITE = 64
+# Blank to the end of the line: what may follow a view a print keeps.
+_LINE_END_RE = re.compile(r"[ \t]*\r?\n")
 # The host drops views whose JSON exceeds 32 KiB; don't build hopeless ones.
 _JSON_VIEW_MAX_CHARS = 32 * 1024
 _MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
@@ -1258,13 +1272,18 @@ def _flush_stdout_proxy(rid: str) -> None:
         stream.flush_rid(rid)
 
 
-def _emit_view(text: str, view: dict) -> None:
+def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
     """Emit a view of ``text``, which the cell already printed to stdout."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
     _flush_stdout_proxy(rid)
-    _emit({"type": "view", "id": rid, "text": text, "view": view})
+    frame = {"type": "view", "id": rid, "text": text, "view": view}
+    if site is not None:
+        frame["site"] = site
+    if small:
+        frame["small"] = True
+    _emit(frame)
 
 
 def _emit_image(image: dict) -> None:
@@ -1406,20 +1425,16 @@ def _json_view(value: Any, text: str) -> dict | None:
     value_type = type(value)
     if value_type.__repr__ is not base.__repr__ or value_type.__str__ is not base.__str__:
         return None
-    if not _json_view_sized(text):
+    if len(text) > _JSON_VIEW_MAX_CHARS:
         return None
     return {"kind": "json", "value": _json_safe(value)}
 
 
 def _json_text_view(value: str, text: str) -> dict | None:
     """JSON view of a string holding a JSON object or array; ``text`` is what it printed as."""
-    if not _json_view_sized(text) or not _JSON_TEXT_START_RE.match(value):
+    if len(text) > _JSON_VIEW_MAX_CHARS or not _JSON_TEXT_START_RE.match(value):
         return None
     return {"kind": "json", "value": _json_safe(json.loads(value))}
-
-
-def _json_view_sized(text: str) -> bool:
-    return (len(text) > _JSON_VIEW_MIN_CHARS or "\n" in text) and len(text) <= _JSON_VIEW_MAX_CHARS
 
 
 def _module_instance(value: Any, module: Any, name: str) -> bool:
@@ -1713,12 +1728,44 @@ def _rich_value(value: Any, to_text: Callable[[Any], str]) -> tuple[str, list[tu
     return text, [] if view is None else [("view", view)]
 
 
-def _emit_rich(text: str, parts: list[tuple[str, dict]]) -> None:
+def _emit_rich(text: str, parts: list[tuple[str, dict]], site: str | None = None) -> None:
+    """Emit ``text``'s images and views; small views only from a ``site`` within its allowance."""
+    sites = _CURRENT_VIEW_SITES.get()
     for kind, payload in parts:
         if kind == "image":
             _emit_image(payload)
+            continue
+        small = payload["kind"] == "json" and len(text) <= _JSON_VIEW_MIN_CHARS and "\n" not in text
+        if site is not None and sites is not None:
+            if not small:
+                sites[site] = -1
+            else:
+                sent = sites.get(site, 0)
+                if sent >= _SMALL_VIEWS_PER_SITE:
+                    continue
+                if sent >= 0:
+                    sites[site] = sent + 1
+        elif small:
+            continue
+        _emit_view(text, payload, site, small)
+
+
+def _whole_line_views(rendered: list[tuple[str, list[tuple[str, dict]]]], sep: str, end: str) -> list[bool]:
+    """Whether each printed argument keeps its view: only one ending its line alone, a label before it."""
+    line = sep.join(text for text, _ in rendered) + end
+    keep: list[bool] = []
+    start = 0
+    last_view_stop = -1
+    for text, parts in rendered:
+        stop = start + len(text)
+        if any(kind == "view" for kind, _ in parts):
+            line_start = line.rfind("\n", 0, start) + 1
+            keep.append(last_view_stop < line_start and _LINE_END_RE.match(line, stop) is not None)
+            last_view_stop = stop
         else:
-            _emit_view(text, payload)
+            keep.append(False)
+        start = stop + len(sep)
+    return keep
 
 
 def _is_cell_stdout(stream: Any) -> bool:
@@ -1742,8 +1789,11 @@ def _rich_print(
         return
     rendered = [_rich_value(arg, str) for arg in args]
     _REAL_PRINT(*(text for text, _ in rendered), sep=sep, end=end, file=file, flush=flush)
-    for text, parts in rendered:
-        _emit_rich(text, parts)
+    keep = _whole_line_views(rendered, " " if sep is None else sep, "\n" if end is None else end)
+    caller = sys._getframe(1)
+    site = f"{caller.f_code.co_filename}:{caller.f_lineno}"
+    for (text, parts), whole in zip(rendered, keep):
+        _emit_rich(text, parts if whole else [part for part in parts if part[0] == "image"], site)
 
 
 builtins.print = _rich_print
@@ -1990,6 +2040,273 @@ async def _exec_source_async(
 
 
 # ---------------------------------------------------------------------------
+# asyncio.run from cells
+# ---------------------------------------------------------------------------
+
+
+_STDLIB_ASYNCIO_RUN = asyncio.run
+# Its keyword arguments: ``debug``, and from Python 3.12 ``loop_factory``.
+_ASYNCIO_RUN_KEYWORDS = frozenset(inspect.signature(_STDLIB_ASYNCIO_RUN).parameters) - {"main"}
+# From Python 3.14 the stdlib takes any awaitable, before only coroutines.
+_ASYNCIO_RUN_TAKES_AWAITABLES = sys.version_info >= (3, 14)
+# A blocking wait wakes for SIGINT on POSIX but not on Windows, where the
+# interrupt handler runs only once the main thread executes bytecode again.
+_ASYNCIO_RUN_POLL_SECONDS = 0.1 if os.name == "nt" else None
+# How long an interrupted call may go on running its coroutine before
+# KeyboardInterrupt is raised in its worker, and again after each further such
+# wait. The host ends the kernel when a cell has not settled 5 s after its
+# interrupt.
+_ASYNCIO_RUN_STOP_SECONDS = 1.0
+
+if sys.version_info >= (3, 11):
+    _AsyncioRunner = asyncio.Runner
+else:
+
+    class _AsyncioRunner:
+        """``asyncio.Runner`` for Python 3.9 and 3.10: their ``asyncio.run`` in two halves."""
+
+        def __init__(self, *, debug: bool | None = None) -> None:
+            self._debug = debug
+            self._loop: asyncio.AbstractEventLoop | None = None
+
+        def run(self, main: Any) -> Any:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            if self._debug is not None:
+                self._loop.set_debug(self._debug)
+            return self._loop.run_until_complete(main)
+
+        def close(self) -> None:
+            loop = self._loop
+            if loop is None:
+                return
+            try:
+                asyncio.runners._cancel_all_tasks(loop)  # the helper their asyncio.run calls
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+
+def _set_async_exc(thread: int, exc: type[BaseException] | None) -> None:
+    """Raise ``exc`` in ``thread`` when it next runs bytecode; ``None`` drops one not raised yet."""
+    try:
+        import ctypes
+
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    except (ImportError, AttributeError):
+        return  # not CPython: the host ends the kernel if the call never stops
+    set_async_exc(ctypes.c_ulong(thread), None if exc is None else ctypes.py_object(exc))
+
+
+def _call_soon_in(loop: asyncio.AbstractEventLoop, callback: Callable[[], Any]) -> None:
+    try:
+        loop.call_soon_threadsafe(callback)
+    except RuntimeError:
+        pass  # the worker loop already closed
+
+
+class _OffloadedAsyncioRun:
+    """One ``asyncio.run`` call a cell made, run by a worker thread.
+
+    The cell waits on ``done``, not on the thread: an interrupted
+    ``Thread.join`` can mark a live thread stopped (CPython before 3.13).
+    """
+
+    __slots__ = (
+        "main",
+        "kwargs",
+        "tracked",
+        "lock",
+        "done",
+        "started",
+        "cancelled",
+        "thread",
+        "raised",
+        "task",
+        "result",
+        "error",
+    )
+
+    def __init__(self, main: Any, kwargs: dict) -> None:
+        self.main = main
+        self.kwargs = kwargs
+        # ``call`` runs what the stdlib accepts itself, so an interrupt can
+        # stop it; anything else meets the stdlib's own validation.
+        self.tracked = kwargs.keys() <= _ASYNCIO_RUN_KEYWORDS and (
+            asyncio.iscoroutine(main) or (_ASYNCIO_RUN_TAKES_AWAITABLES and inspect.isawaitable(main))
+        )
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.started = False  # the worker took the call: an interrupted cell waits for ``done``
+        self.cancelled = False  # the cell was interrupted
+        self.thread: int | None = None  # the worker, while ``track`` awaits ``main``
+        self.raised = False  # ``interrupt`` raised KeyboardInterrupt in the worker
+        self.task: asyncio.Task | None = None  # the worker loop's main task
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+    def run(self, context: contextvars.Context) -> None:
+        """Worker thread body: the call, in the cell's context."""
+        try:
+            with self.lock:
+                if self.cancelled:
+                    return  # interrupted before the worker started: ``stop`` closed ``main``
+                self.started = True
+            self.result = context.run(self.call)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the waiting cell
+            self.error = exc
+        finally:
+            # ``call`` leaves no KeyboardInterrupt from ``interrupt`` pending.
+            self.done.set()
+
+    def call(self) -> Any:
+        """The stdlib ``asyncio.run`` in its two halves; ``interrupt`` reaches the first only.
+
+        The second cleans up after the coroutine: it cancels leftover tasks,
+        closes async generators and waits for the default executor's jobs. No
+        interrupt cuts it short, so an interrupted call returns only once no
+        job it started runs.
+        """
+        if not self.tracked:
+            return _STDLIB_ASYNCIO_RUN(self.main, **self.kwargs)  # which rejects it, running nothing
+        runner = _AsyncioRunner(**self.kwargs)
+        try:
+            return runner.run(self.track())
+        finally:
+            self.end_interrupts()
+            runner.close()
+
+    async def track(self) -> Any:
+        """Await ``main`` as the worker loop's main task; ``interrupt`` reaches the worker only meanwhile."""
+        with self.lock:
+            if self.cancelled:
+                self.close_main()
+                raise asyncio.CancelledError
+            self.task = asyncio.current_task()
+            self.thread = threading.get_ident()
+        try:
+            return await self.main
+        finally:
+            # Before the task completes: a KeyboardInterrupt landing in the loop after that would
+            # leave the task's loop.stop() callback queued, and the cleanup would run it.
+            self.end_interrupts()
+
+    def end_interrupts(self) -> None:
+        """Keep ``interrupt`` from the worker, dropping a KeyboardInterrupt it raised that has not landed.
+
+        One that lands while this runs is dropped too: the call already ends, and the waiting cell
+        raises its own KeyboardInterrupt.
+        """
+        while True:
+            try:
+                with self.lock:
+                    self.thread = None
+                    if self.raised:
+                        _set_async_exc(threading.get_ident(), None)
+                return
+            except KeyboardInterrupt:
+                pass
+
+    def close_main(self) -> None:
+        """Close ``main`` once it can no longer run, sparing a never-awaited warning."""
+        if asyncio.iscoroutine(self.main):
+            self.main.close()
+
+    def stop(self) -> None:
+        """Stop the call for an interrupt of the cell; returns once none of it runs.
+
+        Cancels the coroutine, then, while the worker still runs it, raises
+        ``KeyboardInterrupt`` in the worker every ``_ASYNCIO_RUN_STOP_SECONDS``
+        and at once on each further interrupt, as repeated Ctrl+C would in a
+        script: a cancellation never reaches code that does not yield to the
+        loop. The cleanup after the coroutine is never interrupted, so this
+        also waits for the jobs it started on the default executor; the host
+        bounds that wait by ending the kernel 5 s after the interrupt.
+        """
+        # Every step repeats safely, so a further interrupt landing anywhere restarts it without grace.
+        deadline: float | None = None
+        while True:
+            try:
+                with self.lock:
+                    self.cancelled = True
+                    started = self.started
+                    task = self.task
+                if not started:
+                    # The worker, if it ever runs, sees ``cancelled`` and returns without running ``main``.
+                    self.close_main()
+                    return
+                if deadline is None:
+                    if task is not None:  # else ``track`` sees ``cancelled`` before awaiting
+                        _call_soon_in(task.get_loop(), task.cancel)
+                    deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+                while not self.done.wait(deadline - time.monotonic()):
+                    self.interrupt()
+                    deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+                return
+            except BaseException:  # noqa: BLE001 - interrupted again: no more grace
+                deadline = 0.0
+
+    def interrupt(self) -> None:
+        """Raise ``KeyboardInterrupt`` in the worker while it runs the coroutine, never in the cleanup."""
+        with self.lock:
+            if self.thread is None:
+                return
+            # Raised under the lock, so ``end_interrupts`` can drop it if it has not landed.
+            _set_async_exc(self.thread, KeyboardInterrupt)
+            self.raised = True
+            task = self.task
+        if task is not None:
+            # It lands only once the worker runs bytecode: wake the loop from a long select().
+            _call_soon_in(task.get_loop(), lambda: None)
+
+
+@functools.wraps(_STDLIB_ASYNCIO_RUN)
+def _asyncio_run(main: Any, **kwargs: Any) -> Any:
+    """``asyncio.run`` that also works in a cell.
+
+    Cells run on the kernel's event loop, where the stdlib ``asyncio.run``
+    refuses to start. Called there, this does what the stdlib ``asyncio.run``
+    does (a fresh loop; leftover tasks, async generators and the default
+    executor shut down after) on a worker thread in a copy of the caller's
+    context, blocks until it returns, and hands back its result or exception.
+    An interrupt of the cell propagates once the call has stopped, jobs on its
+    default executor included (see ``_OffloadedAsyncioRun.stop``).
+    Anywhere else (no running loop, or another loop, as in a nested call) it
+    is the stdlib function, errors included.
+    """
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is None or running is not _STATE.loop:
+        return _STDLIB_ASYNCIO_RUN(main, **kwargs)
+    call = _OffloadedAsyncioRun(main, kwargs)
+    worker = threading.Thread(
+        target=call.run,
+        args=(contextvars.copy_context(),),
+        name="omp-asyncio-run",
+        daemon=True,
+    )
+    try:
+        # Guarded too: an interrupt can land while start() waits for the new
+        # thread, which may already be running the call.
+        worker.start()
+        while not call.done.wait(_ASYNCIO_RUN_POLL_SECONDS):
+            pass
+    except BaseException:
+        call.stop()
+        raise
+    if call.error is not None:
+        raise call.error
+    return call.result
+
+
+asyncio.run = _asyncio_run
+
+
+# ---------------------------------------------------------------------------
 # Signal handling
 # ---------------------------------------------------------------------------
 
@@ -2069,6 +2386,53 @@ def _end_exec_sigint() -> None:
         _install_idle_sigint()
 
 
+_INTERRUPT_EVENT_ENV = "PI_PYTHON_INTERRUPT_EVENT"
+_SYNCHRONIZE = 0x00100000
+_INFINITE = 0xFFFFFFFF
+_WAIT_OBJECT_0 = 0
+
+
+def _interrupt_running_cell() -> None:
+    """Deliver SIGINT to the main thread as a console Ctrl+C would.
+
+    Between cells SIGINT is ignored; the handler check also keeps a stale
+    interrupt from reaching the default handler, which ends the process.
+    """
+    if _STATE.active_executions > 0 and signal.getsignal(signal.SIGINT) is _exec_sigint_handler:
+        signal.raise_signal(signal.SIGINT)
+
+
+def _start_windows_interrupt_watcher() -> None:
+    """Interrupt the running cell each time the host sets its named event.
+
+    The host cannot signal the runner on Windows: Bun's ``kill("SIGINT")``
+    there terminates the process, and the control channel is not read while a
+    cell runs (see ``_serve_windows``). ``raise_signal`` runs Python's C
+    handler, which wakes ``time.sleep`` and the event loop like Ctrl+C.
+    """
+    name = os.environ.pop(_INTERRUPT_EVENT_ENV, None)
+    if os.name != "nt" or not name:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    handle = kernel32.OpenEventW(_SYNCHRONIZE, False, name)
+    if not handle:
+        sys.__stderr__.write(f"omp: cannot open interrupt event {name}: WinError {ctypes.get_last_error()}\n")
+        return
+
+    def watch() -> None:
+        while kernel32.WaitForSingleObject(handle, _INFINITE) == _WAIT_OBJECT_0:
+            _interrupt_running_cell()
+
+    threading.Thread(target=watch, name="omp-interrupt-watcher", daemon=True).start()
+
+
 _MANAGED_ENV_KEYS = (
     "PI_SESSION_FILE",
     "PI_ARTIFACTS_DIR",
@@ -2076,6 +2440,9 @@ _MANAGED_ENV_KEYS = (
     "PI_TOOL_BRIDGE_TOKEN",
     "PI_TOOL_BRIDGE_SESSION",
     "PI_EVAL_LOCAL_ROOTS",
+    "PI_TOUCH_SOCK",
+    "PI_TOUCH_ID",
+    "PI_TOUCH_SYNC",
 )
 
 
@@ -2480,6 +2847,7 @@ async def _handle_request_async(req: dict) -> None:
     rid = str(req.get("id"))
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
+    view_sites_token = _CURRENT_VIEW_SITES.set({})
     _STATE.capture_rid = rid
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
@@ -2588,6 +2956,7 @@ async def _handle_request_async(req: dict) -> None:
         _flush_stream_proxies(rid)
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
+        _CURRENT_VIEW_SITES.reset(view_sites_token)
 
 
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
@@ -2778,6 +3147,7 @@ async def _main_async() -> None:
     _install_idle_sigint()
     _start_parent_watchdog()
     _start_capture_drain()
+    _start_windows_interrupt_watcher()
 
     stdin = _CONTROL_IN
     if stdin is None:

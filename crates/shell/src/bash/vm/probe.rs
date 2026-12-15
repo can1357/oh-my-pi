@@ -30,11 +30,28 @@ use crate::bash::{
 /// safepoint. Progress stays in `ScratchIo::input`.
 const READS_PER_TURN: u32 = 16 * 1024;
 
+/// The longest here-document or here-string bash 5.2 on Linux hands `read`
+/// through a pipe; a longer one goes through a temporary file, a regular file.
+const DOCUMENT_PIPE_MAX: usize = 64 * 1024;
+
 /// Give the turn back with `key`: the engine waker fires first, so the op
 /// is runnable again at once (`Shell::runnable`).
 fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
 	tcx.waker().wake_by_ref();
 	key
+}
+
+/// The error of a read past `limit` bytes
+/// ([`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit));
+/// the bytes kept so far are freed.
+fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
+	drop(std::mem::take(input));
+	let size = if limit.is_multiple_of(1 << 20) {
+		format!("{} MiB", limit >> 20)
+	} else {
+		format!("{limit} bytes")
+	};
+	BString::from(format!("input exceeds {size}, the most a read keeps"))
 }
 
 /// The cached answer to `p`.
@@ -252,6 +269,7 @@ pub fn perform(
 				// `. /dev/stdin`: the engine's fd, not the host process's. Read
 				// whole even for `ReadHead`: what it consumes cannot be read again.
 				let handle = vp.fds.handle(fd);
+				let limit = k.engine.config().input_limit;
 				let input = &mut sc.io().input;
 				let mut reads = 0;
 				loop {
@@ -264,6 +282,9 @@ pub fn perform(
 						Poll::Ready(Ok(0)) => {
 							break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
 						},
+						Poll::Ready(Ok(n)) if input.len() + n > limit => {
+							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
+						},
 						Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
 						Poll::Ready(Err(e)) => {
 							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
@@ -272,7 +293,7 @@ pub fn perform(
 					}
 				}
 			} else {
-				match read_file(&mut tcx, cx, sc, path, max) {
+				match read_file(&mut tcx, cx, sc, path, max, k.engine.config().input_limit) {
 					Poll::Ready(polled) => ProbeResult::Bytes(polled),
 					Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Open, path: path.clone() }),
 				}
@@ -283,7 +304,7 @@ pub fn perform(
 			let stamp = (q.mtime_ns, q.size);
 			let funcs = match k.dump_funcs(path, stamp) {
 				Some(funcs) => funcs,
-				None => match read_file(&mut tcx, cx, sc, path, None) {
+				None => match read_file(&mut tcx, cx, sc, path, None, k.engine.config().input_limit) {
 					Poll::Ready(Ok(data)) => {
 						let funcs = super::zsh::zwc::DumpHeader::parse(&data).map_or_else(
 							|_| std::collections::HashSet::new(),
@@ -370,7 +391,7 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, .. } => {
+		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
 			let handle = input_handle(k, vp, *fd);
 			let seekable = handle.kind() == Some(FileKind::Regular);
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
@@ -380,6 +401,24 @@ pub fn perform(
 				&& handle.kind() == Some(FileKind::Tty)
 				&& k.engine.config().platform == Platform::Windows;
 			let squeeze_nul = *squeeze_nul && *delim != Some(0);
+			let limit = k.engine.config().input_limit;
+			// The parts of one read share the bound: what the earlier parts
+			// kept leaves less room for this one.
+			let room = if *span_parts {
+				let earlier: usize = sc
+					.probes()
+					.iter()
+					.filter_map(|(p, r)| match (p, r) {
+						(Probe::Input { span_parts: true, .. }, ProbeResult::Input { data, .. }) => {
+							Some(data.len())
+						},
+						_ => None,
+					})
+					.sum();
+				limit.saturating_sub(earlier)
+			} else {
+				limit
+			};
 			// A kept deadline is checked before the turn's first read; a new
 			// one only once a read would wait, so a zero timeout still takes
 			// input that is there. A timer is armed only for a read that waits.
@@ -388,7 +427,16 @@ pub fn perform(
 				Live::ReadTimer(armed) => Some(armed.0),
 				_ => None,
 			};
-			let (at, check_first) = match (*timeout_ns, kept) {
+			// `-t` has no effect when reading from regular files (bash's
+			// `read`): such a read runs to its delimiter or end of file. A
+			// here-document or here-string is a regular file only here; bash
+			// passes a short one through a pipe, which keeps the timeout.
+			let regular = seekable
+				&& handle
+					.document_len()
+					.is_none_or(|len| len > DOCUMENT_PIPE_MAX);
+			let timeout_ns = if regular { None } else { *timeout_ns };
+			let (at, check_first) = match (timeout_ns, kept) {
 				(None, _) => (None, false),
 				(Some(_), Some(at)) => (Some(at), true),
 				(Some(t), None) => {
@@ -469,6 +517,9 @@ pub fn perform(
 						}
 						if squeeze_nul {
 							squeeze_nul_runs(input, start);
+						}
+						if input.len() > room {
+							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
 						}
 					},
 					Poll::Pending => {
@@ -620,6 +671,7 @@ fn read_file(
 	sc: &mut Scratch,
 	path: &BString,
 	max: Option<usize>,
+	limit: usize,
 ) -> Poll<Result<BString, BString>> {
 	let err = |e: &std::io::Error| BString::from(diag::strerror(e).as_bytes());
 	// The bytes so far, beside `sc.live` (the file).
@@ -657,6 +709,9 @@ fn read_file(
 				match f.poll_read(tcx, &mut buf[..cap]) {
 					Poll::Ready(Ok(0)) => {
 						return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+					},
+					Poll::Ready(Ok(n)) if input.len() + n > limit => {
+						return Poll::Ready(Err(input_too_large(input, limit)));
 					},
 					Poll::Ready(Ok(n)) => {
 						input.extend_from_slice(&buf[..n]);

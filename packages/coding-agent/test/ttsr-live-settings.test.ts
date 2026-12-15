@@ -22,7 +22,7 @@ async function settleSettingWatchers(session: AgentSession): Promise<void> {
 }
 
 async function withGuardedSession(run: (session: AgentSession, settings: Settings) => Promise<void>): Promise<void> {
-	await using kit = new LeanSessionKit("@omp-ttsr-live-", { keys: ["openai"] });
+	await using kit = new LeanSessionKit("omp-ttsr-live-", { keys: ["openai"] });
 	const settings = Settings.isolated({ "compaction.enabled": false });
 	const session = await kit.start({
 		settings,

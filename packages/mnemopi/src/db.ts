@@ -158,34 +158,6 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	}
 }
 
-export const deferredTransaction = transaction;
-
-export async function transactionAsync<T>(db: Database, fn: () => Promise<T>): Promise<T> {
-	const txDb = db as TxDatabase;
-	const state = txDb[TX_STATE];
-	if (state !== undefined && state.depth > 0) {
-		state.depth++;
-		try {
-			return await fn();
-		} finally {
-			state.depth--;
-		}
-	}
-	if (db.inTransaction) return await fn();
-	const owned = beginOwnedTransaction(txDb);
-	try {
-		const result = await fn();
-		owned.depth = 0;
-		db.exec("COMMIT");
-		return result;
-	} catch (error) {
-		rollbackOwnedTransaction(db, owned);
-		throw error;
-	} finally {
-		delete txDb[TX_STATE];
-	}
-}
-
 export function closeQuietly(db: Database | undefined | null): void {
 	if (db === undefined || db === null) return;
 	try {

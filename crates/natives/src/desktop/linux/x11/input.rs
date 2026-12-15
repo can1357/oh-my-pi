@@ -43,12 +43,15 @@ use super::{
 	wm::{Atoms, FocusSnapshot, Wm},
 };
 use crate::desktop::{
-	backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
+	backend::{
+		DeliveryMode, ElementInput, MAX_WHEEL_NOTCHES, Modifiers, MouseButton,
+		PIXELS_PER_WHEEL_NOTCH, PointerEvent, wheel_notches,
+	},
 	control,
 	error::{CoreResult, DesktopError, ErrorCode},
 	keys::KeyName,
 	linux::{CLICK_DELAY, pace_clicks},
-	types::Target,
+	types::{DesktopFocusReturn, Target},
 };
 
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(8);
@@ -71,6 +74,9 @@ const KEYBOARD_GRAB_WAIT: Duration = Duration::from_millis(500);
 /// Why background keys, typed or held, cannot reach a Qt window.
 const QT_CORE_KEYBOARD: &str =
 	"its Qt toolkit reads core keyboard events, which the XI2-MPX virtual keyboard does not send";
+
+#[path = "../../gesture/x11.rs"]
+mod gesture_route;
 
 pub struct X11Input {
 	conn:             Arc<RustConnection>,
@@ -556,6 +562,7 @@ impl X11Input {
 					this.restore_core_pointer(pointer);
 				}
 				this.restore_activation(window, ewmh, previous_active, previous_focus);
+				this.report_focus_return(window, previous_active);
 			});
 		})
 	}
@@ -654,6 +661,22 @@ impl X11Input {
 		{
 			let _ = cookie.check();
 		}
+	}
+
+	/// Records for the host where the hand-back left the active window, read
+	/// once [`Self::restore_activation`] stopped waiting for the window manager.
+	/// A window manager that names no active window leaves nothing to report.
+	fn report_focus_return(&self, window: Window, previous_active: Option<Window>) {
+		let wm = self.wm();
+		let Some(active) = wm.active_window() else {
+			return;
+		};
+		control::report_focus_return(DesktopFocusReturn {
+			handed_back:  handed_back(previous_active, window, active),
+			previous_pid: previous_active.and_then(|previous| wm.owning_pid(previous)),
+			front_pid:    wm.owning_pid(active),
+			keyboard:     None,
+		});
 	}
 
 	/// Core pointer position on this screen.
@@ -775,8 +798,9 @@ impl X11Input {
 				moved.and(released)?;
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let buttons = scroll_buttons(*dx, *dy)?;
 				let (root_x, root_y, event_x, event_y) = self.coordinates(window, *x, *y)?;
-				self.scroll_send_event(window, root_x, root_y, event_x, event_y, *dx, *dy)?;
+				self.scroll_send_event(window, root_x, root_y, event_x, event_y, &buttons)?;
 			},
 		}
 		self.conn.flush().map_err(input_failed)
@@ -866,9 +890,10 @@ impl X11Input {
 				dragged.and(released)
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let buttons = scroll_buttons(*dx, *dy)?;
 				let (x, y) = validate_xtest_point(*x, *y)?;
 				self.xtest_motion(x, y)?;
-				self.scroll_xtest(*dx, *dy)
+				self.scroll_xtest(&buttons)
 			},
 		}
 	}
@@ -1209,10 +1234,9 @@ impl X11Input {
 		root_y: i16,
 		event_x: i16,
 		event_y: i16,
-		dx: f64,
-		dy: f64,
+		buttons: &[(u8, u32)],
 	) -> CoreResult<()> {
-		for (detail, count) in scroll_buttons(dx, dy) {
+		for &(detail, count) in buttons {
 			for _ in 0..count {
 				control::check()?;
 				let pressed = self.send_button(
@@ -1243,8 +1267,8 @@ impl X11Input {
 		Ok(())
 	}
 
-	fn scroll_xtest(&self, dx: f64, dy: f64) -> CoreResult<()> {
-		for (detail, count) in scroll_buttons(dx, dy) {
+	fn scroll_xtest(&self, buttons: &[(u8, u32)]) -> CoreResult<()> {
+		for &(detail, count) in buttons {
 			for _ in 0..count {
 				control::check()?;
 				let pressed = self.xtest_button(detail, true);
@@ -1505,6 +1529,12 @@ fn input_failed(error: impl std::fmt::Display) -> DesktopError {
 	DesktopError::input_failed(format!("X11 input request failed: {error}"))
 }
 
+/// Whether a takeover handed the active window back: it activated `target`
+/// over `previous`, which is active again.
+fn handed_back(previous: Option<Window>, target: Window, active: Window) -> bool {
+	previous.is_some_and(|previous| previous != target && previous == active)
+}
+
 fn background_unavailable(window: &str, kind: &str, reason: &str) -> DesktopError {
 	DesktopError::background_unavailable(format!(
 		"window {window} drops background {kind} events: {reason}; no input was sent"
@@ -1573,17 +1603,33 @@ fn modifier_mask(modifiers: Modifiers) -> KeyButMask {
 	mask
 }
 
-fn scroll_buttons(dx: f64, dy: f64) -> Vec<(u8, u32)> {
+/// Signed wheel notches `(horizontal, vertical)` of a scroll by `(dx, dy)`
+/// pixels ([`wheel_notches`]); refuses an axis beyond [`MAX_WHEEL_NOTCHES`]
+/// before anything is sent.
+pub(super) fn scroll_notches(dx: f64, dy: f64) -> CoreResult<(i32, i32)> {
+	let notches = (wheel_notches(dx), wheel_notches(dy));
+	if notches.0.unsigned_abs().max(notches.1.unsigned_abs()) > MAX_WHEEL_NOTCHES {
+		return Err(DesktopError::input_failed(format!(
+			"scroll of ({dx}, {dy}) px exceeds {MAX_WHEEL_NOTCHES} wheel notches ({} px) per axis; \
+			 scroll in smaller steps",
+			f64::from(MAX_WHEEL_NOTCHES) * PIXELS_PER_WHEEL_NOTCH,
+		)));
+	}
+	Ok(notches)
+}
+
+/// X wheel buttons and click counts of a scroll by `(dx, dy)` pixels: 4/5
+/// up/down, 6/7 left/right.
+fn scroll_buttons(dx: f64, dy: f64) -> CoreResult<Vec<(u8, u32)>> {
+	let (horizontal, vertical) = scroll_notches(dx, dy)?;
 	let mut result = Vec::with_capacity(2);
-	let vertical = dy.abs().round() as u32;
-	if vertical > 0 {
-		result.push((if dy < 0.0 { 4 } else { 5 }, vertical));
+	if vertical != 0 {
+		result.push((if vertical < 0 { 4 } else { 5 }, vertical.unsigned_abs()));
 	}
-	let horizontal = dx.abs().round() as u32;
-	if horizontal > 0 {
-		result.push((if dx < 0.0 { 6 } else { 7 }, horizontal));
+	if horizontal != 0 {
+		result.push((if horizontal < 0 { 6 } else { 7 }, horizontal.unsigned_abs()));
 	}
-	result
+	Ok(result)
 }
 
 const fn event_kind(event: &PointerEvent) -> &'static str {
@@ -1604,6 +1650,15 @@ mod tests {
 	};
 
 	use super::*;
+
+	#[test]
+	fn scroll_pixels_become_wheel_button_clicks() {
+		// 250 px down is 3 clicks of button 5; 40 px left still clicks 6 once.
+		assert_eq!(scroll_buttons(-40.0, 250.0).unwrap(), vec![(5, 3), (6, 1)]);
+		assert_eq!(scroll_buttons(120.0, -100.0).unwrap(), vec![(4, 1), (7, 1)]);
+		assert!(scroll_buttons(0.0, 0.0).unwrap().is_empty());
+		assert_eq!(scroll_buttons(0.0, -1e9).unwrap_err().code, ErrorCode::InputFailed);
+	}
 
 	struct Server(Child);
 	impl Drop for Server {
@@ -1642,6 +1697,15 @@ mod tests {
 			ensure_mpx(&mut slot, &mut unavailable).is_ok(),
 			"a later action takes the freed pair"
 		);
+	}
+
+	#[test]
+	fn the_active_window_is_handed_back_only_to_the_window_active_before() {
+		let (user, target) = (7, 9);
+		assert!(handed_back(Some(user), target, user));
+		// The window manager kept the target, or the target was already active.
+		assert!(!handed_back(Some(user), target, target));
+		assert!(!handed_back(Some(target), target, target));
 	}
 
 	#[test]

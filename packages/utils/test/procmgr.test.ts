@@ -87,27 +87,45 @@ describe("refreshShellConfigCache", () => {
 		},
 	);
 
-	// The filter keeps the project the spawn environment was first built or captured
-	// in, so the first refresh can come after a switch without changing it.
-	for (const [first, firstLine] of [
-		["a refresh", "refreshShellConfigCache();"],
-		["a build", "getShellConfig();"],
+	// `omp --cwd B` launched from A (or a move before the first bash command) changes
+	// the project before any spawn environment is built; the values to filter are
+	// still the launch project's, which is where `process.env` got them from.
+	for (const [name, lines] of [
+		["a build", ["const child = getShellConfig().env;"]],
+		["a refresh", ["refreshShellConfigCache();", "const child = getShellConfig().env;"]],
 	] as const) {
-		it(`keeps the launch project's dotenv values out of another project's session after ${first} in the launch project`, async () => {
-			const launch = tempProject("OMP_REFRESH_LAUNCH_SECRET=a-secret\n");
+		it(`filters the launch project's dotenv values when the project moves before ${name}`, async () => {
+			const launch = tempProject("OMP_MOVE_ONLY_IN_LAUNCH=leak\n");
 			const other = tempProject("");
-			const result = await probe(launch, { OMP_REFRESH_LAUNCH_SECRET: undefined }, [
-				firstLine,
+			const result = await probe(launch, { OMP_MOVE_ONLY_IN_LAUNCH: undefined }, [
 				`setProjectDir(${JSON.stringify(other)});`,
-				"refreshShellConfigCache();",
+				...lines,
 				"process.stdout.write(JSON.stringify({",
-				"  child: getShellConfig().env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
-				"  loaded: process.env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
+				"  launch: child.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
+				"  loaded: process.env.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
 				"}));",
 			]);
-			expect(result).toEqual({ child: null, loaded: "a-secret" });
+			expect(result).toEqual({ launch: null, loaded: "leak" });
 		});
 	}
+
+	// A launch from the home directory pins the project current at the first build or
+	// refresh, as before the launch directory was recorded.
+	it("a launch from home keeps the lazy pin", async () => {
+		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const scratch = path.join(home, "tmp");
+		fs.mkdirSync(scratch);
+		const other = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
+			`setProjectDir(${JSON.stringify(scratch)});`,
+			"const first = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
+			`setProjectDir(${JSON.stringify(other)});`,
+			"refreshShellConfigCache();",
+			"const afterMove = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
+			"process.stdout.write(JSON.stringify({ first, afterMove }));",
+		]);
+		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
+	});
 });
 
 it.each([

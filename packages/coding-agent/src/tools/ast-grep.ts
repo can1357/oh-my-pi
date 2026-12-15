@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { getEditStore } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -29,7 +30,7 @@ import {
 	searchPathTier,
 } from "./path-utils";
 import { isRawSelector } from "./read-selector";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -124,6 +125,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
 		);
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pat?: unknown; path?: string } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
+	};
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
 	get description(): string {
@@ -173,8 +178,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		params: typeof astGrepSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const pattern = params.pat.trim();
 			if (pattern.length === 0) throw new ToolError("`pat` must be a non-empty pattern");

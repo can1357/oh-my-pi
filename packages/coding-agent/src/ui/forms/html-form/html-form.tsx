@@ -9,16 +9,26 @@ import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tu
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { richTextToSpans } from "../../../atoms";
+import { nativeAtomDecoration } from "../../composer/atom-decor";
+import type { AtomDocument } from "../../composer/atom-doc";
 import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
-import { keyLabel } from "../../setup/scenes/choice";
 import "../../styles/forms";
-import { type HtmlFormLook, noteEditHint } from "../../styles/forms/html-form";
+import type { HtmlFormLook } from "../../styles/forms/html-form";
 import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
-import { isDropdown, OTHER_ROW, type HtmlFormModel, type TextBox } from "./model";
+import {
+	ACTION_ACT,
+	CANCEL_ENTRY,
+	type HtmlFormAction,
+	type HtmlFormModel,
+	isDropdown,
+	OTHER_ROW,
+	type TextBox,
+} from "./model";
 import { idleCountdown } from "./countdown";
 import { type MediaState, pictureRowLimit } from "./media";
-import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { actionKeyId, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
@@ -38,6 +48,8 @@ export interface HtmlFormProps {
 	readonly now?: () => number;
 	/** Idle time (ms) after which the draft is sent as it is. */
 	readonly timeout?: number;
+	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
+	readonly terminalCursor?: () => boolean;
 }
 
 /** TSP token of each form span style; a new style fails to compile until it has one. */
@@ -47,6 +59,29 @@ const STYLE: Record<FormSpanStyle, string> = { code: "code", strong: "strong", e
 export function tspSpans(spans: readonly FormSpan[]): TspSpan[] {
 	return spans.map(span => (span.style ? { s: STYLE[span.style], t: span.text } : { t: span.text }));
 }
+
+function editorDecor(document: AtomDocument | undefined) {
+	return document?.atoms.length ? document.atoms.map(atom => nativeAtomDecoration(atom)) : undefined;
+}
+
+/** Project only owned chips; a matching glyph/number typed by the user stays in a plain run. */
+function chipSpans(document: AtomDocument | undefined, plainStyle?: string, flatten = false): TspSpan[] | undefined {
+	if (!document?.atoms.length) return undefined;
+	const spans = richTextToSpans(document.toRichText());
+	for (const [i, span] of spans.entries()) {
+		if (span.s) continue;
+		if (plainStyle) span.s = plainStyle;
+		if (flatten) {
+			span.t = span.t.replace(/\s+/g, " ");
+			if (i === 0) span.t = span.t.trimStart();
+			if (i === spans.length - 1) span.t = span.t.trimEnd();
+		}
+	}
+	return spans;
+}
+
+/** What leads the Other answer, drawn or typed. */
+const OTHER_PROMPT = "Other: ";
 
 function mask(text: string): string {
 	return "•".repeat([...text].length);
@@ -161,7 +196,7 @@ function OpenField(props: {
 		if (field.required) spans.push({ s: "error", t: " *" });
 		children.push(<text role="omp.ask.label" wrap="word" spans={spans} />);
 	}
-	if (field.kind === "choice") children.push(...choiceControls(model, index, field));
+	if (field.kind === "choice") children.push(choiceControls(model, index, field));
 	else if (field.multiline) {
 		children.push(
 			<col role="omp.field">
@@ -171,6 +206,7 @@ function OpenField(props: {
 					maxLines={4}
 					text={answer.text.text}
 					cursor={answer.text.cursor}
+					decor={editorDecor(answer.document)}
 					onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 					placeholder={answer.text.text === "" && field.placeholder ? field.placeholder : undefined}
 					{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -184,6 +220,7 @@ function OpenField(props: {
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
 				cursor={secret ? 0 : answer.text.cursor}
+				decor={secret ? undefined : editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}
 				{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -198,52 +235,93 @@ function OpenField(props: {
 	);
 }
 
-function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField): JSXNode[] {
+function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField): JSXNode {
 	const answer = model.answer(index);
 	const row = model.row();
 	const dropdown = isDropdown(field);
 	const role = field.multi ? "omp.ask.check" : "omp.ask.option";
 	// The highlight: the row the keys are on; a dropdown's is its current option, when it has one.
 	const chosen = dropdown ? [...answer.checked][0] : row;
-	const items = field.options.map((option, i) => {
+	const note = model.note();
+	const noting = note && note.field === index ? note : undefined;
+	const items: JSXNode[] = [];
+	for (const [i, option] of field.options.entries()) {
 		const checked = answer.checked.has(i);
-		// A note counts once its option is chosen; until then it is a draft.
-		const note = answer.notes.get(i);
-		const detail: TspSpan[] | undefined =
-			note === undefined
-				? undefined
-				: [
-						{ s: "dim", t: checked ? "  ✎ " : "  ✎ draft · " },
-						{ s: "em", t: note },
-					];
-		return (
+		const editing = noting?.option === i;
+		const saved = editing ? undefined : answer.notes.get(i);
+		const detail =
+			saved === undefined ? undefined : (chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: saved }]);
+		items.push(
 			<item
 				key={`o${i}`}
 				role={role}
 				label={tspSpans(option.label)}
-				{...(option.disabled ? { disabled: true } : { actions: { menu: ["note"] } })}
+				disabled={option.disabled || undefined}
+				actions={!option.disabled && !editing ? { menu: ["note"] } : undefined}
 				{...(checked && field.multi ? { icon: "check" } : {})}
 				{...(checked ? { tone: "accent" } : {})}
 				{...(detail ? { detail } : {})}
-			/>
+			/>,
 		);
-	});
+		if (editing) {
+			items.push(
+				<col key={`note${i}`} role="omp.field">
+					<editor
+						key="input"
+						role="omp.ask.note.editor"
+						title={`Note for ${flattenLine(spansText(option.label))}`}
+						actions={{ outside: "save-note" }}
+						sendable={false}
+						maxLines={4}
+						text={noting.line.text}
+						cursor={noting.line.cursor}
+						decor={editorDecor(noting.document)}
+						onEdit={edit => model.edit({ kind: "note" }, edit)}
+						{...vimProps(model, { kind: "note" }, noting.line.cursor)}
+					/>
+				</col>,
+			);
+		}
+	}
 	if (field.other && !dropdown) {
 		// Vim can split the answer (`o`, a linewise put); its row stays one line.
 		const typed = answer.other.text.trim().replaceAll("\n", " ");
 		// The Other answer counts once it has text.
 		const counts = answer.otherChosen && typed !== "";
+		// Highlighted, the row is the answer's text box: Tern draws it in the label's place.
 		items.push(
 			<item
 				key="other"
 				role={role}
-				label={typed ? [{ s: "muted", t: "Other: " }, { t: typed }] : [{ t: "Other…" }]}
+				label={
+					typed
+						? [
+								{ s: "muted", t: OTHER_PROMPT },
+								...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }]),
+							]
+						: [{ t: "Other…" }]
+				}
 				{...(counts && field.multi ? { icon: "check" } : {})}
 				{...(counts ? { tone: "accent" } : {})}
-			/>,
+			>
+				{row === OTHER_ROW ? (
+					<editor
+						key="input"
+						prompt={[{ s: "muted", t: OTHER_PROMPT }]}
+						placeholder="type your own"
+						sendable={false}
+						maxLines={4}
+						text={answer.other.text}
+						cursor={answer.other.cursor}
+						decor={editorDecor(answer.document)}
+						onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
+						{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
+					/>
+				) : null}
+			</item>,
 		);
 	}
-	const out: JSXNode[] = [
+	return (
 		<list
 			key={`f${index}`}
 			role="omp.ask.options"
@@ -252,41 +330,8 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			onActivate={item => model.select(index, item, true)}
 		>
 			{items}
-		</list>,
-	];
-	if (!dropdown && row === OTHER_ROW)
-		out.push(
-			<input
-				sendable={false}
-				placeholder="type your own"
-				text={answer.other.text}
-				cursor={answer.other.cursor}
-				onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
-				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
-			/>,
-		);
-	const note = model.note();
-	if (note && note.field === index) {
-		out.push(
-			<text
-				role="omp.ask.note"
-				wrap="word"
-				text={`Note for ${flattenLine(spansText(field.options[note.option]!.label))}`}
-			/>,
-			<col role="omp.field">
-				<editor
-					key="input"
-					sendable={false}
-					maxLines={dropdown ? 3 : 1}
-					text={note.line.text}
-					cursor={note.line.cursor}
-					onEdit={edit => model.edit({ kind: "note" }, edit)}
-					{...vimProps(model, { kind: "note" }, note.line.cursor)}
-				/>
-			</col>,
-		);
-	}
-	return out;
+		</list>
+	);
 }
 
 /** A folded field: its mark and question over its answer. */
@@ -333,14 +378,27 @@ function foldSummary(model: HtmlFormModel, index: number, field: FormField, key:
 					spans={[{ s: "dim", t: field.placeholder || "type your answer" }]}
 				/>
 			);
-		const text = field.type === "password" ? mask(value) : flattenLine(value);
-		return FoldSummaryNode({ summary: { kind: "answer", text }, nodeKey: key, more: `open:${index}` });
+		const secret = field.type === "password";
+		const text = secret ? mask(value) : flattenLine(value);
+		const spans = secret ? undefined : chipSpans(answer.document, "muted", true);
+		return FoldSummaryNode({ summary: { kind: "answer", text, spans }, nodeKey: key, more: `open:${index}` });
 	}
-	const { pills, note } = model.foldChoice(index);
+	const { pills, note, noteDocument } = model.foldChoice(index);
+	const open = `open:${index}`;
+	const other = answer.otherChosen ? chipSpans(answer.document, undefined, true) : undefined;
 	return FoldSummaryNode({
-		summary: { kind: "pills", pills, ...(note ? { note } : {}) },
+		summary: {
+			kind: "pills",
+			pills: other
+				? pills.map(pill =>
+						pill.act === open ? { ...pill, spans: [{ s: "accent", t: "✓ Other: " }, ...other] } : pill,
+					)
+				: pills,
+			note,
+			noteSpans: chipSpans(noteDocument, "em", true),
+		},
 		nodeKey: key,
-		more: `open:${index}`,
+		more: open,
 	});
 }
 
@@ -416,33 +474,24 @@ function Group(
 
 function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
 	const model = props.model;
-	if (model.note())
-		return (
-			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
-				<text role="omp.ask.note" text={noteEditHint(model)} />
-				<ActionButton
-					id="cancel"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
-					keys={cancelKbd()}
-				/>
-				<ActionButton
-					id="save-note"
-					label="Save"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
-					keys={actionKbd("tui.input.submit", "enter")}
-				/>
-			</row>
-		);
 	const active = model.active();
-	const field = typeof active === "number" ? model.field(active) : undefined;
-	const noteKeys =
-		field?.kind === "choice" && (isDropdown(field) || model.row() !== OTHER_ROW)
-			? isDropdown(field)
-				? ["alt", "n"]
-				: ["n"]
-			: undefined;
-	const enterSubmits = active === "submit" || model.sole;
+	// Enter on the Submit row presses its picked button: Submit, one of the form's actions, or Cancel.
+	const pressed = active === "submit" ? model.pressed() : undefined;
+	const enterSubmits = (active === "submit" && !pressed) || model.sole;
+	const enterTitle = (label: string): string => `${label}  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}`;
+	// A button Enter presses while picked on the Submit row.
+	const pickableButton = (id: string, entry: HtmlFormAction): JSXNode => {
+		const on = entry === pressed;
+		return (
+			<ActionButton
+				id={id}
+				label={entry.label}
+				title={on ? enterTitle(entry.label) : entry.label}
+				tone={on ? "accent" : undefined}
+				keys={on ? confirmKbd() : undefined}
+			/>
+		);
+	};
 	return (
 		<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
 			{props.remaining !== undefined ? (
@@ -453,20 +502,13 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				/>
 			) : null}
 			<spacer grow={1} />
-			<ActionButton id="cancel" label="Cancel" title="Cancel" />
-			{noteKeys ? (
-				<ActionButton
-					id="note"
-					label="Note"
-					title={`Add a note to the highlighted answer  ${keyLabel(noteKeys.join("+"))}`}
-					keys={noteKeys}
-				/>
-			) : null}
+			{model.actions.map(action => pickableButton(`${ACTION_ACT}${action.id}`, action))}
+			{pickableButton("cancel", CANCEL_ENTRY)}
 			<ActionButton
 				id="submit"
 				label="Submit"
-				tone="accent"
-				title={enterSubmits ? `Submit  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}` : "Submit"}
+				tone={pressed ? undefined : "accent"}
+				title={enterSubmits ? enterTitle("Submit") : "Submit"}
 				keys={enterSubmits ? confirmKbd() : undefined}
 			/>
 		</row>
@@ -500,6 +542,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
 		remaining: remaining(),
+		terminalCursor: props.terminalCursor?.() ?? false,
 	});
 	return (
 		<col
@@ -553,7 +596,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 					/>
 				) : null;
 			}}
-			{() => Actions({ model, remaining: remaining() })}
+			{() => (model.note() ? null : Actions({ model, remaining: remaining() }))}
 		</col>
 	);
 }

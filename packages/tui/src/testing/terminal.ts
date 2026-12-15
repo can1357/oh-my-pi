@@ -89,11 +89,14 @@ const BASE_CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: null,
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 };
 
 /** Printable text of a bare key id (`a`, `space`, `shift+a`), if it produces any. */

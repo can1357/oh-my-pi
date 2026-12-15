@@ -1,0 +1,20 @@
+// Provider-wire compat for the "tabbyapi" serving engine (TabbyAPI over
+// ExLlamaV2/V3). Rules-only: custom providers select it with models.yml
+// `type: tabbyapi`.
+
+provider "tabbyapi" {
+	endpoint-type "engine" {
+		// TabbyAPI is the OpenAI server for ExLlamaV2/V3.
+		alias "exllama" "exllamav2" "exllamav3"
+		detect owned-by="tabbyAPI"
+		// Unauthenticated; Sonar serves the same path under its own name.
+		detect get="/.well-known/serviceinfo" json-key="software.name" json-equals="TabbyAPI"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// `chat_template_kwargs` is an alias of `template_vars`, passed to the
+		// Jinja template, so both `thinking` and `enable_thinking` are sent for
+		// DeepSeek- and Qwen-style templates alike.
+		thinking-format "chat-template"
+	}
+}

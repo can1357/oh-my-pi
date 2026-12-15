@@ -34,7 +34,7 @@ const replyRule: RunEphemeralTurn = async () => ({
 });
 
 function createHarness(runEphemeralTurn: RunEphemeralTurn, hasModel = true) {
-	const dir = TempDir.createSync("@omfg-controller-");
+	const dir = TempDir.createSync("omfg-controller-");
 	dirs.push(dir);
 	const projectDir = dir.join("project");
 	const registered = Promise.withResolvers<void>();

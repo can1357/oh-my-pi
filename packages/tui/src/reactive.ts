@@ -203,7 +203,8 @@ class Computation<T> extends Owner implements Source {
 	state: State = DIRTY;
 	value: T | undefined = undefined;
 	readonly isEffect: boolean;
-	readonly #fn: (previous: T | undefined) => T;
+	/** Null once disposed: a dead computation never reruns, and must not keep what its closure captured. */
+	#fn: ((previous: T | undefined) => T) | null;
 	readonly #equals: Equals<T> | false;
 	readonly #tracksEpoch: boolean;
 	/** Whether a run completed, so `value` is a real previous value for `equals`. */
@@ -234,6 +235,9 @@ class Computation<T> extends Owner implements Source {
 		if (this.state === CHECK) {
 			for (const source of this.sources ?? []) {
 				source.refresh();
+				// A source refresh may dispose this (an owner pulling it removes an entry): stop checking
+				// the stale source list and never run a dead computation.
+				if (this.disposed) return;
 				if ((this.state as State) === DIRTY) break;
 			}
 			if (this.state === CHECK) {
@@ -248,6 +252,8 @@ class Computation<T> extends Owner implements Source {
 
 	#run(): void {
 		this.reset();
+		// A cleanup or an owned scope's disposal may have disposed this (a root disposing itself on rerun).
+		if (this.disposed) return;
 		const prevOwner = currentOwner;
 		const prevObserver = currentObserver;
 		const prevSources = currentSources;
@@ -261,7 +267,9 @@ class Computation<T> extends Owner implements Source {
 		let failure: { error: unknown } | null = null;
 		try {
 			if (this.#tracksEpoch) this.epoch?.();
-			next = this.#fn(this.value);
+			// Read after the epoch: its accessor is the caller's, and may have disposed this.
+			const fn = this.#fn;
+			if (fn) next = fn(this.value);
 		} catch (error) {
 			// An effect has no reader to rethrow to later; a computed keeps the error as its result.
 			if (this.isEffect) throw error;
@@ -324,9 +332,15 @@ class Computation<T> extends Owner implements Source {
 
 	override dispose(): void {
 		if (this.disposed) return;
-		super.dispose();
-		for (const source of this.sources ?? []) source.observers?.delete(this as Computation<unknown>);
-		this.sources = null;
+		// Roots created under this computation outlive it and keep it reachable through `owner`.
+		// Dropped first, so a cleanup that throws below cannot leave it behind.
+		this.#fn = null;
+		try {
+			super.dispose();
+		} finally {
+			for (const source of this.sources ?? []) source.observers?.delete(this as Computation<unknown>);
+			this.sources = null;
+		}
 	}
 }
 

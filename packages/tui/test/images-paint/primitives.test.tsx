@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
-import { fitSparkValues, peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 import {
 	CORPUS_DIR,
@@ -84,43 +83,6 @@ describe.skipIf(imageCases.length === 0)("primitives/image", () => {
 				dispose();
 			});
 			expect(failures).toEqual([]);
-		});
-	}
-});
-
-const SPARK_STYLES = {
-	"fraction-color": (glyph: string, _value: number, fraction: number) =>
-		theme.fg(fraction < 0.5 ? "success" : fraction < 0.8 ? "warning" : "error", glyph),
-};
-
-const sparkCases = cases("sparkline");
-describe.skipIf(sparkCases.length === 0)("primitives/sparkline", () => {
-	for (const corpusCase of sparkCases) {
-		test(corpusCase.case, () => {
-			const inputs = corpusCase.inputs as {
-				values?: (number | "NaN" | null)[];
-				options?: { min?: number; max?: number; gap?: string; style?: keyof typeof SPARK_STYLES };
-				points?: { at: number; value: number }[];
-				sinceMs?: number;
-				nowMs?: number;
-				host: string;
-			};
-			const stage = corpusCase.stages[0]!;
-			for (const width of corpusCase.widths) {
-				let row: string;
-				if (inputs.points) {
-					row = sparkline(peakBuckets(inputs.points, inputs.sinceMs!, inputs.nowMs!, width), { gap: "·" });
-				} else {
-					const values = inputs.values!.map(v => (v === "NaN" ? Number.NaN : (v ?? undefined)));
-					const options = inputs.options ?? {};
-					const fit = inputs.host.includes("fitSparkValues") && values.every(v => v !== undefined);
-					row = sparkline(fit ? fitSparkValues(values as number[], width) : values, {
-						...options,
-						style: options.style ? SPARK_STYLES[options.style] : undefined,
-					});
-				}
-				expect(firstCellDiff(stage.rows[String(width)] ?? [], [row])).toBeNull();
-			}
 		});
 	}
 });

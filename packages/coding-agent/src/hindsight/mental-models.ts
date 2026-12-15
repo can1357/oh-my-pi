@@ -2,8 +2,10 @@
  * Mental-model bootstrap, caching, and rendering for the Hindsight backend.
  *
  * Mental models are persisted, named summaries on the Hindsight server. They
- * are populated by a background reflect at create time and refreshed
- * automatically when consolidation runs (`refresh_after_consolidation: true`).
+ * are populated by a background reflect at create time, edited in `delta` mode
+ * when consolidation runs (`refresh_after_consolidation: true`), and rewritten
+ * from scratch weekly (`full_refresh_cron`) because `delta` edits do not hold
+ * the content to `max_tokens`.
  *
  * This module:
  *   1. **Seeds** a small, curated set of mental models on first session boot
@@ -41,13 +43,7 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { BankScope } from "./bank";
-import type {
-	HindsightClientApi,
-	MentalModelListResponse,
-	MentalModelMode,
-	MentalModelSummary,
-	MentalModelTrigger,
-} from "./client";
+import type { HindsightClientApi, MentalModelListResponse, MentalModelSummary, MentalModelTrigger } from "./client";
 import type { HindsightScoping } from "./config";
 import seedsData from "./seeds.json" with { type: "json" };
 
@@ -57,7 +53,7 @@ interface RawSeed {
 	source_query: string;
 	scopes: HindsightScoping[];
 	projectTagged: boolean;
-	trigger?: { mode?: MentalModelMode; refresh_after_consolidation?: boolean };
+	trigger?: MentalModelTrigger;
 	max_tokens?: number;
 	extra_tags?: string[];
 }
@@ -84,9 +80,14 @@ export interface MentalModelSeed {
  * seeds are skipped in `global` mode (where there is no project axis) and
  * `projectTagged` seeds inherit the scope's `retainTags`. In shared tagged
  * banks, project seeds use project-suffixed ids and accept matching legacy
- * bare ids as already present.
+ * bare ids as already present. `maxTokens` (`hindsight.mentalModelMaxTokens`)
+ * replaces every seed's built-in completion budget when set.
  */
-export function resolveSeedsForScope(scope: BankScope, scoping: HindsightScoping): MentalModelSeed[] {
+export function resolveSeedsForScope(
+	scope: BankScope,
+	scoping: HindsightScoping,
+	maxTokens?: number,
+): MentalModelSeed[] {
 	const out: MentalModelSeed[] = [];
 	for (const seed of BUILTIN_SEEDS) {
 		if (!seed.scopes.includes(scoping)) continue;
@@ -97,7 +98,7 @@ export function resolveSeedsForScope(scope: BankScope, scoping: HindsightScoping
 			name: seed.name,
 			sourceQuery: seed.source_query,
 			tags,
-			maxTokens: seed.max_tokens,
+			maxTokens: maxTokens ?? seed.max_tokens,
 			trigger: seed.trigger,
 			legacyIds: id === seed.id ? undefined : [seed.id],
 		});

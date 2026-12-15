@@ -101,11 +101,12 @@ Shared fields for every transport:
 - `enabled?: boolean` — skip this server when `false`, unless the active-profile user `enabledServers` allowlist names it
 - `timeout?: number` — MCP request timeout in milliseconds; `0` disables client-side MCP timeouts
 - `requestIdFormat?: "number" | "string"` — outgoing JSON-RPC request-id encoding; defaults to per-transport integers. `"string"` uses collision-resistant snowflake IDs. This OMP-specific field is read only from OMP-native files, root `mcp.json` / `.mcp.json`, and OMP extension packages; configs translated from other tools ignore it.
+- `platforms?: string[]` — `process.platform` values the server runs on, such as `["win32"]` or `["darwin", "linux"]`; omit to run everywhere. See [Platform-scoped servers](#platform-scoped-servers). OMP-specific, like `requestIdFormat`.
 - `instructions?: boolean` — include server-provided instructions in the system prompt (default: `true`). Set `false` to omit that server's instructions without disabling its tools. Like `requestIdFormat`, this is OMP-specific and is ignored in configs translated from other tools.
 - `auth?: { ... }` — stored-credential metadata; managed credential injection is implemented for OAuth
 - `oauth?: { ... }` — explicit OAuth client and callback settings used during auth/reauth
 
-Disable instructions when a server's guidance conflicts with your tool policy or adds unwanted context to every request, including subagent requests. If no connected server contributes instructions, the MCP Server Instructions section is omitted entirely. `instructions` does not distinguish connections: when two entries under different names describe the same endpoint, only the higher-priority entry is kept, together with its own `instructions` value, so set the option on the entry that wins (see `/mcp list`). A changed value applies to an already-connected server after `/mcp reload`.
+Disable instructions when a server's guidance conflicts with your tool policy or adds unwanted context to every request, including subagent requests. If no connected server contributes instructions, the MCP Server Instructions section is omitted entirely. Once a conversation has started, the system prompt keeps the instructions and mounted-command routes it was built with: servers that connect, reconnect with new instructions, or disconnect later (including `o2ctl mcp` mounts) reach the model as a hidden notice before its next request, so the cached prompt prefix survives; the next full prompt rebuild absorbs them. `instructions` does not distinguish connections: when two entries under different names describe the same endpoint, only the higher-priority entry is kept, together with its own `instructions` value, so set the option on the entry that wins (see `/mcp list`). A changed value applies to an already-connected server after `/mcp reload`.
 
 `OMP_MCP_TIMEOUT_MS` has process-wide precedence over every per-server `timeout`. Set it to `0` to disable client-side timeouts, or to a positive millisecond value such as `120000`. If it is unset or invalid, OMP uses the server value and then the default (10 minutes for tool calls, 30 seconds otherwise); invalid values are logged and ignored.
 
@@ -486,6 +487,44 @@ An explicit enable always wins:
 - `mcp.builtinTransforms: false` turns every built-in transform off.
 
 `omp read` does not apply built-in transforms.
+
+## Platform-scoped servers
+
+One user `mcp.json` synced across machines can hold servers that exist only on some operating systems. List those in `platforms`:
+
+```json
+{
+	"mcpServers": {
+		"windbg": { "type": "stdio", "command": "windbg-mcp", "platforms": ["win32"] }
+	}
+}
+```
+
+On any other platform discovery skips the server: it does not start, contributes no tools or instructions, and reports no error. `/mcp list` shows it under **Other platforms** with its platform list and file, and the `/extensions` dashboard shows it as disabled. Valid values are `aix`, `android`, `cygwin`, `darwin`, `freebsd`, `haiku`, `linux`, `netbsd`, `openbsd`, `sunos`, and `win32`; a list naming anything else is ignored with a warning, so the server runs everywhere.
+
+`enabled: true` on the entry does not override `platforms`. `/mcp enable <name>` (or the name in the user `enabledServers` list) does: the server then starts regardless of `platforms`.
+
+## Scoping a session to named servers
+
+`mcp.allowedServers` lists the MCP servers a session loads; while it is non-empty, every other discovered server is skipped, whatever source defines it (OMP, other tools' configs, plugins, `-e` packages). `--only-mcp <names>` sets it for one run:
+
+```sh
+omp --only-mcp cauldron,project
+```
+
+The list matches server names after discovery, so a same-named entry from a higher-priority source still wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply to the named servers. A name no source defines is skipped silently. Mounted servers (`o2ctl mcp mount`) are not affected, and servers added with `/mcp add` during a scoped session load only if their name is listed.
+
+## On-disk servers in ACP sessions
+
+`omp acp` sessions load only the MCP servers the ACP host passes in `session/new.mcpServers`; on-disk configs are not discovered. To use on-disk servers with a host that cannot pass them, name them in `mcp.acpServers`, for example in a `--config` overlay the host's launch command passes:
+
+```yaml
+# acp-mcp.yml, used as: omp acp --config acp-mcp.yml
+mcp:
+  acpServers: [linear, github]
+```
+
+Each ACP session then also loads those servers from the on-disk configs. A host server with the same name wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply, and servers not named in the list do not start.
 
 ## `/mcp add` vs editing JSON directly
 

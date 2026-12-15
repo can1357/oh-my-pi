@@ -7,13 +7,14 @@ import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/config/spinner-interval";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import titleSystemPrompt from "../src/prompts/system/title-system.md" with { type: "text" };
 import {
 	disposeTerminalTitleState,
 	generateSessionTitle,
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -289,6 +290,52 @@ describe("title generator", () => {
 		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
 	});
 
+	/** An example title the default title prompt shows, read from the prompt so its wording can change. */
+	const promptExampleTitle = (() => {
+		const titles = Array.from(titleSystemPrompt.matchAll(/<title>([^<\n]+)<\/title>/g), match => match[1]);
+		const example = titles.find(title => title !== "none" && !title.includes("words"));
+		if (!example) throw new Error("Expected an example title in title-system.md");
+		return example;
+	})();
+
+	it("tries the next title model when a reply copies a title-prompt example", async () => {
+		const primary = anthropic("claude-haiku-4-5");
+		const fallback = sonnet();
+		const complete = mockComplete(model =>
+			textReply(
+				model.id === primary.id
+					? `<title>${promptExampleTitle.toLowerCase()}</title>`
+					: "<title>Fix resolver errors</title>",
+			),
+		);
+		const settings = Settings.isolated({ modelRoles: { tiny: ref(primary), smol: ref(fallback) } });
+
+		expect(await generateSessionTitle("Investigate resolver errors", registry([primary, fallback]), settings)).toBe(
+			"Fix resolver errors",
+		);
+		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
+	});
+
+	it.each([
+		["discards", undefined, null],
+		["keeps, under a custom prompt,", "Name it in 1-3 words.", promptExampleTitle],
+	])("%s a local tiny title equal to a title-prompt example", async (_label, customPrompt, expected) => {
+		const localModel = bundled("local", "lfm2.5-230m");
+		vi.spyOn(tinyTitleClient, "generate").mockResolvedValue(promptExampleTitle);
+
+		expect(
+			await generateSessionTitle(
+				"<chat>\n<user>\nlist open PRs\n</user>\n</chat>",
+				registry([localModel]),
+				tinySettings(localModel),
+				undefined,
+				undefined,
+				undefined,
+				customPrompt,
+			),
+		).toBe(expected);
+	});
+
 	it.each([
 		["missing", async () => undefined, "title-generator: no API key", { reason: "missing-api-key" }],
 		[
@@ -409,21 +456,21 @@ describe("title generator", () => {
 	});
 
 	it("preserves routed current-model title fallback for distinct @upstream routes", async () => {
-		const base = bundled("openrouter", "google/gemini-2.5-flash");
+		const base = bundled("openrouter", "google/gemini-3.5-flash");
 		const route = (upstream: string) =>
-			resolveModelOverride([`openrouter/google/gemini-2.5-flash@${upstream}`], {
+			resolveModelOverride([`openrouter/google/gemini-3.5-flash@${upstream}`], {
 				getAvailable: () => [base],
 			} as never).model!;
 		const openaiRouted = route("openai");
-		expect(formatModelStringWithRouting(route("cerebras"))).toBe("openrouter/google/gemini-2.5-flash@cerebras");
-		expect(formatModelStringWithRouting(openaiRouted)).toBe("openrouter/google/gemini-2.5-flash@openai");
+		expect(formatModelStringWithRouting(route("cerebras"))).toBe("openrouter/google/gemini-3.5-flash@cerebras");
+		expect(formatModelStringWithRouting(openaiRouted)).toBe("openrouter/google/gemini-3.5-flash@openai");
 		const complete = mockComplete(model =>
 			formatModelStringWithRouting(model).endsWith("@cerebras")
 				? errorReply("upstream cerebras failed")
 				: textReply("<title>Routed Recovery</title>"),
 		);
 		const settings = Settings.isolated({
-			modelRoles: { tiny: "openrouter/google/gemini-2.5-flash@cerebras" },
+			modelRoles: { tiny: "openrouter/google/gemini-3.5-flash@cerebras" },
 			"retry.modelFallback": true,
 		});
 
@@ -431,8 +478,8 @@ describe("title generator", () => {
 			await generateSessionTitle("Investigate routing", registry([base]), settings, undefined, openaiRouted),
 		).toBe("Routed Recovery");
 		expect(complete.mock.calls.map(call => formatModelStringWithRouting(call[0]))).toEqual([
-			"openrouter/google/gemini-2.5-flash@cerebras",
-			"openrouter/google/gemini-2.5-flash@openai",
+			"openrouter/google/gemini-3.5-flash@cerebras",
+			"openrouter/google/gemini-3.5-flash@openai",
 		]);
 	});
 
@@ -518,6 +565,18 @@ describe("terminal title runtime", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let native: WindowsConsoleTitleMock;
+	// Host terminal markers decide whether the title animates (WSL, VS Code) or outrank VS Code detection; hide them.
+	const hostTerminalEnvKeys = [
+		"TERM_PROGRAM",
+		"VSCODE_PID",
+		"WSL_DISTRO_NAME",
+		"WSL_INTEROP",
+		"KITTY_WINDOW_ID",
+		"GHOSTTY_RESOURCES_DIR",
+		"WEZTERM_PANE",
+		"ITERM_SESSION_ID",
+	] as const;
+	let savedHostTerminalEnv: Record<string, string | undefined> = {};
 
 	// Titles emitted (newest last) through either sink since the last reset.
 	function emittedTitles(): string[] {
@@ -537,6 +596,8 @@ describe("terminal title runtime", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		savedHostTerminalEnv = Object.fromEntries(hostTerminalEnvKeys.map(key => [key, Bun.env[key]]));
+		for (const key of hostTerminalEnvKeys) delete Bun.env[key];
 		prevHeadless = setTerminalHeadless(false);
 		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
@@ -563,6 +624,11 @@ describe("terminal title runtime", () => {
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
+		for (const key of hostTerminalEnvKeys) {
+			const value = savedHostTerminalEnv[key];
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
 	});
 
 	it("keeps an extension override verbatim across run-state changes and real spinner ticks", () => {
@@ -602,30 +668,6 @@ describe("terminal title runtime", () => {
 		expectWorkingSeparator(last, "my-session");
 	});
 
-	it("dedupes direct writes after sanitizing the title", () => {
-		setTerminalTitle("direct title\u0000");
-		setTerminalTitle("direct title");
-
-		expect(emittedTitles()).toEqual(["direct title"]);
-		// The native mock only fires on win32; OSC is the sink elsewhere. Exactly one sink fires once.
-		if (process.platform === "win32") {
-			expect(writes).toHaveLength(0);
-			expect(native.titles).toEqual(["direct title"]);
-		} else {
-			expect(writes).toHaveLength(1);
-			expect(native.titles).toEqual([]);
-		}
-	});
-
-	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
-		withPlatform("win32", () => {
-			setTerminalTitle("native Ω");
-			setTerminalTitle("native Ω");
-			expect(native.titles).toEqual(["native Ω"]);
-			expect(writes).toEqual([]);
-		});
-	});
-
 	it("animates the working title on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitleSpinnerStyle("line");
@@ -663,6 +705,20 @@ describe("terminal title runtime", () => {
 		}
 	});
 
+	it("keeps the working title static in VS Code's integrated terminal", () => {
+		// A ticking title makes VS Code redraw its tab list and drop close clicks.
+		Bun.env.TERM_PROGRAM = "vscode";
+		withPlatform("linux", () => {
+			setSessionTerminalTitle("vscode-project");
+			resetEmitted();
+			setTerminalTitleState("working");
+			expect(emittedTitles()).toEqual(["π : vscode-project"]);
+			resetEmitted();
+			vi.advanceTimersByTime(DEFAULT_TITLE_SPINNER_INTERVAL_MS * 4);
+			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
 	it("reclaims the Windows console title after another process replaces it (#16842)", () => {
 		// A child omp attached to the pane's console retitled it; the dedupe cache must not swallow the re-emit.
 		withPlatform("win32", () => {
@@ -683,21 +739,6 @@ describe("terminal title runtime", () => {
 		});
 	});
 
-	it("falls back to OSC verbatim when a direct title fails the native path on Windows, pinning the spinner off", () => {
-		withPlatform("win32", () => {
-			native.succeeds = false;
-			setTerminalTitle("custom direct");
-			expect(emittedTitles()).toEqual(["custom direct"]);
-			expect(native.titles).toEqual([]);
-
-			setTerminalTitleState("working");
-			resetEmitted();
-			vi.advanceTimersByTime(400);
-			expect(emittedTitles()).toEqual([]);
-			expect(vi.getTimerCount()).toBe(0);
-		});
-	});
-
 	it("pins the working title static when the native path fails mid-spinner on Windows", () => {
 		withPlatform("win32", () => {
 			setSessionTerminalTitle("windows-project");
@@ -711,6 +752,23 @@ describe("terminal title runtime", () => {
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
+	it("keeps the title prefix, stripped of control characters, on the static title written after the native path fails on Windows (#20839)", () => {
+		withPlatform("win32", () => {
+			// BEL/ESC in the prefix would end the raw OSC title early and inject sequences.
+			setTerminalTitlePrefix("\u001b🔵\u0007");
+			try {
+				setSessionTerminalTitle("windows-project");
+				setTerminalTitleState("working");
+				resetEmitted();
+				native.succeeds = false;
+				setSessionTerminalTitle("windows-project-2");
+				expect(emittedTitles().at(-1)).toBe("🔵 π : windows-project-2");
+			} finally {
+				setTerminalTitlePrefix("");
+			}
 		});
 	});
 

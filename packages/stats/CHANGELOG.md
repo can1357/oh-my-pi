@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Fixed uneven trend chart alignment across tiles in the same row of the stats overview, including tiles without hints ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed an issue where local artifact checkouts with many symlinks or symlink loops could cause `omp stats` to use excessive resources or omit project usage during full syncs and live updates ([#22304](https://github.com/can1357/oh-my-pi/pull/22304) by [@koeria](https://github.com/koeria)).
+
+## [19.4.1] - 2026-12-01
+
+### Fixed
+
+- Fixed the stats database being left without its schema when setup hit a temporary SQLite lock. Retries now finish setting up the database correctly ([#21254](https://github.com/can1357/oh-my-pi/pull/21254) by [@jerryfane](https://github.com/jerryfane)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

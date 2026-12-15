@@ -43,6 +43,8 @@ function managerWith(name: string, config: MCPServerConfig, source: object) {
 	return {
 		getServerConfig: (requested: string) => (requested === name ? config : undefined),
 		getSource: (requested: string) => (requested === name ? source : undefined),
+		// A configured server, not an `o2ctl mcp` mount.
+		describeServer: (requested: string) => (requested === name ? { origin: "config" } : undefined),
 	} as unknown as NonNullable<SlashCommandRuntime["mcpManager"]>;
 }
 

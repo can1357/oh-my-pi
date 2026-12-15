@@ -46,7 +46,7 @@ it("keeps /context focused fullscreen during a live turn and restores the draft"
 	const pending = session.prompt("run background fixture");
 	try {
 		await withTimeout(entered.promise, 2000, "fixture never entered model call");
-		mode.handleContextCommand();
+		await mode.handleContextCommand();
 		const overlay = mode.shell.overlays.top()!;
 		expect(within(overlay.node, mode.shell.focused())).toBe(true);
 		// Fullscreen: the viewer takes the alternate screen.
@@ -79,7 +79,7 @@ it("keeps /context focused fullscreen during a live turn and restores the draft"
 		expect(mode.composer.text()).toBe("draft must survive");
 		expect(abort).not.toHaveBeenCalled();
 		expect(mock.calls).toHaveLength(1);
-		mode.handleContextCommand();
+		await mode.handleContextCommand();
 		mode.handleToolsCommand();
 		expect(mode.shell.overlays.open()).toBe(false);
 		expect(mode.shell.dock.slot("report").occupied()).toBe(true);

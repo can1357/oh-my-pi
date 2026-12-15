@@ -129,7 +129,12 @@ describe("ModelRegistry", () => {
 			openRouterRouting: { only: ["example"], onyl: ["example"] },
 			vercelGatewayRouting: { order: ["example"], oder: [] },
 			reasoningEffortMap: { high: "high", hgh: "high" },
-			whenThinking: { supportsStroe: false, reasoningDisableMode: "none", extraBody: nested, whenThinking: {} },
+			whenThinking: {
+				supportsStroe: false,
+				reasoningDisableMode: "none-effort",
+				extraBody: nested,
+				whenThinking: {},
+			},
 			extraBody: { supportsStroe: false, ...nested },
 			defaultLevel: "high",
 		};

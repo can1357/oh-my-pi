@@ -29,6 +29,20 @@ pub(crate) enum StackedRepeats {
 	Refused,
 }
 
+/// What a BRE `\|` is to the check of a back-reference's group ([`Groups`]).
+///
+/// GNU grep, sed and nl read `\|` as alternation, so a group closed before it
+/// cannot be named after it: `\(a\)\|\(b\)\1` is refused. Under `sed --posix`
+/// GNU sed reads `\|` as an ordinary `|`, which starts no alternative, and
+/// takes that pattern. Only the check reads it so: the translation writes
+/// `\|` as alternation under both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum EscapedBar {
+	Alternation,
+	Ordinary,
+}
+
 /// How a bracket range reads where case does not matter. glibc checks the
 /// range against the upper case of its ends, in the locale's rules, and
 /// refuses one whose upper-cased ends run backwards: `[Z-a]`, and in a UTF-8
@@ -105,7 +119,8 @@ pub(crate) enum BreError {
 	IntervalTooBig,
 	/// An ERE ending in an unescaped `\`.
 	TrailingBackslash,
-	/// An ERE back-reference to a group that is not closed before it.
+	/// A back-reference to a group that is not closed before it in its own
+	/// alternative ([`Groups`]).
 	InvalidBackReference,
 }
 
@@ -160,7 +175,8 @@ impl BreError {
 ///
 /// Malformed patterns are refused with glibc's error, as GNU grep and sed do:
 /// unbalanced `\(`/`\)`, an unclosed or malformed `\{…\}`, a back-reference
-/// to a group not yet closed, a trailing `\`, and bad bracket expressions.
+/// to a group not closed before it in its own alternative ([`Groups`]), a
+/// trailing `\`, and bad bracket expressions.
 /// `case` controls how bracket ranges are read; `encoding` controls how
 /// non-ASCII characters are represented.
 pub(crate) fn bre_to_ere(
@@ -170,13 +186,23 @@ pub(crate) fn bre_to_ere(
 	case: RangeCase,
 	encoding: Encoding,
 ) -> Result<String, BreError> {
+	bre_to_ere_with_bar(pattern, backrefs, stacked, EscapedBar::Alternation, case, encoding)
+}
+
+/// [`bre_to_ere`], where `bar` says whether `\|` starts an alternative for
+/// the check of a back-reference's group: it does not under `sed --posix`.
+pub(crate) fn bre_to_ere_with_bar(
+	pattern: &str,
+	backrefs: Backrefs,
+	stacked: StackedRepeats,
+	bar: EscapedBar,
+	case: RangeCase,
+	encoding: Encoding,
+) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
-	// Numbers of the groups still open, how many were opened, and a bit per
-	// closed group `\1`-`\9` may name.
-	let mut open_groups = Vec::new();
-	let mut groups = 0u32;
-	let mut closed_groups = 0u16;
+	// The groups opened so far, and which of them `\1`-`\9` may name.
+	let mut groups = Groups::default();
 	// Where each open group starts in `result`, and where the last repeatable
 	// piece starts: a quantifier stacked on another wraps that piece.
 	let mut group_starts = Vec::new();
@@ -209,17 +235,13 @@ pub(crate) fn bre_to_ere(
 					chars.next();
 					group_starts.push(result.len());
 					result.push('('); // Group start
-					groups += 1;
-					open_groups.push(groups);
+					groups.open();
 					has_atom = false;
 					anchored = false;
 				},
 				Some(')') => {
 					chars.next();
-					let group = open_groups.pop().ok_or(BreError::UnmatchedCloseParen)?;
-					if group <= 9 {
-						closed_groups |= 1 << group;
-					}
+					groups.close().ok_or(BreError::UnmatchedCloseParen)?;
 					result.push(')'); // Group end
 					piece_start = group_starts.pop().unwrap_or(token_start);
 					not_atom = true;
@@ -250,6 +272,9 @@ pub(crate) fn bre_to_ere(
 				Some('|') => {
 					chars.next();
 					result.push('|'); // Alternation operator
+					if bar == EscapedBar::Alternation {
+						groups.alternative();
+					}
 					has_atom = false;
 					anchored = false;
 				},
@@ -290,7 +315,7 @@ pub(crate) fn bre_to_ere(
 					let v = *v;
 					chars.next();
 					if let Some(group @ 1..=9) = v.to_digit(10)
-						&& closed_groups & (1 << group) == 0
+						&& !groups.may_name(group)
 					{
 						return Err(BreError::InvalidBackReference);
 					}
@@ -386,7 +411,7 @@ pub(crate) fn bre_to_ere(
 		}
 	}
 
-	if !open_groups.is_empty() {
+	if groups.any_open() {
 		return Err(BreError::UnmatchedParen);
 	}
 	Ok(result)
@@ -400,6 +425,77 @@ fn group_stacked(result: &mut String, start: usize, stacked: bool) {
 		result.insert_str(start, "(?:");
 		result.push(')');
 	}
+}
+
+/// The groups of a pattern, and which of them a back-reference may name. As
+/// GNU grep and sed read a pattern, `\1`-`\9` names a group closed before it
+/// in its own alternative. A group closed in an earlier alternative of an
+/// alternation that also holds the reference is not one of them, so
+/// `\(a\)\|\(b\)\1` and `\(\(a\)\|\(b\)\2\)` are refused, while every group
+/// that a closed group holds is, whichever of its alternatives holds it, so
+/// `\(\(a\)\|b\)\2` is taken.
+#[derive(Default)]
+struct Groups {
+	/// How many groups have opened.
+	opened: u32,
+	/// The groups still open, the innermost last.
+	open: Vec<OpenGroup>,
+	/// The groups a back-reference may name here, a bit for each of 1 to 9.
+	referable: u16,
+}
+
+/// A group that is still open.
+struct OpenGroup {
+	/// Its number.
+	number: u32,
+	/// The groups a back-reference could name where it opened, which is where
+	/// each of its alternatives starts.
+	referable: u16,
+	/// The groups closed inside it so far, in any of its alternatives.
+	closed: u16,
+}
+
+impl Groups {
+	/// Opens the next group.
+	fn open(&mut self) {
+		self.opened += 1;
+		self.open.push(OpenGroup { number: self.opened, referable: self.referable, closed: 0 });
+	}
+
+	/// Closes the innermost open group, after which it and every group it
+	/// holds may be named; `None` where no group is open.
+	fn close(&mut self) -> Option<()> {
+		let group = self.open.pop()?;
+		let closed = group.closed | group_bit(group.number);
+		self.referable = group.referable | closed;
+		if let Some(outer) = self.open.last_mut() {
+			outer.closed |= closed;
+		}
+		Some(())
+	}
+
+	/// Starts the next alternative of the innermost open group, or of the
+	/// whole pattern: the groups closed in its earlier alternatives may no
+	/// longer be named.
+	fn alternative(&mut self) {
+		self.referable = self.open.last().map_or(0, |group| group.referable);
+	}
+
+	/// Whether a back-reference here may name `group`.
+	const fn may_name(&self, group: u32) -> bool {
+		self.referable & group_bit(group) != 0
+	}
+
+	/// Whether a group is still open.
+	const fn any_open(&self) -> bool {
+		!self.open.is_empty()
+	}
+}
+
+/// The bit of `group` in [`Groups`]' sets; none for a group past 9, which no
+/// back-reference names.
+const fn group_bit(group: u32) -> u16 {
+	if group <= 9 { 1 << group } else { 0 }
 }
 
 /// Appends the literal `c` and returns where its piece starts. In
@@ -956,11 +1052,8 @@ pub(crate) fn ere_to_rust(
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	let mut has_atom = false;
-	// Numbers of the groups still open, the count opened so far, and a bit
-	// per closed group `\1`-`\9` may name.
-	let mut open_groups = Vec::new();
-	let mut groups = 0u32;
-	let mut closed_groups = 0u16;
+	// The groups opened so far, and which of them `\1`-`\9` may name.
+	let mut groups = Groups::default();
 	// Where each open group starts in `result`, where the last repeatable
 	// piece starts, and whether the previous token was a quantifier: glibc
 	// reads `a*?` as `(a*)?`, the target engines as a lazy star.
@@ -976,7 +1069,7 @@ pub(crate) fn ere_to_rust(
 				match chars.next() {
 					Some(next) => {
 						if let Some(group @ 1..=9) = next.to_digit(10)
-							&& closed_groups & (1 << group) == 0
+							&& !groups.may_name(group)
 						{
 							return Err(BreError::InvalidBackReference);
 						}
@@ -995,19 +1088,13 @@ pub(crate) fn ere_to_rust(
 				continue;
 			},
 			'(' => {
-				groups += 1;
-				open_groups.push(groups);
+				groups.open();
 				group_starts.push(token_start);
 				has_atom = false;
 			},
 			')' => {
-				match open_groups.pop() {
-					Some(group) => {
-						if group <= 9 {
-							closed_groups |= 1 << group;
-						}
-						piece_start = group_starts.pop().unwrap_or(token_start);
-					},
+				match groups.close() {
+					Some(()) => piece_start = group_starts.pop().unwrap_or(token_start),
 					// GNU grep reads a `)` that closes no group as a literal.
 					None if grep => {
 						result.push('\\');
@@ -1017,7 +1104,11 @@ pub(crate) fn ere_to_rust(
 				}
 				has_atom = true;
 			},
-			'|' | '^' | '$' => has_atom = false,
+			'|' => {
+				groups.alternative();
+				has_atom = false;
+			},
+			'^' | '$' => has_atom = false,
 			'*' | '+' | '?' if !has_atom => {
 				return Err(BreError::RepetitionOperandMissing);
 			},
@@ -1061,7 +1152,7 @@ pub(crate) fn ere_to_rust(
 		}
 		result.push(c);
 	}
-	if !open_groups.is_empty() {
+	if groups.any_open() {
 		return Err(BreError::UnmatchedParen);
 	}
 
@@ -1455,6 +1546,56 @@ mod tests {
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
+		}
+	}
+
+	/// A back-reference names a group closed before it in its own
+	/// alternative, and every group that a closed group holds; GNU grep 3.11
+	/// refuses the others with "Invalid back reference", measured. Regressed:
+	/// a group closed in another alternative was taken. A group closed before
+	/// the alternation that holds the reference is named from each of its
+	/// alternatives, so `\(a\)\(b\|\1\)` is taken, as GNU takes it.
+	#[test]
+	fn a_back_reference_names_a_group_closed_in_its_own_alternative() {
+		for pattern in [r"\(a\)\|\(b\)\1", r"\(a\)\|b\1", r"\(\(a\)\|\(b\)\2\)", r"\(a\1\)", r"a\1"] {
+			assert_eq!(ere_err(pattern), Some(BreError::InvalidBackReference), "{pattern}");
+		}
+		for pattern in [
+			r"\(\(a\)\|b\)\2",
+			r"\(\(a\)\|b\)\1",
+			r"\(a\)x\|\(b\)\2",
+			r"\(a\)\|\(b\)\2",
+			r"\(b\)\1",
+			r"\(a\)\(b\|\1\)",
+		] {
+			assert_eq!(ere_err(pattern), None, "{pattern}");
+		}
+	}
+
+	/// The same in an ERE, for grep and for sed.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn an_ere_back_reference_names_a_group_closed_in_its_own_alternative() {
+		for grep in [true, false] {
+			for pattern in [r"(a)|(b)\1", r"(a)|b\1", r"((a)|(b)\2)", r"(a\1)", r"a\1"] {
+				assert_eq!(
+					ere_to_rust(pattern, grep, RangeCase::Exact, Encoding::Utf8),
+					Err(BreError::InvalidBackReference),
+					"{pattern}"
+				);
+			}
+			for pattern in [
+				r"((a)|b)\2",
+				r"((a)|b)\1",
+				r"(a)x|(b)\2",
+				r"(a)|(b)\2",
+				r"(b)\1",
+				r"(a)*\1",
+				r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\9",
+				r"(a)(b|\1)",
+			] {
+				assert!(ere_to_rust(pattern, grep, RangeCase::Exact, Encoding::Utf8).is_ok(), "{pattern}");
+			}
 		}
 	}
 }

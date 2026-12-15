@@ -1,6 +1,8 @@
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
+import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
@@ -13,6 +15,8 @@ export interface SubcommandDef {
 	description: string;
 	/** Usage hint shown as dim ghost text, e.g. "<name> [--scope project|user]". */
 	usage?: string;
+	/** The exact name, without any further arguments, is a reviewed mid-draft action. */
+	inline?: true;
 }
 
 /** Declarative builtin slash command metadata used by autocomplete and help UI. */
@@ -24,6 +28,8 @@ export interface BuiltinSlashCommand {
 	icon?: SlashCommandIconName;
 	/** Whether the command consumes text after the command name; the dispatcher refuses arguments otherwise. */
 	allowArgs?: boolean;
+	/** The argument is one model selector (`/model opus:high:fast`), completed by the model mention palette. */
+	modelArgument?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
 	subcommands?: SubcommandDef[];
 	/**
@@ -61,8 +67,10 @@ export interface SlashCommandRuntime {
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
-	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
-	output: (text: string) => Promise<void> | void;
+	/** Emit text to the operator. Only the TUI uses the status presentation options. */
+	output: (text: string, options?: ShowStatusOptions) => Promise<void> | void;
+	/** Display a rejected command without a success indicator. Text-only hosts use `output`. */
+	warn?: (text: string) => void;
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
@@ -106,7 +114,9 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
+	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
@@ -121,6 +131,10 @@ type SlashCommandHandler<Runtime> =
 
 /** Unified slash-command spec consumed by both TUI and ACP dispatchers. */
 export interface SlashCommandSpec extends BuiltinSlashCommand {
+	/** Bare invocation is useful within a draft and neither consumes nor replaces it. */
+	inline?: true;
+	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
+	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
 	/** ACP-specific override for `description` in `available_commands_update`. */
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */

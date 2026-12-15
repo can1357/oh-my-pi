@@ -9,7 +9,7 @@ import type { ToolUsageStats } from "@oh-my-pi/omp-stats/types";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-tool-stats-");
+installStatsTestIsolation("pi-stats-tool-stats-");
 
 const MODEL = "gpt-5.4";
 const PROVIDER = "openai";

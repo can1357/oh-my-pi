@@ -59,7 +59,7 @@ use bstr::BString;
 use omp_builtins::read_process_umask as process_umask;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Dir, Leftover, Sessions, Shared, child_end};
+use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, child_end};
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, PgroupSpec,
@@ -611,6 +611,7 @@ pub(super) fn spawn(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
+	changes: Option<SpawnChanges>,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let SpawnSpec {
 		path,
@@ -680,20 +681,71 @@ pub(super) fn spawn(
 	let pumps = Pumps::new(pumps, feeds, &tracker);
 	let program =
 		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
-	let direct = |fds: &[(i32, Source)]| match &redirs {
-		Some(redirs) => fork_redirs(&program, fds, place, redirs),
-		None => launch(&shared.state, &program, fds, place),
-	};
+	// A setuid program would refuse (or escape) the filter: untracked. A
+	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match report {
-		Some(report) => report.launch(&shared.state, &program, &mut fds, place, direct),
-		None => (direct(&fds), None),
+	let (seccomp, channel) = if changes.is_some()
+		&& seccomp::supported()
+		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
+	{
+		match seccomp::ChildSetup::new() {
+			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
+			Err(_) => (None, None),
+		}
+	} else {
+		(None, None)
 	};
 	#[cfg(not(target_os = "linux"))]
-	let launched = direct(&fds);
+	let seccomp: Option<Seccomp> = None;
+	#[cfg(not(target_os = "linux"))]
+	drop(changes);
+	let direct = |fds: &[(i32, Source)]| match &redirs {
+		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
+		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
+	};
+	// A spare runs the program as an already started interpreter: nothing
+	// can apply limits, a terminal, tracking or a measuring helper before
+	// its start-up any more.
+	#[cfg(target_os = "linux")]
+	let tracked = seccomp.is_some() || report.is_some();
+	#[cfg(not(target_os = "linux"))]
+	let tracked = false;
+	let warm = (shared.config.warm_python
+		&& !tracked
+		&& redirs.is_none()
+		&& ctty.is_none()
+		&& tty.is_none()
+		&& rlimits.is_empty()
+		&& place == Place::Session)
+		.then(|| warm::Job::new(path, argv, env, cwd))
+		.flatten()
+		.and_then(|job| warm::claim(shared, &job, &program, &fds))
+		.map(|pid| Ok((pid, Place::Session)));
+	#[cfg(target_os = "linux")]
+	let (launched, report) = match (warm, report) {
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
+		(None, Some(report)) => {
+			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
+		},
+		(None, None) => (direct(&fds), None),
+	};
+	#[cfg(not(target_os = "linux"))]
+	let launched = warm.unwrap_or_else(|| direct(&fds));
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
+	#[cfg(target_os = "linux")]
+	{
+		// Every `Command` holding a reference is gone with the launch: this
+		// closes our copy of the child socket, so the supervisor sees end of
+		// file at once when no child sent a listener.
+		drop(seccomp);
+		if let (Some(channel), Some(changes)) = (channel, &changes) {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
+			channel.start_supervisor(collector.clone());
+		}
+	}
 	let (pid, place) = launched?;
 	if let PgroupSpec::Job { .. } = pgroup
 		&& let Place::Group(pgid) = place
@@ -750,6 +802,11 @@ pub(super) fn spawn(
 		awaited: false,
 		#[cfg(target_os = "linux")]
 		report,
+		#[cfg(target_os = "linux")]
+		collector: changes.and_then(|changes| match changes {
+			SpawnChanges::Child(collector) => Some(collector),
+			SpawnChanges::Shared(_) => None,
+		}),
 	}))
 }
 
@@ -759,11 +816,13 @@ fn launch(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
 	place: Place,
+	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec.
+	// to the child's group before the exec, nor install a seccomp filter.
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	if prog.rlimits.is_empty()
+	if seccomp.is_none()
+		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
 		&& let Some(add_chdir) = state.add_chdir
@@ -773,7 +832,7 @@ fn launch(
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
-	fork_exec(prog, fds, place)
+	fork_exec(prog, fds, place, seccomp.cloned())
 }
 
 /// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
@@ -897,7 +956,12 @@ impl Exec {
 /// itself. std would `execvp`, whose libc retries a file without `#!` as a
 /// `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
 /// script in-engine, like bash.
-fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
+fn fork_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<Seccomp>,
+) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let mut cmd = Command::new(OsStr::from_bytes(prog.path));
 	cmd.current_dir(OsStr::from_bytes(prog.cwd));
@@ -962,6 +1026,10 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 				if libc::setrlimit(*res, lim) != 0 {
 					return Err(io::Error::last_os_error());
 				}
+			}
+			// Last: the filter must not see the setup above.
+			if let Some(setup) = &seccomp {
+				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
 			// Only reached when exec failed: std reports this errno.
@@ -1077,6 +1145,7 @@ fn fork_redirs(
 	fds: &[(i32, Source)],
 	place: Place,
 	redirs: &ChildRedirs,
+	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let steps = redirs
@@ -1185,6 +1254,10 @@ fn fork_redirs(
 						libc::close(*fd);
 					},
 				}
+			}
+			// Last: the filter must not see the redirections' opens.
+			if let Some(setup) = seccomp {
+				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
 			let e = errno();
@@ -1646,35 +1719,49 @@ fn apple_usage(pid: i32) -> Option<libc::rusage_info_v4> {
 /// with it (the drop, or [`ExtProc::usage`] after the exit was collected),
 /// so signals to its scope cannot reach a recycled pid or group.
 struct UnixProc {
-	pid:      i32,
-	scope:    Scope,
-	tracker:  Arc<Tracker>,
-	shared:   Arc<Shared>,
+	pid:       i32,
+	scope:     Scope,
+	tracker:   Arc<Tracker>,
+	shared:    Arc<Shared>,
 	/// [`crate::bash::Lineage::detached`]: dropping it while it runs releases
 	/// the process instead of escalating TERM → KILL.
-	detached: bool,
+	detached:  bool,
 	/// [`ExtProc::usage`] reaped it already: dropping it must not reap again
 	/// (the pid may name another child by then).
-	reaped:   bool,
+	reaped:    bool,
 	/// The process and what descended from it when it was last sent TERM or
 	/// KILL ([`UnixProc::family`]): a cancel signals before it drops, and
 	/// the signal may orphan members the abandon escalation must still kill.
-	family:   Vec<ProcInfo>,
+	family:    Vec<ProcInfo>,
 	/// The child's pumps and the shared input feeds it holds (kept open
 	/// while this lives), driven by `poll_wait`.
-	pumps:    Pumps,
+	pumps:     Pumps,
 	/// [`super::Exits::Park`]: the pidfd a [`Parker`](crate::sys::Parker) waits
 	/// on, while no waiter thread watches the process.
 	#[cfg(target_os = "linux")]
-	pidfd:    Option<OwnedFd>,
+	pidfd:     Option<OwnedFd>,
 	/// The first poll registers the pidfd directly; later polls may have
 	/// been woken by its readiness and check the exit status.
 	#[cfg(target_os = "linux")]
-	awaited:  bool,
+	awaited:   bool,
 	/// A measured spawn's pipe from its helper, which reports the
 	/// program's usage there ([`measure`]).
 	#[cfg(target_os = "linux")]
-	report:   Option<fs::File>,
+	report:    Option<fs::File>,
+	/// Collects the files the process tree changed (seccomp supervisor);
+	/// flushed at the exit, before the next command runs.
+	#[cfg(target_os = "linux")]
+	collector: Option<omp_vfs::ChangeCollector>,
+}
+
+impl UnixProc {
+	/// Report the changes collected so far (once).
+	#[cfg(target_os = "linux")]
+	fn flush_changes(&mut self) {
+		if let Some(collector) = self.collector.take() {
+			collector.flush();
+		}
+	}
 }
 
 impl UnixProc {
@@ -1753,6 +1840,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}
@@ -1763,7 +1854,12 @@ impl ExtProc for UnixProc {
 			self.await_exit(cx.waker());
 		}
 		self.pumps.poll(cx, &self.tracker);
-		self.tracker.poll(cx)
+		let status = self.tracker.poll(cx);
+		#[cfg(target_os = "linux")]
+		if status.is_ready() {
+			self.flush_changes();
+		}
+		status
 	}
 
 	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
@@ -1772,7 +1868,12 @@ impl ExtProc for UnixProc {
 			self.await_exit(cx.waker());
 		}
 		self.pumps.poll(cx, &self.tracker);
-		self.tracker.poll_event(cx)
+		let event = self.tracker.poll_event(cx);
+		#[cfg(target_os = "linux")]
+		if matches!(event, Poll::Ready(ProcEvent::Exited(_))) {
+			self.flush_changes();
+		}
+		event
 	}
 
 	fn pgid(&self) -> Option<u32> {
@@ -1829,6 +1930,8 @@ impl ExtProc for UnixProc {
 
 impl Drop for UnixProc {
 	fn drop(&mut self) {
+		#[cfg(target_os = "linux")]
+		self.flush_changes();
 		// The pumps (and the feeds, giving back what no child read) stop when
 		// the fields drop, after this.
 		#[cfg(target_os = "linux")]
@@ -1970,5 +2073,39 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 
 #[cfg(target_os = "linux")]
 mod measure;
+#[cfg(target_os = "linux")]
+pub(crate) mod seccomp;
+mod warm;
+
+/// Whether spawns can track their process tree's file changes.
+#[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]
+pub(super) fn has_seccomp_tracking() -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		seccomp::supported()
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		false
+	}
+}
+
+/// The child's half of seccomp tracking, shared by every fork of one spawn
+/// (a retried join, a measuring helper's fallback); the last reference,
+/// dropped after the launch, closes the parent's copy of the child socket.
+#[cfg(target_os = "linux")]
+type Seccomp = Arc<seccomp::ChildSetup>;
+
+/// Placeholder off Linux: never constructed (`seccomp` stays `None`).
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone)]
+struct Seccomp(());
+
+#[cfg(not(target_os = "linux"))]
+impl Seccomp {
+	/// Never called off Linux.
+	#[allow(clippy::unused_self, reason = "matches the Linux ChildSetup::install_in_child method")]
+	const unsafe fn install_in_child(&self) {}
+}
 #[cfg(test)]
 mod tests;

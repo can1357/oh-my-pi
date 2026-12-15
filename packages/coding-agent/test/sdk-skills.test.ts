@@ -41,6 +41,49 @@ function createExtensionSkill(packageDir: string, skillName: string): void {
 const hasSkill = (skills: readonly Skill[], name: string) => skills.some(skill => skill.name === name);
 
 describe("createAgentSession skills option", () => {
+	it("loads skillPaths when skills is [] (the --no-skills case)", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-skill-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-explicit", "explicit body");
+		try {
+			const session = await createSession({ skills: [], skillPaths: [explicitDir] });
+			expect(session.skills.map(skill => skill.name)).toEqual(["demo-explicit"]);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
+	it("lets a skillPaths skill replace a supplied skill of the same name", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-dup-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-dup", "explicit body");
+		try {
+			const supplied: Skill = {
+				name: "demo-dup",
+				description: "supplied",
+				filePath: "/elsewhere/SKILL.md",
+				baseDir: "/elsewhere",
+				source: "custom:user",
+			};
+			const session = await createSession({ skills: [supplied], skillPaths: [explicitDir] });
+			const matches = session.skills.filter(skill => skill.name === "demo-dup");
+			expect(matches).toHaveLength(1);
+			expect(matches[0]!.filePath).not.toBe(supplied.filePath);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
+	it("keeps skillPaths loaded across a refreshSkills rediscovery", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-reload-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-reload", "explicit body");
+		try {
+			const session = await createSession({ skillPaths: [explicitDir] });
+			await session.refreshSkills();
+			expect(hasSkill(session.skills, "demo-reload")).toBe(true);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
@@ -189,12 +232,12 @@ describe("createAgentSession skills option", () => {
 		expect(session.systemPrompt.join("\n")).toContain("live-custom-skill");
 	});
 
-	/** Asserts `name` is registered live, readable via skill://, and kept out of the cached prompt. */
+	/** Asserts `name` is registered live, readable via skill://, and listed by the head (a cold session folds at once). */
 	async function expectHotRegistered(session: AgentSession, name: string, heading: string): Promise<void> {
 		expect(hasSkill(session.skills, name)).toBe(true);
 		expect(hasSkill(getActiveSkills(), name)).toBe(true);
-		// The prompt keeps its skill list so the cache prefix survives; the next user prompt carries a notice.
-		expect(session.agent.state.systemPrompt.join("\n")).not.toContain(name);
+		// No transcript yet, so the cache is cold and the head folds the new listing immediately.
+		expect(session.agent.state.systemPrompt.join("\n")).toContain(name);
 		const read = await session.getToolByName("read")!.execute("read-skill", { path: `skill://${name}` });
 		expect(read.content.some(part => part.type === "text" && part.text.includes(heading))).toBe(true);
 	}

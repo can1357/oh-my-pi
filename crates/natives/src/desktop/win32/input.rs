@@ -108,13 +108,16 @@ fn with_global_modifiers(
 	with_global_keys(&keys[..count], operation)
 }
 
-fn scroll_steps(delta: f64) -> i32 {
-	if delta.abs() < f64::EPSILON {
-		0
-	} else {
-		let magnitude = ((delta.abs() + 50.0) / 100.0).floor().max(1.0);
-		delta.signum() as i32 * magnitude.min(f64::from(i32::MAX)) as i32
-	}
+const WHEEL_DELTA: i32 = 120;
+/// Largest `background_wheel` notch count; `wheel_amount` reuses it as the UIA
+/// step cap.
+pub(super) const MAX_BACKGROUND_WHEEL_STEPS: u32 = (i16::MAX as i32 / WHEEL_DELTA) as u32;
+
+/// Both background routes accept only wheel steps that fit one posted message.
+pub(super) fn background_wheel(steps: i32) -> CoreResult<i16> {
+	let wheel = steps.saturating_mul(WHEEL_DELTA);
+	i16::try_from(wheel)
+		.map_err(|_| DesktopError::input_failed(format!("scroll delta {wheel} exceeds Win32 range")))
 }
 
 fn global_pointer(event: PointerEvent) -> CoreResult<()> {
@@ -168,6 +171,8 @@ fn global_key_chord(keys: &[KeyName]) -> CoreResult<()> {
 	with_global_keys(keys, || Ok(()))
 }
 
+pub(super) use background::gesture_route;
+
 mod background {
 	use std::{ffi::c_void, time::Duration};
 
@@ -200,16 +205,18 @@ mod background {
 	use crate::desktop::win32::{
 		ax::Win32Ax,
 		delivery::{
-			EventKind, TargetTraits, TextUnit, is_chromium_class, non_client_drag_region,
-			posts_double_click, text_input_unsupported, text_units, would_be_silently_dropped,
+			EventKind, TargetTraits, TextUnit, is_chromium_class, is_wpf_class,
+			non_client_drag_region, posts_double_click, text_input_unsupported, text_units,
+			would_be_silently_dropped,
 		},
 		window,
 	};
 
+	include!("../gesture/windows.rs");
+
 	const MK_LBUTTON: usize = 0x0001;
 	const MK_RBUTTON: usize = 0x0002;
 	const MK_MBUTTON: usize = 0x0010;
-	const WHEEL_DELTA: i32 = 120;
 
 	/// Time between a posted button press and its release.
 	const CLICK_HOLD: Duration = Duration::from_millis(35);
@@ -367,22 +374,29 @@ mod background {
 		}
 	}
 
-	fn wheel_wparam(delta: i32) -> CoreResult<WPARAM> {
-		let delta = i16::try_from(delta).map_err(|_| {
-			DesktopError::input_failed(format!("scroll delta {delta} exceeds Win32 range"))
-		})?;
-		Ok(usize::from(u16::from_ne_bytes(delta.to_ne_bytes())) << 16)
+	const fn wheel_wparam(delta: i16) -> WPARAM {
+		(u16::from_ne_bytes(delta.to_ne_bytes()) as usize) << 16
 	}
 
 	/// Posts pointer input to the deepest child window under the point.
 	///
 	/// Toolkits that drop posted clicks still get a single unmodified left
 	/// click when UI Automation can invoke the control under the point, except
-	/// Chromium, whose Invoke reports success without acting.
+	/// Chromium, whose Invoke reports success without acting. While a WPF
+	/// window without a Chromium descendant holds the foreground, its scrolls
+	/// go to the UI Automation scroll container under the point; any other
+	/// WPF scroll is refused, as `main` refuses WPF pointer input.
 	pub(super) fn pointer(ax: &mut Win32Ax, id: &str, event: PointerEvent) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
 		ensure_integrity(id, root)?;
+		// A scroll with no wheel steps sends nothing, so no route can refuse it.
+		if let PointerEvent::Scroll { dx, dy, .. } = event
+			&& crate::desktop::backend::wheel_notches(dx) == 0
+			&& crate::desktop::backend::wheel_notches(dy) == 0
+		{
+			return Ok(());
+		}
 		let kind = match event {
 			PointerEvent::Click { .. } | PointerEvent::Hold { .. } => EventKind::MouseClick,
 			PointerEvent::Move { .. } => EventKind::MouseMove,
@@ -390,7 +404,10 @@ mod background {
 			PointerEvent::Scroll { .. } => EventKind::MouseScroll,
 		};
 		let class = window::class_name(root);
-		if let Some(reason) = drop_reason(root, &class, kind) {
+		let wpf_scroll = kind == EventKind::MouseScroll
+			&& is_wpf_class(&class)
+			&& !window::has_chromium_descendant(root);
+		if !wpf_scroll && let Some(reason) = drop_reason(root, &class, kind) {
 			if let PointerEvent::Click { x, y, button: MouseButton::Left, count: 1, modifiers } = event
 				&& modifiers == Modifiers::default()
 				&& !is_chromium_class(&class)
@@ -505,22 +522,37 @@ mod background {
 				})
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let horizontal_steps = crate::desktop::backend::wheel_notches(dx);
+				let vertical_steps = crate::desktop::backend::wheel_notches(dy);
 				let point = screen_point(x, y);
 				// Wheel messages carry screen coordinates; unhandled wheel input
 				// bubbles from the child up its parent chain.
 				let (target, _) = child_under(root, point)?;
+				if wpf_scroll && (target == root || is_wpf_class(&window::class_name(target))) {
+					let (horizontal, vertical) = (horizontal_steps, vertical_steps);
+					if ax.scroll_at_point(root, point, horizontal, vertical)? {
+						return Ok(());
+					}
+					return Err(refusal(
+						id,
+						&class,
+						kind,
+						"WPF ignores posted wheels, and UI Automation scrolls it only through a scroll \
+						 container under the point while the window is in front",
+					));
+				}
 				ensure_delivery(id, target, kind)?;
 				let point = window::logical_screen_point(target, point).ok_or_else(|| {
 					DesktopError::input_failed("cannot map wheel coordinates to the target's DPI")
 				})?;
 				let location = packed_point(point.x, point.y)?;
-				let horizontal = super::scroll_steps(dx).saturating_mul(WHEEL_DELTA);
-				let vertical = super::scroll_steps(dy).saturating_mul(-WHEEL_DELTA);
+				let horizontal = super::background_wheel(horizontal_steps)?;
+				let vertical = super::background_wheel(vertical_steps)?;
 				if horizontal != 0 {
-					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal)?, location)?;
+					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal), location)?;
 				}
 				if vertical != 0 {
-					post(target, WM_MOUSEWHEEL, wheel_wparam(vertical)?, location)?;
+					post(target, WM_MOUSEWHEEL, wheel_wparam(-vertical), location)?;
 				}
 				Ok(())
 			},
@@ -925,6 +957,7 @@ mod background {
 
 mod foreground {
 	use std::{
+		cell::Cell,
 		ptr::null_mut,
 		time::{Duration, Instant},
 	};
@@ -957,6 +990,7 @@ mod foreground {
 	use crate::desktop::{
 		types::DesktopFocusReturn,
 		win32::{
+			activity,
 			delivery::{TextUnit, text_units},
 			window,
 		},
@@ -981,6 +1015,57 @@ mod foreground {
 	/// is handed back.
 	const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+	/// What a send compares the session's newest input not OMP's
+	/// ([`activity::last_input`]) against.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum UserBaseline {
+		/// No takeover is sending on this thread.
+		Outside,
+		/// The running takeover began sending when that input was this.
+		Since(Option<Duration>),
+	}
+
+	thread_local! {
+		static USER_BASELINE: Cell<UserBaseline> = const { Cell::new(UserBaseline::Outside) };
+	}
+
+	/// Keeps a takeover's user-input baseline current on this thread until
+	/// dropped, restoring the one it replaced.
+	struct UserWatch(UserBaseline);
+
+	impl UserWatch {
+		fn enter(baseline: Option<Duration>) -> Self {
+			Self(USER_BASELINE.replace(UserBaseline::Since(baseline)))
+		}
+	}
+
+	impl Drop for UserWatch {
+		fn drop(&mut self) {
+			USER_BASELINE.set(self.0);
+		}
+	}
+
+	/// Before each takeover send: refuses once the session has had input that
+	/// was not OMP's (a key, click or pointer move) since the takeover began
+	/// sending, so the user taking over the keyboard or pointer stops it at
+	/// once; releases of what was already pressed still go out. Outside a
+	/// takeover it reads nothing.
+	fn uninterrupted(
+		baseline: UserBaseline,
+		last_input: impl FnOnce() -> CoreResult<Option<Duration>>,
+	) -> CoreResult<()> {
+		match baseline {
+			UserBaseline::Since(baseline) if last_input()? != baseline => {
+				Err(DesktopError::user_intervened(
+					"the user pressed a key, clicked or moved the pointer during this takeover; input \
+					 sent before that may already have landed, nothing more was sent and held keys and \
+					 buttons were released; observe the window again before acting",
+				))
+			},
+			_ => Ok(()),
+		}
+	}
+
 	/// Activates the target for foreground input and hands the foreground back
 	/// to the user's window once the target has consumed it.
 	struct ForegroundGuard {
@@ -995,6 +1080,10 @@ mod foreground {
 			control::check()?;
 			let target = background::hwnd(id)?;
 			background::ensure_integrity(id, target)?;
+			// Finding an element's window can take a while after the lease's
+			// admission check: the session must still be quiet as it comes
+			// forward.
+			activity::activating()?;
 			// SAFETY: GetForegroundWindow has no preconditions.
 			let previous = unsafe { GetForegroundWindow() };
 			if previous.is_null() {
@@ -1003,19 +1092,20 @@ mod foreground {
 				));
 			}
 			let mut guard = Self { previous, target, settle, armed: true };
-			if previous != target {
-				let activation = (|| {
+			let activation = activity::activated(|| {
+				if previous != target {
 					let _ = window::activate(target)?;
 					if !window::wait_for_foreground(target, ACTIVATION_TIMEOUT)? {
 						return Err(DesktopError::input_failed(format!(
 							"Windows refused to activate the exact target window {id}; no input was sent"
 						)));
 					}
-					control::wait(Duration::from_millis(20))
-				})();
-				if let Err(error) = activation {
-					return super::completed(Err(error), guard.restore()).map(|()| guard);
+					control::wait(Duration::from_millis(20))?;
 				}
+				Ok(())
+			});
+			if let Err(error) = activation {
+				return super::completed(Err(error), guard.restore()).map(|()| guard);
 			}
 			Ok(guard)
 		}
@@ -1023,7 +1113,10 @@ mod foreground {
 		fn run(mut self, operation: impl FnOnce(HWND) -> CoreResult<()>) -> CoreResult<()> {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
-				.and_then(|()| operation(self.target));
+				.and_then(|()| {
+					let _watch = UserWatch::enter(activity::last_input()?);
+					operation(self.target)
+				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
@@ -1138,6 +1231,7 @@ mod foreground {
 	/// newly opened sibling/modal windows never become silent input targets.
 	fn send_to(target: HWND, events: &[INPUT]) -> CoreResult<()> {
 		control::check()?;
+		uninterrupted(USER_BASELINE.get(), activity::last_input)?;
 		ensure_foreground(target)?;
 		send(events)
 	}
@@ -1159,10 +1253,12 @@ mod foreground {
 		if events.is_empty() {
 			return Ok(());
 		}
+		let sending = activity::sending();
 		// SAFETY: `events` is an initialized INPUT slice copied synchronously by
 		// Win32.
 		let sent =
 			unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		if sent as usize == events.len() {
 			Ok(())
 		} else {
@@ -1173,8 +1269,11 @@ mod foreground {
 			let cleanup = control::cleanup(|| {
 				let mut cleanup = Ok(());
 				for release in releases.iter().rev() {
+					let sending = activity::sending();
 					// SAFETY: release is one initialized INPUT copied synchronously.
-					if unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } != 1 {
+					let released = unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } == 1;
+					sending.sent(released);
+					if !released {
 						cleanup =
 							Err(DesktopError::input_failed("SendInput could not release inserted input"));
 					}
@@ -1296,8 +1395,8 @@ mod foreground {
 	/// The horizontal then vertical wheel packets for `dx`/`dy` (one notch per
 	/// 100 units, rounded half up; positive `dy` scrolls down).
 	fn wheel_events(dx: f64, dy: f64) -> impl Iterator<Item = INPUT> {
-		let horizontal = super::scroll_steps(dx).saturating_mul(120);
-		let vertical = super::scroll_steps(dy).saturating_mul(-120);
+		let horizontal = crate::desktop::backend::wheel_notches(dx).saturating_mul(120);
+		let vertical = crate::desktop::backend::wheel_notches(dy).saturating_mul(-120);
 		[(MOUSEEVENTF_HWHEEL, horizontal), (MOUSEEVENTF_WHEEL, vertical)]
 			.into_iter()
 			.filter(|&(_, data)| data != 0)
@@ -1688,9 +1787,11 @@ mod foreground {
 		let marker = [key_event(DRAIN_KEY, false, layout), key_event(DRAIN_KEY, true, layout)];
 		// The text is out, so the marker goes even after a cancel that came
 		// since; the wait below ends on it.
+		let sending = activity::sending();
 		// SAFETY: `marker` is an initialized INPUT slice copied synchronously.
 		let sent =
 			unsafe { SendInput(marker.len() as u32, marker.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		let deadline = Instant::now() + DRAIN_TIMEOUT;
 		let unread = if sent as usize == marker.len() {
 			loop {
@@ -1754,6 +1855,44 @@ mod foreground {
 	#[cfg(test)]
 	mod tests {
 		use super::*;
+		use crate::desktop::error::ErrorCode;
+
+		#[test]
+		fn user_input_during_a_takeover_stops_its_next_send() {
+			let at = |ms| Some(Duration::from_millis(ms));
+			// Outside a takeover nothing is read, so nothing can refuse.
+			assert!(uninterrupted(UserBaseline::Outside, || unreachable!()).is_ok());
+			// Only OMP's own input since the takeover began: keep sending.
+			assert!(uninterrupted(UserBaseline::Since(at(5)), || Ok(at(5))).is_ok());
+			assert!(uninterrupted(UserBaseline::Since(None), || Ok(None)).is_ok());
+			// The user's key, click or pointer move since then stops it.
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(at(5)), || Ok(at(9)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(None), || Ok(at(1)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+		}
+
+		#[test]
+		fn a_nested_takeover_watch_restores_the_outer_baseline() {
+			let outer = Some(Duration::from_millis(3));
+			{
+				let _outer = UserWatch::enter(outer);
+				{
+					let _inner = UserWatch::enter(None);
+					assert_eq!(USER_BASELINE.get(), UserBaseline::Since(None));
+				}
+				assert_eq!(USER_BASELINE.get(), UserBaseline::Since(outer));
+			}
+			assert_eq!(USER_BASELINE.get(), UserBaseline::Outside);
+		}
 
 		#[test]
 		fn foreground_loss_skips_activation_capable_callback() {
@@ -1963,4 +2102,23 @@ pub(super) fn raise_window(id: &str) -> CoreResult<()> {
 	window::wait_for_foreground(hwnd, Duration::from_millis(500))?.ok_or_else(|| {
 		DesktopError::input_failed(format!("Windows refused to raise window {id} (foreground lock)"))
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn background_scroll_keeps_the_posted_wheel_range() {
+		for (delta, expected) in
+			[(0.0, Some(0)), (27_300.0, Some(32_760)), (27_400.0, None), (f64::MAX, None)]
+		{
+			assert_eq!(
+				background_wheel(crate::desktop::backend::wheel_notches(delta))
+					.map_err(|error| error.code),
+				expected.ok_or(super::super::super::error::ErrorCode::InputFailed),
+				"{delta}"
+			);
+		}
+	}
 }

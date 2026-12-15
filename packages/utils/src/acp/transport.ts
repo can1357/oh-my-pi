@@ -45,10 +45,6 @@ export class RequestError extends Error {
 	static parseError(data?: unknown, additionalMessage?: string): RequestError {
 		return createStandardError(-32700, "Parse error", data, additionalMessage);
 	}
-	/** Creates an invalid-request error. */
-	static invalidRequest(data?: unknown, additionalMessage?: string): RequestError {
-		return createStandardError(-32600, "Invalid request", data, additionalMessage);
-	}
 	/** Creates a method-not-found error. */
 	static methodNotFound(method: string): RequestError {
 		return new RequestError(-32601, `"Method not found": ${method}`, { method });
@@ -64,10 +60,6 @@ export class RequestError extends Error {
 	/** Creates a cancellation error. */
 	static requestCancelled(data?: unknown, additionalMessage?: string): RequestError {
 		return createStandardError(-32800, "Request cancelled", data, additionalMessage);
-	}
-	/** Creates an authentication-required error. */
-	static authRequired(data?: unknown, additionalMessage?: string): RequestError {
-		return createStandardError(-32000, "Authentication required", data, additionalMessage);
 	}
 	/** Creates a resource-not-found error. */
 	static resourceNotFound(uri?: string): RequestError {

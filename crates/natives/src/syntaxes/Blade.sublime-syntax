@@ -1,0 +1,126 @@
+%YAML 1.2
+---
+# Stencil's own Laravel Blade grammar (`.blade.php`), read as VS Code's Blade
+# support reads it: HTML everywhere, with Blade's constructs on top in any
+# HTML context (text, attribute values, `<script>`, `<style>`):
+#
+# - `{{-- … --}}` comments;
+# - `{{ … }}` and `{!! … !!}` echoes, a PHP expression inside that ends at
+#   the first closing `}}`/`!!}` (as Blade compiles them);
+# - `@{{ … }}` and `@@name` escapes, left literal;
+# - `@name` directives, with a balanced `( … )` PHP expression after them;
+#   `@` after a word character (an email address), Alpine's `@click="…"`
+#   attributes and CSS at-rules are not directives;
+# - `@php … @endphp` and `<?php … ?>` blocks of PHP statements;
+# - `@verbatim … @endverbatim`, plain HTML.
+#
+# It composes bat's HTML (`text.html.basic`) and PHP (`source.php`).
+name: Blade
+file_extensions:
+  - blade.php
+scope: text.html.blade
+contexts:
+  main:
+    - match: ''
+      push: scope:text.html.basic
+      with_prototype:
+        - include: blade
+
+  blade:
+    - match: '\{\{--'
+      scope: punctuation.definition.comment.begin.blade
+      push: comment
+    - match: '@\{\{'
+      push: escaped-echo
+    - match: '\{!!'
+      scope: punctuation.section.embedded.begin.blade
+      embed: scope:source.php
+      embed_scope: meta.embedded.raw-echo.blade source.php.embedded.blade
+      escape: '!!\}'
+      escape_captures:
+        0: punctuation.section.embedded.end.blade
+    - match: '\{\{'
+      scope: punctuation.section.embedded.begin.blade
+      embed: scope:source.php
+      embed_scope: meta.embedded.echo.blade source.php.embedded.blade
+      escape: '\}\}'
+      escape_captures:
+        0: punctuation.section.embedded.end.blade
+    - match: '(?<![\w@])(@)(verbatim)\b'
+      captures:
+        1: punctuation.definition.keyword.blade
+        2: keyword.control.blade
+      embed: scope:text.html.basic
+      embed_scope: meta.verbatim.blade
+      escape: '(@)(endverbatim)\b'
+      escape_captures:
+        1: punctuation.definition.keyword.blade
+        2: keyword.control.blade
+    - match: '(?<![\w@])(@)(php)\b(?![ \t]*\()'
+      captures:
+        1: punctuation.definition.keyword.blade
+        2: keyword.control.blade
+      embed: scope:source.php
+      embed_scope: meta.embedded.block.blade source.php.embedded.blade
+      escape: '(@)(endphp)\b'
+      escape_captures:
+        1: punctuation.definition.keyword.blade
+        2: keyword.control.blade
+    - match: '(?<![\w@])@@\w*'
+    - match: |-
+        (?x)(?<![\w@])(@)
+        (?!(?:charset|container|counter-style|font-face|font-feature-values|import
+          |keyframes|layer|media|namespace|page|property|supports)\b)
+        ([A-Za-z_]\w*(?:::\w+)?)\b
+        (?![\w.:-]*=)
+      captures:
+        1: punctuation.definition.keyword.blade
+        2: keyword.control.blade
+      push: directive-arguments
+    - match: '<\?(?i:php|=)?'
+      scope: punctuation.section.embedded.begin.php
+      embed: scope:source.php
+      embed_scope: meta.embedded.block.php source.php.embedded.blade
+      escape: '\?>'
+      escape_captures:
+        0: punctuation.section.embedded.end.php
+
+  comment:
+    - meta_scope: comment.block.blade
+    - match: '--\}\}'
+      scope: punctuation.definition.comment.end.blade
+      pop: true
+
+  # `@{{ … }}` prints its braces as they are: no echo up to the `}}`.
+  escaped-echo:
+    - match: '\}\}'
+      pop: true
+
+  # A directive's `( … )`, if any: a PHP expression with its parentheses
+  # balanced (`@if(count($a))`), as Blade's compiler balances them.
+  directive-arguments:
+    - match: '[ \t]*(\()'
+      captures:
+        1: punctuation.section.group.begin.blade
+      set: directive-expression
+    - match: ''
+      pop: true
+
+  directive-expression:
+    - meta_content_scope: meta.embedded.directive.blade source.php.embedded.blade
+    - match: '\)'
+      scope: punctuation.section.group.end.blade
+      pop: true
+    - match: '\('
+      scope: punctuation.section.group.begin.php
+      push: directive-group
+    - include: scope:source.php#expressions
+
+  directive-group:
+    - match: '\)'
+      scope: punctuation.section.group.end.php
+      pop: true
+    - match: '\('
+      scope: punctuation.section.group.begin.php
+      push: directive-group
+    - include: scope:source.php#expressions

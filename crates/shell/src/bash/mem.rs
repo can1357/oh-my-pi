@@ -240,6 +240,11 @@ impl MemBuf {
 	pub fn new(data: impl Into<Arc<[u8]>>) -> Self {
 		Self { data: data.into(), pos: Arc::new(Mutex::new(0)) }
 	}
+
+	/// The document's length in bytes.
+	pub fn byte_len(&self) -> usize {
+		self.data.len()
+	}
 }
 
 impl File for MemBuf {

@@ -38,6 +38,8 @@ export interface ThemeOptions {
 	readonly emoji?: EmojiSupport;
 	/** The terminal draws styled underlines: `typo` becomes a curly underline in the `error` color (default off). */
 	readonly styledUnderlines?: boolean;
+	/** The terminal draws SGR 3 as italic rather than standout/reverse video (default true). */
+	readonly italics?: boolean;
 }
 
 /** TSP tones → the theme color that draws them. */
@@ -105,11 +107,9 @@ export function withAttribute(attribute: Attribute, text: string): string {
 }
 
 export const bold = (text: string): string => withAttribute(BOLD, text);
-export const italic = (text: string): string => withAttribute(ITALIC, text);
 export const underline = (text: string): string => withAttribute(UNDERLINE, text);
 export const strikethrough = (text: string): string => withAttribute(STRIKE, text);
 export const inverse = (text: string): string => withAttribute(INVERSE, text);
-export const faint = (text: string): string => withAttribute(FAINT, text);
 
 const FOREGROUND_RESET = /\x1b\[(?:0|39)m/g;
 const BACKGROUND_RESET = /\x1b\[(?:0|49)m/g;
@@ -149,6 +149,8 @@ export class ResolvedTheme implements Theme {
 	readonly name: string;
 	readonly dark: boolean;
 	readonly depth: ColorDepth;
+	/** Whether `em` emits SGR 3 (`CSI 3 m`); false where `screen*` terminfo renders SGR 3 as reverse video. */
+	readonly italics: boolean;
 	readonly symbols: ThemeSymbols;
 	/** The file the theme came from (for exports and previews). */
 	readonly json: ThemeJson;
@@ -158,9 +160,9 @@ export class ResolvedTheme implements Theme {
 	readonly #fgResolved: Record<string, string> = {};
 	readonly #palette: readonly string[];
 	readonly #paletteHex: readonly (string | undefined)[];
-	/** The `typo` token's attribute: a colored curly underline, or {@link UNDERLINE} where styled ones are unsupported. */
-	readonly #typo: Attribute;
-	/** {@link ATTRIBUTE_ORDER} with a styled {@link #typo} innermost, so a plain underline around it outlives its close. */
+	/** Per-theme attribute table: `em` is omitted when italics are unsupported; `typo` uses curly underline when supported. */
+	readonly #attributes: Readonly<Record<string, Attribute | undefined>>;
+	/** {@link ATTRIBUTE_ORDER} with a styled `typo` innermost, so a plain underline around it outlives its close. */
 	readonly #attributeOrder: readonly Attribute[];
 
 	constructor(json: ThemeJson, options: ThemeOptions = {}) {
@@ -190,6 +192,8 @@ export class ResolvedTheme implements Theme {
 			colors.mdExtensionLink = mixHex(intended(colors.text), intended(colors.mdLink), EXTENSION_LINK_TINT);
 		}
 		colors.thinkingMax ??= colors.thinkingXhigh ?? "";
+		colors.thinkingPersistent ??= colors.accent ?? "";
+		colors.btwMode ??= colors.accent ?? "";
 
 		this.name = json.name;
 		this.json = json;
@@ -211,13 +215,20 @@ export class ResolvedTheme implements Theme {
 			const value = ansi?.[slot];
 			return value === undefined || value === "" ? undefined : colorHex(value, light);
 		});
-		this.#typo = options.styledUnderlines
+		const italics = options.italics !== false;
+		const typo = options.styledUnderlines
 			? {
 					open: `${CURLY_UNDERLINE_ON}${underlineSgr(colors.error ?? "", depth)}`,
 					close: `${UNDERLINE.close}${UNDERLINE_COLOR_DEFAULT}`,
 				}
 			: UNDERLINE;
-		this.#attributeOrder = this.#typo === UNDERLINE ? ATTRIBUTE_ORDER : [this.#typo, ...ATTRIBUTE_ORDER];
+		this.italics = italics;
+		this.#attributes = {
+			...ATTRIBUTE_TOKENS,
+			em: italics ? ITALIC : undefined,
+			typo,
+		};
+		this.#attributeOrder = typo === UNDERLINE ? ATTRIBUTE_ORDER : [typo, ...ATTRIBUTE_ORDER];
 		this.symbols = new ThemeSymbols({
 			preset: options.symbolPreset ?? json.symbols?.preset ?? "unicode",
 			overrides: json.symbols?.overrides,
@@ -301,7 +312,7 @@ export class ResolvedTheme implements Theme {
 		for (const token of tokens.split(" ")) {
 			if (token === "") continue;
 			if (token === "hide") return "";
-			const attribute = token === "typo" ? this.#typo : ATTRIBUTE_TOKENS[token];
+			const attribute = this.#attributes[token];
 			if (attribute !== undefined) (attributes ??= []).push(attribute);
 			else if (this.#fg[token] !== undefined) color = token;
 			else if (TONE_COLORS[token] !== undefined) color = TONE_COLORS[token];

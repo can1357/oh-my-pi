@@ -9,7 +9,8 @@ import {
 	subscribeToResources,
 	unsubscribeFromResources,
 } from "@oh-my-pi/pi-coding-agent/mcp/client";
-import { MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { type MCPElicitRequest, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import type { MCPElicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, type FakeTunnel, type Message, metaOf, paramsOf, settled } from "./link-fake-host";
 
@@ -201,6 +202,114 @@ describe("modern MCP client operations", () => {
 
 		expect(String(await calling)).toContain('unsupported input "elicitation/create"');
 		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+		// Without a way to ask the user the call declares no elicitation, so the server was not allowed to ask.
+		expect(metaOf(first)[MCPMeta.clientCapabilities]).toEqual({ roots: {} });
+	});
+
+	it("declares form elicitation on a call that can ask the user and retries with their answer", async () => {
+		const connection = await connect();
+		const tunnel = host.tunnel;
+		const asked: MCPElicitRequest[] = [];
+		const elicit: MCPElicitHandler = async (_server, request) => {
+			asked.push(request);
+			return { action: "accept", content: { approve: true } };
+		};
+
+		const calling = callTool(connection, "delete_branch", { name: "old" }, { elicit });
+		const first = await tunnel.next("tools/call");
+		const schema: MCPElicitRequest["requestedSchema"] = {
+			type: "object",
+			properties: { approve: { type: "boolean" } },
+			required: ["approve"],
+		};
+		tunnel.push({
+			id: first.id,
+			result: {
+				resultType: "input_required",
+				inputRequests: {
+					confirm: { method: "elicitation/create", params: { message: "Delete it?", requestedSchema: schema } },
+				},
+				requestState: "pending-delete",
+			},
+		});
+		const retry = await tunnel.next("tools/call");
+		tunnel.push({ id: retry.id, result: { resultType: "complete", content: [{ type: "text", text: "deleted" }] } });
+		await calling;
+
+		expect(metaOf(first)[MCPMeta.clientCapabilities]).toEqual({ roots: {}, elicitation: { form: {} } });
+		expect(asked).toEqual([{ message: "Delete it?", requestedSchema: schema }]);
+		expect(paramsOf(retry)).toMatchObject({
+			name: "delete_branch",
+			arguments: { name: "old" },
+			inputResponses: { confirm: { action: "accept", content: { approve: true } } },
+			requestState: "pending-delete",
+		});
+		expect(metaOf(retry)[MCPMeta.clientCapabilities]).toEqual({ roots: {}, elicitation: { form: {} } });
+	});
+
+	it("refuses an ask form mode does not allow before anything reaches the user", async () => {
+		const form = (properties: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+			message: "Settings",
+			requestedSchema: { type: "object", properties, ...extra },
+		});
+		const malformed = [
+			// URL mode is never declared.
+			{
+				params: { mode: "url", message: "Sign in", url: "https://idp.example.test" },
+				refusal: 'mode must be "form"',
+			},
+			{ params: form({ picks: { type: "array", items: {} } }), refusal: "picks.items must be a list of choices" },
+			{
+				params: form({ count: { type: "integer", minimum: '1" onfocus="x' } }),
+				refusal: "count.minimum must be a number",
+			},
+			{
+				params: form({ env: { type: "string", oneOf: [{ const: "a" }, { const: "a", title: "A again" }] } }),
+				refusal: 'its field "env" repeats a choice',
+			},
+			// A required field the form never shows could never be answered.
+			{
+				params: form({ name: { type: "string" } }, { required: ["name", "token"] }),
+				refusal: 'it requires "token", a field it does not define',
+			},
+		];
+		for (const { params, refusal } of malformed) {
+			const connection = await connect();
+			const tunnel = host.tunnel;
+			let asked = false;
+			const elicit: MCPElicitHandler = async () => {
+				asked = true;
+				return { action: "cancel" };
+			};
+
+			const calling = rejectionOf(callTool(connection, "configure", {}, { elicit }));
+			const first = await tunnel.next("tools/call");
+			tunnel.push({
+				id: first.id,
+				result: {
+					resultType: "input_required",
+					inputRequests: { q: { method: "elicitation/create", params } },
+				},
+			});
+
+			const refused = String(await calling);
+			expect(refused).toContain("malformed elicitation on tools/call: ");
+			expect(refused).toContain(refusal);
+			expect(asked).toBe(false);
+		}
+	});
+
+	it("names the capability a -32021 refusal requires", async () => {
+		const connection = await connect();
+		const tunnel = host.tunnel;
+		const calling = rejectionOf(callTool(connection, "delete_branch", { name: "old" }));
+		const first = await tunnel.next("tools/call");
+		tunnel.push({
+			id: first.id,
+			error: { code: -32021, message: "Approval required", data: { requiredCapabilities: { elicitation: {} } } },
+		});
+
+		expect(String(await calling)).toContain('needs the client capability "elicitation"');
 	});
 
 	it("stops a server that never stops asking for input", async () => {

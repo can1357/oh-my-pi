@@ -20,10 +20,16 @@ import { type GroupedLinks, groupedLinks, keptGroupedLines, ParseIssues, walkGro
 import { registerToolPresenter } from "./registry";
 import { countText } from "./search-common";
 
-/** ast-edit call args. */
+/** ast-edit call args, as the model sent them: the presenter checks `ops`/`paths` are arrays before use. */
 export interface AstEditArgs {
-	readonly ops?: readonly { readonly pat?: string; readonly out?: string }[];
+	readonly ops?: readonly AstEditOp[];
 	readonly paths?: readonly string[];
+}
+
+/** One rewrite of an ast-edit call. */
+export interface AstEditOp {
+	readonly pat?: string;
+	readonly out?: string;
 }
 
 /** ast-edit result details. */
@@ -73,14 +79,29 @@ const CHANGE_ROW = /^([+\- ])\s*(\d+)(?:│|[:|])(.*)$/;
 
 /** A pattern on one line (whitespace runs collapsed). */
 function patternPreview(pattern: string | undefined): string | undefined {
-	return pattern?.replace(/\s+/g, " ").trim() || undefined;
+	return typeof pattern === "string" ? pattern.replace(/\s+/g, " ").trim() || undefined : undefined;
+}
+
+/**
+ * The call's rewrites. Args are raw model output, replayed as persisted on resume: a non-array (e.g. a
+ * JSON-encoded string) holds none, so it can neither throw nor count its characters as rewrites.
+ */
+function opsOf(args: AstEditArgs | undefined): readonly AstEditOp[] {
+	const ops = args?.ops;
+	return Array.isArray(ops) ? ops : [];
+}
+
+/** The call's scope paths; like {@link opsOf}, a non-array holds none. */
+function pathsOf(args: AstEditArgs | undefined): readonly string[] {
+	const paths = args?.paths;
+	return Array.isArray(paths) ? paths.filter(entry => typeof entry === "string") : [];
 }
 
 /** The single rewrite's pattern, or `N rewrites`. */
 function rewriteLabel(args: AstEditArgs | undefined): string | undefined {
-	const count = args?.ops?.length ?? 0;
-	if (count === 1) return patternPreview(args?.ops?.[0]?.pat);
-	return count > 1 ? `${count} rewrites` : undefined;
+	const ops = opsOf(args);
+	if (ops.length === 1) return patternPreview(ops[0]?.pat);
+	return ops.length > 1 ? `${ops.length} rewrites` : undefined;
 }
 
 function patternHead(args: AstEditArgs | undefined): Pick<ToolHead, "target" | "targetKind"> {
@@ -88,7 +109,7 @@ function patternHead(args: AstEditArgs | undefined): Pick<ToolHead, "target" | "
 	if (!label) return {};
 	return {
 		target: label,
-		targetKind: args?.ops?.length === 1 ? "pattern" : "text",
+		targetKind: opsOf(args).length === 1 ? "pattern" : "text",
 	};
 }
 
@@ -124,19 +145,20 @@ function parseChanges(lines: readonly string[]): FileChanges[] {
 	return files;
 }
 
-function FileDiff(props: { readonly file: FileChanges }): JSXNode {
-	return <diff text={props.file.lines.join("\n")} path={props.file.path} />;
+/** A file's changes as a diff; `stream` while a partial result still grows it. */
+function FileDiff(props: { readonly file: FileChanges; readonly stream?: boolean }): JSXNode {
+	return <diff text={props.file.lines.join("\n")} path={props.file.path} stream={props.stream} />;
 }
 
 /** A file of a multi-file rewrite: a section headed by its path and `+a −d`, over its diff. */
-function FileSection(props: { readonly file: FileChanges }): JSXNode {
+function FileSection(props: { readonly file: FileChanges; readonly stream?: boolean }): JSXNode {
 	const { file } = props;
 	const head: TspSpan[] = [{ s: "path", t: displayPath(file.path) }];
 	if (file.added) head.push({ s: "ins", t: ` +${file.added}` });
 	if (file.removed) head.push({ s: "del", t: ` \u2212${file.removed}` });
 	return (
 		<section key={file.path} head={head} role="omp.tool.ast_edit.file">
-			<FileDiff file={file} />
+			<FileDiff file={file} stream={props.stream} />
 		</section>
 	);
 }
@@ -156,12 +178,13 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 	merge: true,
 	call(args): ToolView {
 		const subject = rewriteLabel(args);
-		const scope = args.paths?.join(", ");
+		const paths = pathsOf(args);
+		const scope = paths.join(", ");
 		return {
 			head: {
 				title: "AST Edit",
 				...patternHead(args),
-				...(args.paths?.length ? { meta: [`in ${args.paths.map(displayPath).join(", ")}`] } : {}),
+				...(paths.length ? { meta: [`in ${paths.map(displayPath).join(", ")}`] } : {}),
 			},
 			term: {
 				look: "ast_edit",
@@ -174,7 +197,7 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 	result(result: ToolResult<AstEditDetails>, state, args): ToolView {
 		const details = result.details;
 		const subject = rewriteLabel(args);
-		const scope = details?.scopePath || args?.paths?.join(", ");
+		const scope = details?.scopePath || pathsOf(args).join(", ");
 		const base = {
 			look: "ast_edit" as const,
 			...(subject ? { subject } : {}),
@@ -182,7 +205,7 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 		};
 		if (result.isError) {
 			const message = resultText(result) || "Unknown error";
-			const headScope = details?.scopePath || args?.paths?.map(displayPath).join(", ");
+			const headScope = details?.scopePath || pathsOf(args).map(displayPath).join(", ");
 			return {
 				head: {
 					title: "AST Edit",
@@ -236,8 +259,13 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 			removed += file.removed;
 		}
 		const single = fileCount === 1 && files.length === 1 ? files[0] : undefined;
-		const changes: JSXNode[] = single ? [<FileDiff file={single} />] : files.map(file => <FileSection file={file} />);
-		const pattern = args?.ops?.length === 1 ? patternPreview(args.ops[0]?.pat) : undefined;
+		// A partial result grows only its last file.
+		const growing = state.isPartial && !state.cancelled ? files.at(-1) : undefined;
+		const changes: JSXNode[] = single
+			? [<FileDiff file={single} stream={single === growing} />]
+			: files.map(file => <FileSection file={file} stream={file === growing} />);
+		const ops = opsOf(args);
+		const pattern = ops.length === 1 ? patternPreview(ops[0]?.pat) : undefined;
 		const stats: string[] = [];
 		if (added > 0) stats.push(`+${added}`);
 		if (removed > 0) stats.push(`\u2212${removed}`);

@@ -10,6 +10,8 @@
  * every completion — regardless of owner — into the first top-level session.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
+import { unseenTerminalOutput } from "../async/wait-output";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
@@ -61,7 +63,13 @@ type AsyncResultJobDetails = {
 	status?: AsyncJob["status"];
 	agentId?: string;
 	label?: string;
+	/** What the job was for, in the model's words ({@link AsyncJob.intent}); its receipt's line. */
+	intent?: string;
+	/** A command's exit code. */
+	exitCode?: number;
 	durationMs?: number;
+	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
+	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -136,12 +144,14 @@ export function commandIdentity(command: string): string {
  * its owner's session, which never ran that work: a breadcrumb the user sees,
  * kept out of the model's context, and a hidden record linking the clone's
  * output. Neither asks the owner to act, and the record carries no report
- * body, so the owner neither resumes the tangent nor follows its next steps.
+ * body, so the owner neither resumes the tangent nor follows its next steps;
+ * the breadcrumb carries the report in full, and `usage` (the clone's spend).
  */
 export function buildTanResultMessages(
 	jobId: string,
 	job: AsyncJob,
 	request: string,
+	usage?: Pick<TanResultDetails, "cost" | "tokens">,
 ): {
 	breadcrumb: NormalizedCustomMessagePayload<TanResultDetails>;
 	record: NormalizedCustomMessagePayload<TanResultDetails>;
@@ -168,13 +178,16 @@ export function buildTanResultMessages(
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details,
+			details: { ...details, report: (failed ? job.errorText : job.resultText) ?? "", ...usage },
 		},
 		record: { customType: TAN_RESULT_MESSAGE_TYPE, content: record, display: false, attribution: "agent", details },
 	};
 }
 
-export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
+export function buildAsyncResultBatchMessage(
+	entries: AsyncResultEntry[],
+	manager?: AsyncJobManagerApi,
+): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	const jobs = entries.map(entry => {
 		const structured = entry.job?.structured;
@@ -196,19 +209,24 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
+		const exitCode = entry.job?.latestDetails?.exitCode;
+		const tail = entry.job && unseenTerminalOutput(entry.job, entry.job.ownerId ?? "", manager);
 		return {
 			jobId: entry.jobId,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(entry.result),
+			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
+			intent: entry.job?.intent,
+			exitCode: typeof exitCode === "number" ? exitCode : undefined,
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
@@ -227,7 +245,10 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			status: job.status,
 			agentId: job.agentId,
 			label: job.label,
+			...(job.intent ? { intent: job.intent } : {}),
+			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),

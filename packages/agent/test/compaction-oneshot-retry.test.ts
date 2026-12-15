@@ -1,10 +1,18 @@
-import { describe, expect, it } from "bun:test";
-import { generateSummary, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { compact, generateSummary, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { sonnet, textReply, userMessage } from "./helpers/tagent2";
+import {
+	HISTORY_TEXT,
+	makePreparation,
+	SPLIT_TURN,
+	sonnet,
+	TURN_PREFIX_TEXT,
+	textReply,
+	userMessage,
+} from "./helpers/tagent2";
 
-// `SummaryOptions.oneshotRetry`: manual /compact retries a transient blip itself, while
-// auto-compaction owns an outer retry loop and must not nest another (10 outer × 3 inner).
+// `SummaryOptions.oneshotRetry`: manual /compact retries a transient blip itself; a caller
+// can supply a longer policy or pass `false` when it owns the whole-attempt retry loop.
 // A transient failure arrives as a resolved `stopReason: "error"` message, not a throw.
 
 const overloaded = (): AssistantMessage => ({
@@ -33,6 +41,11 @@ async function summarizeAfterBlip(options: SummaryOptions) {
 	return { outcome, calls };
 }
 
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
+
 describe("SummaryOptions.oneshotRetry", () => {
 	it("retries a transient failure by default, so manual /compact survives a blip", async () => {
 		// Asserting the default costs one real backoff wait.
@@ -46,5 +59,43 @@ describe("SummaryOptions.oneshotRetry", () => {
 		// The failure surfaces for the outer loop to classify and retry.
 		expect(outcome).toBeInstanceOf(Error);
 		expect(calls).toBe(1);
+	});
+
+	it("recovers a split prefix after 12 seconds without repeating its successful history sibling", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const startedAt = Date.now();
+		const started = { history: 0, prefix: 0, short: 0 };
+		const outcome = compact(makePreparation(SPLIT_TURN), sonnet(), "key", undefined, undefined, {
+			oneshotRetry: { maxAttempts: 4, baseDelayMs: 5_000, maxDelayMs: 30_000 },
+			completeImpl: async (_model, ctx) => {
+				const messages = JSON.stringify(ctx.messages);
+				const kind = messages.includes(TURN_PREFIX_TEXT)
+					? "prefix"
+					: messages.includes(HISTORY_TEXT)
+						? "history"
+						: "short";
+				started[kind]++;
+				if (kind === "prefix" && Date.now() - startedAt < 12_000) return overloaded();
+				return textReply(`${kind} summary`);
+			},
+		}).catch((error: unknown) => error as Error);
+
+		const flush = async () => {
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+		};
+		await flush();
+		for (const delayMs of [3_750, 6_000, 6_000]) {
+			vi.advanceTimersByTime(delayMs);
+			await flush();
+		}
+		const result = await outcome;
+
+		expect(result).not.toBeInstanceOf(Error);
+		if (result instanceof Error) throw result;
+		expect(result.summary).toContain("history summary");
+		expect(result.summary).toContain("prefix summary");
+		expect(started).toEqual({ history: 1, prefix: 4, short: 1 });
+		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(12_000);
 	});
 });

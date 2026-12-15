@@ -1,14 +1,29 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import {
+	type AgentEvent,
+	type AgentTool,
+	type AgentToolContext,
+	agentLoop,
+	agentPauseGate,
+} from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockContent, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { BUILTIN_CONTROL_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-control";
+// Through the registry, as production loads it: importing builtin-control first enters the
+// builtin-control → vibe → agent-session → builtin-registry cycle before control's commands exist.
+import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import { VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Settings } from "../../../src/config/settings";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { vibeParent } from "../../helpers/Ucodingagen20";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -31,7 +46,7 @@ function startPause(session: object = idleSession()): PauseRun {
 	});
 	// The session itself, not merged into the fixture's: the test moves its state while the screen polls.
 	Object.defineProperty(ctx, "session", { value: session, configurable: true });
-	const pause = BUILTIN_CONTROL_SLASH_COMMANDS.find(command => command.name === "pause");
+	const pause = lookupBuiltinSlashCommand("pause");
 	if (!pause?.handleTui) throw new Error("expected /pause TUI handler");
 	const runtime = { draftDetached: true, ctx } as unknown as TuiSlashCommandRuntime;
 	const done = Promise.resolve(pause.handleTui({ name: "pause", args: "", text: "/pause" }, runtime)).then(() => {});
@@ -54,16 +69,17 @@ function registerSubagent(id: string, session: object | null): void {
 		id: `Main/${id}`,
 		displayName: id,
 		kind: "sub",
+		parentId: "Main",
 		status: "running",
 		session: session as AgentSession | null,
 	});
 }
 
 /** Run `/pause` over `session`, hand `run` the screen, then resume (Enter) and tear down. */
-async function withPause(session: object, run: (pause: PauseRun) => void): Promise<void> {
+async function withPause(session: object, run: (pause: PauseRun) => void | Promise<void>): Promise<void> {
 	const pause = startPause(session);
 	try {
-		run(pause);
+		await run(pause);
 	} finally {
 		pause.term.press("enter");
 		await pause.done;
@@ -82,6 +98,60 @@ function idleSession(): object {
 	};
 }
 
+/** Project actual loop events and checkpoints onto the small session surface `/pause` reads. */
+function loopSession(mock: MockModel) {
+	const controller = new AbortController();
+	const parked = Promise.withResolvers<void>();
+	const pendingToolCalls = new Set<string>();
+	let isPaused = false;
+	let isStreaming = false;
+	const session = {
+		agent: {
+			get isPaused() {
+				return isPaused && agentPauseGate.paused;
+			},
+			state: { pendingToolCalls },
+		},
+		runStartedAt: Date.now(),
+		get isStreaming() {
+			return isStreaming;
+		},
+		getAdvisorStatusOverview: noAdvisors,
+	};
+	return {
+		session,
+		controller,
+		parked: parked.promise,
+		async run(tools: AgentTool[], onEvent?: (event: AgentEvent) => void) {
+			isStreaming = true;
+			try {
+				const stream = agentLoop(
+					[{ role: "user", content: "Run the scripted turn", timestamp: Date.now() }],
+					{ systemPrompt: ["Test"], messages: [], tools },
+					{
+						model: mock.model,
+						convertToLlm: messages => messages as Message[],
+						getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
+						onPauseChange(paused) {
+							isPaused = paused;
+							if (paused) parked.resolve();
+						},
+					},
+					controller.signal,
+					mock.stream,
+				);
+				for await (const event of stream) {
+					if (event.type === "tool_execution_start") pendingToolCalls.add(event.toolCallId);
+					if (event.type === "tool_execution_end") pendingToolCalls.delete(event.toolCallId);
+					onEvent?.(event);
+				}
+			} finally {
+				isStreaming = false;
+			}
+		},
+	};
+}
+
 beforeAll(async () => {
 	await Settings.init({ inMemory: true });
 });
@@ -89,6 +159,7 @@ beforeAll(async () => {
 afterEach(() => {
 	vi.useRealTimers();
 	AgentRegistry.resetGlobalForTests();
+	VibeSessionRegistry.resetGlobalForTests();
 	if (agentPauseGate.paused) agentPauseGate.resume();
 });
 
@@ -176,6 +247,114 @@ describe("pause screen", () => {
 			expect(run.screen()).toContain("Paused — ready to suspend");
 		});
 	});
+
+	it.each(["the worker pauses", "the parallel tool finishes"])(
+		"becomes ready with vibe_wait still running after %s",
+		async pendingWork => {
+			vi.useFakeTimers();
+			const manager = new AsyncJobManager({});
+			const workerId = "Main/worker";
+			const workerEntered = Promise.withResolvers<void>();
+			const releaseWorker = Promise.withResolvers<void>();
+			const parallelEntered = Promise.withResolvers<void>();
+			const releaseParallel = Promise.withResolvers<void>();
+			const parallelDone = Promise.withResolvers<void>();
+			const waitEntered = Promise.withResolvers<void>();
+			const parallelTool: AgentTool = {
+				name: "parallel_check",
+				label: "Parallel check",
+				description: "Run an independent check",
+				parameters: type({}),
+				async execute() {
+					parallelEntered.resolve();
+					await releaseParallel.promise;
+					return { content: [{ type: "text", text: "checked" }], details: {} };
+				},
+			};
+			const workerMock = createMockModel({
+				responses: [
+					async () => {
+						workerEntered.resolve();
+						await releaseWorker.promise;
+						return { content: [{ type: "toolCall", name: parallelTool.name, arguments: {} }] };
+					},
+					{ content: ["done"] },
+				],
+			});
+			const worker = loopSession(workerMock);
+			registerSubagent("worker", worker.session);
+			const jobId = manager.register(
+				"task",
+				"worker turn",
+				async () => {
+					await worker.run([parallelTool]);
+					return "worker done";
+				},
+				{ ownerId: "Main", agentId: workerId },
+			);
+			VibeSessionRegistry.global().registerRecordForTests({ id: workerId, ownerId: "Main", jobId });
+
+			const calls: MockContent[] = [
+				{ type: "toolCall", name: "vibe_wait", arguments: { sessions: [workerId], timeout: 60 } },
+			];
+			const hasParallelTool = pendingWork === "the parallel tool finishes";
+			if (hasParallelTool) calls.push({ type: "toolCall", name: parallelTool.name, arguments: {} });
+			const rootMock = createMockModel({ responses: [{ content: calls }, { content: ["done"] }] });
+			const root = loopSession(rootMock);
+			const session = Object.assign(root.session, {
+				getAsyncJobTree: () => ({ running: manager.getRunningJobs() }),
+			}) as unknown as AgentSession;
+			const wait = new VibeWaitTool(
+				vibeParent(manager, {
+					getAgentId: () => "Main",
+					getSessionId: () => "test-parent-session",
+					getAgentSession: () => session,
+				}),
+			);
+			const turn = root.run([wait as unknown as AgentTool, parallelTool], event => {
+				if (event.type === "tool_execution_update" && event.toolName === wait.name) waitEntered.resolve();
+				if (event.type === "tool_execution_end" && event.toolName === parallelTool.name) parallelDone.resolve();
+			});
+			try {
+				await workerEntered.promise;
+				await waitEntered.promise;
+				if (hasParallelTool) await parallelEntered.promise;
+				await withPause(session, async run => {
+					const screenAfterPoll = () => {
+						vi.advanceTimersByTime(1_000);
+						return run.screen();
+					};
+					expect(run.screen()).toContain("Unsettled turns: 2");
+					releaseWorker.resolve();
+					await worker.parked;
+					if (hasParallelTool) {
+						expect(screenAfterPoll()).toContain("Unsettled turns: 1");
+						releaseParallel.resolve();
+						await parallelDone.promise;
+					}
+					expect(screenAfterPoll()).toContain("Paused — ready to suspend");
+					expect(session.isStreaming).toBe(true);
+					expect(manager.getJob(jobId)?.status).toBe("running");
+				});
+				releaseParallel.resolve();
+				await turn;
+				expect(rootMock.calls[1]?.context.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolName: "vibe_wait",
+						content: [expect.objectContaining({ text: expect.stringContaining("worker done") })],
+					}),
+				);
+			} finally {
+				root.controller.abort();
+				worker.controller.abort();
+				releaseWorker.resolve();
+				releaseParallel.resolve();
+				await turn;
+				await manager.dispose({ timeoutMs: 100 });
+			}
+		},
+	);
 
 	// Ctrl+C resumes too, never abort-and-stay-paused.
 	it.each(["escape", "ctrl+c"])("engages the gate for the screen's lifetime and releases it on %s", async key => {

@@ -47,6 +47,39 @@ describe("renderDiff", () => {
 		expect(Bun.stripANSI(added!)).toBe("   +│··return a >= MAX;");
 	});
 
+	it("keeps the exact spacing of each side when marking a replacement", () => {
+		const rows = renderDiff("-1|\tif (ready)\n+1|\tif (ready && staged)", { theme });
+		expect(strip(rows)).toEqual(["  -1│ → if (ready)", "   +│ → if (ready && staged)"]);
+		expect(rows[1]).toContain(theme.style("inverse", "&& staged"));
+		expect(strip(renderDiff("-1|a +  b\n+1|a  + b", { theme }))).toEqual(["  -1│a +  b", "   +│a  + b"]);
+	});
+
+	it.each([
+		["\tfoo(a)", "    foo(b)", " → foo(a)", "····foo(b)", "a", "b"],
+		["let x = 1;", "let  x = 2;", "let x = 1;", "let  x = 2;", "1", "2"],
+	])("marks both sides when unchanged tokens shift in %j → %j", (before, after, minus, plus, oldWord, newWord) => {
+		const rows = renderDiff(`-1|${before}\n+1|${after}`, { theme });
+		expect(strip(rows)).toEqual([`  -1│${minus}`, `   +│${plus}`]);
+		expect(rows[0]).toContain(theme.style("inverse", oldWord));
+		expect(rows[1]).toContain(theme.style("inverse", newWord));
+	});
+
+	it("marks localized edits on long rows and leaves divergent word sequences plain", () => {
+		const prefix = "same ".repeat(512);
+		const suffix = " tail".repeat(512);
+		const local = renderDiff(`-1|${prefix}old${suffix}\n+1|${prefix}new${suffix}`, { theme });
+		expect(local[0]).toContain(theme.style("inverse", "old"));
+		expect(local[1]).toContain(theme.style("inverse", "new"));
+
+		// Native diffWords treats each CJK ideograph as a token, not the whole row as one word.
+		const before = "山".repeat(256);
+		const after = "川".repeat(256);
+		expect(renderDiff(`-1|${before}\n+1|${after}`, { theme })).toEqual([
+			theme.fg("toolDiffRemoved", `  -1│${before}`),
+			theme.fg("toolDiffAdded", `   +│${after}`),
+		]);
+	});
+
 	it("shows changed-row indentation as dim dots and tab arrows", () => {
 		const [row] = renderDiff("+1|\t x\ty", { theme });
 		expect(row).toBe(theme.fg("toolDiffAdded", "  +1│\x1b[2m → \x1b[22m\x1b[2m·\x1b[22mx   y"));
@@ -129,6 +162,48 @@ describe("hunks", () => {
 		];
 		expect(compactDiffText(hunks)).toBe(" 10|a\n-11|b\n+13|c\n…\n+32|d");
 		expect(strip(renderDiffHunks(hunks, 40, { theme }))).toEqual(["  10│a", " -11│b", " +13│c", "…", " +32│d"]);
+	});
+
+	it("invalidates renderDiffHunks cache across theme, width, language, and numberWidth changes", () => {
+		const hunks = [{ oldStart: 998, newStart: 998, lines: [" const a = 1;", "-const b = 2;", "+const b = 3;"] }];
+		const narrow = renderDiffHunks(hunks, 16, { theme, path: "a.ts" });
+		const wide = renderDiffHunks(hunks, 80, { theme, path: "a.ts" });
+		expect(narrow.length).toBeGreaterThan(wide.length);
+
+		const py = renderDiffHunks(hunks, 80, { theme, path: "a.py" });
+		expect(py).toEqual(renderDiff(compactDiffText(hunks), { theme, path: "a.py" }).flatMap(r => wrapDiffRow(r, 80)));
+		expect(py).not.toEqual(wide);
+
+		const lightTheme = loadThemeSync("light");
+		const light = renderDiffHunks(hunks, 80, { theme: lightTheme, path: "a.ts" });
+		expect(light).not.toEqual(wide);
+		expect(light).toEqual(
+			renderDiff(compactDiffText(hunks), { theme: lightTheme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
+
+		// Crossing 3 -> 4 digit gutter widens the shared numberWidth across all hunks.
+		const widened = [
+			hunks[0]!,
+			{ oldStart: 1005, newStart: 1005, lines: [" const c = 4;", "-const d = 5;", "+const d = 6;"] },
+		];
+		const outWidened = renderDiffHunks(widened, 80, { theme, path: "a.ts" });
+		expect(outWidened).toEqual(
+			renderDiff(compactDiffText(widened), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
+		expect(strip(outWidened)[0]).toBe("  998│const a = 1;");
+	});
+
+	it("renders an empty trailing hunk like its compact text and keeps embedded newlines apart", () => {
+		const withEmptyTail = [
+			{ oldStart: 1, newStart: 1, lines: ["-old", "+new"] },
+			{ oldStart: 10, newStart: 10, lines: [] },
+		];
+		expect(renderDiffHunks(withEmptyTail, 40, { theme, path: "a.ts" })).toEqual(
+			renderDiff(compactDiffText(withEmptyTail), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 40)),
+		);
+		const embedded = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a\n+b"] }], 40, { theme });
+		const separate = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a", "+b"] }], 40, { theme });
+		expect(embedded).not.toEqual(separate);
 	});
 });
 

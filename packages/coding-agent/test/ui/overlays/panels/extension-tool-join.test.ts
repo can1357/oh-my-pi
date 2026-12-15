@@ -2,9 +2,12 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { LiveToolRecord } from "../../../../src/extensibility/inventory/inspector-model";
+import { listLiveToolRecords } from "../../../../src/extensibility/inventory/live-tool-session";
 import type { Extension } from "../../../../src/extensibility/inventory/types";
 import { ExtensionListModel } from "../../../../src/ui/overlays/panels/extension-list-model";
+import { listRows } from "../../../../src/ui/styles/panels/extensions";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -61,5 +64,48 @@ describe("/extensions tool rows", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("lists live tools at most once per frame and never renders their descriptions", () => {
+		let listings = 0;
+		let descriptionReads = 0;
+		const tools = Array.from({ length: 20 }, (_, i) => ({
+			name: `live${i}`,
+			hidden: i === 0,
+			get description() {
+				descriptionReads++;
+				return "rendered on read";
+			},
+		}));
+		const session = {
+			getToolByName: (name: string) => tools.find(tool => tool.name === name),
+			getAllToolInfos: () => {
+				listings++;
+				return tools.map(tool => ({ name: tool.name, sourceInfo: { source: "extension" } }));
+			},
+		};
+		const toolSource = {
+			getLiveTool: (name: string) => listLiveToolRecords(session).find(tool => tool.name === name),
+			listLiveTools: () => listLiveToolRecords(session),
+		};
+		const skills: Extension[] = Array.from({ length: 20 }, (_, i) => ({
+			...toolExt(`/proj/.omp/skills/skill${i}.ts`),
+			id: `skill:skill${i}`,
+			kind: "skill",
+		}));
+		const theme = currentTheme();
+
+		const skillsOnly = new ExtensionListModel(skills, { toolSource });
+		listRows(skillsOnly, 120, theme, 30);
+		skillsOnly.pickerView();
+		expect(listings).toBe(0);
+
+		const mixed = new ExtensionListModel([toolExt("/proj/.omp/tools/live0.ts"), ...skills], { toolSource });
+		const rows = listRows(mixed, 120, theme, 30);
+		expect(listings).toBe(1);
+		expect(rows.some(line => line.includes("hidden"))).toBe(true);
+		mixed.pickerView();
+		expect(listings).toBe(2);
+		expect(descriptionReads).toBe(0);
 	});
 });

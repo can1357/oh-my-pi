@@ -30,7 +30,13 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 		]);
 
 		expect(assistant.content.filter(block => block.type === "thinking")).toEqual([
-			{ type: "thinking", thinking: "I should list files.", thinkingSignature: "SIG_part1_part2", summary: false },
+			{
+				type: "thinking",
+				thinking: "I should list files.",
+				thinkingSignature: "SIG_part1_part2",
+				summary: false,
+				duration: expect.any(Number),
+			},
 		]);
 		expect(replayed.thinking_blocks).toEqual(thinking("I should list files.", "SIG_part1_part2"));
 		expect(replayed.tool_calls).toMatchObject([{ id: "call_1" }]);
@@ -55,6 +61,18 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 			{ type: "thinking", thinking: "first", signature: "SIG_first" },
 			{ type: "thinking", thinking: "second", signature: "SIG_second" },
 		]);
+	});
+
+	it("keeps recovered thinking outside the signed provider block", async () => {
+		const { assistant, replayed } = await replay([
+			{ thinking_blocks: thinking("Signed.", "SIG") },
+			{ content: "<think>Additional.</think>Answer." },
+		]);
+		expect(assistant.content.filter(block => block.type === "thinking")).toMatchObject([
+			{ thinking: "Signed.", thinkingSignature: "SIG" },
+			{ thinking: "Additional." },
+		]);
+		expect(replayed.thinking_blocks).toEqual(thinking("Signed.", "SIG"));
 	});
 
 	it("does not replay signatures to a different model", async () => {

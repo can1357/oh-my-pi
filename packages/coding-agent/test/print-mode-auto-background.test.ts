@@ -12,8 +12,9 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 async function runSlowBashCall(
 	settings: object,
 	extraArgs: string[],
+	timeoutSeconds = 1.3,
 ): Promise<{ exitCode: number; toolResult: string | undefined }> {
-	using tempDir = TempDir.createSync("@omp-print-auto-bg-");
+	using tempDir = TempDir.createSync("omp-print-auto-bg-");
 	let toolResult: string | undefined;
 	const chunk = (delta: object, finish: string | null) =>
 		`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -32,7 +33,10 @@ async function runSlowBashCall(
 					index: 0,
 					id: "call_1",
 					type: "function",
-					function: { name: "bash", arguments: JSON.stringify({ command: "sleep 2 && echo slow-finished" }) },
+					function: {
+						name: "bash",
+						arguments: JSON.stringify({ command: "sleep 0.6 && echo slow-finished", timeout: timeoutSeconds }),
+					},
 				};
 				body = chunk({ role: "assistant", tool_calls: [call] }, null) + chunk({}, "tool_calls");
 			}
@@ -62,7 +66,6 @@ async function runSlowBashCall(
 				modelRoles: { default: "fake/m" },
 				retry: { enabled: false },
 				compaction: { enabled: false },
-				bash: { autoBackground: { enabled: true, thresholdMs: 500 } },
 				...settings,
 			}),
 		);
@@ -92,7 +95,7 @@ async function runSlowBashCall(
 
 describe("print mode bash auto-background", () => {
 	test("keeps a slow foreground call in the foreground when async.printWake is off", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, []);
+		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, [], 10);
 		expect(exitCode).toBe(0);
 		expect(toolResult).toContain("slow-finished");
 		expect(toolResult).not.toContain("backgrounded");
@@ -111,7 +114,7 @@ describe("print mode bash auto-background", () => {
 		async ({ settings, extraArgs }) => {
 			const { exitCode, toolResult } = await runSlowBashCall(settings, [...extraArgs, "--max-time", "30s"]);
 			expect(exitCode).toBe(0);
-			expect(toolResult).toContain("[backgrounded as bg_1");
+			expect(toolResult).toContain("[backgrounded as sleep");
 		},
 		60_000,
 	);

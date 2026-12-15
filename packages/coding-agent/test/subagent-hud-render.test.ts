@@ -425,9 +425,13 @@ describe("subagent HUD lines", () => {
 		expect(out).toContain("Inline: sync work");
 	});
 
-	it("renders nested ids as a breadcrumb and truncates long descriptions to the viewport", () => {
+	it("renders a nested id under its parent and truncates long descriptions to the viewport", () => {
 		const out = render([described("Anna.Bob", `start ${"x".repeat(300)} end`)], 60);
-		expect(out).toContain("Anna>Bob:");
+		const rows = out.split("\n");
+		const parent = rows.findIndex(row => row.includes("Anna"));
+		expect(parent).toBeGreaterThan(-1);
+		expect(rows[parent + 1]).toContain("Bob:");
+		expect(out).not.toContain("Anna>Bob");
 		expect(out).not.toContain("end");
 		expectFits(out.split("\n"), 60);
 	});
@@ -644,7 +648,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-subagent-observer-");
+		tempDir = TempDir.createSync("pi-subagent-observer-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -668,12 +672,13 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	afterEach(async () => {
+		// The terminal hand-back waits on a real timer.
+		vi.useRealTimers();
 		mode?.stop();
 		await mode?.shell.stop();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
-		vi.useRealTimers();
 		setSystemTime();
 		vi.restoreAllMocks();
 		setActiveTodoDescriptions([]);

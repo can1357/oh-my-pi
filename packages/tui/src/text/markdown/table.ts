@@ -33,7 +33,8 @@ export interface TableEnvironment {
 	};
 }
 
-function longestWord(text: string): number {
+/** Widest word of `text` in cells, capped at the longest word a column insists on fitting. */
+export function longestWord(text: string): number {
 	let longest = 0;
 	for (const word of text.split(/\s+/)) if (word) longest = Math.max(longest, visibleWidth(word));
 	return Math.min(longest, MAX_WORD);
@@ -80,7 +81,7 @@ function aligned(text: string, width: number, align: Align): string {
 }
 
 /** Shrink columns to `available` cells: proportional to their longest word, then to what they can still grow. */
-function fitColumns(natural: readonly number[], words: readonly number[], available: number): number[] {
+export function fitColumns(natural: readonly number[], words: readonly number[], available: number): number[] {
 	const count = natural.length;
 	let min = [...words];
 	let minTotal = min.reduce((a, b) => a + b, 0);

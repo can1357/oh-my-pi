@@ -7,11 +7,11 @@
  * the next session sees the models the credential unlocked.
  */
 import * as readline from "node:readline";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { connectedProviderName } from "../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
@@ -35,7 +35,13 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 
 		const providers = getOAuthProviders().filter(p => p.available);
-		const providerId = provider ?? (await pickOAuthProvider(rl, providers));
+		// The picker offers listed logins; an id given outright may name any of them.
+		const providerId =
+			provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p, authStorage.credentials)),
+			));
 		const info = providers.find(p => p.id === providerId);
 		if (!info) {
 			throw new Error(`Unknown OAuth provider '${providerId}'. Run \`${APP_NAME} login\` to pick one.`);
@@ -52,11 +58,9 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 		await modelRegistry.refreshProvider(info.storeCredentialsAs ?? info.id, "online");
 
 		const who = formatLoginIdentity(identity);
-		process.stdout.write(
-			chalk.green(`\nLogged in to ${connectedProviderName(info.id, info.name)}${who ? ` as ${who}` : ""}\n`),
-		);
+		process.stdout.write(chalk.green(`\nLogged in to ${providerDisplayName(info.id)}${who ? ` as ${who}` : ""}\n`));
 		for (const { tone, text } of loginFollowUps(info.id, identity, `\`${APP_NAME} login ${info.id}\``)) {
-			process.stdout.write(`${tone === "warning" ? chalk.yellow(text) : chalk.dim(text)}\n`);
+			process.stdout.write(tone === "warning" ? `\n${chalk.yellow(text)}\n\n` : `${chalk.dim(text)}\n`);
 		}
 		const destination = await credentialStoreLabel(info.storeCredentialsAs ?? info.id);
 		process.stdout.write(chalk.dim(`Credentials saved to ${destination}\n`));

@@ -1,0 +1,25 @@
+// Provider-wire compat for the "mistral.rs" serving engine (`mistralrs
+// serve`). Rules-only: custom providers select it with models.yml
+// `type: mistral.rs`.
+
+provider "mistral.rs" {
+	endpoint-type "engine" {
+		// `owned_by: "local"` is generic; mistral.rs's own system-info route corroborates it.
+		detect owned-by="local" get="/v1/system/info"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// Top-level `reasoning_effort` drives thinking (off/low/medium/high/xhigh,
+		// "none" = off); template kwargs that disagree with it are rejected, so
+		// only the top-level field is sent. Efforts outside that set map to the
+		// nearest one it accepts.
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+		reasoning-effort-map {
+			minimal "low"
+			max "xhigh"
+		}
+		// `stream_options` is ignored: streams never end with a usage chunk.
+		supports-usage-in-streaming #false
+	}
+}

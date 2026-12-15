@@ -109,13 +109,33 @@ test("streams reasoning, text, and tool calls in order with usage from token met
 	);
 	expect(result.stopReason).toBe("toolUse");
 	expect(result.content).toEqual([
-		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1" },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1", duration: expect.any(Number) },
 		{ type: "text", text: "before tool" },
 		{ type: "toolCall", id: "a", name: "first", arguments: { x: 1 } },
 		{ type: "toolCall", id: "b", name: "second", arguments: { value: 2 } },
 	]);
 	// 37.5% of the 32,000-token window.
 	expect(result.usage).toMatchObject({ input: 11, output: 7, cacheRead: 13, totalTokens: 31, contextTokens: 12_000 });
+});
+
+test("records billed credits and marks token counts unknown when the runtime sends no tokenUsage (#22200)", async () => {
+	const { result } = await run(() =>
+		eventsResponse([
+			["assistantResponseEvent", { content: "ok" }],
+			["metadataEvent", { stopReason: "END_TURN" }],
+			["contextUsageEvent", { contextUsagePercentage: 25 }],
+			["meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.065 }],
+		]),
+	);
+	expect(result.stopReason).toBe("stop");
+	expect(result.usage.credits).toEqual({ cost: 0.065 });
+	expect(result.usage.tokensMissing).toBe(true);
+	expect(result.usage.contextTokens).toBe(8_000);
+
+	// A request refused before any output billed nothing: its counts are zero, not missing.
+	const refused = await run(() => Response.json({ __type: "AccessDeniedException", message: "no" }, { status: 403 }));
+	expect(refused.result.stopReason).toBe("error");
+	expect(refused.result.usage.tokensMissing).toBeUndefined();
 });
 
 test("retries one pre-output capacity throttle with the identical frozen body and per-attempt CLI headers", async () => {

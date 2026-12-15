@@ -1,4 +1,6 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { MCPErrorCode } from "./protocol";
 import type { JsonRpcError } from "./types";
 
 /** MCP transport used by a failed operation. */
@@ -84,6 +86,37 @@ export class MCPTransportError extends Error {
 		this.data = options.data;
 		this.traceId = options.traceId;
 		this.rpc = options.rpc;
+	}
+}
+
+/** Why a stored MCP OAuth login can no longer authorize requests. */
+export type MCPOAuthLoginRequiredCause =
+	| { reason: "expired_without_refresh"; expires: number; missing: "refresh_token" | "token_endpoint" }
+	| { reason: "refresh_rejected" };
+
+function describeMcpOAuthLoginRequired(cause: MCPOAuthLoginRequiredCause): string {
+	if (cause.reason === "refresh_rejected") {
+		return "MCP OAuth login was refused by its authorization server on refresh and has been cleared; log in again";
+	}
+	const unrenewable =
+		cause.missing === "refresh_token"
+			? "holds no refresh token to renew it"
+			: "cannot be refreshed: no token endpoint is known for it";
+	return `MCP OAuth login expired at ${new Date(cause.expires).toISOString()} and ${unrenewable}; log in again`;
+}
+
+/**
+ * A stored MCP OAuth login exists for the server but cannot authorize a request, so the server needs a new login.
+ * The message names no credential id: a URL-keyed id embeds the server URL, query string included.
+ */
+export class MCPOAuthLoginRequiredError extends Error {
+	readonly reason: MCPOAuthLoginRequiredCause["reason"];
+
+	constructor(cause: MCPOAuthLoginRequiredCause) {
+		super(describeMcpOAuthLoginRequired(cause));
+		this.name = "MCPOAuthLoginRequiredError";
+		this.reason = cause.reason;
+		AIError.attach(this, AIError.create(AIError.Flag.AuthFailed));
 	}
 }
 
@@ -206,13 +239,29 @@ export function createMCPJsonRpcError(
 		transport,
 		stage: "protocol",
 		failure: "json_rpc",
-		message: `MCP error ${error.code}: ${error.message}`,
+		message:
+			error.code === MCPErrorCode.MissingRequiredClientCapability
+				? missingCapabilityMessage(error)
+				: `MCP error ${error.code}: ${error.message}`,
 		retryable: false,
 		code: error.code,
 		data: serializeData(error.data),
 		traceId: safeTraceId(traceId) ?? findTraceId(error.data),
 		rpc: error,
 	});
+}
+
+/** The capabilities a `MissingRequiredClientCapabilityError` (-32021) lists in `data.requiredCapabilities`. */
+function requiredCapabilities(error: JsonRpcError): string[] {
+	const required = isRecord(error.data) ? error.data.requiredCapabilities : undefined;
+	return isRecord(required) ? Object.keys(required) : [];
+}
+
+/** The message of a `MissingRequiredClientCapabilityError`: which capabilities the server needs. */
+function missingCapabilityMessage(error: JsonRpcError): string {
+	const names = requiredCapabilities(error);
+	const listed = names.length > 0 ? names.map(name => `"${name}"`).join(", ") : "it did not name";
+	return `MCP error ${error.code}: the server needs the client capability ${listed}, which this request did not declare`;
 }
 
 /** Classify an arbitrary transport exception while removing runtime-only advice. */
@@ -301,6 +350,11 @@ function nextStep(error: MCPTransportError): string {
 		case "malformed_response":
 			return "Inspect the MCP server logs for an invalid JSON-RPC response.";
 		case "json_rpc":
+			if (error.rpc?.code === MCPErrorCode.MissingRequiredClientCapability) {
+				return requiredCapabilities(error.rpc).includes("elicitation")
+					? "The server asks questions, which a tool call can answer only where omp can show it a form: the TUI, --mode rpc-ui, or an ACP client with forms. Retrying here fails the same way."
+					: "omp does not offer this capability, so retrying fails the same way.";
+			}
 			return "Address the server-reported MCP error before retrying.";
 		case "http_status":
 			return error.retryable

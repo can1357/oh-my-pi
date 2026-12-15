@@ -15,6 +15,14 @@ const server = Bun.serve({
 				return Response.json({ source: "fixture" }, { headers: cors });
 			case "/text":
 				return new Response("response body", { headers: { "content-type": "text/plain", ...cors } });
+			case "/graphql":
+				return new Response(JSON.stringify({ data: { viewer: "fixture" } }), {
+					headers: { "content-type": "application/graphql; charset=UTF-8", ...cors },
+				});
+			case "/ndjson":
+				return new Response('{"n":1}\n{"n":"é"}\n', {
+					headers: { "content-type": "application/x-ndjson", ...cors },
+				});
 			case "/image":
 				return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), {
 					headers: { "content-type": "image/png", ...cors },
@@ -104,6 +112,23 @@ return { body, seen };`;
 		expect(har.log.entries).toHaveLength(2);
 	});
 
+	test("reads GraphQL and NDJSON response bodies as text", async () => {
+		const { run, call } = await openTab("bodies");
+		await call("bodies", "clearRequests");
+		const paths = ["/graphql", "/ndjson"];
+		await run("bodies", fetchAll(paths.map(pathname => `${baseUrl}${pathname}`)));
+		const logged = await call<{ id: string; url: string }[]>("bodies", "requests");
+		const bodies: Record<string, unknown> = {};
+		for (const pathname of paths) {
+			const record = logged.find(request => request.url.endsWith(pathname));
+			bodies[pathname] = (await call<{ body?: unknown }>("bodies", "request", record!.id)).body;
+		}
+		expect(bodies).toEqual({
+			"/graphql": '{"data":{"viewer":"fixture"}}',
+			"/ndjson": '{"n":1}\n{"n":"é"}\n',
+		});
+	});
+
 	test("enforces allowed_domains and logs blocked cross-host fetches", async () => {
 		const { run, call } = await openTab("allowlist", { allowed_domains: ["127.0.0.1"] });
 		const code = `return await tab.evaluate(async urls => {
@@ -138,6 +163,22 @@ return { body, seen };`;
 			),
 		).toBe(true);
 		expect(await run("stuck-interception", FETCH_API)).toEqual({ source: "fixture" });
+	});
+
+	test("keeps a failed run's own error when its interception cannot be reset", async () => {
+		const { run, invoke } = await openTab("failed-stuck-interception");
+		// Before: the cleanup failure replaced the run's error.
+		const failure = await invoke({
+			action: "run",
+			name: "failed-stuck-interception",
+			code: `await page.setRequestInterception(true);\n${STALL_FETCH_DISABLE}\nthrow new Error("PRIMARY");`,
+		}).catch((error: unknown) => error);
+		const message = failure instanceof Error ? failure.message : "";
+		expect(message).toStartWith("PRIMARY");
+		expect(message).toContain(
+			"Browser request interception could not be reset after this run; the tab was reattached",
+		);
+		expect(await run("failed-stuck-interception", `return "next";`)).toBe("next");
 	});
 
 	test("keeps Authorization values out of the tool result for listed and detailed requests", async () => {

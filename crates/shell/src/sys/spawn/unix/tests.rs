@@ -51,7 +51,7 @@ impl Wake for Unpark {
 	}
 }
 
-fn wait(p: &mut Box<dyn ExtProc>) -> ExitStatus {
+pub(super) fn wait(p: &mut Box<dyn ExtProc>) -> ExitStatus {
 	let waker = Waker::from(Arc::new(Unpark(thread::current())));
 	let mut cx = Context::from_waker(&waker);
 	let deadline = Instant::now() + LONG;
@@ -83,7 +83,7 @@ fn sh(script: &str) -> Vec<BString> {
 }
 
 /// Spec with null stdio, cwd `/`, the process umask, nothing ignored.
-fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnSpec<'a> {
+pub(super) fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnSpec<'a> {
 	SpawnSpec {
 		path: argv[0].as_bstr(),
 		argv,
@@ -103,7 +103,7 @@ fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnS
 	}
 }
 
-const NEW: PgroupSpec = PgroupSpec::New(JobId(1));
+pub(super) const NEW: PgroupSpec = PgroupSpec::New(JobId(1));
 
 fn spawner(sessions: Sessions, grace: Duration) -> NativeSpawner {
 	NativeSpawner::new(SpawnConfig { grace, sessions, ..SpawnConfig::default() })
@@ -133,7 +133,7 @@ fn live_group(pgid: i32) -> Vec<proc::ProcInfo> {
 /// An engine-side file without an OS handle: a byte source, a capture, or a
 /// sink whose reader is gone.
 #[derive(Clone, Default)]
-struct MemFile {
+pub(super) struct MemFile {
 	input:    Arc<Mutex<(Vec<u8>, usize)>>,
 	output:   Arc<Mutex<Vec<u8>>>,
 	broken:   bool,
@@ -146,12 +146,12 @@ struct MemFile {
 
 impl MemFile {
 	/// A read end like the engine's `<( )` pipe end.
-	fn reader(data: &[u8]) -> Self {
+	pub(super) fn reader(data: &[u8]) -> Self {
 		Self { no_write: true, ..Self::feed(data) }
 	}
 
 	/// A write end like the engine's `>( )` pipe end.
-	fn writer() -> Self {
+	pub(super) fn writer() -> Self {
 		Self { no_read: true, ..Self::default() }
 	}
 
@@ -163,11 +163,11 @@ impl MemFile {
 		Self { broken: true, ..Self::default() }
 	}
 
-	fn captured(&self) -> Vec<u8> {
+	pub(super) fn captured(&self) -> Vec<u8> {
 		self.output.lock().clone()
 	}
 
-	fn boxed(&self) -> StdioSpec {
+	pub(super) fn boxed(&self) -> StdioSpec {
 		StdioSpec::File(Box::new(self.clone()))
 	}
 }
@@ -353,11 +353,8 @@ fn missing_program_fails_with_not_found_on_both_paths() {
 /// kernel's ENOEXEC intact, so the host can run it in-engine as bash does.
 #[test]
 fn shebang_less_script_fails_with_enoexec_on_both_paths() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let path = std::env::temp_dir().join(format!("obash-noexec-{}", std::process::id()));
-	std::fs::write(&path, b"echo inscript $1\n").unwrap();
-	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+	crate::testkit::program::write(&path, "echo inscript $1\n", 0o755);
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let a = vec![BString::from(path.as_os_str().as_encoded_bytes()), BString::from("arg")];
@@ -652,7 +649,13 @@ fn stop_and_cont_reach_every_member_of_the_group() {
 	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
-	until("three members", || live_group(group).len() == 3);
+	// Both sleeps run `sleep` before the stop: gVisor's `execve` discards a
+	// stop signal still pending when it replaces the image (Linux keeps it),
+	// so a member stopped during its exec would run on.
+	until("three members, both sleeps exec'd", || {
+		let members = live_group(group);
+		members.len() == 3 && members.iter().filter(|m| m.name == "sleep").count() == 2
+	});
 	p.stop().unwrap();
 	until("all stopped", || {
 		live_group(group)
@@ -714,7 +717,7 @@ fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	let s = spawner(Sessions::Detach, Duration::from_millis(100));
 	let a = argv(&["/bin/sleep", "30"]);
 	let mut detached = spec(&a, &env, NEW);
-	detached.lineage = crate::bash::Lineage { label: 7, detached: true };
+	detached.lineage = crate::bash::Lineage { label: 7, detached: true, unit: None };
 	let p = s.spawn(detached).unwrap();
 	let pid = p.pid() as i32;
 	assert!(s.leftovers().unwrap().is_empty(), "a detached external is no leak");
@@ -739,7 +742,7 @@ fn output_written_after_the_extproc_is_dropped_still_arrives() {
 	let a = sh("/bin/sleep 0.3; echo late");
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
-	sp.lineage = crate::bash::Lineage { label: 0, detached: true };
+	sp.lineage = crate::bash::Lineage { label: 0, detached: true, unit: None };
 	drop(s.spawn(sp).unwrap());
 	let waker = Waker::from(Arc::new(Unpark(thread::current())));
 	let cx = Context::from_waker(&waker);
@@ -1492,6 +1495,7 @@ fn parked_spawner(grace: Duration) -> NativeSpawner {
 		sessions: Sessions::Inherit,
 		exits: crate::sys::Exits::Park,
 		umask: None,
+		warm_python: false,
 	})
 }
 

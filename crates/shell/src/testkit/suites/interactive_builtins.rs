@@ -3,7 +3,7 @@
 //! bash's do there instead of failing as unknown commands. Goldens: bash
 //! 5.3.20 (`bash -c`).
 
-use crate::testkit::{FakeHost, Fault, run_script};
+use crate::testkit::{FakeHost, Fault, MemFs, run_script};
 
 fn run(src: &str) -> (String, String) {
 	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
@@ -53,6 +53,115 @@ fn compgen_builds_word_lists() {
 		"b",
 		"c",
 	]);
+}
+
+/// `-G`'s pathname matches (not filtered by the word, before `-W`'s words,
+/// under `extglob`), `-f`/`-A file` and `-d` from the file system as readline
+/// completes file names: hidden entries included, `.` and `..` only for a word
+/// ending in `.`, pattern characters in the word taken literally, each action
+/// once, other actions before files and directories after them. Goldens: bash
+/// 5.2.21 under `LC_ALL=C`, each action's list in name order (bash lists files
+/// in directory order).
+#[test]
+fn compgen_lists_files_directories_and_glob_matches() {
+	let fs = MemFs::new();
+	for file in
+		["/d/gate-01.log", "/d/gate-01b.log", "/d/other.txt", "/d/.dot", "/d/a[1].txt", "/d/sa"]
+	{
+		fs.add_file(file, b"", 0o644);
+	}
+	fs.add_dir("/d/sub");
+	fs.add_dir("/d/.hid");
+	let out = run_script(
+		FakeHost::new().with_fs(fs),
+		b"cd /; compgen -G 'd/gate-01*.log'; echo g=$?; compgen -G 'd/none*'; echo n=$?; compgen -G \
+		  'd/gate-01*.log' -W 'dw x' -X '*b.log' -- d; compgen -f d/; compgen -f d/.; compgen -d -S / \
+		  d/; compgen -A file d/g; compgen -f d/zz; echo z=$?; compgen -f 'd/a['; compgen -d -f d/s; \
+		  compgen -A file -f d/o; function d/oz { :; }; compgen -f -A function d/o; shopt -s extglob; \
+		  compgen -G 'd/@(other).txt'",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+	assert_eq!(
+		String::from_utf8_lossy(&out.stdout)
+			.lines()
+			.collect::<Vec<_>>(),
+		[
+			"d/gate-01.log",
+			"d/gate-01b.log",
+			"g=0",
+			"n=1",
+			"d/gate-01.log",
+			"dw",
+			"d/.dot",
+			"d/.hid",
+			"d/a[1].txt",
+			"d/gate-01.log",
+			"d/gate-01b.log",
+			"d/other.txt",
+			"d/sa",
+			"d/sub",
+			"d/.",
+			"d/..",
+			"d/.dot",
+			"d/.hid",
+			"d/.hid/",
+			"d/sub/",
+			"d/gate-01.log",
+			"d/gate-01b.log",
+			"z=1",
+			"d/a[1].txt",
+			"d/sa",
+			"d/sub",
+			"d/sub",
+			"d/other.txt",
+			"d/oz",
+			"d/other.txt",
+			"d/other.txt",
+		]
+	);
+}
+
+/// `-X` matches as bash's completion filter does: `*` crosses `/` and a
+/// leading `.`, extended patterns need `extglob` and `nocasematch` ignores
+/// case. Goldens: bash 5.2.21.
+#[test]
+fn compgen_filters_across_slashes_and_leading_dots() {
+	let (out, err) = run(
+		"compgen -W 'd/ab d/ac .x y' -X '*b'; compgen -W '.x y' -X '*'; echo st=$?; compgen -W \
+		 '@(ab) ac' -X '@(ab)'; shopt -s extglob; compgen -W 'ab ac' -X '@(ab)'; shopt -s \
+		 nocasematch; compgen -W 'AB ac' -X ab",
+	);
+	assert_eq!(err, "");
+	assert_eq!(out, "d/ac\n.x\ny\nst=1\nac\nac\nac\n");
+}
+
+/// A non-empty `GLOBIGNORE` turns on `dotglob` for `-G` as for pathname
+/// expansion, but does not filter `-G`'s matches. Goldens: bash 5.2.21, `-G`'s
+/// list in name order (bash lists it in directory order). bash 5.2.21 applies
+/// `dotglob` to `-G` only after a pathname expansion has run in the shell, as
+/// `echo d/*` does here.
+#[test]
+fn compgen_glob_takes_dotglob_from_globignore() {
+	let fs = MemFs::new();
+	for file in ["/d/.dot", "/d/a", "/d/b.x"] {
+		fs.add_file(file, b"", 0o644);
+	}
+	let out = run_script(
+		FakeHost::new().with_fs(fs),
+		b"cd /; GLOBIGNORE=d/b.x; echo d/*; compgen -G 'd/*'; echo -; unset GLOBIGNORE; echo d/*; \
+		  compgen -G 'd/*'",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+	assert_eq!(
+		String::from_utf8_lossy(&out.stdout)
+			.lines()
+			.collect::<Vec<_>>(),
+		["d/.dot d/a", "d/.dot", "d/a", "d/b.x", "-", "d/a d/b.x", "d/a", "d/b.x"]
+	);
 }
 
 /// Listing (`-n`, `-r`, relative and out-of-range numbers) and re-running

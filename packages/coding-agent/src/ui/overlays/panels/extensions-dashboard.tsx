@@ -7,7 +7,7 @@
  * `omp.extensions`); the list and the inspector also draw alone.
  */
 import * as os from "node:os";
-import type { JSXNode, UiNode } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspPickerAction, TspPickerScope, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
 	sanitizeDisplayField,
@@ -411,7 +411,8 @@ function initials(label: string): string {
 export function ExtensionDashboard(props: { readonly model: ExtensionDashboardModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
-	const view = () => (rev(), model.list.rev(), model.inspector.rev(), model.list.pickerView());
+	// One picker view per update, shared by every picker prop below.
+	const view = computed(() => (rev(), model.list.rev(), model.inspector.rev(), model.list.pickerView()));
 	const root = (
 		<picker
 			term={() => ({ role: "omp.extensions", dashboard: model, rev: rev() })}

@@ -95,6 +95,11 @@ describe("default web chain", () => {
 			expect(attempted).not.toContain(paid);
 	});
 
+	it("runs hosted search on a healthcare configuration itself so it reaches the clinical index", async () => {
+		await run({ query: "anything" }, { sessionModel: sessionModel("openai", "gpt-6.2-sol-healthcare") });
+		expect(attempted.filter(selector => !selector.startsWith("web/"))).toEqual(["openai/gpt-6.2-sol-healthcare"]);
+	});
+
 	it("advances past a failing self-targeted hosted model without retrying its registry instance", async () => {
 		await run({ query: "anything" }, { sessionModel: { ...sessionModel("openai-codex", "gpt-6-luna") } });
 		expect(attempted.slice(0, 3)).toEqual(["web/parallel", "openai-codex/gpt-6-luna", "web/exa"]);

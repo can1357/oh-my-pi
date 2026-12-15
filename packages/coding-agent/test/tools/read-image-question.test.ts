@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { type completeSimple, Effort, type ImageContent, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgImagesAutoResize } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgImagesNoAutoResize } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { ImageAttachmentEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
@@ -54,7 +54,7 @@ function createSession(options: SessionOptions = {}): ToolSession {
 	const activeModel = options.activeModel ?? options.vision ?? visionModel;
 	const vision = options.vision ?? activeModel;
 	const settings = Settings.isolated(options.settings);
-	cfgImagesAutoResize.set(settings, false);
+	cfgImagesNoAutoResize.set(settings, true);
 	settings.setModelRole("vision", options.visionRole ?? `${vision.provider}/${vision.id}`);
 	const session: ToolSession = {
 		cwd: testDir,

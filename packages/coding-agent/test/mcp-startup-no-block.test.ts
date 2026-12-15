@@ -9,7 +9,7 @@ const BUN_EXEC = process.execPath;
 
 // #2100: stalled MCP initialization must not gate startup.
 it("returns promptly when a configured MCP server stalls on initialize", async () => {
-	using tmp = TempDir.createSync("@omp-mcp-startup-");
+	using tmp = TempDir.createSync("omp-mcp-startup-");
 	const manager = new MCPManager(tmp.path());
 	const config: MCPStdioServerConfig = {
 		type: "stdio",

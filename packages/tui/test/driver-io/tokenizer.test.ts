@@ -156,8 +156,8 @@ describe("InputTokenizer bracketed paste", () => {
 			{ pasteTimeout: 500 },
 		],
 		[
-			"aborts paste mode at the UTF-8 byte cap",
-			[`\x1b[200~${"é".repeat(5)}`, "x", [`<paste:${"é".repeat(5)}>`, "x"]],
+			"drops the body past the UTF-8 byte cap until the end marker",
+			[`\x1b[200~${"é".repeat(5)}`, "x\x1b[201~y", [`<paste:${"é".repeat(5)}>`, "y"]],
 			{ pasteByteLimit: 8 },
 		],
 	]);

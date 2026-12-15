@@ -1,7 +1,7 @@
 /** The relay extension's files as omp installs them, and the checks that let a relay rewrite an installed copy in place. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getBrowserRelayDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { getBrowserRelayDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../../../utils/atomic-file";
 import { embeddedRelayExtensionZstPath } from "./embedded-extension";
 import {
@@ -174,15 +174,4 @@ export async function installedRelayExtensionStamp(dir: string): Promise<RelayEx
 	} catch {
 		return null;
 	}
-}
-
-/** The omp version stamped in `dir`'s manifest; "" when it has none or cannot be read. */
-export async function installedRelayExtensionVersion(dir: string): Promise<string> {
-	try {
-		const manifest: unknown = await Bun.file(path.join(dir, "manifest.json")).json();
-		if (isRecord(manifest) && typeof manifest.version_name === "string") return manifest.version_name;
-	} catch {
-		// Absent or unreadable: no stamp.
-	}
-	return "";
 }

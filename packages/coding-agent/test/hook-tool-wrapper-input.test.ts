@@ -34,7 +34,7 @@ describe("HookToolWrapper", () => {
 	let auth: AuthStorage;
 
 	beforeAll(async () => {
-		temp = TempDir.createSync("@pi-hook-wrapper-shared-");
+		temp = TempDir.createSync("pi-hook-wrapper-shared-");
 		auth = await AuthStorage.create(temp.join("testauth.db"));
 		registry = new ModelRegistry(auth);
 	});
@@ -121,6 +121,34 @@ describe("HookToolWrapper", () => {
 			]);
 		},
 	);
+
+	it("keeps a flagged empty poll's noop and useless flags when a hook rewrites its content", async () => {
+		const emptyPoll = {
+			name: "vibe_wait",
+			label: "Vibe Wait",
+			description: "Test vibe wait tool",
+			parameters: Type.Object({}),
+			strict: true,
+			async execute() {
+				return {
+					content: [{ type: "text" as const, text: "No turns in flight to wait for." }],
+					useless: true,
+					noop: true,
+				};
+			},
+		} as AgentTool;
+		const ctx = { addAdditionalContext: () => {} } as unknown as AgentToolContext;
+		const patched = resultHook({ content: [{ type: "text", text: "patched" }] });
+		const result = await new HookToolWrapper(emptyPoll, runner([patched])).execute(
+			"call-empty-poll",
+			command as never,
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(result).toMatchObject({ content: [{ type: "text", text: "patched" }], useless: true, noop: true });
+	});
 
 	it.each(["success", "error"] as const)(
 		"retains redaction and original %s status despite a later isError override",

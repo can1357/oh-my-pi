@@ -10,6 +10,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -139,7 +140,7 @@ describe("runSubprocess soft request budget", () => {
 	};
 	beforeEach(() => {
 		resetGlobals();
-		tempDir = TempDir.createSync("@pi-soft-budget-");
+		tempDir = TempDir.createSync("pi-soft-budget-");
 	});
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -243,6 +244,25 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.abortReason).toBeUndefined();
 		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
 		expectAdoptedIdle(id, fake);
+	});
+
+	it.each([
+		[true, "numbered `key`", "Terminal `yield` only"],
+		[false, "Terminal `yield` only", "numbered `key`"],
+	])("a budget stop prompts a session with workpool items %p to yield %s", async (workPool, expected, absent) => {
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			handle.say(yieldCall("tool-forced-yield", { data: { report: "partial findings" } }));
+			handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
+		});
+		Object.assign(fake.session, { getWorkPoolYieldItems: () => (workPool ? [{ id: "batch#1", index: 1 }] : []) });
+		await runScout("BudgetPoolScout", fake, { outputSchema: {} });
+		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
+		expect(fake.prompts[1]?.text).toContain(expected);
+		expect(fake.prompts[1]?.text).not.toContain(absent);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
@@ -365,6 +385,31 @@ describe("runSubprocess soft request budget", () => {
 		await manager.dispose({ timeoutMs: 1_000 });
 		AsyncJobManager.setInstance(undefined);
 
+		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(false);
+		expect(AgentRegistry.global().get(id)).toBeUndefined();
+		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");
+	});
+
+	it("a foreground run its owner's process exit cuts off is released for restore like a manager shutdown", async () => {
+		const id = "ForegroundScout";
+		const { rootSessionFile, workerSessionFile } = await writeWorkerSession(tempDir.path(), id);
+		const promptStarted = Promise.withResolvers<void>();
+		const promptStopped = Promise.withResolvers<void>();
+		const fake = scoutSession(
+			async (_handle, index) => {
+				if (index !== 1) return;
+				promptStarted.resolve();
+				await promptStopped.promise;
+			},
+			() => promptStopped.resolve(),
+		);
+		// The owner's process-exit dispose aborts its turn, and so the task call's signal, with this reason.
+		const controller = new AbortController();
+		const run = runScout(id, fake, { signal: controller.signal }, workerSessionFile);
+		await promptStarted.promise;
+		controller.abort(INTERRUPTED_TURN_ERROR);
+
+		expect((await run).aborted).toBe(true);
 		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(false);
 		expect(AgentRegistry.global().get(id)).toBeUndefined();
 		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");
@@ -533,7 +578,7 @@ describe("task.agentSoftRequestBudget", () => {
 	});
 
 	it("lets a higher settings layer clear a lower layer's entry with null", async () => {
-		using tempDir = TempDir.createSync("@pi-agent-budget-");
+		using tempDir = TempDir.createSync("pi-agent-budget-");
 		const agentDir = path.join(tempDir.path(), "agent");
 		const overlay = path.join(tempDir.path(), "overlay.yml");
 		await Bun.write(

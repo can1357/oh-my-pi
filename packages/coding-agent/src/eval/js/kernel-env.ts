@@ -22,6 +22,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { $which, errorMessage, getBunStubDir, isCompiledBinary, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { resolvePathKey } from "../py/runtime";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV } from "../touch-hook/env";
 
 /** First line the stub writes to stderr; the smoke test recognizes the stub by it. */
 export const BUN_STUB_MESSAGE = "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell";
@@ -100,6 +101,14 @@ function publishStub(stubDir: string, stub: string, script: string): void {
  * Windows-style `Path` key, and Windows subprocesses read either casing.
  */
 export function jsKernelEnv(base: Record<string, string>, options?: BunStubOptions): Record<string, string> {
+	// A nested omp can itself run under an interpreter preload. This worker
+	// installs its own per-cell tracker; it must not also report to the outer step.
+	if (base[TOUCH_SOCK_ENV] || base[TOUCH_ID_ENV]) {
+		base = { ...base };
+		delete base[TOUCH_SOCK_ENV];
+		delete base[TOUCH_ID_ENV];
+		delete base[TOUCH_SYNC_ENV];
+	}
 	const pathKey = resolvePathKey(base);
 	const current = base[pathKey];
 	const stubDir = bunStubPathEntry(current, options);

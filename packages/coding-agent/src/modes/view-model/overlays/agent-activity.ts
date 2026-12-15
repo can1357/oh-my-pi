@@ -72,6 +72,12 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 		case "write":
 		case "edit":
 			return pathSummary(args) ?? `${toolName === "write" ? "Write" : "Edit"} files`;
+		case "changes": {
+			const count = Array.isArray(args.changes) ? args.changes.length : 0;
+			const files = `${count} file${count === 1 ? "" : "s"}`;
+			const dir = pathSummary(args);
+			return dir ? `${files} in ${dir}` : files;
+		}
 		case "wait":
 			return "Waiting for background work or a peer";
 		default: {
@@ -139,7 +145,7 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 		timestamp: lastUpdate,
 		kind: "lifecycle",
 		title: progress.status ?? "running",
-		summary: progress.task ?? progress.description ?? "Agent activity",
+		summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
 		status:
 			progress.status === "completed"
 				? "success"

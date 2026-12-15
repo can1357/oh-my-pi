@@ -126,6 +126,7 @@ Mnemopi:
    - `hindsight.retainOverlapTurns = 2`
    - `hindsight.retainContext = "omp"`
    - `hindsight.retainMode = "full-session"`
+- Hindsight auto-retain runs after a turn once `hindsight.retainEveryNTurns` new user turns arrived; when the session ends (`/exit`, a closed terminal, a signal) it retains the turns this process added since the last one (in `last-turn` mode, those plus `retainOverlapTurns`). Dispose waits for that final retain at most for the dispose call's memory budget (1.5 s, `SHUTDOWN_CONSOLIDATE_BUDGET_MS`, when it gives none) and cancels it past the deadline.
 - Mnemopi retain settings:
    - `mnemopi.autoRetain = true`
    - `mnemopi.retainEveryNTurns = 4`
@@ -151,4 +152,5 @@ Mnemopi:
 - Built-in Hindsight seeds are `user-preferences`, `project-conventions`, and `project-decisions`. `projectTagged: true` seeds inherit the active scope's retain tags; untagged seeds read the whole bank.
 - Hindsight mental-model defaults: `hindsight.mentalModelsEnabled = true`, `hindsight.mentalModelAutoSeed = true`, `hindsight.mentalModelMaxRenderChars = 16_000`. The rendered `<mental_models>` block is frozen for the current transcript — a background reflect applies when the next transcript/session boundary reloads it, and `/memory mm reload` forces an explicit in-session refresh. First-turn loading waits up to `MENTAL_MODEL_FIRST_TURN_DEADLINE_MS = 1500`.
 - Hindsight seed lifecycle is create-only. Changing `packages/coding-agent/src/hindsight/seeds.json` does not mutate existing server-side models.
+- Each seed's `max_tokens` (built-in `4096`) is the server-side completion budget for that model's refresh/reflect generation. `hindsight.mentalModelMaxTokens` (`HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`, integer `256`–`8192`) overrides it for every seed, but only for models created afterwards; existing models keep their stored budget until deleted and re-seeded. `hindsight.mentalModelMaxRenderChars` is the separate client-side injection budget.
 - `recall.md` and `reflect.md` rely on the same backend selection and scoping behavior.

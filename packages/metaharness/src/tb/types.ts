@@ -1,13 +1,15 @@
 /**
  * Shared contracts for the Harbor-free Terminal-Bench 2.x runner.
  *
- * Each task's published OCI image runs as a hardware-isolated Vibemon microVM;
- * omp runs inside that guest over raw RPC stdio carried by the Vibemon SDK's
- * streaming exec transport.
+ * Each task's published OCI image runs as a hardware-isolated Vibemon microVM
+ * (an E2B-compatible sandbox on the vmon cluster driver); omp runs inside that
+ * guest over raw RPC stdio carried by a streaming envd process.
  *
  * Module map:
  * - `dataset.ts` — task acquisition + `task.toml` parsing → {@link TbTask}
- * - `vmon.ts` — Vibemon SDK lifecycle and raw exec transport
+ * - `vmon.ts` — template/sandbox lifecycle, exec, files, gateway tunnel (E2B SDK)
+ * - `oci.ts` — image config (env, workdir) from the registry
+ * - `guest-relay.ts` — guest half of the gateway tunnel
  * - `agent.ts` — omp Linux binary build + guest install
  * - `trial.ts` — one trial: agent run → verifier → {@link TrialResult}
  * - `store.ts` — SQLite trial/epoch persistence
@@ -28,8 +30,6 @@ export interface TbTask {
 	cpus: number;
 	/** Memory limit in MiB from `[environment].memory_mb` (0 = unlimited). */
 	memoryMb: number;
-	/** Root disk size in MiB from `[environment].storage_mb`. */
-	storageMb: number;
 	/** Agent wall-clock budget from `[agent].timeout_sec`. */
 	agentTimeoutSec: number;
 	/** Verifier wall-clock budget from `[verifier].timeout_sec`. */
@@ -47,11 +47,11 @@ export interface TbTask {
 /** Guest CPU architecture, normalized to omp binary naming. */
 export type GuestArch = "x64" | "arm64";
 
-/** Remote vmond connection and guest architecture configuration. */
+/** Vibemon cluster driver connection and guest architecture configuration. */
 export interface VmonConfig {
-	/** vmond gateway URL. */
+	/** Driver URL serving the E2B API and header-routed sandbox traffic. */
 	url: string;
-	/** Bearer token; empty for an unauthenticated local daemon. */
+	/** Team API key (`e2b_…`). */
 	token: string;
 	/** Architecture of guests created on this host. */
 	arch: GuestArch;
@@ -107,8 +107,18 @@ export interface GatewayConfig {
 	token: string;
 	/** Provider ids routed through the gateway (derived from the model pool). */
 	providers: string[];
+	/** Host `models.yml` providers the gateway does not serve; null when every provider is gateway-served. */
+	forwarder: ForwarderConfig | null;
 	/** OpenRouter vendor-routing policy; benchmarks default to cheapest-provider `floor`. */
 	openrouterVariant: OpenRouterVariant;
+}
+
+/** The run's loopback credential forwarder for host-defined providers. */
+export interface ForwarderConfig {
+	/** Forwarder URL; each trial rewrites it to its guest-visible tunnel endpoint. Provider `id` lives under `/<id>`. */
+	url: string;
+	/** Guest `models.yml` provider definitions without credentials or `baseUrl`, keyed by provider id. */
+	providers: Record<string, Record<string, unknown>>;
 }
 
 /** Host paths of self-contained omp Linux binaries, keyed by guest architecture. */

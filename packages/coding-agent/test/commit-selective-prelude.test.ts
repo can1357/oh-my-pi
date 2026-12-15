@@ -44,7 +44,7 @@ describe("commit JavaScript facade", () => {
 		expect(calls).toEqual([{ action: "draft", agents: "self", repo: "../ws" }]);
 
 		await expect(run(`await d.commit("fix: x", { no_verify: true })`)).rejects.toThrow(
-			'commit(): unknown option "no_verify"; expected body, fixes, amend, noVerify, silent',
+			'commit(): unknown option "no_verify"; expected body, fixes, amend, noVerify, allowEmpty, silent',
 		);
 		await expect(run(`await d.take("a.ts", { unit: ["1a"] })`)).rejects.toThrow('take(): unknown option "unit"');
 		expect(calls).toHaveLength(1);
@@ -59,6 +59,7 @@ describe("commit JavaScript facade", () => {
 		await run(`await d.take("a.ts", "2a", 3)`);
 		await run(`await d.drop("a.ts", { units: ["1b"] })`);
 		await run(`await d.commit("fix: x", ["- body"], { fixes: 12 })`);
+		await run(`await d.commit("ci: rerun pipeline", { allowEmpty: true })`);
 		expect(calls).toEqual([
 			{ action: "draft", agents: "ParserFix", repo: "../ws" },
 			{ action: "only", draft: "d1", globs: ["a.ts", "b.ts"] },
@@ -66,6 +67,7 @@ describe("commit JavaScript facade", () => {
 			{ action: "take", draft: "d1", path: "a.ts", units: ["2a", "3"] },
 			{ action: "drop", draft: "d1", path: "a.ts", units: ["1b"] },
 			{ action: "commit", draft: "d1", subject: "fix: x", body: ["- body"], fixes: [12] },
+			{ action: "commit", draft: "d2", subject: "ci: rerun pipeline", allowEmpty: true },
 		]);
 
 		await expect(run(`await d.commit("fix: x", ["- a"], { body: ["- b"] })`)).rejects.toThrow(
@@ -75,7 +77,7 @@ describe("commit JavaScript facade", () => {
 			"take(): units given both positionally and as an option",
 		);
 		await expect(run(`await d.show("a.ts", "b.ts")`)).rejects.toThrow("show() takes at most 1 positional argument");
-		expect(calls).toHaveLength(6);
+		expect(calls).toHaveLength(7);
 	});
 
 	it("returns the patch from diff(), also when a long line printed as a word row", async () => {

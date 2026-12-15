@@ -3,7 +3,7 @@
  * daemon's global room, mirrors its roster, sends messages to agents of other
  * omp instances (any project) and hands theirs to the local {@link IrcBus}.
  *
- * Bound to the interactive main session's settings by {@link bindAgentMesh};
+ * Bound to the interactive or RPC main session's settings by {@link bindAgentMesh};
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
@@ -31,6 +31,47 @@ import {
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
 const WAKE_BUDGET = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Per-peer wake budget. Bounds how long two instances can keep waking each
+ * other unattended: ping-pong between models stops at the budget instead of
+ * running forever. A person typing here attends the conversations this
+ * instance took part in, so those peers' budgets start over.
+ */
+export class WakeBudget {
+	readonly #wakes = new Map<number, number[]>();
+	/** When this instance last messaged each peer. */
+	readonly #sentTo = new Map<number, number>();
+
+	/** Count one message from `pid`; false once its budget for the window is spent. */
+	spend(pid: number, now = Date.now()): boolean {
+		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
+		if (recent.length >= WAKE_BUDGET) {
+			this.#wakes.set(pid, recent);
+			return false;
+		}
+		recent.push(now);
+		this.#wakes.set(pid, recent);
+		return true;
+	}
+
+	/** Record a message from this instance to `pid`. */
+	sent(pid: number, now = Date.now()): void {
+		this.#sentTo.set(pid, now);
+	}
+
+	/**
+	 * User input arrived here: reset the budgets of peers this instance messaged
+	 * within the window. A peer it never answered keeps its count.
+	 */
+	attended(now = Date.now()): void {
+		for (const [pid, at] of this.#sentTo) {
+			if (now - at < WAKE_WINDOW_MS) this.#wakes.delete(pid);
+			else this.#sentTo.delete(pid);
+		}
+	}
+}
+
 const RECEIPT_TIMEOUT_MS = 40_000;
 const REJOIN_DELAY_MS = 1_000;
 
@@ -50,15 +91,16 @@ export class AgentMesh {
 	#joining: Promise<void> | undefined;
 	#peers = new Map<number, MeshPeer>();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
-	readonly #wakes = new Map<number, number[]>();
+	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
 
 	constructor(projectDir: string, session: AgentSession) {
 		this.#projectDir = projectDir;
 		this.#session = session;
-		// A rename or a switch to another session retitles this instance for its peers.
+		// A rename, a switch to another session or a `/move` changes what peers see of this instance.
 		this.#unsubscribeSession = [
 			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
+			session.sessionManager.onLocationChanged(() => this.#schedulePublish()),
 			session.registerSessionChangeCallback(() => this.#schedulePublish()),
 		];
 		this.#rejoin();
@@ -105,6 +147,7 @@ export class AgentMesh {
 				error: `No live omp instance with pid ${to.pid}.`,
 			});
 		}
+		this.#wakes.sent(to.pid);
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(() => {
@@ -126,6 +169,11 @@ export class AgentMesh {
 			...(progress ? { progress } : {}),
 		});
 		return promise;
+	}
+
+	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
+	noteUserInput(): void {
+		this.#wakes.attended();
 	}
 
 	/** Leave the room and dispose subscriptions and pending deliveries. */
@@ -231,7 +279,9 @@ export class AgentMesh {
 		if (!this.#tunnel || project === undefined) return;
 		const registry = AgentRegistry.global();
 		const main = registry.get(MAIN_AGENT_ID);
-		const sessionFile = main?.sessionFile ?? null;
+		const sessionManager = this.#session.sessionManager;
+		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
+		const sessionFile = sessionManager.getSessionFile() ?? null;
 		const agents: MeshSubagent[] = [];
 		if (sessionFile) {
 			for (const ref of registry.list()) {
@@ -245,9 +295,12 @@ export class AgentMesh {
 			state: {
 				project,
 				sessionFile,
+				sessionId: sessionManager.getSessionId(),
+				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
+				lastActivity: main?.lastActivity,
 				agents,
-				title: this.#session.sessionManager.getSessionName(),
+				title: sessionManager.getSessionName(),
 			},
 		});
 	}
@@ -280,11 +333,11 @@ export class AgentMesh {
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#spendWake(message.fromPid)) {
+		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
 			receipt = {
 				to: message.to,
 				outcome: "failed",
-				error: `Refused: instance ${process.pid} accepts at most ${WAKE_BUDGET} messages per ${WAKE_WINDOW_MS / 60_000} minutes from one peer.`,
+				error: `Refused: instance ${process.pid} accepts at most ${WAKE_BUDGET} messages per ${WAKE_WINDOW_MS / 60_000} minutes from one peer until its user types.`,
 			};
 		} else {
 			const sender: PeerAddress = {
@@ -306,22 +359,5 @@ export class AgentMesh {
 			}
 		}
 		this.#emit({ t: "receipt", id: message.id, receipt });
-	}
-
-	/**
-	 * Count one message from `pid` against its budget. Bounds how long two
-	 * instances can keep waking each other unattended: ping-pong between
-	 * models stops at the budget instead of running forever.
-	 */
-	#spendWake(pid: number): boolean {
-		const now = Date.now();
-		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
-		if (recent.length >= WAKE_BUDGET) {
-			this.#wakes.set(pid, recent);
-			return false;
-		}
-		recent.push(now);
-		this.#wakes.set(pid, recent);
-		return true;
 	}
 }

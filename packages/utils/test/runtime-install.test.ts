@@ -10,6 +10,7 @@ import {
 	installRuntimeModuleResolver,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
+	runAsBun,
 	splitBareSpecifier,
 	writeRuntimeManifest,
 } from "../src/runtime-install";
@@ -214,6 +215,67 @@ describe("writeRuntimeManifest", () => {
 	});
 });
 
+test("times out an install while the package download is stalled", async () => {
+	const cwd = await tempDir();
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch() {
+			await Bun.sleep(1_000);
+			return new Response(null, { status: 404 });
+		},
+	});
+	try {
+		await writeRuntimeManifest(cwd, { dependencies: { fixture: new URL("fixture.tgz", server.url).href } });
+		const result = await runAsBun(["install", "--cwd", cwd, "--production"], { timeoutMs: 150 });
+		expect(result.timedOut).toBe(true);
+	} finally {
+		await server.stop(true);
+	}
+});
+
+test("terminates descendant processes before returning on timeout", async () => {
+	const cwd = await tempDir();
+	const pidFile = path.join(cwd, "child.pid");
+	const script = [
+		'const fs = require("node:fs");',
+		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		"setInterval(() => {}, 1000);",
+	].join("\n");
+	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 400 });
+	expect(result.timedOut).toBe(true);
+	const childPid = Number(await Bun.file(pidFile).text());
+	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+	expect(() => process.kill(childPid, 0)).toThrow();
+});
+
+test("terminates a running install's tree when the process quits", async () => {
+	const cwd = await tempDir();
+	const pidFile = path.join(cwd, "child.pid");
+	const script = [
+		'const fs = require("node:fs");',
+		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		"setInterval(() => {}, 1000);",
+	].join("\n");
+	// The host starts the run, then quits mid-run the way Ctrl-C does once the detached child cannot see it.
+	const host = [
+		`import * as postmortem from ${JSON.stringify(path.join(import.meta.dir, "../src/postmortem"))};`,
+		`import { runAsBun } from ${JSON.stringify(path.join(import.meta.dir, "../src/runtime-install"))};`,
+		`void runAsBun(["-e", ${JSON.stringify(script)}], { cwd: ${JSON.stringify(cwd)} });`,
+		`while (!(await Bun.file(${JSON.stringify(pidFile)}).exists())) await Bun.sleep(5);`,
+		"await postmortem.quit(0);",
+	].join("\n");
+	const hostFile = path.join(cwd, "host.ts");
+	await Bun.write(hostFile, host);
+	const child = Bun.spawn([process.execPath, hostFile], { stdout: "ignore", stderr: "pipe" });
+	await waitForReadyFile(pidFile, child);
+	expect(await child.exited).toBe(0);
+	const childPid = Number(await Bun.file(pidFile).text());
+	expect(() => process.kill(childPid, 0)).toThrow();
+});
+
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
 describe("ensureRuntimeInstalled install lock", () => {
 	const probe = "omp-runtime-fixture";
@@ -313,5 +375,83 @@ describe("ensureRuntimeInstalled install lock", () => {
 				await holder.exited;
 			}
 		}
+	}, 20_000);
+
+	// #21740: concurrent callers must not double-install, and the in-lock
+	// completeness check must probe freshly rather than reusing the pre-lock
+	// (stale) probe result — a waiter that saw an incomplete tree before taking
+	// the lock must re-probe after the lock holder finished installing.
+	test("two concurrent callers install exactly once", async () => {
+		const { install } = await fixture();
+		const phases: Array<{ caller: number; phase: string }> = [];
+		const [a, b] = await Promise.all([
+			install({ onPhase: phase => phases.push({ caller: 1, phase }) }),
+			install({ onPhase: phase => phases.push({ caller: 2, phase }) }),
+		]);
+		expect(a).toBe(b);
+		expect(phases.filter(entry => entry.phase === "download")).toHaveLength(1);
+		expect(phases.filter(entry => entry.phase === "done")).toHaveLength(1);
+	}, 20_000);
+
+	test("probes every listed package before trusting a partial install", async () => {
+		const { runtimeDir, spec, install, installed } = await fixture();
+		// Simulate an install that got partway: the first probe package is
+		// present but the second is missing — the install must rerun and
+		// materialize the missing dependency.
+		await fs.mkdir(path.join(runtimeDir, "node_modules", probe), { recursive: true });
+		await Bun.write(path.join(runtimeDir, "node_modules", probe, "package.json"), "{}");
+		const secondProbe = "omp-runtime-second-probe";
+		const secondSrc = path.join(path.dirname(runtimeDir), `${secondProbe}-dependency`);
+		await Bun.write(path.join(secondSrc, "package.json"), JSON.stringify({ name: secondProbe, version: "1.0.0" }));
+		await install({
+			install: { dependencies: { [probe]: spec, [secondProbe]: `file:${secondSrc}` } },
+			probePackage: [probe, secondProbe],
+		});
+		expect(await installed.exists()).toBe(true);
+		expect(await Bun.file(path.join(runtimeDir, "node_modules", secondProbe, "package.json")).exists()).toBe(true);
+	}, 20_000);
+
+	test("invalidates partially extracted node_modules when install times out during postinstall", async () => {
+		const root = await tempDir();
+		const runtimeDir = path.join(root, "runtime");
+		const hangingName = "omp-runtime-hanging-postinstall";
+		const hangingSrc = path.join(root, "hanging-pkg");
+		await Bun.write(
+			path.join(hangingSrc, "package.json"),
+			JSON.stringify({
+				name: hangingName,
+				version: "1.0.0",
+				scripts: {
+					postinstall: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
+				},
+			}),
+		);
+
+		await expect(
+			ensureRuntimeInstalled({
+				runtimeDir,
+				install: {
+					dependencies: { [hangingName]: `file:${hangingSrc}` },
+					trustedDependencies: [hangingName],
+				},
+				probePackage: hangingName,
+				timeoutMs: 1_500,
+			}),
+		).rejects.toThrow(/Timed out installing runtime/);
+
+		const probeManifest = Bun.file(path.join(runtimeDir, "node_modules", hangingName, "package.json"));
+		expect(await probeManifest.exists()).toBe(false);
+
+		// A subsequent install with a healthy package must run download and succeed.
+		await Bun.write(path.join(hangingSrc, "package.json"), JSON.stringify({ name: hangingName, version: "1.0.0" }));
+		const phases: string[] = [];
+		await ensureRuntimeInstalled({
+			runtimeDir,
+			install: { dependencies: { [hangingName]: `file:${hangingSrc}` } },
+			probePackage: hangingName,
+			onPhase: phase => phases.push(phase),
+		});
+		expect(phases).toContain("download");
+		expect(await probeManifest.exists()).toBe(true);
 	}, 20_000);
 });

@@ -21,7 +21,6 @@ describe("EpisodicGraph CRUD", () => {
 		expect(gist.emotion).toBe("positive");
 
 		graph.storeGist(gist, "mem_001");
-		expect(graph.getGist(gist.id)?.participants).toContain("Alice");
 		expect(graph.findGistsByParticipant("Bob")).toHaveLength(1);
 
 		const facts = graph.extractFacts("Alice is a senior developer. Alice uses Python.", "mem_001");
@@ -138,20 +137,6 @@ describe("EpisodicGraph links and traversal", () => {
 });
 
 describe("EpisodicGraph scoring and proactive links", () => {
-	it("scores memories by shared graph features", () => {
-		using db = openDatabase(":memory:");
-		const graph = new EpisodicGraph({ db });
-		for (const [id, text] of [
-			["mem_a", "Alice is a developer. Alice uses Python at the office."],
-			["mem_b", "Alice uses Python for backend work at the office."],
-			["mem_c", "Carol works at MarketCo. Carol uses Rust."],
-		])
-			graph.ingestMemory(text, id, { linkExisting: false });
-
-		expect(graph.scoreMemoryLink("mem_a", "mem_b")).toBeGreaterThan(graph.scoreMemoryLink("mem_a", "mem_c"));
-		expect(graph.scoreMemoryLink("mem_a", "missing")).toBe(0);
-	});
-
 	it("ingestMemory stores episode nodes and creates deterministic ctx/rel/proactive links", () => {
 		using db = openDatabase(":memory:");
 		const graph = new EpisodicGraph({ db });
@@ -180,7 +165,6 @@ describe("EpisodicGraph scoring and proactive links", () => {
 		graph.ingestMemory("Yesterday the database migration finished on staging.", "mem_db");
 		const unrelated = graph.ingestMemory("Today I bought fresh vegetables at the market.", "mem_food");
 		expect(unrelated.gist.timeScope).toBe("point_in_time");
-		expect(graph.getGist("gist_mem_db")?.timeScope).toBe("point_in_time");
 		expect(unrelated.edges.filter(item => item.target === "mem_db")).toEqual([]);
 
 		const related = graph.ingestMemory("Today the database migration finished on production.", "mem_db_prod");

@@ -122,6 +122,27 @@ describe("fitOutputTokensToContextWindow", () => {
 		);
 	});
 
+	test("counts the whole prompt when the last report bills tokens but measured no context", () => {
+		// An Antigravity CLI step parked before agy reported context occupancy still carries a
+		// cancelled prompt's billed totals; its explicit zero occupancy must not anchor the 950k prefix.
+		const billed = reported(4_349, 2);
+		const parked: AssistantMessage = {
+			...billed,
+			stopReason: "toolUse",
+			usage: { ...billed.usage, contextTokens: 0 },
+		};
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "t1",
+			toolName: "read",
+			content: [{ type: "text", text: "A" }],
+			isError: false,
+			timestamp: 3,
+		};
+		const context: Context = { messages: [userOf(950_000, 1), parked, result] };
+		expect(fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer)).toBe(MIN_FITTED_OUTPUT_TOKENS);
+	});
+
 	test("ignores reports made before a history rewrite", () => {
 		// Compaction committed at 10 replaced the 950k prefix the kept turn (5)
 		// measured. A natively replayed summary predates its thinking marker
@@ -276,5 +297,53 @@ describe("countContextOverrun", () => {
 		// still describes the 10k-token compacted prefix the provider was sent.
 		const context: Context = { messages: [userOf(1_200_000, 1), reported(10_000, 2)] };
 		expect(countContextOverrun(context, deepseek, tokenizer)).toBe(1_200_000);
+	});
+
+	test("does not refuse a prompt that only overruns when the thinking view replays its summary", () => {
+		const model = buildModel({
+			id: "optional-opaque-summary-test",
+			name: "Optional opaque summary",
+			api: "openai-completions",
+			provider: "my-host",
+			baseUrl: "https://my-server.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat: {
+				replayReasoningContent: false,
+				reasoningOpaqueReplay: false,
+				whenThinking: { reasoningOpaqueReplay: true },
+			},
+		});
+		const text = { type: "text", text: "Done." } as const;
+		const baseTurn: AssistantMessage = {
+			...createAssistantMessage([text]),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		};
+		const summary = "Check the repository layout carefully. ".repeat(400);
+		const turn: AssistantMessage = {
+			...baseTurn,
+			content: [
+				{
+					type: "thinking",
+					thinking: summary,
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state" }),
+				},
+				text,
+			],
+		};
+		const modelTokenizer = new Tokenizer(model);
+		const baseTokens = modelTokenizer.countMessage(baseTurn);
+		const context: Context = { messages: [turn] };
+		const exact = { ...model, contextWindow: baseTokens + minimumRequest };
+		expect(modelTokenizer.countMessage(turn)).toBe(baseTokens + modelTokenizer.countTokens(summary));
+		expect(countContextOverrun(context, exact, modelTokenizer)).toBeUndefined();
+		expect(countContextOverrun(context, { ...exact, contextWindow: exact.contextWindow - 1 }, modelTokenizer)).toBe(
+			baseTokens,
+		);
 	});
 });

@@ -1,8 +1,12 @@
 import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import {
+	clampThinkingLevelForModel,
+	getSupportedEfforts,
+	getSupportedStandardEfforts,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 
@@ -44,6 +48,11 @@ const THINKING_LEVEL_METADATA: Record<ThinkingLevel, ThinkingLevelMetadata> = {
 		label: "max",
 		description: "Maximum reasoning the model supports",
 	},
+	[ThinkingLevel.Persistent]: {
+		value: ThinkingLevel.Persistent,
+		label: "persistent",
+		description: "Sustained reasoning for long-running tasks",
+	},
 };
 
 const EFFORT_BY_SELECTOR: Readonly<Record<string, Effort>> = {
@@ -53,6 +62,7 @@ const EFFORT_BY_SELECTOR: Readonly<Record<string, Effort>> = {
 	[Effort.High]: Effort.High,
 	[Effort.XHigh]: Effort.XHigh,
 	[Effort.Max]: Effort.Max,
+	[Effort.Persistent]: Effort.Persistent,
 };
 
 const THINKING_LEVEL_BY_SELECTOR: Readonly<Record<string, ThinkingLevel>> = {
@@ -64,6 +74,7 @@ const THINKING_LEVEL_BY_SELECTOR: Readonly<Record<string, ThinkingLevel>> = {
 	[ThinkingLevel.High]: ThinkingLevel.High,
 	[ThinkingLevel.XHigh]: ThinkingLevel.XHigh,
 	[ThinkingLevel.Max]: ThinkingLevel.Max,
+	[ThinkingLevel.Persistent]: ThinkingLevel.Persistent,
 };
 
 function getOwnSelector<T>(selectors: Readonly<Record<string, T>>, value: string | null | undefined): T | undefined {
@@ -151,8 +162,11 @@ export function resolveThinkingLevelForModel(
  * Level applied to `model` when the user has not picked one for it (carried,
  * global default, auto), including models awaiting capability discovery.
  */
-export function automaticThinkingLevel<T>(_model: Model | undefined, fallback: T): T {
-	return fallback;
+export function automaticThinkingLevel<T extends ConfiguredThinkingLevel | undefined>(
+	model: Model | undefined,
+	fallback: T,
+): T | Effort | undefined {
+	return fallback === Effort.Persistent ? clampThinkingLevelForModel(model, fallback) : fallback;
 }
 
 /**
@@ -171,7 +185,7 @@ export function concreteThinkingLevel(level: ConfiguredThinkingLevel | undefined
 /**
  * Selector a new session on `model` starts with when neither the launch nor a
  * restored session pins one: the default role's explicit selector, then the
- * model's own default level (unless the configured default is `auto`), then the
+ * model's own default level (unless the user opted into `auto` or `persistent`), then the
  * configured default. Shared by session startup and the next launch's prepaint.
  */
 export function newSessionThinkingLevel(
@@ -180,10 +194,10 @@ export function newSessionThinkingLevel(
 	configuredDefault: ConfiguredThinkingLevel | undefined,
 ): ConfiguredThinkingLevel | undefined {
 	if (roleLevel !== undefined) return roleLevel;
-	if (configuredDefault !== AUTO_THINKING && model?.thinking?.defaultLevel !== undefined) {
-		return model.thinking.defaultLevel;
+	if (configuredDefault === AUTO_THINKING || configuredDefault === Effort.Persistent) {
+		return automaticThinkingLevel(model, configuredDefault);
 	}
-	return automaticThinkingLevel(model, configuredDefault);
+	return model?.thinking?.defaultLevel ?? configuredDefault;
 }
 
 /**
@@ -267,7 +281,7 @@ export function getConfiguredThinkingLevelMetadata(level: ConfiguredThinkingLeve
 
 /**
  * Parses a `--thinking` CLI value. Accepts every {@link parseConfiguredThinkingLevel}
- * selector (`off`, `auto`, `minimal`..`max`) but rejects
+ * selector (`off`, `auto`, `minimal`..`max`, `persistent`) but rejects
  * `inherit`: an explicit `inherit` on the command line would suppress the
  * settings/scoped-model fallback during startup resolution only to resolve back
  * to the provider default, which is never what the user means.
@@ -303,7 +317,7 @@ export function clampAutoThinkingEffort(
 	effort: Effort,
 	ceiling: Effort = Effort.Max,
 ): Effort | undefined {
-	const supported = model ? getSupportedEfforts(model) : THINKING_EFFORTS;
+	const supported = model ? getSupportedStandardEfforts(model) : STANDARD_EFFORTS;
 	if (supported.length === 0) return undefined;
 	const lowIndex = THINKING_EFFORTS.indexOf(Effort.Low);
 	const ceilingIndex = THINKING_EFFORTS.indexOf(ceiling);
@@ -328,8 +342,8 @@ export type TaskEffort = (typeof TASK_EFFORTS)[number];
 
 /**
  * Maps a coarse task effort onto the model's supported thinking range:
- * `lo` = lowest supported level, `hi` = highest (whatever the model tops out
- * at — high, xhigh, or max), `med` = the middle (lower of the two middles for
+ * `lo` = lowest supported depth, `hi` = highest (high, xhigh, or max, never
+ * the opt-in persistent mode), `med` = the middle (lower of the two middles for
  * an even-sized range). Without a model, maps over the full canonical range.
  * Returns `undefined` when the model has no controllable effort surface, so
  * callers fall back to their default selector (e.g. `auto`). Throws when the
@@ -340,7 +354,7 @@ export function resolveTaskEffortLevel(
 	effort: TaskEffort,
 	maxEffort?: Effort,
 ): Effort | undefined {
-	const supported = model ? getSupportedEfforts(model) : THINKING_EFFORTS;
+	const supported = model ? getSupportedStandardEfforts(model) : STANDARD_EFFORTS;
 	if (supported.length === 0) return undefined;
 	let resolved: Effort;
 	switch (effort) {
@@ -360,6 +374,21 @@ export function resolveTaskEffortLevel(
 	// Without a model the full canonical range always holds `maxEffort` itself.
 	const ceiling = supported.findLast(candidate => THINKING_EFFORTS.indexOf(candidate) <= maxIndex) ?? maxEffort;
 	return THINKING_EFFORTS.indexOf(resolved) > THINKING_EFFORTS.indexOf(ceiling) ? ceiling : resolved;
+}
+
+/**
+ * Per-session effort ceiling: one level for every model, or a resolver giving
+ * each model its own (e.g. `task.maxEffort` lowered by `task.maxEffortByModel`),
+ * so model swaps and retry fallbacks re-clamp to the ceiling of the model they land on.
+ */
+export type ThinkingLevelCeiling = Effort | ((model: Model | undefined) => Effort | undefined);
+
+/** The effort ceiling `ceiling` imposes on `model`. */
+export function effortCeilingFor(
+	ceiling: ThinkingLevelCeiling | undefined,
+	model: Model | undefined,
+): Effort | undefined {
+	return typeof ceiling === "function" ? ceiling(model) : ceiling;
 }
 
 /**
@@ -391,6 +420,10 @@ export function clampThinkingLevelToCeiling(
 	if (ceiling === undefined || level === undefined || level === ThinkingLevel.Off || level === ThinkingLevel.Inherit) {
 		return level;
 	}
+	if (level === Effort.Persistent) {
+		level = clampThinkingLevelForModel(model, level);
+		if (level === undefined) return undefined;
+	}
 	const maxIndex = THINKING_EFFORTS.indexOf(ceiling);
 	if (THINKING_EFFORTS.indexOf(level) <= maxIndex) return level;
 	const supported = model ? getSupportedEfforts(model) : THINKING_EFFORTS;
@@ -411,11 +444,26 @@ export function modelSupportsEffortCeiling(model: Model, ceiling: Effort): boole
 }
 
 /** Throws when `model` has no supported effort at or below `task.maxEffort`, so a capped spawn fails instead of running at its floor. */
-export function assertModelSupportsEffortCeiling(model: Model, maxEffort: Effort): void {
+export function assertModelSupportsEffortCeiling(
+	model: Model,
+	maxEffort: Effort,
+	setting: "task.maxEffort" | "task.maxEffortByModel" = "task.maxEffort",
+): void {
 	if (modelSupportsEffortCeiling(model, maxEffort)) return;
 	throw new RangeError(
-		`${model.provider}/${model.id} has no supported thinking effort at or below task.maxEffort=${maxEffort}`,
+		`${model.provider}/${model.id} has no supported thinking effort at or below ${setting}=${maxEffort}`,
 	);
+}
+
+/**
+ * {@link assertModelSupportsEffortCeiling} for a task ceiling resolved per model; the error names
+ * `task.maxEffortByModel` when a per-model entry, not the global `task.maxEffort`, set the cap.
+ */
+export function assertModelFitsTaskEffortCeiling(model: Model, ceiling: ThinkingLevelCeiling | undefined): void {
+	const maxEffort = effortCeilingFor(ceiling, model);
+	if (!maxEffort) return;
+	const setting = maxEffort === effortCeilingFor(ceiling, undefined) ? "task.maxEffort" : "task.maxEffortByModel";
+	assertModelSupportsEffortCeiling(model, maxEffort, setting);
 }
 
 /**

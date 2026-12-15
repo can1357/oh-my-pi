@@ -165,4 +165,38 @@ describe("resolveEquivalentPath", () => {
 			fs.rmSync(temp, { recursive: true, force: true });
 		}
 	});
+
+	it("expands Windows 8.3 aliases of existing paths, including the ancestor of a missing one", () => {
+		const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-dirs-83-")));
+		try {
+			const shortTemp = path.join(temp, "ADMINI~1", "Temp");
+			const longTemp = path.join(temp, "Administrator", "Temp");
+			fs.mkdirSync(shortTemp, { recursive: true });
+			// GetLongPathNameW stand-in: the alias exists on disk here, so realpath keeps its spelling.
+			spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+				input.replaceAll("ADMINI~1", "Administrator"),
+			);
+			expect(resolveEquivalentPath(shortTemp)).toBe(longTemp);
+			expect(resolveEquivalentPath(path.join(shortTemp, "sub", "new.ts"), { throughMissing: true })).toBe(
+				path.join(longTemp, "sub", "new.ts"),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+});
+
+describe.skipIf(process.platform !== "win32")("resolveEquivalentPath extended-length prefix", () => {
+	it("resolves drive and UNC spellings like the plain path and keeps other device paths rooted", () => {
+		const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-extlen-")));
+		try {
+			expect(resolveEquivalentPath(`\\\\?\\${temp}`)).toBe(resolveEquivalentPath(temp));
+			expect(resolveEquivalentPath("\\\\?\\unc\\server\\share\\x")).toBe("\\\\server\\share\\x");
+			// No plain spelling: stripping would make it relative to the cwd.
+			const volume = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x";
+			expect(resolveEquivalentPath(volume).startsWith("\\\\?\\Volume{")).toBe(true);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
 });

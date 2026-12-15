@@ -162,4 +162,12 @@ describe("extension render output", () => {
 		expect(theme.fg("accent", "x")).toBe(currentTheme().fg("accent", "x"));
 		expect(theme.name).toBe(currentTheme().name);
 	});
+
+	it("gates extensionTheme.italic on the theme's italics capability", () => {
+		const base = currentTheme();
+		const noItalics = extensionTheme(createTheme(base.json, { italics: false }));
+		expect(noItalics.italic("note")).toBe("note");
+		expect(noItalics.italic("note")).not.toContain("\x1b[3m");
+		expect("italic" in noItalics).toBe(true);
+	});
 });

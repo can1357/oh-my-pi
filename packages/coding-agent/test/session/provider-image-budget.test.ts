@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -57,6 +58,16 @@ const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
 const CURSOR_GPT_MODEL = getBundledModel("cursor", "gpt-5.5");
 const DEEPSEEK_MODEL = getBundledModel("deepseek", "deepseek-flash");
+const MINIMAX_M4_MODEL = getBundledModel("minimax", "MiniMax-M4");
+const MINIMAX_CN_M4_MODEL = getBundledModel("minimax-cn", "MiniMax-M4");
+const GOOGLE_AI_ULTRA_MODEL = getBundledModel("google-ai-ultra", "gemini-4-neon");
+const OPENROUTER_MUSE_MODEL = testModel(
+	"openrouter",
+	"openrouter",
+	"meta/muse-spark-1.3",
+	"https://openrouter.ai/api/v1",
+	1_048_576,
+);
 const factoryDroidModel = (baseUrl: string) =>
 	testModel("factory-droid-agent", "factory-droid", "claude-haiku-4-5-20251001", baseUrl, 200_000);
 const devinModel = (id: string, baseUrl = DEVIN_DEFAULT_BASE_URL) =>
@@ -136,7 +147,7 @@ const history = (provider: string, item: Record<string, unknown>) => ({
 });
 
 function parts(context: Context): (TextContent | ImageContent)[] {
-	return context.messages.flatMap(message =>
+	return context.messages.flatMap((message): readonly unknown[] =>
 		typeof message.content === "string" ? [text(message.content)] : message.content,
 	) as (TextContent | ImageContent)[];
 }
@@ -241,8 +252,9 @@ describe("provider context image budgets", () => {
 	it("drops the oldest images above the provider count cap, noting them beside preserved text", () => {
 		const context = ctx(seq(31, i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 21}`));
-		expect(textData(clamped)).toEqual(seq(31, i => (i < 21 ? [`text-${i}`, omitted()] : [`text-${i}`])).flat());
+		// 21 over a cap of 10 rounds up to the next 2-image step (a quarter of the cap): 22 dropped.
+		expect(imageData(clamped)).toEqual(seq(9, i => `image-${i + 22}`));
+		expect(textData(clamped)).toEqual(seq(31, i => (i < 22 ? [`text-${i}`, omitted()] : [`text-${i}`])).flat());
 		expect(imageData(context)).toEqual(seq(31, i => `image-${i}`));
 
 		const underCap = ctx([user([text("ok"), ...seq(10, i => image(`image-${i}`))])]);
@@ -254,6 +266,9 @@ describe("provider context image budgets", () => {
 		["an Anthropic proxy", ANTHROPIC_PROXY_MODEL, 90],
 		["the official Codex backend", CODEX_MODEL, 2000],
 		["a Codex proxy", rebase(CODEX_MODEL, "https://codex-proxy.example/backend-api"), 200],
+		["the official Google AI Ultra endpoint", GOOGLE_AI_ULTRA_MODEL, 200],
+		["a Google AI Ultra proxy", rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta"), 5],
+		["Google AI Ultra on another wire", { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" }, 5],
 		["xAI", XAI_MODEL, 60],
 		["xAI OAuth", XAI_OAUTH_MODEL, 60],
 		["Claude on Cursor", CURSOR_CLAUDE_MODEL, 20],
@@ -261,12 +276,39 @@ describe("provider context image budgets", () => {
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
+		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
+		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
+		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
-	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
-		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
-		expect(imageData(clampProviderContextImages(context, model))).toEqual(seq(budget, i => `image-${i + 1}`));
+	] as const)(
+		"keeps the newest images within the count %s allows, dropping in quarter-cap steps",
+		(_label, model, budget) => {
+			const images = (count: number) => ctx(seq(count, i => user([image(`image-${i}`)], i)));
+			const atCap = images(budget);
+			expect(clampProviderContextImages(atCap, model)).toBe(atCap);
+			// One over drops a whole step of the oldest; images arriving within that step drop nothing more.
+			const step = Math.max(1, Math.floor(budget / 4));
+			expect(imageData(clampProviderContextImages(images(budget + 1), model))).toEqual(
+				seq(budget + 1 - step, i => `image-${i + step}`),
+			);
+			expect(imageData(clampProviderContextImages(images(budget + step), model))).toEqual(
+				seq(budget, i => `image-${i + step}`),
+			);
+		},
+	);
+
+	it.each([
+		[0, 1],
+		[50, 10],
+	] as const)("drops in steps of the configured %i%% of the cap", (percent, step) => {
+		const model = devinModel("claude-haiku-5-5");
+		const budget = 20;
+		const images = (count: number) => ctx(seq(count, i => user([image(`image-${i}`)], i)));
+		expect(imageData(clampProviderContextImages(images(budget + 1), model, percent))).toEqual(
+			seq(budget + 1 - step, i => `image-${i + step}`),
+		);
 	});
 
 	it("drops the oldest images over DeepSeek's 40 MiB inline-image budget", () => {
@@ -275,6 +317,30 @@ describe("provider context image budgets", () => {
 		const clamped = clampProviderContextImageBytes(context, DEEPSEEK_MODEL);
 		expect(imageData(clamped)).toEqual([fourteenMegabytes, fourteenMegabytes]);
 		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+	});
+	it("drops the oldest images over Google AI Ultra's 120 MB inline-image budget on its official endpoint only", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const clamped = clampProviderContextImageBytes(context, GOOGLE_AI_ULTRA_MODEL);
+		expect(imageData(clamped)).toEqual([fiftyMegabytes, fiftyMegabytes]);
+		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+		const proxy = rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta");
+		expect(clampProviderContextImageBytes(context, proxy)).toBe(context);
+		const otherWire = { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" } as const;
+		expect(clampProviderContextImageBytes(context, otherWire)).toBe(context);
+	});
+	it("drops the oldest images over MiniMax's 120 MB inline-image / 128 MB body budget on official endpoints only", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const clamped = clampProviderContextImageBytes(context, MINIMAX_M4_MODEL);
+		expect(imageData(clamped)).toEqual([fiftyMegabytes, fiftyMegabytes]);
+		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+
+		const cnAlias = rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic");
+		expect(imageData(clampProviderContextImageBytes(context, cnAlias))).toEqual([fiftyMegabytes, fiftyMegabytes]);
+
+		const proxied = rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic");
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
 	});
 
 	it.each([
@@ -298,8 +364,9 @@ describe("provider context image budgets", () => {
 	it("keeps image-only tool results meaningful when every image block is dropped", () => {
 		const context = ctx(seq(11, i => toolResult(i, [image(`image-${i}`)], { toolName: "read" })));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 1}`));
+		expect(imageData(clamped)).toEqual(seq(9, i => `image-${i + 2}`));
 		expect(clamped.messages[0]?.content).toEqual([text(IMAGE_OMITTED)]);
+		expect(clamped.messages[1]?.content).toEqual([text(IMAGE_OMITTED)]);
 	});
 
 	it.each([
@@ -346,7 +413,8 @@ describe("provider context image budgets", () => {
 
 		const inputs = ctx([user([text("all of these"), ...seq(202, i => image(`input-${i}`))])]);
 		const clampedInputs = clampProviderContextImages(inputs, OPENAI_RESPONSES_MODEL);
-		expect(imageData(clampedInputs)).toEqual(seq(200, i => `input-${i + 2}`));
+		// 2 over OpenAI's 200 drops one 50-image step.
+		expect(imageData(clampedInputs)).toEqual(seq(152, i => `input-${i + 50}`));
 	});
 
 	it("retains exactly the configured inline byte budget, then drops oldest images without mutating the context", () => {
@@ -377,10 +445,16 @@ describe("provider context image budgets", () => {
 		const context = ctx(shots(240, "A".repeat(534_000)));
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
 		const keptImages = imageData(clamped);
-		expect(keptImages).toHaveLength(224);
-		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBe(119_616_000);
-		expect(textData(clamped)).toEqual(seq(240, i => (i < 16 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
+		// 8.16 MB over the 120 MB budget rounds up to one 30 MB step: 57 screenshots go.
+		expect(keptImages).toHaveLength(183);
+		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBe(97_722_000);
+		expect(textData(clamped)).toEqual(seq(240, i => (i < 57 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
 		expect(imageData(context)).toHaveLength(240);
+
+		// One more screenshot stays within the step: the same oldest 57 are dropped, nothing newer.
+		const grown = clampProviderContextImageBytes(ctx(shots(241, "A".repeat(534_000))), ANTHROPIC_MODEL);
+		expect(imageData(grown)).toHaveLength(184);
+		expect(textData(grown)).toEqual(seq(241, i => (i < 57 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
 
 		const decorated = decorateContextImages(context, () => "https://images.example/frame.png");
 		expect(clampProviderContextImageBytes(decorated, ANTHROPIC_MODEL)).toBe(decorated);
@@ -407,13 +481,16 @@ describe("provider context image budgets", () => {
 			...seq(12, i => user([text(`shot-${i}`), image(screenshot)], i + 1)),
 			user([text("next")], 13),
 		]);
-		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text.
+		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text: the ~108 MB left
+		// for images is exceeded by ~6 MB, which rounds up to one quarter-room (~27 MB) step.
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
-		expect(imageData(clamped)).toHaveLength(11);
-		expect(clamped.messages[1]?.content).toEqual([text("shot-0"), text(omitted())]);
+		expect(imageData(clamped)).toHaveLength(9);
+		for (const index of [1, 2, 3]) {
+			expect(clamped.messages[index]?.content).toEqual([text(`shot-${index - 1}`), text(omitted())]);
+		}
 		const body = await anthropicRequestBody(ANTHROPIC_MODEL, clamped);
 		expect(Buffer.byteLength(body)).toBeLessThan(ANTHROPIC_BODY_LIMIT);
-		expect(body.split(screenshot)).toHaveLength(12);
+		expect(body.split(screenshot)).toHaveLength(10);
 	});
 
 	const factoryShot = "A".repeat(600_000);
@@ -423,6 +500,8 @@ describe("provider context image budgets", () => {
 		["Devin's 60 resized screenshots", DEVIN_GEMINI_MODEL, 60, RESIZED, 33_554_432, 5],
 		["Factory Claude's screenshots", FACTORY_CLAUDE, 10, factoryShot, FACTORY_LIMIT, 0],
 		["Factory Responses' screenshots", factoryEu, 10, factoryShot, FACTORY_LIMIT, 0],
+		// OpenRouter routes Muse Spark to Vertex, which refuses a request over 30 MB.
+		["OpenRouter Muse's 50 resized screenshots", OPENROUTER_MUSE_MODEL, 50, RESIZED, 30_000_000, 30],
 	] as const)("keeps %s under the hosted route's body limit", (_l, model, count, data, limit, minKept) => {
 		const context = ctx(shots(count, data));
 		expect(JSON.stringify(context).length).toBeGreaterThan(limit);
@@ -772,8 +851,8 @@ describe("provider context image budgets", () => {
 			seq(11, i => user([text(`ref-${i}`), { ...reference, url: `https://x.example/${i}.png` }], i)),
 		);
 		const countClamped = clampProviderContextImages(references, UMANS_MODEL);
-		expect(imageData(countClamped)).toHaveLength(10);
-		expect(textData(countClamped)).toEqual(["ref-0", omitted(), ...seq(10, i => `ref-${i + 1}`)]);
+		expect(imageData(countClamped)).toHaveLength(9);
+		expect(textData(countClamped)).toEqual(["ref-0", omitted(), "ref-1", omitted(), ...seq(9, i => `ref-${i + 2}`)]);
 	});
 
 	const half = image(HALF_ANTHROPIC_IMAGE_BUDGET);
@@ -846,5 +925,40 @@ describe("provider context image budgets", () => {
 		expect(Array.isArray(summary) && summary.map(block => block.type)).toEqual(["text", "text", "image", "text"]);
 		expect(textData(capped)).toContainEqual(expect.stringContaining("2 archived image frames could not be included"));
 		expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
+	});
+
+	it("keeps antigravity-cli live conversation resumable when provider image-count clamping drops older screenshots", () => {
+		const agyModel = testModel(
+			"antigravity-acp",
+			"antigravity-cli",
+			"gemini-4-neon",
+			"https://antigravity.google",
+			1_000_000,
+		);
+		const messages: Message[] = [user([text("debug ui")], 0)];
+		for (let i = 0; i < 5; i++) {
+			const id = `agy_${i}`;
+			messages.push(
+				assistant([{ type: "toolCall", id, name: "read", arguments: { path: `shot-${i}.png` } }], {
+					stopReason: "toolUse",
+				}),
+				toolResult(i + 1, [text(`Read shot-${i}.png`), image(`PNG_${i}`)], { toolCallId: id, toolName: "read" }),
+			);
+		}
+		messages.push(
+			assistant([{ type: "toolCall", id: "agy_5", name: "read", arguments: { path: "shot-5.png" } }], {
+				stopReason: "toolUse",
+			}),
+		);
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "agy_5" };
+		const sixth = toolResult(6, [text("Read shot-5.png"), image("PNG_5")], { toolCallId: "agy_5", toolName: "read" });
+
+		const clamped = clampProviderContextImages(ctx([...messages, sixth]), agyModel);
+		expect(imageData(clamped)).toEqual(["PNG_1", "PNG_2", "PNG_3", "PNG_4", "PNG_5"]);
+		expect(planTurn(clamped.messages, ledger)).toEqual({
+			kind: "resume",
+			toolResult: sixth,
+			input: [],
+		});
 	});
 });

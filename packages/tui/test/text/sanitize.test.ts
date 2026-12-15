@@ -1,12 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-	hasHyperlink,
-	hyperlink,
-	hyperlinkTarget,
-	stripHyperlinks,
-	textSized,
-	textSizedRows,
-} from "@oh-my-pi/pi-tui/text/osc";
+import { hyperlink, stripHyperlinks, textSized, textSizedRows } from "@oh-my-pi/pi-tui/text/osc";
 import {
 	displayLines,
 	flattenLine,
@@ -69,8 +62,6 @@ describe("OSC 8 hyperlinks", () => {
 		const link = hyperlink("docs", "https://example.com/d");
 		expect(link).toBe("\x1b]8;;https://example.com/d\x1b\\docs\x1b]8;;\x1b\\");
 		expect(visibleWidth(link)).toBe(4);
-		expect(hasHyperlink(link)).toBe(true);
-		expect(hyperlinkTarget(link)).toBe("https://example.com/d");
 		expect(stripHyperlinks(`a ${link} b`)).toBe("a docs b");
 	});
 

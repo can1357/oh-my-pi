@@ -18,7 +18,7 @@ use crate::{
 	},
 	error::{EditError, EditResult},
 	files::{FileCache, FileSource},
-	modes::hashline::syntax::has_syntax_oracle,
+	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
 	path_policy::{PathPolicy, UrlAnswer},
 	store::{EditStore, file_hash, seen_lines_from_body},
@@ -112,6 +112,8 @@ pub struct FileOutcome {
 	pub text:               String,
 	/// `before` parsed and `after` does not (`omp_ast` summary).
 	pub parse_regressed:    bool,
+	/// Operations rejected while the payload's others applied.
+	pub rejection:          Option<String>,
 }
 
 /// Whole-call apply outcome.
@@ -446,10 +448,12 @@ impl Session {
 				.as_ref()
 				.map_or_else(|| format!("[{header_path}]"), |tag| format!("[{header_path}#{tag}]"));
 			let text = format_file_text(&file, &header);
-			if let (Some(key), Some(tag)) = (provenance, &response_tag) {
+			if let Some(key) = provenance {
 				let seen_lines = seen_lines_from_body(&text);
 				if !seen_lines.is_empty() {
-					self.store.record_seen_lines(&key, tag, &seen_lines);
+					self
+						.store
+						.record_seen_lines_for_content(&key, &file.after, seen_lines);
 				}
 			}
 			let parse_regressed = file.op != FileOp::Delete
@@ -484,6 +488,7 @@ impl Session {
 				warnings: file.warnings.clone(),
 				text,
 				parse_regressed,
+				rejection: file.rejection.clone(),
 			});
 		}
 
@@ -579,9 +584,10 @@ fn prune_snapshots(
 }
 
 /// True when tree-sitter parses `code` (language from `path`) without
-/// errors. Unknown languages never "parse", so they never regress.
+/// errors. Unknown languages, and sources over [`MAX_PARSED_SOURCE_BYTES`],
+/// never "parse", so they never regress.
 pub fn source_parses(code: &str, path: &str) -> bool {
-	if !has_syntax_oracle(path) {
+	if code.len() > MAX_PARSED_SOURCE_BYTES || !has_syntax_oracle(path) {
 		return false;
 	}
 	let code = if code.is_empty() { "\n" } else { code };

@@ -24,7 +24,7 @@ export interface AgentMetricsSummary {
 export interface AgentHubSession {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly model: Model | undefined;
-	readonly servingModel?: { selector: string; isFallback: boolean };
+	readonly servingModel?: { selector: string; isFallback: boolean; picked?: { selector: string } };
 	readonly agent?: { state: { messages: AgentMessage[] } };
 	/** Existing session ledger includes off-transcript model usage and nested-task attribution. */
 	readonly sessionManager?: {
@@ -49,6 +49,8 @@ export interface AgentRecordLike {
 	status: AgentStatus;
 	session: AgentHubSession | null;
 	sessionFile: string | null;
+	/** Driven by an extension that runs it elsewhere: no local session to focus or revive. */
+	runsElsewhere?: true;
 	createdAt: number;
 	lastActivity: number;
 	activity?: string;
@@ -63,6 +65,8 @@ export interface AgentRecordLike {
 		/** Cumulative own-session AI credits, counted where calls are recorded (assistant messages, model_usage). */
 		directAiu?: AiuTotals;
 		readOnly?: boolean;
+		/** Id of the main session whose subagent tree this agent belongs to; scopes the roster to that session. */
+		rootSessionId?: string;
 		outputPath?: string;
 		patchPath?: string;
 		branchName?: string;

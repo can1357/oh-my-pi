@@ -4,6 +4,7 @@
  * hands it to the screens through an accessor. The screens never read
  * sessions or settings themselves.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
 import type { FastServiceTier } from "../../config/service-tier";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { JobWidgetView } from "../../tools/details/job-widget";
@@ -11,6 +12,7 @@ import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-mod
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { SessionSpend } from "../../session/session-entries";
+import type { ComposerDraftMode, ComposerPendingCompaction } from "../composer/composer";
 
 export type { StatusLineSettings };
 
@@ -26,11 +28,29 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
-	/** Provider id, shown before the model under `segmentOptions.model.showProvider`. */
+	/** Canonical provider ID; the renderer formats it according to the display mode. */
 	readonly provider?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
 	readonly contextWindow?: number;
+}
+
+/** `model` as the bar names it; shared by the live bar and the next launch's prediction. */
+export function statusModel(model: Model): StatusModel {
+	return {
+		id: model.id,
+		...(model.name ? { name: model.name } : {}),
+		...(model.provider ? { provider: model.provider } : {}),
+		thinking: model.thinking !== undefined,
+		...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+	};
+}
+
+/** Prompt-cache token counters for a session's own assistant turns in the active window. */
+export interface StatusCacheUsage {
+	readonly input: number;
+	readonly cacheRead: number;
+	readonly cacheWrite: number;
 }
 
 /** Cumulative session usage. */
@@ -39,6 +59,8 @@ export interface StatusUsage {
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	/** Own assistant prompt-cache counters since the latest compaction or reset boundary (used by `cache_hit`). */
+	readonly agentCache?: StatusCacheUsage;
 	readonly orchestrationInput?: number;
 	readonly orchestrationOutput?: number;
 	readonly premiumRequests: number;
@@ -57,6 +79,8 @@ export interface StatusContext {
 	readonly window: number;
 	/** Null while unknown (right after compaction). */
 	readonly percent: number | null;
+	/** Times the active branch's context was compacted; absent before the first. */
+	readonly compactions?: number;
 }
 
 /** Subscription quota windows of the active account (the `usage` segment). */
@@ -66,6 +90,11 @@ export interface StatusQuota {
 	readonly daily?: { readonly percent: number; readonly resetMinutes?: number };
 	readonly sevenDay?: { readonly percent: number; readonly resetHours?: number };
 	readonly monthly?: { readonly percent: number; readonly resetHours?: number };
+	/**
+	 * Accounts of the provider's pool a retry-after refusal stopped for the active
+	 * model, and minutes until the first frees up; for providers without usage figures.
+	 */
+	readonly limitedAccounts?: { readonly count: number; readonly total: number; readonly resetMinutes?: number };
 	readonly resetCredits?: {
 		readonly bankedCount: number;
 		readonly redeemableCount: number;
@@ -117,6 +146,13 @@ export interface StatusFacts {
 	readonly autoCompact: boolean;
 	/** Where auto-compaction fires and where its background summary starts (percent of the window). */
 	readonly compaction?: { readonly thresholdPercent: number; readonly speculationPercent: number | null };
+	/**
+	 * Compaction queued for the next send (the composer's): the context line marks its target and
+	 * the share it cuts, natively the meter, in the terminal the gauge or the context segment.
+	 */
+	readonly pendingCompaction?: ComposerPendingCompaction;
+	/** The draft's mode (the composer's): the terminal bar shows it in the brand's place. */
+	readonly draft?: ComposerDraftMode;
 	/** Background speculative compaction. */
 	readonly speculation?: "idle" | "running" | "armed";
 	/** Working directory; `home` shortens it to `~`. */
@@ -134,7 +170,7 @@ export interface StatusFacts {
 	readonly hostname?: string;
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
-	readonly plan?: { readonly enabled: boolean; readonly paused: boolean };
+	readonly plan?: boolean;
 	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;
@@ -146,6 +182,7 @@ export interface StatusFacts {
 		readonly showBudget?: boolean;
 	};
 	readonly vibe?: boolean;
+	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

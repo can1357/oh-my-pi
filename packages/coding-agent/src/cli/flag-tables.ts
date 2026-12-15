@@ -11,6 +11,7 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";
@@ -53,10 +54,15 @@ const STRING_FIELDS = {
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",
 	"--append-system-prompt": "appendSystemPrompt",
+	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
+	"--agent-name": "agentName",
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
+	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
+	"--session-id": "sessionId",
 	"--export": "export",
+	"--output-schema": "outputSchema",
 } as const;
 
 /** Repeatable string flags and the `Args` list field collecting their values. */
@@ -65,6 +71,8 @@ const LIST_FIELDS = {
 	/** Workspace directories beyond cwd for this session. */
 	"--add-dir": "addDir",
 	"--hook": "hooks",
+	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
+	"--skill": "skillPaths",
 	"--extension": "extensions",
 	"-e": "extensions",
 	"--trusted-extension": "trustedExtensions",
@@ -82,6 +90,7 @@ const BOOLEAN_FIELDS = {
 	"-c": "continue",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
+	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
 	"--no-lsp": "noLsp",
@@ -158,7 +167,10 @@ function recordInvalid(result: Args, flag: string, value: string, expected: read
 	);
 }
 
-function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly NonNullable<Args[K]>[]): StringSetter {
+function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode">(
+	field: K,
+	values: readonly NonNullable<Args[K]>[],
+): StringSetter {
 	return (result, value, flag) => {
 		const match = values.find(candidate => candidate === value);
 		if (match === undefined) recordInvalid(result, flag, value, values);
@@ -169,6 +181,8 @@ function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly Non
 const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
 // Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
+
+const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
 const MAX_TIME_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600 };
@@ -229,7 +243,9 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		else result.thinking = thinking;
 	},
 	"--skills": assign("skills", commaList),
+	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
+	"--output-schema-mode": oneOf("outputSchemaMode", OUTPUT_SCHEMA_MODES),
 };
 
 const setResume: OptionalFlagConfig["set"] = (result, value) => {
@@ -252,6 +268,11 @@ export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
 		rejectEmpty: true,
 	},
 };
+
+/** A session arg naming a file rather than an id. */
+export function isSessionPathArg(arg: string): boolean {
+	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+}
 
 /** Whether an optional-value flag consumes `next`. */
 export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
@@ -309,18 +330,22 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	"--from-agy": true,
 	"--goal": true,
+	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
+	"--session-id": true,
 };
 
 /**
  * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
  * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
- * positionals (already in the transcript), then reopens `restoreSessionSource` with `--restore`.
+ * positionals (already in the transcript); the caller adds the `--restore` that reopens the session.
+ * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.
  */
 export function restartArgv(
 	argv: string[],
-	restoreSessionSource: string | undefined,
 	drop?: Readonly<Record<string, true>>,
+	droppedValues?: Map<string, string>,
 ): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
@@ -328,18 +353,18 @@ export function restartArgv(
 		if (arg === "--") break; // end-of-options: the rest is literal prompt text
 		if (!arg.startsWith("-")) continue; // positional: prompt message, @file, or subcommand
 		const consumesNext = flagConsumesValue(arg, argv[i + 1]);
-		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
-		if (
-			Object.hasOwn(OPTIONAL_FLAGS, flag) ||
-			Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) ||
-			(drop !== undefined && Object.hasOwn(drop, flag))
-		) {
-			if (consumesNext) i++;
+		const eqIdx = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+		const isCallerDrop = drop !== undefined && Object.hasOwn(drop, flag);
+		if (Object.hasOwn(OPTIONAL_FLAGS, flag) || Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) || isCallerDrop) {
+			const value = eqIdx !== -1 ? arg.slice(eqIdx + 1) : consumesNext ? argv[++i] : undefined;
+			if (isCallerDrop && droppedValues !== undefined && value !== undefined) {
+				droppedValues.set(flag, value);
+			}
 			continue;
 		}
 		kept.push(arg);
 		if (consumesNext) kept.push(argv[++i]);
 	}
-	if (restoreSessionSource !== undefined) kept.push("--restore", restoreSessionSource);
 	return kept;
 }
