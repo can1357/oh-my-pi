@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as daemonClientModule from "../src/daemon/client";
 import { daemonBuildId } from "../src/daemon/build";
 import {
+	encodeFrame,
 	FrameDecoder,
 	SPEECH_INFO_METHOD,
 	SPEECH_KEEP_METHOD,
@@ -22,6 +23,7 @@ import {
 	type UnitSnapshot,
 } from "../src/daemon/protocol";
 import { SttClient } from "../src/stt/asr-client";
+import * as titleClientModule from "../src/tiny/title-client";
 
 function nextTurn(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -79,17 +81,25 @@ function fakeDaemon(
 	const tunnelFor = (unit: UnitSnapshot): FakeTunnel => {
 		const headers: Record<string, unknown>[] = [];
 		const decoder = new FrameDecoder();
+		let onData: ((chunk: Uint8Array) => void) | undefined;
 		let onClose: ((reason: string | null) => void) | undefined;
 		const tunnel: FakeTunnel = {
 			unit,
 			headers,
 			send: data => {
 				const chunk = typeof data === "string" ? new TextEncoder().encode(data) : data;
-				decoder.push(chunk, frame => headers.push(frame.header));
+				decoder.push(chunk, frame => {
+					headers.push(frame.header);
+					if (frame.header.type === "ping" && typeof frame.header.id === "string") {
+						const id = frame.header.id;
+						queueMicrotask(() => onData?.(encodeFrame({ type: "pong", id })));
+					}
+				});
 				return true;
 			},
 			drained: () => Promise.resolve(),
-			start: (_onData, close) => {
+			start: (onDataHandler, close) => {
+				onData = onDataHandler;
 				onClose = close;
 			},
 			close: () => {},
@@ -309,6 +319,38 @@ describe("speech worker host", () => {
 		await nextTurn();
 		expect(fake.openRequests).toHaveLength(0);
 		expect(fake.keepCalls).toEqual([]);
+	}, 30_000);
+
+	it("keeps the replacement connection's reconnect subscription after a device/dtype change", async () => {
+		const client = startClient({});
+		const lost = vi.fn();
+		client.onWorkerLost(lost);
+		let env: Record<string, string> = {};
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			await client.ping(5_000);
+			expect(fake.openRequests).toHaveLength(1);
+			expect(fake.openRequests[0]?.key).toBe("stt:auto:auto");
+
+			env = { PI_TINY_DEVICE: "gpu" };
+			await client.ping(5_000);
+			expect(fake.openRequests).toHaveLength(2);
+			expect(fake.openRequests[1]?.key).toBe("stt:gpu:auto");
+			expect(lost).not.toHaveBeenCalled();
+
+			fake.reconnect();
+			for (let i = 0; i < 3; i++) await nextTurn();
+			expect(lost).toHaveBeenCalledTimes(1);
+
+			const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+			for (let i = 0; i < 4; i++) await nextTurn();
+			expect(fake.openRequests).toHaveLength(3);
+			expect(fake.openRequests[2]?.params).toMatchObject({ keepLoaded: true });
+			await client.terminate();
+			await warm;
+		} finally {
+			envSpy.mockRestore();
+		}
 	}, 30_000);
 
 	it("serializes sends behind a pending keep-policy alignment so stream frames stay in order", async () => {
