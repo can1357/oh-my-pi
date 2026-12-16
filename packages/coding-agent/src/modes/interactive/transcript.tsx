@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The live transcript blocks the interactive mode presents: assistant
- * replies, tool calls (cards, read groups, reply writes) and user `!`/`$`
+ * replies, tool calls (cards, read groups) and user `!`/`$`
  * runs, each wired to the view's reactive display flags and to the extension
  * transcript presenters, plus a registry of what each block shows.
  *
@@ -21,9 +21,12 @@ import {
 	batch,
 	computed,
 	effect,
+	getOwner,
 	type Host,
 	type JSXNode,
 	onCleanup,
+	Owner,
+	runWithOwner,
 	type Signal,
 	signal,
 	untrack,
@@ -42,12 +45,11 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
-import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
-import { isWaitingPollDetails } from "../../tools/details/wait";
+import { isOpenWaitDetails } from "../../tools/details/wait";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -75,13 +77,22 @@ import {
 	type ToolResultMedia,
 } from "../../ui/transcript/messages/assistant-message";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import type { CacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
+import type { ServedModelMismatch } from "../../session/transcript/served-model-marker";
+import type { TurnUsageSummary } from "../view-model/overlays/usage-row";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
-import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { ReadGroup, ReadGroupBlock, type ReadPresenter } from "../../ui/transcript/read-group";
+import {
+	sameToolResult,
+	ToolBlock,
+	ToolCall,
+	type ToolCallResult,
+	type ToolPresentation,
+} from "../../ui/transcript/tool-block";
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
-import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
+import { type MessageFace, type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
 	AssistantView,
 	ExecRunPresentation,
@@ -90,6 +101,7 @@ import type {
 	ToolCallSpec,
 	TranscriptEntry,
 } from "../types";
+import type { UsageItem } from "../view-model/overlays/usage-row";
 
 /** The view's display flags, as signals every block reads. */
 export interface DisplayFlags {
@@ -118,6 +130,8 @@ export interface DisplayFlags {
 	readonly mcpMarkdown: Signal<boolean>;
 	/** `read.toolResultPreview`. */
 	readonly readPreview: Signal<boolean>;
+	/** The usage facts replies show (`display.usage.*`). */
+	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -139,23 +153,56 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
-	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
 }
 
+const kToolMatch = Symbol("omp.toolMatch");
+const kToolStrike = Symbol("omp.toolStrike");
+
 const kEntry = Symbol("omp.transcriptEntry");
+const kMessageFace = Symbol("omp.messageFace");
+const kAssistantReaction = Symbol("omp.assistantReaction");
+const kExecRun = Symbol("omp.execRun");
 
 /** A block tagged with what it shows. */
 interface EntryTagged extends TranscriptBlock {
 	[kEntry]?: TranscriptEntry;
+	[kToolMatch]?: {
+		readonly kind: "tool" | "file-change";
+		readonly pending: PendingTool;
+		matches(spec: ToolCallSpec, builtIn: boolean): boolean;
+	};
+	[kToolStrike]?: Accessor<boolean>;
+	[kMessageFace]?: MessageFace;
+	[kAssistantReaction]?: { target: PromptReaction; emoji: string | undefined };
+	[kExecRun]?: PendingRun;
+}
+
+function messageKey(message: AgentMessage): string {
+	return `message:${message.role}:${message.timestamp}`;
+}
+
+function assistantKey(message: AssistantMessage, offset: number | undefined): string {
+	return `assistant:${message.timestamp}:${offset ?? 0}`;
+}
+
+/** A prompt keeps its last reaction until a complete staged replay establishes its new one. */
+interface PromptReaction {
+	readonly signal: Signal<string | undefined>;
+	consumed: boolean;
 }
 
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
 	readonly run: ExecRun;
 	readonly message: Signal<BashExecutionMessage | PythonExecutionMessage>;
+	/** Present for live runs only. A record replaces this provisional message. */
+	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
+	/** Immutable record that materialized the run's rows, if history restored it. */
+	readonly restoredFrom?: BashExecutionMessage | PythonExecutionMessage;
 }
 
 /** See the module docs. */
@@ -174,7 +221,7 @@ export class TranscriptPresenter {
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
-	#reactionTarget: Signal<string | undefined> | undefined;
+	#pendingReaction: { block: TranscriptBlock; index: number; target: PromptReaction } | undefined;
 	#wireRefsCache:
 		| {
 				messages: readonly AgentMessage[];
@@ -324,21 +371,94 @@ export class TranscriptPresenter {
 
 	// ─── Assistant replies ──────────────────────────────────────────────────
 
+	get #reactionTarget(): PromptReaction | undefined {
+		const pending = this.#pendingReaction;
+		if (!pending) return undefined;
+		const transcript = this.#host.shell.transcript;
+		return transcript.at(pending.index) === pending.block || transcript.blocks().includes(pending.block)
+			? pending.target
+			: undefined;
+	}
+
+	#trackPrompt(block: TranscriptBlock, signal: Signal<string | undefined>): PromptReaction {
+		const target = { signal, consumed: false };
+		this.#pendingReaction = { block, index: this.#host.shell.transcript.length - 1, target };
+		return target;
+	}
+
+	/** Move the borrowed reply's reaction to the prompt preceding it in the canonical sequence. */
+	#reuseAssistantReaction(block: TranscriptBlock): void {
+		const target = this.#reactionTarget;
+		this.#pendingReaction = undefined;
+		const reaction = (block as EntryTagged)[kAssistantReaction];
+		if (reaction && target) {
+			target.consumed = true;
+			reaction.target = target;
+			target.signal.set(reaction.emoji);
+		}
+	}
+
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		const { display } = this.#host;
-		// A reply reacts on the prompt right above it; a later reply has another before it.
-		const reactionTarget = this.#reactionTarget;
-		this.#reactionTarget = undefined;
+		// Spoken replies never take the coding agent's pending prompt reaction.
+		const reactionTarget = options?.spoken ? undefined : this.#reactionTarget;
+		const transcript = this.#host.shell.transcript;
+		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
+		const offset = options?.contentOffset;
+		if (transcript.repairing && !options?.before && message) {
+			const block = transcript.reuse(assistantKey(message, offset), candidate => {
+				const entry = this.transcriptEntry(candidate);
+				if (entry?.kind !== "assistant") return false;
+				const { view } = entry;
+				return (
+					view.finalized.peek() &&
+					!view.transient.peek() &&
+					view.model.contentOffset === options?.contentOffset &&
+					view.model.spoken === options?.spoken &&
+					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
+					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
+					Bun.deepEquals(view.message.peek(), message, true) &&
+					Bun.deepEquals(view.linkTargets.peek(), linkTargets)
+				);
+			});
+			if (block) {
+				const entry = this.transcriptEntry(block) as Extract<TranscriptEntry, { kind: "assistant" }>;
+				const { view } = entry;
+				if (!options?.spoken) this.#reuseAssistantReaction(block);
+				view.rewound.set(false);
+				view.errorPinned.set(false);
+				view.request.set(undefined);
+				// Canonical results arrive after their reply. Collect them until commit so removed or
+				// changed media disappears, without invalidating unchanged Markdown/image subtrees.
+				if (!view.toolResultMedia.peek().size) return view;
+				let media: Map<string, ToolResultMedia> | undefined = new Map();
+				transcript.onRepairCommit(block, () => {
+					if (media && !Bun.deepEquals(view.toolResultMedia.peek(), media)) view.toolResultMedia.set(media);
+					media = undefined;
+				});
+				return {
+					...view,
+					setToolResultMedia: (id, value) => {
+						if (media) media.set(id, value);
+						else view.setToolResultMedia(id, value);
+					},
+				};
+			}
+		}
+		if (!options?.spoken) this.#pendingReaction = undefined;
+		if (reactionTarget) reactionTarget.consumed = true;
+		const reaction: EntryTagged[typeof kAssistantReaction] = reactionTarget
+			? { target: reactionTarget, emoji: undefined }
+			: undefined;
 		const signals = {
 			message: signal<AssistantMessage | undefined>(message),
 			transient: signal(false),
 			finalized: signal(message !== undefined),
-			linkTargets: signal<ReadonlyMap<string, string>>(options?.linkTargets ?? this.#host.linkTargets()),
+			linkTargets: signal<ReadonlyMap<string, string>>(linkTargets),
 			toolResultMedia: signal<ReadonlyMap<string, ToolResultMedia>>(new Map()),
-			cacheInvalidation: signal<AssistantView["cacheInvalidation"] extends Signal<infer T> ? T : never>(undefined),
-			servedModelMismatch:
-				signal<AssistantView["servedModelMismatch"] extends Signal<infer T> ? T : never>(undefined),
-			turnUsage: signal<AssistantView["turnUsage"] extends Signal<infer T> ? T : never>(undefined),
+			cacheInvalidation: signal<CacheInvalidation | undefined>(undefined, { equals: Bun.deepEquals }),
+			servedModelMismatch: signal<ServedModelMismatch | undefined>(undefined, { equals: Bun.deepEquals }),
+			turnUsage: signal<TurnUsageSummary | undefined>(undefined, { equals: Bun.deepEquals }),
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
@@ -365,12 +485,13 @@ export class TranscriptPresenter {
 			tableCharts: display.tableCharts,
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
-			...(options?.tone ? { tone: options.tone } : {}),
+			spoken: options?.spoken,
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
+			usageItems: display.usageItems,
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
@@ -387,8 +508,13 @@ export class TranscriptPresenter {
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
-			...(reactionTarget
-				? { onReaction: (emoji: string | undefined) => reactionTarget.set(emoji) }
+			...(reaction
+				? {
+						onReaction: (emoji: string | undefined) => {
+							reaction.emoji = emoji;
+							reaction.target.signal.set(emoji);
+						},
+					}
 				: { reacts: false }),
 			...(this.#host.onAssistantAction
 				? {
@@ -397,10 +523,19 @@ export class TranscriptPresenter {
 					}
 				: {}),
 		};
+		// Recovery rewrites a recorded error *in place*. Remember the marker the settled face
+		// actually saw, not just the message object whose field may change while parked.
+		let sawFinal = message !== undefined;
+		let finalRecovery = message?.retryRecovery;
 		const factory = () => {
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
-				if (signals.finalized()) this.#settleSoon(() => view.block);
+				if (!signals.finalized()) return;
+				if (!sawFinal) {
+					sawFinal = true;
+					finalRecovery = signals.message.peek()?.retryRecovery;
+				}
+				this.#settleSoon(() => view.block);
 			});
 			// The live thinking speed: sampled from streamed updates while the reply's tail is thinking
 			// (a final update's usage jump is no stream sample); back to 0 once the thinking stops.
@@ -432,9 +567,20 @@ export class TranscriptPresenter {
 			model,
 			...signals,
 			setToolResultMedia: (toolCallId, media) =>
-				signals.toolResultMedia.update(current => new Map(current).set(toolCallId, media)),
+				signals.toolResultMedia.update(current =>
+					Bun.deepEquals(current.get(toolCallId), media) ? current : new Map(current).set(toolCallId, media),
+				),
 		};
 		this.register(block, { kind: "assistant", view });
+		if (reaction) (block as EntryTagged)[kAssistantReaction] = reaction;
+		// Streaming placeholders have no identity until the final message is known.
+		transcript.remember(block, () => {
+			const final = view.message.peek();
+			if (!final || !view.finalized.peek() || view.transient.peek()) return undefined;
+			if (!Bun.deepEquals(finalRecovery, final.retryRecovery) || this.transcriptEntry(block)?.kind !== "assistant")
+				return undefined;
+			return assistantKey(final, offset);
+		});
 		return view;
 	}
 
@@ -448,10 +594,31 @@ export class TranscriptPresenter {
 		message: AgentMessage,
 		options?: MessageFaceOptions & { readonly live?: boolean; readonly before?: TranscriptBlock },
 	): TranscriptBlock | undefined {
+		const transcript = this.#host.shell.transcript;
+		if (transcript.repairing && !options?.live && !options?.before) {
+			const block = transcript.reuse(messageKey(message), candidate => {
+				const entry = this.transcriptEntry(candidate);
+				return (
+					entry?.kind === "message" &&
+					Bun.deepEquals(entry.message, message, true) &&
+					((candidate as EntryTagged)[kMessageFace]?.matches?.(options) ?? true)
+				);
+			});
+			if (block) {
+				this.register(block, { kind: "message", message });
+				const signal = (block as EntryTagged)[kMessageFace]?.reaction;
+				if (signal) {
+					const target = this.#trackPrompt(block, signal);
+					transcript.onRepairCommit(block, () => {
+						if (!target.consumed) signal.set(undefined);
+					});
+				}
+				return block;
+			}
+		}
 		const face = messageFace(message, this.#host.messages, options);
 		if (!face) return undefined;
 		const { display } = this.#host;
-		if (face.reaction) this.#reactionTarget = face.reaction;
 		const presented = face.presented;
 		const packed = signal(false);
 		const factory = presented
@@ -481,7 +648,12 @@ export class TranscriptPresenter {
 			...(compact ? { compact } : {}),
 		});
 		this.register(block, { kind: "message", message });
-		if (!options?.live) this.#settle(block);
+		if (face.reaction) this.#trackPrompt(block, face.reaction);
+		if (!options?.live) {
+			(block as EntryTagged)[kMessageFace] = face;
+			transcript.remember(block, () => messageKey(message));
+			this.#settle(block);
+		}
 		return block;
 	}
 
@@ -523,16 +695,117 @@ export class TranscriptPresenter {
 	// ─── Tool calls ─────────────────────────────────────────────────────────
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
-		const builtIn = this.#host.viewSession.hasBuiltInTool(spec.name);
-		const pending =
-			builtIn && isReplyWrite(spec.name, spec.args) === true
-				? this.#presentReplyWrite(spec, options?.before)
-				: this.#presentCard(spec, builtIn, options?.before);
-		this.register(pending.block, { kind: "tool", tool: pending });
-		return pending;
+		return this.#presentTool(spec, this.#host.viewSession.hasBuiltInTool(spec.name), "tool", options?.before);
 	}
 
-	#presentCard(spec: ToolCallSpec, builtIn: boolean, before: TranscriptBlock | undefined): PendingTool {
+	#presentTool(
+		spec: ToolCallSpec,
+		builtIn: boolean,
+		kind: "tool" | "file-change",
+		before?: TranscriptBlock,
+	): PendingTool {
+		const {
+			shell: { transcript },
+			display,
+		} = this.#host;
+		if (!before && transcript.repairing && spec.replayResult && (kind === "tool" || spec.timestamp !== undefined)) {
+			const block = transcript.reuse(`${kind}:${spec.id}`, candidate => {
+				const match = (candidate as EntryTagged)[kToolMatch];
+				if (!match || match.kind !== kind || !match.matches(spec, builtIn)) return false;
+				const call = match.pending.call!;
+				if ((candidate as EntryTagged)[kToolStrike]?.()) return false;
+				// A sealed live poll/snapshot cannot be displaced, unlike one replayed from its result.
+				const result = spec.replayResult!;
+				return !(
+					call.facts.sealed() &&
+					!result.isError &&
+					((call.name === "wait" && isOpenWaitDetails(result.details)) ||
+						(call.name === "todo" && isRecord(result.details) && Array.isArray(result.details.phases)))
+				);
+			});
+			if (block) {
+				const pending = (block as EntryTagged)[kToolMatch]!.pending;
+				// Only the promised replay delivery is redundant. Later frames, including a real live
+				// update to this handle, go through its original presenter.
+				let expected: ToolCallResult | undefined = spec.replayResult;
+				let start: number | undefined;
+				return {
+					...pending,
+					setExecutionStarted: (id, at) => {
+						if (expected && transcript.repairing) start = at;
+						else pending.setExecutionStarted(id, at);
+					},
+					updateResult: (result, partial, id, at) => {
+						if (transcript.repairing && !partial && result === expected) {
+							expected = undefined;
+							if (pending.call) {
+								transcript.onRepairCommit(block, () =>
+									pending.call!.reconcileCompletion(spec.timestamp, start, at),
+								);
+							}
+							return;
+						}
+						expected = undefined;
+						pending.updateResult(result, partial, id, at);
+					},
+				};
+			}
+		}
+
+		const mounted = this.#presentCard(spec, builtIn, before);
+		const call = mounted.call;
+		const label = spec.tool?.label;
+		const hooks = spec.tool as Partial<LegacyToolRenderer> | undefined;
+		const renderCall = hooks?.renderCall;
+		const renderResult = hooks?.renderResult;
+		const merge = hooks?.mergeCallAndResult;
+		const editMode = toolEditMode(spec.name, spec.tool);
+		const registered = toolPresenter(spec.name);
+		const shellViz = display.shellVisualization.peek();
+		const markdown = display.mcpMarkdown.peek();
+		const projectionKey = this.#obfuscator()?.projectionKey;
+		const { name, cwd, timestamp, tool } = spec;
+		(mounted.block as EntryTagged)[kToolMatch] = {
+			kind,
+			pending: mounted,
+			matches: (desired, builtin) => {
+				const desiredHooks = desired.tool as Partial<LegacyToolRenderer> | undefined;
+				return (
+					builtIn === builtin &&
+					call.id === desired.id &&
+					name === desired.name &&
+					cwd === desired.cwd &&
+					(timestamp === undefined || desired.timestamp === undefined || timestamp === desired.timestamp) &&
+					tool === desired.tool &&
+					label === desired.tool?.label &&
+					renderCall === desiredHooks?.renderCall &&
+					renderResult === desiredHooks?.renderResult &&
+					merge === desiredHooks?.mergeCallAndResult &&
+					registered === toolPresenter(desired.name) &&
+					editMode === toolEditMode(desired.name, desired.tool) &&
+					(name !== "bash" || shellViz === display.shellVisualization.peek()) &&
+					(!name.startsWith("mcp__") || markdown === display.mcpMarkdown.peek()) &&
+					Bun.deepEquals(call.args, desired.args, true) &&
+					call.matchesCompletion(desired.replayResult) &&
+					(projectionKey === this.#obfuscator()?.projectionKey ||
+						(Bun.deepEquals(call.facts.args(), providerDisplayData(desired.args, this.#obfuscator()), true) &&
+							sameToolResult(
+								call.facts.result(),
+								providerDisplayData(desired.replayResult, this.#obfuscator()),
+							)))
+				);
+			},
+		};
+		this.register(mounted.block, { kind: "tool", tool: mounted });
+		transcript.remember(mounted.block, () => `${kind}:${call.id}`);
+		return mounted;
+	}
+
+	#presentCard(
+		spec: ToolCallSpec,
+		builtIn: boolean,
+		before: TranscriptBlock | undefined,
+	): PendingTool & { readonly call: ToolCall } {
 		const { display } = this.#host;
 		const renderer = builtIn ? undefined : legacyRenderer(spec.tool);
 		// A same-named tool that is not the built-in (an extension's) without hooks draws the
@@ -559,7 +832,6 @@ export class TranscriptPresenter {
 		const editMode = toolEditMode(spec.name, spec.tool);
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
-		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
@@ -590,7 +862,7 @@ export class TranscriptPresenter {
 				const result = call.facts.result();
 				return this.presentationOf({
 					type: "toolCall",
-					id: presentedId(),
+					id: call.id,
 					toolName: call.name,
 					args: call.facts.args(),
 					...(result ? { result } : {}),
@@ -613,9 +885,10 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
+		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
-			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
+			if (spec.name === "wait" && result.isError !== true && isOpenWaitDetails(result.details)) return;
 			this.#settle(block);
 		};
 		return {
@@ -645,7 +918,7 @@ export class TranscriptPresenter {
 				call.seal();
 				this.#settle(block);
 			},
-			rename: newId => presentedId.set(newId),
+			rename: newId => call.rename(newId),
 		};
 	}
 
@@ -661,63 +934,31 @@ export class TranscriptPresenter {
 		const changes = fileChangeCalls(toolCallId, toolName, details);
 		if (changes.length === 0) return;
 		const { viewSession, shell } = this.#host;
-		const drawn = new Set<string>();
+		const drawn = new Map<string, EntryTagged>();
 		for (const block of untrack(shell.transcript.blocks)) {
-			const entry = this.transcriptEntry(block);
-			if (entry?.kind === "tool" && entry.tool.call) drawn.add(entry.tool.call.id);
+			const match = (block as EntryTagged)[kToolMatch];
+			if (match?.kind === "file-change") drawn.set(match.pending.call!.id, block);
 		}
 		for (const change of changes) {
-			if (drawn.has(change.id)) continue;
 			const spec: ToolCallSpec = {
 				name: change.name,
 				args: change.args,
 				// The built-in's card (its label, edit mode) even when an extension tool took the name.
 				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
 				id: change.id,
+				replayResult: change.result,
 				cwd: viewSession.sessionManager.getCwd(),
 				...(at !== undefined ? { timestamp: at } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
-			const pending = this.#presentCard(spec, true, undefined);
-			this.register(pending.block, { kind: "tool", tool: pending });
+			const previous = drawn.get(change.id);
+			if (previous?.[kToolMatch]?.matches(spec, true)) continue;
+			const pending = this.#presentTool(spec, true, "file-change", previous);
+			if (previous) shell.transcript.remove(previous);
 			pending.setExecutionStarted(change.id, at);
 			pending.updateResult(change.result, false, change.id, at);
 			pending.seal();
 		}
-	}
-
-	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */
-	#presentReplyWrite(spec: ToolCallSpec, before: TranscriptBlock | undefined): PendingTool {
-		const view = this.presentAssistant(undefined, before ? { before } : {});
-		const show = (args: unknown) => {
-			const content = isRecord(args) && typeof args.content === "string" ? args.content : "";
-			view.message.set(replyDisplayMessage(content));
-		};
-		show(spec.args);
-		view.transient.set(true);
-		return {
-			block: view.block,
-			reply: view,
-			updateArgs: show,
-			updateStreamPreview: () => {},
-			updateResult: (result, partial) => {
-				if (partial) return;
-				view.transient.set(false);
-				if (result.isError) {
-					const text = result.content.map(part => part.text ?? "").join("");
-					const current = view.message.peek();
-					view.message.set(replyDisplayMessage(textOf(current), text || "Write failed"));
-				}
-				view.finalized.set(true);
-			},
-			setArgsComplete: () => view.transient.set(false),
-			setExecutionStarted: () => {},
-			parkAsBackground: () => {},
-			seal: () => {
-				view.transient.set(false);
-				view.finalized.set(true);
-			},
-		};
 	}
 
 	/** The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. */
@@ -735,23 +976,88 @@ export class TranscriptPresenter {
 		);
 	}
 
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
-		const { display } = this.#host;
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool {
+		const {
+			display,
+			shell: { transcript },
+		} = this.#host;
+		const first = options?.firstReadId;
+		if (!options?.before && first !== undefined && transcript.repairing) {
+			const block = transcript.reuse(`read-group:${first}`, candidate => {
+				const entry = this.transcriptEntry(candidate);
+				const group = entry?.kind === "tool" ? entry.tool.group : undefined;
+				return (
+					group !== undefined &&
+					group.showContentPreview === display.readPreview.peek() &&
+					(group.entries().some(read => read.id === first) || group.unattached()?.has(first) === true)
+				);
+			});
+			if (block) {
+				const pending = (this.transcriptEntry(block) as Extract<TranscriptEntry, { kind: "tool" }>).tool;
+				const group = pending.group!;
+				group.beginRepair();
+				transcript.onRepairCommit(
+					block,
+					() => {
+						group.finishRepair();
+						if (group.sealed()) this.#settle(block);
+					},
+					() => group.cancelRepair(),
+				);
+				return pending;
+			}
+		}
+
 		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
-		// Final results by read id: their Spotlight notices follow the group.
-		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
-		// The last answer per read: one changing while the group has rows in scrollback replays history.
-		const answers = new Map<string, string>();
-		group.setPresenter(read => {
-			const answer = this.presentationOf(read);
-			const key = JSON.stringify(answer ?? null);
-			const last = answers.get(read.id);
-			answers.set(read.id, key);
-			if (last !== undefined && last !== key && untrack(() => this.#host.shell.transcript.retired(block)))
-				this.#oweReplay();
-			return toolPresentation(answer, display.toolActivity());
-		});
 		const factory = () => {
+			// A mixed group's rows can change independently. Keep each extension answer subscribed
+			// to its own inputs and presentation revisions, not to the whole group's membership.
+			type Read = Parameters<ReadPresenter>[0];
+			const answers = new Map<string, { scope: Owner; input: Signal<Read>; answer: Accessor<ToolPresentation> }>();
+			const owner = getOwner();
+			group.setPresenter(read => {
+				let memo = answers.get(read.id);
+				if (!memo) {
+					if (!this.#presenters().length) return toolPresentation(undefined, display.toolActivity());
+					const input = signal(read);
+					const scope = new Owner(owner);
+					let last: string | undefined;
+					const answer = runWithOwner(scope, () =>
+						computed(() => {
+							const value = this.presentationOf(input());
+							const key = JSON.stringify(value ?? null);
+							if (last !== undefined && key !== last && untrack(() => transcript.retired(block)))
+								this.#oweReplay();
+							last = key;
+							return toolPresentation(value, display.toolActivity());
+						}),
+					);
+					answers.set(read.id, (memo = { scope, input, answer }));
+				} else {
+					const prior = memo.input.peek();
+					if (
+						read.args !== prior.args ||
+						read.result !== prior.result ||
+						read.isPartial !== prior.isPartial ||
+						read.isError !== prior.isError
+					)
+						memo.input.set(read);
+				}
+				return memo.answer();
+			});
+			effect(() => {
+				const entries = group.entries();
+				if (!answers.size) return;
+				const ids = new Set(entries.map(entry => entry.id));
+				for (const [id, memo] of answers)
+					if (!ids.has(id)) {
+						memo.scope.dispose();
+						answers.delete(id);
+					}
+			});
+			onCleanup(() => {
+				for (const memo of answers.values()) memo.scope.dispose();
+			});
 			effect(() => {
 				const value = display.toolOutputExpanded();
 				untrack(() => group.setExpanded(value));
@@ -765,8 +1071,12 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
-			const notices = (): JSXNode[] =>
-				[...finals().entries()].map(([id, result]) => this.#spotlightNotice(id, result));
+			const notices = (): JSXNode[] => {
+				const nodes = group.entries().map(read => read.result && this.#spotlightNotice(read.id, read.result));
+				const unattached = group.unattached();
+				if (unattached) for (const [id, result] of unattached) nodes.push(this.#spotlightNotice(id, result));
+				return nodes;
+			};
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
@@ -775,22 +1085,23 @@ export class TranscriptPresenter {
 			group,
 			updateArgs: (args, id, timestamp) => group.updateArgs(isRecord(args) ? args : {}, id, timestamp),
 			updateStreamPreview: () => {},
-			updateResult: (result, partial, id) => {
-				group.updateResult(result as ReadResult, partial, id);
-				if (!partial && id !== undefined) {
-					finals.set(new Map(finals.peek()).set(id, providerDisplayData(result, this.#obfuscator())));
-				}
-			},
+			updateResult: (result, partial, id) => group.updateResult(result, partial, id),
 			// A group shows each read's state through its result.
 			setArgsComplete: () => {},
 			setExecutionStarted: () => {},
 			parkAsBackground: () => {},
 			seal: () => {
 				group.seal();
-				this.#settle(block);
+				if (!group.repairing) this.#settle(block);
 			},
 		};
 		this.register(block, { kind: "tool", tool: pending });
+		transcript.remember(block, () => {
+			const keys = group.entries().map(read => `read-group:${read.id}`);
+			const unattached = group.unattached();
+			if (unattached) for (const id of unattached.keys()) keys.push(`read-group:${id}`);
+			return keys;
+		});
 		return pending;
 	}
 
@@ -800,13 +1111,54 @@ export class TranscriptPresenter {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation {
-		// A replayed run is drawn as recorded from the start (presenters see its id once).
-		const message = signal<BashExecutionMessage | PythonExecutionMessage>(
-			options?.recorded ?? provisionalMessage(run),
-		);
+		const transcript = this.#host.shell.transcript;
+		const recorded = options?.recorded;
+		const materialize = recorded !== undefined && run.status() === "running";
+		if (recorded) {
+			const showImages = this.#host.display.showImages.peek();
+			if (transcript.repairing && !options?.deferred) {
+				const block = transcript.reuse(messageKey(recorded), candidate => {
+					const prior = (candidate as EntryTagged)[kExecRun];
+					if (
+						!prior ||
+						prior.run.status() === "running" ||
+						prior.message.peek() === prior.provisional ||
+						!Bun.deepEquals(prior.message.peek(), recorded, true)
+					)
+						return false;
+					if (
+						prior.run.kind !== run.kind ||
+						prior.run.source !== run.source ||
+						prior.run.language !== run.language ||
+						prior.run.excluded !== run.excluded ||
+						prior.run.pty()
+					)
+						return false;
+					if (recorded.role === "bashExecution" && prior.run.completion()?.showImages !== showImages) return false;
+					// History runs materialized from this exact record already have the canonical rows. A
+					// live completion can differ (more lines than the persisted tail, extra notices, etc).
+					if (prior.restoredFrom === prior.message.peek() && materialize) return true;
+					if (run.status() === "running") restoreExecRun(run, recorded, showImages);
+					return sameCompletedRun(prior.run, run);
+				});
+				if (block) {
+					const prior = (block as EntryTagged)[kExecRun]!;
+					return { block, record: message => prior.message.set(message) };
+				}
+			}
+			if (run.status() === "running") restoreExecRun(run, recorded, showImages);
+		}
+		const first = recorded ?? provisionalMessage(run);
+		const message = signal(first);
+		const pending: PendingRun = {
+			run,
+			message,
+			provisional: recorded ? undefined : first,
+			restoredFrom: materialize ? recorded : undefined,
+		};
 		let block: TranscriptBlock | undefined;
 		if (options?.deferred) {
-			this.#pendingRuns.push({ run, message });
+			this.#pendingRuns.push(pending);
 			this.#host.pendingShellRuns.push(
 				mountNode(
 					() => <col role="omp.pending-run">{this.#runFace(run, message, () => undefined)}</col>,
@@ -814,7 +1166,7 @@ export class TranscriptPresenter {
 				),
 			);
 		} else {
-			block = this.#mountRun(run, message);
+			block = this.#mountRun(pending);
 		}
 		return { block, record: recorded => message.set(recorded) };
 	}
@@ -824,7 +1176,7 @@ export class TranscriptPresenter {
 		const runs = this.#pendingRuns;
 		this.#pendingRuns = [];
 		this.#host.pendingShellRuns.clear();
-		for (const { run, message } of runs) this.#mountRun(run, message);
+		for (const pending of runs) this.#mountRun(pending);
 	}
 
 	/** Drop the deferred runs (a session switch). */
@@ -833,7 +1185,8 @@ export class TranscriptPresenter {
 		this.#host.pendingShellRuns.clear();
 	}
 
-	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {
+	#mountRun(pending: PendingRun): TranscriptBlock {
+		const { run, message } = pending;
 		const packed = signal(false);
 		const factory = () => {
 			effect(() => {
@@ -843,6 +1196,10 @@ export class TranscriptPresenter {
 		};
 		const block = this.#mount(factory, { compact: packed });
 		this.register(block, { kind: "exec", run });
+		(block as EntryTagged)[kExecRun] = pending;
+		this.#host.shell.transcript.remember(block, () =>
+			message.peek() !== pending.provisional && run.status() !== "running" ? messageKey(message.peek()) : undefined,
+		);
 		return block;
 	}
 
@@ -978,10 +1335,6 @@ function plainText(text: TspText): TspText {
 	return typeof text === "string" ? stripEscapes(text) : text;
 }
 
-function textOf(message: AssistantMessage | undefined): string {
-	return (message?.content ?? []).map(part => (part.type === "text" ? part.text : "")).join("");
-}
-
 /**
  * How long a live `todo` result keeps its card live for its completion strike: at most the strike's
  * frames plus one from the list's first paint, which lands a frame later.
@@ -1029,6 +1382,37 @@ function toolCommandResolver(
 			...(legacy ? { legacy } : {}),
 		};
 	};
+}
+
+/** Project exactly the output and completion notes an immutable session record restores. */
+function restoreExecRun(
+	run: ExecRun,
+	message: BashExecutionMessage | PythonExecutionMessage,
+	showImages: boolean,
+): void {
+	if (message.output) run.appendOutput(message.output);
+	run.setComplete(message.exitCode, message.cancelled, {
+		truncation: message.meta?.truncation,
+		artifactError: message.meta?.artifactError,
+		...(message.role === "bashExecution"
+			? { minimized: message.meta?.minimized, images: message.images, showImages }
+			: {}),
+	});
+}
+
+/** Compare what the settled node draws; expansion and the actual live elapsed time stay local. */
+function sameCompletedRun(left: ExecRun, right: ExecRun): boolean {
+	const a = left.completion();
+	const b = right.completion();
+	return (
+		left.status() === right.status() &&
+		left.exitCode() === right.exitCode() &&
+		Bun.deepEquals(left.lines(), right.lines()) &&
+		Bun.deepEquals(a?.images, b?.images) &&
+		Bun.deepEquals(a?.truncation, b?.truncation) &&
+		Bun.deepEquals(a?.minimized, b?.minimized) &&
+		Bun.deepEquals(a?.artifactError, b?.artifactError)
+	);
 }
 
 /** The message a run stands for until the session records it. */
