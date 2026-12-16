@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Handle encrypted thinking traces from the SubQ provider so they no longer render as visible thinking text.
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
