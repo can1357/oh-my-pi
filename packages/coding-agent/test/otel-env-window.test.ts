@@ -184,6 +184,11 @@ describe("OMP-owned OTEL_* and the OpenTelemetry SDK", () => {
 		["leaves span attribute values whole without a limit", [], 40],
 		["truncates them at OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", ["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT=16"], 4],
 		["falls back to OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", ["OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT=16"], 4],
+		[
+			"falls back past an invalid OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT",
+			["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT=lots", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT=16"],
+			4,
+		],
 	])(
 		"%s",
 		async (_label, env, keptZs) => {
