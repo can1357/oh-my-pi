@@ -153,7 +153,7 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 }
 
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
-	// A write to a device-backed URL (proc:// control, out:// replies) is an
+	// A write to a device-backed URL (proc:// control) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
 	// stay "read": fetching a URL's content is discovery.
