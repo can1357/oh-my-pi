@@ -162,7 +162,7 @@ export class OAuthAccounts implements OAuthApi {
 		options: OAuthSignOutOptions = {},
 	): Promise<OAuthSignOutResult> {
 		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
-		if (!credential) return { removed: false };
+		if (!credential) return { removed: await this.#deps.pool.removeById(provider, credentialId) };
 		const signOut = getProviderDefinition(provider)?.signOut;
 		let signOutError: string | undefined;
 		if (signOut && credential.type === "oauth") {

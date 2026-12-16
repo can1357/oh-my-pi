@@ -29,10 +29,16 @@ import {
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
 } from "./credential-cipher";
-import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
+import {
+	type AuthCredentialStore,
+	type CredentialRefreshLeaseFence,
+	type CredentialRefreshLeaseHolder,
+	OAUTH_REFRESH_STALLED_OWNER_MS,
+} from "./store";
 import {
 	type AuthCredential,
 	type DisabledCredentialSummary,
+	LOGOUT_CAUSE,
 	MANUAL_DISABLED_CAUSE,
 	type OAuthCredential,
 	type StoredAuthCredential,
@@ -606,7 +612,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				`UPDATE auth_credentials SET disabled_cause = NULL, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause = ?`,
 			);
 			this.#deleteByProviderStmt = prepare(
-				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = '${MANUAL_DISABLED_CAUSE}')`,
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = ?)`,
 			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
@@ -1841,6 +1847,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (credential?.type === "oauth") {
 				if (credential.email) summary.email = credential.email;
 				if (credential.accountId) summary.accountId = credential.accountId;
+				if (credential.projectId) summary.projectId = credential.projectId;
+				if (credential.enterpriseUrl) summary.enterpriseUrl = credential.enterpriseUrl;
 				if (credential.orgId) summary.orgId = credential.orgId;
 				if (credential.orgName) summary.orgName = credential.orgName;
 			}
@@ -2092,11 +2100,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/** Remove only the selected parked login, even if a peer has since enabled it. */
+	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		return (
+			this.#db
+				.query(`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH}
+			WHERE provider = ? AND id = ? AND disabled_cause = ?`)
+				.run(LOGOUT_CAUSE, provider, id, MANUAL_DISABLED_CAUSE).changes > 0
+		);
+	}
+
 	/** Park an OAuth login only when no exchange could still rotate its refresh token. */
 	disableAuthCredentialManually(id: number): "disabled" | "refreshing" | "missing" {
 		return this.#db
 			.transaction((): "disabled" | "refreshing" | "missing" => {
-				if (this.getCredentialRefreshLeaseExpiresAt(id) !== undefined) return "refreshing";
+				const holder = this.getCredentialRefreshLeaseHolder(id);
+				if (holder && Date.now() - holder.expiresAtMs < OAUTH_REFRESH_STALLED_OWNER_MS) return "refreshing";
 				const row = this.#credentialState(id);
 				if (row?.credential_type !== "oauth") return "missing";
 				return this.#deleteStmt.run(MANUAL_DISABLED_CAUSE, id).changes > 0 ? "disabled" : "missing";
@@ -2135,7 +2154,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+			this.#deleteByProviderStmt.run(
+				normalizeDisabledCause(disabledCause),
+				provider,
+				disabledCause === LOGOUT_CAUSE ? MANUAL_DISABLED_CAUSE : null,
+			);
 		} catch {
 			// Ignore delete failures
 		}
@@ -2621,7 +2644,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Delete all credentials for a provider.
 	 */
 	async deleteProvider(provider: string): Promise<void> {
-		await this.deleteAuthCredentials(provider, "deleted by user");
+		await this.deleteAuthCredentials(provider, LOGOUT_CAUSE);
 	}
 
 	/**
@@ -2672,9 +2695,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.run(provider);
 	}
 
-	/** Drop `provider` from {@link listBrokerLocalProviders}, so its next login tries the broker again. */
-	unmarkBrokerLocalProvider(provider: string): void {
-		this.#db.query("DELETE FROM auth_broker_local_providers WHERE provider = ?").run(provider);
+	/** Release the local route only when no active or parked login remains. */
+	unmarkBrokerLocalProviderIfEmpty(provider: string): boolean {
+		return (
+			this.#db
+				.query(`DELETE FROM auth_broker_local_providers WHERE provider = ?
+			AND NOT EXISTS (SELECT 1 FROM auth_credentials WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = ?))`)
+				.run(provider, provider, MANUAL_DISABLED_CAUSE).changes > 0
+		);
 	}
 
 	/**

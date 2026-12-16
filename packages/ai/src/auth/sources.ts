@@ -452,6 +452,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 
 	readonly pollExternalChanges?: CredentialRowStore["pollExternalChanges"];
 	readonly acknowledgeLocalChanges?: CredentialRowStore["acknowledgeLocalChanges"];
+	readonly removeParkedLogin?: CredentialRowStore["removeParkedLogin"];
 	readonly listDisabledCredentials?: CredentialRowStore["listDisabledCredentials"];
 	readonly tryUpdateAuthCredentialIfMatches?: CredentialRowStore["tryUpdateAuthCredentialIfMatches"];
 	readonly deleteCachePrefix?: CredentialCacheStore["deleteCachePrefix"];
@@ -496,6 +497,8 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		// Hooks lent rows never reach pass straight through.
 		if (has(base, "pollExternalChanges")) this.pollExternalChanges = () => base.pollExternalChanges();
 		if (has(base, "acknowledgeLocalChanges")) this.acknowledgeLocalChanges = () => base.acknowledgeLocalChanges();
+		if (has(base, "removeParkedLogin"))
+			this.removeParkedLogin = (provider, id) => base.removeParkedLogin(provider, id);
 		if (has(base, "listDisabledCredentials")) {
 			this.listDisabledCredentials = (...args) => base.listDisabledCredentials(...args);
 		}

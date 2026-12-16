@@ -6,7 +6,7 @@ import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
 import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
-import { REMOTE_REFRESH_SENTINEL } from "./types";
+import { LOGOUT_CAUSE, MANUAL_DISABLED_CAUSE, REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
 	ApiKeyCredential,
 	AuthCredential,
@@ -705,8 +705,8 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Remove credential for a provider.
 	 */
-	async remove(provider: string): Promise<void> {
-		await this.#store.deleteAuthCredentials(provider, "deleted by user");
+	async remove(provider: string, reason?: "authentication failed"): Promise<void> {
+		await this.#store.deleteAuthCredentials(provider, reason ?? LOGOUT_CAUSE);
 		this.replace(provider, []);
 		this.reset(provider);
 	}
@@ -717,9 +717,9 @@ export class CredentialPool implements CredentialsApi {
 	async removeById(provider: string, credentialId: number): Promise<boolean> {
 		const entries = this.entries(provider);
 		const index = entries.findIndex(entry => entry.id === credentialId);
-		if (index === -1) return false;
+		if (index === -1) return this.#store.removeParkedLogin?.(provider, credentialId) ?? false;
 		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
-		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
+		const deleted = await this.#store.deleteAuthCredential(credentialId, LOGOUT_CAUSE);
 		if (!deleted) return false;
 		this.replace(provider, remainingEntries);
 		this.reset(provider);
@@ -844,6 +844,10 @@ export class CredentialPool implements CredentialsApi {
 			this.reset(provider);
 			this.emitDisabled(credentialDisabledEvent(provider, entries[index]!, disabledCause));
 			return true;
+		}
+		if (disabledCause === LOGOUT_CAUSE && this.#store.removeParkedLogin) {
+			const parked = (await this.listDisabled()).find(row => row.id === id && row.cause === MANUAL_DISABLED_CAUSE);
+			if (parked) return this.#store.removeParkedLogin(parked.provider, id);
 		}
 		return false;
 	}

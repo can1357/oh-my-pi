@@ -231,6 +231,43 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	});
 
+	test("logs out a parked broker account by id without enabling it", async () => {
+		const provider = "anthropic";
+		await brokerStorage.credentials.upsert(provider, { type: "oauth", ...LOGIN, expires: Date.now() + 3_600_000 });
+		const [row] = brokerStorage.credentials.list(provider);
+		expect(await brokerStorage.credentials.disable(row!.id, "manual")).toBe(true);
+		const client = await openClient();
+		try {
+			expect(await client.credentials.removeById("other", row!.id)).toBe(false);
+			expect(await client.credentials.removeById(provider, row!.id)).toBe(true);
+			expect((await brokerStorage.credentials.listDisabled(provider))[0]?.cause).toBe("deleted by user");
+		} finally {
+			client.close();
+		}
+	});
+
+	test("keeps the route after the last active sibling logs out until the parked login also logs out", async () => {
+		const local = await openAgentDb();
+		local.markBrokerLocalProvider(UNSERVED);
+		const login = { type: "oauth" as const, ...LOGIN, expires: Date.now() + 3_600_000 };
+		const [parked] = await local.upsertAuthCredential(UNSERVED, login);
+		expect(local.disableAuthCredentialManually(parked!.id)).toBe("disabled");
+		await local.upsertAuthCredential(UNSERVED, { ...login, email: "other@x.io", refresh: "other" });
+		const client = await openClient(local);
+		try {
+			const [active] = client.credentials.list(UNSERVED);
+			expect(await client.credentials.removeById(UNSERVED, active!.id)).toBe(true);
+			expect(local.listBrokerLocalProviders()).toContain(UNSERVED);
+			const [disabled] = (await client.credentials.listDisabled(UNSERVED)).filter(row => row.cause === "manual");
+			expect(disabled?.id).toBe(-parked!.id);
+			expect(await client.credentials.removeById(UNSERVED, disabled!.id)).toBe(true);
+			expect(local.listBrokerLocalProviders()).not.toContain(UNSERVED);
+			expect(local.enableAuthCredential(parked!.id)).toBe(false);
+		} finally {
+			client.close();
+		}
+	});
+
 	test("logging out of the last local login sends the next login and refresh back to the broker", async () => {
 		registerUnserved(-60_000, {
 			refreshToken: async current => ({ ...current, access: "broker-access", expires: Date.now() + 3_600_000 }),

@@ -1050,7 +1050,11 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu, await manualDisablesPending);
+		this.ctx.showUsageDashboard(
+			usageReports ?? [],
+			this.ctx.session.getSessionStats().aiu,
+			await manualDisablesPending,
+		);
 	}
 
 	async handleChangelogCommand(args = ""): Promise<void> {

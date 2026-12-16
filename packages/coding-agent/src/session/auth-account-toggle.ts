@@ -1,5 +1,10 @@
 import { type DisabledCredentialSummary, MANUAL_DISABLED_CAUSE, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import {
+	type AccountIdentity,
+	accountIdentifiers,
+	accountIdentityLabel,
+} from "../slash-commands/helpers/usage-accounts";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 
 /** Whether a disabled row is an OAuth login the user parked with `omp auth disable`. */
@@ -17,7 +22,7 @@ interface AuthAccountChoice {
 	/** Database row id of the credential. */
 	id: number;
 	label: string;
-	/** Strings a selector matches: email, account id, org id and name, and `#<row id>`. */
+	/** Strings a selector matches: account identifiers and `#<row id>`. */
 	identities: string[];
 }
 
@@ -34,16 +39,12 @@ export interface AuthAccountToggleResult {
 	message: string;
 }
 
-function accountChoice(
-	id: number,
-	identity: { email?: string; accountId?: string; orgId?: string; orgName?: string },
-): AuthAccountChoice {
-	const base = sanitizeDisplayLine(identity.email ?? identity.accountId ?? "") || `OAuth login #${id}`;
-	const org = sanitizeDisplayLine(identity.orgName ?? identity.orgId ?? "");
-	const identities = [identity.email, identity.accountId, identity.orgId, identity.orgName, `#${id}`].filter(
-		(value): value is string => typeof value === "string" && value.length > 0,
-	);
-	return { id, label: org && org !== base ? `${base} · ${org}` : base, identities };
+function accountChoice(id: number, identity: AccountIdentity): AuthAccountChoice {
+	return {
+		id,
+		label: sanitizeDisplayLine(accountIdentityLabel(identity, undefined, `OAuth login #${id}`)),
+		identities: [...accountIdentifiers(identity), `#${id}`],
+	};
 }
 
 /**

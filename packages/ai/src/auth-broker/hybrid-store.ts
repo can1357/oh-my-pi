@@ -143,6 +143,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		else this.#broker.updateAuthCredential(id, credential);
 	}
 
+	/** Parked logins created by the local toggle command use negative hybrid ids. */
+	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		if (!isLocalId(id)) return this.#broker.removeParkedLogin(provider, id);
+		const removed = await this.#local.removeParkedLogin(provider, -id);
+		if (removed) this.#returnToBrokerIfEmpty(provider);
+		return removed;
+	}
+
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		if (!isLocalId(id)) return this.#broker.deleteAuthCredential(id, disabledCause);
 		const provider = this.#local.listAuthCredentials().find(row => row.id === -id)?.provider;
@@ -251,9 +259,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	/** After a logout, send `provider`'s next login to the broker once no local login is left. */
 	#returnToBrokerIfEmpty(provider: string): void {
 		if (DEVICE_BOUND_PROVIDERS.includes(provider)) return;
-		if (this.#local.listAuthCredentials(provider).length > 0) return;
-		this.#local.unmarkBrokerLocalProvider(provider);
-		this.#localProviders.delete(provider);
+		if (this.#local.unmarkBrokerLocalProviderIfEmpty(provider)) this.#localProviders.delete(provider);
 	}
 
 	// Session pins and usage caches stay in the broker store's in-memory cache, as without local providers.

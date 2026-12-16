@@ -117,6 +117,8 @@ export interface StoredCredentialBlock {
  * Only rows with this cause can be turned back on without a new login.
  */
 export const MANUAL_DISABLED_CAUSE = "manual";
+/** Explicit logout also forgets manually disabled logins. */
+export const LOGOUT_CAUSE = "deleted by user";
 
 /**
  * Identity slice of a disabled (soft-deleted) credential tombstone — cause and
@@ -131,6 +133,8 @@ export interface DisabledCredentialSummary {
 	type: AuthCredential["type"];
 	email?: string;
 	accountId?: string;
+	projectId?: string;
+	enterpriseUrl?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
@@ -1028,7 +1032,7 @@ export interface CredentialsApi {
 	/**
 	 * Remove credential for a provider.
 	 */
-	remove(provider: string): Promise<void>;
+	remove(provider: string, reason?: "authentication failed"): Promise<void>;
 	/**
 	 * Remove one stored credential for a provider.
 	 */

@@ -18,6 +18,27 @@ import type {
 	StoredCredentialBlock,
 } from "./types";
 
+/**
+ * Hard ceiling on one leased token exchange. Callers stop waiting after the
+ * refresh budget, but the exchange itself runs on so a refresh token the
+ * provider already rotated server-side is still persisted; this bounds how
+ * long a hung exchange can hold the row lease. One minute covers a slow grant
+ * plus post-exchange hooks (whoami/org lookups) several times over, while
+ * peers waiting on the lease still recover within a minute.
+ */
+export const OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS = 60_000;
+/**
+ * How long a refresher keeps retrying a busy store to save a token it already
+ * exchanged. The provider has consumed the old refresh token by then, so
+ * giving up loses the login for every process sharing the store.
+ */
+export const OAUTH_REFRESH_PERSIST_TIMEOUT_MS = 60_000;
+/**
+ * How long after another refresher's lease lapsed that refresher may still be
+ * saving a token it exchanged: its exchange backstop plus its save window.
+ */
+export const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
+
 /** Owner and timestamp that fence a durable credential refresh lease. */
 export interface CredentialRefreshLeaseFence {
 	owner: string;
@@ -56,6 +77,8 @@ export interface CredentialRowStore {
 	 * Remote stores await broker persistence before updating their snapshot.
 	 */
 	deleteAuthCredential(id: number, disabledCause: string): Promise<boolean>;
+	/** Forget a parked login without reactivating it or touching an active row. */
+	removeParkedLogin?(provider: string, id: number): Promise<boolean>;
 	tryDisableAuthCredentialIfMatches(
 		id: number,
 		expectedData: string,

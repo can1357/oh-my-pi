@@ -6358,7 +6358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					!isConcurrencyCap &&
 					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, msg.errorMessage)
 				) {
-					await this.#modelRegistry.authStorage.credentials.remove("github-copilot");
+					await this.#modelRegistry.authStorage.credentials.remove("github-copilot", "authentication failed");
 				}
 			}
 

@@ -17,6 +17,8 @@ import {
 	type DisabledCredentialSummary,
 	type OAuthCredential,
 	type OAuthRefreshReason,
+	LOGOUT_CAUSE,
+	MANUAL_DISABLED_CAUSE,
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
 	type StoredAuthCredential,
@@ -949,6 +951,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			this.#dirtyCredentialIds.add(id);
 			return;
 		}
+	}
+
+	/** Confirm the parked id belongs to this provider before requesting logout. */
+	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		const rows = await this.listDisabledCredentials(provider);
+		if (!rows.some(row => row.id === id && row.cause === MANUAL_DISABLED_CAUSE)) return false;
+		await this.#client.disableCredential(id, LOGOUT_CAUSE);
+		return true;
 	}
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {

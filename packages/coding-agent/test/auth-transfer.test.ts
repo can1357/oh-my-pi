@@ -12,6 +12,7 @@ import {
 	importAuthCredentials,
 	parseAuthExport,
 } from "@oh-my-pi/pi-coding-agent/commands/auth";
+import { listLogoutAccounts, logoutCredential } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { toggleAuthAccount } from "@oh-my-pi/pi-coding-agent/session/auth-account-toggle";
 import { providerStoredOnThisMachine } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
@@ -107,6 +108,9 @@ it("keeps an account active while another process is exchanging its refresh toke
 		const deferred = await toggleAuthAccount(store, "disable", "anthropic", login.email);
 		expect(deferred.changed).toBe(false);
 		expect(deferred.message).toContain("refreshing its login");
+		expect(peer.renewCredentialRefreshLease(id, "refresher", Date.now() - 1)).toBe(true);
+		expect(store.getCredentialRefreshLeaseExpiresAt(id)).toBeUndefined();
+		expect(store.disableAuthCredentialManually(id)).toBe("refreshing");
 		const rotated = { ...login, refresh: "rotated-refresh-token" };
 		peer.updateAuthCredential(id, rotated);
 		peer.releaseCredentialRefreshLease(id, "refresher");
@@ -139,6 +143,71 @@ it("leaves the pool unchanged for an ambiguous selector and never enables an aut
 		expect(store.listAuthCredentials("anthropic").map(row => row.id)).toEqual([second!.id]);
 	} finally {
 		store.close();
+	}
+});
+
+it.each([{ projectId: "project-1" }, { enterpriseUrl: "https://example.org" }])(
+	"lists and selects an OAuth login by its only identity %o before and after parking",
+	async identity => {
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		try {
+			const value = Object.values(identity)[0]!;
+			await store.upsertAuthCredential("custom", { ...login, email: undefined, accountId: undefined, ...identity });
+			for (const action of ["disable", "enable"] as const) {
+				expect((await toggleAuthAccount(store, action, "custom")).message).toContain(value);
+				expect((await toggleAuthAccount(store, action, "custom", value)).changed).toBe(true);
+			}
+		} finally {
+			store.close();
+		}
+	},
+);
+
+it("keeps a parked Copilot login restorable after automatic invalidation of the active pool", async () => {
+	const store = await SqliteAuthCredentialStore.open(":memory:");
+	const auth = new AuthStorage(store);
+	try {
+		const provider = "github-copilot";
+		await store.upsertAuthCredential(provider, login);
+		await store.upsertAuthCredential(provider, other);
+		expect((await toggleAuthAccount(store, "disable", provider, login.email)).changed).toBe(true);
+		await auth.credentials.reload();
+		expect(auth.credentials.list(provider)).toHaveLength(1);
+		await auth.credentials.remove(provider, "authentication failed");
+		expect(store.listAuthCredentials(provider)).toEqual([]);
+		expect((await toggleAuthAccount(store, "enable", provider, login.email)).changed).toBe(true);
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([login]);
+	} finally {
+		auth.close();
+	}
+});
+
+it("lists and logs out a parked login without enabling it or restoring a revoked sibling", async () => {
+	const store = await SqliteAuthCredentialStore.open(":memory:");
+	const authStorage = new AuthStorage(store);
+	try {
+		const provider = "anthropic";
+		const [row] = await store.upsertAuthCredential(provider, login);
+		expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		const [sibling] = await store.upsertAuthCredential(provider, other);
+		await store.deleteAuthCredential(sibling!.id, "revoked");
+		const session = {
+			modelRegistry: { authStorage, refreshProvider: async () => {} },
+			sessionId: "test",
+			refreshScopedModels: async () => {},
+		};
+		const accounts = await listLogoutAccounts(authStorage, provider, session.sessionId);
+		expect(accounts).toHaveLength(1);
+		expect(accounts[0]?.label).toContain(login.email!);
+		expect(authStorage.credentials.list(provider)).toEqual([]);
+		expect((await logoutCredential(session, provider, row!.id)).removed).toBe(true);
+		expect(await listLogoutAccounts(authStorage, provider, session.sessionId)).toEqual([]);
+		expect(store.enableAuthCredential(row!.id)).toBe(false);
+		expect((await store.listDisabledCredentials(provider)).find(item => item.id === sibling!.id)?.cause).toBe(
+			"revoked",
+		);
+	} finally {
+		authStorage.close();
 	}
 });
 

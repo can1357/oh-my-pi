@@ -1,5 +1,8 @@
+import type { DisabledCredentialSummary } from "@oh-my-pi/pi-ai";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatManuallyDisabledOAuthAccount, isManuallyDisabledOAuthAccount } from "../../session/auth-account-toggle";
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
@@ -130,6 +133,20 @@ export function toLogoutAccounts(
 		});
 }
 
+/** A slow or unavailable broker must not hide active accounts from the logout picker. */
+export async function listParkedLogins(auth: AuthStorage, provider?: string): Promise<DisabledCredentialSummary[]> {
+	try {
+		const rows = await withTimeout(
+			auth.credentials.listDisabled(provider),
+			1_500,
+			"Disabled-account lookup timed out",
+		);
+		return rows.filter(isManuallyDisabledOAuthAccount);
+	} catch {
+		return [];
+	}
+}
+
 /** Stored accounts `/logout` can remove for `provider`, active first. Reloads the store to see other processes' changes. */
 export async function listLogoutAccounts(
 	authStorage: AuthStorage,
@@ -138,11 +155,22 @@ export async function listLogoutAccounts(
 ): Promise<LogoutAccount[]> {
 	const provider = getOAuthCredentialProvider(loginProvider);
 	await authStorage.credentials.reload();
-	return toLogoutAccounts(provider, authStorage.credentials.list(provider), {
+	const accounts = toLogoutAccounts(provider, authStorage.credentials.list(provider), {
 		activeIdentity: authStorage.oauth.identity(provider, sessionId),
 		activeApiKey: authStorage.keys.source(provider)?.kind === "api_key",
 		loginProvider,
 	});
+	for (const row of await listParkedLogins(authStorage, provider)) {
+		accounts.push({
+			credentialId: row.id,
+			provider,
+			label: formatManuallyDisabledOAuthAccount(row),
+			detail: `OAuth credential #${row.id}`,
+			type: "oauth",
+			active: false,
+		});
+	}
+	return accounts;
 }
 
 /**
