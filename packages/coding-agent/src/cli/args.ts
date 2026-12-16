@@ -41,7 +41,7 @@ export interface Args extends TableFlagFields {
 	restore?: boolean;
 	mode?: Mode;
 	/** Collab link to join at startup (set by the `join` subcommand; no CLI flag). */
-	join?: string;
+	join?: { link: string; noLocalFallback?: boolean };
 	models?: string[];
 	tools?: string[];
 	skills?: string[];

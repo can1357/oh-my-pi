@@ -199,8 +199,33 @@ function omittedStreamDeltas(
 	return omitted;
 }
 
+export interface CollabGuestExit {
+	code: 0 | 1;
+	message: string;
+}
+
+/**
+ * Join `link` as a guest, returning false if a live local room blocks joining.
+ * Stops stale or pending hosting first. Passing `onEnd` makes the guest
+ * dedicated: it reports its exit instead of restoring a local session.
+ */
+export async function joinCollabSession(
+	ctx: InteractiveModeContext,
+	link: string,
+	onEnd?: (exit: CollabGuestExit) => void,
+): Promise<boolean> {
+	if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
+	// Recheck after teardown: a concurrent manual start may have won.
+	if (ctx.collabController.host) return false;
+	await new CollabGuestLink(ctx, onEnd).join(link);
+	return true;
+}
+
 export class CollabGuestLink {
 	#ctx: InteractiveModeContext;
+	readonly #onEnd?: (exit: CollabGuestExit) => void;
+	/** Settles after cleanup and reports the chosen exit before an interrupted join returns. */
+	#dedicatedEnd?: Promise<void>;
 	#socket: CollabSocket | null = null;
 	#roomId = "";
 	/**
@@ -322,8 +347,9 @@ export class CollabGuestLink {
 		return true;
 	}
 
-	constructor(ctx: InteractiveModeContext) {
+	constructor(ctx: InteractiveModeContext, onEnd?: (exit: CollabGuestExit) => void) {
 		this.#ctx = ctx;
+		this.#onEnd = onEnd;
 	}
 
 	async join(link: string): Promise<void> {
@@ -340,6 +366,7 @@ export class CollabGuestLink {
 			key = await importRoomKey(parsed.key);
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
+			if (this.#dedicatedEnd) return this.#dedicatedEnd;
 			await this.#restoreLocalSession();
 			throw err;
 		}
@@ -442,7 +469,7 @@ export class CollabGuestLink {
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
 						if (!joined) firstWelcome.reject(toError(err));
-						else this.#restoreAfterDisconnect();
+						else this.#endAfterDisconnect(`Collab resync failed: ${toError(err).message}`, false);
 					}
 				});
 		};
@@ -459,8 +486,7 @@ export class CollabGuestLink {
 				this.#ctx.showStatus(`Collab connection lost (${reason}), reconnecting…`, { dim: true });
 				return;
 			}
-			this.#ctx.showStatus(`Collab session ended (${reason})`);
-			this.#restoreAfterDisconnect();
+			this.#endAfterDisconnect(`Collab session ended (${reason})`);
 		};
 		try {
 			socket.connect();
@@ -470,6 +496,7 @@ export class CollabGuestLink {
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
 			this.#joinReject = null;
+			if (this.#dedicatedEnd) return this.#dedicatedEnd;
 			try {
 				await this.#restoreLocalSession();
 			} catch (restoreError) {
@@ -483,8 +510,15 @@ export class CollabGuestLink {
 		}
 	}
 
-	/** User-initiated leave (or post-disconnect cleanup): restore the previous session. */
-	async leave(_reason: string): Promise<void> {
+	/**
+	 * User-initiated leave (or post-disconnect cleanup): restore the previous
+	 * session, or end a dedicated guest successfully.
+	 */
+	async leave(reason: string): Promise<void> {
+		if (this.#onEnd) {
+			await this.#endDedicated(this.#onEnd, { code: 0, message: `Left collab session (${reason})` });
+			return;
+		}
 		await this.#restoreLocalSession();
 	}
 
@@ -733,11 +767,9 @@ export class CollabGuestLink {
 				}
 				break;
 			}
-			case "bye": {
-				this.#ctx.showStatus(`Collab session ended (${frame.reason})`);
-				this.#restoreAfterDisconnect();
+			case "bye":
+				this.#endAfterDisconnect(`Collab session ended (${frame.reason})`);
 				break;
-			}
 			case "error":
 				this.#ctx.showError(`Collab host: ${frame.message}`);
 				break;
@@ -979,15 +1011,33 @@ export class CollabGuestLink {
 		this.#ctx.updatePendingMessagesDisplay();
 	}
 
-	#restoreAfterDisconnect(): void {
+	#endAfterDisconnect(message: string, showStatus = true): void {
+		if (this.#onEnd) {
+			void this.#endDedicated(this.#onEnd, { code: 1, message });
+			return;
+		}
+		if (showStatus) this.#ctx.showStatus(message);
 		void this.#restoreLocalSession().catch(err => {
 			logger.warn("Collab local restoration failed", { error: String(err) });
 			this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
 		});
 	}
 
+	/** Tear down a dedicated guest, then report its end; it has no local conversation to fall back to. */
+	async #endDedicated(onEnd: (exit: CollabGuestExit) => void, exit: CollabGuestExit): Promise<void> {
+		if (this.#left) return this.#dedicatedEnd;
+		this.#dedicatedEnd = this.#restoreLocalSession().then(
+			() => onEnd(exit),
+			error => onEnd({ code: 1, message: `${exit.message}; cleanup failed: ${toError(error).message}` }),
+		);
+		return this.#dedicatedEnd;
+	}
+
 	#restoreLocalSession(): Promise<boolean> {
 		if (this.#restoration) return this.#restoration;
+		// Derived per instance, so every teardown path (leave, bye, close,
+		// failed join) agrees on whether a local session comes back.
+		const restoreLocal = this.#onEnd === undefined;
 		this.#left = true;
 		this.#joinReject?.(new Error("Collab join cancelled"));
 		this.#clearWelcomeTimer();
@@ -995,28 +1045,32 @@ export class CollabGuestLink {
 		this.#pendingSnapshot = null;
 		this.#socket?.close();
 		this.#socket = null;
+		if (!restoreLocal) {
+			this.#flushPendingTranscripts();
+			this.#clearUiRequests();
+		}
 		// The host's terminal `agent_end` may never arrive (leave mid-run,
 		// disconnect, `bye`): unlatch the pane before the local session takes
 		// over so extensions do not stay stuck on the host's last `agent_start`,
 		// and the run status and progress do not stay on the host's run.
 		this.#reconcileLifecycle(false);
 		this.#ctx.eventController.reconcileMainRun(false);
-		this.#restoration = this.#runRestoreLocalSession();
-		this.#ctx.collabController?.resumeAfterGuest(this.#restoration);
+		this.#restoration = this.#finishGuest(restoreLocal);
+		if (restoreLocal) this.#ctx.collabController?.resumeAfterGuest(this.#restoration);
 		return this.#restoration;
 	}
 
-	async #runRestoreLocalSession(): Promise<boolean> {
+	async #finishGuest(restoreLocal: boolean): Promise<boolean> {
 		// An already-running switch cannot be cancelled halfway through. Drain
 		// it before rollback; no queued frame may reactivate the replica later.
 		await this.#applyChain;
 		try {
-			if (this.#replicaActivated) await this.#resumeLocalSession();
+			if (restoreLocal && this.#replicaActivated) await this.#resumeLocalSession();
 		} finally {
 			this.#replicaLease?.();
 			this.#replicaLease = undefined;
 		}
-		if (this.#ctx.collabGuest !== this) return false;
+		if (!restoreLocal || this.#ctx.collabGuest !== this) return false;
 		this.#ctx.setCollabGuest(undefined);
 		this.#ctx.syncRunningSubagentBadge();
 		return this.#replicaActivated;

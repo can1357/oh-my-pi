@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
 import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "../ui/keys/hints";
-import { CollabGuestLink } from "../collab/guest";
+import { joinCollabSession } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
@@ -423,14 +423,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			try {
-				// Stop stale/ending ownership and cancel pending starts, not a live room.
-				if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
-				// Recheck after teardown: a concurrent manual start may have won.
-				if (ctx.collabController.host) {
-					ctx.showError("Stop hosting first (/collab stop)");
-					return;
-				}
-				await new CollabGuestLink(ctx).join(link);
+				if (!(await joinCollabSession(ctx, link))) ctx.showError("Stop hosting first (/collab stop)");
 			} catch (err) {
 				ctx.showError(`Failed to join collab session: ${errorMessage(err)}`);
 			}

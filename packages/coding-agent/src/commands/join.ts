@@ -1,16 +1,20 @@
 /**
- * Join a shared collab session from the CLI: launches the interactive TUI and
- * immediately runs `/join <link>`.
+ * Launch the interactive TUI as a dedicated Collab guest.
  */
 
 import { APP_NAME } from "@oh-my-pi/pi-utils";
-import { Args, Command } from "@oh-my-pi/pi-utils/cli";
+import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { parseArgs } from "../cli/args";
 import { joinHelp as commandHelp } from "../cli/command-help";
 import { runRootCommand } from "../main";
 
 export default class Join extends Command {
 	static description = commandHelp.description;
+	static flags = {
+		"no-local-fallback": Flags.boolean({
+			description: "Do not open a local session after a failed join, permanent disconnect, or /leave",
+		}),
+	};
 	static args = {
 		link: Args.string({
 			description: "Collab link shared by the host (/collab)",
@@ -21,7 +25,7 @@ export default class Join extends Command {
 	static examples = [`${APP_NAME} join "relay.example.sh/abc123#key"`];
 
 	async run(): Promise<void> {
-		const { args } = await this.parse(Join);
+		const { args, flags } = await this.parse(Join);
 		const link = args.link?.trim();
 		if (!link) {
 			process.stderr.write(`Usage: ${APP_NAME} join <link>\n`);
@@ -34,7 +38,7 @@ export default class Join extends Command {
 			return;
 		}
 		const parsed = parseArgs([]);
-		parsed.join = link;
+		parsed.join = { link, noLocalFallback: flags["no-local-fallback"] };
 		await runRootCommand(parsed, []);
 	}
 }

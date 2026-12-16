@@ -12,6 +12,7 @@
 
 ### Added
 
+- `omp join --no-local-fallback` exits without opening a local session when joining fails, the connection ends permanently, or you run `/leave` ([#23072](https://github.com/can1357/oh-my-pi/pull/23072) by [@yukimemi](https://github.com/yukimemi)).
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.

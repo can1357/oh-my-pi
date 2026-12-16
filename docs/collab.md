@@ -26,7 +26,7 @@ Running `/collab` or `/collab view` starts or displays the active hosting sessio
 /join my.omp.sh/#mgAYTZwEnpRQtca0CTgn-Q.gdJU…
 ```
 
-The guest's previous session is restored on `/leave` (or when the host stops).
+By default, `/leave` or a host disconnect restores the guest's previous session. Use `omp join --no-local-fallback <link>` to leave without opening a local session: `/leave` exits with status 0, while a failed join or permanent disconnection exits with status 1. Temporary disconnects still retry.
 
 ### Commands
 
@@ -47,7 +47,7 @@ The guest's previous session is restored on `/leave` (or when the host stops).
 
 Explicit `/collab stop` and `/leave` also cancel any replacement already queued by a session transition. A later, distinct session change still follows the saved auto-start policy. Guests can answer startup dialogs, but cannot prompt, interrupt, or control agents until the outer startup—including setup UI and transcript replay—has completed successfully.
 
-Dedicated joins retain session-change observation: a failed join returns to the saved auto-start policy immediately, and `/leave` or host disconnection restores automatic hosting for the local session and its later replacements. Remote replica resynchronization never starts a local host.
+By default, a failed `omp join` returns to the saved auto-start policy, and `/leave` or host disconnection restores automatic hosting for the local session and its later replacements. With `--no-local-fallback`, a failed join or permanent disconnection exits without starting a new local host. Remote replica resynchronization never starts a local host.
 
 An explicit `omp join <link>` launch takes precedence over auto-start: it initializes as a guest without publishing a temporary local host, and leaves the saved auto-start setting unchanged. If interactive startup fails after a host has been installed, that room is shut down and withdrawn before terminal teardown and the startup error is rethrown.
 

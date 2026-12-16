@@ -45,7 +45,8 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
-import type { CollabGuestLink } from "../collab/guest";
+import type { CollabGuestExit, CollabGuestLink } from "../collab/guest";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
 import {
@@ -6770,7 +6771,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Close the session and quit; operator quits are cancellable (extensions are asked first). */
-	async shutdown(options?: { cancellable?: boolean }): Promise<void> {
+	async shutdown(options?: { cancellable?: boolean; guestExit?: CollabGuestExit }): Promise<void> {
 		if (this.#isShuttingDown) {
 			// Another close request ends the pending attempt's prompts; that attempt keeps the teardown.
 			this.#closeAttempt?.abort();
@@ -6795,11 +6796,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			await this.#teardown({ clearResume: true });
 		} catch (error) {
+			// The guest can no longer take input; let the CLI's fatal handler report a teardown failure.
+			if (options?.guestExit) throw error;
 			this.#handleTeardownError("close", error);
 			return;
 		}
 		for (const message of await removeExitWorktrees(worktreePlan)) {
 			process.stderr.write(`${chalk.yellow(message)}\n`);
+		}
+
+		if (options?.guestExit) {
+			const { code, message } = options.guestExit;
+			const output = code === 0 ? process.stdout : process.stderr;
+			output.write(`${sanitizeDisplayLine(message)}\n`);
+			await this.#quitHostOwned(code);
+			return;
 		}
 
 		const sessionId = this.#resumableSessionId();
