@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Multiline grep searches run faster when many matches fall on the same long line ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Multiline grep searches run faster when many matches fall on the same long line ([#23132](https://github.com/can1357/oh-my-pi/pull/23132) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.7.0] - 2026-12-15
 
