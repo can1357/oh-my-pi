@@ -5,7 +5,7 @@
 ### Added
 
 - Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
-- Added the AMD Token Lab provider with DeepSeek V4.1 Flash, DeepSeek V4 Flash, Qwen3.8 27B, Gemma 4 31B, and MiniCPM models. Sign in with `/login amd-tokenlab` or set `AMD_TOKENLAB_API_KEY` ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
+- Added the AMD Token Lab provider with DeepSeek V4.1 Flash, DeepSeek V4 Flash, Qwen3.8 27B, Qwen4 35B A3B, Gemma 4 31B, and MiniCPM models. Sign in with `/login amd-tokenlab` or set `AMD_TOKENLAB_API_KEY` ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
 
 ## [19.7.0] - 2026-12-15
 

@@ -58,6 +58,8 @@ describe("AMD Token Lab provider support", () => {
 		["DeepSeek-V4.1-Flash", [Effort.Low, Effort.High, Effort.Max]],
 		// Qwen3.8's template answers 400 for `high`; xhigh is its top tier.
 		["Qwen3.8-27B", [Effort.Low, Effort.Medium, Effort.XHigh]],
+		// Qwen4's own thinking control is none/low/high/xhigh.
+		["Qwen4-35B-A3B", [Effort.Low, Effort.High, Effort.XHigh]],
 		["Gemma-4-31B-IT", [Effort.Low, Effort.Medium, Effort.High]],
 		// MiniCPM has no taxonomy class; the `unknown` class rule owns its off switch.
 		["MiniCPM5-2B", [Effort.Low, Effort.Medium, Effort.High]],

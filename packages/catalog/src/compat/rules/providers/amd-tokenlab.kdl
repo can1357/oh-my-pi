@@ -49,6 +49,12 @@ provider "amd-tokenlab" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=262144 max-tokens=131072
 		}
+		model "Qwen4-35B-A3B" name="Qwen4 35B A3B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+		}
 		model "Gemma-4-31B-IT" name="Gemma 4 31B IT" {
 			reasoning #true
 			input "text" "image"
@@ -102,11 +108,16 @@ provider "amd-tokenlab" {
 
 	// DeepSeek Flash keeps the lineage's wire-exact low/high/max ladder
 	// (classes/deepseek.kdl). Qwen3.8's template takes only none, low,
-	// medium, and xhigh: `high` answers 400. Gemma and MiniCPM accept the
-	// standard OpenAI tiers.
+	// medium, and xhigh: `high` answers 400. Qwen4's thinking control is
+	// none, low, high, and xhigh (its model card). Gemma and MiniCPM accept
+	// the standard OpenAI tiers.
 	models "Qwen3.8-27B" {
 		thinking-upgrade-neutral #true
 		thinking-efforts "low" "medium" "xhigh"
+	}
+	models "Qwen4-35B-A3B" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "xhigh"
 	}
 	models "Gemma-4-31B-IT" "MiniCPM-V-4.7-35B-A3B" "MiniCPM-V-4.7-1B" "MiniCPM5-2B" {
 		thinking-upgrade-neutral #true
