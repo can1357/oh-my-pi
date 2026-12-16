@@ -2,6 +2,71 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- `nativeTspConnection()` now lets native hosts advertise custom features during the handshake, access the terminal’s `audio-endpoints`, and receive other replies through `onReply`.
+- A `change` `UiEvent` can now carry a string `value` containing the text returned by Tern’s editor after a pasted-text chip is edited.
+- Commit hashes in Markdown code spans now appear as chips with the `icon.commit` glyph and a link-colored hash.
+- Set `SurfaceTemplate.holdDock` to `false` to let the inline dock follow shrinking content instead of staying at the bottom of the screen below blank rows.
+- Kitty-compatible terminals that support file transfers can now load inline images from file paths instead of receiving base64 data. Enable this with `BlobFiles` and `setBlobFiles` from `@oh-my-pi/pi-tui/native/blobs`; set `PI_NO_KITTY_FILES=1` to disable it.
+
+### Changed
+
+- The ASCII symbol set now displays the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+
+### Fixed
+
+- Markdown file references now show language icons for recognized file types and retain the generic file icon for unknown types.
+- Resizing now avoids stalls from off-screen Kitty images and flashing in long transcripts. The visible screen redraws immediately, and scrollback rebuilds in the background without blocking subsequent resizes.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Use `EditorTerm.caretFocus` to specify which other node can keep the editor’s caret visible while focused ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.6.1] - 2026-12-14
+
+### Added
+
+- Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
+- File references such as `src/foo.ts:42` appear as compact labels and link to the file when it exists.
+- Diff blocks highlight additions, deletions, and hunk headers and show the changed file’s path.
+
+### Changed
+
+- Markdown headings at levels 3–6 now use distinct styles instead of displaying hash marks.
+
+### Fixed
+
+- Tern no longer resends unchanged transcript content when forking or rebuilding long sessions, or reuploads images it already has when resuming a session.
+- Fixed stray text at startup and images appearing as rows of boxes in terminals launched from a Tern shell, including editor terminals that use xterm.js.
+
+## [19.6.0] - 2026-12-12
+
+### Changed
+
+- Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
+### Fixed
+
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- Set `TERN_TSP=0` to use omp’s text interface instead of Tern’s native surfaces for a single run, even when `PI_TUI_NATIVE=1` is set. This has the same effect as setting `PI_TUI_NATIVE=0`.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- Added `Host.presentNow()` to display pending changes immediately, before synchronous work can delay the next frame.
+- Added `SurfaceTemplate.coverInline` to let a view temporarily replace Tern’s inline transcript without discarding it. The covering view appears as a chat positioned at its latest message; when Tern’s `inline` feature is disabled, the view appears within the inline transcript instead.
+
+### Fixed
+
+- Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
+- Fixed stale-width TUI frames piling up during Windows terminal resizes, including when opening or closing Herdr’s Files panel ([#22445](https://github.com/can1357/oh-my-pi/issues/22445)).
+
 ## [19.4.11] - 2026-12-10
 
 ### Fixed

@@ -76,6 +76,7 @@ describe("session teardown ordering", () => {
 				isStreaming: true,
 				isCompacting: false,
 				runStartedAt: Date.now(),
+				messages: [],
 			} as unknown as typeof h.mode.viewSession;
 			Object.defineProperty(h.mode, "viewSession", { configurable: true, get: () => subagentView });
 
