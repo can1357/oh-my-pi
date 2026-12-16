@@ -2,6 +2,56 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 
 describe("playRecording", () => {
+	it("seeks through idle-capped frames and reconstructs earlier rows after the final frame", async () => {
+		const script = `
+import { playRecording } from "@oh-my-pi/pi-coding-agent/stream/player";
+const recording = {
+	header: { cols: 80, rows: 24 },
+	events: [
+		{ at: 0, frame: { t: "viewport", rows: ["first", "unchanged"] } },
+		{ at: 3_600_000, frame: { t: "patch", rows: 2, ops: [[0, "five"]] } },
+		{ at: 3_605_000, frame: { t: "reset" } },
+		{ at: 3_605_000, frame: { t: "viewport", rows: ["ten"] } },
+		{ at: 3_610_000, frame: { t: "patch", rows: 1, ops: [[0, "fifteen"]] } },
+		{ at: 3_615_000, frame: { t: "viewport", rows: ["twenty"] } },
+	],
+};
+const playing = playRecording(recording, { speed: 2, idleLimitMs: 5_000 });
+await Bun.sleep(0);
+for (const key of [" \\x1b[H", "\\x1b[C", "\\x1b[1;2C", "\\x1b[1;2D", "\\x1b[D", "\\x1b[F", "\\x1b[H", "q"]) {
+	process.stdout.write("\\0");
+	process.stdin.emit("data", Buffer.from(key));
+	await Bun.sleep(0);
+}
+await playing;
+`;
+		const proc = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.resolve(import.meta.dir, "../../../.."),
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stdout, stderr] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+		]);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+		const [, , right, fastForward, rewind, left, end, home] = stdout.split("\0");
+		expect(right).toContain("five");
+		expect(right).toContain("0:05 / 0:20");
+		expect(fastForward).toContain("twenty");
+		expect(fastForward).toContain("Paused");
+		expect(rewind).toContain("five");
+		expect(rewind).toContain("unchanged");
+		expect(rewind).not.toContain("twenty");
+		expect(left).toContain("first");
+		expect(end).toContain("twenty");
+		expect(home).toContain("first");
+		expect(home).toContain("0:00 / 0:20");
+	});
+
 	it.skipIf(process.platform === "win32")("restores autowrap and cursor on SIGTERM during playback", async () => {
 		const script = `
 import { playRecording } from "@oh-my-pi/pi-coding-agent/stream/player";
