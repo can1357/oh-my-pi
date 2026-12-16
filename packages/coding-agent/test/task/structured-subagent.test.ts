@@ -896,6 +896,25 @@ describe("per-call model preflight", () => {
 		await expect(pending).rejects.toThrow();
 	});
 
+	it("keeps a clamped level from naming a distinct catalog model", async () => {
+		mockDiscovery(AGENT);
+		// `mock/worker` supports only high effort, and `mock/worker:high` is a different model.
+		const worker = Object.assign(createMockModel({ id: "worker", reasoning: true }), {
+			thinking: { mode: "effort", efforts: [Effort.High] },
+		});
+		const sibling = createMockModel({ id: "worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({ session: perCall, perCallModel: "mock/worker:low" }),
+		);
+		// The requested level re-resolves to the same base model; the clamp would select the sibling.
+		expect(policy.modelOverride).toEqual(["mock/worker:low"]);
+	});
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([

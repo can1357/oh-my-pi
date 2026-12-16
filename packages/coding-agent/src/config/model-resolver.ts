@@ -27,6 +27,7 @@ import type { ModelSpeed } from "./service-tier";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -2094,7 +2095,17 @@ export async function resolveModelOverrideWithAuthFallback(
 		return { ...primary, authFallbackUsed: false };
 	}
 
-	const primaryKey = await modelRegistry.getApiKey(primary.model, sessionId);
+	// A pool-restricted session throws when none of its accounts can serve a provider: that candidate
+	// just has no working credentials, and the restriction itself stays in force for the session.
+	const keyFor = async (model: Model<Api>): Promise<string | undefined> => {
+		try {
+			return await modelRegistry.getApiKey(model, sessionId);
+		} catch (error) {
+			if (error instanceof MissingApiKeyError) return undefined;
+			throw error;
+		}
+	};
+	const primaryKey = await keyFor(primary.model);
 	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
 		return { ...primary, authFallbackUsed: false };
 	}
@@ -2106,7 +2117,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	for (const pattern of candidatePatterns) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
+		const candidateKey = await keyFor(candidate.model);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
@@ -2122,8 +2133,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (modelsAreEqual(fallback.model, primary.model)) {
 		return { ...primary, authFallbackUsed: false };
 	}
-	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
-	if (!isAuthenticated(fallbackKey)) {
+	if (!isAuthenticated(await keyFor(fallback.model))) {
 		return { ...primary, authFallbackUsed: false };
 	}
 

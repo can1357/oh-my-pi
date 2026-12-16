@@ -160,6 +160,18 @@ describe("task approval details surface the dispatch", () => {
 		expect(lines).toContain("Task 3 model: mock/other");
 	});
 
+	it("shows per-call model candidate lists in flat and batch spawns", async () => {
+		const tool = await makeTool();
+		expect(tool.formatApprovalDetails({ task: "review auth", model: ["mock/target"] })).toContain(
+			'Model: ["mock/target"]',
+		);
+		const lines = tool.formatApprovalDetails({
+			context: "review the patch",
+			tasks: [{ task: "review auth", model: ["mock/target:high", "@review"] }, { task: "map the files" }],
+		});
+		expect(lines).toContain('Task 1 model: ["mock/target:high","@review"]');
+	});
+
 	it("summarizes a homogeneous batch whose agents use the session default", async () => {
 		const tool = await makeTool("scout,reviewer");
 		const lines = tool.formatApprovalDetails({

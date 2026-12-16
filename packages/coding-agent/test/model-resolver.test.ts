@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
@@ -676,6 +677,23 @@ describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
 		expect(getApiKey.mock.calls.every(([model, sessionId]) => model !== parent && sessionId === "spawn-id")).toBe(
 			true,
 		);
+	});
+
+	test("treats a pool with no account for a candidate as a miss, not a failure", async () => {
+		const [primary, later] = mockModels;
+		const getApiKey = vi.fn(async (model: Model, _sessionId?: string) => {
+			if (model === primary) throw new MissingApiKeyError(model.provider, "restricted to its OAuth account pool");
+			return "test-key";
+		});
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true },
+		);
+		expect(resolved.model).toBe(later);
 	});
 });
 

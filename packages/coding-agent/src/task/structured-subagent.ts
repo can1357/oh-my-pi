@@ -20,6 +20,7 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { ModelRegistry } from "../config/model-registry";
 import { isKindRole } from "../config/model-roles";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
@@ -589,11 +590,33 @@ async function preflightPerCallModel(
 			// hint picks the level instead, as it does over any configured model suffix.
 			const operatorLevel = candidateRole !== undefined && !candidate.includes(":") && request.effort !== undefined;
 			// Keep an explicit :inherit: omitting it would use the agent's configured effort instead.
-			patterns.push(
-				resolution.explicitThinkingLevel && resolution.thinkingLevel && !operatorLevel
-					? `${identity}:${resolution.thinkingLevel}`
-					: identity,
-			);
+			const level = resolution.explicitThinkingLevel && !operatorLevel ? resolution.thinkingLevel : undefined;
+			if (!level) {
+				patterns.push(identity);
+				continue;
+			}
+			// The executor resolves this string again, and a literal catalog id wins over a level split: a level
+			// clamped onto another id (`worker:low` → `worker:high`) must not name a distinct `worker:high` model.
+			// The requested level is clamped the same way there, so it carries the selection when the clamp collides.
+			const requested = splitThinkingSuffix(source, -1, MAX_THINKING_SUFFIX_OPTIONS).level;
+			const leveled = [level, requested]
+				.filter(suffix => suffix !== undefined)
+				.map(suffix => `${identity}:${suffix}`)
+				.find(candidateSelector => {
+					const reresolved = resolveModelOverride(
+						[candidateSelector],
+						{ getAvailable: () => available },
+						undefined,
+						exact,
+					);
+					return reresolved.model !== undefined && formatModelStringWithRouting(reresolved.model) === identity;
+				});
+			if (!leveled) {
+				fail(
+					`\`model\` ${JSON.stringify(candidate)} selects ${identity} at level ${level}, but ${JSON.stringify(`${identity}:${level}`)} names a different catalog model. Request a level that does not collide with another model id.`,
+				);
+			}
+			patterns.push(leveled!);
 		}
 	}
 	if (patterns.length === 0) {

@@ -764,8 +764,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (typeof params.name === "string" && params.name.trim()) {
 			lines.push(`Name: ${truncateForPrompt(params.name)}`);
 		}
-		if (typeof params.model === "string") {
-			lines.push(`Model: ${truncateForPrompt(params.model)}`);
+		// A candidate list selects a model too; show it as JSON so its order and boundaries stay visible.
+		if (params.model !== undefined) {
+			lines.push(
+				`Model: ${truncateForPrompt(typeof params.model === "string" ? params.model : JSON.stringify(params.model))}`,
+			);
 		}
 		if (typeof params.task === "string") {
 			lines.push(`Task:\n${truncateForPrompt(params.task)}`);
@@ -804,8 +807,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (isRecord(firstTask)) lines.push(...formatApprovalSteps(firstTask.steps));
 			}
 			for (const [index, item] of tasks.entries()) {
-				if (isRecord(item) && typeof item.model === "string") {
-					lines.push(`Task ${index + 1} model: ${truncateForPrompt(item.model)}`);
+				if (isRecord(item) && item.model !== undefined) {
+					const model = typeof item.model === "string" ? item.model : JSON.stringify(item.model);
+					lines.push(`Task ${index + 1} model: ${truncateForPrompt(model)}`);
 				}
 			}
 			if (tasks.length > 1) {
