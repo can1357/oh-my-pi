@@ -25,6 +25,7 @@ import type { RpcEntriesOptions, RpcEntriesResult } from "./rpc-compat";
 import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
+import type { RpcDictationSource } from "./rpc-dictation";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import {
 	DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
@@ -1021,11 +1022,26 @@ export class RpcClient {
 
 	/**
 	 * Start draft-only dictation; resolves once recording, with frames delivered to onDictation.
-	 * The deadline defaults to 10 minutes for cold model initialization. A timeout does not
-	 * cancel the server operation; call dictationStop() to stop a pending or active capture.
+	 * `source` defaults to the host's microphone; `"client"` transcribes audio fed with
+	 * dictationAudio() instead. The deadline defaults to 10 minutes for cold model
+	 * initialization. A timeout does not cancel the server operation; call dictationStop()
+	 * to stop a pending or active capture.
 	 */
-	async dictationStart(captureId: string, timeoutMs = 600_000): Promise<void> {
-		const response = await this.#send({ type: "dictation_start", captureId }, timeoutMs);
+	async dictationStart(captureId: string, timeoutMs = 600_000, source?: RpcDictationSource): Promise<void> {
+		const response = await this.#send(
+			{ type: "dictation_start", captureId, ...(source === undefined ? {} : { source }) },
+			timeoutMs,
+		);
+		this.#getData(response);
+	}
+
+	/** Feed base64-encoded 16-bit little-endian PCM (16 kHz, mono) to a client dictation capture. */
+	async dictationAudio(captureId: string, pcm: Uint8Array): Promise<void> {
+		const response = await this.#send({
+			type: "dictation_audio",
+			captureId,
+			data: Buffer.from(pcm).toString("base64"),
+		});
 		this.#getData(response);
 	}
 

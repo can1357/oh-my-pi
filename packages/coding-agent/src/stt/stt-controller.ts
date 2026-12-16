@@ -40,12 +40,12 @@ export interface SttTarget {
 	deleteBeforeCursor(count: number): void;
 }
 
-interface CaptureHandle {
+export interface CaptureHandle {
 	stop(): void;
 }
 
 /** Opens the microphone; `signal` aborts a start the OS has not answered yet (an unanswered permission prompt). */
-type CaptureFactory = (
+export type CaptureFactory = (
 	onAudio: (error: Error | null, samples: Float32Array) => void,
 	signal: AbortSignal,
 ) => Promise<CaptureHandle>;

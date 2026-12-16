@@ -1,16 +1,27 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
-import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
+import { STTController, type CaptureFactory, type SttCallbacks, type SttTarget } from "../../stt";
 import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcDictationFrame } from "./rpc-types";
 
 /** The controller surface used by RPC; tests can substitute the microphone boundary. */
 export type RpcDictationController = Pick<STTController, "state" | "start" | "stop" | "dispose">;
-export type RpcDictationControllerFactory = (session: AgentSession) => RpcDictationController;
+/** Where a capture's audio comes from: the host's microphone, or PCM a client streams in. */
+export type RpcDictationSource = "microphone" | "client";
+export type RpcDictationControllerFactory = (
+	session: AgentSession,
+	createCapture?: CaptureFactory,
+) => RpcDictationController;
+
+/** Standard base64, padded or unpadded, with no whitespace or foreign alphabet. */
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2,3})?$/;
 
 interface Capture {
 	id: string;
+	source: RpcDictationSource;
 	controller: RpcDictationController;
+	/** The controller's audio callback while a client capture is open; cleared when it closes. */
+	clientAudio?: (error: Error | null, samples: Float32Array) => void;
 	committed: string;
 	volatile: string;
 	lastPreview: string;
@@ -35,13 +46,16 @@ export class RpcDictationBridge {
 	constructor(
 		session: AgentSession,
 		output: (frame: RpcDictationFrame) => void,
-		createController: RpcDictationControllerFactory = current =>
-			new STTController({
+		createController: RpcDictationControllerFactory = (current, createCapture) => {
+			const dependencies = {
 				settings: current.settings,
 				registry: current.modelRegistry,
 				getSessionId: () => current.sessionId,
 				getSessionProvider: () => current.model?.provider,
-			}),
+			};
+			// A client capture replaces the microphone boundary; without one the controller opens the native mic.
+			return createCapture ? new STTController(createCapture, dependencies) : new STTController(dependencies);
+		},
 		levelsIntervalMs = RPC_LEVELS_INTERVAL_MS,
 	) {
 		this.#session = session;
@@ -54,17 +68,33 @@ export class RpcDictationBridge {
 		return this.#capture !== undefined;
 	}
 
-	/** Resolves only when the microphone is recording; stopping a pending start cancels it. */
-	async start(id: string): Promise<void> {
+	/** Resolves only when the capture is recording; stopping a pending start cancels it. */
+	async start(id: string, source: RpcDictationSource = "microphone"): Promise<void> {
 		if (typeof id !== "string" || id.length > 128 || !id.trim()) {
 			throw new Error("captureId must be a non-blank string of at most 128 characters");
+		}
+		if (source !== "microphone" && source !== "client") {
+			throw new Error(`Unknown dictation source: ${String(source)}`);
 		}
 		if (this.#disposed) throw new Error("Dictation is unavailable");
 		if (this.#capture) throw new Error("A dictation capture is already active");
 		const { promise: startDone, resolve: resolveStart } = Promise.withResolvers<void>();
 		const capture: Capture = {
 			id,
-			controller: this.#createController(this.#session),
+			source,
+			controller: this.#createController(
+				this.#session,
+				source === "client"
+					? async onAudio => {
+							capture.clientAudio = onAudio;
+							return {
+								stop: () => {
+									capture.clientAudio = undefined;
+								},
+							};
+						}
+					: undefined,
+			),
 			committed: "",
 			volatile: "",
 			lastPreview: "",
@@ -150,6 +180,24 @@ export class RpcDictationBridge {
 		} finally {
 			resolveStart();
 		}
+	}
+
+	/** Feeds base64 16-bit little-endian PCM (16 kHz, mono) from a client capture into the controller. */
+	audio(id: string, data: string): void {
+		const capture = this.#capture;
+		if (!capture || capture.id !== id) throw new Error(`No dictation capture ${id}`);
+		if (capture.source !== "client") throw new Error(`Dictation capture ${id} records the host's microphone`);
+		const onAudio = capture.clientAudio;
+		if (!onAudio) throw new Error(`Dictation capture ${id} is not recording`);
+		if (typeof data !== "string" || !BASE64_PATTERN.test(data)) {
+			throw new Error("Dictation audio must be base64");
+		}
+		const pcm = Buffer.from(data, "base64");
+		if (pcm.length % 2 !== 0) throw new Error("Dictation audio must be 16-bit PCM");
+		const samples = new Float32Array(pcm.length / 2);
+		const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+		for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+		onAudio(null, samples);
 	}
 
 	/** Stops the mic and flushes transcription, or returns empty text with no capture. */
