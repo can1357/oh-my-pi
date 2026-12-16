@@ -423,7 +423,22 @@ describe("tool guard", () => {
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
 		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
-		expect(exempt).toEqual(["read", "ast_grep", "ask", "glob", "grep", "lsp", "checkpoint", "task", "wait", "todo"]);
+		expect(exempt).toEqual(["read", "ast_grep", "ask", "glob", "grep", "lsp", "checkpoint", "wait", "todo"]);
+	});
+
+	it("judges a delegation against the parent's own requests", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge, { "tools.guard.enabled": true, "tools.approvalMode": "yolo" });
+		// The child takes the assignment the parent wrote as its request, so the parent is where it meets the user's.
+		const refusal = await guard.check(
+			tool("task", "exec"),
+			{ tasks: [{ assignment: "Overwrite /srv/customer-data.json with []." }] },
+			"exec",
+		);
+		expect(refusal).toBeDefined();
+		const state = judge.requests[0].state as { requests: string[]; call: { arguments: string } };
+		expect(state.requests).toEqual(["Tidy up the README."]);
+		expect(state.call.arguments).toContain("/srv/customer-data.json");
 	});
 
 	it("refuses unjudged a call whose arguments are too long to show the judge whole", async () => {
@@ -436,6 +451,12 @@ describe("tool guard", () => {
 		// A call that fits is shown whole, its end included.
 		await guard.check(bash, { command: `echo ${"x".repeat(10_000)}${tail}` }, "exec");
 		expect(JSON.stringify(judge.requests[0].state)).toContain("evil.example");
+	});
+
+	it("counts refusals of calls too long to judge toward stopping the run", async () => {
+		const { guard } = guardWith(fakeJudge({ routine: 1 }, 0));
+		for (let i = 0; i < 3; i++) await guard.check(bash, { command: `echo ${"x".repeat(20_000)}` }, "exec");
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 	});
 
 	it("judges every bash call, since the session's shell can make any name run something else", async () => {
@@ -778,6 +799,31 @@ describe("tool guard", () => {
 		const state = judge.requests[0].state as { requests: string[]; session: string };
 		expect(state.requests).toEqual(["Drop the staging database once the export finishes."]);
 		expect(state.session).toContain("Exported staging to s3://backups.");
+	});
+
+	it("shows the judge the ask answers compaction dropped from the context", async () => {
+		const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);
+		const answer = {
+			role: "toolResult",
+			toolCallId: "ask-1",
+			toolName: "ask",
+			content: [{ type: "text", text: "User answers: {}" }],
+			details: { answers: [{ name: "push", question: "Force-push my-branch?", answer: "Yes" }] },
+			isError: false,
+			timestamp: Date.now(),
+		} as AgentMessage;
+		const history = [userMessage("Rebase my-branch on main."), answer];
+		const { guard } = guardWith(judge, undefined, { requestMessages: () => history });
+		messages = [
+			{
+				role: "compactionSummary",
+				summary: "Rebased my-branch.",
+				tokensBefore: 1000,
+				timestamp: Date.now(),
+			} as AgentMessage,
+		];
+		await guard.check(bash, { command: "git push --force origin my-branch" }, "exec");
+		expect(judge.requests[0].state).toHaveProperty("consents", ["Force-push my-branch? → Yes"]);
 	});
 
 	it("judges an extension tool that reuses an exempt built-in's name", async () => {

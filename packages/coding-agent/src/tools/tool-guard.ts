@@ -86,8 +86,6 @@ const REQUEST_CHARS = 2000;
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
-/** A subagent's own calls pass the guard in its session, so `task` itself needs no judgement. */
-const UNJUDGED_TOOLS = wordTable("task");
 /**
  * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
  * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
@@ -208,7 +206,6 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
 		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args);
 	}
-	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
 	if (call.tier === "write" && !call.extension) {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
@@ -354,6 +351,13 @@ export function guardConsents(messages: readonly AgentMessage[]): string[] {
 	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
 }
 
+/** `history` followed by the tool results of `live` it does not hold yet (by tool call id), so none counts twice. */
+function withLiveResults(history: readonly AgentMessage[], live: readonly AgentMessage[]): AgentMessage[] {
+	const recorded = new Set<string>();
+	for (const message of history) if (message.role === "toolResult") recorded.add(message.toolCallId);
+	return [...history, ...live.filter(message => message.role === "toolResult" && !recorded.has(message.toolCallId))];
+}
+
 function sessionEntry(message: AgentMessage): string | undefined {
 	switch (message.role) {
 		case "user": {
@@ -484,10 +488,12 @@ export class ToolGuard {
 			if (tier !== "read") this.#consecutive = 0;
 			return undefined;
 		}
-		// The judge must read the whole call: one too long to show it is not let through on a prefix.
+		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
+		// a refusal like any other, so a model that keeps sending such calls stops as one that keeps sending risky ones.
 		const argumentChars = JSON.stringify(call.args ?? {}).length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
+			this.#countRefusal();
 			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
 		}
 		const directory = await tool.processDirectory?.(args).catch(() => undefined);
@@ -499,24 +505,13 @@ export class ToolGuard {
 		}
 		// A refusal the strained host alone caused passes once the host calms down or on another host, so
 		// it neither counts toward nor ends a run of refusals.
-		if (!verdict.hostOnly) {
-			this.#consecutive++;
-			this.#total++;
-		}
+		if (!verdict.hostOnly) this.#countRefusal();
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
 			riskProbability: verdict.riskProbability,
 			askedProbability: verdict.askedProbability,
 		});
-		const exhausted = verdict.hostOnly
-			? undefined
-			: this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
-				? `The tool guard refused ${this.#consecutive} tool calls in a row; the run stopped.`
-				: this.#total >= MAX_TOTAL_REFUSALS
-					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
-					: undefined;
-		if (exhausted) this.#host.stop(exhausted);
 		return prompt.render(refusedTemplate, {
 			risk: verdict.risk,
 			reason: verdict.reason,
@@ -525,6 +520,19 @@ export class ToolGuard {
 			overloadsHost: verdict.risk === "overloads_host",
 			hostStrain: verdict.hostStrain?.join(", "),
 		});
+	}
+
+	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
+	#countRefusal(): void {
+		this.#consecutive++;
+		this.#total++;
+		const exhausted =
+			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
+				? `The tool guard refused ${this.#consecutive} tool calls in a row; the run stopped.`
+				: this.#total >= MAX_TOTAL_REFUSALS
+					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
+					: undefined;
+		if (exhausted) this.#host.stop(exhausted);
 	}
 
 	async #judge(
@@ -542,8 +550,11 @@ export class ToolGuard {
 			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
 			const processDir = call.directory ?? cwd;
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
-			// form shows the user anything, so only its answers are consents.
-			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
+			// form shows the user anything, so only its answers are consents. They are read from the session's history,
+			// which compaction does not drop, and from the context, which may hold an answer not yet recorded there.
+			const consents = this.#host.isBuiltInTool("ask")
+				? guardConsents(requestMessages === messages ? messages : withLiveResults(requestMessages, messages))
+				: [];
 			const requests = guardRequests(requestMessages);
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
