@@ -127,7 +127,8 @@ describe("ModelRegistry", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		restoreEnv = clearEnv(["OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"]);
+		// A shell's `PI_CONFIG_FILES` overlay would outrank the settings these tests write.
+		restoreEnv = clearEnv(["OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH", "PI_CONFIG_FILES"]);
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
