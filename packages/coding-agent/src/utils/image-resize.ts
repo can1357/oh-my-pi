@@ -79,6 +79,18 @@ function readUint32BE(buffer: Uint8Array, offset: number): number {
 	return ((buffer[offset] << 24) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 8) | buffer[offset + 3]) >>> 0;
 }
 
+function readUint32LE(buffer: Uint8Array, offset: number): number {
+	return (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+}
+
+function matchesAscii(bytes: Uint8Array, offset: number, text: string): boolean {
+	if (offset + text.length > bytes.length) return false;
+	for (let i = 0; i < text.length; i++) {
+		if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+	}
+	return true;
+}
+
 function readPngHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | undefined {
 	if (buffer.length < 24) return undefined;
 	if (
@@ -124,6 +136,11 @@ export interface RgbaPixels {
 	height: number;
 	pixels: Uint8Array;
 }
+
+export type ImageContentInspection =
+	| { width: number; height: number; kind: "transparent" }
+	| { width: number; height: number; kind: "solid"; color: string }
+	| undefined;
 
 /**
  * `image`'s pixels as RGBA (opaque when it decodes to RGB). `Bun.Image` has no raw output,
@@ -172,6 +189,88 @@ export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined
 		}
 	}
 	return { width, height, pixels };
+}
+
+/** GIF, WebP (`ANIM` chunk or `VP8X` animation bit), or APNG (`acTL` before `IDAT`). */
+function mayBeAnimated(bytes: Uint8Array): boolean {
+	if (matchesAscii(bytes, 0, "GIF87a") || matchesAscii(bytes, 0, "GIF89a")) return true;
+	if (
+		bytes.length >= 8 &&
+		bytes[0] === 0x89 &&
+		bytes[1] === 0x50 &&
+		bytes[2] === 0x4e &&
+		bytes[3] === 0x47 &&
+		bytes[4] === 0x0d &&
+		bytes[5] === 0x0a &&
+		bytes[6] === 0x1a &&
+		bytes[7] === 0x0a
+	) {
+		let off = 8;
+		while (off + 12 <= bytes.length) {
+			const len = readUint32BE(bytes, off);
+			if (len > bytes.length - off - 12) return false;
+			if (matchesAscii(bytes, off + 4, "acTL")) return true;
+			if (matchesAscii(bytes, off + 4, "IDAT") || matchesAscii(bytes, off + 4, "IEND")) return false;
+			off += 12 + len;
+		}
+		return false;
+	}
+	if (matchesAscii(bytes, 0, "RIFF") && matchesAscii(bytes, 8, "WEBP")) {
+		let off = 12;
+		while (off + 8 <= bytes.length) {
+			const size = readUint32LE(bytes, off + 4);
+			const remaining = bytes.length - off - 8;
+			if (size > remaining) return false;
+			if (matchesAscii(bytes, off, "ANIM")) return true;
+			if (matchesAscii(bytes, off, "VP8X") && size >= 1 && (bytes[off + 8]! & 0x02) !== 0) return true;
+			const padded = size + (size & 1);
+			if (padded > remaining) return false;
+			off += 8 + padded;
+		}
+		return false;
+	}
+	return false;
+}
+
+/**
+ * Reject empty images only after checking every pixel; sparse content must survive.
+ * Accept the full-resolution RGBA allocation: downsampling can erase the only visible pixel.
+ */
+export async function inspectImageContent(bytes: Uint8Array): Promise<ImageContentInspection> {
+	// Decoding yields the first frame only; a later frame of an animation may hold the content.
+	if (mayBeAnimated(bytes)) return undefined;
+	try {
+		const decoded = await readRgba(new Bun.Image(bytes));
+		if (!decoded) return undefined;
+		const { width, height, pixels } = decoded;
+		let firstR = -1;
+		let firstG = -1;
+		let firstB = -1;
+		let firstA = -1;
+		let fullyTransparent = true;
+		let sameColor = true;
+		for (let pixel = 0; pixel < width * height; pixel++) {
+			const offset = pixel * 4;
+			const r = pixels[offset]!;
+			const g = pixels[offset + 1]!;
+			const b = pixels[offset + 2]!;
+			const a = pixels[offset + 3]!;
+			if (a !== 0) fullyTransparent = false;
+			if (firstA < 0) {
+				firstR = r;
+				firstG = g;
+				firstB = b;
+				firstA = a;
+			} else if (r !== firstR || g !== firstG || b !== firstB || a !== firstA) sameColor = false;
+			if (!fullyTransparent && !sameColor) return undefined;
+		}
+		if (fullyTransparent) return { width, height, kind: "transparent" };
+		if (!sameColor) return undefined;
+		const hex = [firstR, firstG, firstB].map(channel => channel.toString(16).padStart(2, "0")).join("");
+		return { width, height, kind: "solid", color: `#${hex}` };
+	} catch {
+		return undefined;
+	}
 }
 
 /**

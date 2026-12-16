@@ -77,7 +77,7 @@ import { htmlToPaste } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-input";
 import { loadImageInput } from "../../utils/image-loading";
-import { resizeImage } from "../../utils/image-resize";
+import { inspectImageContent, resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
@@ -3204,6 +3204,18 @@ export class InputController {
 	} | null> {
 		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, progress);
 		if (!normalized) return null;
+		// Only inspect clipboard bitmaps; explicit file pastes may legitimately be solid swatches or masks.
+		if (!sourcePath) {
+			const inspection = await inspectImageContent(Buffer.from(image.data, "base64"));
+			if (inspection) {
+				const description =
+					inspection.kind === "transparent" ? "fully transparent" : `solid color ${inspection.color}`;
+				this.ctx.showStatus(
+					`Pasted image is empty (${inspection.width}×${inspection.height}, ${description}) — not attached. Copy the screenshot again.`,
+				);
+				return null;
+			}
+		}
 		const path = sourcePath ?? (await this.#persistPastedImage(image));
 		progress?.(0.85);
 		return {
