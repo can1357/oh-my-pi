@@ -5,10 +5,13 @@
 ### Added
 
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
+- Updating the managed `agy` binary deletes downloaded releases older than the previous one
 - Added `ImageGenerationRequest.reasoning`, a thinking effort for image models with a reasoning ladder: Gemini image models send it as `generationConfig.thinkingConfig.thinkingLevel`, and an effort outside the model's ladder is omitted ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
+- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
 - Fixed Gemini image generation leaving thinking tokens out of its usage: Google bills them as output, so they now count toward output and total tokens and are reported as reasoning tokens, as for chat ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
