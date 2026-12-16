@@ -253,7 +253,11 @@ describe("focused view of a worker-homed agent session", () => {
 		await running;
 		await waitFor(() => !remote.isStreaming);
 		const updates = view.events.flatMap(event => (event.type === "message_update" ? [textOf(event.message)] : []));
-		expect(updates.indexOf("Hel")).toBeLessThan(updates.indexOf("Hello"));
+		expect(updates.filter((text, index) => text !== updates[index - 1] && text.startsWith("Hel"))).toEqual([
+			"Hel",
+			"Hell",
+			"Hello",
+		]);
 		const types = view.events.map(event => event.type);
 		expect(types.indexOf("message_start")).toBeLessThan(types.indexOf("message_update"));
 		expect(types.lastIndexOf("message_end")).toBeLessThan(types.lastIndexOf("agent_end"));

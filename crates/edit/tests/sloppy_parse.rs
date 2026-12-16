@@ -142,10 +142,10 @@ async fn repeated_paths_coalesce_without_reordering_their_operations() {
 
 #[test]
 fn extracts_disjoint_regions_with_explicit_boundaries_and_utf16_offsets() {
-	let first = "@@:open a.ts\n@@:find\none();\n@@:rep\ntwo();\n\\@@:end";
+	let first = "@@:open a.ts\n@@:find\none();\n@@:rep\ntwo();\n\\*** End Patch";
 	let second = "@@:open b.ts\n@@:find\nred();\n@@:repn\nblue();";
 	let prefix = "Before 🦀.\n";
-	let text = format!("{prefix}{first}\n@@:end\nBetween.\n{second}\n*** End Patch");
+	let text = format!("{prefix}{first}\n*** End Patch\nBetween.\n{second}\n*** End Patch");
 	let regions = extract_inline_sloppy_regions(&text);
 	assert_eq!(regions.len(), 2);
 	assert_eq!(regions[0].start, prefix.encode_utf16().count());
@@ -161,7 +161,7 @@ fn extracts_disjoint_regions_with_explicit_boundaries_and_utf16_offsets() {
 	);
 	let utf16: Vec<_> = text.encode_utf16().collect();
 	let between = String::from_utf16(&utf16[regions[0].end..regions[1].start]).unwrap();
-	assert_eq!(between, "@@:end\nBetween.\n");
+	assert_eq!(between, "*** End Patch\nBetween.\n");
 }
 
 #[test]
