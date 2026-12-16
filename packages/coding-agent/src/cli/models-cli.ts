@@ -57,6 +57,24 @@ function writeLine(line = ""): void {
 	process.stdout.write(`${line}\n`);
 }
 
+function modelsConfigWarning(error: ConfigError, recovered: boolean): string {
+	const fileLine = error.filePath && error.line ? ` at ${error.filePath}:${error.line}` : "";
+	const status =
+		error.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
+			? " — the entries named below were skipped"
+			: recovered
+				? " — keeping last-good custom providers"
+				: " — custom providers disabled";
+	return `Warning: models.yml validation failed${fileLine}${status}`;
+}
+
+function writeModelsConfigError(error: ConfigError, recovered: boolean): void {
+	writeLine(chalk.yellow(modelsConfigWarning(error, recovered)));
+	for (const line of error.message.split("\n")) {
+		writeLine(`  ${line}`);
+	}
+	writeLine();
+}
 function formatLimit(n: number | null): string {
 	return n === null ? "-" : formatNumber(n);
 }
@@ -144,6 +162,7 @@ export interface ModelsListingSource {
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
 	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
 	getError(): ConfigError | undefined;
+	isUsingLastGoodConfig(): boolean;
 }
 
 /** Render `omp models ls`/`find` as one box table per provider, for chat models by default or the requested kind. */
@@ -170,20 +189,18 @@ export function renderProviderModels(
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
-	const configWarning =
-		configError?.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
-			? "Warning: models.yml validation failed — the entries named below were skipped"
-			: "Warning: models.yml validation failed — custom providers disabled";
 
 	if (json) {
-		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
+		if (configError) {
+			process.stderr.write(
+				`${modelsConfigWarning(configError, source.isUsingLastGoodConfig())}\n${configError.message}\n`,
+			);
+		}
 		writeLine(JSON.stringify({ models: sorted.map(toModelJson) }));
 		return;
 	}
 	if (configError) {
-		writeLine(chalk.yellow(configWarning));
-		for (const line of configError.message.split("\n")) writeLine(`  ${line}`);
-		writeLine();
+		writeModelsConfigError(configError, source.isUsingLastGoodConfig());
 	}
 	if (available.length === 0) {
 		writeLine("No models available. Set API keys in environment variables.");
