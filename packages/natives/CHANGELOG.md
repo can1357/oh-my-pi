@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `diff` builtin accepts options between its two file operands, such as `diff -u --label a one.txt --label b -` ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

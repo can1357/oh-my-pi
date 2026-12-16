@@ -803,6 +803,26 @@ describe("SessionManager atomic entry batches", () => {
 		expect(await storage.readText(sessionFile)).not.toContain(custom("possibly-durable-terminal"));
 		await manager.close();
 	});
+
+	it("names the first failure in every later failed repair instead of nesting the previous report", async () => {
+		const { storage, manager } = await batchManager("root");
+		storage.behaviors.push(
+			{ commit: true, error: new Error("batch committed but acknowledgement failed") },
+			{ commit: false, error: new Error("authoritative repair failed before commit") },
+			{ commit: false, error: new Error("second repair failed") },
+			{ commit: false, error: new Error("third repair failed") },
+		);
+		const first = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("possibly-durable-terminal"))
+			.catch(error => error);
+		expect(first).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		for (const repair of ["second", "third"]) {
+			const failure = await manager.recoverPersistenceFromCurrentState().catch(error => error);
+			expect(failure, repair).toBeInstanceOf(SessionPersistenceIndeterminateError);
+			expect(failure.message, repair).toBe(first.message);
+		}
+		await expect(manager.close()).rejects.toMatchObject({ message: first.message });
+	});
 });
 
 /** Second writeFull commits then throws; readback of that failure waits until the third (newer) write lands. */
