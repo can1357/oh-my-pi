@@ -26,6 +26,7 @@ import {
 	shakeRegionKey,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
@@ -103,28 +104,21 @@ function collapseWhitespace(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function extractEntryPlainText(entry: SessionEntry): string {
-	if (entry.type === "message") {
-		if (!("content" in entry.message)) return "";
-		const content = entry.message.content;
-		if (typeof content === "string") return content;
-		if (!Array.isArray(content)) return "";
-		const parts: string[] = [];
-		for (const block of content) {
-			if (block.type === "text" && block.text) parts.push(block.text);
-		}
-		return parts.join("\n");
+function conversationMessage(entry: SessionEntry): UserMessage | AssistantMessage | undefined {
+	if (entry.type !== "message") return;
+	const { message } = entry;
+	if (message.role === "user" || message.role === "assistant") return message;
+}
+
+function extractPlainText(message: UserMessage | AssistantMessage): string {
+	const { content } = message;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (block.type === "text" && block.text) parts.push(block.text);
 	}
-	if (entry.type === "custom_message") {
-		if (typeof entry.content === "string") return entry.content;
-		return entry.content
-			.filter(
-				(block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string",
-			)
-			.map(block => block.text)
-			.join("\n");
-	}
-	return "";
+	return parts.join("\n");
 }
 
 /**
@@ -145,14 +139,14 @@ export function extractSpotlightSessionContext(
 	let latestAssistant = "";
 
 	for (let i = Math.max(0, boundaryIndex); i < entries.length; i++) {
-		const entry = entries[i];
-		if (entry.type !== "message") continue;
-		const text = extractEntryPlainText(entry).trim();
+		const message = conversationMessage(entries[i]);
+		if (!message) continue;
+		const text = extractPlainText(message).trim();
 		if (!text) continue;
-		if (entry.message.role === "user") {
+		if (message.role === "user") {
 			if (!firstUser) firstUser = text;
 			latestUser = text;
-		} else if (entry.message.role === "assistant") {
+		} else {
 			latestAssistant = text;
 		}
 	}
@@ -237,28 +231,51 @@ export function buildTurnBrief(
 	turnRegions: readonly ShakeRegion[],
 	maxChars: number,
 ): string {
-	const header = `[Turn #${turnIndex}]`;
-	const budget = Math.max(120, maxChars - header.length - 1);
+	return buildTurnBriefs(entries, boundaryIndex, [turnIndex], () => turnRegions, maxChars)[0];
+}
 
+function buildTurnBriefs(
+	entries: readonly SessionEntry[],
+	boundaryIndex: number,
+	turnIds: readonly number[],
+	regionsForTurn: (turn: number) => readonly ShakeRegion[],
+	maxChars: number,
+): string[] {
+	const briefs: string[] = [];
+	let currentTurn = 0;
 	let userText = "";
 	const assistantParts: string[] = [];
+
+	function finishTurn() {
+		const id = turnIds[briefs.length];
+		briefs.push(formatTurnBrief(id, userText, assistantParts, regionsForTurn(id), maxChars));
+		userText = "";
+		assistantParts.length = 0;
+	}
+
+	// Shake numbers every user record, even blank prompts and those before the keep boundary.
+	for (let i = 0; i < entries.length; i++) {
+		const message = conversationMessage(entries[i]);
+		if (!message) continue;
+		if (message.role === "user") {
+			if (currentTurn === turnIds[briefs.length]) finishTurn();
+			if (briefs.length === turnIds.length) break;
+			currentTurn++;
+		}
+		if (i < boundaryIndex || currentTurn !== turnIds[briefs.length]) continue;
+		const text = collapseWhitespace(extractPlainText(message));
+		if (!text) continue;
+		if (message.role === "user") userText = text;
+		else assistantParts.push(text);
+	}
+	while (briefs.length < turnIds.length) finishTurn();
+	return briefs;
+}
+
+function appendTurnSignals(parts: string[], turnRegions: readonly ShakeRegion[], toolsBudget: number) {
 	const toolTargets: string[] = [];
 	const seenTargets = new Set<string>();
 	const errorSignals: string[] = [];
-
-	let curTurn = 0;
-	for (let i = 0; i < entries.length; i++) {
-		const entry = entries[i];
-		if (entry.type === "message" && entry.message.role === "user") curTurn++;
-		if (i < boundaryIndex || curTurn !== turnIndex) continue;
-		if (entry.type !== "message") continue;
-		const text = collapseWhitespace(extractEntryPlainText(entry));
-		if (entry.message.role === "user" && text) {
-			userText = userText ? `${userText} ${text}` : text;
-		} else if (entry.message.role === "assistant" && text) {
-			assistantParts.push(text);
-		}
-	}
 
 	for (const region of turnRegions) {
 		if (region.kind === "toolResult" || region.kind === "toolExchange") {
@@ -268,12 +285,32 @@ export function buildTurnBrief(
 				toolTargets.push(tag);
 			}
 			if (region.isError && errorSignals.length < 3) {
-				const firstLine = collapseWhitespace(region.originalText.split("\n")[0] ?? "");
+				const text = region.originalText;
+				const newline = text.indexOf("\n");
+				const firstLine = collapseWhitespace(newline < 0 ? text : text.slice(0, newline));
 				if (firstLine) errorSignals.push(firstLine.slice(0, 140));
 			}
 		}
 	}
 
+	if (toolTargets.length > 0) {
+		const toolsStr = toolTargets.slice(0, 18).join(", ");
+		parts.push(`Tools: ${toolsStr.length <= toolsBudget ? toolsStr : `${toolsStr.slice(0, toolsBudget - 1)}…`}`);
+	}
+	if (errorSignals.length > 0) {
+		parts.push(`Errors: ${errorSignals.join("; ").slice(0, 220)}`);
+	}
+}
+
+function formatTurnBrief(
+	turnIndex: number,
+	userText: string,
+	assistantParts: readonly string[],
+	turnRegions: readonly ShakeRegion[],
+	maxChars: number,
+): string {
+	const header = `[Turn #${turnIndex}]`;
+	const budget = Math.max(120, maxChars - header.length - 1);
 	const userBudget = Math.floor(budget * 0.25);
 	const asstBudget = Math.floor(budget * 0.45);
 	const toolsBudget = Math.max(60, budget - userBudget - asstBudget);
@@ -290,13 +327,7 @@ export function buildTurnBrief(
 				: `${joined.slice(0, Math.floor(asstBudget * 0.55))} … ${joined.slice(-Math.floor(asstBudget * 0.4))}`;
 		parts.push(`Assistant: ${clip}`);
 	}
-	if (toolTargets.length > 0) {
-		const toolsStr = toolTargets.slice(0, 18).join(", ");
-		parts.push(`Tools: ${toolsStr.length <= toolsBudget ? toolsStr : `${toolsStr.slice(0, toolsBudget - 1)}…`}`);
-	}
-	if (errorSignals.length > 0) {
-		parts.push(`Errors: ${errorSignals.join("; ").slice(0, 220)}`);
-	}
+	appendTurnSignals(parts, turnRegions, toolsBudget);
 	const full = `${header} ${parts.join(" | ")}`;
 	return (full.length <= maxChars ? full : `${full.slice(0, maxChars - 1)}…`).toWellFormed();
 }
@@ -375,8 +406,12 @@ export async function rankShakeRegionsWithSpotlight(
 			MIN_BRIEF_CHARS,
 			Math.min(MAX_TURN_BRIEF_CHARS, Math.floor(SINGLE_REQUEST_ITEMS_CHAR_BUDGET / Math.max(1, turnIds.length))),
 		);
-		briefs = turnIds.map(turnId =>
-			buildTurnBrief(turnId, entries, options.boundaryIndex ?? 0, regionsByTurn.get(turnId) ?? [], perTurnChars),
+		briefs = buildTurnBriefs(
+			entries,
+			options.boundaryIndex ?? 0,
+			turnIds,
+			turnId => regionsByTurn.get(turnId) ?? [],
+			perTurnChars,
 		);
 	} else {
 		const perItemChars = Math.max(
