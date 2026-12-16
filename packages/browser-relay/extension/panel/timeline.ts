@@ -12,6 +12,9 @@ import {
 	type TextContent,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-wire";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../../coding-agent/src/session/compaction/labels";
+import { portableCompactionSymbols } from "../../../coding-agent/src/session/compaction/portable-symbols";
+import { compactionEntryLabel, compactionMarkerLabel } from "../../../coding-agent/src/session/compaction/transcript-label";
 import { describeStep, type StepDescription } from "./describe";
 import type { PanelSnapshot } from "./session";
 import { parsePrompt, type TabRef } from "./tab-context";
@@ -189,7 +192,22 @@ class Builder {
 				}
 				break;
 			}
+			case "custom": {
+				const label = compactionEntryLabel(entry, portableCompactionSymbols);
+				if (label) this.push({ kind: "divider", key: entry.id, label, detail: undefined });
+				break;
+			}
 			case "custom_message": {
+				if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+					if (entry.display)
+						this.push({
+							kind: "divider",
+							key: entry.id,
+							label: compactionMarkerLabel(entry.details, portableCompactionSymbols),
+							detail: undefined,
+						});
+					break;
+				}
 				const { text, images } = splitContent(entry.content);
 				if (entry.customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 					const parsed = parsePrompt(text);
@@ -197,18 +215,22 @@ class Builder {
 						isRecord(entry.details) && typeof entry.details.from === "string" ? entry.details.from : null;
 					this.push({ kind: "user", key: entry.id, text: parsed.text, tabs: parsed.tabs, images, from });
 				} else if (entry.display) {
-					this.push({ kind: "custom", key: entry.id, customType: entry.customType, text });
+					const label = compactionEntryLabel(entry, portableCompactionSymbols) ?? entry.customType;
+					this.push({ kind: "custom", key: entry.id, customType: label, text });
 				}
 				break;
 			}
-			case "compaction":
+			case "compaction": {
+				const after = entry.tokensAfter === undefined ? "" : ` → ${formatTokens(entry.tokensAfter)}`;
+				const warning = entry.warning ? ` · ${entry.warning}` : "";
 				this.push({
 					kind: "divider",
 					key: entry.id,
-					label: `context compacted · ${formatTokens(entry.tokensBefore)} tokens`,
+					label: `${compactionEntryLabel(entry, portableCompactionSymbols)} · ${formatTokens(entry.tokensBefore)}${after} tokens${warning}`,
 					detail: entry.shortSummary ?? entry.summary,
 				});
 				break;
+			}
 			case "branch_summary":
 				this.push({ kind: "divider", key: entry.id, label: "branch summary", detail: entry.summary });
 				break;

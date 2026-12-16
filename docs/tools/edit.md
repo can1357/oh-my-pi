@@ -1,6 +1,6 @@
 # edit
 
-> Applies source edits. The default `hashline` mode consumes one line-anchored patch string and edits existing files directly.
+> Applies source edits. The default [sloppy mode](#sloppy-mode-default) uses `@@:open path` and raw `@@:find` / `@@:rep` pairs.
 
 ## Source
 
@@ -21,7 +21,7 @@
 1. model-specific configured variant;
 2. `PI_EDIT_VARIANT`;
 3. `edit.mode`;
-4. default `hashline`.
+4. default `sloppy`.
 
 Supported modes are `hashline`, `apply_patch`, `patch`, `replace`, and `sloppy`. `edit.mode: none` (or `PI_EDIT_VARIANT=none`) instead unregisters `edit`, wins over `edit.modelVariants`, turns off hashline anchors, and keeps `bash` registered regardless of `bash.enabled`; explicit tool lists still get `bash` only when they name it. `edit.modelVariants` uses the longest case-insensitive substring match against the active model string; equal-length matches keep config order. `PI_EDIT_VARIANT` pins the mode exactly; for settings-derived `hashline`, `PI_STRICT_EDIT_MODE` disables the model-family fallback to `replace` (Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash).
 
@@ -46,7 +46,7 @@ The schema is `{ input: string }`. Providers with custom-tool grammars receive t
 
 Files are independent. An unfinished, declined, timed-out, or rejected section leaves its file unchanged and reports `[path] not applied: <reason>` alongside any successful diffs. The caller's edit format and `edit.magic.model` setting are unchanged.
 
-## Input
+## Hashline input
 
 | Field   | Type     | Required | Description                                                                                                                                                                                                      |
 | ------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -148,13 +148,29 @@ MV lib/welcome.py
 | `replace`     | `path`, `old_string`, `new_string`, optional `replace_all`                                        | Replace quoted text in one file.                                                                                          |
 | `patch`       | `path`, `edits: Array<{ op?: "create" \| "delete" \| "update"; rename?: string; diff?: string }>` | Patch entries all target the top-level `path`; separate calls for different files.                                        |
 | `apply_patch` | `input`                                                                                           | Combined `*** Begin Patch` payload with `*** Add File`, `*** Update File`, `*** Move to`, and `*** Delete File` sections. |
-| `sloppy`      | `input`                                                                                           | `*** Edit File: path`, then `*** Find` plus `*** Replace`, `*** Insert Before`/`After`, `*** Cut`, or `*** Paste Before`/`After`. |
+| `sloppy`      | `input`                                                                                           | `@@:open path`, then `@@:find` and one of `@@:rep`, `@@:repn`, `@@:before`, or `@@:after`. |
 
-`sloppy` uses existing-text anchors, not snapshot tags. Find must identify one match unless it is `*** Find all` (or the file header ends in ` all`), which changes every match; for a bare identifier that means whole words. Bodies are raw text, without diff prefixes or closing markers. `…` in Find captures omitted text; Replace re-emits those captures in order. A Find of a first line, a `…` line, and a last line addresses a block, closing at the line that ends that block rather than a nested or continued one. Insert keeps the anchor and treats `…` literally. `*** Cut` takes the matched lines and the next `*** Paste Before`/`*** Paste After` puts them beside its own match; neither has a body, and a paste that fails leaves the block in place. A Find with no action is rejected, except a last Find that an end marker such as `*** End Patch` closes directly while its file has other operations: that one is ignored with a warning and the rest applies. Every pair addresses the original file; matching/validation failures occur before writes.
+### Sloppy mode (default)
 
-For a whole multiline construct, put the action and the opening-line prefix on one line: `*** Replace Block: opener`, `*** Delete Block: opener`, `*** Cut Block: opener`, or `*** Paste Before Block: opener` / `*** Paste After Block: opener`. The header only locates the old block. Replace takes the complete final code, including the opening line if it stays; the other block actions take no body. An unresolved syntax block, shared closing line, or ambiguous opener is rejected. Use a text Find with distinctive context instead. `Delete Block` also accepts two adjacent byte-identical copies: it keeps the first and removes the separator and second copy.
+`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
 
-A sloppy tool call can recover `*** Update File: path` followed by `*** Find`. It also accepts update-only patches with bare `@@` hunks and a final `*** End Patch`. Each hunk's old/context lines must match exactly once. Recovery does not guess a missing target or accept file creation, deletion, or moves.
+```text
+@@:open jobs.ts
+@@:find
+function start() {
+  retries = 1;
+@@:rep
+function start() {
+  retries = 3;
+@@:find
+retrunValue
+@@:repn
+returnValue
+```
+
+`@@:before` and `@@:after` insert lines beside a unique anchor. All operations in a file match against its original contents: keep them disjoint or use separate calls. Repeat `@@:open` to edit another file; JSON-quote a path when its leading or trailing whitespace is significant. Headers are lowercase and start at column zero. To include a literal header row in an anchor or action, add one leading backslash (`\@@:open jobs.ts`); add one more if that literal already begins with backslashes. Other backslashes are unchanged.
+
+Sloppy mode also recovers update-only patches with `*** Update File: path` and bare `@@` hunks. Each hunk's old/context lines must match exactly once. Recovery does not guess a missing target or accept file creation, deletion, or moves.
 
 The mode prompts in `crates/edit/prompts/` define the full syntax.
 

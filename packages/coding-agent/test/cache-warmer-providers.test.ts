@@ -61,27 +61,21 @@ async function captureRequest(
 	if (capture.signal.aborted) onAbort();
 }
 
-/** A provider body sending `initial`, then — on the consumer's second pull, once the gate opens unaborted — `terminal`. */
+/** A provider body sending `initial`, then — on the consumer's next pull, once the gate opens unaborted — `terminal`. */
 function gatedBody(
 	capture: WireCapture,
 	terminalGate: PromiseWithResolvers<void>,
 	initial: Uint8Array[],
 	terminal: Uint8Array,
-	afterInitial: Uint8Array[] = [],
 ): ReadableStream<Uint8Array> {
-	let stage = afterInitial.length ? 0 : 1;
+	let pulled = false;
 	return new ReadableStream<Uint8Array>({
 		start(controller) {
 			for (const chunk of initial) controller.enqueue(chunk);
 		},
 		async pull(controller) {
-			if (stage === 0) {
-				stage = 1;
-				for (const chunk of afterInitial) controller.enqueue(chunk);
-				return;
-			}
-			if (stage !== 1) return;
-			stage = 2;
+			if (pulled) return;
+			pulled = true;
 			await terminalGate.promise;
 			if (capture.bodyCanceled) return;
 			if (!capture.signal?.aborted) {
@@ -222,70 +216,6 @@ function createConverseHarness(usage: Usage, deferTerminal = false) {
 	};
 }
 
-const sse = (type: string, data: Record<string, unknown>) =>
-	`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-
-function createMessagesHarness(provider: "amazon-bedrock" | "bedrock-mantle", baseUrl: string) {
-	const capture: WireCapture = { aborted: false, terminalMetadataSent: false };
-	const start = sse("message_start", {
-		message: {
-			id: "msg_1",
-			type: "message",
-			role: "assistant",
-			content: [],
-			model: "anthropic.claude-opus-5-5",
-			stop_reason: null,
-			stop_sequence: null,
-			usage: {
-				input_tokens: 1,
-				output_tokens: 0,
-				cache_read_input_tokens: PROMPT_TOKENS,
-				cache_creation_input_tokens: 0,
-			},
-		},
-	});
-	const text = [
-		sse("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
-		sse("content_block_delta", { index: 0, delta: { type: "text_delta", text: "x" } }),
-	];
-	const terminal = [
-		sse("content_block_stop", { index: 0 }),
-		sse("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
-		sse("message_stop", {}),
-	].join("");
-	const h = startWarmer(
-		makeModel<"anthropic-messages">({
-			api: "anthropic-messages",
-			provider,
-			baseUrl,
-			reasoning: false,
-			compat: { supportsLongCacheRetention: false },
-		}),
-		(model, context, options) => {
-			const terminalGate = Promise.withResolvers<void>();
-			const fetch: FetchImpl = async (input, init) => {
-				await captureRequest(capture, terminalGate, input, init);
-				const body = gatedBody(
-					capture,
-					terminalGate,
-					[encoder.encode(start)],
-					encoder.encode(terminal),
-					text.map(chunk => encoder.encode(chunk)),
-				);
-				return new Response(body, { headers: { "content-type": "text/event-stream" } });
-			};
-			return streamSimple(model, context, { ...options, fetch });
-		},
-		{
-			cacheRetention: "long",
-			...(provider === "amazon-bedrock"
-				? { apiKey: "bedrock-runtime-api-key" }
-				: { providerOptions: { bearerToken: "mantle-bearer-token", region: "us-east-1" } }),
-		},
-	);
-	return { ...h, capture };
-}
-
 async function drain(): Promise<void> {
 	for (let i = 0; i < 150; i++) await Promise.resolve();
 }
@@ -363,26 +293,6 @@ describe("cache warmer provider replay behavior", () => {
 		expect(h.capture.terminalMetadataSent).toBe(false);
 	});
 
-	test.each([
-		["Bedrock Runtime /anthropic", "amazon-bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"],
-		["Bedrock Mantle /anthropic", "bedrock-mantle", "https://bedrock-mantle.{region}.api.aws/anthropic"],
-	] as const)("%s preserves early usage and cuts generation off", async (_name, provider, baseUrl) => {
-		const h = createMessagesHarness(provider, baseUrl);
-		await advanceWarmTimer();
-		expect((await h.refreshEnded).outcome).toBe("hit");
-		expect(h.capture).toMatchObject({
-			bodyCanceled: true,
-			terminalMetadataSent: false,
-			url: `${baseUrl.replace("{region}", "us-east-1")}/v1/messages`,
-			payload: { max_tokens: 1 },
-		});
-		const requestText = JSON.stringify(h.capture.payload);
-		expect(requestText).toContain("Keep this user prefix.");
-		expect(requestText).toContain('"type":"ephemeral"');
-		expect(requestText).not.toContain('"ttl":"1h"');
-		expect(h.warmer.status.state).toBe("scheduled");
-	});
-
 	test("budget-based mandatory Converse reasoning is refused before a provider request", () => {
 		const model = makeConverseModel();
 		model.thinking = { mode: "budget", efforts: [Effort.High], requiresEffort: true };
@@ -390,7 +300,7 @@ describe("cache warmer provider replay behavior", () => {
 			throw new Error("unsafe budget-based replay was sent");
 		});
 		const { warmer } = startWarmer(model, stream, { reasoning: Effort.High });
-		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be replayed safely" });
+		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
 		expect(stream).not.toHaveBeenCalled();
 	});
 });

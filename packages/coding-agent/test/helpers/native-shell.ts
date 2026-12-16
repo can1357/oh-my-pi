@@ -21,6 +21,7 @@ export interface NativeSurface {
 	readonly mode: string | undefined;
 	readonly role: string | undefined;
 	readonly focus: string | null;
+	readonly reveals: readonly (readonly [string, string])[];
 	readonly main: readonly NativeNode[];
 	readonly dock: readonly NativeNode[];
 	readonly layer: readonly NativeNode[];
@@ -106,6 +107,7 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 			mode: open?.mode,
 			role: open?.role,
 			focus: doc.focus,
+			reveals: doc.reveals,
 			main: region("main"),
 			dock: region("dock"),
 			layer: region("layer"),

@@ -84,6 +84,7 @@ export class RemoteAgentRegistry
 		reserveLaunch: "callSync",
 		releaseLaunch: "callSync",
 		setHistory: "callSync",
+		adoptProjectPaths: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
