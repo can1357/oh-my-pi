@@ -236,6 +236,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("setWorkPoolYieldItems", this, items);
 	}
 
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return mainBridge().remote.call("reloadContext", this, keepCache);
+	}
+
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		return mainBridge().remote.call("dispose", this, options);
 	}

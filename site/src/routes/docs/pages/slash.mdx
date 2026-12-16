@@ -63,6 +63,8 @@ See [Session tree](/docs/session-tree).
 | `/shake [elide\|images\|thinking]` | Drop heavy content without summarizing: tool results and large blocks (default), images, or thinking blocks. |
 | `/clear` | Clear the conversation context and keep the session. |
 | `/fresh` | Reset the connection state with the provider. The transcript does not change. |
+| `/reload` | Reload everything that reaches the model and apply it now: prompt files (`SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`), context files, rules, skills, task agents, custom commands, plugins, and MCP server connections, plus held tool and setting changes. The next request rebuilds the cached prompt once. Reports when the model's context is already current. Extension hooks and tools still need a restart. Also works in a subagent's view, where it refreshes that subagent. |
+| `/reload tree` | Run `/reload`, then reload every live (not parked) subagent below the current session, including subagents of subagents. Parked subagents load the current files when they resume. |
 | `/extended-context [on\|off\|status]` | Turn larger context windows on or off. |
 | `/memory view` | Show the memory text currently added to the session. `/memory` alone does the same. |
 | `/memory stats`, `/memory diagnose` | Show memory statistics or run diagnostics. |
@@ -243,7 +245,7 @@ See [Sessions](/docs/sessions) and [Collab & streaming](/docs/collab).
 | `/marketplace install [--force] [name@marketplace]` | Install a plugin. |
 | `/marketplace installed` | List installed marketplace plugins. |
 | `/marketplace uninstall\|upgrade [name@marketplace]` | Remove or upgrade a plugin. |
-| `/reload-plugins` | Reload plugin skills, commands, agents, and MCP servers. Extension hooks and tools need a restart. |
+| `/reload keep` | Reload plugin skills, commands, agents, MCP servers, and prompt files without breaking the prompt cache. The model sees the changes at its next prompt refresh; `/reload` applies them now. Extension hooks and tools need a restart. |
 | `/stats [--port <port>] [--host <host>]` | Open the local usage dashboard. |
 | `/trace` | Open this session's trace in the usage dashboard. |
 | `/changelog` | Show recent changes. `/changelog full` shows everything; `/changelog last [N]` shows the last N releases. |
