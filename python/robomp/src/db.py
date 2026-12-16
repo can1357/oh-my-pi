@@ -57,8 +57,15 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_state_received
   ON events(state, received_at);
 
+CREATE INDEX IF NOT EXISTS events_received
+  ON events(received_at);
+
 CREATE INDEX IF NOT EXISTS events_issue_state
   ON events(issue_key, state);
+
+CREATE INDEX IF NOT EXISTS events_processed_issue_received
+  ON events(issue_key, received_at)
+  WHERE issue_key IS NOT NULL AND state <> 'skipped';
 
 CREATE TABLE IF NOT EXISTS issues (
   key            TEXT PRIMARY KEY,
@@ -200,17 +207,29 @@ def iso_seconds_ago(seconds: float) -> str:
     return (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+class EventPayloadExpired(ValueError):
+    """A skipped delivery's metadata remains, but there is no payload to replay."""
+
+
 @dataclass(slots=True, frozen=True)
-class EventRow:
+class EventSummary:
+    """Delivery metadata for displays that do not consume webhook payloads."""
+
     delivery_id: str
     event_type: str
     repo: str | None
     issue_key: str | None
-    payload: dict[str, Any]
     received_at: str
     state: EventState
     attempts: int
     last_error: str | None
+
+
+@dataclass(slots=True, frozen=True)
+class EventRow(EventSummary):
+    """A saved delivery with its webhook payload."""
+
+    payload: dict[str, Any]
 
 
 @dataclass(slots=True, frozen=True)
@@ -255,6 +274,19 @@ class StagedReviewComment:
     created_at: str
     start_line: int | None = None
     start_side: str | None = None
+
+
+def _event_summary_from_db_row(row: sqlite3.Row) -> EventSummary:
+    return EventSummary(
+        delivery_id=row["delivery_id"],
+        event_type=row["event_type"],
+        repo=row["repo"],
+        issue_key=row["issue_key"],
+        received_at=row["received_at"],
+        state=row["state"],
+        attempts=row["attempts"],
+        last_error=row["last_error"],
+    )
 
 
 def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
@@ -332,12 +364,16 @@ def issue_key(repo: str, number: int) -> str:
 
 
 class Database:
-    """Thread-safe sqlite wrapper. One connection per thread via locks."""
+    """One SQLite connection serialized across threads, optionally read-only."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        if read_only:
+            self._conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -362,6 +398,12 @@ class Database:
             # Older versions could leave either kind of interruption running.
             # Give those deliveries one immediate resume to preserve upgrades.
             self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
+        if "payload_retained" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN payload_retained INTEGER NOT NULL DEFAULT 1")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS events_skipped_payload_received ON events(received_at) "
+            "WHERE state='skipped' AND payload_retained=1"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -415,6 +457,21 @@ class Database:
                 ),
             )
             return cur.rowcount > 0
+
+    def expire_skipped_payloads(self, *, before: str, limit: int) -> int:
+        """Discard one batch of old skipped payloads without losing dedupe or display metadata."""
+        with self._lock:
+            return self._conn.execute(
+                """
+                UPDATE events SET payload_json='{}', payload_retained=0
+                WHERE rowid IN (
+                    SELECT rowid FROM events
+                    WHERE state='skipped' AND payload_retained=1 AND received_at < ?
+                    ORDER BY received_at LIMIT ?
+                )
+                """,
+                (before, limit),
+            ).rowcount
 
     def claim_next_event(self) -> EventRow | None:
         """Atomically dequeue one unblocked queued event into running state."""
@@ -512,32 +569,19 @@ class Database:
                 )
             return resumed + len(crashed)
 
-    def list_events(self, *, limit: int = 50) -> list[EventRow]:
+    def list_events(self, *, limit: int = 50) -> list[EventSummary]:
+        """List the most recent deliveries without fetching their payloads."""
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                SELECT delivery_id, event_type, repo, issue_key, received_at, state, attempts, last_error
                 FROM events
-                ORDER BY received_at DESC
+                ORDER BY received_at DESC, rowid DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
-        return [
-            EventRow(
-                delivery_id=row["delivery_id"],
-                event_type=row["event_type"],
-                repo=row["repo"],
-                issue_key=row["issue_key"],
-                payload=json.loads(row["payload_json"]),
-                received_at=row["received_at"],
-                state=row["state"],
-                attempts=int(row["attempts"]),
-                last_error=row["last_error"],
-            )
-            for row in rows
-        ]
+        return [_event_summary_from_db_row(row) for row in rows]
 
     def remove_event(self, delivery_id: str) -> None:
         """Hard-delete an event row. Used to clear stale state before a manual re-trigger."""
@@ -609,37 +653,31 @@ class Database:
             return None
         return _event_row_from_db_row(row)
 
-    def latest_events_for_issues(
-        self,
-        keys: Iterable[str],
-        *,
-        include_skipped: bool = False,
-    ) -> dict[str, EventRow]:
-        """Return newest event rows keyed by issue key for a bounded issue set."""
+    def latest_events_for_issues(self, keys: Iterable[str]) -> dict[str, EventSummary]:
+        """Find the newest non-skipped delivery's metadata for each requested issue."""
         unique = tuple({k for k in keys if k})
         if not unique:
             return {}
-        state_filter = "" if include_skipped else "AND state <> 'skipped'"
-        out: dict[str, EventRow] = {}
+        out: dict[str, EventSummary] = {}
         with self._lock:
             for start in range(0, len(unique), 500):
                 batch = unique[start : start + 500]
-                placeholders = ",".join("?" * len(batch))
+                placeholders = ",".join("(?)" for _ in batch)
                 rows = self._conn.execute(
                     f"""
-                    SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                           state, attempts, last_error
-                    FROM events
-                    WHERE issue_key IN ({placeholders})
-                      {state_filter}
-                    ORDER BY issue_key ASC, received_at DESC, rowid DESC
+                    WITH wanted(issue_key) AS (VALUES {placeholders})
+                    SELECT e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at,
+                           e.state, e.attempts, e.last_error
+                    FROM wanted JOIN events AS e ON e.rowid = (
+                        SELECT rowid FROM events
+                        WHERE issue_key = wanted.issue_key AND state <> 'skipped'
+                        ORDER BY received_at DESC, rowid DESC LIMIT 1
+                    )
                     """,
                     batch,
                 ).fetchall()
                 for row in rows:
-                    issue = row["issue_key"]
-                    if issue not in out:
-                        out[issue] = _event_row_from_db_row(row)
+                    out[row["issue_key"]] = _event_summary_from_db_row(row)
         return out
 
     def event_state_counts(self) -> dict[str, int]:
@@ -659,23 +697,24 @@ class Database:
         does not make a failed issue look skipped.
         """
         counts: dict[str, int] = dict.fromkeys(("queued", "running", "done", "failed", "skipped"), 0)
-        seen: set[str] = set()
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT issue_key, state
-                FROM events
-                WHERE issue_key IS NOT NULL
-                  AND state <> 'skipped'
-                ORDER BY issue_key ASC, received_at DESC, rowid DESC
+                WITH processed_issues AS (
+                    SELECT DISTINCT issue_key FROM events
+                    WHERE issue_key IS NOT NULL AND state <> 'skipped'
+                )
+                SELECT e.state, COUNT(*) AS n
+                FROM processed_issues JOIN events AS e ON e.rowid = (
+                    SELECT rowid FROM events
+                    WHERE issue_key = processed_issues.issue_key AND state <> 'skipped'
+                    ORDER BY received_at DESC, rowid DESC LIMIT 1
+                )
+                GROUP BY e.state
                 """
             ).fetchall()
         for row in rows:
-            key = row["issue_key"]
-            if key in seen:
-                continue
-            seen.add(key)
-            counts[row["state"]] += 1
+            counts[row["state"]] = int(row["n"])
         return counts
 
     def list_running_events(self) -> list[dict[str, Any]]:
@@ -777,22 +816,27 @@ class Database:
         restricts which current states may be requeued; callers use this to
         keep public retries from mutating queued/running rows while preserving
         internal recovery of a just-claimed running event.
+        Raises EventPayloadExpired if retention removed the payload.
         """
         with self._lock:
-            if from_states is None:
-                cur = self._conn.execute(
-                    "UPDATE events SET state='queued', available_at=NULL WHERE delivery_id=?",
-                    (delivery_id,),
-                )
-            elif not from_states:
+            if from_states == ():
                 return False
-            else:
+            state_filter = ""
+            if from_states is not None:
                 placeholders = ",".join("?" for _ in from_states)
-                cur = self._conn.execute(
-                    f"UPDATE events SET state='queued', available_at=NULL WHERE delivery_id=? AND state IN ({placeholders})",
-                    (delivery_id, *from_states),
-                )
-            return cur.rowcount > 0
+                state_filter = f"AND state IN ({placeholders})"
+            cur = self._conn.execute(
+                f"UPDATE events SET state='queued', available_at=NULL "
+                f"WHERE delivery_id=? AND payload_retained=1 {state_filter}",
+                (delivery_id, *(from_states or ())),
+            )
+            if cur.rowcount > 0:
+                return True
+            if self._conn.execute(
+                "SELECT 1 FROM events WHERE delivery_id=? AND payload_retained=0", (delivery_id,)
+            ).fetchone():
+                raise EventPayloadExpired(f"delivery {delivery_id}: skipped webhook payload expired")
+            return False
 
     def schedule_retry(self, delivery_id: str, *, delay_seconds: float, error: str | None = None) -> bool:
         """Re-queue a delivery for a future retry with backoff.

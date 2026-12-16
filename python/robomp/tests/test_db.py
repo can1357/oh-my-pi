@@ -200,6 +200,24 @@ def test_latest_issue_events_ignore_skipped_noise(db: Database) -> None:
     assert counts["skipped"] == 0
 
 
+def test_recent_events_lookup_does_not_scan_history(db: Database) -> None:
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute(
+            """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 4000)
+            INSERT INTO events (delivery_id, event_type, payload_json, received_at, state)
+            SELECT printf('d-%04d', i), 'issues', 'null', printf('%04d', i), 'skipped' FROM n
+            """
+        )
+
+    # O(history) work exceeds this VM instruction budget even when all pages are warm.
+    db._conn.set_progress_handler(lambda: 1, 1000)
+    try:
+        assert [row.delivery_id for row in db.list_events(limit=3)] == ["d-4000", "d-3999", "d-3998"]
+    finally:
+        db._conn.set_progress_handler(None, 0)
+
+
 def test_abrupt_recovery_backs_off_and_exhausts_only_the_crash_budget(
     db: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

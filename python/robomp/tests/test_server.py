@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -14,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from robomp.config import Settings, reset_settings_cache
 from robomp.dashboard import tail_jsonl
-from robomp.db import Database, close_database, get_database, issue_key
+from robomp.db import Database, EventSummary, close_database, get_database, iso_seconds_ago, issue_key
 from robomp.github_client import GitHubClient
 from robomp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
 from robomp.queue import WorkerPool
@@ -189,6 +192,49 @@ def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> N
 
     delivery_ids = {e["delivery_id"] for e in body["recent_events"]}
     assert {"d-queued", "d-skipped", "d-running"}.issubset(delivery_ids)
+
+
+def test_overlapping_status_polls_leave_queue_claims_unblocked(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started = asyncio.Event()
+        release = threading.Event()
+        calls = 0
+        list_events = Database.list_events
+
+        def slow_recent_events(self: Database, *, limit: int = 50) -> list[EventSummary]:
+            nonlocal calls
+            with self._lock:
+                calls += 1
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the status read")
+                return list_events(self, limit=limit)
+
+        monkeypatch.setattr(Database, "list_events", slow_recent_events)
+        app = _create_app(settings)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://robomp.test") as client,
+        ):
+            db = get_database(settings.sqlite_path)
+            db.record_event(delivery_id="pending", event_type="issues", repo=None, issue_key=None, payload={})
+            first = asyncio.create_task(client.get("/api/status"))
+            second = asyncio.create_task(client.get("/api/status"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                claimed = await asyncio.wait_for(asyncio.to_thread(db.claim_next_event), timeout=2)
+                assert claimed is not None and claimed.delivery_id == "pending"
+            finally:
+                release.set()
+                responses = await asyncio.gather(first, second)
+            assert [resp.status_code for resp in responses] == [200, 200]
+            assert calls == 1
+
+    asyncio.run(run())
 
 
 def test_releases_endpoint_returns_recent_release_state(settings: Settings) -> None:
@@ -708,6 +754,63 @@ def test_trigger_retry_by_delivery_rejects_active_events(
         assert state in resp.json()["detail"]
         assert get_database(cfg.sqlite_path).get_event(f"d-{state}").state == state
     close_database()
+
+
+def test_expired_skipped_delivery_is_visible_but_cannot_be_replayed(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    token = _enable_replay(monkeypatch)
+    cfg = Settings()  # type: ignore[call-arg]
+    db = get_database(cfg.sqlite_path)
+    delivery = {
+        "delivery_id": "ignored",
+        "event_type": "issues",
+        "repo": None,
+        "issue_key": None,
+        "payload": {"body": "old"},
+    }
+    received_at = iso_seconds_ago(8 * 24 * 60 * 60)
+    with monkeypatch.context() as clock:
+        clock.setattr("robomp.db._utcnow", lambda: received_at)
+        db.record_event(**delivery, state="skipped", last_error="issues.labeled ignored")
+        db.record_event(
+            delivery_id="processed",
+            event_type="issues",
+            repo=None,
+            issue_key=None,
+            payload={"body": "keep"},
+            state="done",
+        )
+    db.record_event(delivery_id="recent", event_type="issues", repo=None, issue_key=None, payload={}, state="skipped")
+
+    expired = threading.Event()
+    expire = Database.expire_skipped_payloads
+
+    def observe_expiry(self: Database, *, before: str, limit: int) -> int:
+        count = expire(self, before=before, limit=limit)
+        expired.set()
+        return count
+
+    monkeypatch.setattr(Database, "expire_skipped_payloads", observe_expiry)
+    with TestClient(_create_app(cfg)) as client:
+        assert expired.wait(2)
+        assert db.get_event("ignored").payload == {}
+        assert db.get_event("processed").payload == {"body": "keep"}
+        assert db.requeue_event("recent", from_states=("skipped",))
+        assert db.claim_next_event().delivery_id == "recent"
+        assert not db.record_event(**delivery)
+
+        data = client.get("/api/status").json()
+        recent = next(event for event in data["recent_events"] if event["delivery_id"] == "ignored")
+        assert recent["state"] == "skipped"
+        assert recent["last_error"] == "issues.labeled ignored"
+
+        response = client.post(
+            "/api/trigger",
+            json={"mode": "retry", "delivery_id": "ignored"},
+            headers={"X-Robomp-Replay-Token": token},
+        )
+        assert response.status_code == 410
+        assert "payload expired" in response.json()["detail"]
+        assert db.claim_next_event() is None
 
 
 def test_trigger_triage_surfaces_github_failure(env, monkeypatch: pytest.MonkeyPatch) -> None:

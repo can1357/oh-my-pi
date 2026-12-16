@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -22,6 +24,7 @@ from robomp.dashboard import render_index, static_dir, tail_jsonl
 from robomp.db import (
     INACTIVE_EVENT_STATES,
     Database,
+    EventPayloadExpired,
     ReleaseRow,
     get_database,
     iso_seconds_ago,
@@ -329,6 +332,18 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
     }
 
 
+async def _expire_skipped_payloads(db: Database) -> None:
+    while True:
+        cutoff = iso_seconds_ago(7 * 24 * 60 * 60)
+        batch_size = 128
+        try:
+            while await asyncio.to_thread(db.expire_skipped_payloads, before=cutoff, limit=batch_size) == batch_size:
+                pass
+        except sqlite3.Error:
+            log.exception("failed to expire skipped webhook payloads")
+        await asyncio.sleep(60 * 60)
+
+
 def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory = _build_worker_pool) -> FastAPI:
     """Build the FastAPI app, optionally using an injected worker-pool factory."""
 
@@ -338,21 +353,34 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         cfg.ensure_paths()
         app.state.bag = _build_state(cfg, pool_factory)
         app.state.bag["started_at"] = time.time()
-        pool: _AppPool = app.state.bag["pool"]
-        await pool.start()
-        autoclose: AutocloseScheduler = app.state.bag["autoclose"]
-        await autoclose.start()
-        index_sync: IssueIndexSync = app.state.bag["issue_index_sync"]
-        await index_sync.start()
-        try:
-            yield
-        finally:
-            await index_sync.stop()
-            await autoclose.stop()
-            await pool.stop(
-                drain_timeout=cfg.shutdown_drain_timeout_seconds,
-                kill_timeout=cfg.shutdown_kill_timeout_seconds,
-            )
+        bag = app.state.bag
+        db: Database = bag["db"]
+        pool: _AppPool = bag["pool"]
+        autoclose: AutocloseScheduler = bag["autoclose"]
+        index_sync: IssueIndexSync = bag["issue_index_sync"]
+        # WAL lets the dashboard reader run without holding the queue connection's lock.
+        with (
+            closing(Database(db.path, read_only=True)) as status_db,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="robomp-status") as status_executor,
+        ):
+            bag["status_db"] = status_db
+            bag["status_executor"] = status_executor
+            await pool.start()
+            await autoclose.start()
+            await index_sync.start()
+            expiry = asyncio.create_task(_expire_skipped_payloads(db), name="robomp-skipped-payload-expiry")
+            try:
+                yield
+            finally:
+                expiry.cancel()
+                with suppress(asyncio.CancelledError):
+                    await expiry
+                await index_sync.stop()
+                await autoclose.stop()
+                await pool.stop(
+                    drain_timeout=cfg.shutdown_drain_timeout_seconds,
+                    kill_timeout=cfg.shutdown_kill_timeout_seconds,
+                )
 
     app = FastAPI(title="robomp", version="0.1.0", lifespan=lifespan)
 
@@ -556,8 +584,11 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         row = db.get_event(delivery_id)
         if row is None:
             raise HTTPException(404, "unknown delivery")
-        if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
-            raise HTTPException(409, f"delivery {delivery_id} is {row.state}; only inactive events can be replayed")
+        try:
+            if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
+                raise HTTPException(409, f"delivery {delivery_id} is {row.state}; only inactive events can be replayed")
+        except EventPayloadExpired as exc:
+            raise HTTPException(410, str(exc)) from exc
         bag["pool"].wake()
         return JSONResponse({"delivery": delivery_id, "state": "queued"})
 
@@ -701,8 +732,11 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         event = db.get_event(target)
         if event is None:
             raise HTTPException(404, f"unknown delivery {target}")
-        if not db.requeue_event(target, from_states=INACTIVE_EVENT_STATES):
-            raise HTTPException(409, f"delivery {target} is {event.state}; only inactive events can be retried")
+        try:
+            if not db.requeue_event(target, from_states=INACTIVE_EVENT_STATES):
+                raise HTTPException(409, f"delivery {target} is {event.state}; only inactive events can be retried")
+        except EventPayloadExpired as exc:
+            raise HTTPException(410, str(exc)) from exc
         pool.wake()
         log.info("manual retry", extra={"delivery": target})
         return JSONResponse(
@@ -801,16 +835,11 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
     async def api_status(request: Request) -> dict[str, Any]:
         bag = request.app.state.bag
         cfg: Settings = bag["settings"]
-        db: Database = bag["db"]
+        db: Database = bag["status_db"]
         pool: _AppPool = bag["pool"]
         started = float(bag.get("started_at") or time.time())
 
         def _collect() -> dict[str, Any]:
-            # All SQLite reads run off the event loop. The dashboard polls this
-            # every 3s, and the queries (200 issues + per-issue latest events +
-            # state counts) can take seconds under load; doing them inline
-            # would block the loop and stall every other endpoint — including
-            # /healthz — which is how the dashboard ends up "never loading".
             issues_rows = db.list_issues(limit=200)
             release_rows = db.list_releases(limit=50)
             latest_events = db.latest_events_for_issues(r.key for r in issues_rows)
@@ -881,7 +910,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 ],
             }
 
-        collected = await asyncio.to_thread(_collect)
+        # Overlapping polls share one read, even if the initiating client disconnects.
+        pending: asyncio.Future[dict[str, Any]] | None = bag.get("status_pending")
+        if pending is None or pending.done():
+            pending = asyncio.get_running_loop().run_in_executor(bag["status_executor"], _collect)
+            bag["status_pending"] = pending
+        collected = await asyncio.shield(pending)
         inflight = await pool.inflight_snapshot()
         return {
             "runtime": {

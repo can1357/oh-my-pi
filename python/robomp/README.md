@@ -163,6 +163,11 @@ docker compose exec robomp robomp status                   # dump issue + releas
 docker compose exec robomp robomp cleanup owner/repo#123   # force workspace removal, state=abandoned
 ```
 
+robomp keeps skipped delivery IDs and reasons for deduplication and display, but
+expires their webhook payloads after seven days. Expired deliveries cannot be
+replayed. SQLite reuses the freed space for new data; the database file does not
+shrink automatically.
+
 `bun run robomp:…` shortcuts in the root `package.json` cover the common
 lifecycle commands (`robomp:dev`, `robomp:build`, `robomp:up`, `robomp:down`,
 `robomp:logs`, `robomp:restart`, `robomp:reset`).

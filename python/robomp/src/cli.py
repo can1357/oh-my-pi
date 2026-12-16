@@ -10,7 +10,7 @@ import click
 import uvicorn
 
 from robomp.config import Settings, get_settings
-from robomp.db import INACTIVE_EVENT_STATES, get_database
+from robomp.db import INACTIVE_EVENT_STATES, EventPayloadExpired, get_database
 from robomp.logging_config import configure_logging
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -156,11 +156,13 @@ def replay(delivery_id: str, wait_timeout: float | None) -> None:
     if row is None:
         click.echo(f"unknown delivery: {delivery_id}", err=True)
         sys.exit(2)
-    if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
-        click.echo(
-            f"delivery {delivery_id} is {row.state}; only inactive events can be replayed",
-            err=True,
-        )
+    try:
+        requeued = db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES)
+    except EventPayloadExpired as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(2)
+    if not requeued:
+        click.echo(f"delivery {delivery_id} is {row.state}; only inactive events can be replayed", err=True)
         sys.exit(2)
 
     async def _wait() -> None:
