@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `auth_credential_pauses` persistence and `AuthStorage.pauses` so accounts can be paused immediately, on a future `startsAtMs` delay, until `untilMs`, or when remaining quota drops to or below `belowRemainingPct` without disabling the credential row or stopping OAuth refresh ([#23105](https://github.com/can1357/oh-my-pi/issues/23105), [#22659](https://github.com/can1357/oh-my-pi/issues/22659)).
+- Added `hardReservePct` and `allowExtraUsage` to `auth.accountPolicies`; both hard-skip matching accounts before strict and last-resort routing and fail closed with the pause reasons when no eligible account remains ([#23105](https://github.com/can1357/oh-my-pi/issues/23105)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

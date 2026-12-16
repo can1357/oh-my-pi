@@ -33,6 +33,7 @@ import type {
 	OAuthRefreshReason,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	StoredCredentialPause,
 } from "../auth/types";
 import { refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
@@ -318,6 +319,40 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 			for (const block of this.#local.listCredentialBlocks(localIds)) blocks.push(toHybridBlock(block));
 		}
 		return blocks;
+	}
+
+	getCredentialPause(credentialId: number): StoredCredentialPause | undefined {
+		if (isLocalId(credentialId)) {
+			const pause = this.#local.getCredentialPause(-credentialId);
+			return pause ? { ...pause, credentialId } : undefined;
+		}
+		return undefined;
+	}
+
+	listCredentialPauses(credentialIds?: readonly number[]): StoredCredentialPause[] {
+		if (credentialIds === undefined) {
+			return this.#local.listCredentialPauses().map(pause => ({ ...pause, credentialId: -pause.credentialId }));
+		}
+		const localIds = credentialIds.filter(isLocalId).map(id => -id);
+		if (localIds.length === 0) return [];
+		return this.#local.listCredentialPauses(localIds).map(pause => ({ ...pause, credentialId: -pause.credentialId }));
+	}
+
+	upsertCredentialPause(pause: Omit<StoredCredentialPause, "updatedAtMs">): StoredCredentialPause {
+		if (!isLocalId(pause.credentialId)) {
+			throw new Error("Broker-managed credentials cannot be paused in the local store");
+		}
+		const saved = this.#local.upsertCredentialPause({ ...pause, credentialId: -pause.credentialId });
+		return { ...saved, credentialId: pause.credentialId };
+	}
+
+	deleteCredentialPause(credentialId: number): boolean {
+		if (!isLocalId(credentialId)) return false;
+		return this.#local.deleteCredentialPause(-credentialId);
+	}
+
+	cleanExpiredCredentialPauses(nowMs: number): number {
+		return this.#local.cleanExpiredCredentialPauses(nowMs);
 	}
 
 	recordObservedUsage(entries: ObservedUsageEntry[], client?: ClientUsageIdentity): void {

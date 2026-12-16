@@ -39,6 +39,7 @@ import type {
 	AuthCredentialStore,
 	CredentialBlockStore,
 	CredentialCacheStore,
+	CredentialPauseStore,
 	CredentialRefreshLeaseFence,
 	CredentialRefreshLeaseStore,
 	CredentialRowStore,
@@ -465,6 +466,12 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly cleanExpiredCredentialBlocks?: CredentialBlockStore["cleanExpiredCredentialBlocks"];
 	readonly listCredentialBlocks?: CredentialBlockStore["listCredentialBlocks"];
 
+	readonly getCredentialPause?: CredentialPauseStore["getCredentialPause"];
+	readonly listCredentialPauses?: CredentialPauseStore["listCredentialPauses"];
+	readonly upsertCredentialPause?: CredentialPauseStore["upsertCredentialPause"];
+	readonly deleteCredentialPause?: CredentialPauseStore["deleteCredentialPause"];
+	readonly cleanExpiredCredentialPauses?: CredentialPauseStore["cleanExpiredCredentialPauses"];
+
 	readonly supportsCredentialRefreshLease?: CredentialRefreshLeaseStore["supportsCredentialRefreshLease"];
 	readonly tryAcquireCredentialRefreshLease?: CredentialRefreshLeaseStore["tryAcquireCredentialRefreshLease"];
 	readonly getCredentialRefreshLeaseExpiresAt?: CredentialRefreshLeaseStore["getCredentialRefreshLeaseExpiresAt"];
@@ -582,6 +589,30 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 				if (lent.length === 0) return base.listCredentialBlocks(ids);
 				return [...base.listCredentialBlocks(ids.filter(id => !isLentId(id))), ...sources.listBlocks(lent)];
 			};
+		}
+
+		if (has(base, "getCredentialPause")) {
+			this.getCredentialPause = id => (isLentId(id) ? undefined : base.getCredentialPause(id));
+		}
+		if (has(base, "listCredentialPauses")) {
+			this.listCredentialPauses = ids =>
+				ids === undefined
+					? base.listCredentialPauses()
+					: base.listCredentialPauses(ids.filter(id => !isLentId(id)));
+		}
+		if (has(base, "upsertCredentialPause")) {
+			this.upsertCredentialPause = pause => {
+				if (isLentId(pause.credentialId)) {
+					throw new Error("Cannot persist a pause for a transient lent credential");
+				}
+				return base.upsertCredentialPause(pause);
+			};
+		}
+		if (has(base, "deleteCredentialPause")) {
+			this.deleteCredentialPause = id => (isLentId(id) ? false : base.deleteCredentialPause(id));
+		}
+		if (has(base, "cleanExpiredCredentialPauses")) {
+			this.cleanExpiredCredentialPauses = nowMs => base.cleanExpiredCredentialPauses(nowMs);
 		}
 
 		// The upstream holds no lent login: its hooks answer for base rows only.

@@ -338,6 +338,12 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.blocks.delete(credentialId, providerKey, blockScope),
 		"blocks.deleteAll": (storage, credentialId) => storage.blocks.deleteAll(credentialId),
 
+		"pauses.get": (storage, credentialId) => storage.pauses.get(credentialId),
+		"pauses.list": (storage, credentialIds) => storage.pauses.list(credentialIds),
+		"pauses.set": (storage, pause) => storage.pauses.set(pause),
+		"pauses.clear": (storage, credentialId) => storage.pauses.clear(credentialId),
+		"pauses.cleanExpired": (storage, nowMs) => storage.pauses.cleanExpired(nowMs),
+
 		setAccountPolicies: (storage, config) => storage.setAccountPolicies(config),
 	};
 }

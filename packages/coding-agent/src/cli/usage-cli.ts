@@ -12,10 +12,14 @@ import {
 	type AuthAccountPolicy,
 	type AuthStorage,
 	type DisabledCredentialSummary,
+	isPauseActive,
+	isPauseScheduled,
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
+	type StoredCredentialPause,
 	isWithinUsageReserve,
+	matchesUsageAccount,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
 	type UsageHistoryEntry,
@@ -371,15 +375,52 @@ function formatReportIdentity(
 	return identity;
 }
 
+function formatPauseTag(pause: StoredCredentialPause, nowMs: number): string | undefined {
+	const reason = sanitizeText(pause.reason.replace(/[\r\n\t]+/g, " "));
+	const threshold = typeof pause.belowRemainingPct === "number" ? `below ${pause.belowRemainingPct}% left, ` : "";
+	if (isPauseActive(pause, nowMs)) {
+		const until = pause.untilMs !== null ? `, resumes in ${formatDuration(pause.untilMs - nowMs)}` : "";
+		const verb = typeof pause.belowRemainingPct === "number" ? "pause guard" : "paused";
+		return chalk.yellow(` · ⏸ ${verb} (${threshold}${reason}${until})`);
+	}
+	if (isPauseScheduled(pause, nowMs)) {
+		const until = pause.untilMs !== null ? `, resumes in ${formatDuration(pause.untilMs - nowMs)}` : "";
+		return chalk.yellow(` · ⏸ pauses in ${formatDuration(pause.startsAtMs - nowMs)} (${threshold}${reason}${until})`);
+	}
+	return undefined;
+}
+
+function findAccountPauseForReport(
+	report: UsageReport,
+	accounts: readonly UsageAccountIdentity[],
+	nowMs: number,
+): StoredCredentialPause | undefined {
+	const reportCredId = typeof report.metadata?.credentialId === "number" ? report.metadata.credentialId : undefined;
+	for (const account of accounts) {
+		const pause = account.pause;
+		if (!pause || (!isPauseActive(pause, nowMs) && !isPauseScheduled(pause, nowMs))) continue;
+		if (account.provider !== report.provider) continue;
+		if (reportCredId !== undefined && account.credentialId === reportCredId) return pause;
+		if (account.type === "oauth" && matchesUsageAccount(report, account)) return pause;
+	}
+	return undefined;
+}
+
 function formatAccountHeader(
 	report: UsageReport,
 	peers: readonly UsageReport[],
 	index: number,
 	nowMs: number,
 	redaction?: Map<string, string>,
+	pause?: StoredCredentialPause,
 ): string {
+	const activeUnconditionalPause =
+		pause !== undefined && isPauseActive(pause, nowMs) && typeof pause.belowRemainingPct !== "number";
 	const color = report.limits.some(isCriticalAllowance) ? chalk.red : STATUS_COLOR[aggregateStatus(report.limits)];
-	let header = `${color("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
+	const bullet = activeUnconditionalPause ? chalk.yellow("⏸") : color("●");
+	let header = `${bullet} ${formatReportIdentity(report, peers, index, redaction)}`;
+	const pauseTag = pause ? formatPauseTag(pause, nowMs) : undefined;
+	if (pauseTag) header += pauseTag;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (resets && resets.bankedCount > 0) {
@@ -725,12 +766,14 @@ export type UsagePolicyDiagnostics = {
 	priority: number;
 	reservePct: number;
 	reserveSource: "global" | "override";
+	hardReservePct?: number;
+	allowExtraUsage?: boolean;
 	reclaimAbovePct?: number;
 	/** Ids of exhausted limits outside the shared pool (a model-scoped weekly row); they gate only their own requests. */
 	scopedExhausted?: string[];
 } & (
 	| { state: "unknown"; remainingPct?: never }
-	| { state: "exhausted"; remainingPct?: number }
+	| { state: "exhausted" | "hard-paused"; remainingPct?: number }
 	| { state: "eligible" | "inside-reserve"; remainingPct: number }
 );
 
@@ -769,32 +812,55 @@ function computePolicyDiagnostics(
 		priority: policy?.priority ?? 0,
 		reservePct,
 		reserveSource: configuredReservePct === undefined ? "global" : "override",
+		...(policy?.hardReservePct === undefined ? {} : { hardReservePct: policy.hardReservePct }),
+		...(policy?.allowExtraUsage === undefined ? {} : { allowExtraUsage: policy.allowExtraUsage }),
 		...(policy?.reclaimAbovePct === undefined ? {} : { reclaimAbovePct: policy.reclaimAbovePct }),
 		...(scopedExhausted.length === 0 ? {} : { scopedExhausted }),
 	} as const;
-	if (usedFractions.length === 0) return { ...base, state: exhausted ? "exhausted" : "unknown" };
+	if (usedFractions.length === 0) {
+		const state = exhausted ? (policy?.allowExtraUsage === false ? "hard-paused" : "exhausted") : "unknown";
+		return { ...base, state };
+	}
 	const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
+	const hardReserveTripped =
+		policy?.hardReservePct !== undefined && isWithinUsageReserve(remainingFraction, policy.hardReservePct / 100);
+	const extraUsageBlocked = policy?.allowExtraUsage === false && (exhausted || remainingFraction <= 0);
 	const state =
-		exhausted || remainingFraction <= 0
-			? "exhausted"
-			: isWithinUsageReserve(remainingFraction, reservePct / 100)
-				? "inside-reserve"
-				: "eligible";
+		extraUsageBlocked || hardReserveTripped
+			? "hard-paused"
+			: exhausted || remainingFraction <= 0
+				? "exhausted"
+				: isWithinUsageReserve(remainingFraction, reservePct / 100)
+					? "inside-reserve"
+					: "eligible";
 	// Rounded exactly as the text view prints it (`toFixed(1)`), so JSON carries 9 rather than 8.999999999999996.
 	return { ...base, state, remainingPct: Number((remainingFraction * 100).toFixed(1)) };
 }
 
 function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
+	const hardReserveLabel = policy.hardReservePct === undefined ? "" : ` · hard reserve ${policy.hardReservePct}%`;
+	const extraUsageLabel = policy.allowExtraUsage === false ? " · no extra usage" : "";
 	const reclaimLabel = policy.reclaimAbovePct === undefined ? "" : ` · reclaim above ${policy.reclaimAbovePct}%`;
-	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${reclaimLabel}`;
+	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${hardReserveLabel}${extraUsageLabel}${reclaimLabel}`;
 	const scopedLabel = (limits ?? [])
 		.filter(limit => policy.scopedExhausted?.includes(limit.id))
 		.map(limit => ` · ${limitTitle(limit)} exhausted`)
 		.join("");
 	if (policy.remainingPct === undefined) {
-		return `${prefix} · ${policy.state === "exhausted" ? "exhausted" : "reserve unknown"}${scopedLabel}`;
+		const unknownState =
+			policy.state === "hard-paused"
+				? "hard-paused"
+				: policy.state === "exhausted"
+					? "exhausted"
+					: "reserve unknown";
+		return `${prefix} · ${unknownState}${scopedLabel}`;
 	}
-	const state = policy.state === "inside-reserve" ? "inside reserve" : policy.state;
+	const state =
+		policy.state === "inside-reserve"
+			? "inside reserve"
+			: policy.state === "hard-paused"
+				? "hard-paused"
+				: policy.state;
 	return `${prefix} · ${state} · ${policy.remainingPct.toFixed(1)}% left${scopedLabel}`;
 }
 
@@ -970,7 +1036,8 @@ export function formatUsageBreakdown(
 		);
 
 		providerReports.forEach((report, index) => {
-			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction)}`);
+			const pause = findAccountPauseForReport(report, accounts, nowMs);
+			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction, pause)}`);
 			if (policyOptions && policyProviders.has(provider)) {
 				lines.push(
 					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
@@ -994,10 +1061,11 @@ export function formatUsageBreakdown(
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
 			const rejected = usageAuthRejectedHint(account);
+			const pauseTag = account.pause ? (formatPauseTag(account.pause, nowMs) ?? "") : "";
 			lines.push(
 				rejected
-					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}`
-					: `  ${chalk.dim("○")} ${chalk.dim(`${label} — ${usageUnavailable(provider)}`)}`,
+					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}${pauseTag}`
+					: `  ${chalk.dim("○")} ${chalk.dim(`${label} — ${usageUnavailable(provider)}`)}${pauseTag}`,
 			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
@@ -1855,7 +1923,10 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				accounts,
 				policyOptions,
 			);
-			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => rest);
+			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => {
+				const pause = findAccountPauseForReport(rest, accounts, nowMs);
+				return pause ? { ...rest, pause } : rest;
+			});
 			let unreportedAccounts = annotated.accountsWithoutUsage;
 			if (redaction) {
 				trimmed = trimmed.map(report => redactReportForJson(report, redaction));
