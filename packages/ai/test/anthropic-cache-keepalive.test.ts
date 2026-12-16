@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import {
 	armClaudeCacheKeepalive,
+	claudeCacheKeepaliveHeldUntil,
 	isClaudeCacheKeepaliveAvailable,
 	noteClaudeCacheActivity,
 	resetClaudeCacheKeepaliveForTesting,
@@ -122,6 +123,19 @@ describe("Anthropic cache keepalive", () => {
 		vi.advanceTimersByTime(5 * MINUTE);
 		await settle();
 		expect(touches - whileActive).toBeLessThanOrEqual(2);
+	});
+
+	it("holds only the live record's request, five minutes past its last renewal", async () => {
+		vi.useFakeTimers();
+		armClaudeCacheKeepalive("sess-hold", "req_old", async () => {});
+		armClaudeCacheKeepalive("sess-hold", "req_new", async () => {});
+		settleClaudeCacheKeepalive("sess-hold", "req_new");
+		vi.advanceTimersByTime(30_000);
+		await settle();
+
+		// The later request replaced the earlier one's record.
+		expect(claudeCacheKeepaliveHeldUntil("sess-hold", "req_old")).toBeUndefined();
+		expect(claudeCacheKeepaliveHeldUntil("sess-hold", "req_new")).toBe(Date.now() + 5 * MINUTE);
 	});
 
 	it("turns keepalive off when the touch route refuses the login", async () => {

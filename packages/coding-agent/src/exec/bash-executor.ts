@@ -134,8 +134,8 @@ export interface BashExecutorOptions {
 	streams?: PipeStreams;
 	/**
 	 * Receives the embedded shell's live trace of the command (omp-shell's
-	 * `RunTrace` snapshot) every {@link TRACE_POLL_MS} while it changed, and
-	 * once more after the run settles. The PTY path never calls it.
+	 * `RunTrace` snapshot) while it changed, at the cadence of {@link pollRunTrace},
+	 * and once more after the run settles. The PTY path never calls it.
 	 */
 	onTrace?: (trace: ShellTrace) => void;
 	/**
@@ -238,15 +238,24 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** Cadence of the `onTrace` poll while an embedded run is in flight. */
+/** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
+/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
+const TRACE_POLL_MAX_MS = 1_000;
+/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
+const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
 /**
- * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
- * forwards each changed snapshot, bound to the run so a card presents the
- * run itself; `stop()` takes the final one.
+ * Polls `trace` while the run is in flight and forwards each changed snapshot,
+ * bound to the run so a card presents the run itself; `stop()` takes the final one.
+ *
+ * Forwarding is linear in the trace (serialize, parse, validate, then every
+ * consumer redacts and publishes it), and the trace grows with the run. So the
+ * next poll waits {@link TRACE_POLL_IDLE_RATIO} times as long as forwarding
+ * took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}. When the
+ * trace is unchanged, the interval doubles up to the same ceiling instead.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -256,9 +265,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let last = -1;
 	let latest: ShellTrace | undefined;
 	let warned = false;
-	const poll = () => {
-		const version = trace.version();
-		if (version === last) return;
+	const forward = (version: number): void => {
 		last = version;
 		const snapshot: unknown = JSON.parse(trace.snapshot());
 		if (!isShellTrace(snapshot)) {
@@ -266,15 +273,34 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			warned = true;
 			return;
 		}
+		// Native events can land between the revision probe and serialization.
+		last = snapshot.seq;
 		latest = snapshot;
 		attachShellTrace(latest, trace);
 		onTrace(latest);
 	};
-	const timer = setInterval(poll, TRACE_POLL_MS);
+	let delay = TRACE_POLL_MS;
+	let timer: NodeJS.Timeout;
+	const poll = (): void => {
+		let started: number | undefined;
+		try {
+			const version = trace.version();
+			if (version !== last) {
+				started = performance.now();
+				forward(version);
+			}
+		} finally {
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
+			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			timer = setTimeout(poll, delay);
+		}
+	};
+	timer = setTimeout(poll, delay);
 	return {
 		stop: () => {
-			clearInterval(timer);
-			poll();
+			clearTimeout(timer);
+			const version = trace.version();
+			if (version !== last) forward(version);
 			return latest;
 		},
 	};

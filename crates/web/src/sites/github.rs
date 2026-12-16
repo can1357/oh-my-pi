@@ -53,11 +53,22 @@ fn open(url: &Url, context: &Context) -> Option<Action> {
 		Some("commit") => commit::read(context, repo, parts.next()?),
 		Some(section @ ("issues" | "pull")) => {
 			let pull = section == "pull";
-			if let Some(number) = number(parts.next()) {
-				issues::read(context, repo, number, pull)
-			} else {
-				issues::list(context, repo, url, pull)
+			let Some(part) = parts.next() else {
+				return issues::list(context, repo, url, pull);
+			};
+			if let Some(number) = number(Some(part)) {
+				return issues::read(context, repo, number, pull);
 			}
+			// `pull/7.diff` and `pull/7.patch` are the pull's diff and patch; any
+			// other segment (`7.diff` on an issue, a stray `7:10-20`) is no page
+			// this handler knows.
+			let (number_part, format) = part.rsplit_once('.').filter(|_| pull)?;
+			let accept = match format {
+				"diff" => "application/vnd.github.diff",
+				"patch" => "application/vnd.github.patch",
+				_ => return None,
+			};
+			pull_diff(context, &repo, number(Some(number_part))?, accept)
 		},
 		Some("pulls") => issues::list(context, repo, url, true),
 		Some("actions") if parts.next() == Some("runs") => {
@@ -72,6 +83,19 @@ fn open(url: &Url, context: &Context) -> Option<Action> {
 		},
 		_ => None,
 	}
+}
+
+/// A pull request's diff or patch text, as the GitHub API renders it for
+/// `accept`.
+fn pull_diff(context: &Context, repo: &Repo<'_>, number: u64, accept: &str) -> Option<Action> {
+	let request = Fetch::get(format!("https://api.github.com{}/pulls/{number}", repo.endpoint()))
+		.header("Accept", accept)
+		.bearer(context.credential("github"));
+	fetch(request, move |reply, _| {
+		let mut done = api_done(reply.body_text()?, "github-pr-diff");
+		done.truncated = reply.truncated;
+		done.finish()
+	})
 }
 
 fn number(part: Option<&str>) -> Option<u64> {
@@ -382,6 +406,37 @@ mod tests {
 				.markdown
 				.contains("## Comments (100 of 101)\n\n### @ghost · 2025-01-02\n\nLooks good")
 		);
+	}
+
+	#[test]
+	fn a_pull_diff_or_patch_url_reads_that_text_and_other_segments_decline() {
+		for (format, accept) in
+			[("diff", "application/vnd.github.diff"), ("patch", "application/vnd.github.patch")]
+		{
+			let done = run(&format!("https://github.com/o/r/pull/7.{format}"), |request| {
+				assert_eq!(request.url, "https://api.github.com/repos/o/r/pulls/7");
+				assert!(
+					request
+						.headers
+						.iter()
+						.any(|(name, value)| name == "Accept" && value == accept)
+				);
+				Fetched::text("text/plain", "diff --git a/x b/x\n+added")
+			})
+			.unwrap();
+			assert_eq!(done.method, "github-pr-diff");
+			assert!(done.markdown.contains("+added"));
+		}
+		for url in [
+			"https://github.com/o/r/pull/7:10-20",
+			"https://github.com/o/r/pull/7.txt",
+			"https://github.com/o/r/issues/7.diff",
+		] {
+			assert!(
+				run(url, |request| panic!("unexpected request: {}", request.url)).is_none(),
+				"{url}"
+			);
+		}
 	}
 
 	#[test]
