@@ -395,50 +395,65 @@ describe("sheets Tern draws", () => {
 	it("takes input=<id> actions on the console node only while the program runs", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const input: string[] = [];
-		let finish: (() => void) | undefined;
-		let shown: Promise<void> | undefined;
-		let model: PtyConsoleModel | undefined;
-		const closed = await overDraft(ui, async () => {
-			({ shown } = await openCustom((host, _theme, _keybindings, done) => {
-				finish = () => done();
-				const size = host.size();
-				model = new PtyConsoleModel("read x", PtyConsoleModel.gridFor(size.columns, size.rows), {
-					onInput: data => void input.push(data),
-					onKill: () => {},
-					onResize: () => {},
-				});
-				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model, id: "console-7" }));
-			}));
-		});
-
-		// The console's body names its id in `ref`.
-		const find = (node: TspNode): string | undefined =>
-			(node.p as { ref?: string } | undefined)?.ref === "console-7"
-				? node.id
-				: node.c?.map(find).find(found => found !== undefined);
-		const id = ui
-			.surface()
-			.layer.map(node => find(ui.tree(node.id)))
-			.find(found => found !== undefined)!;
-		expect(id).toBeDefined();
-		const act = (name: string, value?: string) =>
+		const open = async (ref: string) => {
+			let finish: (() => void) | undefined;
+			let shown: Promise<void> | undefined;
+			let model: PtyConsoleModel | undefined;
+			const closed = await overDraft(ui, async () => {
+				({ shown } = await openCustom((host, _theme, _keybindings, done) => {
+					finish = () => done();
+					const size = host.size();
+					model = new PtyConsoleModel("read x", PtyConsoleModel.gridFor(size.columns, size.rows), {
+						onInput: data => void input.push(`${ref}:${data}`),
+						onKill: () => {},
+						onResize: () => {},
+					});
+					return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model, id: ref }));
+				}));
+			});
+			// The console's body names its id in `ref`.
+			const find = (node: TspNode): string | undefined =>
+				(node.p as { ref?: string } | undefined)?.ref === ref
+					? node.id
+					: node.c?.map(find).find(found => found !== undefined);
+			const id = ui
+				.surface()
+				.layer.map(node => find(ui.tree(node.id)))
+				.find(found => found !== undefined)!;
+			expect(id).toBeDefined();
+			const close = async () => {
+				finish?.();
+				await shown;
+				closed();
+			};
+			return { id, model: model!, close };
+		};
+		const act = (id: string, name: string, value?: string) =>
 			ui.send({ ev: "action", sf: ui.sf, id, act: name, ...(value === undefined ? {} : { value }) });
 
-		act("input=console-7", "overwrite\r");
-		expect(input).toEqual(["overwrite\r"]);
+		const first = await open("console-7");
+		act(first.id, "input=console-7", "overwrite\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
 		// Another console's id, an empty value or a missing one sends nothing.
-		act("input=console-8", "no\r");
-		act("input=console-7", "");
-		act("input=console-7");
-		expect(input).toEqual(["overwrite\r"]);
+		act(first.id, "input=console-8", "no\r");
+		act(first.id, "input=console-7", "");
+		act(first.id, "input=console-7");
+		expect(input).toEqual(["console-7:overwrite\r"]);
 		// A finished program takes no input.
-		model!.complete({ exitCode: 0, cancelled: false, timedOut: false });
-		act("input=console-7", "late\r");
-		expect(input).toEqual(["overwrite\r"]);
+		first.model.complete({ exitCode: 0, cancelled: false, timedOut: false });
+		act(first.id, "input=console-7", "late\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		await first.close();
 
-		finish?.();
-		await shown;
-		closed();
+		// A late action for the closed console reaches neither the next console
+		// (whose body may take the same node id) nor the composer.
+		const second = await open("console-8");
+		act(first.id, "input=console-7", "stale\r");
+		act(second.id, "input=console-7", "stale\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		act(second.id, "input=console-8", "y\r");
+		expect(input).toEqual(["console-7:overwrite\r", "console-8:y\r"]);
+		await second.close();
 	});
 
 	it("titles the autoresearch sheet by the experiment and closes it on q", async () => {
