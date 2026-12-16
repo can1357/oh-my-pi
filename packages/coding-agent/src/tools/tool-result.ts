@@ -1,11 +1,11 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { OutputSummary, TruncationResult } from "./streaming-output";
 import type { MinimizedMeta, OutputMeta } from "./output-meta-format";
 import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions } from "./output-meta";
 import { outputMeta } from "./output-meta";
 
-type ToolContent = Array<TextContent | ImageContent>;
+type ToolContent = UserContentBlock[];
 type DetailsWithMeta = { meta?: OutputMeta };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {

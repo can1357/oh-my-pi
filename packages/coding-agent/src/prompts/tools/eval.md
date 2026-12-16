@@ -79,13 +79,6 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endfor %}
 {% endif %}
 </namespaces>
-{% for inlinePrelude in inlinePreludes %}
-
-<{{ inlinePrelude.name }}>
-Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
-{{ inlinePrelude.documentation }}
-</{{ inlinePrelude.name }}>
-{% endfor %}
 {% endif %}
 
 ~20+ homogeneous items, one yes/no, bucket or score question → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, rubric fixed before reading; NEVER hand-scan the bulk, read only items it flags, doubts or fails on.

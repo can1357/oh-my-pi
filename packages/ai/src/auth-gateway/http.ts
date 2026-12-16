@@ -378,7 +378,8 @@ export function isOpenAIReasoningEffort(value: unknown): value is Effort {
 		value === "medium" ||
 		value === "high" ||
 		value === "xhigh" ||
-		value === "max"
+		value === "max" ||
+		value === "persistent"
 	);
 }
 

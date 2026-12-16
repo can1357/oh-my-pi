@@ -8,6 +8,7 @@
 // issuer with a port-flexible 127.0.0.1 loopback callback.
 auth "stencil" {
 	name "Stencil (invite only)"
+	connected-name "Stencil"
 	env "STENCIL_API_KEY"
 	login "oauth-code" {
 		client-id "omp" env="STENCIL_CLIENT_ID"

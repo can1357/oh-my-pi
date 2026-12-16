@@ -291,7 +291,8 @@ GDB example for an OpenOCD remote target:
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - `DapSessionManager` keeps session summaries, breakpoints, threads, stack frames, stop location, output capture, capabilities, and last-used timestamps in memory.
    - Active-session id is global to the singleton `dapSessionManager`.
-   - `RawSseDebugBuffer` stores recent SSE events per owner/session.
+   - On an Anthropic refusal, share `refusal-<request id>.txt` in the session's artifacts directory. With Settings → Providers → Privacy → Save Refused Requests enabled before the request, it lists each observed event for that response, including arrival time and gap, block index, delta type and size, tool-use notifications, and provider-reported usage and stop details. The timeline survives eviction from the live SSE viewer and does not include prompts, delta text, signatures or tool arguments. Without a capture it says so; it never substitutes frames from another request.
+   - `refusal-<request id>.private.sse.log`, when present, contains only tagged payloads still in `RawSseDebugBuffer` for that response. It can be incomplete or truncated and can contain sensitive content. Review it separately; it is not the support attachment.
    - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
    - Each call waits for every earlier call of its batch, so the debug calls of one message run in order.
 - User-visible prompts / interactive UI
