@@ -5,7 +5,7 @@ import {
 	liveTranscriptEntryMessage,
 	textContent,
 } from "./transcript/transcript-entry";
-import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
+import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -1116,14 +1116,18 @@ export function buildBranchContext(
 	}
 
 	// A replaced draft folds once a later complete reply in the same turn (before your next
-	// message, a `/skill:` request included) replaces it, or while the live session rewrites it.
+	// message, a `/skill:` request or a spoken `/live` request included) replaces it, or while the
+	// live session rewrites it.
 	// A branch ending before the rewrite, or on a rewrite that never completed (interrupted,
 	// failed), shows it as the reply it was, even if replies to later messages follow.
 	if (options?.transcript) {
 		let laterReply = false;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i] as AgentMessage & ReplacedDraftMarker;
-			if (isUserAuthoredMessage(message)) {
+			if (
+				isUserAuthoredMessage(message) ||
+				(message.role === "custom" && message.customType === LIVE_DELEGATION_MESSAGE_TYPE)
+			) {
 				laterReply = false;
 				continue;
 			}
