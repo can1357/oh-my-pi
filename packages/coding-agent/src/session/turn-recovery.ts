@@ -3165,11 +3165,18 @@ export class TurnRecovery {
 		// `cache-expiry`: the fallback holds the live prompt-cache entry (one another model wrote reads cold),
 		// and the primary would re-write the whole prefix, so stay until the entry the last served turn left
 		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
-		// last served turn even while the warmer keeps the entry alive. A fallback that recovery suppressed
-		// (it failed since) holds nothing: its warm entry is no use while it cannot serve.
+		// last served turn even while the warmer keeps the entry alive. A fallback that cannot serve holds
+		// nothing: recovery suppressed it (it failed since), or it has no credential left, which the prompt's
+		// own key check would fail on before anything could suppress it.
 		if (revertPolicy === "cache-expiry" && !this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
 			const warmUntil = this.#host.servedPromptCacheExpiry?.();
-			if (warmUntil !== undefined && Date.now() < warmUntil) return false;
+			if (
+				warmUntil !== undefined &&
+				Date.now() < warmUntil &&
+				(await this.#host.modelRegistry.getApiKey(currentModel, this.#host.sessionId(), { signal }))
+			) {
+				return false;
+			}
 		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });

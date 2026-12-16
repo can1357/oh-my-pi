@@ -1126,6 +1126,17 @@ describe("AgentSession retry fallback", () => {
 			expect(await run.promptAfter(1_000, "Primary recovered, fallback down: revert")).toEqual([MINI]);
 		});
 
+		it("leaves a fallback that lost its last credential even while its prompt cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			// The fallback's credential is removed after it served the cached turn; nothing suppresses its selector.
+			h.authStorage.keys.removeRuntime("anthropic");
+			try {
+				expect(await run.promptAfter(1_000, "Primary recovered, fallback unauthenticated: revert")).toEqual([MINI]);
+			} finally {
+				h.authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+			}
+		});
+
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");
 
