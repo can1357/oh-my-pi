@@ -13,6 +13,8 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { filterAvailableModelsByEnabledPatterns } from "../config/model-resolver";
+import { cfgEnabledModels } from "../config/model-settings";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
@@ -66,7 +68,7 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 }
 
 /** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */
-function toModelJson(model: Model<Api>) {
+function toModelJson(model: Model<Api>, enabled = true) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
 	return {
@@ -74,6 +76,7 @@ function toModelJson(model: Model<Api>) {
 		kind: modelKind(model),
 		id: model.id,
 		selector: `${model.provider}/${model.id}`,
+		enabled,
 		name: model.name,
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
@@ -147,6 +150,14 @@ export interface ModelsListingSource {
 	getError(): ConfigError | undefined;
 }
 
+/** Extra render inputs beyond the registry reads. */
+export interface RenderProviderModelsOptions {
+	/** Enabled-model patterns; when non-empty, JSON rows are annotated with whether each model passes the allow-list. */
+	enabledModelPatterns?: readonly string[];
+	/** Settings the patterns resolve against (role aliases, match preferences). */
+	settings?: Settings;
+}
+
 /** Render `omp models ls`/`find` as one box table per provider, for chat models by default or the requested kind. */
 export function renderProviderModels(
 	source: ModelsListingSource,
@@ -154,7 +165,9 @@ export function renderProviderModels(
 	pattern: string | undefined,
 	json: boolean,
 	kind: ModelKind | "all" = "chat",
+	options?: RenderProviderModelsOptions,
 ): void {
+	const { enabledModelPatterns, settings } = options ?? {};
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
 	// `ls <provider>` prefers an exact provider match; otherwise (and always for `find`) match by substring.
@@ -178,7 +191,14 @@ export function renderProviderModels(
 
 	if (json) {
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
-		writeLine(JSON.stringify({ models: sorted.map(toModelJson) }));
+		// Annotate, never filter: the full catalog stays listed, as before, but rows the
+		// enabledModels allow-list excludes are flagged so consumers need not guess.
+		const enabled = enabledModelPatterns?.length
+			? new Set(filterAvailableModelsByEnabledPatterns(available, enabledModelPatterns, settings))
+			: undefined;
+		writeLine(
+			JSON.stringify({ models: sorted.map(model => toModelJson(model, !enabled || enabled.has(model))) }),
+		);
 		return;
 	}
 	if (configError) {
@@ -235,6 +255,9 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Enabled-model patterns from settings; annotates the enabled flag on JSON rows. */
+	enabledModelPatterns?: readonly string[];
+	settings?: Settings;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -280,7 +303,10 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat", {
+			enabledModelPatterns: options.enabledModelPatterns,
+			settings: options.settings,
+		});
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
@@ -324,6 +350,8 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
+			enabledModelPatterns: cfgEnabledModels.get(settings),
+			settings,
 		});
 	} finally {
 		setCommandConfigValuesEnabled(true);

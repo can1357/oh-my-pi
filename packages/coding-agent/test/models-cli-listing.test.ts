@@ -7,6 +7,7 @@ import {
 	type ModelsListingSource,
 	type RunModelsListingOptions,
 	renderProviderModels,
+	type RenderProviderModelsOptions,
 	runModelsListing,
 } from "@oh-my-pi/pi-coding-agent/cli/models-cli";
 import Models from "@oh-my-pi/pi-coding-agent/commands/models";
@@ -32,8 +33,12 @@ async function captureStdout(action: () => unknown): Promise<string> {
 
 const proxyModel = (spec: Partial<ModelSpec> & { id: string }) =>
 	testModel<Api>({ provider: "myproxy", input: ["text", "image"], ...spec });
-const render = (source: ModelsListingSource, kind?: ModelKind | "all", json = false) =>
-	captureStdout(() => renderProviderModels(source, "ls", undefined, json, kind));
+const render = (
+	source: ModelsListingSource,
+	kind?: ModelKind | "all",
+	json = false,
+	options?: RenderProviderModelsOptions,
+) => captureStdout(() => renderProviderModels(source, "ls", undefined, json, kind, options));
 
 describe("omp models kind filtering", () => {
 	it("accepts every advertised kind and rejects invalid values", async () => {
@@ -70,6 +75,51 @@ describe("omp models kind filtering", () => {
 			{ id: "image-runner", kind: "image" },
 		]);
 		expect(requested).toEqual(["chat", "image", "all"]);
+	});
+});
+
+describe("omp models enabled annotation", () => {
+	const source = (): ModelsListingSource => ({
+		getAvailable: () => [proxyModel({ id: "allowed-model" }), proxyModel({ id: "other-model" })],
+		getError: () => undefined,
+	});
+	// Consumers of --json (embedders included) must tell allow-listed rows from
+	// excluded ones without losing the full catalog.
+	it("flags rows excluded by the enabledModels allow-list without dropping them", async () => {
+		const models = JSON.parse(await render(source(), undefined, true, { enabledModelPatterns: ["myproxy/allowed-model"] }))
+			.models;
+		expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["allowed-model", true],
+			["other-model", false],
+		]);
+	});
+
+	it("marks every row enabled and keeps the row shape when no allow-list is configured", async () => {
+		for (const options of [undefined, {}, { enabledModelPatterns: [] }] as (RenderProviderModelsOptions | undefined)[]) {
+			const models = JSON.parse(await render(source(), undefined, true, options)).models;
+			expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+				["allowed-model", true],
+				["other-model", true],
+			]);
+			expect(Object.keys(models[0]).sort()).toEqual(
+				[
+					"provider",
+					"kind",
+					"id",
+					"selector",
+					"enabled",
+					"name",
+					"contextWindow",
+					"maxTokens",
+					"reasoning",
+					"thinking",
+					"input",
+					"cost",
+					"pricingStatus",
+					"compat",
+				].sort(),
+			);
+		}
 	});
 });
 
