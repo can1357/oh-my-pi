@@ -1,6 +1,6 @@
 import { escapeXmlAttribute } from "@oh-my-pi/pi-utils";
 
-const KINDS = "IMG|VID|ATT|MDL|SEC";
+const KINDS = "IMG|VID|AUD|ATT|MDL|SEC";
 const NUMBER = "[1-9][0-9]*";
 
 /** A short reference body reserved for typed atoms, never a secret digest. */
@@ -9,8 +9,8 @@ const ID_RE = new RegExp(`^${WIRE_REFERENCE_ID}$`);
 const REFERENCE_RE = new RegExp(String.raw`\$\$(${KINDS})(${NUMBER})\$\$`, "g");
 const MODEL_AGENT_RE = /^m([1-9][0-9]*)$/;
 
-/** The namespace of a model-facing atom reference (`$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, `$$MDL1$$`, `$$SEC1$$`). */
-export type WireReferenceKind = "IMG" | "VID" | "ATT" | "MDL" | "SEC";
+/** The namespace of a model-facing atom reference (`$$IMG1$$`, `$$VID1$$`, `$$AUD1$$`, `$$ATT1$$`, `$$MDL1$$`, `$$SEC1$$`). */
+export type WireReferenceKind = "IMG" | "VID" | "AUD" | "ATT" | "MDL" | "SEC";
 
 /** A bare typed reference in provider text. */
 export interface WireReference {
@@ -59,7 +59,8 @@ export function* scanWireReferences(text: string): IterableIterator<WireReferenc
 	if (!text.includes("$$")) return;
 	for (const match of text.matchAll(REFERENCE_RE)) {
 		const kind = match[1];
-		if (kind !== "IMG" && kind !== "VID" && kind !== "ATT" && kind !== "MDL" && kind !== "SEC") continue;
+		if (kind !== "IMG" && kind !== "VID" && kind !== "AUD" && kind !== "ATT" && kind !== "MDL" && kind !== "SEC")
+			continue;
 		const n = Number(match[2]);
 		if (Number.isSafeInteger(n)) yield { kind, n, token: match[0], index: match.index };
 	}

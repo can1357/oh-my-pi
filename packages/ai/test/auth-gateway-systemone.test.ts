@@ -65,6 +65,11 @@ const MODELS = [
 	createMockModel({ provider: "openrouter", id: "chat-only" }),
 	openaiDecisionModel("openai-vision", ["text", "image"]),
 	openaiDecisionModel("openai-text-only", ["text"]),
+	// A registered (models.yml) row: its configured headers live only behind `resolveHeaders`.
+	{
+		...openaiDecisionModel("openai-configured", ["text"]),
+		resolveHeaders: async () => ({ "X-Configured-Route": "judges" }),
+	},
 ];
 
 const bodyOf = (call: UpstreamCall | undefined) => JSON.parse(String(call?.init?.body));
@@ -326,6 +331,18 @@ describe("auth-gateway POST /v1/systemone", () => {
 			],
 			questions: [{ type: "predicate", name: "urgent", instructions: "Does the image convey urgency?" }],
 		});
+	});
+
+	it("sends the routed model's configured header chain upstream", async () => {
+		const harness = await boot(() => Response.json(OPENAI_ANSWER));
+		const response = await harness.post("/v1/systemone", {
+			model: "openai-configured",
+			state: "Payouts failing for 3 days.",
+			questions: { urgent: { type: "noul", instructions: "Is this urgent?" } },
+		});
+
+		expect(response.status).toBe(200);
+		expect(harness.calls[0]?.headers.get("x-configured-route")).toBe("judges");
 	});
 
 	it("accepts valid padded and unpadded image data and a supported detail value", async () => {

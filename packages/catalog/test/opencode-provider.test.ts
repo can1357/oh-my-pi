@@ -1012,6 +1012,9 @@ test("mergePreviousSnapshotModels drops retired and complete-seed providers' row
 			opencode: { "legacy-opencode-model": row("opencode", "legacy-opencode-model") },
 			coralbricks: { "retired-coral-model": row("coralbricks", "retired-coral-model") },
 			"yolo-auto": { "retired-yolo-model": row("yolo-auto", "retired-yolo-model") },
+			"coralbricks-subscription": {
+				"retired-coral-subscription-model": row("coralbricks-subscription", "retired-coral-subscription-model"),
+			},
 			"fixture-provider": { "kept-fallback-model": row("fixture-provider", "kept-fallback-model") },
 		},
 		new Set(),
