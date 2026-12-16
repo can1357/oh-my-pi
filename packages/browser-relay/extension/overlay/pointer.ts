@@ -82,9 +82,8 @@ export class Pointer {
 		if (target) {
 			this.#lastAim = target;
 			this.#cursor.classList.remove("rest");
-			// Contact (a press, its release, a move with a button down) interrupts even a trip already headed there.
-			const held = input.kind === "move" && (gesture.pressedAt !== null || (input.buttons ?? 0) !== 0);
-			if (held || input.kind === "press" || input.kind === "release") this.#place(target);
+			// Contact (a press, its release, a move with a button held) interrupts even a trip already headed there.
+			if (input.kind === "press" || input.kind === "release" || gesture.pressedAt) this.#place(target);
 			else this.#travel(target);
 		}
 		if (input.kind === "press") {

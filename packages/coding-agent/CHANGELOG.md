@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The browser relay tells its extension which mouse buttons each pointer move holds, so the cursor it draws follows a drag and glides again after omp cancels one ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.7.0] - 2026-12-15
 
