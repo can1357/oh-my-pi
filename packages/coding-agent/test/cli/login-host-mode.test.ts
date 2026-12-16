@@ -1,0 +1,215 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { PassThrough } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
+import { type OAuthCredentials, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
+import { runLoginCommand } from "@oh-my-pi/pi-coding-agent/cli/login-cli";
+import { MANUAL_REDIRECT_PROMPT } from "@oh-my-pi/pi-coding-agent/cli/oauth-terminal";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
+import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+
+const PROVIDER = "fake-loopback-login";
+const AUTH_URL = "https://auth.example.test/authorize";
+const HOUR = 3_600_000;
+
+/** A loopback provider outside the paste-code set: its browser ends on an address only this host has. */
+class LoopbackFlow extends OAuthCallbackFlow {
+	async generateAuthUrl(state: string, redirectUri: string) {
+		const url = new URL(AUTH_URL);
+		url.searchParams.set("state", state);
+		url.searchParams.set("redirect_uri", redirectUri);
+		return { url: url.toString() };
+	}
+
+	async exchangeToken(code: string): Promise<OAuthCredentials> {
+		return { access: `access-${code}`, refresh: `refresh-${code}`, expires: Date.now() + HOUR };
+	}
+}
+
+type FakeStdin = PassThrough & { isTTY?: boolean; isRaw?: boolean; setRawMode?: (mode: boolean) => void };
+
+describe("omp login host mode", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let stdout: string;
+	let stderr: string;
+	let waiters: Array<{ text: string; times: number; resolve: () => void }>;
+	let undo: Array<() => void>;
+	let terminal: { stdin: FakeStdin; rawModes: boolean[] };
+	let openPath: Mock<typeof openModule.openPath>;
+	let abortLogin: AbortController;
+
+	const plain = () => stripVTControlCharacters(stdout);
+	const lines = () => plain().split(/\r?\n/);
+	const occurrences = (text: string) => plain().split(text).length - 1;
+
+	/** Resolves once the output has shown `text` `times` times: waits for the event, not for a duration. */
+	function outputShows(text: string, times = 1): Promise<void> {
+		if (occurrences(text) >= times) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		waiters.push({ text, times, resolve });
+		return promise;
+	}
+
+	/** Replace stdin with a writable stream, reporting (or not) a terminal at both ends. */
+	function useTerminal(tty: boolean): typeof terminal {
+		const stdin: FakeStdin = new PassThrough();
+		const rawModes: boolean[] = [];
+		if (tty) {
+			stdin.isTTY = true;
+			stdin.isRaw = false;
+			stdin.setRawMode = mode => {
+				rawModes.push(mode);
+				stdin.isRaw = mode;
+			};
+		}
+		const stdinDescriptor = Object.getOwnPropertyDescriptor(process, "stdin");
+		const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+		Object.defineProperty(process, "stdin", { value: stdin, configurable: true, enumerable: true, writable: true });
+		Object.defineProperty(process.stdout, "isTTY", { value: tty, configurable: true });
+		undo.push(() => {
+			if (stdinDescriptor) Object.defineProperty(process, "stdin", stdinDescriptor);
+			else Reflect.deleteProperty(process, "stdin");
+			if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
+			else Reflect.deleteProperty(process.stdout, "isTTY");
+		});
+		terminal = { stdin, rawModes };
+		return terminal;
+	}
+
+	/** The sign-in request the command printed: where the browser comes back to, and the state it must carry. */
+	function signInRequest(): { redirectUri: string; state: string } {
+		const line = lines().find(candidate => candidate.startsWith(`${AUTH_URL}?`));
+		if (!line) throw new Error(`The output has no sign-in URL:\n${stdout}`);
+		const params = new URL(line).searchParams;
+		return { redirectUri: params.get("redirect_uri")!, state: params.get("state")! };
+	}
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("omp-login-host-");
+		setAgentDir(tempDir.path());
+		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+		vi.spyOn(sdkModule, "loadCliExtensionProviders").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+		// The command closes the storage it discovered; keep it open to inspect it afterwards.
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+		openPath = vi.spyOn(openModule, "openPath").mockImplementation(() => {});
+		stdout = "";
+		stderr = "";
+		waiters = [];
+		undo = [];
+		abortLogin = new AbortController();
+		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+			stdout += String(chunk);
+			waiters = waiters.filter(waiter => {
+				if (occurrences(waiter.text) < waiter.times) return true;
+				waiter.resolve();
+				return false;
+			});
+			return true;
+		});
+		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			stderr += String(chunk);
+			return true;
+		});
+		process.exitCode = 0;
+		useTerminal(false);
+		registerOAuthProvider({
+			id: PROVIDER,
+			name: "Fake Loopback",
+			login: callbacks =>
+				new LoopbackFlow({ ...callbacks, signal: abortLogin.signal }, { preferredPort: 0 }).login(),
+		});
+	});
+
+	afterEach(() => {
+		abortLogin.abort("test done");
+		unregisterOAuthProvider(PROVIDER);
+		for (const restore of undo.reverse()) restore();
+		vi.restoreAllMocks();
+		process.exitCode = 0;
+		authStorage.close();
+		__resetDirsFromEnvForTests();
+		tempDir.removeSync();
+	});
+
+	// Failure mode: a browser on another machine finishes on a loopback address only this host can see, and
+	// omp login waits for a callback that never comes because it offers no way to paste the address back.
+	for (const tty of [false, true]) {
+		it(`offers the pasted address to a loopback provider and completes the login (${tty ? "terminal" : "piped stdin"})`, async () => {
+			useTerminal(tty);
+			expect(PASTE_CODE_LOGIN_PROVIDERS.has(PROVIDER)).toBe(false);
+
+			const done = runLoginCommand(PROVIDER);
+			await outputShows(MANUAL_REDIRECT_PROMPT);
+			const { redirectUri, state } = signInRequest();
+			terminal.stdin.write(`${redirectUri}?code=pasted-code&state=${state}\n`);
+			await done;
+
+			expect(authStorage.credentials.list(PROVIDER).map(row => row.credential)).toMatchObject([
+				{ type: "oauth", access: "access-pasted-code", refresh: "refresh-pasted-code" },
+			]);
+			expect(lines()).toContain(`Logged in to ${PROVIDER}`);
+			expect(openPath).toHaveBeenCalledTimes(1);
+			expect(stderr).toBe("");
+			expect(process.exitCode).toBe(0);
+		});
+	}
+
+	// Failure mode: a mistyped paste ends the login instead of asking again, or a redirect minted for another
+	// sign-in request completes the login.
+	it("rejects a pasted redirect with a mismatched state or missing code and asks again", async () => {
+		const done = runLoginCommand(PROVIDER);
+		await outputShows(MANUAL_REDIRECT_PROMPT);
+		const { redirectUri, state } = signInRequest();
+
+		terminal.stdin.write(`${redirectUri}?code=forged&state=${state}-forged\n`);
+		await outputShows(MANUAL_REDIRECT_PROMPT, 2);
+		expect(authStorage.credentials.list(PROVIDER)).toEqual([]);
+
+		terminal.stdin.write(`${redirectUri}?state=${state}\n`);
+		await outputShows(MANUAL_REDIRECT_PROMPT, 3);
+		expect(authStorage.credentials.list(PROVIDER)).toEqual([]);
+
+		terminal.stdin.write(`${redirectUri}?code=genuine&state=${state}\n`);
+		await done;
+
+		expect(authStorage.credentials.list(PROVIDER).map(row => row.credential)).toMatchObject([
+			{ access: "access-genuine" },
+		]);
+		expect(process.exitCode).toBe(0);
+	});
+
+	// Failure mode: the paste prompt stays up and wins the terminal after the browser on this machine already
+	// finished, or raw mode is left on.
+	for (const tty of [false, true]) {
+		it(`still completes through the loopback callback and drops the pending paste prompt (${tty ? "terminal" : "piped stdin"})`, async () => {
+			const { stdin, rawModes } = useTerminal(tty);
+			const done = runLoginCommand(PROVIDER);
+			await outputShows(MANUAL_REDIRECT_PROMPT);
+			const { redirectUri, state } = signInRequest();
+			const response = await fetch(`${redirectUri}?code=callback-code&state=${state}`);
+			expect(response.status).toBe(200);
+			await done;
+
+			expect(authStorage.credentials.list(PROVIDER).map(row => row.credential)).toMatchObject([
+				{ access: "access-callback-code" },
+			]);
+			expect(lines()).toContain(`Logged in to ${PROVIDER}`);
+			expect(stderr).toBe("");
+			expect(process.exitCode).toBe(0);
+			if (tty) {
+				expect(rawModes.at(-1)).toBe(false);
+				expect(stdin.isRaw).toBe(false);
+			}
+		});
+	}
+});

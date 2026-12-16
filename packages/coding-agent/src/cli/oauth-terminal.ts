@@ -19,6 +19,9 @@ import { providerDisplayName, providerLoginNotice, providerManageUrl } from "@oh
 import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { openPath } from "../utils/open";
 
+/** Asked next to the loopback callback; a browser on another machine ends on a loopback address this machine never sees. */
+export const MANUAL_REDIRECT_PROMPT = "Paste the address from your browser (or the code it shows): ";
+
 /**
  * Interactive `readline` prompt that cleanly tears down on Ctrl-C / Escape so
  * cancelling a half-finished login flow doesn't leave the terminal in raw mode.
@@ -144,23 +147,37 @@ export async function pickOAuthProvider(
  * `openBrowser` additionally opens the auth URL in the local default browser
  * (best-effort) — off for broker-host logins, which usually run headless.
  *
+ * `manualInput` asks for a pasted redirect URL or code next to the loopback
+ * callback for ANY provider: a browser on another machine finishes on a
+ * loopback address this machine never sees, so the paste is the only way back.
+ * Without it only `PASTE_CODE_LOGIN_PROVIDERS` (the catalog's `oauth-code`
+ * logins, Anthropic included) get a prompt, with the stock wording; logins
+ * outside that set (extensions) get none.
+ *
  * @throws when the provider flow fails or the user cancels a prompt.
  */
 export async function runTerminalOAuthLogin(
 	rl: readline.Interface,
 	storage: AuthStorage,
 	provider: OAuthProviderId,
-	options: { openBrowser?: boolean } = {},
+	options: {
+		openBrowser?: boolean;
+		manualInput?: (signal?: AbortSignal) => Promise<string>;
+	} = {},
 ): Promise<OAuthLoginIdentity | undefined> {
 	const ask = (msg: string, signal?: AbortSignal) => promptLine(rl, `${msg} `, signal);
-	// Only paste-code providers (fixed non-loopback redirect, e.g. GitLab Duo
-	// Agent's vscode:// URI) get the manual paste fallback. An explicit
-	// `onManualCodeInput` is honored for ANY provider (the storage escape hatch),
-	// so for loopback providers we do not pass it: an eager readline prompt adds
-	// noise to a flow that normally completes through HTTP. `AuthStorage.oauth.login`
+	// Without `manualInput`, only PASTE_CODE_LOGIN_PROVIDERS get the manual paste
+	// fallback. An explicit `onManualCodeInput` is honored for ANY provider (the
+	// storage escape hatch), so for providers outside that set we do not pass one
+	// unless the caller asks: an eager readline prompt adds noise to a flow that
+	// normally completes through HTTP. `AuthStorage.oauth.login`
 	// independently refuses to synthesize the default prompt
-	// for non-paste-code providers, so this is defense-in-depth on the same gate.
-	const usesManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
+	// for providers outside that set, so this is defense-in-depth on the same gate.
+	const manualInput =
+		options.manualInput ??
+		(PASTE_CODE_LOGIN_PROVIDERS.has(provider)
+			? (signal?: AbortSignal) => promptLine(rl, MANUAL_REDIRECT_PROMPT, signal)
+			: undefined);
 	return storage.oauth.login(provider, {
 		onAuth({ url, launchUrl, instructions }) {
 			process.stdout.write("\nOpen this URL in your browser:\n");
@@ -185,13 +202,7 @@ export async function runTerminalOAuthLogin(
 		onPrompt(p) {
 			return ask(`${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}:`);
 		},
-		...(usesManualInput
-			? {
-					onManualCodeInput(signal) {
-						return ask("Paste the address from your browser (or the code it shows):", signal);
-					},
-				}
-			: undefined),
+		...(manualInput ? { onManualCodeInput: manualInput } : undefined),
 	});
 }
 

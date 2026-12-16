@@ -10,6 +10,10 @@
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 
+### Added
+
+- `omp login` accepts the address your browser ended on (or the code it shows) when the browser runs on another machine, racing the pasted redirect against the loopback callback for any provider ([#23171](https://github.com/can1357/oh-my-pi/pull/23171) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
