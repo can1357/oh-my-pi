@@ -5,6 +5,7 @@
 ### Added
 
 - Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added TrustedRouter (`trustedrouter`) provider: `/login trustedrouter` or `TRUSTEDROUTER_API_KEY` (validated against `/v1/key`, optional `TRUSTEDROUTER_BASE_URL`), with its chat models and `trustedrouter/*` routing presets discovered live from `/v1/models` ([#20621](https://github.com/can1357/oh-my-pi/pull/20621) by [@jperla](https://github.com/jperla))
 
 ## [19.7.0] - 2026-12-15
 
