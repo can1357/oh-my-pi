@@ -2,10 +2,12 @@
  * Agent identity colours: every subagent keeps one name colour for the
  * session, picked by the order agents arrived in it.
  *
- * Arrival order is recorded with {@link noteAgentArrival} (the agent registry
- * reports each subagent with its creation time); slots are handed out lazily,
- * by creation time, the first time any colour is needed, so agents restored on
- * resume in any order keep their original slots. A slot is never released.
+ * Arrivals are reported with {@link noteAgentArrival} (an agent registry
+ * reports itself when it registers a subagent); slots are handed out lazily,
+ * by the creation time the registry's records hold, the first time any colour
+ * is needed, so agents restored on resume in any order keep their original
+ * slots, and an agent whose record is gone by then keeps nothing. A slot is
+ * never released.
  * Main draws in the theme accent.
  *
  * The palette is resolved once per theme: declared `subagent1`…`subagent6`
@@ -17,10 +19,11 @@
  * come next, farthest from everything taken first; a fixed fallback set
  * fills what remains.
  */
-import { hexToOklch, hueDistance, oklabDistance, oklchCusp, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils";
+import { hexToOklch, oklabDistance, oklchCusp, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { type AgentHubRegistry, MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { accentAtHue, DARK_MAX_LIGHTNESS, isHueClear, majorThemeHues } from "../theme/accent-hue";
 
 /** Palette slots per theme; the seventh subagent reuses the first colour. */
 const SLOTS = 6;
@@ -45,40 +48,10 @@ const RINGS = 3;
 const RING_STEP = 0.1;
 /** Lightness bounds of a derived candidate (outside them a hue reads as black or white). */
 const DERIVED_LIGHTNESS = { min: 0.3, max: 0.9 };
-/** Theme colours a derived hue keeps clear of. */
-const MAJOR_COLORS = [
-	"accent",
-	"border",
-	"borderAccent",
-	"borderMuted",
-	"success",
-	"error",
-	"warning",
-	"mdHeading",
-	"mdLink",
-	"mdCode",
-	"mdCodeBlock",
-	"mdQuoteBorder",
-	"mdListBullet",
-	"toolDiffAdded",
-	"toolDiffRemoved",
-	"customMessageLabel",
-	"thinkingText",
-] as const;
-/** Below this chroma a colour has no hue. */
-const GRAY_CHROMA = 0.03;
-/** Degrees a derived hue keeps from every theme hue. */
-const MIN_HUE_GAP = 10;
-/** Hues whose sRGB cusp is visible under this lightness make up the arc. */
-const ARC_MAX_LIGHTNESS = 0.88;
-const DARK_LIGHTNESS = { min: 0.65, max: ARC_MAX_LIGHTNESS };
-const CHROMA = { min: 0.05, max: 0.21 };
-/** Chroma fraction of the cusp when the accent has no usable hue. */
-const FALLBACK_CHROMA_FRACTION = 0.7;
 
 /** The hue arc: every whole hue whose cusp lightness stays under the cap. */
 const HUE_ARC: readonly number[] = Array.from({ length: 360 }, (_, hue) => hue).filter(
-	hue => oklchCusp(hue).l <= ARC_MAX_LIGHTNESS,
+	hue => oklchCusp(hue).l <= DARK_MAX_LIGHTNESS,
 );
 
 /**
@@ -94,7 +67,7 @@ function derivedHex(
 	surface: number | undefined,
 ): string {
 	const at = (p: number): number => HUE_ARC[Math.max(0, Math.min(HUE_ARC.length - 1, p))]!;
-	const clear = (hue: number): boolean => taken.every(other => hueDistance(hue, other) >= MIN_HUE_GAP);
+	const clear = (hue: number): boolean => isHueClear(hue, taken);
 	const position = Math.floor(fraction * HUE_ARC.length);
 	let hue = at(position);
 	for (let step = 1; !clear(hue) && step < HUE_ARC.length; step++) {
@@ -102,31 +75,7 @@ function derivedHex(
 		else if (clear(at(position - step))) hue = at(position - step);
 	}
 	if (!clear(hue)) hue = at(position);
-	const cusp = oklchCusp(hue);
-	const accent = hexToOklch(accentHex);
-	let lightness = cusp.l;
-	let fractionOfCusp = FALLBACK_CHROMA_FRACTION;
-	if (Number.isFinite(accent.l) && Number.isFinite(accent.h) && accent.c >= GRAY_CHROMA) {
-		const own = oklchCusp(accent.h);
-		lightness =
-			accent.l <= own.l ? (accent.l / own.l) * cusp.l : cusp.l + ((accent.l - own.l) / (1 - own.l)) * (1 - cusp.l);
-		fractionOfCusp = accent.c / own.c;
-	}
-	const c = Math.max(CHROMA.min, Math.min(CHROMA.max, fractionOfCusp * cusp.c));
-	if (surface === undefined) {
-		return oklchToHex({ l: Math.max(DARK_LIGHTNESS.min, Math.min(DARK_LIGHTNESS.max, lightness)), c, h: hue });
-	}
-	const cap = Math.max(0, (surface + 0.05) / MIN_CONTRAST - 0.05);
-	const luminanceAt = (l: number): number => relativeLuminance(oklchToHex({ l, c, h: hue })) ?? 0;
-	if (luminanceAt(lightness) <= cap) return oklchToHex({ l: lightness, c, h: hue });
-	let lo = 0;
-	let hi = lightness;
-	for (let i = 0; i < 20; i++) {
-		const mid = (lo + hi) / 2;
-		if (luminanceAt(mid) > cap) hi = mid;
-		else lo = mid;
-	}
-	return oklchToHex({ l: lo, c, h: hue });
+	return accentAtHue(hue, accentHex, surface);
 }
 
 /** The colours agent names take under one theme. */
@@ -184,12 +133,7 @@ function resolvePalette(theme: Theme): AgentPalette {
 		if (hex && hexToOklch(hex).c >= MIN_CHROMA && readable(hex) && distinct(hex)) picked.push(hex);
 	}
 	if (picked.length < SLOTS) {
-		const takenHues: number[] = [];
-		for (const key of MAJOR_COLORS) {
-			if (!theme.has(key)) continue;
-			const { c, h } = hexToOklch(theme.hex(key));
-			if (Number.isFinite(h) && c >= GRAY_CHROMA) takenHues.push(h);
-		}
+		const takenHues = majorThemeHues(theme);
 		const surface = theme.dark ? undefined : Math.min(...surfaces);
 		const hues = Array.from({ length: DERIVED_HUES }, (_, index) =>
 			hexToOklch(derivedHex(index / DERIVED_HUES, accent, takenHues, surface)),
@@ -232,22 +176,27 @@ function resolvePalette(theme: Theme): AgentPalette {
 
 /** Arrival slot per subagent id. */
 const slots = new Map<string, number>();
-/** Agents seen but not yet given a slot, with their creation time. */
-const pending = new Map<string, number>();
+/** Registries that registered a subagent since slots were last handed out; their records hold each creation time. */
+const pending = new Set<Pick<AgentHubRegistry, "list">>();
 
-/** `agentId` joined the session at `createdAt` (ms); slots follow creation time. */
-export function noteAgentArrival(agentId: string, createdAt: number): void {
-	if (agentId === MAIN_AGENT_ID || slots.has(agentId)) return;
-	pending.set(agentId, createdAt);
+/** `registry` registered a subagent; slots follow the creation time its records hold. */
+export function noteAgentArrival(registry: Pick<AgentHubRegistry, "list">): void {
+	pending.add(registry);
 }
 
-/** `agentId`'s arrival slot; an id never noted arrives now. */
+/** `agentId`'s arrival slot; an id no reporting registry records arrives now. */
 export function agentSlot(agentId: string): number {
 	let slot = slots.get(agentId);
 	if (slot !== undefined) return slot;
 	if (pending.size > 0) {
-		for (const [id] of [...pending].sort((a, b) => a[1] - b[1])) slots.set(id, slots.size);
+		const arrived = new Map<string, number>();
+		for (const registry of pending) {
+			for (const ref of registry.list()) {
+				if (ref.kind === "sub" && !slots.has(ref.id)) arrived.set(ref.id, ref.createdAt);
+			}
+		}
 		pending.clear();
+		for (const [id] of [...arrived].sort((a, b) => a[1] - b[1])) slots.set(id, slots.size);
 		slot = slots.get(agentId);
 		if (slot !== undefined) return slot;
 	}

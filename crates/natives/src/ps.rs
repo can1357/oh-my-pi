@@ -121,6 +121,12 @@ impl Process {
 		kill_process_group(pgid, signal.unwrap_or(KILL_SIGNAL))
 	}
 
+	/// Signal only this process through its pinned identity.
+	#[napi]
+	pub fn signal(&self, signal: i32) -> bool {
+		self.inner.signal(signal)
+	}
+
 	/// Send `signal` to this process and its descendants, children first.
 	///
 	/// On Linux and macOS the signal is forwarded as-is. On Windows there is no
@@ -228,20 +234,46 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// the Unix epoch.
 #[cfg(target_os = "linux")]
 fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
+	// The clock fallback is read once per process: recomputed per scan it drifts
+	// by the gap between its two clock reads, and the reused-pid check compares
+	// start times across scans.
+	static CLOCK_BOOT_SECS: std::sync::LazyLock<Option<f64>> =
+		std::sync::LazyLock::new(boot_secs_from_clock);
 	// SAFETY: sysconf reads a process-global constant.
 	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
 	if hz <= 0 {
 		return None;
 	}
+	let hz = hz as f64;
+	let boot_secs = boot_secs_from_proc_stat().or_else(|| *CLOCK_BOOT_SECS)?;
+	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+}
+
+/// Kernel boot time in seconds since the epoch, from the `btime` line of
+/// `/proc/stat`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_proc_stat() -> Option<f64> {
 	let stat = std::fs::read_to_string("/proc/stat").ok()?;
-	let boot_secs: f64 = stat
+	stat
 		.lines()
 		.find_map(|line| line.strip_prefix("btime "))?
 		.trim()
 		.parse()
-		.ok()?;
-	let hz = hz as f64;
-	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+		.ok()
+}
+
+/// Kernel boot time in seconds since the epoch, as `CLOCK_REALTIME -
+/// CLOCK_BOOTTIME` (boottime counts suspend), for kernels that deny
+/// `/proc/stat` such as Android under `SELinux`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_clock() -> Option<f64> {
+	let read = |clock| {
+		let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+		// SAFETY: `ts` is a valid, writable timespec.
+		(unsafe { libc::clock_gettime(clock, &mut ts) } == 0)
+			.then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+	};
+	Some(read(libc::CLOCK_REALTIME)? - read(libc::CLOCK_BOOTTIME)?)
 }
 
 /// Converts a kernel start time (µs since the epoch on macOS, the unit of
@@ -277,11 +309,14 @@ fn start_time_ms(_pid: i32) -> Option<f64> {
 	None
 }
 
-/// A live process whose environment carries a given `NAME=value` entry.
+/// A live process, as an environment scan or a pid lookup found it.
 #[napi(object)]
 pub struct TaggedProcess {
 	pub pid:            i32,
 	pub ppid:           i32,
+	/// Session id; equal to `pid` for a session leader, `-1` when the kernel
+	/// does not say.
+	pub sid:            i32,
 	/// ms since the epoch
 	pub started_at:     f64,
 	/// full command line, args joined by spaces
@@ -289,6 +324,9 @@ pub struct TaggedProcess {
 	/// SIGHUP is ignored (nohup)
 	pub ignores_hangup: bool,
 	pub stopped:        bool,
+	/// The scanned variable's value ([`list_processes_with_env_prefix`]);
+	/// unset for a pid lookup.
+	pub env_value:      Option<String>,
 }
 
 /// Regular files a process's stdout/stderr point at.
@@ -298,17 +336,8 @@ pub struct ProcessOutputFiles {
 	pub stderr: Option<String>,
 }
 
-/// Options for [`kill_process_family`].
-#[derive(Default)]
-#[napi(object)]
-pub struct KillProcessFamilyOptions {
-	/// Leave members ignoring SIGHUP (`nohup`) and everything descended from
-	/// them alive.
-	pub spare_hangup_ignoring: Option<bool>,
-}
-
-/// Live processes (never the caller) whose environment contains exactly
-/// `name=value`.
+/// Live processes (never the caller) whose environment sets `name` to a
+/// value starting with `prefix`, each with that value.
 ///
 /// Reads the environment each process was exec'd with: only
 /// the caller's user's processes are readable, others are skipped. macOS
@@ -316,8 +345,8 @@ pub struct KillProcessFamilyOptions {
 /// `/bin/sleep`, …) even from the same user, so those never match there.
 /// Empty on platforms without a readable process environment (Windows).
 #[napi]
-pub fn list_processes_with_env(name: String, value: String) -> Result<Vec<TaggedProcess>> {
-	scan::with_env(&name, &value).map_err(|err| napi::Error::from_reason(err.to_string()))
+pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Vec<TaggedProcess>> {
+	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
 /// The record of each of `pids` that is alive (zombies and unknown pids
@@ -339,60 +368,57 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 /// signalled.
 ///
 /// One process-table snapshot, the ppid walk plus every group/session a
-/// member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
-/// members ignoring SIGHUP and everything descended (ppid chain) from them
-/// are left alone. Windows kills each pid's tree.
+/// member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
 #[napi]
-pub fn kill_process_family(
-	pids: Vec<i32>,
-	options: Option<KillProcessFamilyOptions>,
-) -> Result<u32> {
-	let spare = options
-		.unwrap_or_default()
-		.spare_hangup_ignoring
-		.unwrap_or(false);
-	scan::kill_family(&pids, spare).map_err(|err| napi::Error::from_reason(err.to_string()))
+pub fn kill_process_family(pids: Vec<i32>) -> Result<u32> {
+	scan::kill_family(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
 /// Environment-tagged process scans and family kills over the shell's
 /// process table.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod scan {
-	use std::{
-		collections::{HashMap, HashSet},
-		io,
-	};
+	use std::io;
 
 	use omp_builtins::proc_sys;
 	use omp_shell::sys::proc::{self, ProcInfo, ProcState};
 
 	use super::TaggedProcess;
 
-	pub fn with_env(name: &str, value: &str) -> io::Result<Vec<TaggedProcess>> {
-		let entry = format!("{name}={value}");
+	pub fn with_env_prefix(name: &str, prefix: &str) -> io::Result<Vec<TaggedProcess>> {
 		let me = std::process::id() as i32;
-		live(|p| p.pid != me && proc_sys::has_env_entry(p.pid, entry.as_bytes()))
+		live(|p| {
+			if p.pid == me {
+				return None;
+			}
+			let value = proc_sys::env_value(p.pid, name.as_bytes())?;
+			let value = String::from_utf8(value).ok()?;
+			value.starts_with(prefix).then_some(Some(value))
+		})
 	}
 
 	pub fn info(pids: &[i32]) -> io::Result<Vec<TaggedProcess>> {
-		live(|p| pids.contains(&p.pid))
+		live(|p| pids.contains(&p.pid).then_some(None))
 	}
 
 	/// The records of the live (not zombie) processes `select` picks, from
-	/// one process-table scan.
-	fn live(select: impl Fn(&ProcInfo) -> bool) -> io::Result<Vec<TaggedProcess>> {
+	/// one process-table scan; `select` also gives the record's `env_value`.
+	fn live(select: impl Fn(&ProcInfo) -> Option<Option<String>>) -> io::Result<Vec<TaggedProcess>> {
 		let epoch_ms = super::start_to_epoch_ms()
 			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
 		Ok(proc::list()?
 			.into_iter()
-			.filter(|p| p.state != ProcState::Zombie && select(p))
-			.map(|p| TaggedProcess {
-				pid:            p.pid,
-				ppid:           p.ppid,
-				started_at:     epoch_ms(p.start),
-				command:        command_line(&p),
+			.filter(|p| p.state != ProcState::Zombie)
+			.filter_map(|p| select(&p).map(|env_value| (p, env_value)))
+			.map(|(p, env_value)| TaggedProcess {
+				pid: p.pid,
+				ppid: p.ppid,
+				sid: p.sid,
+				started_at: epoch_ms(p.start),
+				command: command_line(&p),
 				ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
-				stopped:        p.state == ProcState::Stopped,
+				stopped: p.state == ProcState::Stopped,
+				env_value,
 			})
 			.collect())
 	}
@@ -417,48 +443,15 @@ mod scan {
 			.ok()
 	}
 
-	pub fn kill_family(pids: &[i32], spare_hangup_ignoring: bool) -> io::Result<u32> {
+	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
 		let table = proc::list()?;
 		let roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| pids.contains(&p.pid))
 			.cloned()
 			.collect();
-		let mut members = proc::family(&table, &roots);
-		if spare_hangup_ignoring {
-			let spared = hangup_spared(&members);
-			members.retain(|p| !spared.contains(&p.pid));
-		}
+		let members = proc::family(&table, &roots);
 		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
-	}
-
-	/// Pids of `members` that ignore SIGHUP or descend from a member that
-	/// does, following parent links through `members`.
-	fn hangup_spared(members: &[ProcInfo]) -> HashSet<i32> {
-		let parent: HashMap<i32, i32> = members.iter().map(|p| (p.pid, p.ppid)).collect();
-		let ignoring: HashSet<i32> = members
-			.iter()
-			.filter(|p| proc_sys::ignores_hangup(p.pid) == Some(true))
-			.map(|p| p.pid)
-			.collect();
-		members
-			.iter()
-			.map(|p| p.pid)
-			.filter(|&pid| {
-				let mut current = pid;
-				// Bounded: a ppid cycle (pid reuse mid-snapshot) cannot spin.
-				for _ in 0..=members.len() {
-					if ignoring.contains(&current) {
-						return true;
-					}
-					let Some(&ppid) = parent.get(&current) else {
-						return false;
-					};
-					current = ppid;
-				}
-				false
-			})
-			.collect()
 	}
 }
 
@@ -471,7 +464,7 @@ mod scan {
 	use super::{TaggedProcess, core_process};
 
 	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix scan, which can fail")]
-	pub const fn with_env(_name: &str, _value: &str) -> io::Result<Vec<TaggedProcess>> {
+	pub const fn with_env_prefix(_name: &str, _prefix: &str) -> io::Result<Vec<TaggedProcess>> {
 		Ok(Vec::new())
 	}
 
@@ -480,12 +473,17 @@ mod scan {
 		Ok(Vec::new())
 	}
 
-	pub const fn output_file(_pid: i32, _fd: i32) -> Option<String> {
+	#[allow(
+		clippy::missing_const_for_fn,
+		reason = "the Unix version reads /proc; const here would make the #[napi] caller const off \
+		          Unix only"
+	)]
+	pub fn output_file(_pid: i32, _fd: i32) -> Option<String> {
 		None
 	}
 
 	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix kill, which can fail")]
-	pub fn kill_family(pids: &[i32], _spare_hangup_ignoring: bool) -> io::Result<u32> {
+	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
 		Ok(pids
 			.iter()
 			.filter_map(|&pid| core_process::Process::from_pid(pid))
@@ -506,8 +504,8 @@ mod tests {
 	use omp_shell::sys::proc::{self, ProcState};
 
 	use super::{
-		KillProcessFamilyOptions, TaggedProcess, kill_process_family, list_processes_with_env,
-		process_info, process_output_files,
+		TaggedProcess, kill_process_family, list_processes_with_env_prefix, process_info,
+		process_output_files,
 	};
 
 	const TAG: &str = "OMP_PS_TEST_TAG";
@@ -600,7 +598,11 @@ mod tests {
 		}
 
 		fn list(&self) -> Vec<TaggedProcess> {
-			list_processes_with_env(TAG.to_owned(), self.value.clone()).expect("scan")
+			list_processes_with_env_prefix(TAG.to_owned(), self.value.clone())
+				.expect("scan")
+				.into_iter()
+				.filter(|p| p.env_value.as_deref() == Some(self.value.as_str()))
+				.collect()
 		}
 
 		/// The tagged processes once the sleepers of every one of `roles` run.
@@ -623,7 +625,12 @@ mod tests {
 
 	impl Drop for Tagged {
 		fn drop(&mut self) {
-			for p in list_processes_with_env(TAG.to_owned(), self.value.clone()).unwrap_or_default() {
+			let scan =
+				list_processes_with_env_prefix(TAG.to_owned(), self.value.clone()).unwrap_or_default();
+			for p in scan
+				.iter()
+				.filter(|p| p.env_value.as_deref() == Some(self.value.as_str()))
+			{
 				// SAFETY: plain syscall; the pids carry this test's tag.
 				unsafe { libc::kill(p.pid, libc::SIGKILL) };
 			}
@@ -684,7 +691,12 @@ mod tests {
 			plain.started_at
 		);
 		assert!(
-			list_processes_with_env(TAG.to_owned(), "absent".to_owned())
+			found
+				.iter()
+				.all(|p| p.env_value.as_deref() == Some(tagged.value.as_str()))
+		);
+		assert!(
+			list_processes_with_env_prefix(TAG.to_owned(), "absent".to_owned())
 				.unwrap()
 				.is_empty()
 		);
@@ -716,9 +728,7 @@ mod tests {
 	}
 
 	#[test]
-	fn family_kill_spares_hangup_ignoring_members_and_their_descendants() {
-		// `child` restores SIGHUP's default: spared only as a descendant of
-		// the nohup'd `parent`.
+	fn family_kill_includes_hangup_ignoring_members_and_their_descendants() {
 		let mut tagged = Tagged::new();
 		let root = tagged.shell(
 			r#""$BIN" "$TEST" plain --exact --ignored &
@@ -726,27 +736,16 @@ mod tests {
 wait"#,
 		);
 		let found = tagged.wait_for(&["child", "parent", "plain"]);
-		let (spared_child, spared_parent, plain) = (
+		let (child, parent, plain) = (
 			by_role(&found, "child").unwrap(),
 			by_role(&found, "parent").unwrap(),
 			by_role(&found, "plain").unwrap(),
 		);
-		assert!(
-			spared_parent.ignores_hangup && !spared_child.ignores_hangup && !plain.ignores_hangup
-		);
-		assert_eq!(spared_child.ppid, spared_parent.pid);
-		assert_eq!((spared_parent.ppid, plain.ppid), (root, root));
-		let (spared_child, spared_parent, plain) = (spared_child.pid, spared_parent.pid, plain.pid);
-		let options = KillProcessFamilyOptions { spare_hangup_ignoring: Some(true) };
-		assert_eq!(
-			kill_process_family(vec![root], Some(options)).unwrap(),
-			2,
-			"the shell and `plain`"
-		);
-		assert!(gone(plain), "plain background child killed");
-		assert!(!gone_now(spared_parent) && !gone_now(spared_child), "nohup'd subtree spared");
-		assert_eq!(kill_process_family(vec![spared_parent], None).unwrap(), 2);
-		assert!(gone(spared_parent) && gone(spared_child));
+		assert!(parent.ignores_hangup && !child.ignores_hangup && !plain.ignores_hangup);
+		assert_eq!(child.ppid, parent.pid);
+		assert_eq!((parent.ppid, plain.ppid), (root, root));
+		assert_eq!(kill_process_family(vec![root]).unwrap(), 4);
+		assert!(gone(plain.pid) && gone(parent.pid) && gone(child.pid));
 	}
 
 	#[test]
@@ -764,5 +763,15 @@ wait"#,
 			Some(std::fs::canonicalize(&log).unwrap())
 		);
 		assert_eq!(files.stderr, None, "/dev/null is no regular file");
+	}
+
+	/// The clock fallback used where `/proc/stat` is denied (#20984) names the
+	/// same boot second.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn clock_boot_time_matches_proc_stat_btime() {
+		let btime = super::boot_secs_from_proc_stat().expect("btime readable on the test host");
+		let clock = super::boot_secs_from_clock().expect("clock fallback");
+		assert!((clock - btime).abs() < 2.0, "clock boot time {clock} vs btime {btime}");
 	}
 }

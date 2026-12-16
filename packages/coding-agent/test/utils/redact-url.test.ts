@@ -2,23 +2,25 @@ import { describe, expect, it } from "bun:test";
 import { redactUrlForLog } from "@oh-my-pi/pi-coding-agent/utils/redact-url";
 
 describe("redactUrlForLog", () => {
-	it("redacts credential-bearing query params but keeps the rest", () => {
-		const redacted = redactUrlForLog("https://mcp.exa.ai/mcp?exaApiKey=sk-secret-123&foo=bar");
-		expect(redacted).not.toContain("sk-secret-123");
-		expect(redacted).toContain("foo=bar");
-		expect(redacted).toContain("https://mcp.exa.ai/mcp");
+	it("redacts credential-bearing query params and userinfo but keeps the rest", () => {
+		const query = redactUrlForLog("https://mcp.exa.ai/mcp?exaApiKey=sk-secret-123&foo=bar");
+		expect(query).not.toContain("sk-secret-123");
+		expect(query).toContain("https://mcp.exa.ai/mcp");
+		expect(query).toContain("foo=bar");
+
+		const userinfo = redactUrlForLog("http://reviewer:topsecret@127.0.0.1:11434/v1");
+		expect(userinfo).not.toContain("topsecret");
+		expect(userinfo).not.toContain("reviewer");
+		expect(userinfo).toContain("127.0.0.1:11434/v1");
 	});
 
-	it("drops the query string and fragment entirely for unparseable URLs", () => {
-		expect(redactUrlForLog("not a url?apiKey=zzz")).toBe("not a url");
-		expect(redactUrlForLog("not a url#t=zzz")).toBe("not a url");
-	});
-
-	it("strips URL userinfo, including from unparseable URLs", () => {
-		const redacted = redactUrlForLog("http://reviewer:topsecret@127.0.0.1:11434/v1");
-		expect(redacted).not.toContain("topsecret");
-		expect(redacted).not.toContain("reviewer");
-		expect(redacted).toContain("127.0.0.1:11434/v1");
-		expect(redactUrlForLog("http://user:pw@exa mple?x=1")).toBe("http://exa mple");
+	it.each([
+		["not a url?apiKey=zzz", "not a url"],
+		["not a url#t=zzz", "not a url"],
+		["http://user:pw@exa mple?x=1", "http://exa mple"],
+		["http://user:p/w@exa mple/a", "http://exa mple/a"],
+		["http://user:p@w@exa mple/a", "http://exa mple/a"],
+	])("drops query, fragment and userinfo of unparseable URL %p", (url, redacted) => {
+		expect(redactUrlForLog(url)).toBe(redacted);
 	});
 });

@@ -5,9 +5,8 @@
  * modelled as string literal unions so they pass through `JSON.stringify` and
  * `JSON.parse` unchanged.
  *
- * Keep this file in sync with the actual request/response surface of:
- *   - `POST {generativelanguage,aiplatform}.googleapis.com/.../models/{model}:streamGenerateContent?alt=sse`
- *   - The Cloud Code Assist endpoint used by `google-gemini-cli.ts`
+ * Keep this file in sync with the actual request/response surface of
+ * `POST {generativelanguage,aiplatform}.googleapis.com/.../models/{model}:streamGenerateContent?alt=sse`.
  */
 /** Mirror of `@google/genai`'s `FinishReason` string enum. */
 export type FinishReason =
@@ -46,11 +45,38 @@ export interface InlineDataPart {
 	data: string;
 }
 
-/** Function call emitted by the model. */
+/**
+ * One fragment of a function call's arguments, streamed by Vertex when
+ * `streamFunctionCallArguments` is on. Exactly one value field is set, or none:
+ * a valueless fragment ends a chunked string.
+ */
+export interface PartialArg {
+	/**
+	 * RFC 9535 JSONPath into the arguments object (`$.edits[0].text`, `$['a.b']`).
+	 * A trailing `[]` / `{}` declares an empty array / object at that path.
+	 */
+	jsonPath?: string;
+	/** A chunk of a string; consecutive chunks for one path concatenate. */
+	stringValue?: string;
+	numberValue?: number;
+	boolValue?: boolean;
+	/** Present (`null` on the wire, `"NULL_VALUE"` in the SDK) when the value is JSON null. */
+	nullValue?: "NULL_VALUE" | null;
+	/** More `stringValue` chunks for this path follow. */
+	willContinue?: boolean;
+}
+
+/**
+ * Function call emitted by the model. A streamed call (Vertex
+ * `streamFunctionCallArguments`) spans several parts: the first carries `name`,
+ * each carries `partialArgs`, and every part but the last sets `willContinue`.
+ */
 export interface FunctionCallPart {
 	name?: string;
 	args?: Record<string, unknown>;
 	id?: string;
+	partialArgs?: PartialArg[];
+	willContinue?: boolean;
 }
 
 /** Tool execution result fed back to the model. */
@@ -107,12 +133,17 @@ export interface ToolDeclaration {
 	functionDeclarations: Record<string, unknown>[];
 }
 
+/** Function calling controls; an omitted `mode` means `AUTO`. */
+export interface FunctionCallingConfig {
+	mode?: FunctionCallingConfigMode;
+	allowedFunctionNames?: string[];
+	/** Vertex only: stream call arguments as `partialArgs` instead of buffering each call whole. */
+	streamFunctionCallArguments?: boolean;
+}
+
 /** Tool selection mode container. */
 export interface ToolConfig {
-	functionCallingConfig?: {
-		mode: FunctionCallingConfigMode;
-		allowedFunctionNames?: string[];
-	};
+	functionCallingConfig?: FunctionCallingConfig;
 }
 
 /**

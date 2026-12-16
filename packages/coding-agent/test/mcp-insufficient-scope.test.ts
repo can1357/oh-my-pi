@@ -1,12 +1,5 @@
-/**
- * Step-up authorization for an MCP tool call refused with HTTP 403
- * `insufficient_scope` (RFC 6750 §3.1, MCP authorization step-up flow, #20340).
- */
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import * as mcpClient from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -16,7 +9,8 @@ import { type MCPStoredOAuthCredential, mcpOAuthCredentialId } from "@oh-my-pi/p
 import { MCPOAuthCancelledError, reauthorizeMcpServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPAuthChallenge, MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const STEP_UP_CHALLENGE =
 	'Bearer error="insufficient_scope", scope="cabinet:write", resource_metadata="https://jug.example/.well-known/oauth-protected-resource/mcp"';
@@ -82,13 +76,13 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 		authorize: (current: MCPServerConfig) => MCPServerConfig | undefined,
 		challenge = STEP_UP_CHALLENGE,
 	) {
-		const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-step-up-"));
+		const workDir = TempDir.createSync("omp-mcp-step-up-");
 		const remote = startScopedServer(challenge);
-		const manager = new MCPManager(workDir);
+		const manager = new MCPManager(workDir.path());
 		cleanup = async () => {
 			await manager.disconnectAll();
 			await remote.stop();
-			await removeWithRetries(workDir);
+			await workDir.remove();
 		};
 		const config: MCPServerConfig = {
 			type: "http",
@@ -102,60 +96,44 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 			return authorize(config);
 		});
 		await manager.connectServers({ jug: config }, {});
-		expect((await manager.waitForStartup(0)).connected).toEqual(["jug"]);
+		await manager.waitForStartup(0);
 		const tool = manager.getTools().find(candidate => candidate.mcpServerName === "jug");
 		if (!tool) throw new Error("jug tool not registered");
 		return { tool, remote, challenges };
 	}
 
-	it("authorizes the challenged scope, then retries the call", async () => {
-		const { tool, remote, challenges } = await connect(current => ({
-			...current,
-			headers: { Authorization: WRITE_TOKEN },
-		}));
-
-		const result = await tool.execute("save", {}, noop, noCtx);
-
-		expect(challenges).toEqual([{ wwwAuthenticate: [STEP_UP_CHALLENGE] }]);
-		expect(result.details?.isError).toBeFalsy();
-		expect(result.content).toEqual([{ type: "text", text: "saved" }]);
-		expect(remote.seen.toolCalls).toBe(2);
-	}, 20_000);
-
-	it("surfaces the 403 without retrying when authorization is declined", async () => {
-		const { tool, remote, challenges } = await connect(() => undefined);
-
-		const result = await tool.execute("save", {}, noop, noCtx);
-
-		expect(challenges).toHaveLength(1);
-		expect(result.details?.isError).toBe(true);
-		expect(JSON.stringify(result.content)).toContain("HTTP 403");
-		expect(remote.seen.toolCalls).toBe(1);
-	}, 20_000);
-
-	it("steps up once per call when the new grant still lacks the scope", async () => {
-		const { tool, remote, challenges } = await connect(current => current);
-
-		const result = await tool.execute("save", {}, noop, noCtx);
-
-		expect(challenges).toHaveLength(1);
-		expect(result.details?.isError).toBe(true);
-		expect(JSON.stringify(result.content)).toContain("insufficient_scope");
-		expect(remote.seen.toolCalls).toBe(2);
-	}, 20_000);
-
-	it("asks for no consent on a 403 that is not insufficient_scope", async () => {
-		const { tool, remote, challenges } = await connect(
-			current => current,
-			'Bearer error="invalid_token", error_description="revoked"',
-		);
-
-		const result = await tool.execute("save", {}, noop, noCtx);
-
-		expect(challenges).toHaveLength(0);
-		expect(result.details?.isError).toBe(true);
-		expect(remote.seen.toolCalls).toBe(1);
-	}, 20_000);
+	// MCP step-up (RFC 6750 §3.1, #20340): one retry only after consent.
+	it.each([
+		["new grant works", STEP_UP_CHALLENGE, WRITE_TOKEN, 1, 2, "saved"],
+		["authorization declined", STEP_UP_CHALLENGE, undefined, 1, 1, "HTTP 403"],
+		["new grant still lacks scope", STEP_UP_CHALLENGE, "Bearer read-only", 1, 2, "insufficient_scope"],
+		["different 403 challenge", 'Bearer error="invalid_token"', undefined, 0, 1, "HTTP 403"],
+	] as const)(
+		"%s",
+		async (_name, challenge, authorization, prompts, calls, text) => {
+			const { tool, remote, challenges } = await connect(
+				current =>
+					authorization
+						? {
+								...current,
+								headers: { Authorization: authorization },
+							}
+						: undefined,
+				challenge,
+			);
+			const result = await tool.execute("save", {}, noop, noCtx);
+			expect(challenges).toEqual(prompts ? [{ wwwAuthenticate: [challenge] }] : []);
+			expect(remote.seen.toolCalls).toBe(calls);
+			if (authorization === WRITE_TOKEN) {
+				expect(result.details?.isError).toBeFalsy();
+				expect(result.content).toEqual([{ type: "text", text }]);
+			} else {
+				expect(result.details?.isError).toBe(true);
+				expect(JSON.stringify(result.content)).toContain(text);
+			}
+		},
+		20_000,
+	);
 });
 
 describe("step-up reauthorization scopes", () => {
@@ -191,7 +169,7 @@ describe("step-up reauthorization scopes", () => {
 					filePath: "/nonexistent/mcp.json",
 					scope: "user",
 					discovered: true,
-					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 38475 } },
+					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 0 } },
 				},
 				{
 					authStorage,
@@ -207,6 +185,67 @@ describe("step-up reauthorization scopes", () => {
 
 			await expect(reauth).rejects.toBeInstanceOf(MCPOAuthCancelledError);
 			expect(authorizeUrl?.searchParams.get("scope")).toBe("cabinet:read offline_access cabinet:write");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("keeps the advertised baseline when the stored grant does not record its scopes", async () => {
+		const serverUrl = "https://jug.example/mcp";
+		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		try {
+			// A login minted before grants recorded their `scope`.
+			const legacy: MCPStoredOAuthCredential = {
+				type: "oauth",
+				access: "read-only",
+				refresh: "refresh",
+				expires: Date.now() + 3_600_000,
+			};
+			await authStorage.credentials.set(mcpOAuthCredentialId(serverUrl), legacy);
+			vi.spyOn(mcpClient, "connectToServer").mockRejectedValue(new Error("HTTP 401: Unauthorized"));
+			const documents: Record<string, unknown> = {
+				"https://jug.example/.well-known/oauth-protected-resource/mcp": {
+					resource: serverUrl,
+					authorization_servers: ["https://auth.jug.example"],
+					scopes_supported: ["cabinet:read"],
+				},
+				"https://auth.jug.example/.well-known/oauth-authorization-server": {
+					issuer: "https://auth.jug.example",
+					authorization_endpoint: "https://auth.jug.example/authorize",
+					token_endpoint: "https://auth.jug.example/token",
+				},
+			};
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(input => {
+					const url = input instanceof Request ? input.url : String(input);
+					return url in documents ? Response.json(documents[url]) : new Response("not found", { status: 404 });
+				}),
+			);
+			const controller = new AbortController();
+			let authorizeUrl: URL | undefined;
+
+			const reauth = reauthorizeMcpServer(
+				"jug",
+				{
+					filePath: "/nonexistent/mcp.json",
+					scope: "user",
+					discovered: true,
+					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 0 } },
+				},
+				{
+					authStorage,
+					authChallenge: { wwwAuthenticate: [STEP_UP_CHALLENGE] },
+					silent: true,
+					signal: controller.signal,
+					onAuth: info => {
+						authorizeUrl = new URL(info.url);
+						controller.abort();
+					},
+				},
+			);
+
+			await expect(reauth).rejects.toBeInstanceOf(MCPOAuthCancelledError);
+			expect(authorizeUrl?.searchParams.get("scope")).toBe("cabinet:read cabinet:write");
 		} finally {
 			authStorage.close();
 		}

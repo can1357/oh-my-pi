@@ -78,9 +78,7 @@ screenSuite("notice", (corpusCase, env) => {
 	};
 	if (inputs.kind === "line") {
 		const message = inputs.message === "**bold** tail (bold)" ? `${BOLD("bold")} tail` : inputs.message;
-		return {
-			node: single(<NoticeLine tone={inputs.tone} message={message} />),
-		};
+		return { node: single(<NoticeLine tone={inputs.tone} message={message} />) };
 	}
 	const native = inputs.native;
 	const message: TspText = typeof native.message === "string" ? native.message : docSpans(native.message);
@@ -104,12 +102,7 @@ screenSuite("status-block", corpusCase => {
 	const inputs = corpusCase.inputs as { rows: StatusRow[] };
 	return {
 		node: single(
-			<StatusBlock
-				rows={inputs.rows.map(row => ({
-					...row,
-					parts: row.parts.map(part => part ?? undefined),
-				}))}
-			/>,
+			<StatusBlock rows={inputs.rows.map(row => ({ ...row, parts: row.parts.map(part => part ?? undefined) }))} />,
 		),
 	};
 });
@@ -123,7 +116,12 @@ screenSuite("status-notice", corpusCase => {
 	};
 	return {
 		node: single(
-			<StatusNotice message={inputs.message} color={inputs.styleFn} toast={inputs.toast} action={inputs.action} />,
+			<StatusNotice
+				message={inputs.message}
+				color={inputs.styleFn}
+				delivery={inputs.toast === false ? "terminal" : "success"}
+				action={inputs.action}
+			/>,
 		),
 	};
 });

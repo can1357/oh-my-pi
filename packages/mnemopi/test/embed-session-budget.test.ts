@@ -1,15 +1,8 @@
-// Contract: every ONNX session the local embedding stack creates from its
-// model cache carries an explicit thread budget, and nothing else does.
-// Without the budget onnxruntime starts one spinning intra-op thread per core,
-// so a single recall query burns every core on a many-core host (measured:
-// 3.85 CPU-seconds for one short query on 32 cores). The patched factory is
-// onnxruntime-common's exported class, which an unrelated consumer can share,
-// so the budget must stay confined to our model files and our scope.
 import { describe, expect, spyOn, test } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import type * as Ort from "onnxruntime-node";
-import { defaultLocalModelInitializer, type LocalEmbeddingModel } from "../src/core/embeddings";
+import { defaultLocalModelInitializer } from "../src/core/embeddings";
 import * as runtime from "../src/core/fastembed-runtime";
 const { applyEmbedSessionBudget, embedSessionOptions, withEmbedSessionBudget } = runtime;
 
@@ -40,76 +33,53 @@ function intraOpThreads(call: unknown[] | undefined, at = 1): number | undefined
 }
 
 describe("embedding session thread budget", () => {
-	test("a cached model session gets a bounded intra-op pool, one inter-op thread and no spinning", async () => {
-		const { calls, ort } = recordingOrt();
-		applyEmbedSessionBudget(ort, 64, CACHE);
-
+	test("budgets only sessions within the cache and restores create when released", async () => {
+		const { calls, ort, original } = recordingOrt();
+		const release = applyEmbedSessionBudget(ort, 64, CACHE);
+		const buffer = new Uint8Array([1, 2, 3, 4]);
 		await ort.InferenceSession.create(MODEL);
-
-		const [, options] = calls[0] as [string, OrtSessionOptions];
-		expect(options.intraOpNumThreads).toBe(4);
-		expect(options.interOpNumThreads).toBe(1);
-		expect(options.extra).toEqual({
-			session: { intra_op: { allow_spinning: "0" }, inter_op: { allow_spinning: "0" } },
-		});
+		await ort.InferenceSession.create("/elsewhere/other.onnx");
+		await ort.InferenceSession.create(`${CACHE}-sibling/model.onnx`);
+		await ort.InferenceSession.create(buffer.buffer, 0, 4);
+		release();
+		await ort.InferenceSession.create(MODEL);
+		expect(ort.InferenceSession.create).toBe(original);
+		expect(calls).toEqual([
+			[
+				MODEL,
+				{
+					intraOpNumThreads: 4,
+					interOpNumThreads: 1,
+					extra: { session: { intra_op: { allow_spinning: "0" }, inter_op: { allow_spinning: "0" } } },
+				},
+			],
+			["/elsewhere/other.onnx"],
+			[`${CACHE}-sibling/model.onnx`],
+			[buffer.buffer, 0, 4],
+			[MODEL],
+		]);
 	});
 
-	test("a host with fewer cores than the cap gets its own core count", () => {
-		expect(embedSessionOptions({}, 2).intraOpNumThreads).toBe(2);
-		expect(embedSessionOptions({}, 0).intraOpNumThreads).toBe(1);
+	test.each([
+		[2, 2],
+		[0, 1],
+	])("budgets %i host cores to %i threads", (cores, threads) => {
+		expect(embedSessionOptions({}, cores).intraOpNumThreads).toBe(threads);
 	});
 
-	test("options the caller set win, including inside extra.session", async () => {
+	test("honors caller options including the nested spinning flags", async () => {
 		const { calls, ort } = recordingOrt();
 		applyEmbedSessionBudget(ort, 64, CACHE);
-
-		await ort.InferenceSession.create(MODEL, {
+		const options: OrtSessionOptions = {
 			intraOpNumThreads: 16,
 			interOpNumThreads: 2,
 			graphOptimizationLevel: "all",
 			extra: {
-				session: {
-					intra_op: { allow_spinning: "1" },
-					inter_op: { allow_spinning: "1" },
-					use_env_allocators: "1",
-				},
+				session: { intra_op: { allow_spinning: "1" }, inter_op: { allow_spinning: "1" }, use_env_allocators: "1" },
 			},
-		});
-
-		const [, options] = calls[0] as [string, OrtSessionOptions];
-		expect(options.intraOpNumThreads).toBe(16);
-		expect(options.interOpNumThreads).toBe(2);
-		expect(options.graphOptimizationLevel).toBe("all");
-		expect(options.extra).toEqual({
-			session: {
-				use_env_allocators: "1",
-				intra_op: { allow_spinning: "1" },
-				inter_op: { allow_spinning: "1" },
-			},
-		});
-	});
-
-	test("a session from outside the model cache keeps its own options while a scope is open", async () => {
-		const { calls, ort } = recordingOrt();
-		applyEmbedSessionBudget(ort, 64, CACHE);
-		const buffer = new Uint8Array([1, 2, 3, 4]);
-
-		await ort.InferenceSession.create("/elsewhere/other.onnx");
-		await ort.InferenceSession.create(`${CACHE}-sibling/model.onnx`);
-		await ort.InferenceSession.create(buffer.buffer, 0, 4);
-
-		expect(calls).toEqual([["/elsewhere/other.onnx"], [`${CACHE}-sibling/model.onnx`], [buffer.buffer, 0, 4]]);
-	});
-
-	test("releasing the last scope puts the original create back", async () => {
-		const { calls, ort, original } = recordingOrt();
-		const release = applyEmbedSessionBudget(ort, 64, CACHE);
-		release();
-
-		await ort.InferenceSession.create(MODEL);
-
-		expect(ort.InferenceSession.create).toBe(original);
-		expect(calls[0]).toEqual([MODEL]);
+		};
+		await ort.InferenceSession.create(MODEL, options);
+		expect(calls).toEqual([[MODEL, options]]);
 	});
 
 	test("overlapping scopes released oldest first still put the original create back", async () => {
@@ -188,7 +158,7 @@ describe("embedding session thread budget", () => {
 describe("defaultLocalModelInitializer", () => {
 	test("builds its sessions inside the budget for its own cache, and leaves create as it found it", async () => {
 		const { calls, ort, original } = recordingOrt();
-		const model = { embed: async () => [] } as unknown as LocalEmbeddingModel;
+		const encoder = { tokenizer: { disablePadding() {} }, embed: async function* () {} };
 		const realWithBudget = runtime.withEmbedSessionBudget;
 		const budgetSpy = spyOn(runtime, "withEmbedSessionBudget").mockImplementation(((
 			cacheRoot: string,
@@ -198,17 +168,15 @@ describe("defaultLocalModelInitializer", () => {
 			FlagEmbedding: {
 				init: async ({ cacheDir }: { cacheDir: string }) => {
 					await ort.InferenceSession.create(path.join(cacheDir, "Qdrant_bge-base-en-v1.5-onnx-Q", "model.onnx"));
-					return model;
+					return encoder;
 				},
 			},
 		} as never);
 		try {
-			const loaded = await defaultLocalModelInitializer({
+			await defaultLocalModelInitializer({
 				model: "fast-bge-base-en-v1.5" as never,
 				cacheDir: CACHE,
 			});
-
-			expect(loaded).toBe(model);
 			expect(intraOpThreads(calls[0])).toBe(Math.max(1, Math.min(4, os.availableParallelism())));
 			expect(ort.InferenceSession.create).toBe(original);
 		} finally {

@@ -1,8 +1,9 @@
 import { Args, type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
-import { formatKey, keyHintPlatform } from "../ui/keys/format";
-import { CLI_THINKING_LEVELS } from "../thinking/levels";
+import { formatKey, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
+import { PREPAINT_MODES } from "../cli/prepaint";
 
 export const launchHelp = {
 	description: "AI coding assistant",
@@ -21,6 +22,9 @@ export const launchHelp = {
 		smol: Flags.string({ description: "Smol/fast model for lightweight tasks (or PI_SMOL_MODEL env)" }),
 		slow: Flags.string({ description: "Slow/reasoning model for thorough analysis (or PI_SLOW_MODEL env)" }),
 		plan: Flags.string({ description: "Plan model for architectural planning (or PI_PLAN_MODEL env)" }),
+		preset: Flags.string({
+			description: "Start on a saved model preset (its role models and default thinking level)",
+		}),
 		goal: Flags.string({
 			description:
 				"Start fresh in goal mode (interactive only; bypasses autoResume; no positional prompt, startup plan mode, or explicit resume)",
@@ -42,9 +46,12 @@ export const launchHelp = {
 		"api-key": Flags.string({ description: "API key (defaults to env vars)" }),
 		"system-prompt": Flags.string({ description: "System prompt (default: coding assistant prompt)" }),
 		"system-prompt-template": Flags.string({
-			description: "Handlebars system prompt template (mutually exclusive with --system-prompt)",
+			description: "System prompt template (mutually exclusive with --system-prompt)",
 		}),
 		"append-system-prompt": Flags.string({ description: "Append text or file contents to the system prompt" }),
+		"agent-name": Flags.string({
+			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
+		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
 		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
@@ -70,7 +77,11 @@ export const launchHelp = {
 		}),
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
+		"from-agy": Flags.boolean({ description: "Import an Antigravity CLI (agy) session into OMP" }),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
+		"session-id": Flags.string({
+			description: "Open the session with this ID (a lowercase UUID), or start one under it",
+		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
 		models: Flags.string({
 			description: `Comma-separated model patterns for ${formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() })} cycling`,
@@ -106,7 +117,7 @@ export const launchHelp = {
 		}),
 		"wait-async": Flags.boolean({
 			description:
-				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result (async.printWake); no time limit unless --max-time is set",
+				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result, even when async.printWake is off; no time limit unless --max-time is set",
 		}),
 		"external-thinking": Flags.boolean({
 			description:
@@ -123,6 +134,13 @@ export const launchHelp = {
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
+		skill: Flags.string({
+			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
+			multiple: true,
+		}),
+		"only-mcp": Flags.string({
+			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
+		}),
 		"no-rules": Flags.boolean({ description: "Disable rules discovery and loading" }),
 		"no-context-files": Flags.boolean({ description: "Disable context files (AGENTS.md, CLAUDE.md, ...)" }),
 		export: Flags.string({ description: "Export session file to HTML and exit" }),
@@ -139,11 +157,25 @@ export const launchHelp = {
 			description:
 				"Animation preset: full (default), reduced (250 ms spinners, no shimmer or blink), or none (static). Overrides tui.motion and PI_MOTION for this run",
 		}),
+		prepaint: Flags.string({
+			description:
+				"Draw the composer before startup finishes: on (default; skipped when other flags or a --config overlay would change that frame), off, or force",
+			options: [...PREPAINT_MODES],
+		}),
 		"no-ui": Flags.boolean({
 			description: "With --mode rpc or rpc-ui: run extensions headless (rpc-ui tool UI remains enabled)",
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
+		"output-schema": Flags.string({
+			description:
+				"Headless runs only: end the run with a yield whose data matches this schema (JTD or JSON Schema), inline JSON or a file path; adds the yield tool, also under --no-tools",
+		}),
+		"output-schema-mode": Flags.string({
+			options: ["strict", "permissive"],
+			description:
+				"With --output-schema: strict (default) fails a result that violates the schema (exit 4); permissive accepts data the yield tool let through after its retries, and warns",
+		}),
 		"warn-cost": Flags.string({
 			description: "Warn once when the session's spend, subagents included, reaches this many USD",
 		}),
@@ -170,6 +202,7 @@ export const launchHelp = {
 		`# Pick a session back up after a crash, subagents included\n  ${APP_NAME} --restore ~/.omp/agent/sessions/--path--/session.jsonl`,
 		`# Create a shell shortcut for a work profile\n  ${APP_NAME} --profile work --alias omp-work`,
 		`# Use different model (fuzzy matching)\n  ${APP_NAME} --model opus "Help me refactor this code"`,
+		`# Start on a saved model preset\n  ${APP_NAME} --preset deep "Help me refactor this code"`,
 		`# Limit model cycling to specific models\n  ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o`,
 		`# Export a session file to HTML\n  ${APP_NAME} --export ~/.omp/agent/sessions/--path--/session.jsonl`,
 	],

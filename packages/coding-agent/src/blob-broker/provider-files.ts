@@ -1,4 +1,4 @@
-import type { AuthStorage, Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { contextHasImages, decorateContextProviderFiles } from "./context-images";
 import {
@@ -11,39 +11,10 @@ import {
 	type ProviderFileHandle,
 	toProviderFileReference,
 } from "./provider-file-types";
-import { ANTHROPIC_FILES_OAUTH_SCOPE, createAnthropicFileClient } from "./provider-files-anthropic";
+import type { ProviderFileCredentialResolver } from "./provider-file-credential";
+import { createAnthropicFileClient } from "./provider-files-anthropic";
 import { createGeminiProviderFileClient } from "./provider-files-gemini";
 import { createOpenAIFileClient } from "./provider-files-openai";
-
-/** Resolve the current account credential for a model without retaining it. */
-export type ProviderFileCredentialResolver = (model: Model) => Promise<string | undefined>;
-
-/** OAuth scope a provider's Files API needs of a subscription grant. */
-const FILE_UPLOAD_SCOPES: Partial<Record<string, string>> = { anthropic: ANTHROPIC_FILES_OAUTH_SCOPE };
-
-/**
- * The model's request credential when it may upload provider files. A stored
- * OAuth login whose recorded grant lacks the provider's file scope (Anthropic's
- * 1-year login has no `user:file_upload`) yields none, so its images take the
- * other backends without a doomed upload. Unrecorded scopes count as granted.
- */
-export async function resolveProviderFileCredential(
-	registry: {
-		authStorage: AuthStorage;
-		getApiKey(model: Model, sessionId?: string): Promise<string | undefined>;
-	},
-	model: Model,
-	sessionId?: string,
-): Promise<string | undefined> {
-	const key = await registry.getApiKey(model, sessionId);
-	const scope = FILE_UPLOAD_SCOPES[model.provider];
-	if (!key || !scope) return key;
-	for (const { credential } of registry.authStorage.credentials.list(model.provider)) {
-		if (credential.type !== "oauth" || credential.access !== key) continue;
-		return credential.scope === undefined || credential.scope.split(" ").includes(scope) ? key : undefined;
-	}
-	return key;
-}
 
 /** Select a provider-native file client for a model and resolved credential. */
 export type ProviderFileClientFactory = (model: Model, credential: string) => ProviderFileClient | null;
@@ -53,22 +24,6 @@ const DEFAULT_CLIENT_FACTORIES: readonly ProviderFileClientFactory[] = [
 	createAnthropicFileClient,
 	createOpenAIFileClient,
 ];
-
-function imageBlocks(context: Context): ImageContent[] {
-	const blocks: ImageContent[] = [];
-	for (const message of context.messages) {
-		if (
-			(message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") ||
-			!Array.isArray(message.content)
-		) {
-			continue;
-		}
-		for (const block of message.content) {
-			if (block.type === "image") blocks.push(block);
-		}
-	}
-	return blocks;
-}
 
 function decodeImage(block: ImageContent): Uint8Array | undefined {
 	if (block.data.length === 0) return undefined;
@@ -127,7 +82,7 @@ export class ProviderFileManager {
 
 	async decorateContext(context: Context, model: Model): Promise<Context> {
 		if (!model.input.includes("image") || !contextHasImages(context)) return context;
-		const images = imageBlocks(context);
+		const images = Array.from(messageImageBlocks(context.messages));
 		if (!images.some(block => !block.url && block.data.length > 0)) return context;
 
 		let credential: string | undefined;
@@ -199,7 +154,9 @@ export class ProviderFileManager {
 
 	/** Remove cached handles carried by a provider-rejected request. */
 	async invalidateContext(context: Context, model: Model): Promise<void> {
-		const blocks = imageBlocks(context).filter(block => block.providerFile !== undefined && block.data.length > 0);
+		const blocks = Array.from(messageImageBlocks(context.messages)).filter(
+			block => block.providerFile !== undefined && block.data.length > 0,
+		);
 		if (blocks.length === 0) return;
 		let credential: string | undefined;
 		try {

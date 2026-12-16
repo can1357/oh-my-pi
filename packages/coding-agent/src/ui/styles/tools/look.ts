@@ -3,8 +3,9 @@
  *
  * The transcript's tool block (`omp.tool.*`, see `./block.ts`) handles what
  * every tool shares: transcript margins, hidden activity, compact presenter
- * lines and viewport allocations. Everything inside is the look's: the frame,
- * the head, the sections, the footer. A look is chosen by the node's
+ * lines, concise activity rows and viewport allocations. Everything inside
+ * is the look's: the frame, the head, the sections, the footer. A look is
+ * chosen by the node's
  * `term.look` (set by the presenter's view), else the tool name, else the
  * generic `default` card.
  *
@@ -12,8 +13,10 @@
  * nodes carry the data, the look decides the rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
+import type { HubRecentLine } from "../pickers/agent-hub";
 
 /** Terminal-only facts on a `tool` node's `term` prop (the tool block's plus the view's). */
 export interface ToolTerm {
@@ -23,8 +26,13 @@ export interface ToolTerm {
 	readonly label?: string;
 	/** Application clock time the call started executing; running clocks count from it. */
 	readonly startedAt?: number;
-	/** An extension presenter's compact presentation: its own label and rows, or the bare summary row. */
-	readonly compact?: "label" | "bare";
+	/**
+	 * A one-row presentation: an extension presenter's own label and rows, its bare summary row, or
+	 * the concise row ({@link activityLine}, `display.toolActivity: concise`).
+	 */
+	readonly compact?: "label" | "bare" | "concise";
+	/** The concise row: the call in the Agent Hub's recent-activity format. */
+	readonly activityLine?: HubRecentLine;
 	/** The compact row's summary: bold label, muted detail. */
 	readonly activity?: { readonly label: string; readonly detail?: string };
 	/** Still executing (no settled result, not sealed): compact rows spin (animated looks) and count seconds. */
@@ -86,9 +94,37 @@ export interface ToolLook {
 
 const looks = new Map<string, ToolLook>();
 
-/** Register the look `key` (a tool name, or a shared look a view names in `term.look`). */
+/** Nodes whose look already failed and was logged. */
+const failedNodes = new WeakSet<UiNode>();
+
+/**
+ * Register the look `key` (a tool name, or a shared look a view names in `term.look`). Views carry
+ * model-supplied args before validation: a look that throws on wrong-typed ones paints the generic card.
+ */
 export function defineToolLook(key: string, look: ToolLook): void {
-	looks.set(key, look);
+	if (key === "default") {
+		looks.set(key, look);
+		return;
+	}
+	looks.set(key, {
+		...look,
+		paint: (node, cx) => {
+			try {
+				return look.paint(node, cx);
+			} catch (error) {
+				const fallback = looks.get("default");
+				if (!fallback) throw error;
+				if (!failedNodes.has(node)) {
+					failedNodes.add(node);
+					logger.warn("Tool look failed; painting the generic card", {
+						look: key,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				return fallback.paint(node, cx);
+			}
+		},
+	});
 }
 
 /** The look registered as `key`. */

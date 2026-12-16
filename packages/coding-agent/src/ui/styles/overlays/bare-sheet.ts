@@ -1,26 +1,10 @@
-/**
- * `omp.sheet.bare`: a sheet whose content draws its own look in the terminal
- * (an extension's `ctx.ui.custom` overlay, the git shortcuts). The overlay
- * adds no frame: its children stack at its width. On the whole screen a
- * single child is offered the screen's height, and the rows it leaves are
- * split above and below it.
- */
-import { type Block, defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
-import { padTo } from "@oh-my-pi/pi-tui/text/width";
+/** `omp.sheet.bare`: a frameless sheet whose children draw their own look, centered vertically on the whole screen. */
+import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { stackChildren } from "./frameless";
 
 defineRolePainter("overlay", "omp.sheet.bare", (node, cx): Block => {
-	const rows: string[] = [];
-	const hits: Hit[] = [];
-	let cursor: Block["cursor"];
-	const children = node.children();
-	for (const child of children) {
-		const block = cx.paint(child, cx.width, children.length === 1 ? cx.height : undefined);
-		const at = rows.length;
-		if (block.cursor) cursor = { row: block.cursor.row + at, col: block.cursor.col };
-		for (const hit of block.hits ?? []) hits.push({ ...hit, row: hit.row + at });
-		// The sheet owns its whole width: cells a row leaves are blank, not what lies under it.
-		for (const row of block.rows) rows.push(padTo(row, cx.width));
-	}
+	// The sheet owns its whole width: cells a row leaves are blank, not what lies under it.
+	const { rows, hits, cursor } = stackChildren(node, cx, true);
 	if (cx.height === undefined) return cursor ? { rows, hits, cursor } : { rows, hits };
 	rows.length = Math.min(rows.length, cx.height);
 	const lead = Math.floor((cx.height - rows.length) / 2);

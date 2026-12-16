@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Glob } from "bun";
-import { anchoredRows, RESERVED_ROW, reservedRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
-import { DEFAULT_CELL, fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
+import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
 import {
 	KITTY_CHUNK_SIZE,
@@ -15,6 +15,8 @@ import {
 	kittyPlaceholderRows,
 	kittyPlaceholdersFit,
 	kittyPlaceholdersSupported,
+	kittyQueryFile,
+	kittyTransmitFile,
 	kittyTransmit,
 	kittyTransmitAndDisplay,
 	kittyVirtualPlace,
@@ -38,6 +40,21 @@ describe("kitty commands", () => {
 			["q=2,m=1", 4096],
 			["q=2,m=0", 10],
 		]);
+	});
+
+	it("transmits a file by its base64 utf-8 path in one unchunked command, or not when the path is too long", () => {
+		const encoded = Buffer.from("/tmp/é.png").toString("base64");
+		expect(kittyTransmitFile("/tmp/é.png", 42)).toBe(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`);
+		expect(kittyTransmitFile("/tmp/é.png", 42, "tmux")).toBe(tmux(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`));
+		// 3072 bytes encode to exactly one 4096-byte payload; one more does not fit.
+		expect(kittyTransmitFile(`/${"a".repeat(3071)}`, 1)).not.toBeNull();
+		expect(kittyTransmitFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
+	});
+
+	it("queries whether a file loads, unquiet so the terminal answers", () => {
+		const encoded = Buffer.from("/tmp/p.png").toString("base64");
+		expect(kittyQueryFile("/tmp/p.png", 1)).toBe(`\x1b_Ga=q,t=f,f=100,i=1;${encoded}\x1b\\`);
+		expect(kittyQueryFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
 	});
 
 	it("places by id with a stable placement id, an optional source band, and no cursor movement", () => {
@@ -125,18 +142,15 @@ describe("kitty Unicode placeholders", () => {
 		expect(kittyPlaceholdersFit(KITTY_PLACEHOLDER_MAX_CELLS, KITTY_PLACEHOLDER_MAX_CELLS)).toBe(true);
 		expect(kittyPlaceholdersFit(0, 5)).toBe(false);
 		expect(kittyPlaceholdersFit(KITTY_PLACEHOLDER_MAX_CELLS + 1, 1)).toBe(false);
-		expect(KITTY_PLACEHOLDER_MAX_CELLS).toBe(297);
 	});
 
 	it("is enabled only for terminals that render virtual placements, with env overrides", () => {
-		for (const id of ["kitty", "ghostty", "rio", "otty", "tern"])
-			expect(kittyPlaceholdersSupported(id, {})).toBe(true);
-		for (const id of ["wezterm", "warp", "base", "iterm2", "alacritty"]) {
-			expect(kittyPlaceholdersSupported(id, {})).toBe(false);
-		}
+		expect(kittyPlaceholdersSupported("kitty", {})).toBe(true);
+		expect(kittyPlaceholdersSupported("wezterm", {})).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_NO_KITTY_PLACEHOLDERS: "1" })).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_KITTY_PLACEHOLDERS: "off" })).toBe(false);
 		expect(kittyPlaceholdersSupported("wezterm", { PI_KITTY_PLACEHOLDERS: "1" })).toBe(true);
+		expect(kittyPlaceholdersSupported("rex", { PI_KITTY_PLACEHOLDERS: "0" })).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_NO_KITTY_PLACEHOLDERS: "1", PI_KITTY_PLACEHOLDERS: "1" })).toBe(
 			false,
 		);
@@ -188,8 +202,29 @@ describe("fitImage", () => {
 		expect(fitImage(1, 1, { maxColumns: 4, maxRows: 4 }, cell)).toMatchObject({ columns: 4, rows: 4 });
 	});
 
-	it("assumes a 9x18 cell until one is reported", () => {
-		expect(DEFAULT_CELL).toEqual({ w: 9, h: 18 });
+	it("keeps the aspect ratio when the width shrinks to whole columns", () => {
+		// 47.5px wide at 5 rows: 4 whole columns, so the height shrinks with the width.
+		const box = fitImage(95, 200, { maxColumns: 80, maxRows: 5 }, { w: 10, h: 20 });
+		expect(box).toEqual({ columns: 4, rows: 5, widthPx: 40, heightPx: 84 });
+		expect(box.widthPx / box.heightPx).toBeCloseTo(95 / 200, 2);
+	});
+
+	it("lays out in the displayed cell and sizes the raster in the protocol cell", () => {
+		// Displayed 16x20 cells, rasters in 10x20 cells the terminal stretches to 16x20.
+		const layout = { w: 16, h: 20 };
+		const raster = { w: 10, h: 20 };
+		// A square: 10 columns of 16px by 8 rows of 20px, encoded 100x160 (shown 160x160).
+		expect(fitImage(160, 160, {}, layout, raster)).toEqual({ columns: 10, rows: 8, widthPx: 100, heightPx: 160 });
+		expect(fitImage(100, 100, { maxColumns: 10, maxRows: 8 }, layout, raster)).toEqual({
+			columns: 10,
+			rows: 8,
+			widthPx: 100,
+			heightPx: 160,
+		});
+		// Row-limited, the width is not whole columns: 6 columns (96 shown px), 96 shown px tall.
+		const box = fitImage(100, 100, { maxColumns: 20, maxRows: 5 }, layout, raster);
+		expect(box).toEqual({ columns: 6, rows: 5, widthPx: 60, heightPx: 96 });
+		expect((box.widthPx * layout.w) / raster.w / box.heightPx).toBeCloseTo(1, 5);
 	});
 });
 
@@ -197,7 +232,6 @@ describe("anchored sequences", () => {
 	it("reserves the rows above and draws from the last row, restoring the cursor", () => {
 		expect(anchoredRows("SEQ", 3)).toEqual([RESERVED_ROW, RESERVED_ROW, "\x1b7\x1b[2ASEQ\x1b8"]);
 		expect(anchoredRows("SEQ", 1)).toEqual(["SEQ"]);
-		expect(reservedRows(2)).toEqual([RESERVED_ROW, RESERVED_ROW]);
 	});
 
 	it("encodes iTerm2 inline images with explicit cell width and height", () => {

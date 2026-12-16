@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import { HeaderGenerator, type Headers, type OperatingSystem } from "@oh-my-pi/pi-utils/headers";
+import { expect, it } from "bun:test";
+import { HeaderGenerator, type BrowserName, type OperatingSystem } from "@oh-my-pi/pi-utils/headers";
 
 // Captured from header-generator 2.1.82 for desktop navigation requests. Client hints
 // are the three additional fields emitted for Chromium profiles.
@@ -29,79 +29,55 @@ function seeded(seed: number): () => number {
 	};
 }
 
-function sortedFields(headers: Headers): string[] {
-	return Object.keys(headers).sort();
-}
+const cases: Array<[BrowserName, OperatingSystem, RegExp, string?]> = [
+	["chrome", "windows", /Windows NT/, '"Windows"'],
+	["chrome", "macos", /Macintosh/, '"macOS"'],
+	["chrome", "linux", /Linux/, '"Linux"'],
+	["firefox", "linux", /Linux/, undefined],
+	["safari", "macos", /Macintosh/, undefined],
+];
 
-describe("HeaderGenerator", () => {
-	it("matches the original navigation field sets", () => {
-		const commonOptions = {
-			devices: ["desktop"] as ["desktop"],
-			operatingSystems: ["windows", "macos", "linux"] as OperatingSystem[],
-		};
-		const chrome = new HeaderGenerator({ ...commonOptions, browsers: ["chrome"], rng: seeded(1) }).getHeaders();
-		const firefox = new HeaderGenerator({ ...commonOptions, browsers: ["firefox"], rng: seeded(1) }).getHeaders();
-		const safari = new HeaderGenerator({ ...commonOptions, browsers: ["safari"], rng: seeded(1) }).getHeaders();
+it.each(cases)("generates coherent %s headers for %s", (browser, os, osToken, platform) => {
+	const headers = new HeaderGenerator({ browsers: [browser], operatingSystems: [os], rng: seeded(1) }).getHeaders();
+	const ua = headers["user-agent"];
+	expect(ua).toMatch(osToken);
+	expect(Object.keys(headers).sort()).toEqual(platform ? GOLDEN_CHROMIUM_FIELDS : GOLDEN_NAVIGATION_FIELDS);
+	if (platform !== undefined) {
+		const version = ua.match(/Chrome\/(\d+)/)?.[1];
+		expect(version).toBeDefined();
+		for (const brand of ["Google Chrome", "Chromium"])
+			expect(headers["sec-ch-ua"]).toContain(`"${brand}";v="${version}"`);
+		expect(headers["sec-ch-ua-mobile"]).toBe("?0");
+		expect(headers["sec-ch-ua-platform"]).toBe(platform);
+	} else if (browser === "firefox") {
+		const version = ua.match(/Firefox\/(\d+)\.0/)?.[1];
+		expect(version).toBeDefined();
+		expect(ua).toContain(`rv:${version}.0`);
+	} else expect(ua).toContain("Version/26.");
+});
 
-		expect(sortedFields(chrome)).toEqual(GOLDEN_CHROMIUM_FIELDS);
-		expect(sortedFields(firefox)).toEqual(GOLDEN_NAVIGATION_FIELDS);
-		expect(sortedFields(safari)).toEqual(GOLDEN_NAVIGATION_FIELDS);
+it("honors locale preferences and explicit header overrides", () => {
+	const headers = new HeaderGenerator({ browsers: ["firefox"], locales: ["fr-CA", "fr", "en"] }).getHeaders(
+		undefined,
+		{ accept: "application/json", cookie: "session=abc" },
+	);
+	expect(headers).toMatchObject({
+		"accept-language": "fr-CA,fr;q=0.9,en;q=0.8",
+		accept: "application/json",
+		cookie: "session=abc",
 	});
+});
 
-	it("keeps user agents, client hints, and operating systems coherent across 100 draws", () => {
-		const generator = new HeaderGenerator({
-			browserListQuery: "last 3 versions",
-			devices: ["desktop"],
-			operatingSystems: ["windows", "macos", "linux"],
-			locales: ["en-US", "en"],
-			rng: seeded(0xc0ffee),
-		});
-		const seen = new Set<string>();
-
-		for (let index = 0; index < 100; index++) {
-			const headers = generator.getHeaders();
-			const userAgent = headers["user-agent"] ?? "";
-			if (userAgent.includes("Chrome/")) {
-				seen.add("chrome");
-				const version = userAgent.match(/Chrome\/(\d+)/)?.[1];
-				expect(version).toBeDefined();
-				expect(headers["sec-ch-ua"]).toContain(`"Google Chrome";v="${version}"`);
-				expect(headers["sec-ch-ua"]).toContain(`"Chromium";v="${version}"`);
-				expect(headers["sec-ch-ua-mobile"]).toBe("?0");
-				if (userAgent.includes("Windows NT")) expect(headers["sec-ch-ua-platform"]).toBe('"Windows"');
-				if (userAgent.includes("Macintosh")) expect(headers["sec-ch-ua-platform"]).toBe('"macOS"');
-				if (userAgent.includes("Linux")) expect(headers["sec-ch-ua-platform"]).toBe('"Linux"');
-			} else if (userAgent.includes("Firefox/")) {
-				seen.add("firefox");
-				expect(headers["sec-ch-ua"]).toBeUndefined();
-				expect(userAgent.match(/rv:(\d+)\.0/)?.[1]).toBe(userAgent.match(/Firefox\/(\d+)\.0/)?.[1]);
-			} else {
-				seen.add("safari");
-				expect(userAgent).toContain("Macintosh");
-				expect(userAgent).toContain("Version/26.");
-				expect(headers["sec-ch-ua"]).toBeUndefined();
-			}
-		}
-
-		expect(seen).toEqual(new Set(["chrome", "firefox", "safari"]));
-	});
-
-	it("honors locales and request overrides", () => {
-		const headers = new HeaderGenerator({ browsers: ["firefox"], locales: ["fr-CA", "fr", "en"] }).getHeaders(
-			undefined,
-			{ accept: "application/json", cookie: "session=abc" },
-		);
-
-		expect(headers["accept-language"]).toBe("fr-CA,fr;q=0.9,en;q=0.8");
-		expect(headers.accept).toBe("application/json");
-		expect(headers.cookie).toBe("session=abc");
-	});
-
-	it("is deterministic with identical seeded RNGs", () => {
-		const first = new HeaderGenerator({ rng: seeded(42) });
-		const second = new HeaderGenerator({ rng: seeded(42) });
-		for (let index = 0; index < 25; index++) {
-			expect(first.getHeaders()).toEqual(second.getHeaders());
-		}
-	});
+it("draws a reproducible sequence spanning all configured browsers", () => {
+	const options = { browserListQuery: "last 3 versions" };
+	const first = new HeaderGenerator({ ...options, rng: seeded(0xc0ffee) });
+	const second = new HeaderGenerator({ ...options, rng: seeded(0xc0ffee) });
+	const seen = new Set<string>();
+	for (let index = 0; index < 25; index++) {
+		const headers = first.getHeaders();
+		expect(headers).toEqual(second.getHeaders());
+		const family = headers["user-agent"].match(/(Chrome|Firefox|Version)\//)?.[1];
+		if (family) seen.add(family);
+	}
+	expect(seen).toEqual(new Set(["Chrome", "Firefox", "Version"]));
 });

@@ -9,7 +9,12 @@
  * the last `page.dock` of them, and whose `layer` holds whatever the program
  * opened above the page. While it is up the inline surface sends nothing and
  * takes no input; it catches up when the page closes. Two pages in a row
- * share one screen surface when they have the same role.
+ * share one screen surface when they have the same role. A parked inline
+ * transcript (`surface.coverInline`) uses a screen surface too, with the current
+ * regions as its content, which Tern draws in place of the inline surface
+ * (`inline:true`); uncovering the inline surface sends only its changes. A
+ * terminal without the `inline` feature would draw it as a page, so there the
+ * inline surface shows the current regions itself.
  *
  * A page whose only child is a `picker` or `prefs` node is no page: those
  * kinds are sheets of their own, so the child goes into `layer` bare, over
@@ -20,6 +25,7 @@
  * the root of the key and event paths of what it holds, so handlers on it
  * keep working.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import type { TspFrame } from "@oh-my-pi/pi-wire";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent } from "../events";
@@ -52,8 +58,6 @@ interface Page {
 	readonly role: string | undefined;
 	readonly dock: number;
 }
-
-const NONE: readonly UiNode[] = [];
 
 function pageOf(node: UiNode): PageProps | undefined {
 	if (node.kind !== "overlay") return undefined;
@@ -102,7 +106,7 @@ export class NativeSurfaces {
 	readonly #page: Accessor<Page | undefined>;
 	readonly #inline: NativeBackend;
 	readonly #pageSurface: Surface;
-	#screen: { readonly backend: NativeBackend; readonly role: string | undefined } | undefined;
+	#screen: { readonly backend: NativeBackend; readonly role: string | undefined; readonly page: boolean } | undefined;
 	#connection: TspConnection | undefined;
 	#unwatch: (() => void) | undefined;
 
@@ -119,12 +123,12 @@ export class NativeSurfaces {
 			...this.#shared(),
 			...(options.role === undefined ? {} : { role: options.role }),
 			surface: { ...surface, layer: below },
-			active: () => page() === undefined,
+			active: () => page() === undefined && !this.#covered(),
 			parentOf: top => this.#parentOf(top, undefined),
 		});
 		const split = (dock: boolean): readonly UiNode[] => {
 			const top = page();
-			if (!top) return NONE;
+			if (!top) return dock ? surface.dock() : surface.main();
 			const children = top.node.children();
 			const at = Math.max(0, children.length - top.dock);
 			return dock ? children.slice(at) : top.dock === 0 ? children : children.slice(0, at);
@@ -134,7 +138,7 @@ export class NativeSurfaces {
 			dock: computed(() => split(true)),
 			layer: computed(() => {
 				const top = page();
-				return top ? bare(surface.layer().slice(top.index + 1)) : NONE;
+				return top ? bare(surface.layer().slice(top.index + 1)) : below();
 			}),
 			focused: surface.focused,
 			focus: node => surface.focus(node),
@@ -158,9 +162,14 @@ export class NativeSurfaces {
 		this.#connection = connection;
 		this.#inline.start(connection);
 		this.#unwatch = createRoot(dispose => {
-			effect(() => this.#sync(this.#page()));
+			effect(() => this.#sync(this.#page(), this.#covered()));
 			return dispose;
 		});
+	}
+
+	/** Whether a parked inline transcript is covered: the terminal draws a screen surface in its place (`inline`). */
+	#covered(): boolean {
+		return this.#options.surface.coverInline?.() === true && this.#connection?.hasFeature("inline") === true;
 	}
 
 	/** Close every surface; `keep` leaves the inline surface's `main` in scrollback (and adoptable). */
@@ -182,6 +191,19 @@ export class NativeSurfaces {
 	/** Describe again the settled block of the inline surface holding `node` (see {@link Host.redescribe}). */
 	redescribe(node: UiNode): void {
 		this.#inline.redescribe(node);
+		this.#screen?.backend.redescribe(node);
+	}
+
+	/** Send what changed on every open surface now instead of at its frame timer (see {@link Host.presentNow}). */
+	flush(): void {
+		this.#inline.flush();
+		this.#screen?.backend.flush();
+	}
+
+	/** The inline surface's `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#inline.renew();
+		if (this.#screen && !this.#screen.page) this.#screen.backend.renew();
 	}
 
 	/** Route `event` to the surface on top as if the terminal sent it (no interception). */
@@ -201,12 +223,13 @@ export class NativeSurfaces {
 		return this.#options.surface.layer().find(node => sheetOf(node) === top);
 	}
 
-	#sync(page: Page | undefined): void {
+	#sync(page: Page | undefined, cover: boolean): void {
 		const connection = this.#connection;
 		if (!connection) return;
-		const role = page ? (page.role ?? this.#options.role) : undefined;
+		const covered = page !== undefined || cover;
+		const role = page?.role ?? this.#options.role;
 		const open = this.#screen;
-		if (open && (!page || open.role !== role)) {
+		if (open && (!covered || open.role !== role || open.page !== (page !== undefined))) {
 			// A page with another role is another surface: the terminal styles it by the role it opened with.
 			this.#screen = undefined;
 			try {
@@ -215,19 +238,26 @@ export class NativeSurfaces {
 				open.backend.dispose();
 			}
 		}
-		if (!page) {
+		if (!covered) {
+			if (open) logger.debug("TSP: page closed; the inline surface takes input again", { sf: this.#inline.id });
 			this.#inline.requestFrame();
 			return;
 		}
 		if (this.#screen) return;
+		// A page the terminal never shows leaves the session frozen: say when one takes over.
+		logger.debug("TSP: page covers the inline surface; it takes no input until the page closes", {
+			sf: this.#inline.id,
+			role,
+		});
 		const backend = new NativeBackend({
 			...this.#shared(),
 			surface: this.#pageSurface,
 			mode: "screen",
+			...(page ? {} : { inline: true }),
 			...(role === undefined ? {} : { role }),
 			parentOf: top => this.#parentOf(top, this.#page()),
 		});
-		this.#screen = { backend, role };
+		this.#screen = { backend, role, page: page !== undefined };
 		backend.start(connection);
 	}
 }

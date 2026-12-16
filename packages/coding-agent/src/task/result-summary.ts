@@ -76,6 +76,8 @@ export function formatTaskResultSummary(
 			agentName: result.agent,
 			id: result.id,
 			status,
+			model: result.resolvedModel,
+			fallback: result.resolvedModelIsFallback === true,
 			duration: formatDuration(options.totalDurationMs),
 			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
 			error: error === undefined ? undefined : escapeHarnessTags(error),
@@ -89,6 +91,11 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			handedOffJobs: result.handedOffJobs?.map(job => ({
+				...job,
+				label: escapeHarnessTags(job.label),
+				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
+			})),
 		});
 	if (result.outputPath === undefined) return render(false);
 	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);

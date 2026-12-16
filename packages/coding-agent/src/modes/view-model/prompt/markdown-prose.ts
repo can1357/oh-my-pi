@@ -1,4 +1,4 @@
-import { FENCE_RE } from "../../../utils/render-utils";
+import { closesFence, openingFence } from "../../../utils/render-utils";
 
 /**
  * Markdown structure awareness for the magic-keyword affordances (see
@@ -150,6 +150,12 @@ function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): numb
 	return close;
 }
 
+/** An inline code span standing in prose: `from` at its opening backticks, `to` just past its closing run. */
+export interface CodeSpan {
+	readonly from: number;
+	readonly to: number;
+}
+
 /**
  * Return a copy of `text` with identical length (indices map 1:1) where every
  * character inside a non-prose region is replaced by a space. Non-prose regions
@@ -158,8 +164,17 @@ function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): numb
  * that could open such a region is returned unchanged.
  */
 export function maskNonProse(text: string): string {
+	return splitNonProse(text).prose;
+}
+
+/**
+ * {@link maskNonProse}'s copy of `text` as `prose`, with the inline code spans it blanked that
+ * stand in prose (never inside fenced code or HTML) as `codeSpans`, in text order.
+ */
+export function splitNonProse(text: string): { readonly prose: string; readonly codeSpans: readonly CodeSpan[] } {
+	const codeSpans: CodeSpan[] = [];
 	if (!text.includes("`") && !text.includes("<") && !text.includes("~~~")) {
-		return text;
+		return { prose: text, codeSpans };
 	}
 	const n = text.length;
 	const masked = new Uint8Array(n);
@@ -172,26 +187,17 @@ export function maskNonProse(text: string): string {
 		let nl = text.indexOf("\n", lineStart);
 		if (nl < 0) nl = n;
 		const line = text.slice(lineStart, nl);
-		const open = FENCE_RE.exec(line);
 		if (fenceChar) {
 			for (let p = lineStart; p < nl; p++) masked[p] = 1;
-			// A closing fence is the same char, at least as long, with nothing else on the line.
-			if (
-				open &&
-				open[2]![0] === fenceChar &&
-				open[2]!.length >= fenceLen &&
-				line.slice(open[1]!.length + open[2]!.length).trim() === ""
-			) {
+			if (closesFence(line, fenceChar, fenceLen)) {
 				fenceChar = "";
 				fenceLen = 0;
 			}
-		} else if (open) {
-			const marker = open[2]!;
-			const ch = marker[0]!;
-			// A backtick fence's info string may not contain a backtick.
-			if (!(ch === "`" && line.slice(open[1]!.length + marker.length).includes("`"))) {
-				fenceChar = ch;
-				fenceLen = marker.length;
+		} else {
+			const fence = openingFence(line);
+			if (fence) {
+				fenceChar = fence.char;
+				fenceLen = fence.len;
 				for (let p = lineStart; p < nl; p++) masked[p] = 1;
 			}
 		}
@@ -212,6 +218,7 @@ export function maskNonProse(text: string): string {
 			const close = findBacktickClose(text, runEnd, n, runEnd - i, masked);
 			if (close >= 0) {
 				for (let p = i; p < close; p++) masked[p] = 1;
+				codeSpans.push({ from: i, to: close });
 				i = close;
 			} else {
 				i = runEnd;
@@ -230,7 +237,7 @@ export function maskNonProse(text: string): string {
 	for (let p = 0; p < n; p++) {
 		if (masked[p] && arr[p] !== "\n") arr[p] = " ";
 	}
-	return arr.join("");
+	return { prose: arr.join(""), codeSpans };
 }
 
 /**

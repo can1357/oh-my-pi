@@ -12,7 +12,7 @@
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figures`).
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
-import { lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { lexMarkdown, linkDefinitions } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
@@ -44,6 +44,16 @@ export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): b
 	return (svg && SVG_FENCE.test(text)) || (embeds && EMBED_LINE.test(text));
 }
 
+/**
+ * A streaming reply without the embed tag still being written on its last line: Tern shows the
+ * embed once the tag closes, not its source letter by letter.
+ */
+export function holdPartialEmbed(text: string): string {
+	const start = text.lastIndexOf("\n") + 1;
+	const line = text.slice(start);
+	return EMBED_LINE.test(line) && !parseEmbed(line.trim()) ? text.slice(0, start) : text;
+}
+
 function closedFence(raw: string): boolean {
 	const opener = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
 	const closer = /\n {0,3}(`{3,}|~{3,})[ \t]*\n?$/.exec(raw)?.[1];
@@ -70,10 +80,7 @@ export function figureSegments(
 	};
 	const tokens = lexMarkdown(text);
 	// Reference links can use definitions on either side of a figure.
-	const definitions = tokens
-		.filter(token => token.type === "def")
-		.map(token => token.raw.trimEnd())
-		.join("\n");
+	const definitions = linkDefinitions(tokens);
 	for (const token of tokens) {
 		if (
 			options.showImages &&

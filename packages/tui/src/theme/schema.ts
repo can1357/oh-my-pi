@@ -56,6 +56,7 @@ export const FOREGROUND_KEYS = [
 	"thinkingHigh",
 	"thinkingXhigh",
 	"thinkingMax",
+	"thinkingPersistent",
 	"bashMode",
 	"pythonMode",
 	"btwMode",
@@ -95,27 +96,23 @@ export type ForegroundKey = (typeof FOREGROUND_KEYS)[number];
 export type BackgroundKey = (typeof BACKGROUND_KEYS)[number];
 
 const FOREGROUND_KEY_SET: ReadonlySet<string> = new Set(FOREGROUND_KEYS);
-const BACKGROUND_KEY_SET: ReadonlySet<string> = new Set(BACKGROUND_KEYS);
 
 /** Whether `key` names a foreground color (config values that pick a theme color, e.g. a role's badge color). */
 export function isForegroundKey(key: string): key is ForegroundKey {
 	return FOREGROUND_KEY_SET.has(key);
 }
 
-/** Whether `key` names a background color. */
-export function isBackgroundKey(key: string): key is BackgroundKey {
-	return BACKGROUND_KEY_SET.has(key);
-}
-
 /**
  * Tokens a theme may leave out. `thinkingMax` falls back to `thinkingXhigh`,
- * `mdExtensionLink` is derived from `mdLink` and `text`, the rest paint in the
- * terminal default.
+ * `thinkingPersistent` and `btwMode` to `accent`, `mdExtensionLink` is derived from `mdLink` and
+ * `text`, the rest paint in the terminal default.
  */
 export const OPTIONAL_KEYS: Readonly<Record<string, true>> = {
 	assistantMessageText: true,
+	btwMode: true,
 	mdExtensionLink: true,
 	thinkingMax: true,
+	thinkingPersistent: true,
 	subagent1: true,
 	subagent2: true,
 	subagent3: true,
@@ -265,9 +262,10 @@ const THINKING_COLORS: Readonly<Record<string, ForegroundKey>> = {
 	high: "thinkingHigh",
 	xhigh: "thinkingXhigh",
 	max: "thinkingMax",
+	persistent: "thinkingPersistent",
 };
 
-/** Color of a thinking/effort level (`off`…`max`: borders, badges); unknown levels take `thinkingOff`. */
+/** Color of a thinking level or mode (borders, badges); unknown levels take `thinkingOff`. */
 export function thinkingColor(level: string): ForegroundKey {
 	return THINKING_COLORS[level] ?? "thinkingOff";
 }

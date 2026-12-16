@@ -320,6 +320,10 @@ struct Relayed {
 }
 
 impl ExtProc for Relayed {
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
@@ -509,6 +513,7 @@ mod tests {
 			fs: Box::new(StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding,
 		})
 		.unwrap()

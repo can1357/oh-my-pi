@@ -1,12 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * `/copy`: pick what to put on the clipboard from the transcript, as a
+ * Shared transcript picker used by `/copy` and annotation session sources: a
  * `timeline` picker of the branch's turns.
  *
- * The selected turn's preview holds its whole text and each inner block
- * (fenced code, quotes, links, commands, tool output) as sections a click
- * copies. → descends into the blocks (↑/↓ move between them, ← or ⎋ back);
- * ⏎ picks the outlined turn or block; `o` opens a link block. Long sessions
+ * The selected turn's side preview holds its whole text and each inner block
+ * (fenced code, quotes, links, commands, tool output) as sections the current
+ * action can pick. Select/activate highlights a turn with blocks; use Blocks
+ * to browse them or Copy/Select/Enter to accept the whole turn. A turn without
+ * blocks activates immediately. When descended, ↑/↓ move between blocks, ← or
+ * ⎋ back; ⏎ picks the focused block; `o` opens a link block. Long sessions
  * replay only their tail until ↑ walks past it (or `a`).
  *
  * The terminal fills the screen with the branch drawn by the transcript's own
@@ -17,9 +19,12 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Accessor, batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import type { TspPickerAction, TspPickerItem } from "@oh-my-pi/pi-wire";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import { cancelKbd } from "../../keys/hints";
+import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
-import { isReplyWrite, toolResultReplies } from "../../../session/transcript/reply-write";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
@@ -41,6 +46,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -53,7 +60,7 @@ export interface CopySelectorProps {
 	readonly terminalRows?: Accessor<number>;
 }
 
-/** Lines of a block the preview holds; longer blocks copy through the program. */
+/** Maximum code lines rendered in a block's side preview; picking retains full content. */
 const PREVIEW_BLOCK_LINES = 400;
 /** Lines of a block the terminal shows while descended. */
 const TERMINAL_BLOCK_LINES = 12;
@@ -74,8 +81,15 @@ interface MarkdownToken {
 	codeBlockStyle?: string;
 	tokens?: MarkdownToken[];
 	items?: MarkdownToken[];
+	/** A rich block's (`directive`) title. */
+	titleTokens?: MarkdownToken[];
 }
 
+/**
+ * The turns of `entries`, tool results folded into their call's turn. An assistant message with
+ * neither prose nor tool calls (e.g. a cancelled reply, or one with only thinking) has nothing to
+ * copy, so it is not a target.
+ */
 function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
@@ -86,6 +100,12 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 			targets[targets.length - 1] = { ...previous, entries: [...previous.entries, entry] };
 			continue;
 		}
+		if (
+			message.role === "assistant" &&
+			!assistantText(entry) &&
+			!message.content.some(part => part.type === "toolCall")
+		)
+			continue;
 		targets.push({ turnId: entry.id, isUserTurn: isUserRequestEntry(entry), entries: [entry] });
 	}
 	return targets;
@@ -94,64 +114,13 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 const firstLine = (source: string): string =>
 	(source.split("\n").find(part => part.trim().length > 0) ?? "").replace(/\s+/g, " ").trim();
 
-/** One prose piece of a turn: message text, or an `out://` reply the transcript draws as prose of its own. */
-interface ProsePiece {
-	readonly text: string;
-	/** A reply starts its own paragraph rather than continuing the text. */
-	readonly reply: boolean;
-}
-
-/** Text a `write` call sends to the user as a reply (`out://`), else undefined. */
-function replyWriteText(name: string, args: unknown): string | undefined {
-	if (isReplyWrite(name, args) !== true || typeof args !== "object" || args === null) return undefined;
-	const text = (args as { content?: unknown }).content;
-	return typeof text === "string" && text.trim() ? text : undefined;
-}
-
-/** An assistant message's text blocks and reply writes, in document order. */
-function assistantProse(entry: TranscriptEntryLike): ProsePiece[] {
-	const message = transcriptEntryMessage(entry);
-	if (message?.role !== "assistant") return [];
-	const pieces: ProsePiece[] = [];
-	for (const part of message.content) {
-		if (part.type === "text") pieces.push({ text: (part as { text: string }).text, reply: false });
-		else if (part.type === "toolCall") {
-			const reply = replyWriteText(part.name, part.arguments);
-			if (reply !== undefined) pieces.push({ text: reply, reply: true });
-		}
-	}
-	return pieces;
-}
-
-/** Text blocks concatenate verbatim; a reply forms its own paragraph. */
-function joinProse(pieces: readonly ProsePiece[]): string {
-	let text = "";
-	let afterReply = false;
-	for (const piece of pieces) {
-		if (!piece.text) continue;
-		if ((piece.reply || afterReply) && text !== "" && !text.endsWith("\n")) text += "\n\n";
-		text += piece.text;
-		afterReply = piece.reply;
-	}
-	return text.trim();
-}
-
+/** An assistant message's text blocks, concatenated in document order. */
 function assistantText(entry: TranscriptEntryLike): string {
-	return joinProse(assistantProse(entry));
-}
-
-/**
- * The prose a turn shows, in transcript order: its assistant text and `out://` replies, then
- * the replies its tool results carry (`bash > out://`, an eval cell's bridged write).
- */
-function turnProse(target: Target): string {
-	const pieces = assistantProse(target.entries[0]!);
-	for (const entry of target.entries) {
-		const message = transcriptEntryMessage(entry);
-		if (message?.role !== "toolResult") continue;
-		for (const reply of toolResultReplies(message.details)) pieces.push({ text: reply, reply: true });
-	}
-	return joinProse(pieces);
+	const message = transcriptEntryMessage(entry);
+	if (message?.role !== "assistant") return "";
+	let text = "";
+	for (const part of message.content) if (part.type === "text") text += (part as { text: string }).text;
+	return text.trim();
 }
 
 function toolResultText(entry: TranscriptEntryLike): string {
@@ -195,7 +164,11 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 			}
 			if (token.type === "list") walk(token.items, top);
 			else if (token.type === "list_item") walk(token.tokens, top);
-			else walk(token.tokens, false);
+			else if (token.type === "directive") {
+				// A rich block's code is the reply's own, as in a list item; its title holds only inline text.
+				walk(token.titleTokens, false);
+				walk(token.tokens, top);
+			} else walk(token.tokens, false);
 		}
 	};
 	walk(lexMarkdown(text) as unknown as MarkdownToken[], true);
@@ -205,8 +178,6 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 /** Inner blocks of a turn: markdown code/quotes/links, commands and tool output. */
 export function collectBlocks(target: Target): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
-	/** Reply writes: their text came from the calls, their results hold a placeholder. */
-	const replyCalls = new Set<string>();
 	for (const entry of target.entries) {
 		const message = transcriptEntryMessage(entry);
 		if (!message) continue;
@@ -215,10 +186,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 			blocks.push(...markdownBlocks(assistantText(entry), entry));
 			for (const part of message.content) {
 				if (part.type !== "toolCall") continue;
-				if (isReplyWrite(part.name, part.arguments) === true) {
-					replyCalls.add(part.id);
-					continue;
-				}
 				const command = commandFromToolCall(part);
 				if (command)
 					blocks.push({
@@ -230,8 +197,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 					});
 			}
 		} else if (message.role === "toolResult") {
-			if (message.isError !== true && replyCalls.has(message.toolCallId)) continue;
-			for (const reply of toolResultReplies(message.details)) blocks.push(...markdownBlocks(reply, entry));
 			const text = toolResultText(entry);
 			if (text) blocks.push({ label: `${message.toolName} result`, content: text, entry });
 		} else if (message.role === "bashExecution") {
@@ -253,14 +218,12 @@ export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { cont
 		case "user":
 			return { content: textContent(message.content as never, "\n"), label: "user message" };
 		case "assistant": {
-			const text = turnProse(target);
+			const text = assistantText(target.entries[0]!);
 			if (text) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {
-			const content = [...toolResultReplies(message.details), toolResultText(entry)]
-				.filter(part => part.trim())
-				.join("\n\n");
+			const content = toolResultText(entry);
 			if (content) return { content, label: `${message.toolName} result` };
 			break;
 		}
@@ -327,13 +290,13 @@ function timelineItem(target: Target): TspPickerItem {
 		return { id, label: label || "(empty)", node: "user", ...(at ? { facts: { at } } : {}) };
 	}
 	if (message?.role === "assistant") {
+		const prose = assistantText(entry);
+		if (prose) return { id, label: firstLine(prose), node: "assistant" };
+		// Targets keep only assistant messages with prose or tool calls, so this one has calls.
 		const calls = message.content.filter(part => part.type === "toolCall") as {
 			name: string;
 			arguments: Record<string, unknown>;
 		}[];
-		const prose = assistantText(entry);
-		if (prose || calls.length === 0)
-			return { id, label: firstLine(prose) || calls.map(c => c.name).join(", ") || "thinking", node: "assistant" };
 		return {
 			id,
 			label: calls.map(call => toolCallLabel(call.name, call.arguments)).join(" · "),
@@ -351,6 +314,21 @@ function blockCaption(block: CopyBlock): string {
 	const lines = block.content.split("\n").length;
 	const kind = block.kind === "code" ? (block.language ?? "code") : block.label;
 	return `${kind} · ${lines} line${lines === 1 ? "" : "s"}`;
+}
+
+function blockItemId(target: Target, index: number): string {
+	return `copy-block:${target.turnId}:${index}`;
+}
+
+/** A block row carries its caption and first source line, not just its language. */
+function blockPickerItem(target: Target, block: CopyBlock, index: number): TspPickerItem {
+	const firstSourceLine = block.content.split("\n").find(line => line.trim().length > 0) ?? "";
+	const preview = previewLine(sanitizeDisplaySingleLine(firstSourceLine), TRUNCATE_LENGTHS.CONTENT);
+	return {
+		id: blockItemId(target, index),
+		label: blockCaption(block),
+		detail: preview || "(empty)",
+	};
 }
 
 function blockBody(block: CopyBlock): JSXNode {
@@ -380,17 +358,15 @@ function terminalBlockBody(block: CopyBlock): JSXNode {
 	);
 }
 
-/** One preview section: a click copies it (`pick` asks the program when the preview holds only part). */
+/** A preview click picks the full source through the program, not Tern's local Copy action. */
 function previewSection(
 	key: string,
 	head: string,
 	body: JSXNode,
-	content: string,
 	focused: boolean,
 	onAction: (act: string, section?: string) => void,
 	href?: string,
 ): JSXNode {
-	const whole = content.split("\n").length <= PREVIEW_BLOCK_LINES;
 	return (
 		<section
 			key={key}
@@ -398,7 +374,7 @@ function previewSection(
 			role={focused ? "omp.picker.block.focused" : "omp.picker.block"}
 			tone={focused ? "accent" : undefined}
 			href={href}
-			actions={{ click: whole ? "copy" : "pick", ...(href ? { menu: ["copy", "open"] } : {}) }}
+			actions={{ click: "pick", ...(href ? { menu: ["copy", "open"] } : {}) }}
 			onAction={act => onAction(act, key)}
 		>
 			{body}
@@ -413,7 +389,7 @@ export function turnPreview(target: Target, content: string): JSXNode {
 	switch (message?.role) {
 		case "assistant":
 			// A pure tool turn previews its joined commands and results, not prose.
-			return turnProse(target) ? <md text={content} /> : <code text={content} wrap={true} />;
+			return assistantText(target.entries[0]!) ? <md text={content} /> : <code text={content} wrap={true} />;
 		case "user":
 		case "custom":
 		case "hookMessage":
@@ -440,7 +416,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		return blocks;
 	};
 	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews();
+	const views = new TurnViews(props.jobResults);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 
@@ -551,20 +527,27 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		}
 		return false;
 	};
-	const onSelectTurn = (id: string, activate: boolean): void => {
-		const index = targets().findIndex(t => t.turnId === id);
+	const onSelectItem = (id: string, activate: boolean): void => {
+		if (blockAt() !== undefined) {
+			const current = target();
+			if (!current) return;
+			const index = blocksOf(current).findIndex((_, blockIndex) => blockItemId(current, blockIndex) === id);
+			if (index < 0) return;
+			if (index !== blockAt()) blockAt.set(index);
+			if (activate) pick();
+			return;
+		}
+		const currentTargets = targets();
+		const index = currentTargets.findIndex(t => t.turnId === id);
 		if (index < 0) return;
-		if (index !== selected() || blockAt() !== undefined)
-			batch(() => {
-				selected.set(index);
-				blockAt.set(undefined);
-			});
-		if (activate) pick();
+		selected.set(index);
+		// A single Tern tap can activate a row. Don't skip its block choices.
+		if (activate && blocksOf(currentTargets[index]!).length === 0) pick();
 	};
+
 	const onAction = (act: string, section?: string): void => {
 		switch (act) {
 			case "pick":
-			case "copy":
 				return section === undefined ? pick() : pickSection(section);
 			case "blocks":
 				return descend();
@@ -581,7 +564,13 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		}
 	};
 
-	const items = computed(() => targets().map(timelineItem));
+	const items = computed(() => {
+		const current = target();
+		const at = blockAt();
+		return current && at !== undefined
+			? blocksOf(current).map((block, index) => blockPickerItem(current, block, index))
+			: targets().map(timelineItem);
+	});
 	const actions = (): TspPickerAction[] => {
 		const current = target();
 		const blocks = current ? blocksOf(current) : [];
@@ -591,41 +580,31 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		if (at === undefined && blocks.length > 0) out.push(pickerAction("blocks", "Blocks", "right"));
 		if (focused?.href && props.onOpen) out.push(pickerAction("open-link", "Open link", "o"));
 		if (at === undefined && truncated()) out.push(pickerAction("earlier", "Earlier turns", "a"));
-		out.push(at !== undefined ? closeAction("Back") : closeAction());
+		out.push(
+			at !== undefined ? pickerAction("back", "Back", ["left", ...cancelKbd()], { end: true }) : closeAction(),
+		);
 		return out;
 	};
+
 	const preview = (): JSXNode => {
 		const current = target();
 		if (!current) return null;
 		const blocks = blocksOf(current);
+		const at = blockAt();
+		const blockSection = (block: CopyBlock, index: number) =>
+			previewSection(`b${index}`, blockCaption(block), blockBody(block), at === index, onAction, block.href);
+		if (at !== undefined) {
+			const block = blocks[at];
+			return block ? blockSection(block, at) : null;
+		}
 		const out: JSXNode[] = [];
 		const whole = targetCopy(current, blocks);
 		if (whole.content.trim())
-			out.push(
-				previewSection(
-					"whole",
-					"Whole message",
-					turnPreview(current, whole.content),
-					whole.content,
-					false,
-					onAction,
-				),
-			);
-		blocks.forEach((block, index) =>
-			out.push(
-				previewSection(
-					`b${index}`,
-					blockCaption(block),
-					blockBody(block),
-					block.content,
-					blockAt() === index,
-					onAction,
-					block.href,
-				),
-			),
-		);
+			out.push(previewSection("whole", "Whole message", turnPreview(current, whole.content), false, onAction));
+		blocks.forEach((block, index) => out.push(blockSection(block, index)));
 		return out;
 	};
+
 	const term = (): CopyLookTerm => {
 		const at = blockAt();
 		const current = target();
@@ -672,22 +651,29 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			title={props.title ?? "Copy"}
 			subtitle={props.title ? undefined : "Pick what to put on the clipboard"}
 			icon="clipboard"
-			noun="turns"
+			noun={() => (blockAt() === undefined ? "turns" : "blocks")}
 			size="lg"
-			layout="timeline"
+			layout={() => (blockAt() === undefined ? "timeline" : "rows")}
 			preview="side"
 			query={null}
 			columns={[{ id: "at", format: "dim", priority: 1 }]}
 			items={items}
-			selected={() => target()?.turnId ?? null}
-			total={() => targets().length}
+			selected={() => {
+				const current = target();
+				const at = blockAt();
+				return current ? (at === undefined ? current.turnId : blockItemId(current, at)) : null;
+			}}
+			total={() => {
+				const current = target();
+				return blockAt() !== undefined && current ? blocksOf(current).length : targets().length;
+			}}
 			empty="Nothing to copy"
-			focus={() => (blockAt() !== undefined ? "preview" : "list")}
+			focus="list"
 			actions={actions}
 			term={term}
 			onKey={onKey}
-			onSelect={id => onSelectTurn(id, false)}
-			onActivate={id => onSelectTurn(id, true)}
+			onSelect={id => onSelectItem(id, false)}
+			onActivate={id => onSelectItem(id, true)}
 			onAction={act => onAction(act)}
 		>
 			{preview}

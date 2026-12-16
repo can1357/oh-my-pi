@@ -90,14 +90,14 @@ pub(crate) fn process_user_name(uid: u32) -> String {
 
 #[cfg(all(test, target_os = "macos", any(feature = "util.ps", feature = "util.top")))]
 pub(crate) async fn process_test_output(argv: &[&str]) -> String {
-	use std::io::{self, Read as _};
+	use std::{ffi::OsString, io::{self, Read as _}};
 
 	use crate::extras::{Fd, Invocation, run};
 
 	let (mut stdout, out) = io::pipe().expect("stdout pipe");
 	let (mut stderr, err) = io::pipe().expect("stderr pipe");
 	let mut invocation = Invocation::new(
-		argv.iter().map(ToString::to_string).collect(),
+		argv.iter().map(OsString::from).collect(),
 		std::env::current_dir().expect("current dir"),
 		omp_vfs::Fs::native(),
 	);
@@ -151,6 +151,12 @@ fn procargs2_env(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
 		.into_iter()
 		.flat_map(|(argc, strings)| strings.skip(argc))
 		.take_while(|var| !var.is_empty())
+}
+
+/// The value of the first `name=value` among `vars`; `None` when none sets `name`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn env_var_value<'a>(mut vars: impl Iterator<Item = &'a [u8]>, name: &[u8]) -> Option<&'a [u8]> {
+	vars.find_map(|var| var.strip_prefix(name)?.strip_prefix(b"="))
 }
 
 /// argc and the NUL-separated strings from argv on in a `KERN_PROCARGS2`
@@ -246,12 +252,12 @@ pub mod sys {
 		)
 	}
 
-	/// Whether the environment `pid` was exec'd with (`/proc/<pid>/environ`)
-	/// holds exactly `entry` (`NAME=value`); `false` when unreadable (another
+	/// The value of `name` in the environment `pid` was exec'd with
+	/// (`/proc/<pid>/environ`); `None` when unset or unreadable (another
 	/// user's process, a kernel thread, a zombie).
-	pub fn has_env_entry(pid: i32, entry: &[u8]) -> bool {
-		fs::read(format!("/proc/{pid}/environ"))
-			.is_ok_and(|environ| environ.split(|byte| *byte == 0).any(|var| var == entry))
+	pub fn env_value(pid: i32, name: &[u8]) -> Option<Vec<u8>> {
+		let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+		super::env_var_value(environ.split(|byte| *byte == 0), name).map(<[u8]>::to_vec)
 	}
 
 	/// Whether `pid` ignores `SIGHUP` (the `SigIgn` mask of
@@ -413,6 +419,12 @@ mod proc_snapshot {
 
 		pub const fn state(&self) -> char {
 			self.stat.state
+		}
+
+		/// Whether this is an exited process its parent has not reaped yet, read
+		/// from the snapshot alone.
+		pub const fn is_zombie(&self) -> bool {
+			self.stat.state == 'Z'
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -817,13 +829,14 @@ pub mod sys {
 		procargs2(pid).map_or_else(Vec::new, |buffer| super::parse_procargs2(&buffer))
 	}
 
-	/// Whether the environment `pid` was exec'd with (from `KERN_PROCARGS2`)
-	/// holds exactly `entry` (`NAME=value`); `false` when unreadable (another
-	/// user's process, a zombie). The kernel withholds the environment of
-	/// Apple platform binaries (`/bin/sh`, `/bin/sleep`, …) even from the
-	/// same user, so those never match.
-	pub fn has_env_entry(pid: i32, entry: &[u8]) -> bool {
-		procargs2(pid).is_some_and(|buffer| super::procargs2_env(&buffer).any(|var| var == entry))
+	/// The value of `name` in the environment `pid` was exec'd with (from
+	/// `KERN_PROCARGS2`); `None` when unset or unreadable (another user's
+	/// process, a zombie). The kernel withholds the environment of Apple
+	/// platform binaries (`/bin/sh`, `/bin/sleep`, …) even from the same user,
+	/// so those never have one.
+	pub fn env_value(pid: i32, name: &[u8]) -> Option<Vec<u8>> {
+		let buffer = procargs2(pid)?;
+		super::env_var_value(super::procargs2_env(&buffer), name).map(<[u8]>::to_vec)
 	}
 
 	/// `pid`'s `KERN_PROCARGS2` buffer: argc, exec path, argv, environment.
@@ -1038,6 +1051,12 @@ mod proc_snapshot {
 				5 => 'Z',
 				_ => '?',
 			}
+		}
+
+		/// Whether this is an exited process its parent has not reaped yet
+		/// (`SZOMB`), read from the snapshot alone.
+		pub const fn is_zombie(&self) -> bool {
+			self.info.pbi_status == 5
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -1919,6 +1938,12 @@ mod proc_snapshot {
 			}
 		}
 
+		/// Whether this is an exited process its parent has not reaped yet: never,
+		/// since the snapshot reports no such state.
+		pub const fn is_zombie(&self) -> bool {
+			false
+		}
+
 		pub fn start_time(&self) -> u64 {
 			self.creation
 		}
@@ -2269,18 +2294,10 @@ mod tests {
 	fn sys_reads_env_hangup_disposition_and_output_file_of_a_child() {
 		use std::{
 			os::unix::process::CommandExt,
-			process::{Child, Command, Stdio},
+			process::{Command, Stdio},
 		};
 
 		use super::sys;
-
-		struct Reap(Child);
-		impl Drop for Reap {
-			fn drop(&mut self) {
-				let _ = self.0.kill();
-				let _ = self.0.wait();
-			}
-		}
 
 		// The child is this test binary running `sleeper` alone: macOS
 		// withholds the environment of Apple platform binaries (`/bin/sleep`).
@@ -2309,9 +2326,8 @@ mod tests {
 		let default = spawn(libc::SIG_DFL, Stdio::piped());
 		let (ignoring_pid, default_pid) = (ignoring.0.id() as i32, default.0.id() as i32);
 
-		assert!(sys::has_env_entry(ignoring_pid, b"OMP_PROC_SYS_TEST=tagged"));
-		assert!(!sys::has_env_entry(ignoring_pid, b"OMP_PROC_SYS_TEST=other"));
-		assert!(!sys::has_env_entry(ignoring_pid, b"OMP_PROC_SYS_TEST"), "a name alone is no entry");
+		assert_eq!(sys::env_value(ignoring_pid, b"OMP_PROC_SYS_TEST").as_deref(), Some(&b"tagged"[..]));
+		assert_eq!(sys::env_value(ignoring_pid, b"OMP_PROC_SYS_TES"), None, "a name prefix is no name");
 		assert_eq!(sys::ignores_hangup(ignoring_pid), Some(true));
 		assert_eq!(sys::ignores_hangup(default_pid), Some(false));
 		assert_eq!(
@@ -2321,24 +2337,31 @@ mod tests {
 		assert_eq!(sys::output_file(default_pid, 1), None, "a pipe is no output file");
 		drop(ignoring);
 		drop(default);
-		assert!(!sys::has_env_entry(ignoring_pid, b"OMP_PROC_SYS_TEST=tagged"), "reaped");
+		assert_eq!(sys::env_value(ignoring_pid, b"OMP_PROC_SYS_TEST"), None, "reaped");
 	}
 
 	/// Set in [`sleeper`]'s environment when a test spawns it.
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	const SLEEPER: &str = "OMP_PROC_SYS_TEST_SLEEPER";
 	/// [`sleeper`]'s libtest name.
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	const SLEEPER_TEST: &str = "proc_snapshot::tests::sleeper";
 
-	/// The child process of the test above: this test binary re-run for this
-	/// test alone.
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	/// The child process of the tests that need one: this test binary re-run
+	/// for this test alone.
 	#[test]
 	#[ignore = "a child process of another test; idles only when it spawns it"]
 	fn sleeper() {
 		if std::env::var_os(SLEEPER).is_some() {
 			std::thread::sleep(std::time::Duration::from_secs(60));
+		}
+	}
+
+	/// A spawned child, killed and reaped when dropped, so that a failed
+	/// assertion leaves no process behind.
+	struct Reap(std::process::Child);
+	impl Drop for Reap {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
 		}
 	}
 
@@ -2518,17 +2541,30 @@ mod tests {
 	}
 
 	/// A pid outside our ancestry must stay signallable, or `kill` becomes useless.
-	/// Guards against over-broad protection (a whole session, say).
+	/// Guards against over-broad protection (a whole session, say). The test
+	/// spawns that process itself: in a small container or a fresh pid namespace
+	/// every other visible process may be an ancestor. A child is no ancestor,
+	/// yet on Unix it shares our session and process group.
 	#[test]
 	fn leaves_unrelated_processes_out_of_the_chain() {
-		let host = HostProcesses::resolve_in(&ProcInfo::all());
-		assert!(
-			ProcInfo::all()
-				.iter()
-				.map(ProcInfo::pid)
-				.any(|pid| !host.pids.contains(&pid)),
-			"every visible process is in the chain, which cannot be right"
+		use std::process::{Command, Stdio};
+
+		// This test binary as `sleeper`: one child program on every platform.
+		let child = Reap(
+			Command::new(std::env::current_exe().expect("test binary path"))
+				.args([SLEEPER_TEST, "--exact", "--ignored"])
+				.env(SLEEPER, "1")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn sleeper"),
 		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let all = ProcInfo::all();
+		assert!(all.iter().any(|process| process.pid() == pid), "child {pid} was never observed");
+		let host = HostProcesses::resolve_in(&all);
+		assert!(!host.pids.contains(&pid), "child {pid} is in the chain, which cannot be right");
 	}
 
 	/// Regression guard for the pid-recycling hazard: the chain comes from the

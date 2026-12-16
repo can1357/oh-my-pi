@@ -6,12 +6,19 @@ import {
 	hyperlinksDefault,
 	hyperlinksOverride,
 	imageProtocolFromEnv,
+	italicsDefault,
 	rawBackspaceIsCtrl,
 	synchronizedOutputDefault,
 	synchronizedOutputOverride,
 } from "../../src/driver/caps/env";
-import { detectTerminalId, resolveJamoWidth, type TerminalId } from "../../src/driver/caps/identity";
-import { classifyMultiplexer, hasMultiplexerSession, insideMultiplexer } from "../../src/driver/mux/detect";
+import { detectTerminal } from "../../src/driver/caps/detect";
+import {
+	detectTerminalId,
+	emojiSupportFor,
+	replaysPromptMarks,
+	resolveJamoWidth,
+	type TerminalId,
+} from "../../src/driver/caps/identity";
 import {
 	tmuxAllowsPassthrough,
 	tmuxClientNamesFromReport,
@@ -24,7 +31,19 @@ const direct = { platform: "darwin" as const, wsl: false, tmuxPassthrough: true 
 
 describe("terminal identity", () => {
 	it.each([
-		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		// Kitty started from a WezTerm shell keeps WezTerm's TERM_PROGRAM; Zed started from Kitty resets TERM.
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-kitty", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "zed" }, "alacritty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", TERM: "tmux-256color" }, "kitty"],
+		// An unrecognized TERM_PROGRAM owns the PTY; markers leaked from the launching emulator don't count.
+		[{ TERM_PROGRAM: "Hyper", GHOSTTY_RESOURCES_DIR: "/x", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Apple_Terminal", WEZTERM_PANE: "0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Tabby", ITERM_SESSION_ID: "w0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "mintty", VSCODE_PID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Hyper", KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
+		[{ TERM: "screen-256color", STY: "1.pts", WEZTERM_PANE: "0" }, "wezterm"],
 		[{ GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
 		[{ WEZTERM_PANE: "0" }, "wezterm"],
 		[{ ITERM_SESSION_ID: "w0" }, "iterm2"],
@@ -35,6 +54,12 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "rio", COLORTERM: "truecolor" }, "rio"],
 		[{ TERM_PROGRAM: "tern", TERM: "xterm-256color" }, "tern"],
 		[{ TERM_PROGRAM: "otty" }, "otty"],
+		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
+		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],
+		// Alacritty started from an iTerm2 shell keeps iTerm2's TERM_PROGRAM; iTerm2 started from Alacritty resets TERM.
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "alacritty", TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "w0" }, "alacritty"],
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "iTerm.app" }, "iterm2"],
+		[{ TERM_PROGRAM: "WarpTerminal", WEZTERM_PANE: "0", VSCODE_PID: "1" }, "warp"],
 		[{ TERM: "monstar", COLORTERM: "truecolor" }, "monstar"],
 		[{ TERM: "xterm-rex", SSH_CONNECTION: "a 1 b 22" }, "rex"],
 		[{ TERM: "xterm-ghostty" }, "ghostty"],
@@ -44,17 +69,39 @@ describe("terminal identity", () => {
 		[{ REX_SESSION: "s1", COLORTERM: "truecolor", VTE_VERSION: "8400" }, "trueColor"],
 		[{ COLORTERM: "24bit" }, "trueColor"],
 		[{ TERM: "xterm-256color" }, "base"],
+		[{ WT_SESSION: "1" }, "windowsTerminal"],
+		[{ WT_SESSION: "1", TERM_PROGRAM: "Windows_Terminal", COLORTERM: "truecolor" }, "windowsTerminal"],
+		[{ WT_SESSION: "1", TERM_PROGRAM: "vscode" }, "vscode"],
+		[{ WT_SESSION: "1", WEZTERM_PANE: "0" }, "wezterm"],
+		[{ WT_SESSION: "1", TERM_PROGRAM: "Tabby" }, "base"],
+		[{ WT_SESSION: "1", SSH_CONNECTION: "a 1 b 22", COLORTERM: "truecolor" }, "trueColor"],
+		[{ WT_SESSION: "1", TMUX: "/tmp/t,1,0" }, "base"],
+		[{ WT_SESSION: "1", ZELLIJ: "0" }, "base"],
+		[{ WT_SESSION: "1", TERM: "screen-256color" }, "base"],
 		[{}, "base"],
 	] as const)("%j → %s", (env, expected) => {
 		expect(detectTerminalId(env)).toBe(expected);
 	});
 
+	it("gives a local Windows Terminal the true-color, synchronized-output profile it had through WT_SESSION", () => {
+		const env = { WT_SESSION: "1", TERM: "xterm-256color" };
+		const caps = capabilitiesFromEnv(env, { ...direct, platform: "win32", id: detectTerminalId(env) });
+		expect(caps).toMatchObject({ truecolor: true, synchronizedOutput: true, hyperlinks: false, images: null });
+		expect(caps.emoji).toEqual({ vs16Wide: true, bareFits: false });
+	});
+
+	it("draws no images in a Zed terminal that inherited Ghostty's marker from the launching shell", () => {
+		const env = { TERM_PROGRAM: "zed", TERM: "xterm-256color", COLORTERM: "truecolor", GHOSTTY_RESOURCES_DIR: "/x" };
+		expect(capabilitiesFromEnv(env, { ...direct, id: detectTerminalId(env) }).images).toBeNull();
+	});
+
 	it("uses the attached tmux client's identity when the pane says tmux", () => {
 		const env = { TMUX: "/tmp/t,1,0", TERM_PROGRAM: "tmux", COLORTERM: "truecolor" };
-		expect(detectTerminalId(env, ["WezTerm", "tmux-256color"])).toBe("wezterm");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
-		expect(detectTerminalId(env, [])).toBe("trueColor");
+		const id = (tmuxClientNames: readonly string[]) => detectTerminalId(env, { tmuxClientNames });
+		expect(id(["WezTerm", "tmux-256color"])).toBe("wezterm");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
+		expect(id([])).toBe("trueColor");
 	});
 
 	it("matches Paradev's two-cell xterm.js jamo width even though Paradev drops TERM_PROGRAM", () => {
@@ -69,39 +116,54 @@ describe("terminal identity", () => {
 		expect(resolveJamoWidth(detectTerminalId(plain), plain)).toBe("platform");
 		expect(resolveJamoWidth("ghostty", {})).toBe(2);
 	});
-});
-
-describe("multiplexers", () => {
-	it("recognizes session markers, not client-only settings", () => {
-		expect(hasMultiplexerSession("herdr", { HERDR_ENV: "1" })).toBe(true);
-		expect(hasMultiplexerSession("herdr", { HERDR_PANE_ID: "p" })).toBe(true);
-		expect(hasMultiplexerSession("herdr", { HERDR_SOCKET_PATH: "/x" })).toBe(false);
-		expect(hasMultiplexerSession("tmux", { TERM: "tmux-256color" })).toBe(false);
-		expect(hasMultiplexerSession("cmux", { CMUX_SOCKET_PATH: "/x" })).toBe(false);
-		expect(hasMultiplexerSession("wmux", { WMUX: "0" })).toBe(false);
-		expect(hasMultiplexerSession("orca", { ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: " " })).toBe(false);
-	});
 
 	it.each([
-		[{ HERDR_PANE_ID: "p", TMUX: "s" }, "herdr"],
-		[{ TMUX: "s", STY: "x" }, "tmux"],
-		[{ STY: "x", ZELLIJ: "0" }, "screen"],
-		[{ ZELLIJ: "0" }, "zellij"],
-		[{ TERM: "screen-256color" }, "screen"],
-		[{ TERM: "tmux-256color" }, "tmux"],
-		[{ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" }, "orca"],
-		[{ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w", TMUX: "s" }, "tmux"],
-		[{ TERM_PROGRAM: "orca" }, null],
-		[{}, null],
-	] as const)("%j → %s", (env, expected) => {
-		expect(classifyMultiplexer(env)).toBe(expected);
+		[{ TERM_PROGRAM: "vscode" }, false],
+		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "vscode", VSCODE_PID: "1" }, false],
+		[{ VSCODE_PID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, false],
+		[{ TERM_PROGRAM: "vscode", TMUX: "/tmp/t,1,0" }, false],
+		[{ TERM_PROGRAM: "ghostty" }, true],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+		[{ TERM: "xterm-256color", SSH_CONNECTION: "a 1 b 22" }, false],
+		[{ TERM_PROGRAM: "ghostty", SSH_CONNECTION: "a 1 b 22" }, false],
+	] as const)("replays prompt marks for %j: %s", (env, expected) => {
+		const { identity } = detectTerminal(env, { platform: "darwin", tmux: () => null });
+		expect(replaysPromptMarks(identity)).toBe(expected);
+	});
+});
+
+describe("emoji support", () => {
+	it.each([
+		["kitty", { vs16Wide: true, bareFits: true }],
+		["rio", { vs16Wide: true, bareFits: false }],
+		// Wide only after the driver's Unicode 14 push.
+		["wezterm", { vs16Wide: false, bareFits: true }],
+		["alacritty", { vs16Wide: false, bareFits: false }],
+		// Unknown: conservative until probed.
+		["base", { vs16Wide: false, bareFits: false }],
+	] as const)("%s → %j", (id, expected) => {
+		expect(emojiSupportFor(id, {})).toEqual(expected);
 	});
 
-	it("keeps Orca on the direct render path", () => {
-		expect(insideMultiplexer({ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" })).toBe(false);
-		expect(insideMultiplexer({ WMUX: "1" })).toBe(true);
+	it("drops U+FE0F forms inside a multiplexer and keeps the outer terminal's bare-glyph fit", () => {
+		expect(emojiSupportFor("kitty", { TMUX: "/tmp/t,1,0" })).toEqual({ vs16Wide: false, bareFits: true });
+		expect(emojiSupportFor("ghostty", { ZELLIJ: "0" })).toEqual({ vs16Wide: false, bareFits: true });
+		expect(emojiSupportFor("rio", { STY: "x" })).toEqual({ vs16Wide: false, bareFits: false });
+		// Orca keeps the direct render path.
+		expect(emojiSupportFor("kitty", { ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" })).toEqual({
+			vs16Wide: true,
+			bareFits: true,
+		});
 	});
 
+	it("seeds the environment capabilities", () => {
+		const env = { TMUX: "/tmp/t,1,0", TERM_PROGRAM: "tmux" };
+		expect(capabilitiesFromEnv(env, { ...direct, id: "kitty" }).emoji).toEqual({ vs16Wide: false, bareFits: true });
+		expect(capabilitiesFromEnv({}, { ...direct, id: "kitty" }).emoji).toEqual({ vs16Wide: true, bareFits: true });
+	});
+});
+
+describe("tmux", () => {
 	it("asks tmux for the client identity and the pane's passthrough policy", () => {
 		const calls: string[] = [];
 		const run: TmuxRunner = args => {
@@ -138,13 +200,13 @@ describe("synchronized output", () => {
 
 	it.each([
 		[{}, "kitty", true],
-		[{}, "alacritty", true],
 		[{}, "trueColor", false],
 		[{}, "base", false],
-		[{}, "warp", false],
 		[{ WT_SESSION: "x" }, "trueColor", true],
 		[{ WT_SESSION: "0", TERM_PROGRAM: "Tabby" }, "trueColor", false],
-		[{ TERM_FEATURES: "ClSyTc", TMUX: "1" }, "base", true],
+		[{ TERM_FEATURES: "ClSyTc" }, "base", true],
+		[{ TERM_FEATURES: "ClSyTc", TMUX: "1" }, "base", false],
+		[{ TERM_FEATURES: "ClSyTc", TMUX: "1", PI_FORCE_SYNC_OUTPUT: "1" }, "base", true],
 		[{ TERM_FEATURES: "ClTc" }, "base", false],
 		[{ SSH_CONNECTION: "1 2 3 4" }, "iterm2", true],
 		[{ TMUX: "1" }, "kitty", false],
@@ -170,7 +232,6 @@ describe("hyperlinks", () => {
 	it.each([
 		[{}, "wezterm", true],
 		[{}, "trueColor", false],
-		[{}, "warp", false],
 		[{ STY: "1.pts" }, "wezterm", false],
 		[{ TERM: "screen-256color" }, "kitty", false],
 		[tmux("3.4"), "wezterm", true],
@@ -196,6 +257,7 @@ describe("images from the environment", () => {
 		["trueColor", {}, direct, null],
 		["warp", {}, { ...direct, platform: "win32" as const }, null],
 		["warp", {}, { ...direct, platform: "linux" as const, wsl: true }, null],
+		["warp", {}, direct, "iterm"],
 		["ghostty", { HERDR_ENV: "1" }, direct, null],
 		["kitty", { PASEO_TERMINAL_ID: "t" }, direct, null],
 		["base", { TERM: "screen-256color" }, direct, "kitty"],
@@ -207,6 +269,7 @@ describe("images from the environment", () => {
 		["vscode", { TERM: "screen-256color" }, direct, null],
 		["ghostty", { TMUX: "s" }, direct, "kitty"],
 		["ghostty", { TMUX: "s" }, { ...direct, tmuxPassthrough: false }, null],
+		["wezterm", { TMUX: "s" }, direct, null],
 		["iterm2", { ZELLIJ: "0" }, direct, "iterm"],
 		["iterm2", { TMUX: "s" }, direct, "iterm"],
 		["base", { PI_FORCE_IMAGE_PROTOCOL: "sixel" }, direct, "sixel"],
@@ -227,6 +290,11 @@ describe("colors and appearance", () => {
 			colors: 256,
 		});
 		expect(capabilitiesFromEnv({ TERM: "xterm" }, { id: "base", ...direct }).colors).toBe(16);
+		// A console Windows Terminal adopted from Win+R or a shortcut: no WT_SESSION, TERM, or COLORTERM.
+		expect(capabilitiesFromEnv({}, { id: "base", ...direct, platform: "win32" }).colors).toBe(16_777_216);
+		expect(
+			capabilitiesFromEnv({ SSH_CONNECTION: "a 1 b 22" }, { id: "base", ...direct, platform: "win32" }).colors,
+		).toBe(16);
 		expect(capabilitiesFromEnv({ TMUX: "s" }, { id: "base", ...direct }).multiplexer).toBe("tmux");
 		expect(capabilitiesFromEnv({ HERDR_ENV: "1" }, { id: "base", ...direct }).multiplexer).toBeNull();
 	});
@@ -261,5 +329,21 @@ describe("raw 0x08 backspace", () => {
 		[{ SSH_CONNECTION: "a", PI_TUI_RAW_BACKSPACE_IS_CTRL: "1" }, true],
 	] as const)("%j → %s", (env, expected) => {
 		expect(rawBackspaceIsCtrl(env)).toBe(expected);
+	});
+});
+
+describe("italics support", () => {
+	it.each([
+		[{ TERM: "screen" }, false],
+		[{ TERM: "screen-256color" }, false],
+		[{ TERM: "screen.xterm-256color" }, false],
+		[{ TERM: "xterm-256color", BYOBU_TERM: "screen-256color", TMUX: "/tmp/tmux-1000/default,1,0" }, false],
+		[{ TERM: "tmux-256color" }, true],
+		[{ TERM: "tmux-256color", BYOBU_TERM: "tmux-256color", TMUX: "/tmp/tmux-1000/default,1,0" }, true],
+		[{ TERM: "xterm-256color" }, true],
+		[{}, true],
+	] as const)("%j → %s", (env, expected) => {
+		expect(italicsDefault(env)).toBe(expected);
+		expect(capabilitiesFromEnv(env, { id: "base", ...direct }).italics).toBe(expected);
 	});
 });

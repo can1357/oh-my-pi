@@ -16,6 +16,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
 	type AskDialogPrompt,
@@ -95,13 +96,15 @@ export interface AskRow {
 }
 
 /** A folded question's summary. */
-export type AskFoldSummary =
-	| { readonly kind: "pills"; readonly pills: readonly AskPill[]; readonly note?: string }
-	| { readonly kind: "answer"; readonly text: string; readonly note?: string };
+export type AskFoldSummary = (
+	| { readonly kind: "pills"; readonly pills: readonly AskPill[] }
+	| { readonly kind: "answer"; readonly text: string; readonly spans?: readonly TspSpan[] }
+) & { readonly note?: string; readonly noteSpans?: readonly TspSpan[] };
 
 /** One option of a folded question. */
 export interface AskPill {
 	readonly label: string;
+	readonly spans?: readonly TspSpan[];
 	readonly chosen: boolean;
 	readonly act: string;
 }
@@ -359,7 +362,11 @@ export class AskDialogModel {
 		if (!question.multi) this.advance();
 	}
 
-	/** Keys over the stacked questions; true when the key was the dialog's. */
+	/**
+	 * Keys over the stacked questions; true when the key was the dialog's. Keys it does not bind
+	 * return false so app-wide shortcuts (Alt+L display reset, Ctrl+T, Ctrl+R, …) still reach the
+	 * shell's global handlers while the ask holds focus (#11213, #12217, #20771).
+	 */
 	key(id: string, text: string | undefined): boolean {
 		if (this.closed || this.#promptActive) return true;
 		this.resetCountdown();
@@ -381,16 +388,15 @@ export class AskDialogModel {
 		}
 		const nav = selectKeyId(id);
 		if (this.hidden) {
-			if (nav === "enter") {
-				this.hidden = false;
-				this.touch();
-			}
+			if (nav !== "enter") return false;
+			this.hidden = false;
+			this.touch();
 			return true;
 		}
 		const index = this.current;
 		const question = this.questions[index];
 		const state = this.states[index];
-		if (!question || !state) return true;
+		if (!question || !state) return false;
 		const rows = this.rows(question);
 		const last = Math.max(0, rows.length - 1);
 		state.cursor = clamp(state.cursor, 0, last);
@@ -428,13 +434,13 @@ export class AskDialogModel {
 				return true;
 		}
 		const row = rows[state.cursor];
-		if (!row) return true;
+		if (!row) return false;
 		if (text === "n" || text === "N") {
 			void this.#promptNote(row);
 			return true;
 		}
 		const enter = nav === "enter" || id === "ctrl+j";
-		if (!enter && !(question.multi && id === "space")) return true;
+		if (!enter && !(question.multi && id === "space")) return false;
 		this.commit(row, enter);
 		this.touch();
 		return true;
@@ -643,27 +649,16 @@ export function FoldSummaryNode(props: {
 			role="omp.ask.fold.note"
 			truncate="end"
 			lines={1}
-			spans={[
-				{ s: "dim", t: "✎ " },
-				{ s: "em", t: summary.note },
-			]}
+			spans={[{ s: "dim", t: "✎ " }, ...(summary.noteSpans ?? [{ s: "em", t: summary.note }])]}
 		/>
 	) : null;
 	if (summary.kind === "answer") {
+		const spans = summary.spans ?? [{ s: "muted", t: summary.text }];
 		if (!note)
-			return (
-				<text
-					key={key}
-					motionKey={key}
-					role="omp.ask.fold.answer"
-					truncate="end"
-					lines={1}
-					spans={[{ s: "muted", t: summary.text }]}
-				/>
-			);
+			return <text key={key} motionKey={key} role="omp.ask.fold.answer" truncate="end" lines={1} spans={spans} />;
 		return (
 			<row key={key} motionKey={key} role="omp.ask.pills" gap="xs" align="center">
-				<text role="omp.ask.fold.answer" truncate="end" lines={1} spans={[{ s: "muted", t: summary.text }]} />
+				<text role="omp.ask.fold.answer" truncate="end" lines={1} spans={spans} />
 				{note}
 			</row>
 		);
@@ -671,18 +666,31 @@ export function FoldSummaryNode(props: {
 	const { shown, hidden } = foldPills(summary.pills);
 	return (
 		<row key={key} motionKey={key} role="omp.ask.pills" gap="xs" align="center" wrap>
-			{shown.map((pill, i) => (
-				<button
-					key={`p${i}`}
-					role="omp.ask.pill"
-					text={pill.cut}
-					size="sm"
-					actions={{ click: pill.act }}
-					on={pill.chosen ? true : undefined}
-					icon={pill.chosen ? "check" : undefined}
-					title={pill.cut === pill.label ? undefined : pill.label}
-				/>
-			))}
+			{shown.map((pill, i) =>
+				// A native button's label is plain text. Keep a rich answer clickable without flattening its atoms.
+				pill.spans ? (
+					<text
+						key={`p${i}`}
+						role="omp.ask.fold.answer"
+						actions={{ click: pill.act }}
+						title={pill.label}
+						lines={1}
+						truncate="end"
+						spans={pill.spans}
+					/>
+				) : (
+					<button
+						key={`p${i}`}
+						role="omp.ask.pill"
+						text={pill.cut}
+						size="sm"
+						actions={{ click: pill.act }}
+						on={pill.chosen ? true : undefined}
+						icon={pill.chosen ? "check" : undefined}
+						title={pill.cut === pill.label ? undefined : pill.label}
+					/>
+				),
+			)}
 			{hidden > 0 && (
 				<button
 					key="more"
@@ -860,7 +868,7 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 							motionKey="skip"
 							role="omp.ask.skip"
 							wrap="word"
-							spans={[{ s: "warning", t: `⚠ ${notice}` }]}
+							spans={[{ s: "warning", t: `${currentTheme().symbols.symbol("status.warning")} ${notice}` }]}
 						/>
 					)
 				);

@@ -2,9 +2,74 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Added
 
-- Added the TSP `meter` style `wave`: bars that swing with the value, animated by the host, for a live voice or audio level.
+- Added TSP `live-audio` support so terminal viewers can host a program’s live voice audio. The feature adds `audio-endpoints`, `live-levels`, and `live-ended` events and `live-offer`, `live-answer`, `live-mute`, and `live-close` queries.
+- TSP `change` events now accept a string `value` when a pasted-text chip (`omp.composer.chip` with `kind: "paste"`) is edited.
+- TSP `diff` props now accept `stream` to indicate that a diff is still arriving. In automatic layout mode, Tern keeps the diff in a unified view until it is complete.
+- TSP `tool` props now accept `expired` for calls that time out without producing output. Tern displays a strikethrough on the tool icon for these calls.
+
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- The collaboration `SessionState` API now exposes `isCompacting` and `isRetrying` so clients can tell when a session is compacting or retrying ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield)).
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Track which programs shell calls and jobs run, in execution order. Command details are available as `omp.tape.cmd` rows within `omp.tape.span` and by program name in `AgentProgress.currentToolCommands` and `AgentProgress.recentTools[].commands`.
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Added `continueShortcuts` to the collaboration `SessionState` API ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
+- Added `icon` and `meta` to `TspCardProps` so cards can show a named icon in the header and muted text after it.
+
+### Fixed
+
+- Collaboration clients can now restart an incremental transcript read if a transcript rewrite invalidates their cursor ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- `el` node kind (`TspElProps`: plain HTML elements styled by program stylesheets) and the `s` stylesheet verb (`TspStylesheet`)
+
+## [19.4.4] - 2026-12-04
+
+### Added
+
+- Added `chatPart` to every node's common props: the part a block of `main` plays in a transcript (`note`, `notice`, `reply` and the rest of Tern's chat parts) ([#21508](https://github.com/can1357/oh-my-pi/pull/21508) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
+- Added an `interrupted` flag on `omp.assistant` blocks. It's set when a reply stops early, for example when it's aborted. Hosts can use it to treat the reply as unanswered and keep the earlier work open. An Esc interrupt doesn't show a label.
+- Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for tool results and job lifetimes don't include it.
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added the TSP `actions.swipe` prop. Dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends that action.
+- Added `TspPickerMark.blob`, a square picture that a picker mark shows in place of its icon and initials.
+- Added the TSP picker option `flow: "up"` for `bar` searches, which lists entries upward from the bar with the first item in the bottom row. Also added the `completion` option: the text appended to the query when the selected item is accepted, shown dimmed after the query in the bar.
+- Added `open` and `reveal` on agent rows to unfold a row inline as a thread, and `status` on `md` marks for fleet mention chips.
+- Added the Tape timeline. An `omp.tape` column (`start`, `now`, `follow`) holds `omp.tape.lane` columns (`ref`, `name`, `kind`, `status`, `meta`), and each lane holds `omp.tape.span` rows (`t0`, `t1`, `state` of `run`/`ok`/`err`, `label`, `target`).
+- Added `hub` on `omp.tray`. For hosts that don't show a tray, an `agents.open` action on the tray opens the agent hub.
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
+- Added the TSP picker’s `bar` search mode, which shows a search field beside the list and renders `scopes` as buttons that emit a `scope` action with the selected value. The picker’s caret `anchor` now accepts a `query` range (`[from, to]`) so users can see and edit the anchored query in the search bar instead of the editor.
 
 ## [19.2.1] - 2026-11-25
 

@@ -5,7 +5,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgComposerRecallClearedDrafts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { Composer, type ComposerOptions, chipLabel } from "../../../src/ui/composer";
+import { formatAtomChip } from "../../../src/atoms";
+import { Composer, type ComposerOptions } from "../../../src/ui/composer";
 import { KEYS, key, sendKey, sendPaste } from "../../ui/composer/harness";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -34,14 +35,16 @@ function editor(options: ComposerOptions = {}): Editor {
 			paste(text) {
 				sendPaste(composer.node, composer.field, text);
 			},
-			chips() {
-				return composer.chips().map(chip => ({
-					kind: chip.kind,
-					n: chip.n,
-					...(chip.image ? { image: chip.image as ImageContent } : {}),
-					...(composer.imageLink(chip) ? { link: composer.imageLink(chip) } : {}),
-				}));
-			},
+			chips: () =>
+				composer.chips().map(chip => {
+					const link = composer.imageLink(chip);
+					return {
+						kind: chip.data.type,
+						n: chip.data.n,
+						...(chip.image ? { image: chip.image as ImageContent } : {}),
+						...(link ? { link } : {}),
+					};
+				}),
 		};
 	});
 }
@@ -50,18 +53,22 @@ function editor(options: ComposerOptions = {}): Editor {
 const LONG_PASTE = (label: string) => Array.from({ length: 12 }, (_, i) => `${label} ${i}`).join("\n");
 
 describe("composer draft restore", () => {
-	it("collapses stored image markers into chip tokens that round-trip on expansion", () => {
+	it.each([
+		// Restored markers serialize as structured IMG atoms.
+		[
+			"look at [Image #1, 800x600] please",
+			"look at [Image #1, 800x600] please",
+			`look at <IMG id="1" size="800x600"/> please`,
+		],
+		// A legacy attachment URI is stripped.
+		["see [Image #1] attachment://1 end", "see [Image #1] end", `see <IMG id="1"/> end`],
+	])("collapses stored image markers in %p into chip tokens", (draft, expanded, wire) => {
 		const { composer } = editor();
-		composer.setDraft("look at [Image #1, 800x600] please", [image]);
-		expect(composer.text()).toBe(`look at ${chipLabel("image", 1)} please`);
-		// The wire format is restored at submit time via the atom table.
-		expect(composer.expandedText()).toBe("look at [Image #1, 800x600] please");
-	});
-
-	it("strips a legacy attachment URI from restored drafts", () => {
-		const { composer } = editor();
-		composer.setDraft("see [Image #1] attachment://1 end", [image]);
-		expect(composer.text()).toBe(`see ${chipLabel("image", 1)} end`);
+		composer.setDraft(draft, [image]);
+		expect(composer.text()).toBe(
+			expanded.replace(/\[Image #1[^\]]*\]/, formatAtomChip({ type: "image", n: 1 }).label),
+		);
+		expect(composer.expandedText()).toBe(wire);
 	});
 
 	it("resolves image links asynchronously so restored chips are clickable", async () => {
@@ -87,23 +94,20 @@ describe("composer draft restore", () => {
 		expect(ed.composer.pendingImageLinks).toEqual([]);
 	});
 
-	it("clearDraft resets text attachments and their numbering", () => {
+	it("numbers chips without recycling a deleted one's number until clearDraft resets the draft", () => {
 		const ed = editor();
-		ed.composer.insertTextAttachment("a\nb");
-		expect(ed.chips()).toHaveLength(1);
+		ed.composer.insertTextAttachment("first");
+		ed.composer.setText("");
+		ed.composer.insertTextAttachment("second\nline");
+		// Only the surviving chip's payload is in the draft.
+		expect(ed.composer.richText()).toEqual([
+			expect.objectContaining({ type: "paste", content: "second\nline" }),
+			" ",
+		]);
 		ed.composer.clearDraft({ recall: false });
 		expect(ed.chips()).toEqual([]);
 		ed.composer.insertTextAttachment("c");
 		expect(ed.chips()[0]?.n).toBe(1);
-	});
-
-	it("never recycles a deleted chip's number within one draft", () => {
-		const ed = editor();
-		ed.composer.insertTextAttachment("first");
-		ed.composer.setText("");
-		ed.composer.insertTextAttachment("second");
-		// Only the surviving token's chip is visible, and it kept counting.
-		expect(ed.chips()).toEqual([{ kind: "paste", n: 2 }]);
 	});
 
 	it("deletes a chip atomically and brings it back with undo", () => {
@@ -125,13 +129,13 @@ describe("cleared draft recall", () => {
 		expect(ed.composer.pendingImages).toEqual([]);
 
 		ed.press(KEYS.up!);
-		expect(ed.composer.expandedText()).toBe("[Image #1]");
+		expect(ed.composer.expandedText()).toBe(`<IMG id="1"/>`);
 		expect(ed.chips()).toEqual([{ kind: "image", n: 1, image }]);
 		ed.press(KEYS.up!);
 		expect(ed.composer.text()).toBe("earlier prompt");
 		expect(ed.composer.pendingImages).toEqual([]);
 		ed.press(KEYS.down!);
-		expect(ed.composer.expandedText()).toBe("[Image #1]");
+		expect(ed.composer.expandedText()).toBe(`<IMG id="1"/>`);
 		expect(ed.composer.pendingImages).toEqual([image]);
 		ed.press(KEYS.backspace!); // Down recalls at the end, after the chip.
 		expect(ed.composer.expandedText()).toBe("");
@@ -225,7 +229,7 @@ describe("cleared draft recall", () => {
 	});
 
 	for (const transition of ["discard", "submit", "replace"] as const) {
-		it(`preserves a fresh image during normal history recall after ${transition} of a recalled draft`, () => {
+		it(`does not associate a literal recalled marker with a fresh image after ${transition}`, () => {
 			const submitted: { text: string; images: ImageContent[] }[] = [];
 			const ed: Editor = editor({
 				onSubmit: text => submitted.push({ text, images: [...(ed?.composer.pendingImages ?? [])] }),
@@ -237,15 +241,10 @@ describe("cleared draft recall", () => {
 			if (transition === "submit") ed.press(KEYS.enter!);
 			submitted.length = 0;
 			const freshImage: ImageContent = { ...image, data: "ZnJlc2g=" };
-			if (transition === "replace") {
-				ed.composer.setDraft("fresh [Image #1]", [freshImage]);
-			} else {
-				ed.composer.pendingImages.splice(0, ed.composer.pendingImages.length, freshImage);
-				ed.composer.setCollapsedText("fresh [Image #1]");
-			}
+			ed.composer.setRichText(["fresh ", { type: "image", n: 1 }], [freshImage]);
 			ed.composer.addToHistory("submitted [Image #1]");
 			ed.press(KEYS.ctrlE!, KEYS.ctrlU!, KEYS.up!, KEYS.enter!);
-			expect(submitted).toEqual([{ text: "submitted [Image #1]", images: [freshImage] }]);
+			expect(submitted).toEqual([{ text: "submitted [Image #1]", images: [] }]);
 		});
 	}
 

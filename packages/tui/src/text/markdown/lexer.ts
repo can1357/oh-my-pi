@@ -2,7 +2,10 @@
  * Markdown → tokens: GFM via the shared marked lexer plus omp's dialect —
  * LaTeX math (inline `$…$`/`\(…\)`, own-line `$$`/`\[` blocks, bare math
  * environments), rules drawn with any box/dash character, strict `~~`
- * strikethrough and autolinks only at a word boundary.
+ * strikethrough, autolinks only at a word boundary, ANSI escape sequences
+ * kept outside Markdown, and rich blocks (`./directives`): `:::name` directives,
+ * `> [!KIND]` alerts and `<details>` folds as one token, inline `[INFERENCE]` tags,
+ * and file:line chips (`./location`).
  */
 import {
 	Lexer,
@@ -15,6 +18,9 @@ import {
 } from "@oh-my-pi/pi-utils/marked";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { mathBlockInContext, mathSpanInContext, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
+import { alertExtension, detailsExtension, directiveExtension, inlineTagExtension } from "./directives";
+import { locationExtension } from "./location";
 
 /** A math span or block. */
 export interface MathToken {
@@ -32,6 +38,18 @@ export interface RuleToken {
 }
 
 export type { Token, Tokens, TokensList };
+export {
+	DIRECTIVES,
+	type DirectiveKind,
+	type DirectiveName,
+	type DirectiveToken,
+	GROUP_MEMBER,
+	INLINE_TAGS,
+	type InlineTagToken,
+	isDirective,
+	type RichTone,
+} from "./directives";
+export { type Location, type LocationToken, parseLocation } from "./location";
 
 const RULE = /^ {0,3}([-*_─━═=–—])[ \t]*(?:\1[ \t]*){2,}(?:\n+|$)/;
 
@@ -136,6 +154,22 @@ const mathExtension: TokenizerAndRendererExtension = {
 const AUTOLINK_SCHEME = /^(?:www\.|https?:\/\/|ftp:\/\/)/i;
 const AUTOLINK_BOUNDARY = /[\s*_~(]/;
 
+/** Escape sequences are terminal control, not Markdown: a pre-painted hyperlink's OSC 8 target stays opaque. */
+const ansiEscapeExtension: TokenizerAndRendererExtension = {
+	name: "omp-ansi-escape",
+	level: "inline",
+	startFrom(src, from = 0) {
+		for (let at = src.indexOf("\x1b", from); at !== -1; at = src.indexOf("\x1b", at + 1)) {
+			if (escapeLength(src, at) > 0) return at;
+		}
+		return undefined;
+	},
+	tokenizer(src) {
+		const length = escapeLength(src, 0);
+		return length ? { type: "ansi", raw: src.slice(0, length) } : undefined;
+	},
+};
+
 /** GFM autolinks start only at a boundary: a scheme glued to a word or path stays text. */
 const boundedAutolinkExtension: TokenizerAndRendererExtension = {
 	name: "omp-autolink-boundary",
@@ -149,10 +183,21 @@ const boundedAutolinkExtension: TokenizerAndRendererExtension = {
 	},
 };
 
-/** `~~text~~` with no space inside either delimiter; a single `~` is text. */
+/** `~~text~~` with no space inside either delimiter; a single `~` is text, and a pair inside an escape is neither. */
 function strikeClose(source: string, open: number, end: number): number {
 	if (/\s|~/.test(source[open + 2] ?? " ")) return -1;
-	for (let at = source.indexOf("~~", open + 3); at !== -1 && at + 2 <= end; at = source.indexOf("~~", at + 1)) {
+	const candidates = /~~|\x1b/g;
+	candidates.lastIndex = open + 3;
+	for (let match = candidates.exec(source); match && match.index + 1 < end; match = candidates.exec(source)) {
+		const at = match.index;
+		const escape = escapeLength(source, at);
+		if (escape > 0) {
+			candidates.lastIndex = at + escape;
+			continue;
+		}
+		if (match[0] !== "~~") continue;
+		// Overlapping pairs (`~~~`) are retried one character on, as indexOf did.
+		candidates.lastIndex = at + 1;
 		if (source[at - 1] === "\\" || /\s/.test(source[at - 1] ?? " ")) continue;
 		if (source[at + 2] === "~") continue;
 		return at;
@@ -182,8 +227,14 @@ parser.use({
 		mathBlockExtension,
 		mathEnvironmentExtension,
 		mathExtension,
+		ansiEscapeExtension,
 		boundedAutolinkExtension,
 		strikeExtension,
+		directiveExtension,
+		alertExtension,
+		detailsExtension,
+		inlineTagExtension,
+		locationExtension,
 	],
 });
 parser.use({ tokenizer: { del: () => undefined } });
@@ -191,6 +242,23 @@ parser.use({ tokenizer: { del: () => undefined } });
 /** Lex a document. */
 export function lexMarkdown(source: string): TokensList {
 	return parser.lexer(source);
+}
+
+/** Visit `tokens` depth first, the titles and bodies of rich blocks included. */
+export function walkMarkdownTokens(tokens: Token[], visit: (token: Token) => void): void {
+	parser.walkTokens(tokens, visit);
+}
+
+/**
+ * The reference-link definitions among top-level `tokens`, one per line ("" for none). A run split
+ * out of their document (a chart's prose, a figure's) is prefixed with them so its references still
+ * resolve.
+ */
+export function linkDefinitions(tokens: readonly Token[]): string {
+	return tokens
+		.filter(token => token.type === "def")
+		.map(token => token.raw.trimEnd())
+		.join("\n");
 }
 
 /**

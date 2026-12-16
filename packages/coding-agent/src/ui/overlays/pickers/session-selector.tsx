@@ -1,39 +1,53 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Resume a session (`/resume`): the sessions of this folder (Tab: all
- * projects, loaded on first switch) as a `cards` picker grouped by day, pins
- * first, ranked by the search (title matches lead, then literal matches by
- * recency, then strong fuzzy matches). The selected session's preview shows
- * its facts and conversation; it follows the selection once it rests.
+ * Resume a session (`/resume`): compact results with a matching passage when one
+ * exists. Tab widens the results to every project without changing the query;
+ * each result then names its folder ahead of the passage.
  *
- * Enter resumes; Backspace (on an empty query) asks to delete; F2 renames in
- * a form that takes the sheet's place; Alt+K / Alt+Shift+K pin and unpin.
+ * Enter resumes; Home and End jump to the first and last result; Backspace (on
+ * an empty query) asks to delete; F2 renames in a form that takes the sheet's
+ * place; Alt+K / Alt+Shift+K pin and unpin.
  */
 import {
 	batch,
 	computed,
+	effect,
 	type JSXNode,
 	type KeyEvent,
+	nativeFeature,
+	nativeRendering,
+	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
 	signal,
+	structural,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
-import { formatBytes } from "@oh-my-pi/pi-utils";
-import type { TspPickerAction, TspPickerGroup, TspPickerItem, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
+import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import * as path from "node:path";
+import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
+import { excerptAround, wordQuery } from "../../../session/search-query";
+import type { SessionForkTrigger } from "../../../session/session-entries";
+import { type FamilyTreeLeafRow, foldSessionFamilies } from "../../../modes/view-model/overlays/session-families";
+import type { ConversationNode } from "../../../session/conversation-tree";
+import { conversationLeafText, conversationSplitText } from "../../../modes/view-model/overlays/conversation-rows";
+import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
-	rankSessionSearchMatches,
+	SessionSearch,
+	type SessionFamilyTreeLoader,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
-	type SessionSelectorStatus,
 } from "../../../modes/view-model/overlays/session-selector";
 import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
 import type { SessionsLookTerm } from "../../styles/pickers/sessions";
-import { findNode } from "../../styles/panels/common";
-import { applyEdit } from "../panels/common";
+import { findNode } from "../../node-tree";
+import { ActionButton, applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -43,8 +57,8 @@ import {
 	matchesSelectCancel,
 	selectKeyId,
 } from "../../../config/keybindings/matchers";
-import { shortenPath } from "../../../utils/render-utils";
-import { replaceTabs } from "../../../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
+import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import { actionKbd, confirmKbd, formatKeyHint, formatKeyHints, interruptKbd, kbdOf } from "../../keys/hints";
 import { pickerAction } from "./select-sheet";
 
@@ -56,20 +70,25 @@ export interface SessionSelectorProps {
 	onDelete?(session: SessionSelectorEntry): Promise<boolean>;
 	onRename?(session: SessionSelectorEntry, title: string): Promise<string | undefined>;
 	onSetPinned?(session: SessionSelectorEntry, pinned: boolean): Promise<void>;
+	/**
+	 * Opens a view above the picker (the shell's overlay stack): where given and Tern draws `el` rows with
+	 * program stylesheets, a family's fork graph opens as a popover over the picker; else it unfolds in the list.
+	 */
+	showOverlay?(view: () => JSXNode, options: OverlayOptions): OverlayHandle;
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
+	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
+	readonly loadFamilyTree?: SessionFamilyTreeLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
-	/** Session ids whose recorded prompts match a query (prompt history), merged into the ranking. */
+	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
 	readonly historyMatcher?: SessionHistoryMatcher;
 	readonly currentSessionPath?: string;
 	readonly pinnedIds?: ReadonlySet<string>;
 	/** The folder named in the search placeholder (default: the project directory's name). */
 	readonly scopeLabel?: string;
-	/** Heading in place of `Resume Session (…)` (an import picker's). */
+	/** Heading in place of `Resume Session` (an import picker's); the scope still follows it. */
 	readonly title?: string;
-	/** Always show each session's folder (default: only across folders). */
-	readonly showCwd?: boolean;
 	readonly projectName?: string;
 	/** Terminal rows: the list's row budget, and how far Page Up/Down jump. */
 	readonly terminalRows?: Reactive<number>;
@@ -77,12 +96,15 @@ export interface SessionSelectorProps {
 	readonly fillHeight?: boolean;
 	/** The picker is the whole program (`omp --resume`): Tern draws it filling the screen, not as a sheet. */
 	readonly standalone?: boolean;
+	/**
+	 * The terminal lays out a `window` of the list and asks for the rest (Tern's `window` feature): Tern gets a
+	 * slice around what is in sight instead of a prefix that grows to the selection.
+	 */
+	readonly windowed?: () => boolean;
 	/** Host lock while a picked session resumes (input is ignored). */
 	readonly locked?: () => boolean;
 	/** Clock of ages (default `Date.now`). */
 	now?(): number;
-	/** Local midnight of the day groups (default: from `now`). */
-	dayStart?(): number;
 }
 
 /** Focus the picker or the title field when the rename form takes its place. */
@@ -90,49 +112,27 @@ export function sessionSelectorFocus(root: UiNode): UiNode {
 	return findNode(root, node => node.kind === "picker" || node.kind === "input") ?? root;
 }
 
-const DAY_MS = 86_400_000;
-const PREVIEW_EXCERPT_CHARS = 1200;
-const PREVIEW_SETTLE_MS = 60;
 /** Prompt-history lookups wait for typing to pause (they hit SQLite synchronously). */
 const HISTORY_MERGE_DEBOUNCE_MS = 150;
 const HISTORY_MERGE_MIN_QUERY = 2;
+/** Leave most of a frame free for input and painting, even on an all-projects search. */
+const FUZZY_SLICE_MS = 4;
+/** Rows per native window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
+const NATIVE_WINDOW_STEP = 200;
+/** Move (or grow) the native window before keyboard navigation reaches its edge. */
+const NATIVE_WINDOW_LOOKAHEAD = 40;
 
-function statusTone(status: SessionSelectorStatus | undefined): TspTone | undefined {
-	switch (status) {
-		case "complete":
-			return "success";
-		case "interrupted":
-			return "warning";
-		case "aborted":
-		case "error":
-			return "error";
-		case "pending":
-			return "pending";
-		default:
-			return undefined;
-	}
+/** The rows of the list sent to a native picker: `at … at + count - 1`. */
+interface NativeWindow {
+	at: number;
+	count: number;
 }
-
-function statusSpan(status: SessionSelectorStatus | undefined): TspSpan | undefined {
-	switch (status) {
-		case "complete":
-			return { t: "done", s: "success" };
-		case "interrupted":
-			return { t: "interrupted", s: "warning" };
-		case "aborted":
-			return { t: "aborted", s: "muted" };
-		case "error":
-			return { t: "error", s: "error" };
-		case "pending":
-			return { t: "pending", s: "accent" };
-		default:
-			return undefined;
-	}
-}
+/** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
+const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
-	return session.title?.trim() || session.firstMessage.replace(/\s+/g, " ").trim() || session.id;
+	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
 }
 
 /** Query edits that delete backward: a session-delete key that is one of these edits a typed query. */
@@ -142,59 +142,82 @@ const SEARCH_BACKWARD_DELETE = [
 	"tui.editor.deleteToLineStart",
 ] as const;
 
-/** A folder as dim-prefix / strong-tail path spans. */
-function cwdSpans(cwd: string): TspSpan[] {
-	const cut = cwd.lastIndexOf("/") + 1;
-	return cut > 0 && cut < cwd.length
-		? [
-				{ t: cwd.slice(0, cut), s: "path dim" },
-				{ t: cwd.slice(cut), s: "path" },
-			]
-		: [{ t: cwd, s: "path" }];
-}
-
-function dayGroup(modified: number, startOfToday: number): { id: string; label: string } {
-	if (modified >= startOfToday) return { id: "today", label: "Today" };
-	if (modified >= startOfToday - DAY_MS) return { id: "yesterday", label: "Yesterday" };
-	if (modified >= startOfToday - 6 * DAY_MS) return { id: "week", label: "This week" };
-	return { id: "earlier", label: "Earlier" };
-}
-
-/** BCP 47 tag from the POSIX locale variables (`LC_ALL`, then `LC_TIME`, then `LANG`), or undefined for the runtime default. */
-function systemDateLocale(env: Readonly<Record<string, string | undefined>>): string | undefined {
-	const raw = env.LC_ALL || env.LC_TIME || env.LANG;
-	const tag = raw?.replace(/[.@].*$/, "").replace(/_/g, "-");
-	if (!tag || tag === "C" || tag === "POSIX") return undefined;
-	try {
-		return Intl.DateTimeFormat.supportedLocalesOf(tag)[0];
-	} catch {
-		return undefined;
+/** The earliest literal token in a passage. Listing search matches infixes as well as words. */
+function firstLiteralHit(text: string, tokens: string[]): { start: number; end: number } | undefined {
+	const lower = text.toLowerCase();
+	let start = Infinity;
+	let end = 0;
+	for (const token of tokens) {
+		const at = lower.indexOf(token);
+		if (at >= 0 && at < start) {
+			start = at;
+			end = at + token.length;
+		}
 	}
+	return start === Infinity ? undefined : { start, end };
 }
 
-const dateLocale = systemDateLocale(process.env);
-
-/** Relative age of a session's last change for the terminal rows (`3 hours ago`), its date after a week. */
-function sessionAge(modified: Date, now: number): string {
-	const diff = now - modified.getTime();
-	const minutes = Math.floor(diff / 60_000);
-	const hours = Math.floor(diff / 3_600_000);
-	const days = Math.floor(diff / DAY_MS);
-	if (minutes < 1) return "just now";
-	if (minutes < 60) return `${minutes} minute${minutes !== 1 ? "s" : ""} ago`;
-	if (hours < 24) return `${hours} hour${hours !== 1 ? "s" : ""} ago`;
-	if (days === 1) return "1 day ago";
-	if (days < 7) return `${days} days ago`;
-	return modified.toLocaleDateString(dateLocale);
+interface Passage {
+	text: string;
+	hits: [number, number][];
+	spans: TspSpan[];
 }
 
-const dirname = (file: string): string => file.slice(0, Math.max(0, file.lastIndexOf("/")));
+/** Where a session ran: its recorded cwd, else (a legacy transcript) the folder holding it. */
+function sessionFolder(session: SessionSelectorEntry): string {
+	return shortenPath(session.cwd || path.dirname(session.path));
+}
+
+/** A fork's badge: what created it from its parent; an unrecorded trigger shows as `fork`. */
+const FORK_BADGES: Readonly<Record<SessionForkTrigger, string>> = {
+	rewind: "Rewind",
+	edit: "Edit",
+	retry: "Retry",
+	fork: "Fork",
+	btw: "/btw",
+	tan: "Tan",
+	transfer: "Transfer",
+	collab: "Collab",
+	task: "Task",
+	linked: "Linked",
+};
+
+/** No family unfolds in the list. */
+const NO_FAMILIES: ReadonlySet<string> = new Set();
+
+/** Separates a session's last prompt from its reply on the detail line. */
+const EXCHANGE_SEPARATOR = " → ";
+
+/** Separates a session's folder from its matching passage on the detail line. */
+const FOLDER_SEPARATOR = " · ";
+
+/** A folder as path spans: dim parent, plain last segment. */
+function folderSpans(folder: string): TspSpan[] {
+	const cut = Math.max(folder.lastIndexOf("/"), folder.lastIndexOf("\\")) + 1;
+	return cut > 0 && cut < folder.length
+		? [
+				{ t: folder.slice(0, cut), s: "path dim" },
+				{ t: folder.slice(cut), s: "path" },
+			]
+		: [{ t: folder, s: "path" }];
+}
 
 export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const now = (): number => props.now?.() ?? Date.now();
 	const titles = signal(new Map<string, string>());
 	const deleted = signal(new Set<string>());
 	const pins = signal<ReadonlySet<string>>(props.pinnedIds ?? new Set());
+	/** Root paths of the automatic-fork families shown as fork trees instead of their newest session. */
+	const openFamilies = signal<ReadonlySet<string>>(new Set());
+	/**
+	 * Tern draws `el` rows with program stylesheets and the picker can open a popover: the list keeps each family
+	 * folded onto its newest session, and the family's fork graph opens over it instead of unfolding into the list.
+	 */
+	const graphMode = computed(() => props.showOverlay !== undefined && nativeSupports("el") && nativeFeature("styles"));
+	/** The fork graph of the selected session's family is open (Tern). */
+	const graphOpen = signal(false);
+	/** The graph row last clicked, by family root: Enter resumes it while its family's graph shows. */
+	const graphPick = signal<{ root: string; path: string } | undefined>(undefined);
 	const scope = signal<"folder" | "all">("folder");
 	const global = signal<readonly SessionSelectorEntry[] | undefined>(undefined);
 	const message = signal<{ kind: "loading" | "error"; text: string } | undefined>(undefined);
@@ -205,20 +228,44 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const rename = signal<{ session: SessionSelectorEntry; line: LineState } | undefined>(undefined);
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const folderSessions = signal<readonly SessionSelectorEntry[]>(props.sessions);
-	/** Prompt-history matches of `query` (the search they answered). */
-	const history = signal<{ query: string; ids: string[] } | undefined>(undefined);
-	let historyTimer: Timer | undefined;
-	onCleanup(() => clearTimeout(historyTimer));
+	/** Prompt-history matches of `query` (scoped to folder unless `scope === "all"`). */
+	const history = signal<
+		{ query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined
+	>(undefined);
+	let settleTimer: Timer | undefined;
+	let fuzzyTimer: Timer | undefined;
+	let settleCancelledForSelection = false;
+	const cancelSettle = (): void => {
+		clearTimeout(settleTimer);
+		clearTimeout(fuzzyTimer);
+		settleTimer = undefined;
+		fuzzyTimer = undefined;
+	};
+	onCleanup(cancelSettle);
 	let alive = true;
 	onCleanup(() => {
 		alive = false;
 	});
-	void props.completeSessions?.then(
-		sessions => {
-			if (alive) folderSessions.set(sessions);
-		},
-		() => {},
-	);
+	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
+	const adoptComplete = (
+		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
+		listingScope: "folder" | "all",
+	): void => {
+		void complete?.then(
+			sessions => {
+				const target = listingScope === "folder" ? folderSessions : global;
+				if (!alive || target.peek() === sessions) return;
+				batch(() => {
+					target.set(sessions);
+					if (scope() !== listingScope) return;
+					fuzzy.set(undefined);
+					if (!settleCancelledForSelection) scheduleSettle(query());
+				});
+			},
+			() => {},
+		);
+	};
+	adoptComplete(props.completeSessions, "folder");
 
 	const withEdits = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] =>
 		list
@@ -227,40 +274,102 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const title = titles().get(session.path);
 				return title === undefined ? session : { ...session, title };
 			});
-	const all = computed(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
-	const showCwd = (): boolean =>
-		props.showCwd === true || scope() === "all" || new Set(folderSessions().map(s => dirname(s.path))).size > 1;
-	const pinnedFirst = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] => {
+	const all = structural(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
+	const showFolder = structural(() => scope() === "all");
+	const pinnedFirst = (list: SessionSelectorEntry[]): SessionSelectorEntry[] => {
+		if (!pins().size) return list;
 		const pinned = list.filter(session => pins().has(session.id));
-		return pinned.length > 0 ? [...pinned, ...list.filter(session => !pins().has(session.id))] : [...list];
+		return pinned.length > 0 ? [...pinned, ...list.filter(session => !pins().has(session.id))] : list;
 	};
-	const tokens = (): string[] => {
-		const trimmed = search().text.trim().toLowerCase();
-		return trimmed ? trimmed.split(/\s+/) : [];
-	};
-	const visible = computed(() => {
-		if (tokens().length === 0) return pinnedFirst(all());
+	const query = structural(() => search().text.trim());
+	const folderIds = structural(() => new Set(folderSessions().map(session => session.id)));
+	const matches = structural(() => (query() ? new SessionSearch(all(), query()) : undefined));
+	const fuzzy = signal<{ search: SessionSearch<SessionSelectorEntry>; rows: SessionSelectorEntry[] } | undefined>(
+		undefined,
+	);
+	const promptExcerpts = structural(() => {
 		const found = history();
-		const historyIds = found && found.query === search().text.trim() ? found.ids : [];
-		return pinnedFirst(rankSessionSearchMatches([...all()], search().text, historyIds));
+		return found?.query === query() ? found.excerpts : undefined;
 	});
-	/** Look the query up in prompt history once typing pauses. */
-	const scheduleHistory = (query: string): void => {
-		clearTimeout(historyTimer);
-		const matcher = props.historyMatcher;
-		const trimmed = query.trim();
-		if (!matcher || trimmed.length < HISTORY_MERGE_MIN_QUERY) return;
-		historyTimer = setTimeout(() => {
-			if (search().text.trim() !== trimmed) return;
-			const ids = matcher(trimmed);
-			if (ids.length > 0) history.set({ query: trimmed, ids });
-		}, HISTORY_MERGE_DEBOUNCE_MS);
+	/** Conversation trees of unfolded families, by root path, as {@link SessionSelectorProps.loadFamilyTree} read them. */
+	const familyTrees = signal<ReadonlyMap<string, ConversationNode>>(new Map());
+	/** The unsearched list with its automatic-fork families folded; a search lists every session on its own. */
+	const families = structural(() =>
+		query()
+			? undefined
+			: foldSessionFamilies(
+					pinnedFirst(all()),
+					graphMode() ? NO_FAMILIES : openFamilies(),
+					session => pins().has(session.id),
+					props.currentSessionPath,
+					familyTrees(),
+				),
+	);
+	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
+	const familyHeadings = structural(() => {
+		const view = families();
+		const out = new Map<string, { count: number; newest: SessionSelectorEntry }>();
+		if (!view) return out;
+		for (const [member, root] of view.familyOf) {
+			const session = byPath()(member);
+			if (!session) continue;
+			const known = out.get(root);
+			if (!known) out.set(root, { count: 1, newest: session });
+			else {
+				known.count++;
+				if (session.modified > known.newest.modified) known.newest = session;
+			}
+		}
+		return out;
+	});
+	const visible = structural(() => {
+		const plan = matches();
+		if (!plan) return families()?.rows ?? pinnedFirst(all());
+		const late = fuzzy();
+		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
+	});
+	const windowed = (): boolean => props.windowed?.() === true;
+	/** A terminal without the `window` feature shows `order` as the whole list: its window stays a prefix. */
+	const nativeWindow = signal<NativeWindow>(
+		{ at: 0, count: NATIVE_WINDOW_STEP },
+		{ equals: (a, b) => a.at === b.at && a.count === b.count },
+	);
+	/** The window centred on rows `from … to - 1`, holding all of them. */
+	const windowAround = (from: number, to: number): NativeWindow => {
+		const count = Math.max(NATIVE_WINDOW_STEP, to - from);
+		const at = Math.floor((from + to - count) / 2);
+		return { at: Math.max(0, Math.min(visible().length - count, at)), count };
+	};
+	/** A fresh window holding row `index`. */
+	const resetWindow = (index: number): void =>
+		nativeWindow.set(
+			windowed()
+				? windowAround(index, index + 1)
+				: { at: 0, count: Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1) },
+		);
+	/** Keeps row `index` (the selection) clear of the window's edges, unless an edge is the list's. */
+	const ensureWindow = (index: number): void => {
+		const { at, count } = nativeWindow.peek();
+		if (!windowed()) {
+			if (index >= count - NATIVE_WINDOW_LOOKAHEAD) {
+				nativeWindow.set({
+					at: 0,
+					count: Math.max(count + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1),
+				});
+			}
+			return;
+		}
+		const nearTop = at > 0 && index < at + NATIVE_WINDOW_LOOKAHEAD;
+		const nearEnd = at + count < visible().length && index >= at + count - NATIVE_WINDOW_LOOKAHEAD;
+		if (nearTop || nearEnd) nativeWindow.set(windowAround(index, index + 1));
 	};
 	const selectedPath = signal<string | null>(null);
 	const pickCurrent = (): void => {
 		const list = visible();
-		const current = list.find(s => s.path === props.currentSessionPath);
-		selectedPath.set((current ?? list[0])?.path ?? null);
+		const at = props.currentSessionPath ? list.findIndex(s => s.path === props.currentSessionPath) : -1;
+		const index = at >= 0 ? at : 0;
+		resetWindow(index);
+		selectedPath.set(list[index]?.path ?? null);
 	};
 	pickCurrent();
 	/** The selection, clamped onto a visible session. */
@@ -271,21 +380,76 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	});
 	const selected = (): SessionSelectorEntry | undefined => visible()[selectedIndex()];
 
-	// The preview follows the selection once it rests (the first selection shows at once).
-	const previewed = signal<SessionSelectorEntry | undefined>(selected());
-	let settle: Timer | undefined;
-	onCleanup(() => clearTimeout(settle));
-	const followPreview = (): void => {
-		clearTimeout(settle);
-		settle = setTimeout(() => previewed.set(selected()), PREVIEW_SETTLE_MS);
+	/** Run prompt-history lookup and short-label fuzzy search together once typing pauses, committing cleanly. */
+	const runSettle = (trimmed: string, immediateHistory = false): void => {
+		if (search().text.trim() !== trimmed) return;
+		const plan = matches();
+		if (!plan) return;
+		const currentScope = scope();
+		const matcher = props.historyMatcher;
+		let nextHistory: { query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined;
+		if (matcher && trimmed.length >= HISTORY_MERGE_MIN_QUERY) {
+			const existing = history();
+			const alreadyCovers =
+				existing?.query === trimmed && (existing.scope === "all" || existing.scope === currentScope);
+			if (!alreadyCovers) {
+				const excerpts = matcher(trimmed, currentScope === "all" ? undefined : folderIds());
+				if (excerpts.size) nextHistory = { query: trimmed, scope: currentScope, excerpts };
+			}
+		}
+		// Fuzzy matches always rank after literal and history matches; skip when the window is already full.
+		const { at, count } = nativeWindow.peek();
+		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < at + count;
+		if (!needFuzzy) {
+			if (nextHistory) history.set(nextHistory);
+			return;
+		}
+		const scan = plan.fuzzyMatches();
+		const firstUntil = performance.now() + FUZZY_SLICE_MS;
+		let stepResult = scan.next();
+		while (!stepResult.done && performance.now() < firstUntil) stepResult = scan.next();
+		if (stepResult.done) {
+			batch(() => {
+				if (nextHistory) history.set(nextHistory);
+				if (stepResult.value.length) fuzzy.set({ search: plan, rows: stepResult.value });
+			});
+			return;
+		}
+		// Publish history right at the debounce boundary; finish remaining fuzzy slices cooperatively.
+		if (nextHistory) history.set(nextHistory);
+		const step = (): void => {
+			if (matches() !== plan) return;
+			const until = performance.now() + FUZZY_SLICE_MS;
+			do {
+				const result = scan.next();
+				if (result.done) {
+					if (result.value.length) fuzzy.set({ search: plan, rows: result.value });
+					return;
+				}
+			} while (performance.now() < until);
+			fuzzyTimer = setTimeout(step, 0);
+		};
+		fuzzyTimer = setTimeout(step, 0);
 	};
+
+	const scheduleSettle = (text: string): void => {
+		cancelSettle();
+		const trimmed = text.trim();
+		if (!trimmed) return;
+		settleTimer = setTimeout(() => {
+			settleTimer = undefined;
+			runSettle(trimmed);
+		}, HISTORY_MERGE_DEBOUNCE_MS);
+	};
+
 	const selectAt = (index: number): void => {
 		const target = visible()[index];
 		if (!target || target.path === selectedPath()) return;
-		// The user picked a row: a late history merge must not reorder the list under it.
-		clearTimeout(historyTimer);
+		// The user picked a row: a late history/fuzzy merge must not reorder the list under it.
+		settleCancelledForSelection = true;
+		cancelSettle();
+		ensureWindow(index);
 		selectedPath.set(target.path);
-		followPreview();
 	};
 	const move = (delta: number): void => {
 		const list = visible();
@@ -298,18 +462,24 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const pageSize = (): number => Math.max(2, Math.floor(lineBudget() / 4));
 
 	const setQuery = (line: LineState): void => {
-		const before = tokens().length > 0;
+		const before = !!query();
 		const changed = line.text !== search().text;
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
-			scheduleHistory(line.text);
-			if (tokens().length > 0) selectedPath.set(visible()[0]?.path ?? null);
+			settleCancelledForSelection = false;
+			fuzzy.set(undefined);
+			resetWindow(0);
+			scheduleSettle(line.text);
+			// Follow the best result as more matches arrive, unless the user picks a row.
+			if (line.text.trim()) selectedPath.set(null);
 			else if (before) pickCurrent();
 		});
 	};
 	const resume = (): void => {
-		const session = selected();
+		const pick = graphShown() ? graphPick() : undefined;
+		const picked = pick?.root === graphRoot() ? all().find(row => row.path === pick?.path) : undefined;
+		const session = picked ?? selected();
 		if (session) props.onSelect(session);
 	};
 	const requestDelete = (): void => {
@@ -337,6 +507,44 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		} catch (err) {
 			showError(err);
 		}
+	};
+	/** Whether the selected session's family shows its forks: its graph (Tern) or its unfolded tree. */
+	const familyShown = (root: string): boolean => (graphMode() ? graphOpen() : openFamilies().has(root));
+	/**
+	 * Opens or closes the fork graph of the selected session's family (Tern), else unfolds the family into its
+	 * fork tree in the list, or folds it back onto its newest session.
+	 */
+	const toggleFamily = (): void => {
+		const view = families();
+		const session = selected();
+		const root = session && view?.familyOf.get(session.path);
+		if (!view || !root) return;
+		if (graphMode()) {
+			batch(() => {
+				graphOpen.set(!graphOpen());
+				graphPick.set(undefined);
+			});
+			return;
+		}
+		const open = new Set(openFamilies());
+		batch(() => {
+			if (open.delete(root)) {
+				openFamilies.set(open);
+				// Stay on the session while it is still listed (pinned, or the family's row); else land on the row
+				// the family folded onto, not a pinned member above it.
+				const view = families();
+				const shown = visible().some(row => row.path === session.path)
+					? -1
+					: visible().findIndex(row => view?.folded.has(row.path) && view.familyOf.get(row.path) === root);
+				if (shown >= 0) {
+					ensureWindow(shown);
+					selectedPath.set(visible()[shown]!.path);
+				}
+			} else {
+				openFamilies.set(open.add(root));
+				ensureWindow(selectedIndex());
+			}
+		});
 	};
 	const showError = (err: unknown): void =>
 		batch(() => {
@@ -378,14 +586,34 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		else updated.delete(session.id);
 		pins.set(updated);
 	};
+	const switchScope = (next: "folder" | "all"): void => {
+		const prevSelected = selected()?.path;
+		cancelSettle();
+		settleCancelledForSelection = false;
+		batch(() => {
+			scope.set(next);
+			fuzzy.set(undefined);
+			const activeQuery = query();
+			if (activeQuery && next === "all") runSettle(activeQuery, true);
+			const list = visible();
+			const at = prevSelected ? list.findIndex(row => row.path === prevSelected) : -1;
+			if (at >= 0) {
+				resetWindow(at);
+				selectedPath.set(prevSelected!);
+			} else if (activeQuery) {
+				resetWindow(0);
+				selectedPath.set(null);
+			} else {
+				pickCurrent();
+			}
+			if (activeQuery) scheduleSettle(activeQuery);
+		});
+	};
 	let toggling = false;
 	const toggleScope = async (): Promise<void> => {
 		if (toggling || confirmDelete() || rename()) return;
 		if (scope() === "all") {
-			batch(() => {
-				scope.set("folder");
-				pickCurrent();
-			});
+			switchScope("folder");
 			return;
 		}
 		if (!global()) {
@@ -394,19 +622,23 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
+				if (!alive) {
+					// The picker is gone, but its completion promise must still
+					// consume a late rejection.
+					void listing.complete?.catch(() => {});
+					return;
+				}
 				global.set(listing.sessions);
+				adoptComplete(listing.complete, "all");
 				message.set(undefined);
 			} catch (err) {
 				toggling = false;
-				showError(err);
+				if (alive) showError(err);
 				return;
 			}
 			toggling = false;
 		}
-		batch(() => {
-			scope.set("all");
-			pickCurrent();
-		});
+		switchScope("all");
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
@@ -414,6 +646,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		errorOpen.set(false);
 		const dialog = rename();
 		const keybindings = getKeybindings();
+		if (graphShown()) {
+			onGraphKey(key);
+			return true;
+		}
 		if (dialog) {
 			if (matchesSelectCancel(key, keybindings)) rename.set(undefined);
 			else if (keybindings.matches(key, "tui.input.submit")) void submitRename();
@@ -451,6 +687,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			void setPinned(false);
 			return true;
 		}
+		if (keybindings.matches(key, "app.session.family")) {
+			toggleFamily();
+			return true;
+		}
 		if (matchesAppInterrupt(key, keybindings)) {
 			props.onCancel();
 			return true;
@@ -471,6 +711,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			case "pageDown":
 				move(pageSize());
 				return true;
+			// The query keeps Ctrl+A / Ctrl+E for its caret; Home and End move through the results.
+			case "home":
+				// Back at the top, a fresh window: drop the rows an End or a long scroll grew it to.
+				batch(() => {
+					resetWindow(0);
+					selectAt(0);
+				});
+				return true;
+			case "end":
+				selectAt(visible().length - 1);
+				return true;
 			case "enter":
 				resume();
 				return true;
@@ -486,64 +737,407 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return true;
 	};
 
+	// Only build a full path index when a displayed fork row actually needs its parent's label.
+	const byPath = structural(() => {
+		let index: Map<string, SessionSelectorEntry> | undefined;
+		const list = all();
+		return (file: string): SessionSelectorEntry | undefined => {
+			index ??= new Map(list.map(session => [session.path, session]));
+			return index.get(file);
+		};
+	});
 	const parentLabel = (file: string): string => {
-		const parent = all().find(s => s.path === file);
+		const parent = byPath()(file);
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
 	};
-	const items = computed<TspPickerItem[]>(() => {
+	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
+	const passageFor = structural(() => {
+		const plan = matches();
+		const q = query();
+		if (!plan || SINGLE_ASCII.test(q))
+			return (_row: SessionSelectorEntry, _label?: string): Passage | undefined => undefined;
+		const excerpts = promptExcerpts();
+		const words = excerpts?.size ? wordQuery(q) : undefined;
+		const cache = new Map<string, Passage | null>();
+		return (row: SessionSelectorEntry, label?: string): Passage | undefined => {
+			const cached = cache.get(row.path);
+			if (cached !== undefined) return cached ?? undefined;
+			const prompt = excerpts?.get(row.id);
+			let source = prompt ?? row.allMessagesText;
+			let hit = firstLiteralHit(source, plan.tokens);
+			if (!hit && prompt) hit = words?.locate(source);
+			if (!hit && row.firstMessage && !source.startsWith(row.firstMessage)) {
+				source = row.firstMessage;
+				hit = firstLiteralHit(source, plan.tokens);
+			}
+			if (!hit) {
+				cache.set(row.path, null);
+				return undefined;
+			}
+			if (!prompt && row.firstMessage && source.startsWith(row.firstMessage)) {
+				const boundary = row.firstMessage.length;
+				if (hit.start >= boundary) {
+					source = source.slice(boundary);
+					hit = { start: hit.start - boundary, end: hit.end - boundary };
+				} else if (hit.end <= boundary) {
+					source = row.firstMessage;
+				}
+			}
+			// Keep short prompts intact; for long passages, leave room for the hit on a phone.
+			const text = sanitizeText(
+				source.length <= TRUNCATE_LENGTHS.LINE ? flattenLine(source) : excerptAround(source, hit, 20),
+			);
+			const rowLabel = label ?? truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE);
+			if (text === rowLabel) {
+				cache.set(row.path, null);
+				return undefined;
+			}
+			const ranges = tokenHits(text, plan.tokens);
+			if (!ranges.length && words) {
+				const normalized = words.locate(text);
+				if (normalized) ranges.push([normalized.start, normalized.end]);
+			}
+			const spans: TspSpan[] = [];
+			let pos = 0;
+			for (const [start, end] of ranges) {
+				if (start > pos) spans.push({ t: text.slice(pos, start) });
+				spans.push({ t: text.slice(start, end), s: "accent strong" });
+				pos = end;
+			}
+			if (pos < text.length) spans.push({ t: text.slice(pos) });
+			const passage: Passage = { text, spans, hits: ranges };
+			cache.set(row.path, passage);
+			return passage;
+		};
+	});
+	/**
+	 * A fork's or family member's last prompt and the start of its reply, the detail line outside a search:
+	 * its title repeats its parent's, and sibling branches differ there. A retry asks its parent's last prompt
+	 * again, so only its reply tells them apart: it leads alone, the prompt dropped where narrow rows cut it.
+	 */
+	const exchangePassage = (session: SessionSelectorEntry): Passage | undefined => {
+		if (!session.lastPrompt) return undefined;
+		if (session.parentSessionPath === undefined && !families()?.familyOf.has(session.path)) return undefined;
+		const reply = session.lastReply ? sanitizeText(session.lastReply) : undefined;
+		const parent = session.parentSessionPath === undefined ? undefined : byPath()(session.parentSessionPath);
+		if (reply && parent?.lastPrompt === session.lastPrompt) {
+			const text = `${EXCHANGE_SEPARATOR.trimStart()}${reply}`;
+			return { text, hits: [], spans: [{ t: EXCHANGE_SEPARATOR.trimStart(), s: "dim" }, { t: reply }] };
+		}
+		const prompt = sanitizeText(session.lastPrompt);
+		if (!reply) return { text: prompt, hits: [], spans: [{ t: prompt }] };
+		return {
+			text: `${prompt}${EXCHANGE_SEPARATOR}${reply}`,
+			hits: [],
+			spans: [{ t: prompt }, { t: EXCHANGE_SEPARATOR, s: "dim" }, { t: reply, s: "dim" }],
+		};
+	};
+	/** One line of transcript text, as excerpts reach a row. */
+	const line = (text: string): string => flattenLine(sanitizeText(text));
+	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
+		conversationLeafText(row.leaf, row.siblings, row.copies);
+	/** The first row of each unfolded family in the list, which carries the family's heading. */
+	const familyFirstRows = structural(() => {
+		const view = families();
+		const out = new Set<string>();
+		if (!view) return out;
+		let previous: string | undefined;
+		for (const row of view.rows) {
+			const root = view.shapes.has(row.path) ? view.familyOf.get(row.path) : undefined;
+			if (root !== undefined && root !== previous) out.add(row.path);
+			previous = root;
+		}
+		return out;
+	});
+	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
+	const slice = structural(() => {
+		const list = visible();
+		const { at, count } = nativeWindow();
+		const from = Math.min(at, Math.max(0, list.length - count));
+		return { at: from, rows: list.slice(from, from + count) };
+	});
+	const nativeRows = structural(() => slice().rows);
+	const items = structural<TspPickerItem[]>(() => {
 		const at = now();
-		const cwd = showCwd();
-		return all().map(session => {
-			const first = session.firstMessage.replace(/\s+/g, " ").trim();
-			const title = session.title?.trim() ?? "";
+		const withFolder = showFolder();
+		const pinned = pins();
+		const lookupPassage = passageFor();
+		const view = families();
+		return nativeRows().map(session => {
+			const tree = view?.treeRows.get(session.path);
+			const leaf = tree ? leafText(tree) : undefined;
+			const label = truncateToWidth(leaf?.name ?? sessionLabel(session), TRUNCATE_LENGTHS.LINE);
+			const hidden = view?.folded.get(session.path);
+			const passage =
+				lookupPassage(session, label) ??
+				(leaf
+					? leaf.detail
+						? { text: leaf.detail, hits: [], spans: [{ t: leaf.detail }] }
+						: undefined
+					: hidden
+						? familyPassage(session, hidden, at)
+						: exchangePassage(session));
+			const folder = withFolder ? folderSpans(sessionFolder(session)) : undefined;
+			const detail =
+				folder && passage
+					? [...folder, { t: FOLDER_SEPARATOR, s: "dim" }, ...passage.spans]
+					: (folder ?? passage?.spans);
 			const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
-			if (session.parentSessionPath)
-				badges.push({ text: "fork", title: `Forked from “${parentLabel(session.parentSessionPath)}”` });
-			if (session.path === props.currentSessionPath) badges.push({ text: "current", tone: "accent" });
-			const when = pickerDate(session.modified.getTime());
-			const detail = cwd ? (session.cwd ? cwdSpans(session.cwd) : undefined) : title ? first : undefined;
-			const dot = statusTone(session.status);
+			if (session.path === props.currentSessionPath) badges.push({ text: "Current", tone: "accent" });
+			if (pinned.has(session.id)) badges.push({ text: "Pinned" });
+			if (session.status === "interrupted") badges.push({ text: "Interrupted", tone: "warning" });
+			if (session.status === "error") badges.push({ text: "Error", tone: "error" });
+			if (session.status === "aborted") badges.push({ text: "Aborted", tone: "muted" });
+			// A folded family's row stands for the family, not the fork it resumes.
+			if (session.parentSessionPath && !hidden)
+				badges.push({
+					text: FORK_BADGES[session.forkTrigger ?? "fork"],
+					title: `Forked from “${parentLabel(session.parentSessionPath)}”`,
+				});
+			const shape = view?.shapes.get(session.path);
 			return {
 				id: session.path,
-				label: title || first || session.id,
+				label,
 				...(detail ? { detail } : {}),
-				facts: { when: pickerAge(session.modified.getTime(), at), size: formatBytes(session.size) },
-				...(dot ? { dot } : {}),
-				...(pins().has(session.id) ? { icon: "pin" } : {}),
-				...(badges.length > 0 ? { badges } : {}),
-				title: cwd && first ? `${first}\n${when}` : when,
+				...(badges.length ? { badges } : {}),
+				...(shape
+					? { depth: shape.depth, ...(shape.parent ? { open: true } : {}) }
+					: hidden
+						? { open: false }
+						: {}),
+				facts: {
+					when: pickerAge(session.modified.getTime(), at),
+					...(session.size > 0 ? { size: formatBytes(session.size) } : {}),
+					...(session.model ? { model: session.model } : {}),
+				},
+				title: [
+					session.cwd ? shortenPath(session.cwd) : "",
+					pickerDate(session.modified.getTime()),
+					session.size > 0 ? formatBytes(session.size) : "",
+				]
+					.filter(Boolean)
+					.join(" · "),
 			};
 		});
 	});
-	const order = computed<(string | TspPickerGroup)[]>(() => {
-		const list = visible();
-		if (tokens().length > 0) return list.map(s => s.path);
-		const start = props.dayStart?.() ?? new Date(new Date(now()).toDateString()).getTime();
-		const groups = list.map(s =>
-			pins().has(s.id) ? { id: "pinned", label: "Pinned" } : dayGroup(s.modified.getTime(), start),
+	/** The family whose graph shows (Tern): the selected session's, while the graph is open. */
+	const graphRoot = structural((): string | undefined => {
+		if (!graphMode() || !graphOpen()) return undefined;
+		const focus = selected();
+		return focus ? families()?.familyOf.get(focus.path) : undefined;
+	});
+	/** The fork graph's rows (Tern): the family of {@link graphRoot} unfolded, top to bottom. */
+	const graphRows = structural((): SessionGraphRow[] | undefined => {
+		const root = graphRoot();
+		if (root === undefined) return undefined;
+		// The graph shows the whole family, pinned members in it.
+		const view = foldSessionFamilies(
+			pinnedFirst(all()),
+			new Set([root]),
+			() => false,
+			props.currentSessionPath,
+			familyTrees(),
 		);
-		const out: (string | TspPickerGroup)[] = [];
-		for (let i = 0; i < list.length; i++) {
-			const group = groups[i]!;
-			if (i === 0 || groups[i - 1]!.id !== group.id) {
-				let count = 1;
-				while (i + count < list.length && groups[i + count]!.id === group.id) count++;
-				out.push({ group: `${group.id}-${i}`, label: group.label, count });
+		const at = now();
+		return view.rows.flatMap((row): SessionGraphRow[] => {
+			const shape = view.shapes.get(row.path);
+			if (!shape || view.familyOf.get(row.path) !== root) return [];
+			const badge =
+				row.forkTrigger && row.parentSessionPath !== undefined ? { badge: FORK_BADGES[row.forkTrigger] } : {};
+			const session = {
+				id: row.id,
+				path: row.path,
+				shape,
+				...badge,
+				age: pickerAge(row.modified.getTime(), at),
+				current: row.path === props.currentSessionPath,
+			};
+			const tree = view.treeRows.get(row.path);
+			if (!tree) {
+				// The session tree, until the family's conversation tree is read: each row's own last exchange.
+				const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
+				const prompt = row.lastPrompt && parent?.lastPrompt !== row.lastPrompt ? line(row.lastPrompt) : undefined;
+				const reply = row.lastReply ? `→ ${line(row.lastReply)}` : undefined;
+				const detail = [prompt, reply].filter(Boolean).join(" ");
+				return [
+					{
+						...session,
+						title: truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE),
+						...(detail ? { detail } : {}),
+					},
+				];
 			}
-			out.push(list[i]!.path);
+			const leaf = leafText(tree);
+			return [
+				...tree.splits.map(({ split, shape: splitShape }, index): SessionGraphRow => {
+					const text = conversationSplitText(split);
+					return {
+						id: `${row.id}:split${index}`,
+						path: `${row.path}#split${index}`,
+						split: true,
+						shape: splitShape,
+						title: text.label,
+						...(text.detail ? { detail: text.detail } : {}),
+						age: "",
+						current: false,
+					};
+				}),
+				{ ...session, title: truncateToWidth(leaf.name, TRUNCATE_LENGTHS.LINE), detail: leaf.detail },
+			];
+		});
+	});
+	/**
+	 * Reads the conversation trees of the families now unfolded (the list's, or the graph's family in Tern), again
+	 * when a family gains members; until one arrives its rows show the session tree.
+	 */
+	/** The member set last requested per family root: only that request's tree is kept. */
+	const latestTrees = new Map<string, string>();
+	effect(() => {
+		const load = props.loadFamilyTree;
+		const view = families();
+		// A native list without the graph draws no split rows: it keeps the session tree.
+		const roots = graphMode() ? [graphRoot()] : nativeRendering() ? [] : [...openFamilies()];
+		if (!load || !view) return;
+		untrack(() => {
+			for (const root of roots) {
+				if (root === undefined) continue;
+				const created = (session: SessionSelectorEntry): number =>
+					session.path === root ? -Infinity : (session.created ?? session.modified).getTime();
+				const paths = [...view.familyOf]
+					.filter(([, family]) => family === root)
+					.flatMap(([path]) => byPath()(path) ?? [])
+					.sort((a, b) => created(a) - created(b))
+					.map(member => member.path);
+				const key = paths.join("\0");
+				if (latestTrees.get(root) === key) continue;
+				latestTrees.set(root, key);
+				load(paths).then(
+					tree => {
+						// A family that changed meanwhile has a newer request in flight; this tree would not cover it.
+						if (tree && latestTrees.get(root) === key)
+							familyTrees.set(new Map(familyTrees.peek()).set(root, tree));
+					},
+					err => logger.debug("Family tree unavailable", { root, error: String(err) }),
+				);
+			}
+		});
+	});
+	const graphShown = computed(() => graphRoot() !== undefined);
+	/** The graph row drawn selected: the one last picked in this family, else the family's row in the list. */
+	const graphSelected = (): string | undefined => {
+		const pick = graphPick();
+		return pick?.root === graphRoot() ? pick?.path : selected()?.path;
+	};
+	const closeGraph = (): void =>
+		batch(() => {
+			graphOpen.set(false);
+			graphPick.set(undefined);
+		});
+	/** Keys of the graph view: ↑/↓ walk the family's sessions, Enter resumes one, Esc or the toggle goes back. */
+	const onGraphKey = (key: KeyEvent): void => {
+		const keybindings = getKeybindings();
+		if (keybindings.matches(key, "app.session.family") || matchesAppInterrupt(key, keybindings)) {
+			closeGraph();
+			return;
+		}
+		const id = selectKeyId(key, keybindings);
+		if (id === "enter") resume();
+		else if (id === "ctrl+c") (props.onExit ?? props.onCancel)();
+		else if (id === "up" || id === "down") {
+			const rows = (graphRows() ?? []).filter(row => !row.split);
+			const root = graphRoot();
+			if (!rows.length || root === undefined) return;
+			const at = rows.findIndex(row => row.path === graphSelected());
+			const next = Math.max(0, Math.min(rows.length - 1, at + (id === "up" ? -1 : 1)));
+			graphPick.set({ root, path: rows[next]!.path });
+		}
+	};
+	/**
+	 * The fork graph of the selected session's family, a popover over the picker (Tern). The picker keeps the
+	 * keyboard: its key handler walks the graph while it shows.
+	 */
+	const graphView = (): JSXNode => (
+		<overlay
+			key="session-forks"
+			anchor="center"
+			size="lg"
+			modal
+			role="omp.overlay.sessions.graph"
+			head={() => {
+				const focus = selected();
+				return focus ? `Forks of “${sessionLabel(focus)}”` : "Forks";
+			}}
+			actions={{ outside: "back" }}
+			onAction={act => {
+				if (act === "back") closeGraph();
+				else if (act === "resume" && !props.locked?.()) resume();
+			}}
+		>
+			<SessionGraph
+				rows={() => graphRows() ?? []}
+				selected={graphSelected}
+				onPick={(path, activate) => {
+					const root = graphRoot();
+					if (props.locked?.() || root === undefined) return;
+					graphPick.set({ root, path });
+					if (activate) resume();
+				}}
+			/>
+			<row key="graph-actions" gap="sm" justify="end">
+				<ActionButton id="back" label="Back" keys={actionKbd("app.session.family", "alt+e")} />
+				<ActionButton id="resume" label="Resume" keys={confirmKbd()} tone="accent" />
+			</row>
+		</overlay>
+	);
+	// The graph's popover lives in the shell's overlay stack, opened and closed as the graph shows.
+	let popover: OverlayHandle | undefined;
+	const dropPopover = (): void => {
+		const open = popover;
+		popover = undefined;
+		open?.close();
+	};
+	effect(() => {
+		const shown = graphShown();
+		untrack(() => {
+			if (!shown) dropPopover();
+			else
+				popover ??= props.showOverlay?.(graphView, {
+					focus: false,
+					onClose: () => {
+						popover = undefined;
+						closeGraph();
+					},
+				});
+		});
+	});
+	onCleanup(dropPopover);
+	/**
+	 * A folded family's detail: how many branches it holds and when the newest moved (`6 branches · latest 1m
+	 * ago`). The row stands for the family; Enter resumes that newest branch.
+	 */
+	const familyPassage = (session: SessionSelectorEntry, hidden: number, at: number): Passage => {
+		// The row may stand for an older member (the current session): `latest` is the family's newest.
+		const root = families()?.familyOf.get(session.path);
+		const newest = (root === undefined ? undefined : familyHeadings().get(root)?.newest) ?? session;
+		const age = pickerAge(newest.modified.getTime(), at);
+		const text = `${hidden + 1} branches · latest ${age === "now" ? "just now" : `${age} ago`}`;
+		return { text, hits: [], spans: [{ t: text }] };
+	};
+	const order = structural(() => nativeRows().map(row => row.path));
+	const hits = structural((): Record<string, [number, number][]> | undefined => {
+		const tokens = matches()?.tokens;
+		if (!tokens) return undefined;
+		let out: Record<string, [number, number][]> | undefined;
+		for (const item of items()) {
+			if (typeof item.label !== "string") continue;
+			const ranges = tokenHits(item.label, tokens);
+			if (ranges.length) (out ??= {})[item.id] = ranges;
 		}
 		return out;
 	});
-	const hits = (): Record<string, [number, number][]> | undefined => {
-		if (tokens().length === 0) return undefined;
-		let out: Record<string, [number, number][]> | undefined;
-		const labels = new Map(items().map(item => [item.id, item.label as string]));
-		for (const session of visible()) {
-			const ranges = tokenHits(labels.get(session.path) ?? "", tokens());
-			if (ranges.length > 0) (out ??= {})[session.path] = ranges;
-		}
-		return out;
-	};
+	/** The family toggle's name for the family rooted at `root`. */
+	const familyLabel = (root: string): string =>
+		graphMode() ? (familyShown(root) ? "Hide graph" : "Show graph") : familyShown(root) ? "Fold forks" : "Show forks";
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
 		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
@@ -560,6 +1154,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				),
 			);
 		}
+		const root = session && families()?.familyOf.get(session.path);
+		if (root) out.push(pickerAction("family", familyLabel(root), actionKbd("app.session.family", "alt+e")));
 		if (props.loadAllSessions)
 			out.push(pickerAction("scope", scope() === "all" ? "This folder" : "All projects", "tab"));
 		out.push(pickerAction("close", "Close", interruptKbd(), { end: true }));
@@ -569,49 +1165,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const placeholder = (): string =>
 		message()?.kind === "loading" || scope() === "all"
 			? "Search all sessions…"
-			: folder && !props.title
+			: folder
 				? `Search sessions in ${folder}…`
 				: "Search sessions…";
 	const state = (): "ready" | "loading" | "error" =>
 		message()?.kind === "loading" ? "loading" : errorOpen() && message()?.kind === "error" ? "error" : "ready";
-	const preview = (): JSXNode => {
-		const rested = previewed();
-		if (!rested) return null;
-		// The complete listing replaces the preliminary entries (it adds their folder, status and text).
-		const session = all().find(entry => entry.path === rested.path) ?? rested;
-		const shown = titles().has(session.path) ? { ...session, title: titles().get(session.path) } : session;
-		const status = statusSpan(shown.status);
-		const facts: { k: TspSpan[]; v: string | TspSpan[] }[] = [];
-		if (shown.cwd) facts.push({ k: [{ t: "Folder", s: "muted" }], v: cwdSpans(shown.cwd) });
-		if (shown.created && !Number.isNaN(shown.created.getTime()))
-			facts.push({ k: [{ t: "Created", s: "muted" }], v: pickerDate(shown.created.getTime()) });
-		facts.push({ k: [{ t: "Modified", s: "muted" }], v: pickerDate(shown.modified.getTime()) });
-		facts.push({ k: [{ t: "Size", s: "muted" }], v: formatBytes(shown.size) });
-		if (status) facts.push({ k: [{ t: "Status", s: "muted" }], v: [status] });
-		if (shown.parentSessionPath)
-			facts.push({ k: [{ t: "Forked from", s: "muted" }], v: parentLabel(shown.parentSessionPath) });
-		const first = shown.firstMessage.trim();
-		const rest = shown.allMessagesText.startsWith(shown.firstMessage)
-			? shown.allMessagesText.slice(shown.firstMessage.length).trim()
-			: "";
-		const conversation: JSXNode[] = [];
-		if (first)
-			conversation.push(
-				<md
-					text={first.length > PREVIEW_EXCERPT_CHARS ? `${first.slice(0, PREVIEW_EXCERPT_CHARS)}…` : first}
-					tone="user"
-				/>,
-			);
-		if (rest)
-			conversation.push(
-				<md text={rest.length > PREVIEW_EXCERPT_CHARS ? `…${rest.slice(-PREVIEW_EXCERPT_CHARS)}` : rest} />,
-			);
-		return [
-			<text text={sessionLabel(shown)} role="omp.picker.title" />,
-			<kv items={facts} />,
-			conversation.length > 0 ? <section head="Conversation">{conversation}</section> : null,
-		];
-	};
 	/** The key hints under the list, naming only what this picker can do. */
 	const hints = (): string => {
 		const keybindings = getKeybindings();
@@ -625,6 +1183,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const [pinKey] = keybindings.keysFor(pinned ? "app.session.unpin" : "app.session.pin");
 			if (pinKey) parts.push(`${formatKeyHint(pinKey)} ${pinned ? "unpin" : "pin"}`);
 		}
+		const focused = selected();
+		const root = focused && families()?.familyOf.get(focused.path);
+		const [familyKey] = keybindings.keysFor("app.session.family");
+		if (root && familyKey) parts.push(`${formatKeyHint(familyKey)} ${familyLabel(root).toLowerCase()}`);
 		parts.push(`${formatKeyHint("enter")} select`);
 		parts.push(`${formatKeyHint("tab")} ${scope() === "all" ? "current folder" : "all projects"}`);
 		parts.push(`${formatKeyHint(appInterruptKeys(keybindings)[0] ?? "escape")} cancel`);
@@ -632,32 +1194,84 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	};
 	const term = (): SessionsLookTerm => {
 		const at = now();
-		const cwd = showCwd();
+		const lookupPassage = passageFor();
+		const withFolder = showFolder();
 		const choice = confirmDelete();
 		const dialog = rename();
+		const pinned = pins();
+		const view = families();
 		return {
 			look: "omp.sessions",
-			title:
-				props.title ??
-				`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
+			title: `${props.title ?? "Resume Session"} (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
 			field: search(),
-			sessions: visible().map(session => ({
-				id: session.path,
-				title: session.title ?? "",
-				first: replaceTabs(session.firstMessage.replace(/\n/g, " ").trim()),
-				age: sessionAge(session.modified, at),
-				size: formatBytes(session.size),
-				current: session.path === props.currentSessionPath,
-				pinned: pins().has(session.id),
-				status: session.status,
-				fork: session.parentSessionPath !== undefined,
-				// Folders show only across folders (all projects, worktrees) or when asked.
-				cwd: cwd && session.cwd ? shortenPath(session.cwd) : "",
-			})),
+			sessions: visible(),
+			tokens: matches()?.tokens ?? [],
+			describe: session => {
+				const hidden = view?.folded.get(session.path);
+				const shape = view?.shapes.get(session.path);
+				// In an unfolded family's conversation tree every member shares the family's title: a leaf goes by
+				// its branch, under the splits it leads out of.
+				const tree = view?.treeRows.get(session.path);
+				const leaf = tree ? leafText(tree) : undefined;
+				const title = replaceTabs(leaf?.name ?? sessionLabel(session));
+				const passage =
+					lookupPassage(session, title) ??
+					(leaf
+						? leaf.detail
+							? { text: leaf.detail, hits: [], spans: [] }
+							: undefined
+						: hidden
+							? familyPassage(session, hidden, at)
+							: exchangePassage(session));
+				const rootPath = familyFirstRows().has(session.path) ? view?.familyOf.get(session.path) : undefined;
+				const root = rootPath === undefined ? undefined : byPath()(rootPath);
+				const members = rootPath === undefined ? undefined : familyHeadings().get(rootPath);
+				const folder = withFolder ? sessionFolder(session) : "";
+				// The passage follows the folder, its hits moved along with it.
+				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
+				return {
+					id: session.path,
+					title,
+					detail:
+						folder && passage ? `${folder}${FOLDER_SEPARATOR}${passage.text}` : folder || (passage?.text ?? ""),
+					detailHits: passage?.hits.map(([from, to]) => [from + shift, to + shift] as const) ?? [],
+					age: pickerAge(session.modified.getTime(), at),
+					// An imported session's size is unknown (0), not empty.
+					size: session.size > 0 ? formatBytes(session.size) : "",
+					current: session.path === props.currentSessionPath,
+					pinned: pinned.has(session.id),
+					status: session.status,
+					model: session.model ?? "",
+					fork:
+						session.parentSessionPath === undefined || hidden
+							? undefined
+							: FORK_BADGES[session.forkTrigger ?? "fork"],
+					shape,
+					...(root && members
+						? {
+								heading: {
+									title: replaceTabs(sessionLabel(root)),
+									detail: familyPassage(session, members.count - 1, at).text,
+								},
+							}
+						: {}),
+					...(tree?.splits.length
+						? {
+								splits: tree.splits.map(({ split, shape: splitShape }) => ({
+									shape: splitShape,
+									...conversationSplitText(split),
+								})),
+							}
+						: {}),
+				};
+			},
 			message: message(),
 			...(choice ? { confirm: { name: sessionLabel(choice), answer: deleteAnswer() } } : {}),
 			...(dialog ? { rename: dialog.line } : {}),
-			empty: cwd ? "No sessions found" : `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
+			empty:
+				query() || showFolder()
+					? "No matching sessions"
+					: `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
 			hints: hints(),
 			budget: lineBudget(),
 			...(props.fillHeight ? { fill: terminalRows() } : {}),
@@ -681,6 +1295,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		else if (act === "delete") requestDelete();
 		else if (act === "rename") requestRename();
 		else if (act === "pin") void setPinned();
+		else if (act === "family") toggleFamily();
 		else if (act === "scope") {
 			if (props.loadAllSessions) void toggleScope();
 		} else if (act === "clear") setQuery({ text: "", cursor: 0 });
@@ -752,21 +1367,25 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				icon="history"
 				noun="sessions"
 				size={props.standalone ? "screen" : "lg"}
-				layout="cards"
-				preview="side"
+				role="omp.picker.sessions"
+				layout={() => (families()?.shapes.size ? "tree" : "cards")}
+				density="snug"
+				preview="none"
 				query={() => search().text}
 				cursor={() => search().cursor}
 				placeholder={placeholder}
 				columns={[
-					{ id: "when", format: "time" },
+					{ id: "when", format: "time", priority: 80 },
 					{ id: "size", format: "dim" },
+					{ id: "model", format: "dim" },
 				]}
 				items={items}
 				order={order}
 				hits={hits}
 				selected={() => selected()?.path ?? null}
-				current={props.currentSessionPath ? [props.currentSessionPath] : []}
 				total={() => all().length}
+				window={() => (windowed() ? { at: slice().at, size: visible().length } : undefined)}
+				onRange={(from, to) => nativeWindow.set(windowAround(from, to))}
 				actions={actions}
 				state={state}
 				message={() => (state() !== "ready" ? message()?.text : undefined)}
@@ -799,8 +1418,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					resume();
 				}}
 				onAction={handleAction}
-			>
-				{preview}
-			</picker>
+			/>
 		);
 }

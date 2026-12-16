@@ -3,8 +3,10 @@
  * order, search ranking, and the price/mark facts every model list shows
  * (the alt+p picker, the /models hub, setup, RPC `get_model_picker`).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
@@ -14,7 +16,8 @@ import {
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -291,11 +294,13 @@ function* roleAssignmentsWork(
 ): Generator<void, RoleAssignments, undefined> {
 	const levelOf = (
 		role: string,
-		resolved: { explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
 		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
-		if (role === "default")
-			return parseConfiguredThinkingLevel(settings.defaultThinkingLevel) ?? ThinkingLevel.Inherit;
+		if (role === "default") {
+			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
+			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;
+		}
 		return ThinkingLevel.Inherit;
 	};
 
@@ -443,11 +448,18 @@ function versionNumber(id: string): number {
 	return single ? Number.parseFloat(single[1]!) : 0;
 }
 
-/** The first built-in role each assigned model holds (lower = earlier), keyed by {@link modelIdentityKey}. */
+/**
+ * Roles whose model the session itself runs (startup, ctrl+p cycling, plan mode).
+ * Only these pin a row above recent use; background roles (tiny, memory, commit,
+ * vision, …) sort by recency like any other model.
+ */
+const SESSION_ROLE_IDS: readonly ModelRole[] = ["default", "smol", "slow", "plan"];
+
+/** The first session role each assigned model holds (lower = earlier), keyed by {@link modelIdentityKey}. */
 function roleRanks(roles: RoleAssignments): Map<string, number> {
 	const ranks = new Map<string, number>();
-	for (let i = MODEL_ROLE_IDS.length - 1; i >= 0; i--) {
-		const assigned = roles[MODEL_ROLE_IDS[i]!];
+	for (let i = SESSION_ROLE_IDS.length - 1; i >= 0; i--) {
+		const assigned = roles[SESSION_ROLE_IDS[i]!];
 		if (assigned) ranks.set(modelIdentityKey(assigned.model), i);
 	}
 	return ranks;
@@ -461,7 +473,7 @@ export interface SortModelItemsOptions {
 	skipRoleRank?: boolean;
 }
 
-/** Order models for display: role-assigned first, then most recently used, then per provider by priority, version and recency. */
+/** Order models for display: session-role models first, then most recently used, then per provider by priority, version and recency. */
 export function sortModelItems(items: ModelBrowserItem[], options: SortModelItemsOptions = {}): void {
 	const compare = modelItemComparator(items, options);
 	items.sort(compare);
@@ -501,7 +513,7 @@ function modelItemComparator(
 	const keys = new Map<ModelBrowserItem, OrderKeys>();
 	for (const item of items) {
 		keys.set(item, {
-			roleRank: ranks?.get(modelIdentityKey(item.model)) ?? MODEL_ROLE_IDS.length,
+			roleRank: ranks?.get(modelIdentityKey(item.model)) ?? SESSION_ROLE_IDS.length,
 			mru: mru.get(item.selector) ?? Number.MAX_SAFE_INTEGER,
 			provider: providerRank.get(item.provider)!,
 			priority: item.model.priority ?? Number.MAX_SAFE_INTEGER,
@@ -763,14 +775,17 @@ function searchTier(query: string, id: string, selector: string): number {
 	return 2;
 }
 
-/** The fuzzy haystack of a model row: `provider/id`, plus `free` for zero-cost models (the cost column's word). */
+/** Search by selector, model or provider display name, or the `free` price label. */
 export function modelSearchText(item: ModelBrowserItem): string {
-	return `${item.provider}/${modelIdSearchText(item)}`;
+	const selector = `${item.provider}/${modelLabelSearchText(item)}`;
+	const name = providerDisplayName(item.provider);
+	return name !== item.provider ? `${name} ${selector}` : selector;
 }
 
-/** {@link modelSearchText} without the provider: what the model part of a `provider/model` query searches. */
-function modelIdSearchText({ id, model }: ModelBrowserItem): string {
-	return isFreeModel(model) ? `${id} free` : id;
+/** What the model part of a `provider/model` query searches, without the provider. */
+function modelLabelSearchText({ id, model, provider }: ModelBrowserItem): string {
+	const label = provider !== "" && model.name !== id ? `${id} ${model.name}` : id;
+	return isFreeModel(model) ? `${label} free` : label;
 }
 
 interface ModelSearchEntry {
@@ -862,7 +877,7 @@ export class ModelItemRanker {
 	readonly items: ReadonlyArray<ModelBrowserItem>;
 	readonly options: ModelRankOptions;
 	readonly #keys = new Map<ModelBrowserItem, RankKeys>();
-	readonly #idTexts = new Map<ModelBrowserItem, FuzzyText>();
+	readonly #modelTexts = new Map<ModelBrowserItem, FuzzyText>();
 
 	constructor(items: ReadonlyArray<ModelBrowserItem>, options: ModelRankOptions) {
 		this.items = items;
@@ -933,10 +948,10 @@ export class ModelItemRanker {
 			if (scope === SCOPE_NONE) continue;
 			let score = 0;
 			if (modelQuery) {
-				let text = this.#idTexts.get(item);
+				let text = this.#modelTexts.get(item);
 				if (!text) {
-					text = new FuzzyText(modelIdSearchText(item));
-					this.#idTexts.set(item, text);
+					text = new FuzzyText(modelLabelSearchText(item));
+					this.#modelTexts.set(item, text);
 				}
 				const match = text.match(modelQuery);
 				if (!match.matches) continue;
@@ -958,17 +973,22 @@ export function rankModelItems(
 
 // ─── Facts ──────────────────────────────────────────────────────────────────
 
-/** The non-rate pricing state a catalog rule declared for a zero-rate row; undefined when it publishes rates or declares nothing. */
+/** Non-rate pricing state; apply catalog policy to snapshots without a baked declaration. */
 function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed"> | undefined {
-	if (model.pricingStatus === undefined) return undefined;
-	const status = getModelPricingStatus(model);
-	return status === "fixed" ? undefined : status;
+	const declared = model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
+		return undefined;
+	}
+	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
 /** No token price and no subscription-credit charge (unless a pricing state is declared). */
 export function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
-	if (declared !== undefined) return declared === "free";
+	return declared === undefined ? hasFreeRates(model) : declared === "free";
+}
+
+function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	const credits = getFactoryDroidCreditRate(model)?.rate;
 	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
@@ -1008,7 +1028,7 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 function priceWith(model: Model, sep: string): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
-	if (isFreeModel(model)) return "free";
+	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
 }
@@ -1046,16 +1066,17 @@ export function pickerPrice(model: Model): string {
 	return priceWith(model, "·");
 }
 
-/** `$2 in · $10 out · $0.2 cache` for a model preview. */
+/** Per-million token rates, or a non-rate pricing label without units. */
 export function previewPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
+	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
 	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
-	return note ? `${priced} (${note})` : priced;
+	return note ? `${priced} (${note}) per M` : `${priced} per M`;
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */
@@ -1069,8 +1090,18 @@ export const MODEL_PICKER_COLUMNS: readonly TspPickerColumn[] = [
 /** {@link providerMark} texts by provider id (a few dozen providers). */
 const markTexts = new Map<string, string>();
 
-/** A provider's picker mark: the terminal's logo, else its initials (`amazon-bedrock` → `AB`, `anthropic` → `An`). */
+/**
+ * A provider's picker mark (reactive): its models.yml `icon` when set, else the
+ * terminal's logo, else its initials.
+ */
 export function providerMark(providerId: string): TspPickerMark {
+	const mark = defaultProviderMark(providerId);
+	const configured = configuredProviderIcon(providerId);
+	return configured ? { ...mark, ...configured } : mark;
+}
+
+/** A provider's built-in picker mark: the terminal's logo, else its initials (`amazon-bedrock` → `AB`, `anthropic` → `An`). */
+export function defaultProviderMark(providerId: string): TspPickerMark {
 	let text = markTexts.get(providerId);
 	if (text === undefined) {
 		const words = providerId.split(/[-_\s.]+/).filter(word => word.length > 0);
@@ -1081,7 +1112,7 @@ export function providerMark(providerId: string): TspPickerMark {
 				: `${word.charAt(0).toUpperCase()}${word.charAt(1)}`;
 		markTexts.set(providerId, text);
 	}
-	return { text, seed: providerId, icon: `provider:${providerId}` };
+	return { text, seed: providerId, icon: logoIcon(providerId) };
 }
 
 /** The theme token of a thinking level's dot (`thinkingHigh`); none for inherit and auto. */

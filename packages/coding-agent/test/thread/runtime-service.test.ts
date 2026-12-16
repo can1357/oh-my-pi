@@ -2,20 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
-import type { MainThreadLink, SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService, WorkerPeer } from "../../src/thread/services";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { EventBus } from "../../src/utils/event-bus";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 /** Main-side view of the fixture's probe: every call is async across the link. */
 type Probe = (op: string, ...args: unknown[]) => Promise<unknown>;
@@ -54,36 +52,14 @@ function newManager(): AsyncJobManager {
 	return manager;
 }
 
-async function startWorker(): Promise<Probe> {
-	const spawned = new Worker(new URL("../fixtures/runtime-service-worker.ts", import.meta.url).href, {
-		type: "module",
-	});
-	const channel = new MessageChannel();
-	const counter = new SharedArrayBuffer(4);
-	const { promise: ready, resolve } = Promise.withResolvers<void>();
-	const onReady = (event: MessageEvent): void => {
-		if (event.data?.ready) {
-			spawned.removeEventListener("message", onReady);
-			resolve();
-		}
-	};
-	spawned.addEventListener("message", onReady);
-	spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-	await ready;
+async function startWorker(retain?: WorkerPeer["retain"]): Promise<Probe> {
 	const threadId = `w${nextWorker++}` as const;
-	const link: MainThreadLink = new RpcLink<SubagentMainApi, SubagentWorkerApi>(
-		{
-			send: frame => spawned.postMessage(frame),
-			listen: handler => {
-				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-				spawned.addEventListener("message", listener);
-				return () => spawned.removeEventListener("message", listener);
-			},
-		},
-		{ name: `main↔${threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+	const { worker: spawned, link } = await spawnLinkedWorker(
+		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
+		`main↔${threadId}`,
 	);
 	link.handle("ping", nonce => nonce);
-	const peer: WorkerPeer = { threadId, link };
+	const peer: WorkerPeer = { threadId, link, retain };
 	for (const service of SERVICES) service.installMain?.(peer);
 	let probe: Probe | undefined;
 	await link.call("boot", {
@@ -110,7 +86,7 @@ describe("runtime thread services: async jobs", () => {
 		await probe("sink", manager, "Worker");
 
 		const id = await jobId(probe, manager, "Worker");
-		expect(id).toBe("bg_1");
+		expect(id).toBe("fixture-job");
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");
@@ -134,6 +110,37 @@ describe("runtime thread services: async jobs", () => {
 
 		expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
 		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "all done", status: "completed", isRow: true }]);
+	});
+
+	it("keeps handed-off worker output readable from either thread until eviction", async () => {
+		const manager = newManager();
+		const gone = Promise.withResolvers<void>();
+		let pins = 0;
+		const worker = await startWorker(() => {
+			pins++;
+			return () => {
+				pins--;
+				gone.resolve();
+			};
+		});
+		const reader = await startWorker();
+		const done = Promise.withResolvers<string>();
+		const parent = manager.register("bash", "launch", () => done.promise, { ownerId: "Sub" });
+		manager.transferJobs("Sub", "Main");
+		const id = await worker("registerOutput", manager, parent, manager.getJob(parent)!.generation);
+		if (typeof id !== "string") throw new Error("expected a registered job");
+		const row = manager.getJob(id)!;
+		await row.promise;
+		expect(row).toMatchObject({ origin: "shellChild", ownerId: "Main", holdsRun: false, quietEligible: false });
+		expect(row.resultTail?.lines).toEqual(["from worker"]);
+		expect((await row.outputs?.readLines(0, { from: 1, max: 1 }))?.lines).toEqual(["from worker"]);
+		expect(await reader("firstLine", manager, id)).toEqual(["from worker"]);
+		expect(pins).toBe(1);
+		done.resolve("finished");
+		await manager.waitForAll();
+		manager.evictCompletedJobs({ ownerId: "Main" });
+		await gone.promise;
+		expect(pins).toBe(0);
 	});
 
 	it("returns and consumes a job settled during a worker-homed eval wait", async () => {

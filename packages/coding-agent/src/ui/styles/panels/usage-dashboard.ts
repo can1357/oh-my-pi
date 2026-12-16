@@ -14,6 +14,8 @@ import { sliceCells, truncate, truncateMiddle, visibleWidth, wrap } from "@oh-my
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { colorLuma, hexToRgb, rgbToHex } from "@oh-my-pi/pi-utils/color";
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
+import { formatAiuCredits } from "../../../session/aiu-billing";
+import { formatAllowance, isCriticalAllowance, usageUnavailable } from "../../../session/usage-display";
 import {
 	activityErrorDetail,
 	activityTotals,
@@ -26,6 +28,7 @@ import {
 	pressureTone,
 	type UsageDashboardModel,
 } from "../../overlays/panels/usage-dashboard-model";
+import { hangingWrap } from "../tools/frame";
 import { bindingGlyph, boxRows, keyGlyph, selectNavGlyphs, termOf } from "./common";
 
 const CARD_MIN_WIDTH = 32;
@@ -86,7 +89,8 @@ function cardLines(
 		}
 	}
 	for (const account of card.unavailableAccounts) {
-		for (const line of wrap(sanitizeDisplayLine(`${account} — usage unavailable`), content))
+		const message = card.provider === "google-ai-ultra" ? usageUnavailable(card.provider) : "usage unavailable";
+		for (const line of wrap(sanitizeDisplayLine(`${account} — ${message}`), content))
 			lines.push(`  ${theme.fg("dim", line)}`);
 	}
 	if (card.unlimited) {
@@ -108,15 +112,20 @@ function cardLines(
 			text = theme.fg(pressureTone(row.status) ?? "dim", amountText(row.amount, row.status, false));
 		} else {
 			const filled = Math.round(Math.min(Math.max(row.fraction, 0), 1) * geometry.barWidth);
-			const bar = `${theme.fg(statusColor(row.status), "█".repeat(filled))}${theme.fg("dim", "░".repeat(geometry.barWidth - filled))}`;
-			const pct = theme.fg(
-				statusColor(row.status),
-				`${Math.max(0, Math.round((1 - row.fraction) * 100))}%`.padStart(PCT_WIDTH),
-			);
+			const color = row.allowance && isCriticalAllowance(row.allowance) ? "error" : statusColor(row.status);
+			const bar = `${theme.fg(color, "█".repeat(filled))}${theme.fg("dim", "░".repeat(geometry.barWidth - filled))}`;
+			const pct = row.allowance
+				? ""
+				: theme.fg(color, `${Math.max(0, Math.round((1 - row.fraction) * 100))}%`.padStart(PCT_WIDTH));
 			const reset = row.resetMs === undefined ? "" : formatDuration(row.resetMs);
 			text = `${bar}${pct}${geometry.resetWidth > 0 ? ` ${theme.fg("dim", reset.padStart(geometry.resetWidth))}` : ""}`;
 		}
-		for (const line of wrap(`${prefix}${text}`, content)) lines.push(`  ${line}`);
+		const hang = " ".repeat(visibleWidth(prefix));
+		for (const line of hangingWrap(prefix, hang, text, content)) lines.push(`  ${line}`);
+		if (row.allowance) {
+			const color = isCriticalAllowance(row.allowance) ? "error" : statusColor(row.status);
+			for (const line of wrap(formatAllowance(row.allowance)!, content)) lines.push(`  ${theme.fg(color, line)}`);
+		}
 	}
 	const hidden = card.windows.length - CARD_MAX_WINDOWS;
 	if (hidden > 0) lines.push(`  ${theme.fg("dim", `+${hidden} more`)}`);
@@ -124,13 +133,20 @@ function cardLines(
 }
 
 function cardsGrid(theme: Theme, model: UsageDashboardModel, inner: number): string[] {
-	if (model.cards.length === 0) return [theme.fg("dim", "No usage data available.")];
+	const lines: string[] = [];
+	const sessionAiu = model.options.sessionAiu;
+	if (sessionAiu) {
+		lines.push(`${theme.fg("muted", "Session AI Credits")}: ${theme.fg("text", formatAiuCredits(sessionAiu, 4))}`);
+		if (sessionAiu.unknownCalls > 0)
+			lines.push(theme.fg("dim", `${sessionAiu.unknownCalls.toLocaleString()} calls without billing frame`));
+		lines.push("");
+	}
+	if (model.cards.length === 0) return [...lines, theme.fg("dim", "No usage data available.")];
 	const active = model.cards.filter(card => !card.idle);
 	const idle = model.cards.filter(card => card.idle);
 	const columns = Math.max(1, Math.floor((inner + CARD_GUTTER) / (CARD_MIN_WIDTH + CARD_GUTTER)));
 	const cardWidth = Math.floor((inner - (columns - 1) * CARD_GUTTER) / columns);
 	const content = Math.max(1, cardWidth - 2);
-	const lines: string[] = [];
 	for (let start = 0; start < active.length; start += columns) {
 		const cards = active.slice(start, start + columns);
 		const windows = cards.map(card => card.windows.slice(0, CARD_MAX_WINDOWS));
@@ -287,7 +303,10 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const box = theme.symbols.box;
 	const at = rows.findIndex(row => row.includes(DIVIDER));
 	rows[at] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
+	return {
+		rows,
+		hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }],
+	};
 });
 
 defineRoleWidget("col", "omp.usage.dashboard", {

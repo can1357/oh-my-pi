@@ -19,9 +19,7 @@ import { pressKey } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
 
 describe("command reports in Tern", () => {
-	beforeAll(() => {
-		initTheme();
-	});
+	beforeAll(() => initTheme());
 
 	/** A Tern shell whose composer editor holds the keys, as while a command is typed. */
 	async function tern() {
@@ -37,16 +35,24 @@ describe("command reports in Tern", () => {
 		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("editor").id });
 		return {
 			ui,
-			/** The composer's text. */
-			draft,
 			controller(session: object = {}): CommandController {
 				return new CommandController({
 					shell: ui.shell,
 					keybindings: KeybindingsManager.inMemory(),
 					commandReportRows: () => undefined,
 					session,
+					viewSession: session,
+					commandSession: () => session,
 					showWarning: () => {},
 				} as unknown as InteractiveModeContext);
+			},
+			/** The first view in the report body. */
+			body: () => ui.get(ui.node("col", "body").c[0]!),
+			/** The sheet closed and the composer holds the keys again. */
+			expectClosedToComposer() {
+				expect(ui.shell.overlays.open()).toBe(false);
+				ui.type("next");
+				expect(draft()).toBe("next");
 			},
 			/** The sheet in the layer and the column it wraps. */
 			sheet() {
@@ -61,7 +67,7 @@ describe("command reports in Tern", () => {
 
 	it("mounts /tools as the report sheet titled by the report, and Close returns the keys to the composer", async () => {
 		await using app = await tern();
-		const { ui, draft } = app;
+		const { ui } = app;
 		app.controller({
 			agent: { state: { tools: [{ name: "read", description: "Reads a file" }] } },
 			getToolCommandEntries: () => [],
@@ -86,20 +92,18 @@ describe("command reports in Tern", () => {
 		expect(ui.node("row", "actions").parent).toBe(content.id);
 
 		ui.click("button", "close");
-		expect(ui.shell.overlays.open()).toBe(false);
-		ui.type("next");
-		expect(draft()).toBe("next");
+		app.expectClosedToComposer();
 	});
 
 	it("sends a styled text report as wrapped text whose spans carry theme colors, and Escape closes it", async () => {
 		await using app = await tern();
-		const { ui, draft } = app;
+		const { ui } = app;
 		const text = `Manage servers.\n\n${currentTheme().fg("accent", "Commands:")}\n  /mcp list`;
 		app.controller().showCommandReport({ title: "MCP Server Management", body: () => reportTextView(text) });
 
 		const { overlay } = app.sheet();
 		expect(overlay.p).toMatchObject({ role: "omp.overlay.report", head: "MCP Server Management" });
-		const report = ui.get(ui.node("col", "body").c[0]!);
+		const report = app.body();
 		expect(report.k).toBe("text");
 		expect(report.p).toEqual({
 			wrap: "word",
@@ -107,25 +111,22 @@ describe("command reports in Tern", () => {
 		});
 
 		pressKey(ui.shell, "escape");
-		expect(ui.shell.overlays.open()).toBe(false);
-		ui.type("next");
-		expect(draft()).toBe("next");
+		app.expectClosedToComposer();
 	});
 
 	it("sends the /changelog markdown without the escapes of its closing hint", async () => {
 		await using app = await tern();
-		const { ui } = app;
 		await app.controller().handleChangelogCommand("last");
 
 		expect(app.sheet().overlay.p).toMatchObject({ role: "omp.overlay.report", head: "Last Release" });
-		const markdown = String(ui.get(ui.node("col", "body").c[0]!).p.text);
+		const markdown = String(app.body().p.text);
 		expect(markdown).not.toContain("\x1b");
 		expect(markdown.endsWith("Use /changelog full to view the complete changelog.")).toBe(true);
 	});
 
 	it("mounts /hotkeys as the keyboard-shortcuts sheet of grouped keycap tables, closed by Close or Escape", async () => {
 		await using app = await tern();
-		const { ui, draft } = app;
+		const { ui } = app;
 		const command = app.controller();
 		command.handleHotkeysCommand();
 
@@ -188,9 +189,7 @@ describe("command reports in Tern", () => {
 		command.handleHotkeysCommand();
 		expect(ui.node("overlay").p.role).toBe("omp.overlay.hotkeys");
 		pressKey(ui.shell, "escape");
-		expect(ui.shell.overlays.open()).toBe(false);
-		ui.type("next");
-		expect(draft()).toBe("next");
+		app.expectClosedToComposer();
 	});
 
 	describe("/context", () => {
@@ -200,7 +199,7 @@ describe("command reports in Tern", () => {
 
 		beforeEach(async () => {
 			resetSettingsForTest();
-			tempDir = TempDir.createSync("@pi-context-native-");
+			tempDir = TempDir.createSync("pi-context-native-");
 			await Settings.init({ inMemory: true, cwd: tempDir.path() });
 			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 			const modelRegistry = new ModelRegistry(authStorage);
@@ -227,8 +226,8 @@ describe("command reports in Tern", () => {
 
 		it("mounts the viewer as a report sheet whose title follows the open category, and Escape steps back out to the composer", async () => {
 			await using app = await tern();
-			const { ui, draft } = app;
-			app.controller(session).handleContextCommand();
+			const { ui } = app;
+			await app.controller(session).handleContextCommand();
 
 			const { overlay, content } = app.sheet();
 			expect(overlay.p).toEqual({
@@ -255,9 +254,7 @@ describe("command reports in Tern", () => {
 			pressKey(ui.shell, "escape");
 			expect(ui.node("overlay").p.head).toEqual(overlay.p.head);
 			pressKey(ui.shell, "escape");
-			expect(ui.shell.overlays.open()).toBe(false);
-			ui.type("next");
-			expect(draft()).toBe("next");
+			app.expectClosedToComposer();
 		});
 	});
 });

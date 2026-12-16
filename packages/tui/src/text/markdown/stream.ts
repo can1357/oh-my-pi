@@ -2,7 +2,7 @@
  * Source transforms for Markdown that is still arriving: what a renderer
  * should draw for a prefix of a document so later text only adds to it.
  */
-import { mathSpanAt } from "@oh-my-pi/pi-utils/math-delimiters";
+import { mathCloserEnd, mathSpanAt } from "@oh-my-pi/pi-utils/math-delimiters";
 
 const FENCE_LINE = /^((?:[ \t]*>)*)([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_ITEM = /^(?:[ \t]*>)*([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)\S/;
@@ -127,10 +127,22 @@ export function holdPartialTableRow(text: string): string {
 
 /** Where the last block starts: after the last blank line. */
 function lastBlockStart(text: string): number {
-	const blank = /\n[ \t>]*\n/g;
-	let start = 0;
-	for (let match = blank.exec(text); match; match = blank.exec(text)) start = match.index + match[0].length;
-	return start;
+	let end = text.lastIndexOf("\n");
+	while (end > 0) {
+		const prev = text.lastIndexOf("\n", end - 1);
+		if (prev < 0) break;
+		let blank = true;
+		for (let i = prev + 1; i < end; i++) {
+			const cu = text.charCodeAt(i);
+			if (cu !== 0x20 && cu !== 0x09 && cu !== 0x3e) {
+				blank = false;
+				break;
+			}
+		}
+		if (blank) return end + 1;
+		end = prev;
+	}
+	return 0;
 }
 
 /** One past the matching `]` of the `[` at `open`, or -1. */
@@ -188,9 +200,9 @@ function openSpan(block: string): OpenLink | OpenMath | undefined {
 		const char = block[i]!;
 		if (char === "\\") {
 			if (block[i + 1] === "(") {
-				const span = mathSpanAt(block, i);
-				if (span) {
-					i = span.end;
+				const end = mathCloserEnd(block, i);
+				if (end !== undefined) {
+					i = end;
 					continue;
 				}
 				return { kind: "math", opener: "\\(", body: i + 2 };
@@ -206,9 +218,10 @@ function openSpan(block: string): OpenLink | OpenMath | undefined {
 			continue;
 		}
 		if (char === "$") {
-			const span = mathSpanAt(block, i);
-			if (span) {
-				i = span.end;
+			// A closed pair is settled, math or not: `$$ so on $$` is words, not an opener waiting.
+			const end = mathCloserEnd(block, i);
+			if (end !== undefined) {
+				i = end;
 				continue;
 			}
 			if (block[i + 1] === "$") return { kind: "math", opener: "$$", body: i + 2 };
@@ -258,17 +271,22 @@ export function speculativeStreamingSource(text: string): string {
 	if (!open) return text;
 	if (open.kind === "link") return text + ")".repeat(open.depth);
 	let body = block.slice(open.body);
-	if (open.opener === "$$" && body.endsWith("$")) return `${text}$`;
-	body = body.replace(/\\[A-Za-z]*$/, "").replace(/[\^_]+$/, "");
-	if (body.trim() === "") return text;
-	let braces = 0;
-	for (let i = 0; i < body.length; i++) {
-		if (body[i] === "\\") i++;
-		else if (body[i] === "{") braces++;
-		else if (body[i] === "}") braces = Math.max(0, braces - 1);
+	let closed: string;
+	if (open.opener === "$$" && body.endsWith("$")) closed = `${text}$`;
+	else {
+		body = body.replace(/\\[A-Za-z]*$/, "").replace(/[\^_]+$/, "");
+		if (body.trim() === "") return text;
+		let braces = 0;
+		for (let i = 0; i < body.length; i++) {
+			if (body[i] === "\\") i++;
+			else if (body[i] === "{") braces++;
+			else if (body[i] === "}") braces = Math.max(0, braces - 1);
+		}
+		const closer = open.opener === "\\(" ? "\\)" : open.opener;
+		closed = text.slice(0, start + open.body) + body + "}".repeat(braces) + closer;
 	}
-	const closer = open.opener === "\\(" ? "\\)" : open.opener;
-	return text.slice(0, start + open.body) + body + "}".repeat(braces) + closer;
+	// A closer the grammar would not pair as math (`$$ so on`) would only show as a stray `$$`.
+	return mathSpanAt(closed, start + open.body - open.opener.length) ? closed : text;
 }
 
 /**

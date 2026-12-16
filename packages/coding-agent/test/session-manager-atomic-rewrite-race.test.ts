@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import * as fs from "node:fs/promises";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	SessionManager,
 	SessionPersistenceIndeterminateError,
@@ -17,84 +18,79 @@ import {
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-interface DetachableWriter extends SessionStorageWriter {
-	detach(): void;
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+function assistant(text: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: ZERO_COST },
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
 }
 
-class DetachingRewriteStorage extends MemorySessionStorage {
+const userTurn = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+const custom = (type: string) => `"customType":"${type}"`;
+
+function fileOf(manager: SessionManager): string {
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Expected session file");
+	return file;
+}
+
+function expectContains(content: string, ...needles: string[]): void {
+	for (const needle of needles) expect(content).toContain(needle);
+}
+
+/** Materializes the session and opens a persistent hot-path writer. */
+async function seededManager(storage: MemorySessionStorage, userText = "before rewrite"): Promise<SessionManager> {
+	const manager = SessionManager.create("/cwd", "/sessions", storage);
+	manager.appendMessage(assistant("seed response"));
+	await manager.flush();
+	manager.appendMessage(userTurn(userText));
+	await manager.flush();
+	return manager;
+}
+
+/**
+ * Parks the first `pauseLimit` writeTextAtomic calls until released, then publishes unless the commit guard
+ * rejects. Publishing detaches every open writer, emulating writers left attached to the moved-aside file.
+ */
+class RaceStorage extends MemorySessionStorage {
 	readonly detachedLines: string[] = [];
-	readonly rewriteStarted = Promise.withResolvers<void>();
-	readonly allowRewrite = Promise.withResolvers<void>();
-	pausedRewrites = 0;
-	guardRejections = 0;
-	readonly #writers = new Set<DetachableWriter>();
-
-	override openWriter(
-		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
-	): SessionStorageWriter {
-		const inner = super.openWriter(path, options);
-		const writers = this.#writers;
-		const detachedLines = this.detachedLines;
-		let detached = false;
-		const writer: DetachableWriter = {
-			async append(line: string): Promise<void> {
-				if (detached) {
-					detachedLines.push(line);
-					return;
-				}
-				await inner.append(line);
-			},
-			async flush(): Promise<void> {
-				await inner.flush();
-			},
-			isOpen(): boolean {
-				const open = inner.isOpen();
-				return open;
-			},
-			async close(): Promise<void> {
-				writers.delete(writer);
-				await inner.close();
-			},
-			getError(): Error | undefined {
-				const error = inner.getError();
-				return error;
-			},
-			detach(): void {
-				if (detached) return;
-				detached = true;
-			},
-		};
-		writers.add(writer);
-		return writer;
-	}
-
-	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.pausedRewrites++;
-		this.rewriteStarted.resolve();
-		await this.allowRewrite.promise;
-		if (options?.commitGuard && !options.commitGuard()) {
-			this.guardRejections++;
-			return;
-		}
-		for (const writer of this.#writers) writer.detach();
-		this.writeTextSync(path, content);
-	}
-}
-
-class CloseGatedRewriteStorage extends MemorySessionStorage {
 	readonly closeStarted = Promise.withResolvers<void>();
 	readonly allowClose = Promise.withResolvers<void>();
-	readonly writeStarted = Promise.withResolvers<void>();
-	readonly allowWrite = Promise.withResolvers<void>();
-	readonly detachedLines: string[] = [];
-	writerOpens = 0;
+	pauseLimit = Number.POSITIVE_INFINITY;
+	gateClose = false;
+	failNextUpdateTitle = false;
+	atomicCalls = 0;
 	guardRejections = 0;
-	readonly #detachables = new Set<DetachableWriter>();
+	writerOpens = 0;
+	#released = false;
+	readonly #started: PromiseWithResolvers<void>[] = [];
+	readonly #allows: PromiseWithResolvers<void>[] = [];
+	readonly #detachers = new Set<() => void>();
+
+	pauseStarted(index = 0): Promise<void> {
+		this.#started[index] ??= Promise.withResolvers<void>();
+		return this.#started[index].promise;
+	}
+
+	release(index: number): void {
+		this.#allows[index]?.resolve();
+	}
+
+	releaseAll(): void {
+		this.#released = true;
+		for (const allow of this.#allows) allow.resolve();
+	}
 
 	override openWriter(
 		path: string,
@@ -102,104 +98,89 @@ class CloseGatedRewriteStorage extends MemorySessionStorage {
 	): SessionStorageWriter {
 		this.writerOpens++;
 		const inner = super.openWriter(path, options);
-		const closeStarted = this.closeStarted;
-		const allowClose = this.allowClose;
-		const detachedLines = this.detachedLines;
-		const detachables = this.#detachables;
 		let detached = false;
-		const writer: DetachableWriter = {
-			async append(line: string): Promise<void> {
-				if (detached) {
-					detachedLines.push(line);
-					return;
+		const detach = () => {
+			detached = true;
+		};
+		this.#detachers.add(detach);
+		return {
+			append: async line => {
+				if (detached) this.detachedLines.push(line);
+				else await inner.append(line);
+			},
+			flush: () => inner.flush(),
+			isOpen: () => inner.isOpen(),
+			getError: () => inner.getError(),
+			close: async () => {
+				if (this.gateClose) {
+					this.closeStarted.resolve();
+					await this.allowClose.promise;
 				}
-				await inner.append(line);
-			},
-			async flush(): Promise<void> {
-				await inner.flush();
-			},
-			isOpen(): boolean {
-				return inner.isOpen();
-			},
-			async close(): Promise<void> {
-				closeStarted.resolve();
-				await allowClose.promise;
-				detachables.delete(writer);
+				this.#detachers.delete(detach);
 				await inner.close();
 			},
-			getError(): Error | undefined {
-				return inner.getError();
-			},
-			detach(): void {
-				detached = true;
-			},
 		};
-		detachables.add(writer);
-		return writer;
+	}
+
+	override async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
+		if (this.failNextUpdateTitle) {
+			this.failNextUpdateTitle = false;
+			throw new Error("updateSessionTitle forced failure");
+		}
+		return super.updateSessionTitle(path, update);
 	}
 
 	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.writeStarted.resolve();
-		await this.allowWrite.promise;
+		this.atomicCalls++;
+		const index = this.#allows.length;
+		if (!this.#released && index < this.pauseLimit) {
+			const allow = Promise.withResolvers<void>();
+			this.#allows.push(allow);
+			this.#started[index] ??= Promise.withResolvers<void>();
+			this.#started[index].resolve();
+			await allow.promise;
+		}
 		if (options?.commitGuard && !options.commitGuard()) {
 			this.guardRejections++;
 			return;
 		}
-		// Emulate the Windows post-EPERM fallback: writers opened against the
-		// pre-replacement target end up attached to the moved-aside file after
-		// this call returns, so their future appends are detached from `path`.
-		for (const w of this.#detachables) w.detach();
+		for (const detach of this.#detachers) detach();
 		this.writeTextSync(path, content);
 	}
 }
 
-describe("SessionManager atomic rewrite race", () => {
+function branchTexts(entries: readonly SessionEntry[]): string[] {
+	return entries.flatMap(entry => {
+		if (entry.type === "compaction") return [entry.summary];
+		if (entry.type !== "message" || !("content" in entry.message)) return [];
+		const { content } = entry.message;
+		if (typeof content === "string") return [content];
+		return content.flatMap(part => (part.type === "text" ? [part.text] : []));
+	});
+}
+
+describe("SessionManager atomic rewrite fencing", () => {
 	it("keeps post-compaction appends on the current JSONL path", async () => {
-		const storage = new DetachingRewriteStorage();
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
-
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		sessionManager.appendMessage({ role: "user", content: "before compaction", timestamp: Date.now() });
-		await sessionManager.flush();
-
-		const firstKeptEntryId = sessionManager.getBranch()[0]?.id;
+		const storage = new RaceStorage();
+		const manager = await seededManager(storage, "before compaction");
+		const firstKeptEntryId = manager.getBranch()[0]?.id;
 		if (!firstKeptEntryId) throw new Error("Expected seeded branch entry");
-		sessionManager.appendCompaction("older summary", "older", firstKeptEntryId, 100);
-		await sessionManager.flush();
-		sessionManager.appendCompaction("newer summary", "newer", firstKeptEntryId, 80);
-		// Kick off a full-file rewrite that parks inside the fake storage until released.
-		const rewritePublished = sessionManager.rewriteEntries();
-		await storage.rewriteStarted.promise;
+		manager.appendCompaction("older summary", "older", firstKeptEntryId, 100);
+		await manager.flush();
+		manager.appendCompaction("newer summary", "newer", firstKeptEntryId, 80);
+		const rewrite = manager.rewriteEntries();
+		await storage.pauseStarted();
 
-		sessionManager.appendMessage({ role: "user", content: "during rewrite prompt", timestamp: Date.now() });
-		sessionManager.appendCustomMessageEntry("during_rewrite_custom", "during rewrite custom", false);
-		sessionManager.appendCustomEntry("session_exit", { reason: "dispose", kind: "normal" });
-		const titlePersisted = sessionManager.setSessionName("Post rewrite title", "user", "test");
+		manager.appendMessage(userTurn("during rewrite prompt"));
+		manager.appendCustomMessageEntry("during_rewrite_custom", "during rewrite custom", false);
+		manager.appendCustomEntry("session_exit", { reason: "dispose", kind: "normal" });
+		const titlePersisted = manager.setSessionName("Post rewrite title", "user", "test");
 
-		storage.allowRewrite.resolve();
-		await rewritePublished;
+		storage.releaseAll();
+		await rewrite;
 		await titlePersisted;
-		await sessionManager.flush();
-		sessionManager.appendMessage({
+		await manager.flush();
+		manager.appendMessage({
 			role: "toolResult",
 			toolCallId: "toolu_after_rewrite",
 			toolName: "bash",
@@ -207,216 +188,216 @@ describe("SessionManager atomic rewrite race", () => {
 			isError: false,
 			timestamp: Date.now(),
 		});
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "after rewrite assistant" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.close();
+		manager.appendMessage(assistant("after rewrite assistant"));
+		await manager.close();
 
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
+		const sessionFile = fileOf(manager);
 		const content = await storage.readText(sessionFile);
-		const [titleSlot] = content.split("\n");
-		expect(JSON.parse(titleSlot ?? "{}")).toMatchObject({
+		expect(JSON.parse(content.split("\n")[0] ?? "{}")).toMatchObject({
 			type: "title",
 			title: "Post rewrite title",
 			source: "user",
 		});
-		expect(content).toContain("newer summary");
-		expect(content).toContain("during rewrite prompt");
-		expect(content).toContain("during rewrite custom");
-		expect(content).toContain('"customType":"session_exit"');
-		expect(content).toContain('"type":"title_change"');
-		expect(content).toContain("after rewrite tool");
-		expect(content).toContain("after rewrite assistant");
+		expectContains(
+			content,
+			"newer summary",
+			"during rewrite prompt",
+			"during rewrite custom",
+			custom("session_exit"),
+			'"type":"title_change"',
+			"after rewrite tool",
+			"after rewrite assistant",
+		);
 		expect(storage.detachedLines).toEqual([]);
 
 		const reloaded = await SessionManager.open(sessionFile, "/sessions", storage, {
 			initialCwd: "/cwd",
 			suppressBreadcrumb: true,
 		});
-		const branch = reloaded.getBranch();
-		expect(branch.some(entry => entry.type === "compaction" && entry.summary === "newer summary")).toBe(true);
-		expect(
-			branch.some(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "user" &&
-					entry.message.content === "during rewrite prompt",
-			),
-		).toBe(true);
-		expect(
-			branch.some(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					entry.message.content.some(part => part.type === "text" && part.text === "after rewrite assistant"),
-			),
-		).toBe(true);
+		expect(branchTexts(reloaded.getBranch())).toEqual(
+			expect.arrayContaining(["newer summary", "during rewrite prompt", "after rewrite assistant"]),
+		);
 		expect(reloaded.getSessionName()).toBe("Post rewrite title");
 	});
 
-	it("flushSync during an in-flight atomic rewrite durably publishes the exit record", async () => {
-		const storage = new DetachingRewriteStorage();
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
+	it("blocks a fresh writer from opening while an in-flight rewrite awaits writer.close()", async () => {
+		const storage = new RaceStorage();
+		storage.gateClose = true;
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		// The first append materializes via the cold path; the second opens the writer the rewrite must close.
+		manager.appendMessage(assistant("seed response"));
+		await manager.flush();
+		manager.appendMessage(userTurn("before rewrite"));
+		await manager.flush();
+		expect(storage.writerOpens).toBeGreaterThan(0);
 
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		sessionManager.appendMessage({ role: "user", content: "before compaction", timestamp: Date.now() });
-		await sessionManager.flush();
+		const rewrite = manager.rewriteEntries();
+		await storage.closeStarted.promise;
+		// Fenced appends supersede the parked atomic with a durable synchronous rewrite.
+		manager.appendMessage(userTurn("during close"));
+		manager.appendCustomEntry("during_close_custom", { reason: "guard" });
+		expectContains(await storage.readText(fileOf(manager)), "during close", custom("during_close_custom"));
 
-		const firstKeptEntryId = sessionManager.getBranch()[0]?.id;
-		if (!firstKeptEntryId) throw new Error("Expected seeded branch entry");
-		sessionManager.appendCompaction("older summary", "older", firstKeptEntryId, 100);
-		await sessionManager.flush();
-		sessionManager.appendCompaction("newer summary", "newer", firstKeptEntryId, 80);
-		// Kick off a full-file rewrite that parks inside the fake storage until we
-		// release it.
-		const rewritePublished = sessionManager.rewriteEntries();
-		await storage.rewriteStarted.promise;
+		storage.allowClose.resolve();
+		storage.releaseAll();
+		await rewrite;
+		await manager.flush();
 
-		// Simulate a Ctrl+C teardown: append a session_exit custom entry (fenced
-		// because the atomic rewrite is active) and flushSync it.
-		sessionManager.appendCustomEntry("session_exit", { reason: "sigterm", kind: "signal" });
-		sessionManager.flushSync();
+		expectContains(await storage.readText(fileOf(manager)), "during close", custom("during_close_custom"));
+		expect(storage.detachedLines).toEqual([]);
+	});
 
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const afterFlush = await storage.readText(sessionFile);
-		expect(afterFlush).toContain('"customType":"session_exit"');
-		expect(afterFlush).toContain("newer summary");
+	it("loops the title-change fallback rewrite so fenced appends during it persist", async () => {
+		const storage = new RaceStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		manager.appendMessage(assistant("seed response"));
+		await manager.flush();
+		// A title slot makes setSessionName take the append-then-updateSessionTitle path.
+		await manager.setSessionName("initial title", "user", "seed");
+		await manager.flush();
+		expect(storage.atomicCalls).toBe(0);
 
-		// Release the in-flight atomic rewrite. Its commitGuard MUST reject the
-		// stale body serialized before flushSync bumped the disk epoch; otherwise
-		// the async publish would overwrite the durable exit record.
-		storage.allowRewrite.resolve();
-		await rewritePublished;
+		storage.failNextUpdateTitle = true;
+		const rename = manager.setSessionName("second title", "user", "test");
+		await storage.pauseStarted();
+		manager.appendMessage(userTurn("during title fallback"));
+		manager.appendCustomEntry("during_title_fallback_custom", { reason: "test" });
+		expectContains(
+			await storage.readText(fileOf(manager)),
+			"during title fallback",
+			custom("during_title_fallback_custom"),
+		);
 
-		const afterRelease = await storage.readText(sessionFile);
-		expect(afterRelease).toContain('"customType":"session_exit"');
-		expect(afterRelease).toContain("newer summary");
+		storage.releaseAll();
+		await rename;
+		await manager.flush();
+
+		expectContains(
+			await storage.readText(fileOf(manager)),
+			'"title":"second title"',
+			"during title fallback",
+			custom("during_title_fallback_custom"),
+		);
+		expect(storage.atomicCalls).toBeGreaterThanOrEqual(1);
+	});
+
+	it("lets flushSync supersede a parked atomic: hot-path appends after it, newer fence survives the stale unwind", async () => {
+		const storage = new RaceStorage();
+		storage.pauseLimit = 2;
+		const manager = await seededManager(storage);
+		const stale = manager.rewriteEntries();
+		await storage.pauseStarted(0);
+		// Fenced into memory, then published durably by flushSync.
+		manager.appendCustomEntry("during_stale", { data: "X1" });
+		manager.flushSync();
+		// Post-flushSync appends must not stay fenced and get dropped when the stale atomic is rejected.
+		manager.appendMessage(userTurn("post_flush_sync_prompt"));
+		manager.appendCustomEntry("post_flush_sync_custom", { data: "X2" });
+		const landed = [custom("during_stale"), "post_flush_sync_prompt", custom("post_flush_sync_custom")];
+		expectContains(await storage.readText(fileOf(manager)), ...landed);
+
+		const newer = manager.rewriteEntries();
+		await storage.pauseStarted(1);
+		const opensBeforeUnwind = storage.writerOpens;
+
+		// The stale rewrite's `finally` must not clear the newer rewrite's fence.
+		storage.release(0);
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+		manager.appendCustomEntry("during_newer", { data: "X3" });
+		expect(storage.writerOpens).toBe(opensBeforeUnwind);
+
+		// The newer rewrite's unpaused dirty-loop iteration captures X3.
+		storage.release(1);
+		await stale;
+		await newer;
+		await manager.close();
+
+		expectContains(await storage.readText(fileOf(manager)), ...landed, custom("during_newer"));
 		expect(storage.guardRejections).toBeGreaterThanOrEqual(1);
 		expect(storage.detachedLines).toEqual([]);
 	});
 });
+
 describe("SessionManager cross-process rewrite freshness", () => {
-	const userTurn = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
 	const userTurnsOf = (entries: readonly SessionEntry[]) =>
 		entries.flatMap(entry =>
 			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
 		);
+	const before = "our turn before the conflict";
 	const ourTurnsAfter = Array.from({ length: 5 }, (_, turn) => `our turn ${turn} after the conflict`);
 
-	/** Reports session `ownedElsewhere` as held by another live process, as `claimSession` does for a session a second omp writes. */
-	class OwnedElsewhereStorage extends FileSessionStorage {
-		readonly #ownedElsewhere: string;
+	function openFile(file: string, dir: string, storage = new FileSessionStorage()): Promise<SessionManager> {
+		return SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
+	}
 
-		constructor(ownedElsewhere: string) {
-			super();
-			this.#ownedElsewhere = ownedElsewhere;
-		}
+	async function createSession(dir: string, artifact?: string) {
+		const creator = SessionManager.create(dir, dir, new FileSessionStorage());
+		await creator.ensureOnDisk();
+		creator.appendMessage(userTurn(before));
+		const artifactId = artifact === undefined ? undefined : await creator.saveArtifact(artifact);
+		const file = fileOf(creator);
+		const sessionId = creator.getSessionId();
+		await creator.close();
+		return { file, sessionId, artifactId };
+	}
 
-		override claimSession(sessionId: string, sessionPath: string): (() => void) | null {
-			return sessionId === this.#ownedElsewhere ? null : super.claimSession(sessionId, sessionPath);
+	function watch(manager: SessionManager) {
+		const notices: SessionPersistenceNotice[] = [];
+		const errors: Error[] = [];
+		manager.onPersistenceNotice(notice => notices.push(notice));
+		manager.onPersistenceError(error => errors.push(error));
+		return { notices, errors };
+	}
+
+	/** Runs `act`, then appends our later turns and returns how many full-file writes that took. */
+	async function countFullRewrites(
+		storage: FileSessionStorage,
+		ours: SessionManager,
+		act: () => Promise<unknown>,
+	): Promise<number> {
+		const spies = [vi.spyOn(storage, "writeTextSync"), vi.spyOn(storage, "writeTextAtomic")];
+		try {
+			await act();
+			for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
+			return spies.reduce((calls, spy) => calls + spy.mock.calls.length, 0);
+		} finally {
+			await ours.flush();
+			for (const spy of spies) spy.mockRestore();
 		}
 	}
 
-	// Each row meets the other writer's append through a different full-rewrite path.
 	it.each([
-		{
-			path: "an atomic rewrite (compaction, branch, entry discard)",
-			tornTail: false,
-			rewrite: (ours: SessionManager) => ours.rewriteEntries(),
-		},
-		{
-			path: "the synchronous rewrite an append runs on a session that needs repair",
-			tornTail: true,
-			rewrite: undefined,
-		},
-	])("keeps another writer's entries in the file it owns after $path", async ({ tornTail, rewrite }) => {
-		using tempDir = TempDir.createSync("@omp-session-rewrite-conflict-");
-		const creator = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
-		await creator.ensureOnDisk();
-		const contested = creator.getSessionFile();
-		if (!contested) throw new Error("Expected session file");
-		creator.appendMessage(userTurn("our turn before the conflict"));
-		await creator.close();
+		{ path: "an atomic rewrite (compaction, branch, entry discard)", tornTail: false },
+		{ path: "the synchronous rewrite an append runs on a session that needs repair", tornTail: true },
+	])("keeps another writer's entries in the file it owns after $path", async ({ tornTail }) => {
+		using tempDir = TempDir.createSync("omp-session-rewrite-conflict-");
+		const { file } = await createSession(tempDir.path());
 		// A torn line makes the next append replace the whole file.
-		if (tornTail) await fs.appendFile(contested, '{"type":"message"\n');
-
+		if (tornTail) await fs.appendFile(file, '{"type":"message"\n');
 		const storage = new FileSessionStorage();
-		const ours = await SessionManager.open(contested, tempDir.path(), storage, { suppressBreadcrumb: true });
-		// Another writer without the ownership lease (an older omp, an external
-		// tool) appends to the same file.
-		const theirs = await SessionManager.open(contested, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
+		const ours = await openFile(file, tempDir.path(), storage);
+		// A writer without the ownership lease appends to the same file.
+		const theirs = await openFile(file, tempDir.path());
 		theirs.appendMessage(userTurn("durable second-writer turn"));
 		await theirs.close();
+		const { notices, errors } = watch(ours);
 
-		const notices: SessionPersistenceNotice[] = [];
-		const errors: Error[] = [];
-		ours.onPersistenceNotice(notice => notices.push(notice));
-		ours.onPersistenceError(error => errors.push(error));
-		const fullRewrites = [vi.spyOn(storage, "writeTextSync"), vi.spyOn(storage, "writeTextAtomic")];
-		try {
-			await rewrite?.(ours);
-			for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
-			// One attempt meets the other writer's entry and one republishes with it
-			// kept; later appends go incremental instead of re-serializing the transcript.
-			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(2);
-			await ours.flush();
-		} finally {
-			for (const spy of fullRewrites) spy.mockRestore();
-		}
-
-		expect(ours.getSessionFile()).toBe(contested);
+		// One attempt meets the other writer's entry and one republishes with it kept.
+		expect(await countFullRewrites(storage, ours, async () => (tornTail ? undefined : ours.rewriteEntries()))).toBe(
+			2,
+		);
+		expect(ours.getSessionFile()).toBe(file);
 		expect(notices).toEqual([]);
 		expect(errors).toEqual([]);
 		await ours.close();
 
-		const reopened = await SessionManager.open(contested, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		// The other writer's turn survives as a side branch; our conversation
-		// stays the active one.
+		const reopened = await openFile(file, tempDir.path());
 		expect(userTurnsOf(reopened.getEntries())).toContain("durable second-writer turn");
-		expect(userTurnsOf(reopened.getBranch())).toEqual(["our turn before the conflict", ...ourTurnsAfter]);
+		expect(userTurnsOf(reopened.getBranch())).toEqual([before, ...ourTurnsAfter]);
 		await reopened.close();
 	});
 
-	/** Runs `race` just before each atomic publish to `raced`, as a writer without the lease appending inside every window. */
+	/** Runs `race` just before each atomic publish to `raced`. */
 	class RacedStorage extends FileSessionStorage {
 		race: (() => void) | undefined;
 		raced: string | undefined;
@@ -428,63 +409,35 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	}
 
 	it("moves to a sibling instead of re-serializing forever when a writer without the lease races every retry", async () => {
-		using tempDir = TempDir.createSync("@omp-session-rewrite-raced-");
-		const creator = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
-		await creator.ensureOnDisk();
-		const contested = creator.getSessionFile();
-		if (!contested) throw new Error("Expected session file");
-		creator.appendMessage(userTurn("our turn before the conflict"));
-		await creator.close();
-
+		using tempDir = TempDir.createSync("omp-session-rewrite-raced-");
+		const { file } = await createSession(tempDir.path());
 		const storage = new RacedStorage();
-		const ours = await SessionManager.open(contested, tempDir.path(), storage, { suppressBreadcrumb: true });
-		const theirs = await SessionManager.open(contested, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
+		const ours = await openFile(file, tempDir.path(), storage);
+		const theirs = await openFile(file, tempDir.path());
 		const racingTurns: string[] = [];
-		storage.raced = contested;
+		storage.raced = file;
 		storage.race = () => {
 			const turn = `racing turn ${racingTurns.length}`;
 			racingTurns.push(turn);
 			theirs.appendMessage(userTurn(turn));
 		};
+		const { notices, errors } = watch(ours);
 
-		const notices: SessionPersistenceNotice[] = [];
-		const errors: Error[] = [];
-		ours.onPersistenceNotice(notice => notices.push(notice));
-		ours.onPersistenceError(error => errors.push(error));
-		const fullRewrites = [vi.spyOn(storage, "writeTextSync"), vi.spyOn(storage, "writeTextAtomic")];
-		try {
-			await ours.rewriteEntries();
-			for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
-			// The first attempt and every read-back retry meet a fresh racing turn;
-			// one more publishes the sibling, and later appends go incremental.
-			expect(racingTurns).toHaveLength(4);
-			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(5);
-			await ours.flush();
-		} finally {
-			for (const spy of fullRewrites) spy.mockRestore();
-		}
-
-		const sibling = ours.getSessionFile();
-		if (!sibling) throw new Error("Expected session file");
-		expect(sibling).not.toBe(contested);
-		expect(notices).toEqual([{ reason: "contested", from: contested, to: sibling }]);
+		// The first attempt and every read-back retry meet a racing turn; one more publishes the sibling.
+		expect(await countFullRewrites(storage, ours, () => ours.rewriteEntries())).toBe(5);
+		expect(racingTurns).toHaveLength(4);
+		const sibling = fileOf(ours);
+		expect(sibling).not.toBe(file);
+		expect(notices).toEqual([{ reason: "contested", from: file, to: sibling }]);
 		expect(errors).toEqual([]);
 		await ours.close();
 		await theirs.close();
 
-		// The racing writer's file is left to it, intact.
-		const left = await SessionManager.open(contested, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		expect(userTurnsOf(left.getEntries())).toEqual(["our turn before the conflict", ...racingTurns]);
+		const left = await openFile(file, tempDir.path());
+		expect(userTurnsOf(left.getEntries())).toEqual([before, ...racingTurns]);
 		await left.close();
-		// Our conversation lands whole in the sibling, active branch unchanged.
-		const moved = await SessionManager.open(sibling, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		expect(userTurnsOf(moved.getBranch())).toEqual(["our turn before the conflict", ...ourTurnsAfter]);
+		const moved = await openFile(sibling, tempDir.path());
+		expect(userTurnsOf(moved.getBranch())).toEqual([before, ...ourTurnsAfter]);
 		await moved.close();
 	});
 
@@ -494,10 +447,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		manager.appendMessage(userTurn("before the delete"));
 		await manager.ensureOnDisk();
 		await manager.flush();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const notices: SessionPersistenceNotice[] = [];
-		manager.onPersistenceNotice(notice => notices.push(notice));
+		const sessionFile = fileOf(manager);
+		const { notices } = watch(manager);
 
 		await storage.unlink(sessionFile);
 		await manager.rewriteEntries();
@@ -508,545 +459,215 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await manager.close();
 	});
 
+	it("recreates a session file deleted under its open append writer instead of appending to the orphan", async () => {
+		using tempDir = TempDir.createSync("@omp-session-deleted-under-writer-");
+		const { file } = await createSession(tempDir.path());
+		const storage = new FileSessionStorage();
+		const ours = await openFile(file, tempDir.path(), storage);
+		const { notices, errors } = watch(ours);
+		// Opens the hot-path append writer on the file's descriptor.
+		const held = "our turn before the delete";
+		ours.appendMessage(userTurn(held));
+
+		// Something outside omp deletes the live transcript; the writer's descriptor now names an unlinked inode.
+		// One attempt meets the stale size and one republishes the whole transcript; later turns append again.
+		const rewrites = await countFullRewrites(storage, ours, async () => {
+			await fs.unlink(file);
+			ours.appendMessage(userTurn(ourTurnsAfter[0]));
+			// Durable before any later write or close: the last turn before an exit is not left behind.
+			expect(await fs.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
+		});
+		expect(rewrites).toBe(2);
+		expect(ours.getSessionFile()).toBe(file);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+		await ours.close();
+
+		const reopened = await openFile(file, tempDir.path());
+		expect(userTurnsOf(reopened.getBranch())).toEqual([before, held, ourTurnsAfter[0], ...ourTurnsAfter]);
+		await reopened.close();
+	});
+
+	it("does not recreate a journal deleted together with its directory, as `/delete` removes a parent's subagent journals", async () => {
+		using tempDir = TempDir.createSync("@omp-session-tree-removed-");
+		// A subagent journal lives in its parent session's artifacts directory, which a session delete removes whole.
+		const dir = path.join(tempDir.path(), "deleted-parent-artifacts");
+		const { file } = await createSession(dir);
+		const ours = await openFile(file, dir);
+		const { notices, errors } = watch(ours);
+		ours.appendMessage(userTurn("our turn before the delete"));
+
+		await fs.rm(dir, { recursive: true });
+		ours.appendMessage(userTurn("our turn after the delete"));
+		await ours.close();
+
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	/** Reports session `ownedElsewhere` as held by another live process. */
+	class OwnedElsewhereStorage extends FileSessionStorage {
+		constructor(readonly ownedElsewhere: string) {
+			super();
+		}
+
+		override claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+			return sessionId === this.ownedElsewhere ? null : super.claimSession(sessionId, sessionPath);
+		}
+	}
+
 	it.each([
 		{
 			path: "an append",
 			firstTurns: ["our first write"],
-			firstWrite: (ours: SessionManager) => ours.appendMessage(userTurn("our first write")),
+			firstWrite: async (ours: SessionManager) => ours.appendMessage(userTurn("our first write")),
 		},
 		{ path: "an atomic rewrite", firstTurns: [], firstWrite: (ours: SessionManager) => ours.rewriteEntries() },
 	])(
 		"moves to one sibling instead of writing a file another process owns, on $path",
 		async ({ firstTurns, firstWrite }) => {
-			using tempDir = TempDir.createSync("@omp-session-owned-elsewhere-");
-			const creator = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
-			await creator.ensureOnDisk();
-			creator.appendMessage(userTurn("our turn before the conflict"));
-			const artifactId = await creator.saveArtifact("tool output");
-			const owned = creator.getSessionFile();
-			const ownedId = creator.getSessionId();
-			if (!owned || !artifactId) throw new Error("Expected session file and artifact");
-			await creator.close();
+			using tempDir = TempDir.createSync("omp-session-owned-elsewhere-");
+			const { file: owned, sessionId: ownedId, artifactId } = await createSession(tempDir.path(), "tool output");
+			if (!artifactId) throw new Error("Expected artifact");
 			const ownedBytes = await Bun.file(owned).text();
-
 			const storage = new OwnedElsewhereStorage(ownedId);
-			const ours = await SessionManager.open(owned, tempDir.path(), storage, { suppressBreadcrumb: true });
-			const ownedSessionId = ours.getSessionId();
-			const notices: SessionPersistenceNotice[] = [];
-			const errors: Error[] = [];
-			ours.onPersistenceNotice(notice => notices.push(notice));
-			ours.onPersistenceError(error => errors.push(error));
-			const fullRewrites = [vi.spyOn(storage, "writeTextSync"), vi.spyOn(storage, "writeTextAtomic")];
+			const ours = await openFile(owned, tempDir.path(), storage);
+			const { notices, errors } = watch(ours);
 			let laterArtifactId: string | undefined;
-			try {
+
+			// The whole transcript is published to the sibling once; later appends go incremental.
+			const rewrites = await countFullRewrites(storage, ours, async () => {
 				await firstWrite(ours);
 				// Saved right after the move, while the background artifact copy may still run.
 				laterArtifactId = await ours.saveArtifact("output after the move");
-				for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
-				// The whole transcript is published to the sibling once; later appends go incremental.
-				expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(1);
-				await ours.flush();
-			} finally {
-				for (const spy of fullRewrites) spy.mockRestore();
-			}
+			});
+			expect(rewrites).toBe(1);
 
-			const sibling = ours.getSessionFile();
-			if (!sibling) throw new Error("Expected session file");
+			const sibling = fileOf(ours);
 			expect(await Bun.file(owned).text()).toBe(ownedBytes);
 			expect(path.dirname(sibling)).toBe(path.dirname(owned));
 			expect(notices).toEqual([{ reason: "open-elsewhere", from: owned, to: sibling }]);
 			expect(errors).toEqual([]);
 			// A host that subscribes late still hears about the move.
-			const lateNotices: SessionPersistenceNotice[] = [];
-			ours.onPersistenceNotice(notice => lateNotices.push(notice));
-			expect(lateNotices).toEqual(notices);
-			// Recorded spill references keep resolving after the move, and the
-			// spill saved during the copy got a fresh id instead of overwriting one.
+			expect(watch(ours).notices).toEqual(notices);
+			// Spill references keep resolving; the spill saved during the copy got a fresh id.
 			const artifactPath = await ours.getArtifactPath(artifactId);
 			expect(artifactPath && path.dirname(artifactPath)).toBe(
 				path.join(sibling.slice(0, -".jsonl".length), "local"),
 			);
 			expect(artifactPath && (await Bun.file(artifactPath).text())).toBe("tool output");
-			expect(laterArtifactId).toBeDefined();
+			if (!laterArtifactId) throw new Error("Expected later artifact");
 			expect(laterArtifactId).not.toBe(artifactId);
-			const laterArtifactPath = laterArtifactId && (await ours.getArtifactPath(laterArtifactId));
+			const laterArtifactPath = await ours.getArtifactPath(laterArtifactId);
 			expect(laterArtifactPath && (await Bun.file(laterArtifactPath).text())).toBe("output after the move");
 			// The sibling is a new session pointing back, so one id never names two files.
 			const movedSessionId = ours.getSessionId();
-			expect(movedSessionId).not.toBe(ownedSessionId);
+			expect(movedSessionId).not.toBe(ownedId);
 			expect(path.basename(sibling)).toEndWith(`_${movedSessionId}.jsonl`);
 			await ours.close();
 
-			const reopened = await SessionManager.open(sibling, tempDir.path(), new FileSessionStorage(), {
-				suppressBreadcrumb: true,
-			});
-			expect(userTurnsOf(reopened.getEntries())).toEqual([
-				"our turn before the conflict",
-				...firstTurns,
-				...ourTurnsAfter,
-			]);
+			const reopened = await openFile(sibling, tempDir.path());
+			expect(userTurnsOf(reopened.getEntries())).toEqual([before, ...firstTurns, ...ourTurnsAfter]);
 			expect(reopened.getSessionId()).toBe(movedSessionId);
-			expect(reopened.getHeader()?.parentSession).toBe(ownedSessionId);
+			expect(reopened.getHeader()?.parentSession).toBe(ownedId);
 			await reopened.close();
 		},
 	);
 });
 
-describe("SessionManager atomic rewrite fence spans writer.close()", () => {
-	it("blocks a fresh writer from opening while an in-flight rewrite awaits writer.close()", async () => {
-		const storage = new CloseGatedRewriteStorage();
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
-
-		// Seed an assistant message so the session materializes on disk without
-		// opening a persistent writer (cold-path #rewriteSynchronously).
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		// Second append takes the hot path and opens a persistent writer that
-		// the atomic rewrite task must close before publishing the replacement.
-		sessionManager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
-		await sessionManager.flush();
-		const opensBeforeRewrite = storage.writerOpens;
-		expect(opensBeforeRewrite).toBeGreaterThan(0);
-
-		// Schedule an atomic rewrite; the task opens by closing the current
-		// writer, which parks on the fake's close gate. The fence must be active
-		// throughout the entire close-yield window so no fresh writer opens.
-		const rewrite = sessionManager.rewriteEntries();
-		await storage.closeStarted.promise;
-
-		sessionManager.appendMessage({ role: "user", content: "during close", timestamp: Date.now() });
-		sessionManager.appendCustomEntry("during_close_custom", { reason: "guard" });
-		// First fenced append supersedes the in-flight atomic with a synchronous
-		// full-body rewrite (software-crash durable before return). That bumps
-		// `#diskEpoch`, so a second append may open a hot-path writer against the
-		// already-published body; the abandoned atomic's commitGuard must still
-		// refuse to clobber it, and nothing may land on a detached handle.
-		const sessionFileMid = sessionManager.getSessionFile();
-		if (!sessionFileMid) throw new Error("Expected session file");
-		const midContent = await storage.readText(sessionFileMid);
-		expect(midContent).toContain("during close");
-		expect(midContent).toContain('"customType":"during_close_custom"');
-
-		storage.allowClose.resolve();
-		storage.allowWrite.resolve();
-		await rewrite;
-		await sessionManager.flush();
-
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const content = await storage.readText(sessionFile);
-		expect(content).toContain("during close");
-		expect(content).toContain('"customType":"during_close_custom"');
-		// Superseding rewrite may finish before the paused atomic reaches its
-		// commitGuard; either way the fenced entries must remain and no append
-		// may land on a detached handle.
-		expect(storage.detachedLines).toEqual([]);
-	});
-});
-
-class TitleFallbackPausingStorage extends MemorySessionStorage {
-	readonly writeStarted = Promise.withResolvers<void>();
-	readonly allowWrite = Promise.withResolvers<void>();
-	writeTextAtomicCalls = 0;
-	failNextUpdateTitle = false;
-
-	override async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
-		if (this.failNextUpdateTitle) {
-			this.failNextUpdateTitle = false;
-			throw new Error("updateSessionTitle forced failure");
-		}
-		return super.updateSessionTitle(path, update);
-	}
-
-	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.writeTextAtomicCalls += 1;
-		this.writeStarted.resolve();
-		await this.allowWrite.promise;
-		if (options?.commitGuard && !options.commitGuard()) return;
-		this.writeTextSync(path, content);
-	}
+interface AtomicBehavior {
+	error: Error;
+	commit?: boolean;
+	started?: PromiseWithResolvers<void>;
+	release?: PromiseWithResolvers<void>;
 }
 
-describe("SessionManager title-change fallback fenced-append durability", () => {
-	it("loops on the dirty flag so fenced appends during the fallback rewrite persist", async () => {
-		const storage = new TitleFallbackPausingStorage();
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
+/** Consumes one scripted behavior per writeTextAtomic call: optionally gate, optionally commit, then throw. */
+class AtomicFailureStorage extends MemorySessionStorage {
+	readonly behaviors: AtomicBehavior[] = [];
 
-		// Materialize the session on disk with a title slot present so a later
-		// setSessionName takes the append-then-updateSessionTitle try branch
-		// instead of the up-front #rewriteAtomically fallback.
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		await sessionManager.setSessionName("initial title", "user", "seed");
-		await sessionManager.flush();
-		expect(storage.writeTextAtomicCalls).toBe(0);
-
-		// Force the try branch to fail so the catch runs the atomic-rewrite loop.
-		storage.failNextUpdateTitle = true;
-		const rename = sessionManager.setSessionName("second title", "user", "test");
-		await storage.writeStarted.promise;
-
-		// Fenced appends during the paused fallback rewrite supersede the atomic
-		// with a synchronous full-body rewrite, so they are on disk before the
-		// paused publish resumes. The abandoned atomic's body must not clobber
-		// them when released.
-		sessionManager.appendMessage({
-			role: "user",
-			content: "during title fallback",
-			timestamp: Date.now(),
-		});
-		sessionManager.appendCustomEntry("during_title_fallback_custom", { reason: "test" });
-
-		const sessionFileMid = sessionManager.getSessionFile();
-		if (!sessionFileMid) throw new Error("Expected session file");
-		const midContent = await storage.readText(sessionFileMid);
-		expect(midContent).toContain("during title fallback");
-		expect(midContent).toContain('"customType":"during_title_fallback_custom"');
-
-		storage.allowWrite.resolve();
-		await rename;
-		await sessionManager.flush();
-
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const content = await storage.readText(sessionFile);
-		expect(content).toContain('"title":"second title"');
-		expect(content).toContain("during title fallback");
-		expect(content).toContain('"customType":"during_title_fallback_custom"');
-		// At least the failed title path's atomic fallback ran once; fenced
-		// appends may have superseded it via writeTextSync without a second
-		// atomic pass.
-		expect(storage.writeTextAtomicCalls).toBeGreaterThanOrEqual(1);
-	});
-});
-
-describe("SessionManager fence relaxes when flushSync supersedes the atomic rewrite", () => {
-	it("routes post-flushSync appends onto the hot path so they land on disk before close()", async () => {
-		const storage = new DetachingRewriteStorage();
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
-
-		// Materialize a session on disk so subsequent rewrites are meaningful.
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		sessionManager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
-		await sessionManager.flush();
-
-		// Schedule an atomic rewrite that parks inside writeTextAtomic.
-		const rewrite = sessionManager.rewriteEntries();
-		await storage.rewriteStarted.promise;
-
-		// (1) Append X1 while the fence epoch is still current: fenced into memory
-		// and captured by flushSync's #serializeBody() below.
-		sessionManager.appendCustomEntry("during_active_atomic", { data: "X1" });
-
-		// (2) flushSync supersedes the pending atomic (bumps #diskEpoch) and
-		// publishes a synchronous body containing X1.
-		sessionManager.flushSync();
-
-		// (3) Post-flushSync append MUST take the hot path: pre-fix, the fence
-		// stayed active and this entry was only marked dirty, then dropped when
-		// the pending atomic returned false and close() published nothing.
-		sessionManager.appendMessage({
-			role: "user",
-			content: "post_flush_sync_prompt",
-			timestamp: Date.now(),
-		});
-		sessionManager.appendCustomEntry("post_flush_sync_custom", { data: "X2" });
-
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const midFlight = await storage.readText(sessionFile);
-		expect(midFlight).toContain('"customType":"during_active_atomic"');
-		expect(midFlight).toContain("post_flush_sync_prompt");
-		expect(midFlight).toContain('"customType":"post_flush_sync_custom"');
-
-		// Release the paused atomic rewrite. Its commitGuard MUST reject — a
-		// stale publish now would clobber the hot-path appends written above.
-		storage.allowRewrite.resolve();
-		await rewrite;
-		await sessionManager.close();
-
-		const afterClose = await storage.readText(sessionFile);
-		expect(afterClose).toContain('"customType":"during_active_atomic"');
-		expect(afterClose).toContain("post_flush_sync_prompt");
-		expect(afterClose).toContain('"customType":"post_flush_sync_custom"');
-		expect(storage.guardRejections).toBeGreaterThanOrEqual(1);
-		expect(storage.detachedLines).toEqual([]);
-	});
-});
-
-interface PauseHandle {
-	started: PromiseWithResolvers<void>;
-	allow: PromiseWithResolvers<void>;
-}
-
-class SequencedRewriteStorage extends MemorySessionStorage {
-	readonly detachedLines: string[] = [];
-	readonly pauses: PauseHandle[] = [];
-	guardRejections = 0;
-	writerOpens = 0;
-	pauseCount = 0;
-	#calls = 0;
-	readonly #writers = new Set<DetachableWriter>();
-
-	override openWriter(
-		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
-	): SessionStorageWriter {
-		this.writerOpens++;
-		const inner = super.openWriter(path, options);
-		const writers = this.#writers;
-		const detachedLines = this.detachedLines;
-		let detached = false;
-		const writer: DetachableWriter = {
-			async append(line: string): Promise<void> {
-				if (detached) {
-					detachedLines.push(line);
-					return;
-				}
-				await inner.append(line);
-			},
-			async flush(): Promise<void> {
-				await inner.flush();
-			},
-			isOpen(): boolean {
-				return inner.isOpen();
-			},
-			async close(): Promise<void> {
-				writers.delete(writer);
-				await inner.close();
-			},
-			getError(): Error | undefined {
-				return inner.getError();
-			},
-			detach(): void {
-				detached = true;
-			},
-		};
-		writers.add(writer);
-		return writer;
-	}
-
-	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		const index = this.#calls++;
-		if (index < this.pauseCount) {
-			const pause: PauseHandle = {
-				started: Promise.withResolvers<void>(),
-				allow: Promise.withResolvers<void>(),
-			};
-			this.pauses.push(pause);
-			pause.started.resolve();
-			await pause.allow.promise;
-		}
-		if (options?.commitGuard && !options.commitGuard()) {
-			this.guardRejections++;
-			return;
-		}
-		for (const w of this.#writers) w.detach();
-		this.writeTextSync(path, content);
-	}
-}
-
-describe("SessionManager fence handoff across superseded rewrites", () => {
-	it("preserves the newer fence when a stale rewrite unwinds after flushSync", async () => {
-		const storage = new SequencedRewriteStorage();
-		storage.pauseCount = 2;
-		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in anthropic model");
-
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-		await sessionManager.flush();
-		sessionManager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
-		await sessionManager.flush();
-		expect(storage.writerOpens).toBeGreaterThan(0);
-
-		// Stale rewrite parks at pauses[0]. Fence epoch = 0.
-		const stale = sessionManager.rewriteEntries();
-		while (storage.pauses.length < 1) await Promise.resolve();
-		await storage.pauses[0].started.promise;
-
-		// A fenced append flips fileIsCurrent so flushSync actually publishes,
-		// bumping the epoch to 1 with the fenced entry captured in the body.
-		sessionManager.appendCustomEntry("during_stale", { data: "X1" });
-		sessionManager.flushSync();
-
-		// Newer rewrite scheduled at epoch=1. Parks at pauses[1]. Fence epoch = 1.
-		const newer = sessionManager.rewriteEntries();
-		while (storage.pauses.length < 2) await Promise.resolve();
-		await storage.pauses[1].started.promise;
-
-		const opensBeforeUnwind = storage.writerOpens;
-
-		// Release the stale rewrite. Its `finally` MUST NOT clear the newer
-		// fence — pre-fix an unconditional reset stranded the newer rewrite's
-		// epoch bookkeeping so subsequent appends took the hot path and were
-		// then detached by the newer publish.
-		storage.pauses[0].allow.resolve();
-		for (let i = 0; i < 20; i++) await Promise.resolve();
-
-		// Sync append during the newer rewrite: MUST still be fenced.
-		sessionManager.appendCustomEntry("during_newer", { data: "X2" });
-		expect(storage.writerOpens).toBe(opensBeforeUnwind);
-
-		// Release the newer rewrite. Its dirty-loop second iteration is not
-		// paused (pauseCount=2) and captures X2 into the published body.
-		storage.pauses[1].allow.resolve();
-
-		await stale;
-		await newer;
-		await sessionManager.close();
-
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const content = await storage.readText(sessionFile);
-		expect(content).toContain('"customType":"during_stale"');
-		expect(content).toContain('"customType":"during_newer"');
-		expect(storage.guardRejections).toBeGreaterThanOrEqual(1);
-		expect(storage.detachedLines).toEqual([]);
-	});
-});
-
-interface AtomicFailureHandle {
-	started: Promise<void>;
-	release: () => void;
-}
-
-class GatedAtomicFailureStorage extends MemorySessionStorage {
-	#nextFailure:
-		| {
-				error: Error;
-				started: ReturnType<typeof Promise.withResolvers<void>>;
-				release: ReturnType<typeof Promise.withResolvers<void>>;
-		  }
-		| undefined;
-
-	failNextAtomicWrite(error: Error): AtomicFailureHandle {
-		if (this.#nextFailure) throw new Error("Atomic failure already armed");
+	failNextGated(error: Error): { started: Promise<void>; release: () => void } {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		this.#nextFailure = { error, started, release };
+		this.behaviors.push({ error, started, release });
 		return { started: started.promise, release: release.resolve };
 	}
 
 	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		const failure = this.#nextFailure;
-		if (!failure) {
-			await super.writeTextAtomic(path, content, options);
-			return;
-		}
-		this.#nextFailure = undefined;
-		failure.started.resolve();
-		await failure.release.promise;
-		throw failure.error;
-	}
-}
-
-class ScriptedAtomicFailureStorage extends MemorySessionStorage {
-	readonly behaviors: Array<{ commit: boolean; error: Error }> = [];
-
-	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		const behavior = this.behaviors.shift();
-		if (!behavior) {
-			await super.writeTextAtomic(path, content, options);
-			return;
-		}
-		if (behavior.commit) await super.writeTextAtomic(path, content, options);
+		if (!behavior || behavior.commit) await super.writeTextAtomic(path, content, options);
+		if (!behavior) return;
+		behavior.started?.resolve();
+		await behavior.release?.promise;
 		throw behavior.error;
 	}
 }
 
+async function batchManager(...customTypes: string[]) {
+	const storage = new AtomicFailureStorage();
+	const manager = SessionManager.create("/cwd", "/sessions", storage);
+	const ids = customTypes.map(type => manager.appendCustomEntry(type));
+	await manager.ensureOnDisk();
+	return { storage, manager, ids, sessionFile: fileOf(manager) };
+}
+
+const hasCustom = (manager: SessionManager, type: string) =>
+	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
+
 describe("SessionManager atomic entry batches", () => {
-	it("restores the exact active branch when an atomic batch publish fails", async () => {
-		const storage = new GatedAtomicFailureStorage();
+	it("rolls back a shake whose append reached storage but reported failure", async () => {
+		const storage = new MemorySessionStorage();
 		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		const rootId = manager.appendCustomEntry("root");
-		manager.appendCustomEntry("abandoned-tail");
+		const last = manager.appendMessage({
+			...assistant("answer"),
+			content: [
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "answer" },
+			],
+		});
 		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		manager.branch(rootId);
+		const file = fileOf(manager);
+		const original = await storage.readText(file);
+		const delta = { at: Date.now(), ops: [{ kind: "thinking" as const, entryId: last }] };
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, text) => {
+			append(file, text);
+			throw new Error("could not confirm append");
+		});
+		try {
+			await expect(manager.appendShakeDelta(delta)).rejects.toThrow("could not confirm append");
+			expect(manager.getLeafId()).toBe(last);
+			expect(await storage.readText(file)).toEqual(original);
+
+			await manager.appendShakeDelta(delta);
+			expect(manager.buildSessionContext().messages[0]).toMatchObject({
+				content: [{ type: "text", text: "answer" }],
+			});
+			expect(manager.buildSessionContext({ transcript: true }).messages[0]).toMatchObject({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "text", text: "answer" },
+				],
+			});
+			expect((await storage.readText(file)).startsWith(original)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("restores the exact active branch when an atomic batch publish fails", async () => {
+		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");
+		manager.branch(ids[0]);
 		const before = await storage.readText(sessionFile);
-		const failure = storage.failNextAtomicWrite(new Error("batch publish failed"));
+		const failure = storage.failNextGated(new Error("batch publish failed"));
 		const commit = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged-terminal"));
 		await failure.started;
 		failure.release();
 
 		await expect(commit).rejects.toThrow("batch publish failed");
-		expect(manager.getBranch().map(entry => entry.id)).toEqual([rootId]);
-		expect(
-			manager.getEntries().some(entry => entry.type === "custom" && entry.customType === "staged-terminal"),
-		).toBe(false);
+		expect(manager.getBranch().map(entry => entry.id)).toEqual([ids[0]]);
+		expect(hasCustom(manager, "staged-terminal")).toBe(false);
 		expect(await storage.readText(sessionFile)).toBe(before);
 
 		await manager.appendEntriesAtomically(() => manager.appendCustomEntry("committed-terminal"));
@@ -1055,15 +676,10 @@ describe("SessionManager atomic entry batches", () => {
 	});
 
 	it("reparents and durably preserves a concurrent append when the staged batch rolls back", async () => {
-		const storage = new GatedAtomicFailureStorage();
-		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		const rootId = manager.appendCustomEntry("root");
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
+		const { storage, manager, ids, sessionFile } = await batchManager("root");
 		const notifiedIds: string[] = [];
 		manager.onEntryAppended = entry => notifiedIds.push(entry.id);
-		const failure = storage.failNextAtomicWrite(new Error("batch publish failed"));
+		const failure = storage.failNextGated(new Error("batch publish failed"));
 		let stagedId = "";
 		const commit = manager.appendEntriesAtomically(() => {
 			stagedId = manager.appendCustomEntry("staged-terminal");
@@ -1074,25 +690,19 @@ describe("SessionManager atomic entry batches", () => {
 
 		await expect(commit).rejects.toThrow("batch publish failed");
 		expect(manager.getEntries().some(entry => entry.id === stagedId)).toBe(false);
-		expect(manager.getEntries().find(entry => entry.id === concurrentId)?.parentId).toBe(rootId);
+		expect(manager.getEntries().find(entry => entry.id === concurrentId)?.parentId).toBe(ids[0]);
 		expect(manager.getBranch().at(-1)?.id).toBe(concurrentId);
 		expect(notifiedIds).toEqual([concurrentId]);
-
 		const content = await storage.readText(sessionFile);
-		expect(content).not.toContain('"customType":"staged-terminal"');
-		expect(content).toContain('"customType":"concurrent-survivor"');
+		expect(content).not.toContain(custom("staged-terminal"));
+		expect(content).toContain(custom("concurrent-survivor"));
 		await manager.close();
 	});
 
 	it("keeps a late usage marker on a surviving leaf when the staged batch rolls back", async () => {
-		const storage = new GatedAtomicFailureStorage();
-		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		const rootId = manager.appendCustomEntry("root");
-		const activeId = manager.appendCustomEntry("active-tail");
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const failure = storage.failNextAtomicWrite(new Error("batch publish failed"));
+		const { storage, manager, ids, sessionFile } = await batchManager("root", "active-tail");
+		const [rootId, activeId] = ids;
+		const failure = storage.failNextGated(new Error("batch publish failed"));
 		const commit = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged-terminal"));
 		await failure.started;
 		// A late probe for an older turn lands while the staged leaf is still current.
@@ -1108,7 +718,7 @@ describe("SessionManager atomic entry batches", () => {
 					cacheRead: 0,
 					cacheWrite: 0,
 					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+					cost: { ...ZERO_COST, total: 0.01 },
 				},
 				stopReason: "stop",
 			},
@@ -1127,18 +737,12 @@ describe("SessionManager atomic entry batches", () => {
 			suppressBreadcrumb: true,
 		});
 		expect(reopened.getLeafId()).toBe(activeId);
-		const nextId = reopened.appendCustomEntry("after-reopen");
-		expect(reopened.getEntry(nextId)?.parentId).toBe(activeId);
+		expect(reopened.getEntry(reopened.appendCustomEntry("after-reopen"))?.parentId).toBe(activeId);
 		await reopened.close();
 	});
 
 	it("repairs authoritative rollback after commit-then-throw, including a rejecting repair acknowledgement", async () => {
-		const storage = new ScriptedAtomicFailureStorage();
-		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		manager.appendCustomEntry("root");
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
+		const { storage, manager, sessionFile } = await batchManager("root");
 		const before = await storage.readText(sessionFile);
 		storage.behaviors.push(
 			{ commit: true, error: new Error("batch committed but acknowledgement failed") },
@@ -1148,24 +752,16 @@ describe("SessionManager atomic entry batches", () => {
 		await expect(manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged-terminal"))).rejects.toThrow(
 			"batch committed but acknowledgement failed",
 		);
-
 		expect(await storage.readText(sessionFile)).toBe(before);
-		expect(
-			manager.getEntries().some(entry => entry.type === "custom" && entry.customType === "staged-terminal"),
-		).toBe(false);
+		expect(hasCustom(manager, "staged-terminal")).toBe(false);
 		await manager.appendEntriesAtomically(() => manager.appendCustomEntry("retry-terminal"));
-		expect(await storage.readText(sessionFile)).toContain('"customType":"retry-terminal"');
+		expect(await storage.readText(sessionFile)).toContain(custom("retry-terminal"));
 		await manager.close();
 	});
 
 	it("reserves concurrent atomic batches FIFO before their first await", async () => {
-		const storage = new GatedAtomicFailureStorage();
-		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		manager.appendCustomEntry("root");
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const failure = storage.failNextAtomicWrite(new Error("first batch failed"));
+		const { storage, manager, sessionFile } = await batchManager("root");
+		const failure = storage.failNextGated(new Error("first batch failed"));
 		const first = manager.appendEntriesAtomically(() => manager.appendCustomEntry("batch-a"));
 		await failure.started;
 		let secondCallbackRan = false;
@@ -1181,18 +777,13 @@ describe("SessionManager atomic entry batches", () => {
 		await second;
 		expect(secondCallbackRan).toBe(true);
 		const content = await storage.readText(sessionFile);
-		expect(content).not.toContain('"customType":"batch-a"');
-		expect(content).toContain('"customType":"batch-b"');
+		expect(content).not.toContain(custom("batch-a"));
+		expect(content).toContain(custom("batch-b"));
 		await manager.close();
 	});
 
 	it("latches a typed indeterminate error when rollback repair cannot be verified", async () => {
-		const storage = new ScriptedAtomicFailureStorage();
-		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		manager.appendCustomEntry("root");
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
+		const { storage, manager, sessionFile } = await batchManager("root");
 		storage.behaviors.push(
 			{ commit: true, error: new Error("batch committed but acknowledgement failed") },
 			{ commit: false, error: new Error("authoritative repair failed before commit") },
@@ -1204,20 +795,17 @@ describe("SessionManager atomic entry batches", () => {
 
 		expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
 		expect((failure as SessionPersistenceIndeterminateError).errors).toHaveLength(3);
-		expect(await storage.readText(sessionFile)).toContain('"customType":"possibly-durable-terminal"');
-		expect(
-			manager
-				.getEntries()
-				.some(entry => entry.type === "custom" && entry.customType === "possibly-durable-terminal"),
-		).toBe(false);
+		expect(await storage.readText(sessionFile)).toContain(custom("possibly-durable-terminal"));
+		expect(hasCustom(manager, "possibly-durable-terminal")).toBe(false);
 		await expect(manager.flush()).rejects.toBeInstanceOf(SessionPersistenceIndeterminateError);
 
 		await manager.recoverPersistenceFromCurrentState();
-		expect(await storage.readText(sessionFile)).not.toContain('"customType":"possibly-durable-terminal"');
+		expect(await storage.readText(sessionFile)).not.toContain(custom("possibly-durable-terminal"));
 		await manager.close();
 	});
 });
 
+/** Second writeFull commits then throws; readback of that failure waits until the third (newer) write lands. */
 class CommitThenThrowIndexedBackend implements SessionStorageBackend {
 	content: string | null = null;
 	readonly atomicWriteStarted = Promise.withResolvers<void>();
@@ -1227,20 +815,16 @@ class CommitThenThrowIndexedBackend implements SessionStorageBackend {
 	#atomicWriteFailed = false;
 
 	async init(): Promise<void> {}
-
 	async loadIndex(): Promise<[]> {
 		return [];
 	}
-
 	async readFull(): Promise<string | null> {
 		if (this.#atomicWriteFailed) await this.newerWriteFinished.promise;
 		return this.content;
 	}
-
 	async readSlices(): Promise<[string, string]> {
 		return [this.content ?? "", this.content ?? ""];
 	}
-
 	async writeFull(_path: string, content: string): Promise<void> {
 		this.#writeCount++;
 		if (this.#writeCount === 2) {
@@ -1253,21 +837,16 @@ class CommitThenThrowIndexedBackend implements SessionStorageBackend {
 		this.content = content;
 		if (this.#writeCount === 3) this.newerWriteFinished.resolve();
 	}
-
 	async append(_path: string, line: string): Promise<void> {
 		this.content = (this.content ?? "") + line;
 	}
-
 	async updateSessionTitle(): Promise<void> {}
-
 	async truncate(): Promise<void> {
 		this.content = "";
 	}
-
 	async remove(): Promise<void> {
 		this.content = null;
 	}
-
 	async move(): Promise<void> {}
 }
 

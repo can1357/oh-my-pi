@@ -7,9 +7,9 @@
  * hidden beside the ranking budget and cutoff, the original as `code` (one
  * per window, each under its path when there are several) with every line
  * tinted by its reason and washed by its score parts, every run of hidden
- * lines folded under the marker the model read in its place (a fold hiding a
- * hot line says why it went, with a hover card), the shaping notes the model
- * saw, and a footer with the rank legend and Close.
+ * lines folded under one `↺ :A-B` row (a fold hiding a hot line says why it
+ * went, with a hover card), the shaping notes the model saw, and a footer
+ * with the rank legend and Close.
  *
  * The terminal shows only the head line and how to close; the sheet is a
  * native glass overlay ({@link spotlightOverlay}).
@@ -62,19 +62,10 @@ function heatOf(heat: string, i: number): number | undefined {
 	return code >= 48 && code <= 57 ? (code - 48) / 9 : undefined;
 }
 
-/** A hidden line counts as hot at the top heat digit. */
-function isHot(heat: string, i: number): boolean {
-	return heat[i] === "9";
-}
-
-const SHOWN_TONE: Readonly<Record<string, TspTone>> = { a: "accent", s: "neutral", n: "user", c: "info" };
-
 /** Tone of a line: why it was shown, `error` when hidden though hot, else none. */
 function toneOf(original: SpotlightOriginal, i: number): TspTone | undefined {
-	const reason = reasonOf(original.why, i);
-	if (reason === undefined || reason === "-") return undefined;
-	if (reasonShows(reason)) return SHOWN_TONE[reason];
-	return isHot(original.heat, i) ? "error" : undefined;
+	const cls = classOf(original, i);
+	return cls === undefined || cls === "cut" ? undefined : LEGEND.find(entry => entry.cls === cls)?.tone;
 }
 
 /** The windows of an original (a single implicit window when it lists none). */
@@ -214,7 +205,8 @@ function classOf(original: SpotlightOriginal, i: number): LineClass | undefined 
 	const reason = reasonOf(original.why, i);
 	if (reason === undefined || reason === "-") return undefined;
 	if (reasonShows(reason)) return reason as LineClass;
-	return isHot(original.heat, i) ? "hot" : "cut";
+	// A hidden line counts as hot at the top heat digit.
+	return original.heat[i] === "9" ? "hot" : "cut";
 }
 
 function LegendKey(props: { readonly swatch: JSXNode; readonly label: string }): JSXNode {
@@ -305,20 +297,6 @@ function markOf(original: SpotlightOriginal, window: SpotlightWindow, i: number)
 	};
 }
 
-/** The reduced line standing for original lines `from..to` (0-based): the single marker mapping exactly over them. */
-function markerOf(sheet: Sheet, from: number, to: number): string | undefined {
-	const map = sheet.original.map;
-	if (!map) return undefined;
-	let marker = -1;
-	for (let j = 0; j < map.length; j++) {
-		const entry = map[j];
-		if (!Array.isArray(entry) || entry[0] > from + 1 || entry[1] < to + 1) continue;
-		if (marker >= 0) return undefined;
-		marker = j;
-	}
-	return (marker >= 0 ? sheet.reduced[marker]?.trimEnd() : undefined) || undefined;
-}
-
 const CUT_WHY: Partial<Record<SpotlightReason, string>> = {
 	b: "cut by the budget",
 	r: "seen in an earlier call",
@@ -378,12 +356,10 @@ function foldOf(sheet: Sheet, window: SpotlightWindow, from: number, to: number)
 			t: `${thousands(n)} ${n === 1 ? "line" : "lines"}${peak === undefined ? "" : ` · peak ${two(peak)}`}`,
 		},
 	];
-	const label = markerOf(sheet, from, to);
-	const fold: TspCodeFold = {
-		from: lineNumber(window, from),
-		to: lineNumber(window, to),
-		...(label ? { label } : {}),
-	};
+	const first = lineNumber(window, from);
+	const last = lineNumber(window, to);
+	// One row shape for every fold, whichever marker (`… [A-B]`, `↺ :A-B`, an outline fold) the model read.
+	const fold: TspCodeFold = { from: first, to: last, label: `↺ :${first}-${last}` };
 	if (hot < 0) return { ...fold, note };
 	const why = CUT_WHY[reasonOf(original.why, hot) ?? "-"];
 	note.push({ s: "error", t: ` · line ${lineNumber(window, hot)}${why ? ` ${why}` : ""}` });

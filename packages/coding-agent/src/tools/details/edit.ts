@@ -1,4 +1,5 @@
-import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
+import { editInspect } from "@oh-my-pi/pi-natives";
+import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
 import {
@@ -36,6 +37,8 @@ type EditDiffPreview =
 /** Result metadata for one edited file. */
 export interface EditToolPerFileResult {
 	path: string;
+	/** The edited worktree differs from the session's checkout of the same Git repository. */
+	checkoutNotice?: string;
 	diff: string;
 	firstChangedLine?: number;
 	diagnostics?: FileDiagnosticsResult;
@@ -43,6 +46,8 @@ export interface EditToolPerFileResult {
 	move?: string;
 	isError?: boolean;
 	errorText?: string;
+	/** Operations of this file the engine rejected while others applied; `diff` still landed. */
+	rejected?: string;
 	/** TUI-friendly error text. When present, rendered to the user instead of `errorText`.
 	 * Set when the underlying error carries a `displayMessage` (e.g. {@link HashlineMismatchError}). */
 	displayErrorText?: string;
@@ -59,10 +64,14 @@ export interface EditToolPerFileResult {
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
 export interface EditToolDetails {
-	/** Unified diff of the changes made; empty when the edit failed */
+	/** Unified diff of the changes made, if available. */
 	diff: string;
+	/** The file changed, but its diff would exceed the transcript preview budget. */
+	diffOmitted?: boolean;
 	/** Why the edit failed, as the engine classed it (`unseen_lines`, `stale_tag`, `parse`, …) */
 	errorKind?: string;
+	/** Operations the engine rejected while the payload's others applied (the result is an error, but `diff` landed). */
+	rejected?: string;
 	/** Line number of the first change in the new file (for editor navigation) */
 	firstChangedLine?: number;
 	/** Diagnostic result (if available) */
@@ -77,6 +86,8 @@ export interface EditToolDetails {
 	perFileResults?: EditToolPerFileResult[];
 	/** Absolute file path for single-file edit results. Required by ACP diff metadata consumers. */
 	path?: string;
+	/** The edited worktree differs from the session's checkout of the same Git repository. */
+	checkoutNotice?: string;
 	/** Source-of-truth content before the edit; `undefined` for create operations. */
 	oldText?: string;
 	/** Source-of-truth content after the edit; `undefined` for delete operations. */
@@ -102,44 +113,6 @@ export function diffStats(diff: string): { added: number; removed: number } {
 // TUI Renderer
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Memoized native inspection of the streamed payload, tagged onto the args it came from. */
-const kInspectedInput = Symbol("edit.inspectedInput");
-
-type InspectedInput = { mode: EditMode; input: string } & (
-	| { entries: InspectedInputEntry[]; error?: undefined }
-	| { entries?: undefined; error: unknown }
-);
-
-interface EditRenderArgs {
-	path?: unknown;
-	file_path?: unknown;
-	oldText?: string;
-	newText?: string;
-	patch?: string;
-	input?: string;
-	_input?: string;
-	replace_all?: boolean;
-	// Patch mode fields
-	op?: Operation;
-	rename?: unknown;
-	diff?: string;
-	/**
-	 * Computed preview diff (used when tool args don't include a diff, e.g. hashline mode).
-	 */
-	previewDiff?: string;
-	__partialJson?: string;
-	// Hashline mode fields
-	edits?: EditRenderEntry[];
-	[kInspectedInput]?: InspectedInput;
-}
-
-type EditRenderEntry = {
-	path?: unknown;
-	rename?: unknown;
-	move?: unknown;
-	op?: Operation;
-};
-
 interface HashlineInputEntry {
 	path: string;
 	op?: Operation;
@@ -148,7 +121,8 @@ interface HashlineInputEntry {
 	hasLineEdits?: boolean;
 }
 
-interface InspectedInputEntry {
+/** A file an edit input touches, with its file operation and rename target. */
+export interface InspectedInputEntry {
 	path: string;
 	op?: Operation;
 	rename?: string;
@@ -232,18 +206,18 @@ function getHashlineInputSections(input: string): HashlineInputEntry[] {
 	return entries;
 }
 
+/** The first file header selects the format; subsequent apply-patch markers can be literal sloppy rows. */
+export function getPatchInputMode(input: string): "apply_patch" | "sloppy" | undefined {
+	const dialect = patchInputDialect(input);
+	return dialect === "historical_sloppy" ? "sloppy" : dialect;
+}
+
 /** Extract display targets using the existing parsers for supported freeform edit modes. */
 export function getEditInputPaths(input: string, resolvedMode?: EditMode): readonly string[] {
-	const mode =
-		resolvedMode ??
-		(/^\*\*\* (?:Add|Update|Delete) File:/m.test(input)
-			? "apply_patch"
-			: /^[ \t]*\*{3}[ \t]+Edit[ \t]+File:/im.test(input)
-				? "sloppy"
-				: undefined);
+	const mode = resolvedMode ?? getPatchInputMode(input);
 	try {
 		const entries =
-			mode && mode !== "hashline" ? inspectInputEntries({}, mode, input) : getHashlineInputSections(input);
+			mode && mode !== "hashline" ? displayInputFileEntries(mode, input) : getHashlineInputSections(input);
 		const paths: string[] = [];
 		for (const entry of entries) {
 			if (entry.path) paths.push(entry.path);
@@ -255,25 +229,12 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 	}
 }
 
-/**
- * Per-file entries of a possibly partial payload. The native inspect re-parses
- * the whole payload, and the call header and compact activity row both ask on
- * every frame, so the answer (or the parser's rejection) is memoized on `args`
- * for as long as `input` is unchanged.
- */
-function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string): InspectedInputEntry[] {
-	const cached = args[kInspectedInput];
-	if (cached && cached.mode === mode && cached.input === input) {
-		if (cached.entries) return cached.entries;
-		throw cached.error;
+/** Read-only display inspection. Historical headers must never be passed to the live edit engine. */
+export function displayInputFileEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+	if (mode === "sloppy" && patchInputDialect(input) === "historical_sloppy") {
+		return Array.from(new Set(patchInputPaths(input, "historical_sloppy")), path => ({ path }));
 	}
-	let inspection: EditInspection;
-	try {
-		inspection = editInspect(mode, JSON.stringify({ input }));
-	} catch (error) {
-		args[kInspectedInput] = { mode, input, error };
-		throw error;
-	}
+	const inspection = editInspect(mode, JSON.stringify({ input }));
 	const entries = new Map<string, InspectedInputEntry>();
 	for (const path of inspection.paths) entries.set(path, { path });
 	for (const intent of inspection.fileOps) {
@@ -286,7 +247,5 @@ function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string
 		}
 		entries.set(intent.path, entry);
 	}
-	const result = [...entries.values()];
-	args[kInspectedInput] = { mode, input, entries: result };
-	return result;
+	return [...entries.values()];
 }

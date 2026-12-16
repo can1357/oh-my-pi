@@ -164,6 +164,11 @@ export type MentalModelMode = "full" | "delta";
 export interface MentalModelTrigger {
 	mode?: MentalModelMode;
 	refresh_after_consolidation?: boolean;
+	/**
+	 * UTC cron for a scheduled `full` refresh, whatever `mode` says (Hindsight ≥ 1.1).
+	 * Rewriting from scratch clears the growth that `delta` edits accumulate; older servers ignore it.
+	 */
+	full_refresh_cron?: string;
 }
 
 /** Shape returned by list/get on the mental-models endpoint. Fields are populated by `detail`. */

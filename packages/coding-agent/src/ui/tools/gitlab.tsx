@@ -14,10 +14,10 @@ import type {
 	GlToolDetails,
 } from "../../tools/details/gitlab";
 import { sanitizeDisplayLines, sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
-import type { ToolPresenter, ToolView } from "./contract";
+import type { ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import type { GithubState, GithubTerm, GithubTermFailedLog, GithubTermJob, GithubTermRun } from "./github";
-import { label, seconds } from "./github";
+import { forgeOpTitle, label, outputLines, seconds } from "./github";
 import { registerToolPresenter } from "./registry";
 
 export interface GitlabArgs {
@@ -72,16 +72,9 @@ const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
 	pending: "muted",
 };
 
+/** `GitLab`, `GitLab MR Discussions`. */
 export function gitlabTitle(op: string | undefined): string {
-	const name = op?.trim();
-	if (!name) return "GitLab";
-	const title =
-		OP_TITLES[name] ??
-		name
-			.split("_")
-			.map(word => WORD_TITLES[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
-			.join(" ");
-	return title ? `GitLab ${title}` : "GitLab";
+	return forgeOpTitle("GitLab", op, OP_TITLES, WORD_TITLES);
 }
 
 function formatWatchTarget(value: string, prefix: "#" | "!", urlPattern: RegExp): string {
@@ -109,13 +102,6 @@ function callSubject(args: GitlabArgs | undefined): string[] {
 	return parts;
 }
 
-function outputLines(text: string): string[] {
-	const lines = replaceTabs(text).split("\n");
-	while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
-	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
-	return lines;
-}
-
 function jobStateOf(job: GlPipelineWatchJobDetails): GithubState {
 	const status = job.status ?? "";
 	if (SUCCESS_STATUSES.has(status)) return "success";
@@ -134,10 +120,16 @@ function formatFailedLog(log: GlPipelineWatchFailedLogDetails): GithubTermFailed
 	return { jobName, context, tail: replaceTabs(sanitizeText(log.tail)).split("\n").filter(Boolean) };
 }
 
-function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boolean, rawText: string): ToolView {
+function watchView(
+	watch: GlPipelineWatchViewDetails,
+	title: string,
+	state: ToolViewState,
+	failed: boolean,
+	rawText: string,
+): ToolView {
 	const shortSha = watch.headSha?.slice(0, 12);
 	const subject = `${watch.pipelineId !== undefined ? `pipeline #${watch.pipelineId}` : "pipeline"} on ${watch.repo}${shortSha ? ` (${shortSha})` : ""}`;
-	const isWatching = watch.state === "watching";
+	const isWatching = watch.state === "watching" && state.isPartial && !state.cancelled;
 
 	if (!isWatching && watch.jobs.length === 0 && watch.pipelineId === undefined) {
 		const summary = sanitizeDisplayLines(shortenEmbeddedPaths(rawText)).join("\n").trim() || "No pipelines found.";
@@ -152,7 +144,7 @@ function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boo
 				result: true,
 				title,
 				subject,
-				lines: outputLines(summary),
+				lines: outputLines(replaceTabs(summary)),
 				...(failed ? { error: summary } : {}),
 			} satisfies GithubTerm,
 		};
@@ -174,7 +166,11 @@ function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boo
 
 	const failedLogs = (watch.failedLogs ?? []).map(formatFailedLog);
 	const note = watch.note ? sanitizeText(watch.note) : undefined;
-	const emptyJobsText = isWatching ? "waiting for pipeline jobs..." : "no jobs reported.";
+	const emptyJobsText = isWatching
+		? "waiting for pipeline jobs..."
+		: state.cancelled
+			? "cancelled."
+			: "no jobs reported.";
 
 	return {
 		label: label(title, [subject]),
@@ -252,11 +248,11 @@ export const gitlabPresenter: ToolPresenter<GitlabArgs, GlToolDetails> = {
 			} satisfies GithubTerm,
 		};
 	},
-	result(result, _state, args): ToolView {
+	result(result, state, args): ToolView {
 		const title = gitlabTitle(args?.op);
 		const text = resultText(result);
 		const watch = result.details?.watch;
-		if (watch) return watchView(watch, title, result.isError === true, text);
+		if (watch) return watchView(watch, title, state, result.isError === true, text);
 		const parts = callSubject(args);
 		const subject = parts.length > 0 ? parts.join(" · ") : undefined;
 		if (result.isError) {
@@ -305,7 +301,7 @@ export const gitlabPresenter: ToolPresenter<GitlabArgs, GlToolDetails> = {
 				result: true,
 				title,
 				subject,
-				lines: outputLines(text),
+				lines: outputLines(replaceTabs(text)),
 			} satisfies GithubTerm,
 		};
 	},

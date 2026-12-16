@@ -1,38 +1,28 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type MCPLoadResult, MCPManager, type MCPStartupStatus } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { MCP_DISCOVERY_TURN_WAIT_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-// Contract: UI/RPC sessions (`hasUI`) defer MCP discovery off startup. A prompt that
-// arrives while MCP servers are still connecting must not send its first request without
-// their routes: every later request (and, on resume, the previous process) carries them,
-// so a first request without them changes the system prompt bytes and misses the provider
-// prompt cache. That covers servers still connecting after discovery's startup window too.
-// The wait is bounded, paid by the first turn only, and ends at once on abort.
+// Contract: UI/RPC sessions (`hasUI`) defer MCP discovery off startup. A prompt that arrives while MCP servers are
+// still connecting must not send its first request without their routes: every later request (and, on resume, the
+// previous process) carries them, so a first request without them changes the system prompt bytes and misses the
+// provider prompt cache. That covers servers still connecting after discovery's startup window too. The wait is
+// bounded, paid by the first turn only, and ends at once on abort.
 //
-// When the turn stops waiting is observed at `before_agent_start`, which the turn emits
-// right after the wait; the provider request follows a fake-time cooperative yield in the
-// agent loop that would blur the deadline. Request contents are asserted at the provider.
+// When the turn stops waiting is observed at `before_agent_start`, emitted right after the wait; the provider request
+// follows a fake-time cooperative yield that would blur the deadline. Request contents are asserted at the provider.
 
 const MCP_TOOL_NAME = "mcp__probe_lookup";
 /** Margin around the deadline: Bun's fake clock fires a timer 1 ms before it is due. */
 const DEADLINE_SLACK_MS = 5;
-/**
- * Fake-time ceiling for driving a started turn to its request: the agent loop's cooperative
- * yield sleeps 20 ms, and a fake timer still pending when real timers return never fires.
- */
+/** Fake-time ceiling for driving a started turn to its request: the loop's cooperative yield sleeps 20 ms. */
 const SEND_MS = 1_000;
 /**
- * Real event-loop turns a released turn gets to finish its I/O while fake time stands still:
- * ~10 s of spinning on an idle machine. Fake timers freeze every clock Bun exposes, so only a
- * turn count can bound the wait; 100k turns (~50 ms) ran out under CI load before one read.
+ * Real event-loop turns a released turn gets to finish its I/O while fake time stands still (~10 s idle). Fake timers
+ * freeze every clock Bun exposes, so only a turn count can bound the wait; 100k turns ran out under CI load.
  */
 const RELEASED_TURNS = 20_000_000;
 type MCPTools = MCPLoadResult["tools"];
@@ -63,39 +53,31 @@ async function stepUntil(done: () => boolean, ms: number): Promise<void> {
 	await yieldUntil(done, 20);
 }
 
-/**
- * Runs the turn's real setup until it parks on its first fake timer, which is the bounded MCP
- * wait (the abort test proves it: aborting there releases the turn), or until it starts.
- */
+/** Runs the turn's real setup until it parks on its first fake timer (the bounded MCP wait) or starts. */
 function parkOnFirstTimer(started: () => boolean): Promise<void> {
 	return yieldUntil(() => vi.getTimerCount() > 0 || started());
 }
 
-function probeTools(): MCPTools {
-	const tool: MCPTools[number] = {
+const probeTools = (): MCPTools => [
+	{
 		name: MCP_TOOL_NAME,
 		label: "probe/lookup",
 		description: "Look a value up.",
 		parameters: type({ q: "string" }),
 		mcpServerName: "probe",
 		mcpToolName: "lookup",
-		async execute() {
-			return { content: [{ type: "text", text: "found" }] };
-		},
-	};
-	return [tool];
-}
+		execute: async () => ({ content: [{ type: "text", text: "found" }] }),
+	},
+];
 
-/**
- * Stands in for the manager's server connections: `discoverAndConnect` settles when the test
- * closes the startup window, and `getTools` serves whatever servers have connected so far.
- */
+/** Fake server connections: discovery settles when the test closes its window; `getTools` serves what connected. */
 function fakeServers() {
 	let connected: MCPTools = [];
 	const discovery = Promise.withResolvers<MCPLoadResult>();
-	vi.spyOn(MCPManager.prototype, "discoverAndConnect").mockImplementation(() => discovery.promise);
+	const connect = vi.spyOn(MCPManager.prototype, "discoverAndConnect").mockImplementation(() => discovery.promise);
 	vi.spyOn(MCPManager.prototype, "getTools").mockImplementation(() => connected);
 	return {
+		connect,
 		/** Closes discovery's startup window with `tools` connected. */
 		closeStartupWindow(tools: MCPTools): void {
 			connected = tools;
@@ -113,59 +95,46 @@ function fakeServers() {
 	};
 }
 
-async function createDeferredSession() {
+async function createDeferredSession(options?: { deferStartupWork?: boolean }) {
 	const servers = fakeServers();
-	const root = TempDir.createSync("@pi-mcp-first-turn-");
-	cleanups.push(() => root.removeSync());
-	const auth = createInMemoryAuthStorage();
-	auth.keys.setRuntime("mock", "test-key");
-	cleanups.push(() => auth.close());
+	const kit = new LeanSessionKit("pi-mcp-first-turn-", { keys: ["mock"] });
+	cleanups.push(() => kit[Symbol.asyncDispose]());
 	const mock = createMockModel({ handler: { content: ["done"] } });
 	let turnsStarted = 0;
-	const { session } = await createAgentSession({
-		cwd: root.path(),
-		agentDir: root.path(),
-		modelRegistry: new ModelRegistry(auth),
+	const { session, startDeferredInteractiveWork } = await kit.create({
+		deferInteractiveStartupWork: options?.deferStartupWork,
 		model: mock,
-		sessionManager: SessionManager.inMemory(root.path()),
-		settings: Settings.isolated({
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"todo.enabled": false,
-		}),
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
-		enableLsp: false,
-		skipPythonPreflight: true,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
 		enableMCP: true,
 		hasUI: true,
-		extensions: [
-			pi => {
-				pi.on("before_agent_start", () => {
-					turnsStarted++;
-				});
-			},
-		],
+		extensions: [pi => void pi.on("before_agent_start", () => void turnsStarted++)],
 	});
-	cleanups.push(() => session.dispose());
 	const systemPrompts: string[] = [];
-	session.agent.streamFn = (model, context, options) => {
+	session.agent.streamFn = (model, context, streamOptions) => {
 		systemPrompts.push((context.systemPrompt ?? []).join("\n"));
-		return mock.stream(model, context, options);
+		return mock.stream(model, context, streamOptions);
 	};
-	return { session, servers, systemPrompts, turnsStarted: () => turnsStarted };
+	return { session, servers, startDeferredInteractiveWork, systemPrompts, turnsStarted: () => turnsStarted };
+}
+
+/** Drives a started turn to its `count`-th provider request under fake time, then lets it finish for real. */
+async function finishTurn(prompted: Promise<unknown>, systemPrompts: string[], count = 1) {
+	await stepUntil(() => systemPrompts.length >= count, SEND_MS);
+	vi.useRealTimers();
+	await prompted;
 }
 
 describe("createAgentSession deferred MCP discovery and the first turn", () => {
-	it("holds the first turn until in-flight discovery lands so its request carries the MCP routes", async () => {
-		const { session, servers, systemPrompts, turnsStarted } = await createDeferredSession();
+	it("an early first turn starts MCP discovery without waiting for interactive warmup", async () => {
+		const { session, servers, startDeferredInteractiveWork, systemPrompts, turnsStarted } =
+			await createDeferredSession({ deferStartupWork: true });
 		const started = () => turnsStarted() > 0;
+		expect(servers.connect).not.toHaveBeenCalled();
 		vi.useFakeTimers();
 		const prompted = session.prompt("hello");
 		await parkOnFirstTimer(started);
+		expect(servers.connect).toHaveBeenCalledTimes(1);
+		startDeferredInteractiveWork?.();
 		// Without the wait the turn starts within this window, still lacking MCP.
 		await stepUntil(started, MCP_DISCOVERY_TURN_WAIT_MS - DEADLINE_SLACK_MS);
 		expect(turnsStarted()).toBe(0);
@@ -173,6 +142,7 @@ describe("createAgentSession deferred MCP discovery and the first turn", () => {
 		vi.useRealTimers();
 		await prompted;
 		expect(systemPrompts[0]).toContain(MCP_TOOL_NAME);
+		expect(servers.connect).toHaveBeenCalledTimes(1);
 	});
 
 	it("holds the first turn for servers still connecting after discovery's startup window", async () => {
@@ -192,9 +162,7 @@ describe("createAgentSession deferred MCP discovery and the first turn", () => {
 		// Fake time stands still, so only the barrier release can start the turn.
 		await yieldUntil(started);
 		expect(turnsStarted()).toBe(1);
-		await stepUntil(() => systemPrompts.length > 0, SEND_MS);
-		vi.useRealTimers();
-		await prompted;
+		await finishTurn(prompted, systemPrompts);
 		expect(systemPrompts[0]).toContain(MCP_TOOL_NAME);
 	});
 
@@ -225,9 +193,7 @@ describe("createAgentSession deferred MCP discovery and the first turn", () => {
 		vi.advanceTimersByTime(2 * DEADLINE_SLACK_MS);
 		await yieldUntil(started);
 		expect(turnsStarted()).toBe(1);
-		await stepUntil(() => systemPrompts.length > 0, SEND_MS);
-		vi.useRealTimers();
-		await first;
+		await finishTurn(first, systemPrompts);
 		expect(systemPrompts).toHaveLength(1);
 		expect(systemPrompts[0]).not.toContain(MCP_TOOL_NAME);
 
@@ -237,19 +203,18 @@ describe("createAgentSession deferred MCP discovery and the first turn", () => {
 		// No fake time passes, so the turn starts only if it does not wait again.
 		await yieldUntil(() => turnsStarted() > 1);
 		expect(turnsStarted()).toBe(2);
-		await stepUntil(() => systemPrompts.length > 1, SEND_MS);
-		vi.useRealTimers();
-		await second;
+		await finishTurn(second, systemPrompts, 2);
 	});
 
 	it("ends the wait at once when the turn is aborted", async () => {
 		const { session, systemPrompts, turnsStarted } = await createDeferredSession();
+		const started = () => turnsStarted() > 0;
 		vi.useFakeTimers();
 		let settled = false;
 		const prompted = session.prompt("hello").finally(() => {
 			settled = true;
 		});
-		await parkOnFirstTimer(() => turnsStarted() > 0);
+		await parkOnFirstTimer(started);
 		const aborted = session.abort();
 		// Fake time stands still, so only the abort can release the turn.
 		await yieldUntil(() => settled);

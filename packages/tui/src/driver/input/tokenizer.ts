@@ -10,7 +10,8 @@
  * held much longer and never leak as typed text.
  *
  * Also handled here because they need the raw read boundaries:
- * - bracketed paste, delivered whole, with TSP messages routed out of it, a
+ * - bracketed paste, delivered whole, with TSP messages routed out of it,
+ *   win32-input-mode records turned back into the characters they type, a
  *   byte cap and an inactivity watchdog for a lost end marker;
  * - unbracketed multi-line bursts (two line breaks with text after them,
  *   gathered for `burstTimeout` from the first break) coalesced into one
@@ -24,6 +25,7 @@
  */
 import { type Clock, systemClock } from "./clock";
 import { TSP_OPENERS } from "./tsp";
+import { isWin32RecordHead, readWin32PasteRecord } from "./win32";
 
 export interface TokenSink {
 	/** One complete sequence: a single character, an escape sequence, or an unterminated head flushed on timeout. */
@@ -183,7 +185,7 @@ interface PasteState {
 export class InputTokenizer {
 	/** The kitty keyboard protocol is active: a bare ESC is always the head of a sequence. */
 	kitty = false;
-	/** The raw stream can carry win32-input-mode CSI key records. */
+	/** The raw stream can carry win32-input-mode CSI key records; those in a paste body are decoded here. */
 	win32 = false;
 	/** Whether the event loop was stalled (a multi-line burst is then batched typing, not a paste). */
 	isStalled: (() => boolean) | undefined;
@@ -214,6 +216,9 @@ export class InputTokenizer {
 	#discard: "body" | "esc" | null = null;
 	#paste: PasteState | null = null;
 	#cancelPasteWatchdog: (() => void) | null = null;
+	/** Past the paste byte cap: the body is dropped until its end marker. */
+	#pasteDrop = false;
+	#dropTail = "";
 	#burst = "";
 	#cancelBurst: (() => void) | null = null;
 	/** Reads waiting behind an Enter delivered this turn (see {@link #pause}); null while nothing waits. */
@@ -247,7 +252,7 @@ export class InputTokenizer {
 	}
 
 	get inPaste(): boolean {
-		return this.#paste !== null;
+		return this.#paste !== null || this.#pasteDrop;
 	}
 
 	process(chunk: string | Uint8Array): void {
@@ -259,6 +264,10 @@ export class InputTokenizer {
 		}
 		if (this.#paste) {
 			this.#feedPaste(data);
+			return;
+		}
+		if (this.#pasteDrop) {
+			this.#feedPasteDrop(data);
 			return;
 		}
 		if (this.#discard) {
@@ -329,6 +338,8 @@ export class InputTokenizer {
 		this.#dormant = null;
 		this.#discard = null;
 		this.#paste = null;
+		this.#pasteDrop = false;
+		this.#dropTail = "";
 		this.#burst = "";
 		this.#dedup = null;
 		this.#inBandTail = 0;
@@ -390,7 +401,9 @@ export class InputTokenizer {
 			const code = buf.charCodeAt(k);
 			if (code >= 0x40 && code <= 0x7e) return { kind: "complete", end: k + 1 };
 			if (code === 0x24) {
-				// `$` is DECRPM's intermediate (`$y`) or rxvt's Shift suffix (`CSI 2 $`).
+				// `$` is DECRPM's intermediate (`CSI ? Ps ; Pm $ y`) or rxvt's Shift suffix (`CSI 2 $`);
+				// only DECRPM carries two parameters, so a bare `$` ends the key without waiting.
+				if (!buf.slice(i + 2, k).includes(";")) return { kind: "complete", end: k + 1 };
 				if (k + 1 >= n) return PARTIAL;
 				const following = buf.charCodeAt(k + 1);
 				return { kind: "complete", end: following >= 0x40 && following <= 0x7e ? k + 2 : k + 1 };
@@ -755,7 +768,76 @@ export class InputTokenizer {
 		this.#cancelPasteWatchdog = this.#clock.schedule(this.#pasteTimeout, () => {
 			this.#cancelPasteWatchdog = null;
 			this.#endPaste("");
+			// A lost end marker must not swallow the keys typed after it; an open terminal message stays on the report path.
+			const held = TSP_OPENERS.some(prefix => this.#dropTail.startsWith(prefix)) ? this.#dropTail : "";
+			this.#pasteDrop = false;
+			this.#dropTail = "";
+			if (held) this.#append(held);
 		});
+	}
+
+	/** Drops a capped paste's body up to its end marker, then delivers the input after the marker as usual. */
+	#feedPasteDrop(data: string): void {
+		const text = this.#dropTail + data;
+		this.#dropTail = "";
+		let body = false;
+		let i = 0;
+		while (i < text.length) {
+			const k = text.indexOf(ESC, i);
+			if (k < 0) {
+				body = true;
+				break;
+			}
+			if (k > i) body = true;
+			if (text.startsWith(PASTE_END, k)) {
+				this.#endDrop(text.slice(k + PASTE_END.length));
+				return;
+			}
+			const opener = TSP_OPENERS.find(prefix => text.startsWith(prefix, k));
+			if (opener) {
+				// A terminal message keeps flowing during a drop; an end marker inside it still ends the paste.
+				const stringEnd = this.#stringEnd(text, k + opener.length);
+				const marker = text.indexOf(PASTE_END, k);
+				if (marker >= 0 && (stringEnd < 0 || marker < stringEnd)) {
+					this.#endDrop(text.slice(marker + PASTE_END.length));
+					return;
+				}
+				if (stringEnd < 0) {
+					// Bounded like the normal path: a head past maxString is torn protocol data, so it is dropped, not held.
+					// Only a partial end marker at its tail can still end the drop, so that tail is kept.
+					if (text.length - k > this.#maxString) {
+						const tail = text.slice(text.lastIndexOf(ESC));
+						this.#dropTail = PASTE_END.startsWith(tail) ? tail : "";
+						body = true;
+						break;
+					}
+					this.#dropTail = text.slice(k);
+					break;
+				}
+				this.#emitSequence(text.slice(k, stringEnd));
+				i = stringEnd;
+				continue;
+			}
+			// Hold a partial end marker or terminal-message opener until the next read decides it.
+			const tail = text.slice(k);
+			if (PASTE_END.startsWith(tail) || TSP_OPENERS.some(prefix => prefix.startsWith(tail))) {
+				this.#dropTail = tail;
+				break;
+			}
+			body = true;
+			i = k + 1;
+		}
+		// Only discarded body bytes extend the lost-marker watchdog; terminal messages do not.
+		if (body) this.#armPasteWatchdog();
+	}
+
+	/** Ends a capped paste's drop at its end marker and delivers the input after the marker. */
+	#endDrop(rest: string): void {
+		this.#pasteDrop = false;
+		this.#dropTail = "";
+		this.#cancelPasteWatchdog?.();
+		this.#cancelPasteWatchdog = null;
+		if (rest) this.#append(rest);
 	}
 
 	#feedPaste(data: string): void {
@@ -789,6 +871,12 @@ export class InputTokenizer {
 			if (opener) {
 				// Terminal messages keep flowing while a paste is open; route them out of its content.
 				const end = this.#stringEnd(text, k + opener.length);
+				// An end marker inside a terminal message still ends the paste, as it does in a drop.
+				const marker = text.indexOf(PASTE_END, k);
+				if (marker >= 0 && (end < 0 || marker < end)) {
+					this.#endPaste(text.slice(marker + PASTE_END.length));
+					return;
+				}
 				if (end < 0) {
 					paste.pending = text.slice(k);
 					break;
@@ -797,8 +885,21 @@ export class InputTokenizer {
 				i = end;
 				continue;
 			}
+			const record = this.win32 ? readWin32PasteRecord(text, k) : null;
+			if (record) {
+				if (record.text) {
+					// A repeat count never carries the paste far past its byte cap.
+					const room = (this.#pasteByteLimit - paste.bytes) / Buffer.byteLength(record.text, "utf8");
+					add(record.text.repeat(Math.min(record.repeat, Math.max(1, Math.ceil(room)))));
+				}
+				i = record.end;
+				continue;
+			}
 			const tail = text.slice(k);
-			if ([PASTE_END, PASTE_START, ...TSP_OPENERS].some(prefix => prefix.startsWith(tail))) {
+			if (
+				[PASTE_END, PASTE_START, ...TSP_OPENERS].some(prefix => prefix.startsWith(tail)) ||
+				(this.win32 && isWin32RecordHead(tail))
+			) {
 				paste.pending = tail;
 				break;
 			}
@@ -806,7 +907,19 @@ export class InputTokenizer {
 			i = k + 1;
 		}
 		if (paste.bytes > this.#pasteByteLimit) {
-			this.#endPaste("");
+			// What the paste held open at the cap (a partial end marker or TSP head) is searched by the drop.
+			const open = paste.pending;
+			paste.pending = "";
+			this.#pasteDrop = true;
+			try {
+				// The paste sink may call clear(), which ends the drop; then nothing more of this read is delivered.
+				this.#endPaste("");
+			} finally {
+				// endPaste cancels the watchdog before the sink runs, so a throwing sink must not leave the drop without one.
+				if (this.#pasteDrop) this.#armPasteWatchdog();
+			}
+			if (!this.#pasteDrop) return;
+			this.#feedPasteDrop(open);
 			return;
 		}
 		if (grew) this.#armPasteWatchdog();

@@ -1,21 +1,8 @@
-/**
- * Regression for #4232: `runSshSync` / `runSshCaptureSync` sit on the
- * `ensureHostInfo` → `probeHostInfo` / `ensureConnection` path that runs before
- * `SshTool.execute` applies the user's command timeout. Previously they invoked
- * `ssh` through `$`ssh ${args}`.quiet().nothrow()` with no timeout and no
- * abort signal, so an unreachable host or wedged control-master hung forever.
- *
- * The contract now is: each helper is bounded by `timeoutMs`, aborts a stalled
- * child, and returns a failure result (`exitCode !== 0`, non-empty
- * `stderr`) instead of throwing or blocking.
- */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { _sshHelpersForTests } from "../../src/ssh/connection-manager";
-
-const { runSshSync, runSshCaptureSync } = _sshHelpersForTests;
 
 let binDir: string;
 let originalPath: string | undefined;
@@ -37,25 +24,15 @@ afterAll(async () => {
 });
 
 describe("SSH pre-command helpers bound their own runtime (#4232)", () => {
-	it("runSshSync returns a failure result within the timeout on a wedged host", async () => {
-		const timeoutMs = 200;
-		const started = Date.now();
-		const result = await runSshSync(["-o", "BatchMode=yes", "unreachable", "true"], timeoutMs);
-		const elapsed = Date.now() - started;
-
-		expect(elapsed).toBeLessThan(5_000);
-		// timeout → aborted child, so exit code is null (aborted) or non-zero.
-		expect(result.exitCode).not.toBe(0);
-	}, 10_000);
-
-	it("runSshCaptureSync returns a failure result within the timeout on a wedged host", async () => {
-		const timeoutMs = 200;
-		const started = Date.now();
-		const result = await runSshCaptureSync(["-o", "BatchMode=yes", "unreachable", "true"], timeoutMs);
-		const elapsed = Date.now() - started;
-
-		expect(elapsed).toBeLessThan(5_000);
-		expect(result.exitCode).not.toBe(0);
-		expect(result.stdout).toBe("");
-	}, 10_000);
+	it.each(["runSshSync", "runSshCaptureSync"] as const)(
+		"%s returns a failure within the timeout",
+		async name => {
+			const started = Date.now();
+			const result = await _sshHelpersForTests[name](["-o", "BatchMode=yes", "unreachable", "true"], 200);
+			expect(Date.now() - started).toBeLessThan(5_000);
+			expect(result.exitCode).not.toBe(0);
+			if ("stdout" in result) expect(result.stdout).toBe("");
+		},
+		10_000,
+	);
 });

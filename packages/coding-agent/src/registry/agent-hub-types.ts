@@ -1,5 +1,6 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { AiuTotals } from "../session/aiu-billing";
 
 /** Identity of the ambient main session in the agent roster. */
 export const MAIN_AGENT_ID = "Main";
@@ -23,11 +24,11 @@ export interface AgentMetricsSummary {
 export interface AgentHubSession {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly model: Model | undefined;
-	readonly servingModel?: { selector: string; isFallback: boolean };
+	readonly servingModel?: { selector: string; isFallback: boolean; picked?: { selector: string } };
 	readonly agent?: { state: { messages: AgentMessage[] } };
 	/** Existing session ledger includes off-transcript model usage and nested-task attribution. */
 	readonly sessionManager?: {
-		getUsageStatistics(): { cost: number; subagentCost: number };
+		getUsageStatistics(): { cost: number; subagentCost: number; aiuNano?: number; aiuUnknownCalls?: number };
 	};
 	getSessionStats(): {
 		tokens: { input: number; output: number; cacheWrite: number };
@@ -48,6 +49,8 @@ export interface AgentRecordLike {
 	status: AgentStatus;
 	session: AgentHubSession | null;
 	sessionFile: string | null;
+	/** Driven by an extension that runs it elsewhere: no local session to focus or revive. */
+	runsElsewhere?: true;
 	createdAt: number;
 	lastActivity: number;
 	activity?: string;
@@ -59,7 +62,11 @@ export interface AgentRecordLike {
 		metrics?: AgentMetricsSummary;
 		/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
 		directCost?: number;
+		/** Cumulative own-session AI credits, counted where calls are recorded (assistant messages, model_usage). */
+		directAiu?: AiuTotals;
 		readOnly?: boolean;
+		/** Id of the main session whose subagent tree this agent belongs to; scopes the roster to that session. */
+		rootSessionId?: string;
 		outputPath?: string;
 		patchPath?: string;
 		branchName?: string;
@@ -70,7 +77,7 @@ export interface AgentRecordLike {
 
 /** Registry operations needed to display a live roster. */
 export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordLike> {
-	list(): TRecord[];
+	list(): readonly TRecord[];
 	get(id: string): TRecord | undefined;
 	onChange(listener: () => void): () => void;
 }

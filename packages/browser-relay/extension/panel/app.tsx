@@ -11,6 +11,7 @@ import type {
 	GifFrame,
 	PanelCollabHost,
 	PanelEvent,
+	PanelPastSession,
 	RelayStatus,
 	RpcSessionInfo,
 	Shortcut,
@@ -19,7 +20,7 @@ import type {
 	TeachStep,
 } from "../messages";
 import { Composer, type ComposerCommand, type ComposerHandle, type Outgoing, type Strip } from "./composer";
-import { type Attached, Header, hostTitle } from "./header";
+import { type Attached, Header, hostTitle, type PastSessions } from "./header";
 import { imageSize } from "./images";
 import { useModelList } from "./model-picker";
 import type { PanelSession, PanelSnapshot } from "./session";
@@ -36,7 +37,15 @@ import {
 	useStored,
 	useSuggestions,
 } from "./storage";
-import { composePrompt, drivableTab, hostOf, tabContextBlock, tabViewport } from "./tab-context";
+import {
+	composePrompt,
+	drivableTab,
+	hostOf,
+	pastTitle,
+	tabContextBlock,
+	tabViewport,
+	titleFrom,
+} from "./tab-context";
 import { buildCommitted, buildTimeline, lastUserPrompt, liveVerb, transcriptMarkdown } from "./timeline";
 import { ActiveTabContext, latestRunShots, Transcript } from "./transcript";
 import { Favicon, type MenuEntry, useEscapeFallback } from "./ui";
@@ -50,7 +59,6 @@ const RECENT_DIRS_KEY = "omp.recentDirs";
 const CONVERSATIONS_KEY = "omp.panel.conversations";
 const TOAST_MS = 3000;
 const ERROR_TOAST_MS = 6000;
-const COMPACTION_NOTICE = /^(?:compacting context|context compacted|compaction (?:aborted|failed))/i;
 
 /** The tabs a conversation works in and the tab group that holds them. */
 interface Conversation {
@@ -88,12 +96,6 @@ function normalizeDirs(raw: unknown): string[] {
 function basename(path: string): string {
 	const trimmed = path.replace(/\/+$/, "");
 	return trimmed.slice(trimmed.lastIndexOf("/") + 1) || path;
-}
-
-/** A session title from the first prompt: its first few words. */
-function titleFrom(prompt: string): string {
-	const words = prompt.replace(/\s+/g, " ").trim().split(" ").slice(0, 6).join(" ");
-	return words.length > 40 ? `${words.slice(0, 39)}…` : words || "New chat";
 }
 
 /** The most recently started omp the panel may control. */
@@ -209,18 +211,23 @@ function EmptyState(props: {
 	);
 }
 
-function SecondaryTab(props: { session: RpcSessionInfo; onOpen(): void }): ReactNode {
+function SecondaryTab(props: { session: RpcSessionInfo; onOpen(): void; onNewHere(): void }): ReactNode {
 	return (
 		<div className="pn-secondary">
 			<div className="pn-secondary-card">
 				<div className="pn-empty-tile">
 					<OmpMark size={22} />
 				</div>
-				<div className="pn-secondary-title">omp is working in another tab</div>
+				<div className="pn-secondary-title">This tab is in another chat</div>
 				<div className="pn-secondary-name">{props.session.title}</div>
-				<button type="button" className="sh-btn sh-btn-primary pn-btn pn-btn--open" onClick={props.onOpen}>
-					Open chat
-				</button>
+				<div className="pn-secondary-actions">
+					<button type="button" className="sh-btn pn-btn pn-btn--open" onClick={props.onNewHere}>
+						New chat here
+					</button>
+					<button type="button" className="sh-btn sh-btn-primary pn-btn pn-btn--open" onClick={props.onOpen}>
+						Open chat
+					</button>
+				</div>
 			</div>
 		</div>
 	);
@@ -251,6 +258,9 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const [lastPrompt, setLastPrompt] = useState<string | null>(null);
 	const [drop, setDrop] = useState<"idle" | "ok" | "bad">("idle");
 	const [conversations, setConversations] = useState<Record<string, Conversation>>({});
+	/** A tab the user asked for a new chat in: no other conversation's claim on it redirects the blank panel. */
+	const [freshTab, setFreshTab] = useState<number | null>(null);
+	const [pastSessions, setPastSessions] = useState<PastSessions | null>(null);
 
 	const composerRef = useRef<ComposerHandle | null>(null);
 	const toastSeq = useRef(0);
@@ -326,6 +336,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			sessionRef.current = next;
 			setSession(next);
 			setAttached(as);
+			setFreshTab(null);
 			setCompacting(false);
 			setLastPrompt(null);
 			setStrip(null);
@@ -361,23 +372,46 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		[worker, show, updateConversation],
 	);
 
+	/** Starts a panel session that takes `tabIds` over; with `resume`, it continues that session file. */
 	const startRpc = useCallback(
-		async (cwd: string, sessionTitle: string, tabIds: number[]): Promise<PanelSession> => {
-			const info = await worker.request("rpcOpen", { cwd, title: sessionTitle, tabIds });
+		async (cwd: string, sessionTitle: string, tabIds: number[], resume?: string): Promise<PanelSession> => {
+			const info = await worker.request("rpcOpen", { cwd, title: sessionTitle, tabIds, resume });
 			recentDirs.set(list => [cwd, ...list.filter(dir => dir !== cwd)].slice(0, 8));
 			return openRpc(info);
 		},
 		[worker, openRpc, recentDirs.set],
 	);
 
+	/** A blank panel chat on the active tab, even one another conversation has: the first prompt takes the tab over. */
+	const freshChat = useCallback((): void => {
+		show(null, null);
+		setFreshTab(activeTab?.tabId ?? null);
+	}, [show, activeTab]);
+
 	const newChat = useCallback((): void => {
 		// Already on the newest omp: a new chat is then a blank panel chat, never a hop to some other terminal.
 		const host = settings.value.newChat === "attach" ? newestHost(hosts) : undefined;
 		if (host !== undefined && !(attached?.kind === "collab" && attached.instanceId === host.instanceId))
 			void attachHost(host);
-		else show(null, null);
+		else freshChat();
 		composerRef.current?.focus();
-	}, [attached, settings.value.newChat, hosts, attachHost, show]);
+	}, [attached, settings.value.newChat, hosts, attachHost, freshChat]);
+
+	/** Continue a past panel chat: its running session when there is one, else a new one on its file, here. */
+	const resumePast = useCallback(
+		(past: PanelPastSession): void => {
+			const running = rpcSessionsRef.current.find(info => info.exited === undefined && info.sessionId === past.id);
+			if (running !== undefined) {
+				openRpc(running);
+				return;
+			}
+			const title = pastTitle(past);
+			startRpc(past.cwd, title, activeTab === null ? [] : [activeTab.tabId], past.path).catch(error =>
+				setStrip({ tone: "error", message: `Couldn’t continue “${title}”: ${errorMessage(error)}` }),
+			);
+		},
+		[openRpc, startRpc, activeTab],
+	);
 
 	const refreshHosts = useCallback((): Promise<PanelCollabHost[]> => {
 		return worker.request("collabHosts", {}).then(
@@ -503,6 +537,26 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		const timer = window.setInterval(() => void refreshHosts(), 4000);
 		return () => window.clearInterval(timer);
 	}, [switcherOpen, refreshHosts]);
+	// Past chats live in the session folders of the directories panel chats start in.
+	const pastCwds = useMemo(
+		() => [...new Set([settings.value.defaultCwd, ...recentDirs.value])],
+		[settings.value.defaultCwd, recentDirs.value],
+	);
+	useEffect(() => {
+		if (!switcherOpen) return;
+		let alive = true;
+		worker.request("pastSessions", { cwds: pastCwds }).then(
+			sessions => {
+				if (alive) setPastSessions({ ok: true, sessions });
+			},
+			error => {
+				if (alive) setPastSessions({ ok: false, error: errorMessage(error) });
+			},
+		);
+		return () => {
+			alive = false;
+		};
+	}, [switcherOpen, worker, pastCwds]);
 
 	// ---- page overlay activity ----
 	const verb = working ? liveVerb(view) : "";
@@ -526,6 +580,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	}, [worker, session, conversation, working, waiting, verb, readOnly, title]);
 
 	// ---- sending ----
+	const openingChat = useRef<Promise<PanelSession> | null>(null);
+	const openChatForInput = useCallback(
+		(title: string, tabIds: number[]): Promise<PanelSession> =>
+			(openingChat.current ??= startRpc(settings.value.defaultCwd, title, tabIds).finally(() => {
+				openingChat.current = null;
+			})),
+		[startRpc, settings.value.defaultCwd],
+	);
+
 	const send = useCallback(
 		async (outgoing: Outgoing): Promise<void> => {
 			setLastPrompt(outgoing.display);
@@ -552,9 +615,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 						tab === null ? [] : [tabViewport(tab).then(viewport => tabContextBlock(tab, viewport))],
 					),
 				);
-				const target =
-					sessionRef.current ??
-					(await startRpc(settings.value.defaultCwd, titleFrom(outgoing.display), promptTabIds));
+				const target = sessionRef.current ?? (await openChatForInput(titleFrom(outgoing.display), promptTabIds));
 				target.prompt(composePrompt(blocks, outgoing.text), outgoing.images, { followUp: outgoing.followUp });
 
 				if (outgoing.shortcutIds.length > 0)
@@ -579,7 +640,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				setStrip({ tone: "error", message: `Couldn’t send: ${errorMessage(error)}` });
 			}
 		},
-		[worker, startRpc, settings.value.defaultCwd, shortcuts.set, updateConversation, notify],
+		[worker, openChatForInput, shortcuts.set, updateConversation, notify],
 	);
 
 	const resume = useCallback((): void => {
@@ -680,6 +741,23 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		[editShortcut],
 	);
 
+	const changeSpeed = useCallback(
+		async (text: string, tabs: readonly TabContext[]): Promise<void> => {
+			try {
+				const target = sessionRef.current ?? (await openChatForInput("New chat", tabs.map(tab => tab.tabId)));
+				if (target.kind !== "rpc") {
+					notify("warning", "Change speed in the terminal hosting this session.");
+					return;
+				}
+				// Tab context would turn the RPC builtin into a message for the model.
+				target.prompt(text, []);
+			} catch (error) {
+				setStrip({ tone: "error", message: `Couldn’t change speed: ${errorMessage(error)}` });
+			}
+		},
+		[openChatForInput, notify],
+	);
+
 	const onCommand = useCallback(
 		(command: ComposerCommand): void => {
 			switch (command.kind) {
@@ -688,6 +766,9 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					break;
 				case "compact":
 					compact();
+					break;
+				case "speed":
+					void changeSpeed(command.text, command.tabs);
 					break;
 				case "export-markdown":
 					copyMarkdown();
@@ -712,7 +793,19 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				}
 			}
 		},
-		[newChat, compact, copyMarkdown, exportGif, editShortcut, openShortcut, activeTab, conversation, worker, notify],
+		[
+			newChat,
+			compact,
+			changeSpeed,
+			copyMarkdown,
+			exportGif,
+			editShortcut,
+			openShortcut,
+			activeTab,
+			conversation,
+			worker,
+			notify,
+		],
 	);
 
 	const generateShortcut = useCallback(
@@ -837,16 +930,16 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 
 	const allToasts = useMemo(
 		() =>
-			[...view.notices.filter(notice => !COMPACTION_NOTICE.test(notice.message)), ...toasts]
+			[...view.notices.filter(notice => notice.compaction === undefined || notice.level !== "info"), ...toasts]
 				.filter(notice => !dismissedToasts.has(notice.id))
 				.sort((a, b) => a.at - b.at),
 		[view.notices, toasts, dismissedToasts],
 	);
 
-	// A fresh chat on a tab another conversation already works in points there instead.
+	// A fresh chat on a tab another conversation already works in points there instead, unless the user asked for one.
 	const pristine = session === null || (view.entries.length === 0 && !working && view.stream === null);
 	const owner =
-		pristine && activeTab !== null
+		pristine && activeTab !== null && activeTab.tabId !== freshTab
 			? rpcSessions.find(
 					info =>
 						info.exited === undefined &&
@@ -939,12 +1032,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					);
 				}}
 				onNewChat={newChat}
+				pastSessions={pastSessions}
+				onResume={resumePast}
 				more={moreEntries}
 			/>
 			<main className="pn-body">
 				{owner !== undefined ? (
 					<SecondaryTab
 						session={owner}
+						onNewHere={freshChat}
 						onOpen={() => {
 							openRpc(owner);
 							const main = owner.tabIds[0];

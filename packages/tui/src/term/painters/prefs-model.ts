@@ -58,9 +58,6 @@ export interface PrefsRun {
 	readonly last: number;
 }
 
-/** Most choices drawn as a popup menu; longer choice lists open as a picker the program shows. */
-export const PREFS_MENU_MAX = 12;
-
 /** A node's `prefs` props. */
 export function prefsProps(node: UiNode): TspPrefsProps & { role?: string; term?: PrefsTerm } {
 	return node.props() as TspPrefsProps & { role?: string; term?: PrefsTerm };
@@ -157,6 +154,12 @@ export function selectedRow(
 export function runAt(runs: readonly PrefsRun[], index: number): number {
 	for (let i = runs.length - 1; i >= 0; i--) if (runs[i]!.first <= index) return i;
 	return 0;
+}
+
+/** The row `id` of any section: lets the painter and the widget resolve the row being edited. */
+export function findPrefsRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
+	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
+	return undefined;
 }
 
 /** Whether Enter/Space cycles the row's choices in place (a plain enum) instead of opening a menu. */

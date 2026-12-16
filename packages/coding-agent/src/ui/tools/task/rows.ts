@@ -13,7 +13,6 @@ import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { stripGeneratedOutputNotice, stripTrailingNotice } from "../../../tools/output-meta-format";
 import type {
 	AgentProgress,
 	FindingDetails,
@@ -41,6 +40,7 @@ import {
 	resultOutcome,
 	type ReviewVerdict,
 	reviewVerdict,
+	standingYields,
 	type RunTally,
 	taskFirstLine,
 	yieldLabels,
@@ -115,22 +115,6 @@ export function truncLine(line: Line, width: number, ellipsis = "…"): Line {
 	}
 	if (ellipsis) out.push(seg(ellipsis));
 	return out;
-}
-
-/** Spans of rows joined by newlines; agent colours dropped, equal styles merged. */
-export function linesToSpans(lines: readonly Line[]): TspSpan[] {
-	const spans: { t: string; s?: string }[] = [];
-	const push = (t: string, s: string | undefined): void => {
-		if (!t) return;
-		const last = spans.at(-1);
-		if (last && last.s === s) last.t += t;
-		else spans.push(s ? { s, t } : { t });
-	};
-	lines.forEach((line, index) => {
-		if (index > 0) push("\n", undefined);
-		for (const part of line) push(part.t, part.s);
-	});
-	return spans;
 }
 
 /** A text's lines as rows (a subprocess view's output). */
@@ -329,7 +313,7 @@ function inlineContainer(value: unknown): Seg[] | undefined {
 }
 
 /** A JSON value as `├─ key: value` rows; small containers inline, larger ones open a subtree. */
-function jsonTreeLines(value: unknown): { lines: Line[]; truncated: boolean } {
+function jsonTreeLines(cx: RowContext, value: unknown): { lines: Line[]; truncated: boolean } {
 	const lines: Line[] = [];
 	let truncated = false;
 	if (value === null || typeof value !== "object") {
@@ -345,7 +329,7 @@ function jsonTreeLines(value: unknown): { lines: Line[]; truncated: boolean } {
 			const last = index === entries.length - 1;
 			const row: Seg[] = [
 				...gutter,
-				seg(last ? "└─" : "├─", "dim"),
+				seg(cx.glyph(last ? "tree.last" : "tree.branch"), "dim"),
 				seg(" "),
 				seg(key, Array.isArray(container) ? "dim" : "muted"),
 			];
@@ -357,7 +341,8 @@ function jsonTreeLines(value: unknown): { lines: Line[]; truncated: boolean } {
 				}
 				const size = Array.isArray(entry) ? `[${entry.length}]` : `{${Object.keys(entry).length}}`;
 				lines.push([...row, seg(" "), seg(size, "dim")]);
-				if (depth < TREE_MAX_DEPTH) walk(entry, depth + 1, [...gutter, last ? seg("   ") : seg("│  ", "dim")]);
+				if (depth < TREE_MAX_DEPTH)
+					walk(entry, depth + 1, [...gutter, last ? seg("   ") : seg(`${cx.glyph("tree.vertical")}  `, "dim")]);
 				return;
 			}
 			lines.push([...row, seg(": "), seg(scalarText(entry, TREE_MAX_SCALAR), SCALAR_COLOR(entry))]);
@@ -445,11 +430,11 @@ function outputSection(
 				lines.push([...inner, seg(outputInline(parsed), "dim")]);
 				return lines;
 			}
-			const tree = jsonTreeLines(parsed);
+			const tree = jsonTreeLines(cx, parsed);
 			if (tree.lines.length > 0) {
 				if (!warning) lines.push([...cp, seg("Output", "dim")]);
-				for (const line of tree.lines) lines.push([...inner, seg("  "), ...line]);
-				if (tree.truncated) lines.push([...inner, seg("  "), seg("…", "dim")]);
+				for (const line of tree.lines) lines.push([...cp, seg("  "), ...line]);
+				if (tree.truncated) lines.push([...cp, seg("  "), seg("…", "dim")]);
 				return lines;
 			}
 		}
@@ -478,7 +463,7 @@ function reviewRows(cx: RowContext, review: ReviewVerdict, cp: Line): Line[] {
 	const lines: Line[] = [
 		[
 			...cp,
-			seg(" Patch is "),
+			seg("Patch is "),
 			seg(summary.overall_correctness, correct ? "success" : "error"),
 			seg(" "),
 			icon(cx, correct ? "success" : "error"),
@@ -542,13 +527,14 @@ function findingRows(cx: RowContext, findings: readonly FindingDetails[], cp: Li
 				lines.push([...cp, ...gutter, seg(replaceTabs(line), "dim")]);
 		}
 	}
-	if (!cx.expanded && findings.length > 3) lines.push([...cp, seg(moreItems(findings.length - 3, "finding"), "dim")]);
+	if (!cx.expanded && findings.length > 3)
+		lines.push([...cp, seg(cx.glyph("tree.last")), seg(" "), seg(moreItems(findings.length - 3, "finding"), "dim")]);
 	return lines;
 }
 
 /** `yield[label]: preview` rows of a structured agent's typed yields (the last three while collapsed). */
 function typedYieldRows(cx: RowContext, value: unknown, cp: Line): Line[] {
-	const typed = yieldRecords(value)
+	const typed = standingYields(yieldRecords(value))
 		.map(item => ({ item, labels: yieldLabels(item.type) }))
 		.filter(entry => entry.labels.length > 0);
 	const shown = cx.expanded ? typed.length : 3;
@@ -756,17 +742,9 @@ export function toolCallDetail(
 	return intent ? shortenEmbeddedPaths(toolIntentLabel(intent)) : shortenToolArgumentPaths(args ?? "", argsKey);
 }
 
-/** The agent's recent output, newest last, without runner notices. */
+/** The agent's recent output, oldest first; notice-like assistant lines are kept. */
 function recentOutputText(recent: readonly string[]): string {
-	let text = sanitizeText([...recent].reverse().join("\n")).trimEnd();
-	for (;;) {
-		const next = stripTrailingNotice(
-			stripGeneratedOutputNotice(text),
-			line => /^\[took \d+(?:\.\d+)?s\]$/u.test(line) || /^\[exit code -?\d+\]$/u.test(line),
-		);
-		if (next === text) return text;
-		text = next;
-	}
+	return sanitizeText([...recent].reverse().join("\n")).trimEnd();
 }
 
 /** A live (or finished, not yet settled) agent: its status row, stage, current tool, retry and extracted data. */
@@ -785,7 +763,7 @@ export function progressRows(
 	const frozen = live && cx.frozen;
 	const description = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: Seg[] = [];
-	if (progress.retryState && running) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
+	if (progress.retryState && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
 	else if (progress.retryFailure && (status === "failed" || status === "aborted"))
 		statusBadge = [seg(" "), seg(bracket(cx, "rate-limited"), "error")];
 	else if (status === "failed" || status === "aborted") statusBadge = [seg(" "), seg(bracket(cx, status), "error")];
@@ -824,6 +802,7 @@ export function progressRows(
 	lines.push(...routeLine(progress.resolvedModelRoute, cp, maxWidth));
 	lines.push(...taskSection(progress.assignment ?? progress.task, cp, cx.expanded));
 	const hook = seg(cx.glyph("tree.hook"));
+	// A frozen card keeps its agent's last activity; only the ticking elapsed clock stops.
 	if (running) {
 		if (progress.stage)
 			lines.push(truncLine([...cp, seg(replaceTabs(sanitizeText(progress.stage)), "muted")], maxWidth, ""));
@@ -835,7 +814,7 @@ export function progressRows(
 				progress.currentToolArgsKey,
 			);
 			if (detail) line.push(seg(": "), seg(previewLine(sanitizeText(detail), 40), "dim"));
-			if (progress.currentToolStartMs) {
+			if (progress.currentToolStartMs && !frozen) {
 				const elapsed = cx.nowMs - progress.currentToolStartMs;
 				if (elapsed > 5000) line.push(seg(cx.glyph("sep.dot")), seg(formatDuration(elapsed), "warning"));
 			}
@@ -848,7 +827,7 @@ export function progressRows(
 			lines.push(line);
 		}
 	}
-	if (progress.retryState && running) {
+	if (progress.retryState && running && !frozen) {
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";

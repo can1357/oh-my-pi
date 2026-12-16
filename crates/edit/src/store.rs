@@ -15,6 +15,10 @@ use crate::{engine::Location, scan};
 pub const DEFAULT_MAX_PATHS: usize = 256;
 /// Full-file versions retained per path.
 pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
+/// Tags remembered per path past version eviction, so an edit under one gets
+/// the stale-tag reply instead of the unknown-tag one. Evicting the path
+/// forgets them with its versions.
+const MAX_ISSUED_TAGS_PER_PATH: usize = 64;
 /// Global ceiling on retained snapshot allocations, measured in estimated
 /// bytes. Hash-map buckets, allocator rounding, and caller-held snapshots are
 /// outside this budget.
@@ -167,6 +171,9 @@ impl StoredSnapshot {
 #[derive(Clone)]
 struct PathHistory {
 	versions: Vec<StoredSnapshot>,
+	/// Tags issued for this path, oldest first; at most
+	/// [`MAX_ISSUED_TAGS_PER_PATH`], outside the byte budget.
+	issued:   Vec<u16>,
 	touched:  u64,
 }
 
@@ -180,6 +187,21 @@ impl PathHistory {
 				.map(StoredSnapshot::retained_bytes)
 				.sum::<usize>()
 	}
+
+	fn note_issued(&mut self, tags: impl IntoIterator<Item = u16>) {
+		for tag in tags {
+			self.issued.retain(|&issued| issued != tag);
+			if self.issued.len() >= MAX_ISSUED_TAGS_PER_PATH {
+				self.issued.remove(0);
+			}
+			self.issued.push(tag);
+		}
+	}
+}
+
+/// The 16 bits a four-hex tag names; `None` for an untagged header's empty tag.
+fn tag_bits(hash: &str) -> Option<u16> {
+	u16::from_str_radix(hash, 16).ok()
 }
 
 /// Provenance of an evicted version: what the session displayed of one exact
@@ -207,6 +229,9 @@ struct StoreState {
 	max_versions:    usize,
 	max_total_bytes: usize,
 	retained_bytes:  usize,
+	/// Set by [`EditStore::close`]: the owner released the store, so every
+	/// later write is dropped.
+	closed:          bool,
 }
 
 impl Default for StoreState {
@@ -222,6 +247,7 @@ impl Default for StoreState {
 			max_versions:    DEFAULT_MAX_VERSIONS_PER_PATH,
 			max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
 			retained_bytes:  0,
+			closed:          false,
 		}
 	}
 }
@@ -253,7 +279,8 @@ impl EditStore {
 		Self { inner: Arc::new(Mutex::new(self.inner.lock().clone())) }
 	}
 
-	/// Record normalized text under a canonical path and return its tag.
+	/// Record normalized text under a canonical path and return its tag. A
+	/// closed store records nothing but still returns the tag.
 	///
 	/// Content that differs from the path's current version is a change made
 	/// outside the edit tool (formatter, build step, another writer): the lines
@@ -286,6 +313,9 @@ impl EditStore {
 		// Diffed outside the lock: the version change may span a large file.
 		let carried = self.carried_from_parent(path, text, parent);
 		let mut state = self.inner.lock();
+		if state.closed {
+			return hash;
+		}
 		state.clock = state.clock.wrapping_add(1);
 		let touched = state.clock;
 		let max_versions = state.max_versions;
@@ -295,8 +325,9 @@ impl EditStore {
 		let path_bytes = entry.key().capacity();
 		let history = entry
 			.and_modify(|history| previous_bytes = history.retained_bytes(path_bytes))
-			.or_insert_with(|| PathHistory { versions: Vec::new(), touched });
+			.or_insert_with(|| PathHistory { versions: Vec::new(), issued: Vec::new(), touched });
 		history.touched = touched;
+		history.note_issued(tag_bits(&hash));
 		let stored = if let Some(index) = history
 			.versions
 			.iter()
@@ -321,10 +352,10 @@ impl EditStore {
 			None
 		};
 		if let Some(stored) = stored {
-			merge_seen(stored, restored.as_deref());
-			merge_seen(stored, seen_lines);
+			merge_seen(stored, restored);
+			merge_seen(stored, seen_lines.map(|lines| lines.iter().copied()));
 			if parent.is_some() && !carried.is_empty() {
-				merge_seen(stored, Some(&carried));
+				merge_seen(stored, Some(carried));
 			} else {
 				carry_into(stored, carried);
 			}
@@ -341,6 +372,10 @@ impl EditStore {
 	fn carried_from_parent(&self, path: &Location, text: &str, parent: Option<&str>) -> Vec<u32> {
 		let (head, parent_seen) = {
 			let state = self.inner.lock();
+			// A closed store keeps nothing: skip the diff.
+			if state.closed {
+				return Vec::new();
+			}
 			let versions = state
 				.histories
 				.get(path)
@@ -375,8 +410,12 @@ impl EditStore {
 	/// A larger file (up to [`MAX_TAGGED_FILE_BYTES`]) only gets its tag: no
 	/// text or provenance is retained, so an edit under that tag applies while
 	/// the live file still hashes to it, with no stale-tag recovery and no
-	/// seen-line check beyond the display column cap.
+	/// seen-line check beyond the display column cap. A closed store returns
+	/// `None` without reading the file.
 	pub fn record_file(&self, absolute: &Path, seen_lines: Option<&[u32]>) -> Option<String> {
+		if self.inner.lock().closed {
+			return None;
+		}
 		let size = std::fs::metadata(absolute).ok()?.len();
 		if size > MAX_TAGGED_FILE_BYTES {
 			return None;
@@ -393,12 +432,36 @@ impl EditStore {
 
 	/// Union displayed lines into the most recent version matching a tag.
 	pub fn record_seen_lines(&self, path: &Location, hash: &str, lines: &[u32]) {
+		self
+			.record_seen_lines_matching(path, lines.iter().copied(), |snapshot| snapshot.hash == hash);
+	}
+
+	/// Credit a display to the exact content it rendered, without promoting
+	/// the version or transferring its line numbers to a newer snapshot.
+	pub(crate) fn record_seen_lines_for_content(
+		&self,
+		path: &Location,
+		text: &str,
+		lines: impl IntoIterator<Item = u32>,
+	) {
+		self.record_seen_lines_matching(path, lines, |snapshot| &*snapshot.text == text);
+	}
+
+	fn record_seen_lines_matching(
+		&self,
+		path: &Location,
+		lines: impl IntoIterator<Item = u32>,
+		matches: impl Fn(&Snapshot) -> bool,
+	) {
 		let mut state = self.inner.lock();
+		if state.closed {
+			return;
+		}
 		touch(&mut state, path);
 		if let Some(version) = state
 			.histories
 			.get_mut(path)
-			.and_then(|h| h.versions.iter_mut().find(|v| v.snapshot.hash == hash))
+			.and_then(|h| h.versions.iter_mut().find(|v| matches(&v.snapshot)))
 		{
 			let previous_bytes = version.retained_bytes();
 			merge_seen(version, Some(lines));
@@ -469,6 +532,19 @@ impl EditStore {
 			.is_some_and(|history| history.versions.iter().any(|v| v.snapshot.hash == hash))
 	}
 
+	/// Whether this session issued a tag for the path, even if the version it
+	/// names has since been evicted; refreshes path recency like
+	/// [`Self::has_hash`]. Use it only to choose a rejection's wording: an
+	/// evicted version has no seen lines to check an edit against.
+	pub fn issued_hash(&self, path: &Location, hash: &str) -> bool {
+		let mut state = self.inner.lock();
+		touch(&mut state, path);
+		state
+			.histories
+			.get(path)
+			.is_some_and(|history| tag_bits(hash).is_some_and(|tag| history.issued.contains(&tag)))
+	}
+
 	/// Return the version with exactly equal text and refresh path recency.
 	pub fn by_content(&self, path: &Location, text: &str) -> Option<Snapshot> {
 		let mut state = self.inner.lock();
@@ -526,26 +602,39 @@ impl EditStore {
 			version.snapshot.path.clone_from(to);
 		}
 		let mut merged = source.versions;
-		if let Some((destination_path, destination)) = state.histories.remove_entry(to) {
+		let issued = if let Some((destination_path, destination)) = state.histories.remove_entry(to) {
 			state.retained_bytes -= destination.retained_bytes(destination_path.capacity());
 			merged.extend(destination.versions);
-		}
+			destination.issued
+		} else {
+			Vec::new()
+		};
 		let mut hashes = BTreeSet::new();
 		merged.retain(|version| hashes.insert(version.snapshot.hash.clone()));
 		merged.truncate(max_versions);
 		// `extend` can leave room for both histories; keep only the slots a path
 		// may use.
 		merged.shrink_to(max_versions);
-		let history = PathHistory { versions: merged, touched };
+		let mut history = PathHistory { versions: merged, issued, touched };
+		history.note_issued(source.issued);
 		let path = to.to_owned();
 		state.retained_bytes += history.retained_bytes(path.capacity());
 		state.histories.insert(path, history);
 		evict(&mut state);
 	}
 
-	/// Remove all snapshots, clipboard state, and no-op counters.
+	/// Remove all snapshots, clipboard state, and no-op counters. A closed
+	/// store stays closed.
 	pub fn clear(&self) {
-		*self.inner.lock() = StoreState::default();
+		let mut state = self.inner.lock();
+		*state = StoreState { closed: state.closed, ..StoreState::default() };
+	}
+
+	/// Remove everything, as [`Self::clear`] does, and drop every later write:
+	/// the owner released the store, and a call still in flight that records
+	/// afterwards would otherwise keep its snapshot until the store is dropped.
+	pub fn close(&self) {
+		*self.inner.lock() = StoreState { closed: true, ..StoreState::default() };
 	}
 
 	/// Start a clipboard batch with persisted named registers.
@@ -555,7 +644,23 @@ impl EditStore {
 
 	/// Publish named registers from a batch fork.
 	pub fn commit_clipboard(&self, fork: &Clipboard) {
-		self.inner.lock().clipboard.commit_from(fork);
+		let mut state = self.inner.lock();
+		if !state.closed {
+			state.clipboard.commit_from(fork);
+		}
+	}
+
+	/// The consecutive count and escalation state [`Self::record_noop`] would
+	/// return, without recording anything.
+	pub fn peek_noop(&self, path: &Location, payload: u64) -> (u32, bool) {
+		let count = self
+			.inner
+			.lock()
+			.noop
+			.get(path)
+			.filter(|(hash, _)| *hash == payload)
+			.map_or(1, |(_, count)| count + 1);
+		(count, count >= NOOP_HARD_LIMIT)
 	}
 
 	/// Record an identical no-op and return its consecutive count and escalation
@@ -567,7 +672,9 @@ impl EditStore {
 			.get(path)
 			.filter(|(hash, _)| *hash == payload)
 			.map_or(1, |(_, count)| count + 1);
-		state.noop.insert(path.to_owned(), (payload, count));
+		if !state.closed {
+			state.noop.insert(path.to_owned(), (payload, count));
+		}
 		(count, count >= NOOP_HARD_LIMIT)
 	}
 
@@ -583,7 +690,7 @@ impl EditStore {
 /// An empty set is authored content (a `write`): the model knows every line,
 /// so a later partial display of the same content must not narrow it to the
 /// rows that display showed.
-fn merge_seen(stored: &mut StoredSnapshot, lines: Option<&[u32]>) {
+fn merge_seen(stored: &mut StoredSnapshot, lines: Option<impl IntoIterator<Item = u32>>) {
 	let Some(lines) = lines else { return };
 	if stored
 		.snapshot
@@ -595,7 +702,7 @@ fn merge_seen(stored: &mut StoredSnapshot, lines: Option<&[u32]>) {
 	}
 	// Copies the set only while a lookup still holds the previous version.
 	let seen = Arc::make_mut(stored.snapshot.seen_lines.get_or_insert_default());
-	seen.extend(lines.iter().copied());
+	seen.extend(lines);
 	if !seen.is_empty() {
 		seen.extend(std::mem::take(&mut stored.carried));
 	}
@@ -872,6 +979,23 @@ mod tests {
 	}
 
 	#[test]
+	fn rendered_lines_count_only_for_the_version_displayed() {
+		let store = EditStore::new();
+		let path = &disk("f.txt");
+		let earlier = "one\nearlier\n";
+		store.record(path, earlier, Some(&[1]));
+		store.record(path, "one\nlater\n", Some(&[1]));
+
+		store.record_seen_lines_for_content(path, earlier, [2]);
+
+		let earlier = store.by_content(path, earlier).unwrap();
+		assert_eq!(*earlier.seen_lines.unwrap(), BTreeSet::from([1, 2]));
+		let head = store.head(path).unwrap();
+		assert_eq!(&*head.text, "one\nlater\n");
+		assert_eq!(*head.seen_lines.unwrap(), BTreeSet::from([1]));
+	}
+
+	#[test]
 	fn rereading_an_evicted_version_restores_what_earlier_reads_displayed() {
 		let store = EditStore::with_limits(1, 4, DEFAULT_MAX_TOTAL_BYTES);
 		let path = &disk("read.txt");
@@ -1020,6 +1144,39 @@ mod tests {
 		assert_eq!(store.by_hash(&disk("to"), &shared).unwrap().path, disk("to"));
 	}
 
+	/// A file is read, the store evicts that version, and `MV` moves the file.
+	/// An edit under the read's tag must still get the stale-tag reply at the
+	/// new path.
+	#[test]
+	fn relocation_keeps_tags_issued_for_evicted_versions() {
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		let first = store.record(&disk("from"), "first", None);
+		store.record(&disk("from"), "second", None);
+		assert!(store.by_hash(&disk("from"), &first).is_none());
+		store.relocate(&disk("from"), &disk("to"));
+		assert!(store.issued_hash(&disk("to"), &first));
+	}
+
+	/// Past the cap, the store forgets the oldest issued tag. A relocation onto
+	/// a path that has tags of its own drops the destination's tags before the
+	/// moved file's.
+	#[test]
+	fn issued_tags_keep_the_newest_up_to_the_cap() {
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		let (from, to) = (&disk("from"), &disk("to"));
+		let tags: Vec<String> = (0..=MAX_ISSUED_TAGS_PER_PATH)
+			.map(|n| store.record(from, &n.to_string(), None))
+			.collect();
+		assert_eq!(tags.iter().collect::<BTreeSet<_>>().len(), tags.len());
+		assert!(!store.issued_hash(from, &tags[0]));
+		assert!(store.issued_hash(from, &tags[1]));
+		let destination = store.record(to, "destination", None);
+		assert!(!tags.contains(&destination));
+		store.relocate(from, to);
+		assert!(!store.issued_hash(to, &destination));
+		assert!(store.issued_hash(to, &tags[1]));
+	}
+
 	#[test]
 	fn unicode_budget_survives_promotion_and_version_truncation() {
 		// 64-bit: a + b = 6_000 text + 125 metadata + 8 slots; c adds 1_310 B.
@@ -1141,6 +1298,41 @@ mod tests {
 		assert_eq!(store.record_noop(path, payload_hash("different")), (1, false));
 		store.reset_noop(path);
 		assert_eq!(store.record_noop(path, hash), (1, false));
+	}
+
+	#[test]
+	fn closed_store_drops_later_writes_and_still_returns_tags() {
+		let store = EditStore::new();
+		let path = &disk("a.ts");
+		store.record(path, "before close", Some(&[1]));
+		store.close();
+		assert!(store.head(path).is_none());
+
+		assert_eq!(store.record(path, "after close", Some(&[1])), file_hash("after close"));
+		assert_eq!(store.record_edit(path, "after close", "edited"), file_hash("edited"));
+		store.record_seen_lines(path, &file_hash("edited"), &[2]);
+		assert!(store.versions(path).is_empty());
+
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("a.txt");
+		std::fs::write(&file, "on disk\n").unwrap();
+		assert_eq!(EditStore::new().record_file(&file, None), Some(file_hash("on disk\n")));
+		assert_eq!(store.record_file(&file, None), None);
+
+		store.commit_clipboard(&Clipboard {
+			named: Some(HashMap::from([("a".into(), vec!["one".into()])])),
+			..Default::default()
+		});
+		assert!(store.start_clipboard_batch().named.is_none());
+
+		let payload = payload_hash("edit");
+		assert_eq!(store.record_noop(path, payload), (1, false));
+		assert_eq!(store.record_noop(path, payload), (1, false));
+
+		// Clearing does not reopen a closed store.
+		store.clear();
+		store.record(path, "after clear", None);
+		assert!(store.head(path).is_none());
 	}
 
 	#[test]

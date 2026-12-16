@@ -6,6 +6,7 @@
  * backend (`native/*`) only talk to these interfaces.
  */
 import type { KeyEvent, PasteEvent } from "../events";
+import type { EmojiSupport } from "../theme/contract";
 
 /** A mouse report (SGR), in screen cells (0-based). */
 export interface MouseEvent {
@@ -46,22 +47,58 @@ export interface TerminalCapabilities {
 	/** Background color reported by OSC 11, if trusted. */
 	readonly background: { readonly r: number; readonly g: number; readonly b: number } | null;
 	readonly dark: boolean;
-	/** Cell size in pixels, when reported. */
+	/** Cell size in pixels, when reported (the image protocol's cell: SIXEL rasters and `CSI 16 t` answers use it). */
 	readonly cell: { readonly w: number; readonly h: number } | null;
+	/**
+	 * Width/height of a text cell as the terminal displays it, when that differs
+	 * from the shape of `cell`: Windows Terminal reports SIXEL's fixed 10x20
+	 * virtual cell and stretches it into the font's real cell (read from its
+	 * settings). Null: images display at `cell`'s own shape.
+	 */
+	readonly cellAspect: number | null;
 	/** The multiplexer the program runs in, if any. */
 	readonly multiplexer: "tmux" | "zellij" | "screen" | null;
 	/** A Tern terminal answered the TSP hello: native rendering is possible. */
 	readonly tsp: boolean;
+	/** How emoji-capable glyphs advance and draw (profile, refined by the DECRQM 2027 reply or a width probe). */
+	readonly emoji: EmojiSupport;
+	/** Draws colon-form styled underlines: `CSI 4:3 m` curly plus a `CSI 58` underline color. */
+	readonly styledUnderlines: boolean;
+	/** Draws SGR 3 (`CSI 3 m`) as italic rather than standout/reverse video (`screen*` terminfo maps SGR 3 to `smso`). */
+	readonly italics: boolean;
+	/** The terminal took the bundled private-use icons over the Glyph Protocol (they render without a patched font). */
+	readonly glyphs: boolean;
+}
+
+/** Control sequences that must bracket one newly committed history row in the same write. */
+export interface HistoryRowMark {
+	readonly row: number;
+	readonly before: string;
+	readonly after: string;
+}
+
+/**
+ * Rows to append to terminal history exactly once, with a monotonic id the
+ * writer acknowledges once it owns them (`replay` replaces history after a
+ * clear, see the renderer contract in docs/tui-core-renderer.md).
+ */
+export interface HistoryBatch {
+	readonly id: number;
+	readonly rows: readonly string[];
+	readonly kind?: "append" | "replay";
+	/** Original strings at indexes where a cut image was replaced; lets the writer recognize rows a resize already pushed. */
+	readonly originalRows?: readonly (string | undefined)[];
+	/**
+	 * Marks for rows this batch writes to history. A replay may mark its copy of old rows again,
+	 * because the clear before it erased the old marks or because it appends a second copy.
+	 * A viewport repaint never carries marks.
+	 */
+	readonly marks?: readonly HistoryRowMark[];
 }
 
 /** A frame the terminal backend asks the writer to show. */
 export interface FramePlan {
-	/**
-	 * Rows to append to terminal history exactly once, with a monotonic id the
-	 * writer acknowledges after writing (`replay` replaces history after a
-	 * clear, see the renderer contract in docs/tui-core-renderer.md).
-	 */
-	readonly history?: { readonly id: number; readonly rows: readonly string[]; readonly kind?: "append" | "replay" };
+	readonly history?: HistoryBatch;
 	/** The complete mutable screen image anchored below history (no row wider than the screen). */
 	readonly viewport: readonly string[];
 	/** Hardware cursor inside the viewport, or null to hide it. */
@@ -78,6 +115,9 @@ export interface FrameImageSettler {
 	 */
 	settle(): boolean;
 }
+
+/** A rebuilt normal screen may retain the dock position; an ordinary display reset starts fresh. */
+export type ReplayListener = (cause?: "resize-rebuild") => void;
 
 /** The terminal a backend renders to. */
 export interface TerminalDriver {
@@ -103,7 +143,7 @@ export interface TerminalDriver {
 	 * replaying policy): the next frame must carry a `replay` history batch
 	 * with the whole ledger at the current width, under a fresh id.
 	 */
-	onReplay(listener: () => void): () => void;
+	onReplay(listener: ReplayListener): () => void;
 	/** Inline images, when the driver draws them (painters reach the store through the driver's own type). */
 	readonly images?: FrameImageSettler;
 	/** Clear terminal history and the screen (explicit display resets only). */

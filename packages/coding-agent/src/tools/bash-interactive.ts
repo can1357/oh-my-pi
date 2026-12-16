@@ -12,7 +12,9 @@ import { appendImageLinks } from "../utils/image-temp";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { type ConsoleLine, minimizedConsoles } from "../ui/dock/jobs";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
+import { consoleStateLabel } from "../ui/styles/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
 
 export interface BashInteractiveResult extends OutputSummary {
@@ -24,12 +26,9 @@ export interface BashInteractiveResult extends OutputSummary {
 }
 
 /**
- * The environment of a command with a user at its terminal, from the session
- * shell's exports. Those carry the guards unattended commands run under
- * (pagers and editors off, `CI`, `NO_COLOR`, a dumb `TERM`, a pinned locale):
- * each one still at its guard value is left out, which hands the command the
- * value omp itself was launched with, and a `TERM` left out that way names the
- * terminal the command gets. A value the session set itself stays.
+ * The environment of a command with a user at its terminal: the session shell's exports minus every
+ * unattended-command guard (`CI`, `NO_COLOR`, dumb `TERM`, pagers off, …) still at its guard value, so
+ * the command inherits omp's own value instead. A value the session set itself stays.
  */
 function terminalEnv(exports: Record<string, string>): Record<string, string> {
 	const env = { ...exports };
@@ -43,76 +42,41 @@ function terminalEnv(exports: Record<string, string>): Record<string, string> {
 	return env;
 }
 
-/** How often a running console is checked for a program waiting on keys. */
 const INPUT_POLL_MS = 250;
 /** Checks in a row a program must wait before it counts: a TUI turns echo off briefly to query the terminal. */
 const INPUT_WAIT_POLLS = 2;
-/**
- * Where the OS cannot tell an echoing line prompt from a busy program (macOS),
- * output silent this long with the cursor after text counts as a prompt.
- */
+/** Where the OS cannot tell a line prompt from a busy program (macOS): silence this long with the cursor after text. */
 const PROMPT_QUIET_MS = 2000;
 /** Keys sent this recently mean the user is at the console: a new wait sends no notification. */
 const USER_PRESENT_MS = 10_000;
+/** Consoles started in this process, numbering their job lines. */
+let consoleCount = 0;
 
 /**
- * Watches whether a console's program waits on the user's keys. While it does,
- * the run shows as blocked on the user (title `!`, OSC 7501 `blocked`); each new
- * wait also sends a terminal notification unless `pty.notify` is off or the user
- * typed into the console within {@link USER_PRESENT_MS}.
+ * Shows the run as blocked on the user (title `!`, OSC 7501 `blocked`) while the console's program waits on
+ * keys; each new wait also notifies unless `pty.notify` is off or the user typed within {@link USER_PRESENT_MS}.
  */
-class InputWaitWatch {
-	readonly #command: string;
-	readonly #settings: Settings;
-	readonly #session: PtySession;
-	readonly #screen: PtyConsoleModel;
-	readonly #timer: NodeJS.Timeout;
-	#lastOutput = Date.now();
-	#lastInput = 0;
-	#streak = 0;
-	#release: (() => void) | undefined;
-
-	constructor(command: string, settings: Settings, session: PtySession, screen: PtyConsoleModel) {
-		this.#command = command;
-		this.#settings = settings;
-		this.#session = session;
-		this.#screen = screen;
-		this.#timer = setInterval(() => this.#poll(), INPUT_POLL_MS);
-	}
-
-	/** Records program output, which restarts the silence the prompt fallback waits for. */
-	output(): void {
-		this.#lastOutput = Date.now();
-	}
-
-	/** Records keys the user sent to the program. */
-	input(): void {
-		this.#lastInput = Date.now();
-	}
-
-	/** Stops watching and drops the blocked status. */
-	stop(): void {
-		clearInterval(this.#timer);
-		this.#unblock();
-	}
-
-	#waits(): boolean {
-		const known = this.#session.awaitsInput();
-		if (known !== null) return known;
-		return Date.now() - this.#lastOutput >= PROMPT_QUIET_MS && this.#screen.cursorAfterText();
-	}
-
-	#poll(): void {
-		if (!this.#waits()) {
-			this.#streak = 0;
-			this.#unblock();
+function watchInputWait(command: string, settings: Settings, session: PtySession, screen: PtyConsoleModel) {
+	let lastOutput = Date.now();
+	let lastInput = 0;
+	let streak = 0;
+	let release: (() => void) | undefined;
+	const unblock = (): void => {
+		release?.();
+		release = undefined;
+	};
+	const waits = (): boolean =>
+		session.awaitsInput() ?? (Date.now() - lastOutput >= PROMPT_QUIET_MS && screen.cursorAfterText());
+	const timer = setInterval(() => {
+		if (!waits()) {
+			streak = 0;
+			unblock();
 			return;
 		}
-		this.#streak += 1;
-		if (this.#release || this.#streak < INPUT_WAIT_POLLS) return;
-		this.#release = holdBlockedStatus({ state: "blocked", kind: "question", msg: `Console: ${this.#command}` });
-		if (Date.now() - this.#lastInput < USER_PRESENT_MS) return;
-		if (cfgPtyNotify.get(this.#settings) === "off") return;
+		streak += 1;
+		if (release || streak < INPUT_WAIT_POLLS) return;
+		release = holdBlockedStatus({ state: "blocked", kind: "question", msg: `Console: ${command}` });
+		if (Date.now() - lastInput < USER_PRESENT_MS || cfgPtyNotify.get(settings) === "off") return;
 		notifyTerminal({
 			title: "omp",
 			body: "Console waiting for input",
@@ -120,18 +84,18 @@ class InputWaitWatch {
 			urgency: "normal",
 			actions: "focus",
 		});
-	}
-
-	#unblock(): void {
-		this.#release?.();
-		this.#release = undefined;
-	}
+	}, INPUT_POLL_MS);
+	return {
+		output: () => (lastOutput = Date.now()),
+		input: () => (lastInput = Date.now()),
+		stop: () => {
+			clearInterval(timer);
+			unblock();
+		},
+	};
 }
 
-/**
- * Run `application` with `args` on a pseudo-terminal the user drives through
- * an overlay; `command` is what the overlay shows it as.
- */
+/** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
 	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
 	options: {
@@ -144,6 +108,7 @@ export async function runInteractiveBashPty(
 		/** The session shell's exports the program starts from. */
 		env: Record<string, string>;
 		allocateArtifact?: ArtifactAllocator;
+		sanitizeOutput?: (text: string) => string;
 		/** Called with the program's pid once the terminal spawned it. */
 		onStart?: (pid: number) => void;
 	},
@@ -153,24 +118,18 @@ export async function runInteractiveBashPty(
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
-	let watch: InputWaitWatch | undefined;
-	let stopFitting: (() => void) | undefined;
-	let consoleModel: PtyConsoleModel | undefined;
+	let teardown: (() => void) | undefined;
+	/** The console's sheet while it shows: the first one (from `onHandle`), or one shown again from its job line. */
+	let sheet: { close(): void } | undefined;
 	try {
-		const result = await ui.custom<BashInteractiveResult>(
+		return await ui.custom<BashInteractiveResult>(
 			(host, _theme, _keybindings, done) => {
 				const session = new PtySession();
-				const kill = (): void => {
-					try {
-						session.kill();
-					} catch {
-						// ignore
-					}
-				};
 				const size = untrack(() => host.size());
 				const grid = PtyConsoleModel.gridFor(size.columns, size.rows);
 				const model = new PtyConsoleModel(options.command, grid, {
@@ -182,27 +141,66 @@ export async function runInteractiveBashPty(
 							// ignore writes after command exits
 						}
 					},
-					onKill: kill,
+					onKill: () => {
+						try {
+							session.kill();
+						} catch {
+							// ignore
+						}
+					},
 					onResize: (cols, rows) => session.resize(cols, rows),
 				});
-				consoleModel = model;
-				stopFitting = createRoot(dispose => {
+				const stopFitting = createRoot(dispose => {
 					effect(() => {
 						const next = host.size();
 						untrack(() => model.fit(next.columns, next.rows));
 					});
 					return dispose;
 				});
+				const inputWatch = watchInputWait(options.command, settings, session, model);
 				let finished = false;
-				const finalize = (run: PtyRunResult) => {
+				// Tern minimizes the sheet: the program runs on behind a line among the turn's job lines,
+				// which shows it again (as a sheet of its own) or force-kills the program.
+				const native = nativeRendering();
+				const line: ConsoleLine = {
+					id: `console-${++consoleCount}`,
+					command: options.command,
+					state: () => consoleStateLabel(model.state(), model.exitCode()),
+					start: Date.now(),
+					show: () => show(),
+					kill: () => model.kill(),
+				};
+				const consoleSheet = () =>
+					sheetView(native, CONSOLE_SHEET, PtyConsole({ model, onMinimize: native ? minimize : undefined }));
+				const minimize = (): void => {
+					if (finished || untrack(minimizedConsoles).includes(line)) return;
+					sheet?.close();
+					sheet = undefined;
+					minimizedConsoles.update(list => [...list, line]);
+				};
+				const show = (): void => {
+					if (finished || !untrack(minimizedConsoles).includes(line)) return;
+					minimizedConsoles.update(list => list.filter(entry => entry !== line));
+					void ui.custom<void>(
+						(_host, _theme, _keybindings, close) => {
+							sheet = { close: () => close(undefined) };
+							return consoleSheet();
+						},
+						{ overlay: true },
+					);
+				};
+				teardown = () => {
+					inputWatch.stop();
+					stopFitting();
+					model.dispose();
+					minimizedConsoles.update(list => list.filter(entry => entry !== line));
+					sheet?.close();
+				};
+				const finalize = ({ exitCode, cancelled, timedOut }: PtyRunResult): void => {
 					if (finished) return;
 					finished = true;
-					watch?.stop();
-					model.complete({
-						exitCode: run.exitCode,
-						cancelled: run.cancelled,
-						timedOut: run.timedOut,
-					});
+					inputWatch.stop();
+					model.complete({ exitCode, cancelled, timedOut });
 					void (async () => {
 						await model.flush();
 						const tail = graphics.finish();
@@ -210,17 +208,15 @@ export async function runInteractiveBashPty(
 						const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
 						const output = await appendImageLinks(summary.output, images);
 						done({
-							exitCode: run.exitCode,
-							cancelled: run.cancelled,
-							timedOut: run.timedOut,
+							exitCode,
+							cancelled,
+							timedOut,
 							...summary,
 							output,
 							...(images.length > 0 ? { images } : {}),
 						});
 					})();
 				};
-				const inputWatch = new InputWaitWatch(options.command, settings, session, model);
-				watch = inputWatch;
 				void session
 					.startArgv(
 						{
@@ -249,15 +245,17 @@ export async function runInteractiveBashPty(
 						sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
 						finalize({ exitCode: undefined, cancelled: false, timedOut: false });
 					});
-				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
+				return consoleSheet();
 			},
-			{ overlay: true },
+			{
+				overlay: true,
+				onHandle: handle => {
+					sheet = handle;
+				},
+			},
 		);
-		return result;
 	} finally {
-		watch?.stop();
-		stopFitting?.();
-		consoleModel?.dispose();
+		teardown?.();
 		await sink.dispose();
 	}
 }

@@ -7,6 +7,7 @@
  *   filled in eighths; `marks` draw a dashed line where a bar leaves room.
  * - `heatmap`: one shaded cell per intensity (`░▒▓█`), row labels on the left
  *   and column labels above.
+ * - `scatter`: not drawn in cells; only its `summary` shows.
  *
  * Values run from `min` (default 0) to `max` (default the largest value or
  * mark); a value's `tone` colors its cell, else the chart's `token`. A
@@ -67,21 +68,6 @@ export function sparkline(values: readonly (number | null | undefined)[], option
 		const fraction = fractionOf(value, min, max);
 		const glyph = SPARK_LEVELS[levelOf(fraction)]!;
 		out += options.style ? options.style(glyph, value, fraction) : glyph;
-	}
-	return out;
-}
-
-/** `values` squeezed into at most `width` cells: each cell the mean of its share of the values. */
-export function fitSparkValues(values: readonly number[], width: number): number[] {
-	const cells = Math.max(0, Math.floor(width));
-	if (values.length <= cells) return [...values];
-	const out: number[] = [];
-	for (let cell = 0; cell < cells; cell++) {
-		const start = Math.floor((cell * values.length) / cells);
-		const end = Math.max(start + 1, Math.floor(((cell + 1) * values.length) / cells));
-		let sum = 0;
-		for (let i = start; i < end; i++) sum += values[i]!;
-		out.push(sum / (end - start));
 	}
 	return out;
 }
@@ -230,7 +216,9 @@ definePainter("chart", (node, cx): Block => {
 			? paintSpark(props, cx.theme, width)
 			: props.kind === "bars"
 				? paintBars(props, cx.theme, width)
-				: paintHeatmap(props, cx.theme, width);
+				: props.kind === "scatter"
+					? []
+					: paintHeatmap(props, cx.theme, width);
 	if (props.summary !== undefined)
 		rows.push(truncate(cx.theme.fg("muted", styledText(cx.theme, props.summary)), width));
 	return rows.length === 0 ? EMPTY_BLOCK : { rows };

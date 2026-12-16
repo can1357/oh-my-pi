@@ -258,8 +258,8 @@ function extensions(): Extension[] {
 
 function providers(): ExtensionProvider[] {
 	return [
-		{ id: "native", displayName: "OMP", enabled: true, userSourceEnabled: true, foreignUserSource: false },
-		{ id: "claude", displayName: "Claude Code", enabled: false, userSourceEnabled: false, foreignUserSource: true },
+		{ id: "native", displayName: "OMP", enabled: true },
+		{ id: "claude", displayName: "Claude Code", enabled: false },
 	];
 }
 
@@ -392,7 +392,12 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 	const provs = providers();
 	return {
 		getDisabledExtensions: () => disabled,
-		setDisabledExtensions: ids => void disabled.splice(0, disabled.length, ...ids),
+		setExtensionDisabled: (id, off) => {
+			const at = disabled.indexOf(id);
+			if (off && at === -1) disabled.push(id);
+			else if (!off && at !== -1) disabled.splice(at, 1);
+		},
+		getToggleBlocks: () => ({ ids: new Map() }),
 		getProviders: () => provs,
 		loadExtensions: async ids =>
 			all().map(ext =>
@@ -402,11 +407,6 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 			const provider = provs.find(entry => entry.id === id)!;
 			provider.enabled = !provider.enabled;
 			return provider.enabled;
-		},
-		toggleUserSource: id => {
-			const provider = provs.find(entry => entry.id === id)!;
-			provider.userSourceEnabled = !provider.userSourceEnabled;
-			return provider.userSourceEnabled;
 		},
 		persistMcpToggle: async () => {},
 		applyMcpToggle: async () => {},

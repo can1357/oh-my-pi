@@ -36,6 +36,7 @@ const REVIEW_RESTORE_FLAGS: ReadonlySet<string> = new Set([
 	"--fork",
 	"--from-claude",
 	"--from-codex",
+	"--from-agy",
 ]);
 const REVIEW_UNSUPPORTED_FLAGS: ReadonlySet<string> = new Set(["--export", "--goal", "--no-ui"]);
 const REVIEW_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -170,6 +171,7 @@ export function validateReviewLaunch(args: ParsedArgs): void {
 	if (args.fork !== undefined) restore.push("--fork");
 	if (args.fromClaude) restore.push("--from-claude");
 	if (args.fromCodex) restore.push("--from-codex");
+	if (args.fromAgy) restore.push("--from-agy");
 	if (restore.length > 0) {
 		throw new CliUsageError(`omp review starts a fresh session; remove ${restore.join(", ")}.`);
 	}

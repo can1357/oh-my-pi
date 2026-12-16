@@ -4,10 +4,12 @@
  * status glyphs and tones, the model a row's work came from, activity glyphs,
  * clocks and the usage formats.
  */
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { AgentActivityKind, AgentActivityRow } from "../../../modes/view-model/overlays/agent-activity";
+import type { HubRecentLine } from "../../styles/pickers/agent-hub";
 import type { AgentMetrics } from "../../../modes/view-model/overlays/agent-hub-projection";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
@@ -48,9 +50,9 @@ export function taskSummary(task: string): string {
 	return sanitizeDisplaySingleLine(task.replace(ASSIGNMENT_PREFIX, ""));
 }
 
-/** What a row's agent is working on: the observer's description, its progress task, else its own activity line. */
+/** What a row's agent is working on: the observer's description, its assignment or task, else its own activity line. */
 export function agentTask(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.activity;
+	return observed?.description ?? observed?.progress?.assignment ?? observed?.progress?.task ?? ref.activity;
 }
 
 /** What the agent does right now: its current tool (and args), its last intent, else its activity line. */
@@ -86,16 +88,12 @@ export interface HubModel {
 	/** Theme color of {@link level}. */
 	readonly levelColor?: string;
 	readonly fallback: boolean;
+	/**
+	 * The model that served the last turn, when {@link text} is an explicit pick that has not
+	 * answered yet (`gpt-5.6-sol (was claude-sonnet-5)`).
+	 */
+	readonly was?: string;
 }
-
-const THINKING_COLOR: Readonly<Record<string, string>> = {
-	minimal: "thinkingMinimal",
-	low: "thinkingLow",
-	medium: "thinkingMedium",
-	high: "thinkingHigh",
-	xhigh: "thinkingXhigh",
-	max: "thinkingXhigh",
-};
 
 function shownLevel(level: string | undefined): string | undefined {
 	return level !== undefined && level !== "off" && level !== "inherit" ? level : undefined;
@@ -111,16 +109,28 @@ function selectorModel(selector: string, fallback: boolean, liveLevel: string | 
 	return {
 		// A fallback keeps its provider: which provider took over is the point.
 		text: fallback ? model : model.slice(model.indexOf("/") + 1),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback,
 	};
+}
+
+/**
+ * A row's model: an explicit pick that has not answered yet, with the model that produced
+ * the row's work as `was`; else the model that produced it ({@link servedHubModel}).
+ */
+export function hubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
+	const served = servedHubModel(ref, observed);
+	const picked = ref.session?.servingModel?.picked;
+	if (!picked) return served;
+	const model = selectorModel(picked.selector, false, ref.session?.thinkingLevel);
+	return served && served.text !== model.text ? { ...model, was: served.text } : model;
 }
 
 /**
  * The model that produced a row's work: a serving fallback first, then the
  * exact model progress or history resolved, then the live session's model.
  */
-export function hubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
+function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
 	const progress = observed?.progress;
 	const liveLevel = ref.session?.thinkingLevel;
 	const serving = ref.session?.servingModel;
@@ -136,7 +146,7 @@ export function hubModel(ref: AgentRecordLike, observed: ObservableSession | und
 	const level = model.thinking ? shownLevel(ref.session?.thinkingLevel) : undefined;
 	return {
 		text: sanitizeDisplaySingleLine(model.id),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback: false,
 	};
 }
@@ -297,7 +307,9 @@ export const ACTIVITY_KIND_ICON: Readonly<Record<AgentActivityKind, string>> = {
 };
 
 /** An activity row's glyph and its color: its outcome when it failed, stopped or runs, else its kind's mark. */
-export function activityGlyph(row: AgentActivityRow): { symbol?: string; text?: string; color: string } | undefined {
+export function activityGlyph(
+	row: Pick<AgentActivityRow, "kind" | "status">,
+): { symbol?: string; text?: string; color: string } | undefined {
 	if (row.status === "error") return { symbol: "status.error", color: "error" };
 	if (row.status === "aborted") return { symbol: "status.aborted", color: "warning" };
 	if (row.status === "pending") return { symbol: "status.running", color: "accent" };
@@ -315,12 +327,12 @@ export function activityGlyph(row: AgentActivityRow): { symbol?: string; text?: 
 }
 
 /** The activity's name: a tool's name, else its title. */
-export function activityTitle(row: AgentActivityRow): string {
+export function activityTitle(row: Pick<AgentActivityRow, "kind" | "title" | "toolName">): string {
 	return row.kind === "tool" ? (row.toolName ?? row.title) : row.title;
 }
 
 /** The activity's summary as shown: a tool intent's label, else the summary. */
-export function activitySummary(row: AgentActivityRow): string {
+export function activitySummary(row: Pick<AgentActivityRow, "summary" | "summaryIsToolIntent">): string {
 	return row.summaryIsToolIntent ? toolIntentLabel(row.summary) : row.summary;
 }
 
@@ -334,6 +346,25 @@ const CLOCK = new Intl.DateTimeFormat(undefined, {
 /** `21:59:20` in local time. */
 export function activityClock(timestamp: number): string {
 	return CLOCK.format(timestamp);
+}
+
+/** What a recent-activity line shows of an activity. */
+export type RecentActivitySource = Pick<
+	AgentActivityRow,
+	"timestamp" | "kind" | "status" | "title" | "toolName" | "summary" | "summaryIsToolIntent"
+>;
+
+/**
+ * An activity's recent-activity line (`21:59:20 ✓ bash Checking repo states`): the hub inspector's
+ * rows, and the transcript's tool calls under `display.toolActivity: concise`.
+ */
+export function recentActivityLine(row: RecentActivitySource): HubRecentLine {
+	return {
+		clock: activityClock(row.timestamp),
+		glyph: activityGlyph(row),
+		title: activityTitle(row),
+		summary: activitySummary(row),
+	};
 }
 
 /** `2023-11-14 21:13 +00:00`: local date and minute with the UTC offset. */

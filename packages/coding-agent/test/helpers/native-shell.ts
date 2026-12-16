@@ -1,3 +1,4 @@
+import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { encodeTsp, encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -20,6 +21,7 @@ export interface NativeSurface {
 	readonly mode: string | undefined;
 	readonly role: string | undefined;
 	readonly focus: string | null;
+	readonly reveals: readonly (readonly [string, string])[];
 	readonly main: readonly NativeNode[];
 	readonly dock: readonly NativeNode[];
 	readonly layer: readonly NativeNode[];
@@ -31,9 +33,25 @@ export interface NativePage {
 	region(id: "main" | "dock" | "layer"): unknown;
 }
 
+/** How {@link nativeShell} sets up its Tern peer and starts the shell. */
+export interface NativeShellOptions {
+	readonly kinds?: readonly string[];
+	/** Features the peer's `hello` lists beyond `aside` and `settle` (`styles`). */
+	readonly features?: readonly string[];
+	/** Terminal width in columns (default the peer's 80). */
+	readonly cols?: number;
+	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
+	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
+}
+
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
-export async function nativeShell(shell = new Shell(), options?: { readonly kinds?: readonly string[] }) {
-	const tern = new FakeTern({ features: ["aside", "settle"], autoAck: false, kinds: options?.kinds });
+export async function nativeShell(shell = new Shell(), options?: NativeShellOptions) {
+	const tern = new FakeTern({
+		features: ["aside", "settle", ...(options?.features ?? [])],
+		autoAck: false,
+		kinds: options?.kinds,
+		cols: options?.cols,
+	});
 	const term = memoryTerminal({
 		columns: tern.columns,
 		rows: tern.rows,
@@ -48,7 +66,8 @@ export async function nativeShell(shell = new Shell(), options?: { readonly kind
 		if (event.type === "tsp" && (event.verb === "r" || event.verb === "e"))
 			term.feed(encodeTsp(event.verb, event.body, event.params));
 	});
-	await shell.start({ theme: currentTheme, driver: term.options, role: "omp.session" });
+	const start = options?.start ?? (driver => shell.start({ theme: currentTheme, driver, role: "omp.session" }));
+	await start(term.options);
 	const sf = tern.frames[0]?.sf;
 	if (!shell.native() || !sf || !shell.host?.feature("aside")) throw new Error("The shell did not negotiate Tern");
 	const flush = () => {
@@ -88,6 +107,7 @@ export async function nativeShell(shell = new Shell(), options?: { readonly kind
 			mode: open?.mode,
 			role: open?.role,
 			focus: doc.focus,
+			reveals: doc.reveals,
 			main: region("main"),
 			dock: region("dock"),
 			layer: region("layer"),
@@ -141,13 +161,22 @@ export async function nativeShell(shell = new Shell(), options?: { readonly kind
 		tree,
 		children,
 		send,
-		/** Only a click actually advertised by the rendered control can be dispatched. */
-		click(kind: string, key: string) {
+		/** Program stylesheets the peer received (`s`), by name, the last of each. */
+		stylesheets(): Map<string, string> {
+			flush();
+			const sheets = tern.sent("s") as { name: string; css: string }[];
+			return new Map(sheets.map(sheet => [sheet.name, sheet.css]));
+		},
+		/**
+		 * Only a click actually advertised by the rendered control can be dispatched. Like Tern, `select` and
+		 * `activate` arrive as events of their own, not `action` events.
+		 */
+		click(kind: string, key: string, trigger: "click" | "dblclick" = "click") {
 			const { id, p } = node(kind, key);
-			const actions = p.actions;
-			if (!actions || typeof actions !== "object" || !("click" in actions) || typeof actions.click !== "string")
-				throw new Error(`${id} has no click action`);
-			send({ ev: "action", sf, id, act: actions.click });
+			const act = (p.actions as Record<string, unknown> | undefined)?.[trigger];
+			if (typeof act !== "string") throw new Error(`${id} has no ${trigger} action`);
+			if (act === "select" || act === "activate") send({ ev: act, sf, id, item: "" });
+			else send({ ev: "action", sf, id, act });
 		},
 		type(text: string) {
 			term.feed(text);

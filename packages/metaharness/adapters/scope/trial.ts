@@ -28,7 +28,7 @@ export interface TrialConfig {
 	thinking: ConfiguredThinkingLevel | undefined;
 	/** Text appended to the system prompt. */
 	appendSystemPrompt: string | undefined;
-	/** Handlebars text replacing the system prompt template. */
+	/** Template text replacing the system prompt. */
 	systemPromptTemplate: string | undefined;
 	/** Substitutions applied, in order, to every rendered prompt block (template, project block, appended text). */
 	rewrites: readonly PromptRewrite[];
@@ -247,7 +247,7 @@ export async function runTrial(
 	config: TrialConfig,
 	shared: SharedInfra,
 ): Promise<ScopeRun> {
-	await using workspace = await TempDir.create("@metaharness-scope-");
+	await using workspace = await TempDir.create("metaharness-scope-");
 	const root = workspace.path();
 	await fs.cp(task.repoDir, root, { recursive: true });
 	const before = await snapshot(root);

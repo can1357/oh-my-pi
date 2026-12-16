@@ -88,13 +88,13 @@ function deriveClaudeDeviceIdFromInstallId(accountId?: string): string {
 	return deriveClaudeDeviceId(getInstallId(), accountId);
 }
 
+/** Claude Code's `metadata.user_id`: JSON keyed `device_id`, `account_uuid`, `session_id`, in that order. */
 function generateClaudeJsonUserId(sessionId?: string, accountId?: string): string {
-	const userId: Record<string, string> = {
+	return JSON.stringify({
 		device_id: deriveClaudeDeviceIdFromInstallId(accountId),
+		...(accountId && { account_uuid: accountId }),
 		session_id: sessionId ?? nodeCrypto.randomUUID().toLowerCase(),
-	};
-	if (accountId && accountId.length > 0) userId.account_uuid = accountId;
-	return JSON.stringify(userId);
+	});
 }
 
 /** Resolve the provider-facing metadata user id for API-key or OAuth requests. */

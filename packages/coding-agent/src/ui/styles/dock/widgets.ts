@@ -1,10 +1,4 @@
-/**
- * Terminal looks of the editor's surroundings.
- *
- * - `text` with `term.role` `omp.widget.line`: an extension widget's line one
- *   cell in, word-wrapped, its own SGR kept (the truncation notice muted).
- * - `col` with `term.role` `omp.editor-gap`: one blank row while open.
- */
+/** Editor surroundings: extension widget lines (`omp.widget.line`) and the editor gap (`omp.editor-gap`). */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paddedText, termOf } from "../messages/fill";

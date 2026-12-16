@@ -1,10 +1,12 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-registry";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "./agent-registry";
 
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
 	hydrateHistory?: boolean;
+	storage?: SessionStorage;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
 	 * confirms as this root's parked ref is recorded here: the narrowest
@@ -17,6 +19,13 @@ export interface PersistedScanOptions {
 }
 
 /**
+ * Custom entry type `ctx.startAgent` writes first into the transcript it keeps, so a scan after a restart knows the
+ * agent ran elsewhere (no local session to focus or revive) rather than guessing from a missing `session_init`.
+ * Lives here, not in the lazily loaded `persisted-scan`, so the writer does not pull the scanner into startup.
+ */
+export const EXTENSION_AGENT_ENTRY = "extension-agent";
+
+/**
  * Upper bound on remembered roster latches. Once the bound is reached, only
  * settled entries are forgotten (oldest first), so an in-flight scan is never
  * evicted and a root whose latch was pruned is simply re-scanned on its next
@@ -25,6 +34,7 @@ export interface PersistedScanOptions {
 const MAX_PERSISTED_ROSTER_LATCHES = 32;
 
 const kPersistedRosterLatches = Symbol("persistedRosterLatches");
+const kCustomPersistedRosterLatches = Symbol("customPersistedRosterLatches");
 
 /**
  * Failure-tolerant serialization tail for scan bodies. Distinct roots share one
@@ -57,6 +67,7 @@ interface PersistedRosterLatch {
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLatches]?: Map<string, PersistedRosterLatch>;
+	[kCustomPersistedRosterLatches]?: WeakMap<SessionStorage, Map<string, PersistedRosterLatch>>;
 	[kPersistedRosterScanTail]?: Promise<void>;
 }
 
@@ -67,16 +78,25 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
  * invalidates the latch, forcing a re-scan that restores this root's own
  * transcripts. Refs the scan did not restore are not this root's to police.
  */
-function latchOwnershipValid(registry: AgentRegistryApi, owned: Map<string, string>): boolean {
+function latchOwnershipValid(
+	registry: AgentRegistryApi,
+	owned: Map<string, string>,
+	storage: SessionStorage | undefined,
+): boolean {
 	for (const [id, sessionFile] of owned) {
 		const ref = registry.get(id);
-		if (!ref || ref.sessionFile !== sessionFile) return false;
+		if (!ref || ref.sessionFile !== sessionFile || agentTranscriptStorage(ref) !== storage) return false;
 	}
 	return true;
 }
 
-async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
-	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
+async function resolveRootSessionFile(
+	registry: AgentRegistryApi,
+	hint?: string | null,
+	storage?: SessionStorage,
+): Promise<string | undefined> {
+	const main = registry.get(MAIN_AGENT_ID);
+	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")
 			? hint
@@ -84,13 +104,14 @@ async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string 
 				? mainFile
 				: undefined;
 	if (candidate === undefined) return undefined;
-	let current: string = path.resolve(candidate);
+	let current: string = storage ? candidate : path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
 	// fixed depth ceiling in this tree), and stopping early would make parked
 	// top-level siblings invisible to deep children.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await Bun.file(parentFile).exists())) return current;
+		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
+			return current;
 		current = parentFile;
 	}
 }
@@ -102,10 +123,51 @@ function rosterScanError(error: unknown): string {
 
 /** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
 export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
-	const file = path.resolve(sessionFile);
-	const root = path.resolve(rootSessionFile);
-	const artifactRoot = root.slice(0, -".jsonl".length);
-	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
+	return resolvedFileInSessionTree(path.resolve(sessionFile), sessionTreeRoot(rootSessionFile));
+}
+
+/** A root transcript resolved once, to test many transcripts against it; see {@link resolvedFileInSessionTree}. */
+export interface SessionTreeRoot {
+	/** The resolved root transcript. */
+	readonly file: string;
+	/** Its artifacts directory, with a trailing separator. */
+	readonly artifactsPrefix: string;
+}
+
+/** The last absolute root {@link sessionTreeRoot} resolved: rosters test every ref against one root. */
+let lastSessionTreeRoot: { source: string; root: SessionTreeRoot } | undefined;
+
+/** Resolve `rootSessionFile` for {@link resolvedFileInSessionTree}. */
+export function sessionTreeRoot(rootSessionFile: string): SessionTreeRoot {
+	if (lastSessionTreeRoot?.source === rootSessionFile) return lastSessionTreeRoot.root;
+	const file = path.resolve(rootSessionFile);
+	const root = { file, artifactsPrefix: `${file.slice(0, -".jsonl".length)}${path.sep}` };
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(rootSessionFile)) lastSessionTreeRoot = { source: rootSessionFile, root };
+	return root;
+}
+
+/** A ref's resolved transcript, reused while its `sessionFile` is the same absolute path. */
+const kResolvedSessionFile = Symbol("persisted-agents.resolved-session-file");
+
+interface ResolvedSessionFileRef {
+	[kResolvedSessionFile]?: { sessionFile: string; resolved: string };
+}
+
+/** `path.resolve(sessionFile)` of `ref`, without re-resolving an absolute path already seen for it. */
+function resolvedRefFile(ref: object, sessionFile: string): string {
+	const tagged = ref as ResolvedSessionFileRef;
+	const cached = tagged[kResolvedSessionFile];
+	if (cached?.sessionFile === sessionFile) return cached.resolved;
+	const resolved = path.resolve(sessionFile);
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(sessionFile)) tagged[kResolvedSessionFile] = { sessionFile, resolved };
+	return resolved;
+}
+
+/** {@link sessionFileBelongsToRoot} for an already-resolved `file` and root. */
+export function resolvedFileInSessionTree(file: string, root: SessionTreeRoot): boolean {
+	return file === root.file || file.startsWith(root.artifactsPrefix);
 }
 
 /**
@@ -115,7 +177,8 @@ export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: s
  * every ref while there is no root to compare against.
  */
 export function isSessionTreeRef(ref: { sessionFile: string | null }, rootSessionFile: string | undefined): boolean {
-	return !rootSessionFile || !ref.sessionFile || sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile);
+	if (!rootSessionFile || !ref.sessionFile) return true;
+	return resolvedFileInSessionTree(resolvedRefFile(ref, ref.sessionFile), sessionTreeRoot(rootSessionFile));
 }
 
 /** Keep old parked trees out of a new/current session's model-facing roster. */
@@ -145,10 +208,12 @@ export function isCurrentSessionRosterRef(
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
+	storage?: SessionStorage,
 ): Promise<string | undefined> {
+	storage = customSessionStorage(storage);
 	let root: string | undefined;
 	try {
-		root = await resolveRootSessionFile(registry, sessionFileHint);
+		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
 	} catch (error) {
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),
@@ -158,10 +223,13 @@ export async function ensurePersistedRoster(
 	if (!root) return undefined;
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
-	let latches = taggedRegistry[kPersistedRosterLatches];
-	if (!latches) {
-		latches = new Map();
-		taggedRegistry[kPersistedRosterLatches] = latches;
+	let latches: Map<string, PersistedRosterLatch>;
+	if (storage) {
+		const byStorage = (taggedRegistry[kCustomPersistedRosterLatches] ??= new WeakMap());
+		latches = byStorage.get(storage) ?? new Map();
+		byStorage.set(storage, latches);
+	} else {
+		latches = taggedRegistry[kPersistedRosterLatches] ??= new Map();
 	}
 	const existing = latches.get(root);
 	if (existing) {
@@ -174,7 +242,7 @@ export async function ensurePersistedRoster(
 			// pointing at the other root's transcripts. On any missing or
 			// re-targeted ref, drop the latch and refresh this root through the
 			// same serialized scan tail so its own transcripts win again.
-			if (latchOwnershipValid(registry, existing.owned)) return root;
+			if (latchOwnershipValid(registry, existing.owned, storage)) return root;
 			if (latches.get(root) === existing) latches.delete(root);
 			// A concurrent superseded waiter may already have inserted the fresh
 			// latch; join it instead of scanning twice.
@@ -205,7 +273,7 @@ export async function ensurePersistedRoster(
 	const latch: PersistedRosterLatch = { pending: undefined!, settled: false, owned: new Map() };
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
-		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned }),
+		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned, storage }),
 	);
 	taggedRegistry[kPersistedRosterScanTail] = scan.then(
 		() => {},

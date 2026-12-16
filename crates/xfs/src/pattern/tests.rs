@@ -38,6 +38,9 @@ const PATTERNS: &[&str] = &[
 	"*.{rs,md}",
 	"{x,}y",
 	"{,}",
+	"a/{,x/}b",
+	"{,a/}*.rs",
+	"a{,/x{,/y}}/b",
 	"{**/a,b}",
 	"{a/**,b}",
 	"x/{**/a,b}",
@@ -94,28 +97,43 @@ const PATHS: &[&str] = &[
 	"/a",
 ];
 
+/// The default dialect matches globset with `empty_alternates(true)`; one
+/// dropping empty alternatives matches globset's default.
 #[test]
 fn matches_globset_literal_separator() {
-	for pattern in PATTERNS {
-		let ours = Glob::new(pattern);
-		let theirs = globset::GlobBuilder::new(pattern)
-			.literal_separator(true)
-			.backslash_escape(true)
-			.build()
-			.map(|g| g.compile_matcher());
-		let (ours, theirs) = match (ours, theirs) {
-			(Ok(a), Ok(b)) => (a, b),
-			(Err(_), Err(_)) => continue,
-			(a, b) => panic!("{pattern}: compile mismatch: ours {a:?}, globset {:?}", b.err()),
-		};
-		for path in PATHS {
-			assert_eq!(
-				ours.is_match(path.as_bytes()),
-				theirs.is_match(path),
-				"pattern {pattern:?} path {path:?}"
-			);
+	for drop_empty_alternatives in [false, true] {
+		let dialect = Dialect { drop_empty_alternatives, ..Dialect::default() };
+		for pattern in PATTERNS {
+			let ours = Glob::with_dialect(pattern, dialect);
+			let theirs = globset::GlobBuilder::new(pattern)
+				.literal_separator(true)
+				.backslash_escape(true)
+				.empty_alternates(!drop_empty_alternatives)
+				.build()
+				.map(|g| g.compile_matcher());
+			let (ours, theirs) = match (ours, theirs) {
+				(Ok(a), Ok(b)) => (a, b),
+				(Err(_), Err(_)) => continue,
+				(a, b) => panic!("{pattern}: compile mismatch: ours {a:?}, globset {:?}", b.err()),
+			};
+			for path in PATHS {
+				assert_eq!(
+					ours.is_match(path.as_bytes()),
+					theirs.is_match(path),
+					"pattern {pattern:?} path {path:?} drop_empty_alternatives \
+					 {drop_empty_alternatives}"
+				);
+			}
 		}
 	}
+}
+
+#[test]
+fn empty_alternative_matches_the_bare_path() {
+	let g = glob("routes/{,sub/}index.ts");
+	assert!(g.is_match(b"routes/index.ts"));
+	assert!(g.is_match(b"routes/sub/index.ts"));
+	assert!(!g.is_match(b"routes/other/index.ts"));
 }
 
 #[test]
@@ -146,11 +164,13 @@ fn alternative_limit() {
 #[test]
 fn unclosed_class() {
 	assert!(Glob::new("[abc").is_err());
-	let g = Glob::with_dialect("[abc", Dialect { allow_unclosed_class: true }).unwrap();
+	let g = Glob::with_dialect("[abc", Dialect { allow_unclosed_class: true, ..Dialect::default() })
+		.unwrap();
 	assert!(g.is_match(b"[abc"));
 	assert!(!g.is_match(b"a"));
 	// After rollback later '[' stay literal too.
-	let g = Glob::with_dialect("[a[b", Dialect { allow_unclosed_class: true }).unwrap();
+	let g = Glob::with_dialect("[a[b", Dialect { allow_unclosed_class: true, ..Dialect::default() })
+		.unwrap();
 	assert!(g.is_match(b"[a[b"));
 }
 
@@ -192,7 +212,7 @@ fn max_depth() {
 		("{a,b/c}", Some(2)),
 		("**/*.go", None),
 		("src/**", None),
-		("a/[!x]", None),
+		("a/[!x]", Some(2)),
 		("**", None),
 	];
 	for (pattern, want) in cases {

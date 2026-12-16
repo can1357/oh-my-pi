@@ -1,273 +1,109 @@
-/**
- * Usage report credential attribution (#19456): every report probed from a
- * stored credential row must carry that row's durable id in
- * `metadata.credentialId`, including API-key rows, so account-scoped consumers
- * (the status-line usage segment) can attribute quota to the account the
- * session router actually serves from instead of merging sibling accounts.
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import {
-	type AuthCredential,
-	type AuthCredentialStore,
-	AuthStorage,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-ai/auth-storage";
-import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
+// #19456: quota reports need the durable row ID for the session that actually consumed quota.
+import { afterEach, expect, it } from "bun:test";
+import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
+import { withEnv } from "./helpers";
+import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
-interface CacheEntry {
-	value: string;
-	expiresAtSec: number;
-}
-
-/** Minimal in-memory AuthCredentialStore (same shape as the usage-cache tests). */
-function makeStore(rows: StoredAuthCredential[]): AuthCredentialStore & { cache: Map<string, CacheEntry> } {
-	const cache = new Map<string, CacheEntry>();
-	return {
-		cache,
-		close() {},
-		listAuthCredentials() {
-			return rows;
-		},
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return rows;
-		},
-		async upsertAuthCredential() {
-			return rows;
-		},
-		async deleteAuthCredentials() {},
-		getCache(key) {
-			const entry = cache.get(key);
-			if (!entry) return null;
-			if (entry.expiresAtSec * 1000 <= Date.now()) return null;
-			return entry.value;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
-	};
-}
-
-function apiKeyRow(id: number, key: string, provider = "anthropic"): StoredAuthCredential {
-	const credential: AuthCredential = { type: "api_key", key };
-	return { id, provider, credential, disabledCause: null };
-}
-
-function oauthRow(id: number, provider: string): StoredAuthCredential {
-	const credential: AuthCredential = {
-		type: "oauth",
-		access: `oat-${id}`,
-		refresh: `refresh-${id}`,
-		expires: Date.now() + 3_600_000,
-		accountId: `account-${id}`,
-	};
-	return { id, provider, credential, disabledCause: null };
+function apiKeyRow(id: number, key: string): StoredAuthCredential {
+	return { id, provider: "anthropic", credential: { type: "api_key", key }, disabledCause: null };
 }
 
 function apiReport(account: string, provider: UsageReport["provider"] = "anthropic"): UsageReport {
-	const limit: UsageLimit = {
-		id: `${provider}:5h:${account}`,
-		label: "5 Hour",
-		scope: { provider, windowId: "5h", accountId: account },
-		window: { id: "5h", label: "5 Hour" },
-		amount: { usedFraction: 0.42, unit: "percent" },
-		status: "ok",
-	};
 	return {
 		provider,
 		fetchedAt: Date.now(),
-		limits: [limit],
 		metadata: { accountId: account },
+		limits: [
+			{
+				id: `${provider}:5h:${account}`,
+				label: "5 Hour",
+				scope: { provider, windowId: "5h", accountId: account },
+				window: { id: "5h", label: "5 Hour" },
+				amount: { usedFraction: 0.42, unit: "percent" },
+				status: "ok",
+			},
+		],
 	};
 }
 
-describe("usage reports carry the probing credential's row id", () => {
-	let storage: AuthStorage;
+const storages: AuthStorage[] = [];
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+});
 
-	beforeEach(async () => {
-		const store = makeStore([apiKeyRow(2, "sk-account-two"), apiKeyRow(4, "sk-account-four")]);
-		// A permissive usage provider that answers each probe with the account
-		// named by the probing key; keeps the pass off the network.
-		const provider: UsageProvider = {
-			...claudeUsage.claudeUsageProvider,
-			supports: () => true,
-			async fetchUsage(request) {
-				const apiKey = request.credential.type === "api_key" ? request.credential.apiKey : undefined;
-				return apiReport(apiKey?.slice(3) ?? "unknown");
-			},
-		};
-		storage = new AuthStorage(store, {
-			usageProviderResolver: candidate => (candidate === "anthropic" ? provider : undefined),
-		});
-		await storage.credentials.reload();
+async function setup(
+	rows: StoredAuthCredential[],
+	provider: UsageReport["provider"] = "anthropic",
+	usesRequestKey = false,
+) {
+	const probe: UsageProvider = {
+		...claudeUsageProvider,
+		usesRequestKey,
+		supports: () => true,
+		async fetchUsage({ credential }) {
+			const account =
+				credential.type === "api_key"
+					? (credential.apiKey?.split(":", 1)[0] ?? "unknown")
+					: (credential.accountId ?? "unknown");
+			return apiReport(account, provider);
+		},
+	};
+	const storage = new AuthStorage(seededAuthStore(rows), {
+		usageProviderResolver: candidate => (candidate === provider ? probe : undefined),
 	});
+	storages.push(storage);
+	await storage.credentials.reload();
+	return {
+		storage,
+		find: async () => ((await storage.usage.reports()) ?? []).filter(report => report.provider === provider),
+	};
+}
 
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-	});
+it("tags every API-key report with the row id of the credential that probed it", async () => {
+	const { find } = await setup([apiKeyRow(2, "account-two"), apiKeyRow(4, "account-four")]);
+	const reports = await find();
+	expect(reports).toHaveLength(2);
+	expect(
+		Object.fromEntries(reports.map(report => [report.metadata?.accountId, report.metadata?.credentialId])),
+	).toEqual({ "account-two": 2, "account-four": 4 });
+});
 
-	it("tags each stored-row report with metadata.credentialId", async () => {
-		const reports = (await storage.usage.reports()) ?? [];
-		const anthropic = reports.filter(report => report.provider === "anthropic");
-		expect(anthropic).toHaveLength(2);
+it("merges same-account API keys while keeping every contributing credentialId", async () => {
+	const { find } = await setup([apiKeyRow(2, "shared:first"), apiKeyRow(4, "shared:second")]);
+	const reports = await find();
+	expect(reports).toHaveLength(1);
+	expect(reports[0]?.metadata?.credentialIds).toEqual([2, 4]);
+});
 
-		const byAccount = new Map(anthropic.map(report => [report.metadata?.accountId, report.metadata?.credentialId]));
-		// The report probed with row 2's key is row 2's report, and likewise
-		// for row 4 — the row id is what ties an API-key report to the account
-		// the session router serves from.
-		expect(byAccount.get("account-two")).toBe(2);
-		expect(byAccount.get("account-four")).toBe(4);
+it("tags stored OAuth probes when the provider declares an env bearer but none is set", async () => {
+	await withEnv({ XAI_OAUTH_TOKEN: undefined, XAI_API_KEY: undefined, ANTHROPIC_API_KEY: undefined }, async () => {
+		const rows = [2, 4].map(id => ({
+			id,
+			provider: "xai-oauth",
+			credential: oauthCredential(id, { accountId: `account-${id}` }),
+			disabledCause: null,
+		}));
+		const { find } = await setup(rows, "xai-oauth");
+		expect(
+			Object.fromEntries((await find()).map(report => [report.metadata?.accountId, report.metadata?.credentialId])),
+		).toEqual({ "account-2": 2, "account-4": 4 });
 	});
 });
 
-describe("usage reports carry every row id across same-account deduplication", () => {
-	let storage: AuthStorage;
-
-	beforeEach(async () => {
-		// Same-account duplicates are a supported pool shape (API-key rows are
-		// not pruned): two stored keys for one account merge into one report,
-		// which must still match a pin on either row.
-		const store = makeStore([apiKeyRow(2, "sk-shared"), apiKeyRow(4, "sk-also-shared")]);
-		const provider: UsageProvider = {
-			...claudeUsage.claudeUsageProvider,
-			supports: () => true,
-			async fetchUsage(request) {
-				const apiKey = request.credential.type === "api_key" ? request.credential.apiKey : undefined;
-				return apiReport(apiKey === "sk-shared" || apiKey === "sk-also-shared" ? "shared" : "unknown");
-			},
-		};
-		storage = new AuthStorage(store, {
-			usageProviderResolver: candidate => (candidate === "anthropic" ? provider : undefined),
-		});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-	});
-
-	it("merges same-account rows while keeping every contributing credentialId", async () => {
-		const reports = (await storage.usage.reports()) ?? [];
-		const anthropic = reports.filter(report => report.provider === "anthropic");
-		expect(anthropic).toHaveLength(1);
-		expect(anthropic[0]?.metadata?.credentialIds).toEqual([2, 4]);
-	});
-});
-
-describe("usage reports carry the row id on the oauthTokenEnv path", () => {
-	let storage: AuthStorage;
-	let savedEnv: Record<string, string | undefined>;
-
-	beforeEach(async () => {
-		// The stored-OAuth branch only runs when the provider's OAuth env
-		// bearer is absent; xai-oauth declares XAI_OAUTH_TOKEN.
-		savedEnv = {};
-		for (const name of ["XAI_OAUTH_TOKEN", "XAI_API_KEY", "ANTHROPIC_API_KEY"]) {
-			savedEnv[name] = process.env[name];
-			delete process.env[name];
-		}
-		const store = makeStore([oauthRow(2, "xai-oauth"), oauthRow(4, "xai-oauth")]);
-		const provider: UsageProvider = {
-			...claudeUsage.claudeUsageProvider,
-			supports: () => true,
-			async fetchUsage(request) {
-				return apiReport(`oauth-${request.credential.accountId ?? "x"}`, "xai-oauth");
-			},
-		};
-		storage = new AuthStorage(store, {
-			usageProviderResolver: candidate => (candidate === "xai-oauth" ? provider : undefined),
-		});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-		for (const [name, value] of Object.entries(savedEnv)) {
-			if (value === undefined) delete process.env[name];
-			else process.env[name] = value;
-		}
-	});
-
-	it("tags stored OAuth probes from the oauthTokenEnv branch", async () => {
-		const reports = (await storage.usage.reports()) ?? [];
-		const tagged = reports
-			.filter(report => report.provider === "xai-oauth")
-			.map(report => report.metadata?.credentialId)
-			.sort((a, b) => ((a as number) ?? 0) - ((b as number) ?? 0));
-		expect(tagged).toEqual([2, 4]);
-	});
-});
-
-describe("sessions.sticky attribution gating", () => {
-	let storage: AuthStorage;
-
-	beforeEach(async () => {
-		const store = makeStore([apiKeyRow(2, "sk-account-two")]);
-		storage = new AuthStorage(store, {});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		delete process.env.ANTHROPIC_API_KEY;
-		vi.restoreAllMocks();
-	});
-
-	it("reports the stored row the session resolved, and nothing once an env key takes over", async () => {
-		const sessionId = "status-line-test-session";
-		// Serving the stored API key records the session's affinity to row 2.
-		await storage.keys.get("anthropic", sessionId);
-		expect(storage.sessions.sticky?.("anthropic", sessionId)?.credentialId).toBe(2);
-
-		// A later env override is served ahead of the pool (or takes over once
-		// the stored row is unusable — the env branch forgets only the
-		// in-memory pin). The persisted row must not be attributed either way.
+it("reports the sticky row the session resolved, and nothing once an env key takes over", async () => {
+	await withEnv({ ANTHROPIC_API_KEY: undefined }, async () => {
+		const { storage } = await setup([apiKeyRow(2, "account-two")]);
+		const session = "status-line-test-session";
+		await storage.keys.get("anthropic", session);
+		expect(storage.sessions.sticky?.("anthropic", session)?.credentialId).toBe(2);
 		process.env.ANTHROPIC_API_KEY = "sk-env-override";
-		expect(storage.sessions.sticky?.("anthropic", sessionId)).toBeUndefined();
+		expect(storage.sessions.sticky?.("anthropic", session)).toBeUndefined();
 	});
 });
 
-describe("usage reports carry the row id on the usesRequestKey path", () => {
-	let storage: AuthStorage;
-
-	beforeEach(async () => {
-		const store = makeStore([apiKeyRow(2, "sk-account-two")]);
-		const provider: UsageProvider = {
-			...claudeUsage.claudeUsageProvider,
-			usesRequestKey: true,
-			supports: () => true,
-			async fetchUsage(request) {
-				const apiKey = request.credential.type === "api_key" ? request.credential.apiKey : undefined;
-				return apiReport(apiKey?.slice(3) ?? "unknown");
-			},
-		};
-		storage = new AuthStorage(store, {
-			usageProviderResolver: candidate => (candidate === "anthropic" ? provider : undefined),
-		});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-	});
-
-	it("attributes the probe to the stored row the resolved key belongs to", async () => {
-		const reports = (await storage.usage.reports()) ?? [];
-		const tagged = reports
-			.filter(report => report.provider === "anthropic")
-			.map(report => report.metadata?.credentialId);
-		expect(tagged).toEqual([2]);
-	});
+it("attributes a usesRequestKey probe to the stored row the resolved key belongs to", async () => {
+	const { find } = await setup([apiKeyRow(2, "account-two")], "anthropic", true);
+	expect((await find()).map(report => report.metadata?.credentialId)).toEqual([2]);
 });

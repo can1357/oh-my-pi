@@ -1,19 +1,11 @@
 /**
- * State of the `/btw` history sheet: the session's side questions (newest
- * first) beside the selected one's thread, the follow-up composer under it,
- * and what the keys, the wheel and native events do to them.
- *
- * The native tree (`btw-history-panel.tsx`) and the terminal look
- * (`styles/panels/btw-history-panel.ts`) both read {@link BtwHistoryModel};
- * the terminal painter records the geometry it drew (list rows per page,
- * reader rows) that paging and the wheel use.
- *
- * The follow-up composer takes push-to-talk dictation (a held Space shows the
- * transcription at the caret, the mic glyph in the caret's cell, and commits
- * it on release) and attaches pasted image paths.
+ * State of the `/btw` history sheet: the side questions (newest first) beside
+ * the selected one's thread and its follow-up composer (push-to-talk
+ * dictation, pasted image paths). Read by the native tree and the terminal
+ * look; the terminal painter records the geometry paging and the wheel use.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../../config/keybindings/space-hold";
 import type { BtwInjectState } from "../../../modes/view-model/overlays/btw-inject";
 import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
@@ -33,6 +25,7 @@ import type { LineValue } from "./common";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey } from "../../keys/hints";
+import { btwQuestionText } from "./btw-question";
 
 /** `btw.inject` hooks, given while injecting is on for this view. */
 export interface BtwHistoryInject {
@@ -45,6 +38,7 @@ export interface BtwHistoryInject {
 
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
+	readonly showImages?: Accessor<boolean>;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
@@ -69,10 +63,7 @@ export interface BtwHistoryOptions {
 	readonly spaceHold?: (target: DictationTarget) => SpaceHoldHandler;
 	/** Terminal rows the sheet takes. */
 	readonly terminalRows: () => number;
-	/**
-	 * Esc closes even while the selected answer runs (it keeps streaming) and
-	 * `x` stops it, instead of Esc stopping first (hosts without an inline panel).
-	 */
+	/** Esc closes even while the answer runs and `x` stops it, instead of Esc stopping first (no inline panel). */
 	readonly escapeHides?: boolean;
 	readonly inject?: BtwHistoryInject;
 	/** The inject key (`alt+i`). */
@@ -111,7 +102,7 @@ export const BTW_STATUS: Readonly<Record<BtwHistoryTurn["status"], { label: stri
 
 /** The topic's heading: its title (`/sitrep`), else the opening question. */
 export function topicLabel(record: BtwHistoryRecord): string {
-	return record.title ?? record.question;
+	return record.title ?? btwQuestionText(record);
 }
 
 /** The turns as shown: a titled topic's opening question reads as its title. */
@@ -152,6 +143,14 @@ const LINE_SCROLL: Readonly<Record<string, ScrollRequest["by"]>> = {
 	end: "end",
 };
 
+/** Terminal keys that run a footer action. */
+const KEY_ACTIONS = new Map([
+	["f", "follow-up"],
+	["enter", "follow-up"],
+	["c", "copy-answer"],
+	["b", "branch"],
+]);
+
 export class BtwHistoryModel implements DictationTarget {
 	/** Bumped on every change either face shows. */
 	readonly rev = signal(0);
@@ -168,8 +167,6 @@ export class BtwHistoryModel implements DictationTarget {
 	nativeScroll: ScrollRequest | undefined;
 	#copied: { id: string; text: string } | undefined;
 	readonly #spaceHold: SpaceHoldGesture | undefined;
-	/** Image-path pastes in flight: what they hand back as text (an unreadable path) is typed, not re-attached. */
-	#pathPastes = 0;
 
 	// Terminal geometry: written by the painter as it draws, read by paging and the wheel.
 	listScroll = 0;
@@ -239,10 +236,11 @@ export class BtwHistoryModel implements DictationTarget {
 	}
 
 	selectedIndex(): number {
-		return Math.max(
-			0,
-			this.records.findIndex(record => record.id === this.selectedId),
-		);
+		return Math.max(0, this.#indexOf(this.selectedId));
+	}
+
+	#indexOf(id: string | undefined): number {
+		return this.records.findIndex(record => record.id === id);
 	}
 
 	selected(): BtwHistoryRecord | undefined {
@@ -299,7 +297,7 @@ export class BtwHistoryModel implements DictationTarget {
 
 	openFollowUp(recordId: string): boolean {
 		if (this.composer) return false;
-		const index = this.records.findIndex(record => record.id === recordId);
+		const index = this.#indexOf(recordId);
 		const record = this.records[index];
 		if (!record || !this.canFollowUp(record)) return false;
 		this.#select(index);
@@ -312,7 +310,7 @@ export class BtwHistoryModel implements DictationTarget {
 
 	/** Select a record with its reader focused, from the top (a just-asked `/btw`). */
 	showRecord(recordId: string): void {
-		const index = this.records.findIndex(record => record.id === recordId);
+		const index = this.#indexOf(recordId);
 		if (index === -1) return;
 		this.#select(index);
 		this.focus = "answer";
@@ -340,34 +338,29 @@ export class BtwHistoryModel implements DictationTarget {
 			void this.options.onPasteImage();
 			return;
 		}
-		const paths =
-			this.options.onPasteImagePath && this.#pathPastes === 0 ? extractImagePastePathsFromText(text) : undefined;
+		const paths = this.options.onPasteImagePath ? extractImagePastePathsFromText(text) : undefined;
 		if (paths) {
 			void this.#pastePaths(paths);
 			return;
 		}
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	async #pastePaths(paths: readonly string[]): Promise<void> {
-		this.#pathPastes++;
-		try {
-			for (const path of paths) await this.options.onPasteImagePath!(path);
-		} finally {
-			this.#pathPastes--;
-		}
+		for (const path of paths) await this.options.onPasteImagePath!(path);
 	}
 
-	/** Type `text` (one line) at the follow-up's caret. */
-	#insert(text: string): void {
-		const composer = this.composer;
-		if (!composer) return;
-		const { draft } = composer;
+	/** Replace the draft's `from`..`to` with `text` on one line, the caret after it; the line's length. */
+	#splice(draft: LineValue, from: number, to: number, text: string): number {
 		const line = text.replace(/\r\n?|\n/g, " ");
-		this.setDraft({
-			text: `${draft.text.slice(0, draft.cursor)}${line}${draft.text.slice(draft.cursor)}`,
-			cursor: draft.cursor + line.length,
-		});
+		this.setDraft({ text: `${draft.text.slice(0, from)}${line}${draft.text.slice(to)}`, cursor: from + line.length });
+		return line.length;
+	}
+
+	/** Type `text` (one line) at the follow-up's caret, never read as a pasted path. */
+	insertText(text: string): void {
+		const draft = this.composer?.draft;
+		if (draft) this.#splice(draft, draft.cursor, draft.cursor, text);
 	}
 
 	// ─── Dictation target (push-to-talk into the follow-up) ─────────────────
@@ -377,14 +370,10 @@ export class BtwHistoryModel implements DictationTarget {
 		const composer = this.composer;
 		if (!composer) return;
 		const { draft, volatile } = composer;
-		const line = text.replace(/\r\n?|\n/g, " ");
 		const from = volatile ? Math.min(volatile.from, draft.text.length) : draft.cursor;
 		const to = volatile ? Math.min(from + volatile.length, draft.text.length) : from;
-		composer.volatile = line ? { from, length: line.length } : undefined;
-		this.setDraft({
-			text: `${draft.text.slice(0, from)}${line}${draft.text.slice(to)}`,
-			cursor: from + line.length,
-		});
+		const length = this.#splice(draft, from, to, text);
+		composer.volatile = length ? { from, length } : undefined;
 	}
 
 	clearVolatileText(): void {
@@ -394,7 +383,7 @@ export class BtwHistoryModel implements DictationTarget {
 	/** Replace the volatile text with the final `text`. */
 	commitVolatileText(text: string): void {
 		this.clearVolatileText();
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	/** A spoken submit command sends the follow-up. */
@@ -422,7 +411,7 @@ export class BtwHistoryModel implements DictationTarget {
 		const step = hold.process(key.id, typed?.length ?? 0);
 		if (step === "swallow") return true;
 		if (step !== "type" || typed === undefined) return false;
-		this.#insert(typed);
+		this.insertText(typed);
 		hold.recordTyped(typed.length);
 		return true;
 	}
@@ -493,23 +482,23 @@ export class BtwHistoryModel implements DictationTarget {
 
 	/** Reader scroll by a key's step; a scroll stops following the last row unless it is End. */
 	#scrollDetail(by: ScrollRequest["by"]): void {
-		const max = Math.max(0, this.detailRows - this.detailHeight);
 		const step = Math.max(1, this.detailHeight - 1);
-		const next =
-			by === "line-up"
-				? this.detailScroll - 1
-				: by === "line-down"
-					? this.detailScroll + 1
-					: by === "page-up"
-						? this.detailScroll - step
-						: by === "page-down"
-							? this.detailScroll + step
-							: by === "start"
-								? 0
-								: max;
-		this.detailScroll = Math.max(0, Math.min(max, next));
+		const deltas: Record<ScrollRequest["by"], number> = {
+			"line-up": -1,
+			"line-down": 1,
+			"page-up": -step,
+			"page-down": step,
+			start: -Infinity,
+			end: Infinity,
+		};
+		this.#scrollReader(deltas[by]);
 		this.nativeScroll = { by, n: (this.nativeScroll?.n ?? 0) + 1 };
 		this.followLatest = by === "end";
+	}
+
+	#scrollReader(delta: number): void {
+		const max = Math.max(0, this.detailRows - this.detailHeight);
+		this.detailScroll = Math.max(0, Math.min(max, this.detailScroll + delta));
 	}
 
 	/** A wheel notch: over the list it moves the selection, over the reader it scrolls three rows. */
@@ -519,8 +508,7 @@ export class BtwHistoryModel implements DictationTarget {
 			if (this.composer) return;
 			this.#select(this.selectedIndex() + delta);
 		} else {
-			const max = Math.max(0, this.detailRows - this.detailHeight);
-			this.detailScroll = Math.max(0, Math.min(max, this.detailScroll + delta * 3));
+			this.#scrollReader(delta * 3);
 			this.followLatest = false;
 		}
 		this.touch();
@@ -559,20 +547,9 @@ export class BtwHistoryModel implements DictationTarget {
 			if (running) this.options.onCancel(running);
 			return true;
 		}
-		if (id === "f" || id === "enter") {
-			if (record) this.openFollowUp(record.id);
-			return true;
-		}
-		if (id === "c") {
-			if (record && this.canCopy(record)) this.options.onCopy(record);
-			return true;
-		}
-		if (id === "b") {
-			if (record && this.canBranch(record)) this.options.onBranch?.(record);
-			return true;
-		}
-		if (this.options.inject && id === this.injectKey) {
-			this.#sendInject(record);
+		const act = KEY_ACTIONS.get(id) ?? (this.options.inject && id === this.injectKey ? "inject" : undefined);
+		if (act) {
+			this.action(act);
 			return true;
 		}
 		if (id === "tab" || id === "shift+tab" || id === "ctrl+/" || id === "ctrl+_") {
@@ -582,11 +559,9 @@ export class BtwHistoryModel implements DictationTarget {
 		} else if (id === "left") {
 			if (this.records.length > 1) this.focus = "list";
 		} else if (this.focus === "list") {
-			const index = this.selectedIndex();
-			if (id === "up") this.#select(index - 1);
-			else if (id === "down") this.#select(index + 1);
-			else if (id === "pageUp") this.#select(index - this.listHeight);
-			else if (id === "pageDown") this.#select(index + this.listHeight);
+			const page = this.listHeight;
+			const deltas: Record<string, number> = { up: -1, down: 1, pageUp: -page, pageDown: page };
+			if (Object.hasOwn(deltas, id)) this.#select(this.selectedIndex() + deltas[id]!);
 			else if (id === "home") this.#select(0);
 			else if (id === "end") this.#select(this.records.length - 1);
 			else return false;
@@ -636,7 +611,7 @@ export class BtwHistoryModel implements DictationTarget {
 	/** A history row picked natively (`activate` opens its follow-up). */
 	pick(item: string, activate: boolean): void {
 		if (this.composer) return;
-		const index = this.records.findIndex(record => record.id === item);
+		const index = this.#indexOf(item);
 		if (index === -1) return;
 		this.#select(index);
 		this.focus = "list";

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type { VcsCommitAuthor, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { errorMessage, formatBytes, getWorktreeDir, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
@@ -178,7 +178,8 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
  * with an actionable error instead of trapping the host.
  *
  * The staged and unstaged diffs are rendered under this budget inside the
- * native renderer (`diffText({ maxBytes })`): their size is unknowable before
+ * native renderer: `maxInputBytes` refuses before loading blobs past it, and
+ * `maxBytes` stops the patch output at it. Output size is unknowable before
  * rendering and can dwarf the working tree itself (index-vs-HEAD of a jj
  * conflict commit exported to git spans every conflict side), so the cap has
  * to stop the renderer rather than measure its output afterwards. The budget
@@ -263,11 +264,21 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 	let staged: string;
 	let unstaged: string;
 	try {
-		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes });
+		staged = await repo.diffText({
+			binary: true,
+			cached: true,
+			maxBytes: budgetBytes,
+			maxInputBytes: budgetBytes,
+		});
 		// The renderer's cap and the budget are UTF-8 bytes; a render that
 		// succeeded is at most `budgetBytes` of them, so the remainder is never
 		// negative.
-		unstaged = await repo.diffText({ binary: true, maxBytes: budgetBytes - Buffer.byteLength(staged) });
+		const remainingBudget = budgetBytes - Buffer.byteLength(staged);
+		unstaged = await repo.diffText({
+			binary: true,
+			maxBytes: remainingBudget,
+			maxInputBytes: remainingBudget,
+		});
 	} catch (error) {
 		if (vcs.isVcsError(error) && error.code === "OutputTooLarge") {
 			throw new IsolationBaselineTooLargeError(repoRoot, undefined, budgetBytes);
@@ -369,27 +380,78 @@ export async function captureIsolationBaseline(
 	};
 }
 
+/**
+ * The baseline untracked paths that the checkout a delta lands in no longer
+ * holds: the path is absent, or a parent component is a regular file (ENOTDIR).
+ * Any other lstat error is real and is rethrown. Empty when the delta stays in
+ * the checkout it was captured from: there an absent path is the task's own
+ * deletion.
+ */
+async function parentVanishedUntracked(repoDir: string, rb: RepoBaseline): Promise<Set<string>> {
+	const vanished = new Set<string>();
+	if (repoDir === rb.repoRoot || rb.untracked.length === 0) return vanished;
+	await mapWithConcurrencyLimit([...rb.untracked], 16, async entry => {
+		try {
+			await fs.lstat(path.join(rb.repoRoot, entry));
+		} catch (error) {
+			if (!isEnoent(error) && !isEnotdir(error)) throw error;
+			vanished.add(entry);
+		}
+	});
+	return vanished;
+}
+
+/**
+ * The vanished paths the task left as the isolation held them at baseline: their
+ * section in the current untracked patch equals their baseline section. Those are
+ * no change of the task's, so the delta leaves them out. A vanished path the task
+ * modified or created keeps its section and lands as a creation.
+ */
+function unchangedVanished(vanished: ReadonlySet<string>, baselinePatch: string, currentPatch: string): Set<string> {
+	if (vanished.size === 0) return new Set();
+	const baselineSections = patchSectionsByPath(baselinePatch);
+	const currentSections = patchSectionsByPath(currentPatch);
+	return new Set([...vanished].filter(file => currentSections.get(file) === baselineSections.get(file)));
+}
+
+/**
+ * The `diff --git` section of `patch` for each file it touches, keyed by that path.
+ * Trailing newlines are dropped: captureUntrackedPatch joins the per-file diffs
+ * with a newline, so a section ends in one newline or two depending on whether
+ * another file follows it in that patch.
+ */
+function patchSectionsByPath(patch: string): Map<string, string> {
+	const sections = new Map<string, string>();
+	for (const section of splitPatchSections(patch)) {
+		const body = section.replace(/\n+$/, "");
+		for (const file of patchSectionPaths(section)) sections.set(file, body);
+	}
+	return sections;
+}
+
 async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRepoDir = repoDir): Promise<string> {
 	const repo = vcs.requireGit(repoDir);
 	const objectRepo = objectRepoDir === repoDir ? repo : vcs.requireGit(objectRepoDir);
 	const currentHead = (await repo.headSha()) ?? "";
 	const currentStaged = await repo.diffText({ binary: true, cached: true });
 	const currentUnstaged = await repo.diffText({ binary: true });
+	const vanished = await parentVanishedUntracked(repoDir, rb);
 	const currentUntracked = await repo.lsFiles(true, true);
 	const currentUntrackedPatch = await captureUntrackedPatch(repoDir, currentUntracked, repo);
+	const unchanged = unchangedVanished(vanished, rb.untrackedPatch, currentUntrackedPatch);
 	const committedPatch =
 		currentHead && currentHead !== rb.headCommit ? await diffTreeOrEmpty(repo, rb.headCommit, currentHead) : "";
 
 	const baselineTree = await writeSyntheticTree(objectRepoDir, rb.headCommit, [
 		rb.staged,
 		rb.unstaged,
-		rb.untrackedPatch,
+		vanished.size === 0 ? rb.untrackedPatch : omitPatchFiles(rb.untrackedPatch, vanished),
 	]);
 	const currentTree = await writeSyntheticTree(objectRepoDir, rb.headCommit, [
 		committedPatch,
 		currentStaged,
 		currentUnstaged,
-		currentUntrackedPatch,
+		unchanged.size === 0 ? currentUntrackedPatch : omitPatchFiles(currentUntrackedPatch, unchanged),
 	]);
 
 	return diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
@@ -785,6 +847,13 @@ function collectWipPatches(wip: BaselineWipContext | undefined): string[] {
 function filterPatchFiles(patch: string, files: ReadonlySet<string>): string {
 	return splitPatchSections(patch)
 		.filter(section => patchSectionPaths(section).some(file => files.has(file)))
+		.join("");
+}
+
+/** Drop the `diff --git` sections of `patch` that touch one of `files`. */
+function omitPatchFiles(patch: string, files: ReadonlySet<string>): string {
+	return splitPatchSections(patch)
+		.filter(section => !patchSectionPaths(section).some(file => files.has(file)))
 		.join("");
 }
 

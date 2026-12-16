@@ -1,16 +1,9 @@
 <system-reminder>
-Your bash calls left {{count}} process{{#if plural}}es{{/if}} running:
-{{#each processes}}
-- pid {{pid}} ({{kind}}, started {{age}} ago): `{{command}}`
-{{/each}}
+This session has {{count}} unregistered background process{{ "es" if plural }}:
+{% for process in processes %}
+- {% if process.jobId %}proc://{{ process.jobId }}, {% endif %}pid {{ process.pid }} ({{ process.kind }}, started {{ process.age }} ago): `{{ process.command }}`
+{% endfor %}
 
-For each one, decide now:
-- Keep it: register it with `o2ctl services add <name> <pid>` so it is supervised, listed and stoppable like any service.
-- Otherwise kill it (`kill <pid>`) if you no longer need it.
-{{#if hasAmpersand}}
-`&` processes not registered as a service are killed when this session ends.
-{{/if}}
-{{#if hasNohup}}
-`nohup` processes are never killed for you: if you keep one, it must be registered as a service.
-{{/if}}
+An inherited session tag is not proof of ownership. NEVER adopt or kill another tool's self-managed daemon; report any cleanup risk instead.
+Your unregistered jobs survive turns, not session end, including `nohup`. {% if servicesEnabled %}Need supervision? Adopt your own service with `o2ctl services add <name> <pid>`. {% endif %}Otherwise `wait` for a needed tracked job or stop it if no longer needed.
 </system-reminder>

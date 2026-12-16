@@ -1,7 +1,7 @@
 import * as path from "node:path";
-import { readUInt16BE, readUInt16LE } from "./bytes";
+import { assertByteRange, readUInt16BE, readUInt16LE } from "./bytes";
 import { ensureParentDirectories, upsertArchiveEntry } from "./entries";
-import { ArchiveError } from "./error";
+import { ArchiveError, toArchiveError } from "./error";
 import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
 import { assertArchivePathBytes, normalizeArchiveEntryPath, normalizeArchiveLookupPath } from "./paths";
 import { readAllBytes } from "./source";
@@ -89,20 +89,8 @@ function align(value: number, alignment: number): number {
 	return remainder === 0 ? value : value + alignment - remainder;
 }
 
-function requireRange(bytes: Uint8Array, start: number, end: number, what: string): void {
-	if (
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		start < 0 ||
-		end < start ||
-		end > bytes.byteLength
-	) {
-		throw new ArchiveError(`Invalid CPIO archive: truncated ${what}`);
-	}
-}
-
 function parseDigits(bytes: Uint8Array, offset: number, length: number, radix: 8 | 16, field: string): number {
-	requireRange(bytes, offset, offset + length, `${field} field`);
+	assertByteRange(bytes, offset, offset + length, `${field} field`, "CPIO");
 	let value = 0;
 	for (let index = offset; index < offset + length; index++) {
 		const code = bytes[index]!;
@@ -119,11 +107,11 @@ function parseDigits(bytes: Uint8Array, offset: number, length: number, radix: 8
 }
 
 function parseHeader(bytes: Uint8Array, offset: number): ParsedHeader {
-	requireRange(bytes, offset, offset + 2, "header");
+	assertByteRange(bytes, offset, offset + 2, "header", "CPIO");
 	const first = bytes[offset]!;
 	const second = bytes[offset + 1]!;
 	if ((first === 0xc7 && second === 0x71) || (first === 0x71 && second === 0xc7)) {
-		requireRange(bytes, offset, offset + BINARY_HEADER_SIZE, "old binary header");
+		assertByteRange(bytes, offset, offset + BINARY_HEADER_SIZE, "old binary header", "CPIO");
 		const littleEndian = first === 0xc7;
 		const read16 = littleEndian ? readUInt16LE : readUInt16BE;
 		const read32Words = (fieldOffset: number): number =>
@@ -142,10 +130,10 @@ function parseHeader(bytes: Uint8Array, offset: number): ParsedHeader {
 		};
 	}
 
-	requireRange(bytes, offset, offset + 6, "magic");
+	assertByteRange(bytes, offset, offset + 6, "magic", "CPIO");
 	const magic = String.fromCharCode(...bytes.subarray(offset, offset + 6));
 	if (magic === "070701" || magic === "070702") {
-		requireRange(bytes, offset, offset + NEWC_HEADER_SIZE, "new ASCII header");
+		assertByteRange(bytes, offset, offset + NEWC_HEADER_SIZE, "new ASCII header", "CPIO");
 		const field = (index: number, name: string): number => parseDigits(bytes, offset + 6 + index * 8, 8, 16, name);
 		const checksum = field(12, "checksum");
 		if (magic === "070701" && checksum !== 0) {
@@ -166,7 +154,7 @@ function parseHeader(bytes: Uint8Array, offset: number): ParsedHeader {
 		};
 	}
 	if (magic === "070707") {
-		requireRange(bytes, offset, offset + ODC_HEADER_SIZE, "portable ASCII header");
+		assertByteRange(bytes, offset, offset + ODC_HEADER_SIZE, "portable ASCII header", "CPIO");
 		const field6 = (fieldOffset: number, name: string): number =>
 			parseDigits(bytes, offset + fieldOffset, 6, 8, name);
 		return {
@@ -233,9 +221,9 @@ export function readCpioEntriesFromBuffer(bytes: Uint8Array, options: FormatRead
 		const dataOffset = align(nameEnd, header.alignment);
 		const dataEnd = dataOffset + header.fileSize;
 		const nextOffset = align(dataEnd, header.alignment);
-		requireRange(bytes, nameStart, nameEnd, "member name");
-		requireRange(bytes, dataOffset, dataEnd, "member data");
-		requireRange(bytes, dataEnd, nextOffset, "member padding");
+		assertByteRange(bytes, nameStart, nameEnd, "member name", "CPIO");
+		assertByteRange(bytes, dataOffset, dataEnd, "member data", "CPIO");
+		assertByteRange(bytes, dataEnd, nextOffset, "member padding", "CPIO");
 		if (bytes[nameEnd - 1] !== 0) throw new ArchiveError("Invalid CPIO archive: member name is not NUL-terminated");
 		for (let index = nameStart; index < nameEnd - 1; index++) {
 			if (bytes[index] === 0) throw new ArchiveError("Invalid CPIO archive: member name contains an embedded NUL");
@@ -371,8 +359,7 @@ export const readCpio: FormatReader = async (source, options) => {
 		assertInMemorySize(source.size, options.limits);
 		return readCpioEntriesFromBuffer(await readAllBytes(source), options);
 	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 };
 

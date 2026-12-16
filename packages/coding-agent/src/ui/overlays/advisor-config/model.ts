@@ -5,6 +5,7 @@
  */
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import type {
 	AdvisorConfig,
@@ -51,6 +52,7 @@ export interface AdvisorConfigCallbacks {
 /** What the overlay reads from the session. */
 export interface AdvisorConfigDeps {
 	getAvailableModels(): Model[];
+	resolveModel(selector: string): Model | undefined;
 	/** Recently used model selectors (`provider/id`), newest first: the picker's "Recent" group. */
 	readonly mruOrder: readonly string[];
 	readonly defaultToolNames: ReadonlySet<string>;
@@ -99,14 +101,9 @@ export function formatReviewCadence(advisor: AdvisorConfig): string {
 
 /** What one explicit catch-up policy does. */
 export function describeSyncBacklogMode(mode: AdvisorSyncBacklog): string {
-	switch (mode) {
-		case "off":
-			return "Never wait for this advisor's backlog.";
-		case "strict":
-			return "Wait for all of this advisor's scheduled reviews; no wall-clock cap.";
-		default:
-			return `Wait until fewer than ${mode} scheduled reviews remain (30s cap).`;
-	}
+	if (mode === "off") return "Never wait for this advisor's backlog.";
+	if (mode === "strict") return "Wait for all of this advisor's scheduled reviews; no wall-clock cap.";
+	return `Wait until fewer than ${mode} scheduled reviews remain (30s cap).`;
 }
 
 /** `1234567` → `1.2M`, `200000` → `200k`, `8192` → `8.2k`. */
@@ -122,6 +119,7 @@ export interface ModelEntry {
 	/** `provider/id`. */
 	readonly selector: string;
 	readonly provider: string;
+	readonly providerLabel: string;
 	readonly id: string;
 	readonly model: Model;
 	/** In the "Recent" group. */
@@ -133,20 +131,17 @@ export function modelCatalogue(models: readonly Model[], mruOrder: readonly stri
 	const entries = new Map<string, ModelEntry>();
 	for (const model of models) {
 		const selector = `${model.provider}/${model.id}`;
-		if (entries.has(selector)) continue;
-		entries.set(selector, {
-			selector,
-			provider: model.provider,
-			id: model.id,
-			model,
-			recent: mruOrder.includes(selector),
-		});
+		if (!entries.has(selector))
+			entries.set(selector, {
+				selector,
+				provider: model.provider,
+				providerLabel: providerDisplayName(model.provider),
+				id: model.id,
+				model,
+				recent: mruOrder.includes(selector),
+			});
 	}
-	const recent: ModelEntry[] = [];
-	for (const selector of mruOrder) {
-		const entry = entries.get(selector);
-		if (entry) recent.push(entry);
-	}
+	const recent = mruOrder.flatMap(selector => entries.get(selector) ?? []);
 	const rest = [...entries.values()]
 		.filter(entry => !entry.recent)
 		.sort((a, b) => a.selector.localeCompare(b.selector));
@@ -161,12 +156,11 @@ export function modelPrice(model: Model, separator: string): string {
 
 /** The highlighted model's facts line: id, context, output, price, reasoning. */
 export function modelDetail(model: Model): string {
-	const parts = [
+	return [
 		model.id,
 		`${formatCompactCount(model.contextWindow ?? 0)} ctx`,
 		`${formatCompactCount(model.maxTokens ?? 0)} out`,
 		`${modelPrice(model, "/")} per M`,
-	];
-	if (model.reasoning) parts.push("reasoning");
-	return parts.join(" · ");
+		...(model.reasoning ? ["reasoning"] : []),
+	].join(" · ");
 }

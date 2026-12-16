@@ -5,24 +5,15 @@
  * own undo history, and the box opens in the start mode.
  */
 import { describe, expect, test } from "bun:test";
-import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import type { DialogVim } from "../../../../src/ui/composer/vim-editor";
 import { HookEditor } from "../../../../src/ui/overlays/panels/hook-dialogs";
+import { findKind } from "../../../helpers/overlay-terminal";
 import { sendKey } from "../../composer/harness";
-
-function findKind(root: UiNode, kind: string): UiNode | undefined {
-	if (root.kind === kind) return root;
-	for (const child of root.children()) {
-		const hit = findKind(child, kind);
-		if (hit) return hit;
-	}
-	return undefined;
-}
 
 function hookEditor(prefill: string, vim: DialogVim | undefined) {
 	const cancelled: string[] = [];
-	const submitted: string[] = [];
 	const root = createRoot(
 		() =>
 			resolveChildren(() => (
@@ -30,7 +21,7 @@ function hookEditor(prefill: string, vim: DialogVim | undefined) {
 					title="Edit the message"
 					prefill={prefill}
 					vim={vim}
-					onSubmit={text => submitted.push(text)}
+					onSubmit={() => {}}
 					onCancel={text => cancelled.push(text)}
 				/>
 			))()[0]!,
@@ -38,19 +29,12 @@ function hookEditor(prefill: string, vim: DialogVim | undefined) {
 	const field = findKind(root, "editor")!;
 	return {
 		cancelled,
-		submitted,
 		press(raw: string) {
 			for (const event of decodeInput(raw, { kitty: true }))
 				if (event.type === "key") sendKey(root, field, event.key);
 		},
-		text: (): string => {
-			const props = field.props();
-			return "text" in props && typeof props.text === "string" ? props.text : "";
-		},
-		mode: (): string | undefined => {
-			const props = field.props();
-			return "mode" in props && typeof props.mode === "string" ? props.mode : undefined;
-		},
+		text: () => (field.props() as { text?: string }).text ?? "",
+		mode: () => (field.props() as { mode?: string }).mode,
 	};
 }
 

@@ -18,6 +18,12 @@ import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 /** What a blocked run waits on: an approval (`permission`) or an answer (`question`). */
 export type BlockedKind = "permission" | "question";
 
+/**
+ * What an open dialog waits on: a {@link BlockedKind} reports the run `blocked`; `user`, a dialog the
+ * user opened themselves (a paste, a command, a key), reports nothing, since they are already there.
+ */
+export type DialogKind = BlockedKind | "user";
+
 /** A dialog waiting on the user; `msg` says for what. */
 export type BlockedStatus = { readonly state: "blocked"; readonly kind: BlockedKind; readonly msg?: string };
 
@@ -128,7 +134,7 @@ const promptZones = signal(true);
 /**
  * Whether user messages mark OSC 133 prompt zones (reactive; the transcript's
  * user-message models read it). Off while a confirmed OSC 7501 receiver holds a
- * `working` or `blocked` record: a mark drops it on every redraw (#17307).
+ * `working` or `blocked` record: emitting a mark drops it (#17307).
  * Unknown terminals keep their prompt navigation.
  */
 export const promptZonesEnabled: Accessor<boolean> = () => promptZones();
@@ -148,6 +154,22 @@ function syncPromptZones(): void {
 export function setRunStatus(status: RunFlowStatus): void {
 	runtime.status = status;
 	publish();
+}
+
+/**
+ * Report `working` for a prompt the UI accepted, ahead of the `agent_start` its
+ * preparation (input hooks, `before_agent_start`, pre-prompt compaction) delays.
+ * The returned settle goes back to `idle` unless a later transition replaced the
+ * hold, so a prompt withdrawn, failed, or consumed without a turn does not stay
+ * `working`. A status already `working` is left to whatever reported it.
+ */
+export function holdAcceptedRun(): () => void {
+	if (runtime.status.state === "working") return () => {};
+	const held: RunFlowStatus = { state: "working" };
+	setRunStatus(held);
+	return () => {
+		if (runtime.status === held) setRunStatus({ state: "idle" });
+	};
 }
 
 /**

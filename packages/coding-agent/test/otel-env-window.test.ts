@@ -1,17 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /**
- * OTEL_* values from OMP's own `.env` files stay out of `process.env`; the
- * OpenTelemetry SDK only sees them inside `withOmpOtelEnv` while it constructs
- * its exporters. The exporter case is the guard for that one SDK assumption: a
- * dependency bump that moves env reads from construction to export time makes it
- * fail instead of silently exporting to the default endpoint without auth.
+ * OTEL_* values from OMP's own `.env` files stay out of `process.env`; the OpenTelemetry SDK only sees
+ * them inside `withOmpOtelEnv` while constructing exporters. The exporter case guards that SDK assumption:
+ * moving env reads to export time would silently export to the default endpoint without auth.
  */
 const probePath = path.join(import.meta.dir, "otel-env-window-probe.ts");
-const tempDirs: string[] = [];
+const tempDirs: TempDir[] = [];
 
 // Every variable `dirs.ts` consults to pick the profile, agent dir or config/state roots. A probe child
 // must not inherit any of them from the developer's shell (e.g. OMP_PROFILE beats PI_PROFILE, and a
@@ -26,7 +24,7 @@ const DIR_RESOLUTION_ENV_RESET = {
 };
 
 afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { force: true, recursive: true })));
+	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 }, 30_000);
 
 interface ReceivedRequest {
@@ -52,11 +50,12 @@ async function runProbe(mode: ProbeMode, extraAgentEnv: string[] = []) {
 		},
 	});
 	try {
-		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-otel-window-"));
-		tempDirs.push(home);
-		const agentDir = path.join(home, "agent");
-		const cwd = path.join(home, "project");
-		await fs.mkdir(cwd, { recursive: true });
+		const tmp = TempDir.createSync("omp-otel-window-");
+		tempDirs.push(tmp);
+		const home = tmp.path();
+		const agentDir = tmp.join("agent");
+		const cwd = tmp.join("project");
+		fs.mkdirSync(cwd);
 		await Bun.write(
 			path.join(agentDir, ".env"),
 			mode === "gate"
@@ -146,24 +145,35 @@ describe("OMP-owned OTEL_* and the OpenTelemetry SDK", () => {
 		expect(requestsTo(requests, "metrics").some(request => request.body.includes("probe.counter"))).toBe(true);
 	}, 30_000);
 
-	it("honors OTEL_LOG_LEVEL=none from the agent .env", async () => {
-		const { requests } = await runProbe("init-log-none", ["OTEL_LOG_LEVEL=none"]);
-		expect(requestsTo(requests, "traces").length).toBeGreaterThan(0);
-		expect(requestsTo(requests, "logs")).toEqual([]);
-	}, 30_000);
-
-	it("honors OTEL_LOGS_EXPORTER=none and OTEL_METRICS_EXPORTER=none from the agent .env", async () => {
-		const { requests } = await runProbe("init", ["OTEL_LOGS_EXPORTER=none", "OTEL_METRICS_EXPORTER=none"]);
-		expect(requestsTo(requests, "traces").length).toBeGreaterThan(0);
-		expect(requestsTo(requests, "logs")).toEqual([]);
-		expect(requestsTo(requests, "metrics")).toEqual([]);
-	}, 30_000);
-
-	it("honors OTEL_TRACES_EXPORTER=none from the agent .env", async () => {
-		const { requests } = await runProbe("init", ["OTEL_TRACES_EXPORTER=none"]);
-		expect(requestsTo(requests, "traces")).toEqual([]);
-		expect(requestsTo(requests, "logs").length).toBeGreaterThan(0);
-	}, 30_000);
+	it.each<[string, ProbeMode, string[], Record<"traces" | "logs" | "metrics", boolean | undefined>]>([
+		[
+			"OTEL_LOG_LEVEL=none",
+			"init-log-none",
+			["OTEL_LOG_LEVEL=none"],
+			{ traces: true, logs: false, metrics: undefined },
+		],
+		[
+			"OTEL_LOGS_EXPORTER=none and OTEL_METRICS_EXPORTER=none",
+			"init",
+			["OTEL_LOGS_EXPORTER=none", "OTEL_METRICS_EXPORTER=none"],
+			{ traces: true, logs: false, metrics: false },
+		],
+		[
+			"OTEL_TRACES_EXPORTER=none",
+			"init",
+			["OTEL_TRACES_EXPORTER=none"],
+			{ traces: false, logs: true, metrics: undefined },
+		],
+	])(
+		"honors %s from the agent .env",
+		async (_label, mode, env, exported) => {
+			const { requests } = await runProbe(mode, env);
+			for (const [signal, expected] of Object.entries(exported)) {
+				if (expected !== undefined) expect(requestsTo(requests, signal).length > 0, signal).toBe(expected);
+			}
+		},
+		30_000,
+	);
 
 	it("honors OTEL_SDK_DISABLED=true from the agent .env", async () => {
 		const { requests } = await runProbe("init-disabled", ["OTEL_SDK_DISABLED=true"]);

@@ -1,13 +1,4 @@
-/**
- * Collaboration blocks.
- *
- * - `card` `omp.user.collab`: ` «sender» ›` (accent, the sender bold) over
- *   the prompt as a user bubble.
- * - `col` `omp.collab.qrcode`: the symbol in black on white, one cell in;
- *   when the width or the viewport allocation cannot hold it whole, one row
- *   instead: the `Join` link and why the code is hidden (warning), cut to
- *   the width.
- */
+/** Collaboration blocks: the collab user bubble (`omp.user.collab`) and the join QR code (`omp.collab.qrcode`). */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";

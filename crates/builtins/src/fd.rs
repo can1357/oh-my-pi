@@ -25,7 +25,13 @@ use omp_vfs::Metadata;
 use regex::{Regex, RegexBuilder};
 
 use self::exec::{Exec, ExecArgs};
-use crate::host::{AsyncUtility, Host, forward_slash_display};
+use crate::{
+	host::{AsyncUtility, Host, forward_slash_display},
+	root_guard,
+};
+
+/// `fd`'s spelling of the [`root_guard`] escape hatches.
+const ROOT_FLAGS: root_guard::Flags = root_guard::Flags { allow: "--allow-root", depth: Some("--max-depth") };
 
 #[derive(Parser, Debug)]
 #[command(
@@ -156,6 +162,10 @@ pub(crate) struct FdCli {
 	/// Only show search results at the exact given depth.
 	#[arg(long = "exact-depth", value_name = "depth")]
 	exact_depth: Option<usize>,
+
+	/// Permit searching a filesystem root such as / deeper than --max-depth 2.
+	#[arg(long = "allow-root")]
+	allow_root: bool,
 
 	/// Exclude files/directories that match the given glob pattern.
 	#[arg(short = 'E', long = "exclude", value_name = "pattern")]
@@ -441,23 +451,26 @@ struct Filter {
 }
 
 impl Filter {
-	/// The walk's verdict on `entry`: kept when it matches; pruned with its
-	/// subtree when an `--ignore-file` ignores it, `--exclude` matches it, it
-	/// holds an `--ignore-contain` name, or it matches under `--prune`.
+	/// The walk's verdict on `entry`: kept when it matches, a matching
+	/// directory's subtree pruned under `--prune`; dropped with its subtree
+	/// when an `--ignore-file` ignores it, `--exclude` matches it, or it holds
+	/// an `--ignore-contain` name.
 	fn decide(&self, worker: &mut Worker<'_>, entry: &Entry<'_>) -> Action {
 		let is_dir = entry.file_type == FileType::Dir;
 		let path = worker.abs(entry);
 		if self.ignored(path, is_dir) || self.excludes.matches(path, &self.base_dir) {
 			return if is_dir { Action::SkipDir } else { Action::Skip };
 		}
-		let target = match_target(path, &self.base_dir, self.full_path);
-		if is_dir && (self.holds_marker(path) || (self.prune && self.matcher.matches(&target))) {
+		if is_dir && self.holds_marker(path) {
 			return Action::SkipDir;
 		}
-		if entry.depth >= self.min_depth && self.accepts(entry, &target) {
-			Action::Continue
-		} else {
+		let target = match_target(path, &self.base_dir, self.full_path);
+		if entry.depth < self.min_depth || !self.accepts(entry, &target) {
 			Action::Skip
+		} else if self.prune && is_dir {
+			Action::Prune
+		} else {
+			Action::Continue
 		}
 	}
 
@@ -570,6 +583,14 @@ async fn search(cli: FdCli, base_dir: PathBuf, host: &mut Host) -> io::Result<Se
 
 	let fs = host.vfs();
 	let search_paths = resolve_search_paths(&cli, &base_dir, host)?;
+	if !cli.allow_root {
+		root_guard::check(
+			search_paths.iter().map(|path| &path.resolved),
+			cli.exact_depth.or(cli.max_depth),
+			ROOT_FLAGS,
+		)
+		.map_err(io::Error::other)?;
+	}
 	let mut exec = Exec::new(&cli, &base_dir)?;
 	let types = build_type_filter(&cli.types)?;
 	let filter = Arc::new(Filter {
@@ -1432,6 +1453,17 @@ mod tests {
 		tree
 	}
 
+	/// Failure mode: `fd x /` walked the whole disk for hours.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn refuses_to_search_the_filesystem_root() {
+		let tree = seeded_tree("root");
+		let (code, capture) = run_async_util::<FdCli>(&["--max-depth", "3", "needle", "/"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (2, ""));
+		let err = capture.err();
+		assert!(err.starts_with("fd: refusing") && err.contains("--allow-root"), "stderr: {err}");
+	}
+
 	/// Matches print in path order; `.fdignore` beats `.gitignore` and prunes
 	/// directories, and `-E`, `--min-depth`, and `--size` apply during the
 	/// walk.
@@ -1472,6 +1504,35 @@ mod tests {
 		assert_eq!(found(&["--exact", "a.txt"]).await, ["a.txt"]);
 		assert!(found(&["--exact", "A.txt"]).await.is_empty());
 		assert_eq!(found(&["--exact", "-i", "A.TXT"]).await, ["a.txt"]);
+	}
+
+	/// Failure mode: `fd --prune` printed nothing, dropping each matching
+	/// directory instead of listing it and skipping only its contents.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn prune_lists_matching_directories_but_not_their_contents() {
+		let tree = Builder::new().prefix("fd-prune").tempdir().expect("tempdir");
+		for path in ["p/node_modules/dep/node_modules/inner.js", "q/src/node_modules/z.js"] {
+			let path = tree.path().join(path);
+			fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+			fs::write(path, "").expect("write");
+		}
+		let found = async |args: &[&str]| {
+			let (code, capture) = run_async_util::<FdCli>(args, "", tree.path()).await;
+			assert_eq!(code, 0, "{args:?}: {:?}", capture.stderr());
+			let mut lines = capture.out().lines().map(str::to_owned).collect::<Vec<_>>();
+			lines.sort();
+			lines
+		};
+		assert_eq!(found(&["-u", "-t", "d", "--prune", "^node_modules$"]).await, [
+			"p/node_modules/",
+			"q/src/node_modules/"
+		]);
+		// Only a match is pruned: a directory the pattern names but `-t f`
+		// rejects is still searched.
+		assert_eq!(found(&["-u", "-t", "f", "--prune", r"^(node_modules|.*\.js)$"]).await, [
+			"p/node_modules/dep/node_modules/inner.js",
+			"q/src/node_modules/z.js"
+		]);
 	}
 
 	/// `a.txt`, `-dash/c.md`, and `sub/b.tar.gz` under a canonical root, so

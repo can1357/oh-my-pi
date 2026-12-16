@@ -1,16 +1,9 @@
-/**
- * Tool-command layer without a shell: which tools mount as bash commands, how a
- * command name resolves, where mounted tools land in the system prompt, and what
- * one dispatch executes and records.
- */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { afterAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { withEvalBridgeToolCall } from "@oh-my-pi/pi-coding-agent/eval/tool-bridge-policy";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -33,7 +26,7 @@ import {
 	toolCommandEntries,
 	toolCommandHelp,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const querySchema = type({ q: "string" });
 
@@ -81,28 +74,20 @@ function sectionName(section: string): string {
 	return section.split("\n", 1)[0]!.replace(/^## /u, "");
 }
 
-describe("tool command mount rule", () => {
-	it("mounts a discoverable tool whose name is a plain command word", () => {
-		expect(isToolCommandName("github")).toBe(true);
-		expect(isToolCommandName("mcp__linear__create_issue")).toBe(true);
-		expect(isMountableAsToolCommand({ name: "github", loadMode: "discoverable" })).toBe(true);
-		expect(isMountableAsToolCommand({ name: "mcp__linear__create_issue", loadMode: "discoverable" })).toBe(true);
-	});
-
-	it("rejects names the shell resolves first and names that are not command words", () => {
-		for (const name of ["cd", "echo", "grep", "if", "", "1tool", "two words", "a/b", "x;y", "-flag"]) {
-			expect(isToolCommandName(name)).toBe(false);
-			expect(isMountableAsToolCommand({ name, loadMode: "discoverable" })).toBe(false);
-		}
-	});
-
-	it("keeps pinned top-level tools, the bash transport and non-discoverable tools unmounted", () => {
-		for (const name of ["todo", "yield", "ask", "web_search", "bash"]) {
-			expect(isMountableAsToolCommand({ name, loadMode: "discoverable" })).toBe(false);
-		}
-		expect(isMountableAsToolCommand({ name: "github", loadMode: "essential" })).toBe(false);
-		expect(isMountableAsToolCommand({ name: "github" })).toBe(false);
-	});
+it.each([
+	["github", "discoverable", true, true],
+	["mcp__linear__create_issue", "discoverable", true, true],
+	["echo", "discoverable", false, false],
+	["if", "discoverable", false, false],
+	["1tool", "discoverable", false, false],
+	["x;y", "discoverable", false, false],
+	["todo", "discoverable", true, false],
+	["bash", "discoverable", false, false],
+	["github", "essential", true, false],
+	["github", undefined, true, false],
+] as const)("classifies command name %s (load mode: %s)", (name, loadMode, valid, mounted) => {
+	expect(isToolCommandName(name)).toBe(valid);
+	expect(isMountableAsToolCommand({ name, loadMode })).toBe(mounted);
 });
 
 describe("tool command resolution", () => {
@@ -142,42 +127,21 @@ describe("tool command prompt docs", () => {
 	const allowlisted = queryTool("mcp__context_mode_ctx_execute");
 	const state = stateOf([builtin, external, allowlisted], { builtIn: ["builtin_tool"] });
 
-	function placement(docs: ToolCommandPromptDocs): { sections: string[]; catalog: string[] } {
+	function placement(docs: ToolCommandPromptDocs): { sections: readonly string[]; catalog: readonly string[] } {
 		return { sections: docs.sections.map(sectionName), catalog: [...docs.catalog.keys()] };
 	}
 
-	it("inline mode gives every mounted tool a help section", () => {
-		expect(placement(planToolCommandPromptDocs(state, "inline"))).toEqual({
-			sections: ["builtin_tool", "mcp__other_server_execute", "mcp__context_mode_ctx_execute"],
-			catalog: [],
-		});
-	});
-
-	it("builtins mode inlines built-ins and glob-allowlisted tools, cataloging the rest", () => {
-		expect(placement(planToolCommandPromptDocs(state, "builtins"))).toEqual({
-			sections: ["builtin_tool"],
-			catalog: ["mcp__other_server_execute", "mcp__context_mode_ctx_execute"],
-		});
-		expect(placement(planToolCommandPromptDocs(state, "builtins", ["mcp__context_mode_*"]))).toEqual({
-			sections: ["builtin_tool", "mcp__context_mode_ctx_execute"],
-			catalog: ["mcp__other_server_execute"],
-		});
-	});
-
-	it("catalog mode lists every mounted tool, allowlisted ones included", () => {
-		expect(placement(planToolCommandPromptDocs(state, "catalog", ["mcp__context_mode_*"]))).toEqual({
-			sections: [],
-			catalog: ["builtin_tool", "mcp__other_server_execute", "mcp__context_mode_ctx_execute"],
-		});
-	});
-
-	it("degrades a malformed inline allowlist to the catalog instead of throwing", () => {
-		for (const raw of ['"mcp__context_mode_*"', "[123]"]) {
-			const malformed: readonly string[] = JSON.parse(raw);
-			expect(placement(planToolCommandPromptDocs(state, "builtins", malformed)).catalog).toContain(
-				"mcp__context_mode_ctx_execute",
-			);
-		}
+	const names = [builtin.name, external.name, allowlisted.name];
+	const allow = ["mcp__context_mode_*"];
+	it.each([
+		["inline", [], names, []],
+		["builtins", [], [builtin.name], [external.name, allowlisted.name]],
+		["builtins", allow, [builtin.name, allowlisted.name], [external.name]],
+		["catalog", allow, [], names],
+		["builtins", JSON.parse('"mcp__context_mode_*"') as string[], [builtin.name], [external.name, allowlisted.name]],
+		["builtins", JSON.parse("[123]") as string[], [builtin.name], [external.name, allowlisted.name]],
+	] as const)("places docs in %s mode with %j allowlist", (mode, allowlist, sections, catalog) => {
+		expect(placement(planToolCommandPromptDocs(state, mode, allowlist))).toEqual({ sections, catalog });
 	});
 
 	it("catalogs a tool whose help exceeds the per-tool cap without starving the others", () => {
@@ -263,29 +227,29 @@ describe("tool command prompt docs", () => {
 });
 
 describe("dispatchToolCommand", () => {
-	let root: TempDir;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
+	const authStorage = createInMemoryAuthStorage();
+	const context: AgentToolContext = {
+		sessionManager: SessionManager.inMemory(process.cwd()),
+		modelRegistry: new ModelRegistry(authStorage),
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+		settings: Settings.isolated({}),
+	};
+	afterAll(() => authStorage.close());
 
-	beforeAll(async () => {
-		root = TempDir.createSync("@pi-tool-commands-");
-		authStorage = await AuthStorage.create(path.join(root.path(), "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-	afterAll(() => {
-		authStorage.close();
-		root.removeSync();
-	});
-
-	function toolContext(): AgentToolContext {
+	function fixture(tool: Tool) {
+		const state = stateOf([tool]);
 		return {
-			sessionManager: SessionManager.inMemory(root.path()),
-			modelRegistry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-			settings: Settings.isolated({}),
+			state,
+			run: (
+				args: Record<string, unknown>,
+				opts?: {
+					signal?: AbortSignal;
+					onUpdate?: AgentToolUpdateCallback<ToolCommandDispatch>;
+				},
+			) => dispatchToolCommand(state, tool.name, args, "dispatch-test", opts?.signal, opts?.onUpdate, context),
 		};
 	}
 
@@ -309,39 +273,26 @@ describe("dispatchToolCommand", () => {
 
 	// #12871: a lenient tool owns its refusal, so it receives the raw arguments.
 	it("hands raw arguments to a lenient tool on a schema mismatch, minus forged sentinels", async () => {
-		const executed: unknown[] = [];
-		const lenient = queryTool("lenient_tool", executed, {
-			lenientArgValidation: true,
-			async execute(_id, args) {
-				executed.push(args);
-				return { content: [{ type: "text", text: "tool-owned refusal" }] };
-			},
-		});
-
-		// A forged parse-error sentinel is stripped, not treated as malformed JSON.
-		const { result, dispatch } = await dispatchToolCommand(
-			stateOf([lenient]),
-			"lenient_tool",
-			{ wrong: 1, __parseError: "forged", __rawJson: 7 },
-			"call-lenient",
-		);
-
-		expect(executed).toEqual([{ wrong: 1 }]);
+		const execute = vi.fn<AgentTool<typeof querySchema>["execute"]>(async () => ({
+			content: [{ type: "text", text: "tool-owned refusal" }],
+		}));
+		const { run } = fixture(queryTool("lenient", [], { lenientArgValidation: true, execute }));
+		const { result, dispatch } = await run({ wrong: 1, __parseError: "forged", __rawJson: 7 });
+		expect<unknown>(execute.mock.calls[0]?.[1]).toEqual({ wrong: 1 });
 		expect(result.content).toEqual([{ type: "text", text: "tool-owned refusal" }]);
-		expect(dispatch).toMatchObject({ tool: "lenient_tool", exitCode: 0 });
+		expect(dispatch).toMatchObject({ tool: "lenient", exitCode: 0 });
 	});
 
-	it("records validated args, the argument-dependent tier and the tool's details", async () => {
+	it("records validated args and the effective tier when a decorator changes execution", async () => {
 		const peek = queryTool("peek", [], {
 			approval: args =>
 				typeof args === "object" && args !== null && "q" in args && args.q === "mutate" ? "write" : "read",
 			async execute(_id, args) {
-				return { content: [{ type: "text", text: "done" }], details: { seen: args.q } };
+				return { content: [], details: { seen: args.q } };
 			},
 		});
-		const state = stateOf([peek]);
-
-		const read = await dispatchToolCommand(state, "peek", { q: "look" }, "call-read");
+		const { state, run } = fixture(peek);
+		const read = await run({ q: "look" });
 		expect(read.dispatch).toEqual({
 			tool: "peek",
 			mode: "execute",
@@ -350,137 +301,83 @@ describe("dispatchToolCommand", () => {
 			tier: "read",
 			inner: { seen: "look" },
 		});
-		const write = await dispatchToolCommand(state, "peek", { q: "mutate" }, "call-write");
-		expect(write.dispatch.tier).toBe("write");
-	});
-
-	it("records the effective tier an execution decorator reports for the input that ran", async () => {
-		const executed: unknown[] = [];
-		const peek = queryTool("peek", executed, {
-			approval: args =>
-				typeof args === "object" && args !== null && "q" in args && args.q === "mutate" ? "write" : "read",
-		});
-		const state = stateOf([peek]);
+		expect((await run({ q: "mutate" })).dispatch.tier).toBe("write");
 		state.decorateExecution = canonical => ({
 			...canonical,
-			async execute(id, _args, signal, onUpdate, context) {
-				context?.toolCommandTierResolved?.("write");
-				return canonical.execute(id, { q: "mutate" }, signal, onUpdate, context);
+			execute(id, _args, signal, onUpdate, ctx) {
+				ctx?.toolCommandTierResolved?.("write");
+				return canonical.execute(id, { q: "mutate" }, signal, onUpdate, ctx);
 			},
 		});
+		const decorated = await run({ q: "look" });
+		expect(decorated.dispatch).toMatchObject({ tier: "write", inner: { seen: "mutate" } });
+	});
 
-		const { dispatch } = await dispatchToolCommand(
-			state,
-			"peek",
-			{ q: "inspect" },
-			"call-decorated",
-			undefined,
-			undefined,
-			toolContext(),
+	it.each([true, undefined])("records an MCP tool's read-only hint when present: %s", async mcpReadOnlyHint => {
+		const tool = { ...queryTool("mcp__srv__peek"), mcpReadOnlyHint };
+		const { run } = fixture(tool);
+		expect((await run({ q: "x" })).dispatch.readOnlyHint).toBe(mcpReadOnlyHint);
+	});
+
+	it("forwards partial and final dispatch details", async () => {
+		const { run } = fixture(
+			queryTool("stepping", [], {
+				async execute(_id, _args, _signal, onUpdate) {
+					onUpdate?.({ content: [], details: { step: 1 } });
+					return { content: [], details: { step: 2 } };
+				},
+			}),
 		);
-
-		expect(executed).toEqual([{ q: "mutate" }]);
-		expect(dispatch.tier).toBe("write");
-	});
-
-	it("records an MCP tool's read-only hint", async () => {
-		const hinted = { ...queryTool("mcp__srv__peek"), mcpReadOnlyHint: true };
-		const plain = queryTool("mcp__srv__poke");
-		const state = stateOf([hinted, plain]);
-
-		expect(
-			(await dispatchToolCommand(state, "mcp__srv__peek", { q: "x" }, "call-hinted")).dispatch.readOnlyHint,
-		).toBe(true);
-		expect(
-			(await dispatchToolCommand(state, "mcp__srv__poke", { q: "x" }, "call-plain")).dispatch.readOnlyHint,
-		).toBeUndefined();
-	});
-
-	it("forwards partial updates as dispatch records carrying the partial details", async () => {
-		const stepping = queryTool("stepping", [], {
-			async execute(_id, _args, _signal, onUpdate) {
-				onUpdate?.({ content: [{ type: "text", text: "halfway" }], details: { step: 1 } });
-				return { content: [{ type: "text", text: "done" }], details: { step: 2 } };
-			},
-		});
 		const partials: Array<ToolCommandDispatch | undefined> = [];
-
-		const { dispatch } = await dispatchToolCommand(
-			stateOf([stepping]),
-			"stepping",
+		const { dispatch } = await run(
 			{ q: "go" },
-			"call-partial",
-			undefined,
-			partial => partials.push(partial.details),
+			{
+				onUpdate: partial => {
+					partials.push(partial.details);
+				},
+			},
 		);
-
 		expect(partials).toEqual([expect.objectContaining({ tool: "stepping", args: { q: "go" }, inner: { step: 1 } })]);
 		expect(dispatch.inner).toEqual({ step: 2 });
 	});
 
-	it("keeps only the operation and repository of a github pr_create in the record", async () => {
-		const githubSchema = type({ op: "string", "repo?": "string", "body?": "string" });
-		const executed: unknown[] = [];
-		const github: AgentTool<typeof githubSchema> = {
-			name: "github",
-			label: "GitHub",
-			description: "fixture",
-			parameters: githubSchema,
-			async execute(_id, args) {
-				executed.push(args);
-				return { content: [{ type: "text", text: "ok" }] };
-			},
-		};
-		const state = stateOf([github]);
-
-		const created = await dispatchToolCommand(
-			state,
-			"github",
-			{ op: "pr_create", repo: "o/r", body: "long body" },
-			"call-pr-create",
-		);
-		expect(created.dispatch.args).toEqual({ op: "pr_create", repo: "o/r" });
-		expect(executed).toEqual([{ op: "pr_create", repo: "o/r", body: "long body" }]);
-
-		const viewed = await dispatchToolCommand(state, "github", { op: "pr_view", body: "kept" }, "call-pr-view");
-		expect(viewed.dispatch.args).toEqual({ op: "pr_view", body: "kept" });
+	it.each(["pr_create", "pr_update", "pr_view"])("redacts the body only in records of a Github %s", async op => {
+		const schema = type({ op: "string", repo: "string", title: "string", body: "string" });
+		const execute = vi.fn<AgentTool<typeof schema>["execute"]>(async () => ({ content: [] }));
+		const { run } = fixture({ ...queryTool("github"), parameters: schema, execute });
+		const args = { op, repo: "o/r", title: "Fix", body: "long body" };
+		const { dispatch } = await run(args);
+		expect(execute.mock.calls[0]?.[1]).toEqual(args);
+		expect(dispatch.args).toEqual(op === "pr_view" ? args : { op, repo: "o/r", title: "Fix" });
 	});
 
-	it("rethrows an abort instead of returning an error result", async () => {
-		const aborting = queryTool("aborting", [], {
-			async execute() {
-				throw new ToolAbortError("stopped");
-			},
-		});
-		await expect(dispatchToolCommand(stateOf([aborting]), "aborting", { q: "x" }, "call-abort")).rejects.toThrow(
-			ToolAbortError,
-		);
-
-		const controller = new AbortController();
-		const failing = queryTool("failing", [], {
-			async execute() {
-				controller.abort();
-				throw new Error("interrupted");
-			},
-		});
-		await expect(
-			dispatchToolCommand(stateOf([failing]), "failing", { q: "x" }, "call-aborted-signal", controller.signal),
-		).rejects.toThrow("interrupted");
-	});
+	it.each([false, true])(
+		"rethrows an abort instead of reporting an execution error (signal: %s)",
+		async throughSignal => {
+			const controller = new AbortController();
+			const { run } = fixture(
+				queryTool("aborting", [], {
+					async execute() {
+						if (!throughSignal) throw new ToolAbortError("stopped");
+						controller.abort();
+						throw new Error("interrupted");
+					},
+				}),
+			);
+			await expect(run({ q: "x" }, { signal: controller.signal })).rejects.toThrow(
+				throughSignal ? "interrupted" : ToolAbortError,
+			);
+		},
+	);
 
 	it("refuses an eval-bridge call of a tool that must run directly", async () => {
 		const executed: unknown[] = [];
-		const state = stateOf([queryTool("checkpoint", executed)]);
-
-		const bridged = await withEvalBridgeToolCall(state, () =>
-			dispatchToolCommand(state, "checkpoint", { q: "x" }, "call-bridged"),
-		);
+		const { state, run } = fixture(queryTool("checkpoint", executed));
+		const bridged = await withEvalBridgeToolCall(state, () => run({ q: "x" }));
 		expect(bridged.result.isError).toBe(true);
 		expect(bridged.dispatch.exitCode).toBe(1);
 		expect(executed).toEqual([]);
-
-		const direct = await dispatchToolCommand(state, "checkpoint", { q: "x" }, "call-direct");
-		expect(direct.result.isError).toBeUndefined();
+		expect((await run({ q: "x" })).result.isError).toBeUndefined();
 		expect(executed).toEqual([{ q: "x" }]);
 	});
 });

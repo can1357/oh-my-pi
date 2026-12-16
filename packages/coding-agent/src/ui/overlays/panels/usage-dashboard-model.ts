@@ -11,14 +11,16 @@ import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
-import { formatProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
+import type { AiuTotals } from "../../../session/aiu-billing";
 import { listKeyId } from "../../../config/keybindings/matchers";
 
 export type { UnavailableUsageAccount };
@@ -37,6 +39,8 @@ export type LimitStatus = UsageLimit["status"];
 /** One quota bucket of a provider: the mean across its accounts. */
 export interface QuotaRow {
 	readonly label: string;
+	/** Account-level pooled allowance, never averaged across credentials. */
+	readonly allowance?: UsageLimit;
 	/** Short window tag (`5h`, `7d`, `mo`), kept only when sibling rows share the label. */
 	readonly windowTag?: string;
 	/** Mean used fraction (0..1, above 1 = overage); undefined when no account reports one. */
@@ -140,7 +144,9 @@ export function bucketKey(label: string, limit: UsageLimit): string {
 function accountIdentity(report: UsageReport, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-	return pick(metadata?.email) ?? pick(metadata?.accountId) ?? `account ${index + 1}`;
+	return (
+		pick(metadata?.email) ?? pick(metadata?.accountId) ?? report.limits[0]?.scope.accountId ?? `account ${index + 1}`
+	);
 }
 
 function resetCreditsOf(reports: readonly UsageReport[], nowMs: number): ResetCredits | undefined {
@@ -175,7 +181,7 @@ export function buildProviderCards(
 	unavailable: readonly UnavailableUsageAccount[] = [],
 ): ProviderCard[] {
 	const byProvider = new Map<string, UsageReport[]>();
-	for (const report of collapseSharedUsageReports([...reports])) {
+	for (const report of bindExhaustedUsageWindows(collapseSharedUsageReports([...reports]))) {
 		let list = byProvider.get(report.provider);
 		if (!list) byProvider.set(report.provider, (list = []));
 		list.push(report);
@@ -186,9 +192,16 @@ export function buildProviderCards(
 	for (const [provider, providerReports] of byProvider) {
 		const missing = unavailable.filter(account => account.provider === provider).map(account => account.label);
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
-		for (const report of providerReports) {
+		for (const [index, report] of providerReports.entries()) {
 			for (const limit of report.limits) {
 				const label = formatLimitTitle(limit);
+				if (provider === "google-ai-ultra") {
+					buckets.set(String(index), {
+						label: `${label} · ${accountIdentity(report, index)}`,
+						limits: [limit],
+					});
+					continue;
+				}
 				const key = bucketKey(label, limit);
 				let bucket = buckets.get(key);
 				if (!bucket) buckets.set(key, (bucket = { label, limits: [] }));
@@ -208,6 +221,7 @@ export function buildProviderCards(
 				tag: fullest.window ? windowTag(fullest.window) : undefined,
 				fraction,
 				status: aggregateStatus(limits),
+				allowance: provider === "google-ai-ultra" ? fullest : undefined,
 				resetMs: resetsAt !== undefined && resetsAt > nowMs ? resetsAt - nowMs : undefined,
 				amount: fraction === undefined ? absoluteAmount(limits) : undefined,
 			};
@@ -216,13 +230,9 @@ export function buildProviderCards(
 			[...declared].sort((a, b) => (b.fraction ?? -1) - (a.fraction ?? -1)).slice(0, CARD_MAX_WINDOWS),
 		);
 		const ordered = [...declared.filter(row => leading.has(row)), ...declared.filter(row => !leading.has(row))];
-		const windows: QuotaRow[] = ordered.map(row => ({
-			label: row.label,
-			windowTag: ordered.some(other => other !== row && other.label === row.label) ? row.tag : undefined,
-			fraction: row.fraction,
-			status: row.status,
-			resetMs: row.resetMs,
-			amount: row.amount,
+		const windows: QuotaRow[] = ordered.map(({ tag, ...row }, i) => ({
+			...row,
+			windowTag: ordered.some((other, j) => j !== i && other.label === row.label) ? tag : undefined,
 		}));
 		const resetCredits = resetCreditsOf(providerReports, nowMs);
 		const daybreak = providerReports.flatMap((report, index) =>
@@ -230,13 +240,14 @@ export function buildProviderCards(
 		);
 		const card: ProviderCard = {
 			provider,
-			name: formatProviderName(provider),
+			name: providerDisplayName(provider),
 			accounts: providerReports.length + missing.length,
 			unavailableAccounts: missing,
 			windows,
 			unlimited: windows.length === 0 && missing.length === 0,
 			notes: [...new Set(providerReports.flatMap(report => report.notes ?? []))],
 			idle:
+				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
 				daybreak.length === 0 &&
@@ -244,7 +255,10 @@ export function buildProviderCards(
 			resetCredits,
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
-		cards.push({ card, fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)) });
+		cards.push({
+			card,
+			fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)),
+		});
 	}
 	cards.sort((a, b) => (a.fullest !== b.fullest ? b.fullest - a.fullest : a.card.name.localeCompare(b.card.name)));
 	return cards.map(entry => entry.card);
@@ -356,7 +370,11 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	for (let back = MONTH_DAYS - 1; back >= 0; back--) {
 		const date = addDays(calendar.today, -back);
 		const point = byDay.get(localIso(date));
-		month.push({ date, cost: point?.cost ?? 0, requests: point?.requests ?? 0 });
+		month.push({
+			date,
+			cost: point?.cost ?? 0,
+			requests: point?.requests ?? 0,
+		});
 	}
 	let busiest: ActivityDay | undefined;
 	let activeDays = 0;
@@ -384,8 +402,13 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	};
 }
 
-const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-export const COMPACT_COUNT = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
+	maximumFractionDigits: 0,
+});
+export const COMPACT_COUNT = new Intl.NumberFormat("en-US", {
+	notation: "compact",
+	maximumFractionDigits: 1,
+});
 
 /** `$1,234 · 5.6K requests`. */
 export function activityTotals(calendar: Calendar): string {
@@ -428,11 +451,15 @@ export function resetLabel(nowMs: number, resetMs: number): { text: string; titl
 
 export type UsageView = "overview" | "detail";
 
-export interface UsageDashboardOptions {
+export interface UsageDashboardData {
 	readonly reports: UsageReport[];
+	readonly sessionAiu?: AiuTotals;
 	readonly unavailableAccounts?: readonly UnavailableUsageAccount[];
+}
+
+export interface UsageDashboardOptions extends UsageDashboardData {
 	/** The full `/usage` report of `reports` for Details, per content width. */
-	readonly renderDetail: (width: number, reports: UsageReport[]) => string;
+	readonly renderDetail: (width: number, data: UsageDashboardData) => string;
 	/**
 	 * Stream daily activity: push stored rows at once, again after a sync.
 	 * Rejecting before any push shows the history as unavailable; after one,
@@ -440,7 +467,7 @@ export interface UsageDashboardOptions {
 	 */
 	readonly loadActivity: (push: (points: DailyActivityPoint[]) => void, signal: AbortSignal) => Promise<void>;
 	/** Re-fetch the reports (`r`); null when nothing came back. */
-	readonly refresh?: () => Promise<UsageReport[] | null>;
+	readonly refresh?: () => Promise<UsageDashboardData | null>;
 	readonly onClose: () => void;
 	/** Terminal rows (the sheet fills them). */
 	readonly terminalRows: () => number;
@@ -451,9 +478,9 @@ export interface UsageDashboardOptions {
 export class UsageDashboardModel {
 	/** Bumped on every change either face shows. */
 	readonly rev = signal(0);
-	reports: UsageReport[];
-	cards: ProviderCard[];
-	nowMs: number;
+	data: UsageDashboardData;
+	cards!: ProviderCard[];
+	nowMs!: number;
 	view: UsageView = "overview";
 	/** Terminal scroll of the body (clamped by the painter per width). */
 	scroll = 0;
@@ -473,10 +500,19 @@ export class UsageDashboardModel {
 	readonly loaded: Promise<void>;
 
 	constructor(readonly options: UsageDashboardOptions) {
-		this.reports = options.reports;
-		this.nowMs = this.now();
-		this.cards = buildProviderCards(this.reports, this.nowMs, options.unavailableAccounts);
+		this.data = {
+			reports: options.reports,
+			unavailableAccounts: options.unavailableAccounts,
+		};
+		this.#setData(this.data);
 		this.loaded = this.#load();
+	}
+
+	#setData(data: UsageDashboardData): void {
+		this.data = data;
+		this.nowMs = this.now();
+		this.cards = buildProviderCards(data.reports, this.nowMs, data.unavailableAccounts);
+		this.#detail = null;
 	}
 
 	now(): number {
@@ -512,12 +548,15 @@ export class UsageDashboardModel {
 
 	/** Newest report time (0 without reports). */
 	fetchedAt(): number {
-		return Math.max(0, ...this.reports.map(report => report.fetchedAt ?? 0));
+		return Math.max(0, ...this.data.reports.map(report => report.fetchedAt ?? 0));
 	}
 
 	detailLines(width: number): string[] {
 		if (this.#detail?.width !== width) {
-			this.#detail = { width, lines: this.options.renderDetail(width, this.reports).split("\n") };
+			this.#detail = {
+				width,
+				lines: this.options.renderDetail(width, this.data).split("\n"),
+			};
 		}
 		return this.#detail.lines;
 	}
@@ -540,14 +579,9 @@ export class UsageDashboardModel {
 		this.refreshError = null;
 		this.touch();
 		try {
-			const reports = await refresh();
+			const data = await refresh();
 			if (this.#closed) return;
-			if (reports) {
-				this.reports = reports;
-				this.nowMs = this.now();
-				this.cards = buildProviderCards(reports, this.nowMs, this.options.unavailableAccounts);
-				this.#detail = null;
-			}
+			if (data) this.#setData(data);
 		} catch (error) {
 			this.refreshError = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -571,43 +605,22 @@ export class UsageDashboardModel {
 
 	/** Terminal keys; true when handled. */
 	key(id: string): boolean {
-		switch (listKeyId(id)) {
-			case "escape":
-			case "q":
-				this.back();
-				return true;
-			case "r":
-				void this.refresh();
-				return true;
-			case "tab":
-				this.setView(this.view === "overview" ? "detail" : "overview");
-				return true;
-			case "enter":
-			case "d":
-				if (this.view !== "overview") return false;
-				this.setView("detail");
-				return true;
-			case "up":
-				this.scrollBy(-1);
-				return true;
-			case "down":
-				this.scrollBy(1);
-				return true;
-			case "pageUp":
-				this.scrollBy(-this.viewportRows);
-				return true;
-			case "pageDown":
-				this.scrollBy(this.viewportRows);
-				return true;
-			case "home":
-				this.scroll = 0;
-				this.touch();
-				return true;
-			case "end":
-				this.scrollBy(Number.MAX_SAFE_INTEGER);
-				return true;
-			default:
-				return false;
-		}
+		const key = listKeyId(id);
+		const rows = this.viewportRows;
+		const scroll: Record<string, number> = {
+			up: -1,
+			down: 1,
+			pageUp: -rows,
+			pageDown: rows,
+			home: -Infinity,
+		};
+		if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
+		else if (key === "end") this.scrollBy(Number.MAX_SAFE_INTEGER);
+		else if (key === "escape" || key === "q") this.back();
+		else if (key === "r") void this.refresh();
+		else if (key === "tab") this.setView(this.view === "overview" ? "detail" : "overview");
+		else if ((key === "enter" || key === "d") && this.view === "overview") this.setView("detail");
+		else return false;
+		return true;
 	}
 }

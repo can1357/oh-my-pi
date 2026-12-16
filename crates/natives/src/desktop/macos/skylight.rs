@@ -18,6 +18,7 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{
 	CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventType,
 };
+use objc2_foundation::NSProcessInfo;
 use parking_lot::Mutex;
 
 use super::{
@@ -132,7 +133,8 @@ struct ForegroundSpi {
 	/// Differs from the front process while a panel of another process, such
 	/// as Spotlight or a launcher, has the keyboard.
 	get_key_focus: Option<SLPSGetKeyFocusProcessFn>,
-	post_record:   SLPSPostEventRecordToFn,
+	/// `None` below macOS 15 ([`records_encodable`]).
+	post_record:   Option<SLPSPostEventRecordToFn>,
 	psn:           PsnLookup,
 	conditional:   Option<ConditionalFront>,
 }
@@ -233,10 +235,25 @@ fn resolve_foreground() -> Option<ForegroundSpi> {
 		set_front: symbol(c"_SLPSSetFrontProcessWithOptions")?,
 		get_front: symbol(c"_SLPSGetFrontProcess")?,
 		get_key_focus: symbol(c"SLPSGetKeyFocusProcess"),
-		post_record: symbol(c"SLPSPostEventRecordTo")?,
+		post_record: if records_encodable() {
+			Some(symbol(c"SLPSPostEventRecordTo")?)
+		} else {
+			None
+		},
 		psn,
 		conditional: resolve_conditional_front(),
 	})
+}
+
+/// Whether `SLPSPostEventRecordTo` can take the hand-built make-key record
+/// ([`make_key_record`]). Below macOS 15 it archives the record with
+/// `NSKeyedArchiver`, which reads part of it as an object pointer and
+/// crashes the process (issue #20951).
+fn records_encodable() -> bool {
+	NSProcessInfo::processInfo()
+		.operatingSystemVersion()
+		.majorVersion
+		>= 15
 }
 
 fn resolve_conditional_front() -> Option<ConditionalFront> {
@@ -456,7 +473,7 @@ pub(super) fn after_cleanup<T>(result: CoreResult<T>, cleanup: CoreResult<()>) -
 /// window, while typing in their own window is not. Presses posted to the HID
 /// event tap advance these counters, omp's own included; events posted to a
 /// pid do not.
-fn hid_counter(event_type: u32) -> u32 {
+pub(super) fn hid_counter(event_type: u32) -> u32 {
 	// SAFETY: HIDSystemState (1) and these public CGEventType values are
 	// defined by CGEventSource.h / CGEventTypes.h; this is a read-only query.
 	unsafe { CGEventSourceCounterForEventType(1, event_type) }
@@ -1450,13 +1467,13 @@ pub(super) fn with_background_watch<T>(
 				.map_err(start_failed)?;
 		}
 		let result = run_then_settle(
+			|| action(TargetVisit(&visited)),
 			|| {
-				let result = action(TargetVisit(&visited));
-				// An AX step's app can come forward as the step returns.
+				// AX can bring an app forward as the step returns. A disarmed
+				// lease can't send it back, so there is nothing to wait for.
 				note_send();
-				result
+				(!lease.lock().disarmed).then_some(BACKGROUND_SETTLE)
 			},
-			BACKGROUND_SETTLE,
 		);
 		drop(stop);
 		let cleanup = observer.join().unwrap_or_else(|_| {
@@ -1803,9 +1820,14 @@ fn guard_focus(
 /// Chrome's Open panel fails with -25205 within 20 ms and Chrome comes to the
 /// front some 20 ms later. A cancel during the settle leaves the action's
 /// result as it was ([`control::settle`]).
-fn run_then_settle<T>(action: impl FnOnce() -> CoreResult<T>, settle: Duration) -> CoreResult<T> {
+fn run_then_settle<T>(
+	action: impl FnOnce() -> CoreResult<T>,
+	settle: impl FnOnce() -> Option<Duration>,
+) -> CoreResult<T> {
 	let result = action();
-	control::settle(settle);
+	if let Some(delay) = settle() {
+		control::settle(delay);
+	}
 	result
 }
 
@@ -2557,7 +2579,7 @@ pub(super) fn with_foreground<T>(
 	})?;
 	let focused = ax::focused_window_id(pid);
 	if preserves_exact_existing_focus(Some(previous.psn), target, focused, wid) {
-		let result = run_then_settle(|| action(false), FOREGROUND_SETTLE);
+		let result = run_then_settle(|| action(false), || Some(FOREGROUND_SETTLE));
 		report_focus_return(false, None, previous.pid);
 		return result;
 	}
@@ -2695,7 +2717,7 @@ pub(super) fn with_foreground<T>(
 	let result = if let Err(error) = prepare {
 		after_cleanup(Err(error), control::cleanup(restore))
 	} else {
-		let result = run_then_settle(|| action(true), FOREGROUND_SETTLE);
+		let result = run_then_settle(|| action(true), || Some(FOREGROUND_SETTLE));
 		after_cleanup(result, control::cleanup(restore))
 	};
 	report_focus_return(handed_back.get(), keyboard.get(), previous.pid);
@@ -3021,14 +3043,19 @@ fn make_window_key_unless_user_acted(
 }
 
 /// The paired make-key records (`0x01`, then `0x02`) that make `wid` the
-/// native key window of its process once that process is in front.
+/// native key window of its process once that process is in front. Where the
+/// records cannot be posted ([`records_encodable`]), nothing is sent and the
+/// front request alone decides the key window.
 fn post_make_key_records(
 	spi: &ForegroundSpi,
 	target: ProcessSerialNumber,
 	wid: u32,
 ) -> CoreResult<()> {
+	let Some(post) = spi.post_record else {
+		return Ok(());
+	};
 	for kind in [0x01, 0x02] {
-		if !post_record(spi.post_record, target, &make_key_record(wid, kind)) {
+		if !post_record(post, target, &make_key_record(wid, kind)) {
 			return Err(DesktopError::input_failed(format!(
 				"window {wid} rejected its make-key record"
 			)));
@@ -3811,7 +3838,7 @@ mod tests {
 		let started = Instant::now();
 		let result: CoreResult<()> = run_then_settle(
 			|| Err(DesktopError::ax_failed("AX action 'AXOpen' failed (AXError(-25205))")),
-			BACKGROUND_SETTLE,
+			|| Some(BACKGROUND_SETTLE),
 		);
 		assert!(started.elapsed() >= BACKGROUND_SETTLE);
 		let error = result.expect_err("the action failed");
@@ -3832,7 +3859,7 @@ mod tests {
 					source.cancel();
 					Ok(7)
 				},
-				FOREGROUND_SETTLE,
+				|| Some(FOREGROUND_SETTLE),
 			)
 		});
 		assert_eq!(result.ok(), Some(7));

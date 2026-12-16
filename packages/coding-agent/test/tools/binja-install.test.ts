@@ -15,7 +15,7 @@ describe("locateBinjaInstall", () => {
 	let serial = 0;
 
 	beforeAll(() => {
-		root = TempDir.createSync("@pi-binja-install-");
+		root = TempDir.createSync("pi-binja-install-");
 	});
 
 	afterAll(() => {
@@ -49,58 +49,23 @@ describe("locateBinjaInstall", () => {
 		expect(locateBinjaInstall(undefined, host("linux", scratch()))).toBeUndefined();
 	});
 
-	it("prefers the configured directory over every other source", () => {
-		const dir = scratch();
-		const configured = install(path.join(dir, "configured"), "linux");
-		const fromEnv = install(path.join(dir, "env"), "linux");
-		const home = path.join(dir, "home");
-		writeLastRun(path.join(home, ".binaryninja"), install(path.join(dir, "lastrun"), "linux"));
-		install(path.join(home, "binaryninja"), "linux");
-
-		expect(locateBinjaInstall(configured, host("linux", home, { BN_INSTALL_DIR: fromEnv }))).toBe(configured);
-	});
-
-	it("treats a configured directory without a core library as final", () => {
-		const dir = scratch();
-		const empty = path.join(dir, "empty");
-		fs.mkdirSync(empty);
-		const fromEnv = install(path.join(dir, "env"), "linux");
-		const home = path.join(dir, "home");
-		writeLastRun(path.join(home, ".binaryninja"), install(path.join(dir, "lastrun"), "linux"));
-		install(path.join(home, "binaryninja"), "linux");
-
-		expect(locateBinjaInstall(empty, host("linux", home, { BN_INSTALL_DIR: fromEnv }))).toBeUndefined();
-	});
-
-	it("uses $BN_INSTALL_DIR ahead of lastrun and the default location", () => {
-		const dir = scratch();
-		const fromEnv = install(path.join(dir, "env"), "linux");
-		const home = path.join(dir, "home");
-		writeLastRun(path.join(home, ".binaryninja"), install(path.join(dir, "lastrun"), "linux"));
-		install(path.join(home, "binaryninja"), "linux");
-
-		expect(locateBinjaInstall(undefined, host("linux", home, { BN_INSTALL_DIR: fromEnv }))).toBe(fromEnv);
-	});
-
-	it("falls through a $BN_INSTALL_DIR that holds no core library", () => {
-		const dir = scratch();
-		const home = path.join(dir, "home");
-		const recorded = install(path.join(dir, "lastrun"), "linux");
-		writeLastRun(path.join(home, ".binaryninja"), recorded);
-
-		expect(locateBinjaInstall(undefined, host("linux", home, { BN_INSTALL_DIR: path.join(dir, "missing") }))).toBe(
-			recorded,
-		);
-	});
-
-	it("uses the lastrun file ahead of the default location", () => {
-		const dir = scratch();
-		const home = path.join(dir, "home");
-		const recorded = install(path.join(dir, "lastrun"), "linux");
-		writeLastRun(path.join(home, ".binaryninja"), recorded);
-		install(path.join(home, "binaryninja"), "linux");
-
-		expect(locateBinjaInstall(undefined, host("linux", home))).toBe(recorded);
+	it("tries configured path, environment, lastrun, then the default location in order", () => {
+		const root = scratch();
+		const home = path.join(root, "home");
+		const recorded = install(path.join(root, "recorded"), "linux");
+		const fallback = install(path.join(home, "binaryninja"), "linux");
+		const envDir = install(path.join(root, "env"), "linux");
+		const configured = install(path.join(root, "configured"), "linux");
+		const userDir = path.join(home, ".binaryninja");
+		writeLastRun(userDir, recorded);
+		const linux = host("linux", home, { BN_INSTALL_DIR: envDir });
+		expect(locateBinjaInstall(configured, linux)).toBe(configured);
+		expect(locateBinjaInstall(root, linux)).toBeUndefined();
+		expect(locateBinjaInstall(undefined, linux)).toBe(envDir);
+		fs.rmSync(envDir, { recursive: true });
+		expect(locateBinjaInstall(undefined, linux)).toBe(recorded);
+		fs.rmSync(userDir, { recursive: true });
+		expect(locateBinjaInstall(undefined, linux)).toBe(fallback);
 	});
 
 	it("reads lastrun from $BN_USER_DIRECTORY instead of the default user folder", () => {
@@ -127,13 +92,6 @@ describe("locateBinjaInstall", () => {
 		expect(locateBinjaInstall(undefined, host("win32", path.join(dir, "winhome"), { APPDATA: appData }))).toBe(
 			winInstall,
 		);
-	});
-
-	it("falls back to ~/binaryninja on Linux", () => {
-		const home = scratch();
-		const fallback = install(path.join(home, "binaryninja"), "linux");
-
-		expect(locateBinjaInstall(undefined, host("linux", home))).toBe(fallback);
 	});
 
 	it("tries the Windows default locations in the documented order", () => {

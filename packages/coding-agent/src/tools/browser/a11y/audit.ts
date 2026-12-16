@@ -5,7 +5,7 @@ import axeSource from "axe-core/axe.min.js" with { type: "text" };
 export interface BrowserA11yOptions {
 	/** Restrict the audit to rules carrying at least one of these axe tags. */
 	tags?: string[];
-	/** Restrict the audit to these axe rule ids. */
+	/** Restrict the audit to these axe rule ids (wins over `tags`). */
 	rules?: string[];
 	/** Audit only the subtree matching this CSS selector. */
 	selector?: string;
@@ -17,23 +17,17 @@ export interface BrowserA11yOptions {
 export interface BrowserA11yNode {
 	/** Selector path; nested arrays preserve shadow-root boundaries. */
 	target: string[] | string[][];
-	/** Truncated outer HTML for the failing node. */
+	/** Truncated outer HTML. */
 	html: string;
-	/** Axe's explanation of why the node failed. */
 	failureSummary: string;
 }
 
 /** One axe-core rule result. */
 export interface BrowserA11yViolation {
-	/** Axe rule id. */
 	id: string;
-	/** Axe impact level, or null when the rule has none. */
 	impact: string | null;
-	/** Human-readable remediation summary. */
 	help: string;
-	/** Axe rule documentation URL. */
 	helpUrl: string;
-	/** Standards and rule-family tags. */
 	tags: string[];
 	/** Total number of failing nodes before the displayed-node limit. */
 	nodeCount: number;
@@ -43,37 +37,16 @@ export interface BrowserA11yViolation {
 
 /** Structured result returned by a browser accessibility audit. */
 export interface BrowserA11yResult {
-	/** Audited page URL. */
 	url: string;
-	/** Accessibility engine identity. */
 	engine: { name: "axe-core"; version: string };
-	/** Counts of rule-level results. */
 	counts: { violations: number; incomplete: number; passes: number };
-	/** Rules with confirmed accessibility violations. */
 	violations: BrowserA11yViolation[];
-	/** Rules needing manual review when requested. */
+	/** Rules needing manual review; empty unless requested. */
 	incomplete: BrowserA11yViolation[];
 }
 
-interface AxeFrameSpec {
-	selector: Array<string | string[]>;
-}
-
 interface AxePartial {
-	frames: AxeFrameSpec[];
-	results: unknown[];
-	environmentData?: unknown;
-}
-
-interface AxeFrameContextResult {
-	partial: AxePartial;
-	frameContexts: unknown[];
-}
-
-interface AxeNodeResult {
-	target: string[] | string[][];
-	html?: string;
-	failureSummary?: string;
+	frames: Array<{ selector: Array<string | string[]> }>;
 }
 
 interface AxeRuleResult {
@@ -82,53 +55,42 @@ interface AxeRuleResult {
 	help: string;
 	helpUrl: string;
 	tags: string[];
-	nodes: AxeNodeResult[];
+	nodes: Array<{ target: string[] | string[][]; html?: string; failureSummary?: string }>;
 }
 
 interface AxeResults {
 	url?: string;
-	testEngine?: { name?: string; version?: string };
+	testEngine?: { version?: string };
 	violations: AxeRuleResult[];
 	incomplete: AxeRuleResult[];
 	passes: AxeRuleResult[];
-}
-
-interface SerializableA11yOptions {
-	tags: string[];
-	rules: string[];
-	selector?: string;
-}
-
-interface AuditTask {
-	frame: Frame | null;
-	selector?: string;
-	frameContext?: unknown;
 }
 
 interface PageQueryRoot {
 	querySelector(selector: string): PageQueryElement | null;
 }
 
-interface PageQueryElement {
+interface PageQueryElement extends PageQueryRoot {
 	shadowRoot: PageQueryRoot | null;
 }
 
 const MAX_RESULT_NODES = 10;
 const MAX_HTML_LENGTH = 300;
 
-function buildEvaluator(params: string[], body: string): (...args: unknown[]) => unknown {
+/**
+ * Page function (params → body) running a private copy of axe-core with `options`
+ * built from `request`. The bundle assigns `window.axe`, so the property is shadowed
+ * for the load and restored after. `iframes` is off where the worker walks frames itself.
+ */
+function buildEvaluator(params: string[], workerFrames: boolean, body: string): (...args: unknown[]) => unknown {
 	return new Function(
 		...params,
 		`const previousAxe = Object.getOwnPropertyDescriptor(window, "axe");
 let agentAxe;
 try {
 	if (previousAxe && !previousAxe.configurable) throw new Error("Accessibility audit world has a locked axe property");
-	Object.defineProperty(window, "axe", {
-		value: undefined,
-		writable: true,
-		enumerable: previousAxe ? previousAxe.enumerable : false,
-		configurable: true,
-	});
+	const enumerable = previousAxe ? previousAxe.enumerable : false;
+	Object.defineProperty(window, "axe", { value: undefined, writable: true, enumerable, configurable: true });
 	const module = { exports: {} };
 	const define = undefined;
 	${axeSource}
@@ -137,60 +99,45 @@ try {
 	if (previousAxe) Object.defineProperty(window, "axe", previousAxe);
 	else delete window.axe;
 }
-${body}`,
-	) as unknown as (...args: unknown[]) => unknown;
-}
-
-const evaluatePartial = buildEvaluator(
-	["request"],
-	`const options = { resultTypes: ["violations", "incomplete", "passes"], iframes: false };
+const options = { resultTypes: ["violations", "incomplete", "passes"]${workerFrames ? ", iframes: false" : ""} };
 if (request.rules.length > 0) options.runOnly = { type: "rule", values: request.rules };
 else if (request.tags.length > 0) options.runOnly = { type: "tag", values: request.tags };
-let context;
+${body}`,
+	) as (...args: unknown[]) => unknown;
+}
+
+/** Page JS declaring the audit `context`: a child frame's context, the validated selector, or the document. */
+const RESOLVE_CONTEXT = `let context = document;
 if (request.frameContext !== undefined) {
 	context = request.frameContext;
 } else if (request.selector !== undefined) {
+	let match;
 	try {
-		if (!document.querySelector(request.selector)) throw new Error("No element matches selector: " + request.selector);
-	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("No element matches selector:")) throw error;
+		match = document.querySelector(request.selector);
+	} catch {
 		throw new Error("Invalid selector: " + request.selector);
 	}
+	if (!match) throw new Error("No element matches selector: " + request.selector);
 	context = request.selector;
-} else {
-	context = document;
-}
+}`;
+
+const evaluatePartial = buildEvaluator(
+	["request"],
+	true,
+	`${RESOLVE_CONTEXT}
 const frameContexts = agentAxe.utils.getFrameContexts(context).map(entry => entry.frameContext);
 return agentAxe.runPartial(context, options).then(partial => ({ partial, frameContexts }));`,
 );
 
-const evaluateFinish = buildEvaluator(
-	["partials", "request"],
-	`const options = { resultTypes: ["violations", "incomplete", "passes"], iframes: false };
-if (request.rules.length > 0) options.runOnly = { type: "rule", values: request.rules };
-else if (request.tags.length > 0) options.runOnly = { type: "tag", values: request.tags };
-return agentAxe.finishRun(partials, options);`,
-);
+const evaluateFinish = buildEvaluator(["partials", "request"], true, "return agentAxe.finishRun(partials, options);");
 
 const evaluateStandalone = buildEvaluator(
 	["request"],
-	`const options = { resultTypes: ["violations", "incomplete", "passes"] };
-if (request.rules.length > 0) options.runOnly = { type: "rule", values: request.rules };
-else if (request.tags.length > 0) options.runOnly = { type: "tag", values: request.tags };
-let context = document;
-if (request.selector !== undefined) {
-	try {
-		if (!document.querySelector(request.selector)) throw new Error("No element matches selector: " + request.selector);
-	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("No element matches selector:")) throw error;
-		throw new Error("Invalid selector: " + request.selector);
-	}
-	context = request.selector;
-}
-return agentAxe.run(context, options);`,
+	false,
+	`${RESOLVE_CONTEXT}\nreturn agentAxe.run(context, options);`,
 );
 
-function serializeOptions(options: BrowserA11yOptions): SerializableA11yOptions {
+function serializeOptions(options: BrowserA11yOptions): { tags: string[]; rules: string[]; selector?: string } {
 	return {
 		tags: options.tags?.filter(tag => tag.length > 0) ?? [],
 		rules: options.rules?.filter(rule => rule.length > 0) ?? [],
@@ -198,46 +145,37 @@ function serializeOptions(options: BrowserA11yOptions): SerializableA11yOptions 
 	};
 }
 
-async function resolveChildFrame(parent: Frame, spec: AxeFrameSpec): Promise<Frame | null> {
-	const selectorPath = spec.selector;
-	if (!Array.isArray(selectorPath) || selectorPath.length === 0) return null;
-	const handle = await parent.evaluateHandle((path: Array<string | string[]>) => {
-		const selector = path[path.length - 1];
+/** Find the iframe element axe names by `path` (last entry; arrays cross shadow roots) and return its frame. */
+async function resolveChildFrame(parent: Frame, path: Array<string | string[]>): Promise<Frame | null> {
+	if (path.length === 0) return null;
+	const handle = await parent.evaluateHandle((selectorPath: Array<string | string[]>) => {
+		const last = selectorPath[selectorPath.length - 1]!;
 		// Serialized page-side callback: the project intentionally omits DOM library types.
-		const pageGlobal = globalThis as unknown as { document: PageQueryRoot };
-		const pageDocument = pageGlobal.document;
-		if (Array.isArray(selector)) {
-			let root = pageDocument;
-			let element: PageQueryElement | null = null;
-			for (let index = 0; index < selector.length; index += 1) {
-				element = root.querySelector(selector[index]!);
-				if (!element) return null;
-				if (index + 1 < selector.length) {
-					if (!element.shadowRoot) return null;
-					root = element.shadowRoot;
-				}
-			}
-			return element;
+		let root: PageQueryRoot | null = (globalThis as unknown as { document: PageQueryRoot }).document;
+		let element: PageQueryElement | null = null;
+		for (const selector of Array.isArray(last) ? last : [last]) {
+			element = root?.querySelector(selector) ?? null;
+			root = element?.shadowRoot ?? null;
+			if (!element) return null;
 		}
-		return typeof selector === "string" ? pageDocument.querySelector(selector) : null;
-	}, selectorPath);
+		return element;
+	}, path);
 	try {
-		const element = handle.asElement();
-		return element ? await element.contentFrame() : null;
+		return (await handle.asElement()?.contentFrame()) ?? null;
 	} finally {
 		await handle.dispose().catch(() => undefined);
 	}
 }
 
 function trimRuleResults(results: AxeRuleResult[]): BrowserA11yViolation[] {
-	return results.map(result => ({
-		id: result.id,
-		impact: result.impact ?? null,
-		help: result.help,
-		helpUrl: result.helpUrl,
-		tags: result.tags,
-		nodeCount: result.nodes.length,
-		nodes: result.nodes.slice(0, MAX_RESULT_NODES).map(node => ({
+	return results.map(({ id, impact, help, helpUrl, tags, nodes }) => ({
+		id,
+		impact: impact ?? null,
+		help,
+		helpUrl,
+		tags,
+		nodeCount: nodes.length,
+		nodes: nodes.slice(0, MAX_RESULT_NODES).map(node => ({
 			target: node.target,
 			html: (node.html ?? "").slice(0, MAX_HTML_LENGTH),
 			failureSummary: node.failureSummary ?? "",
@@ -264,38 +202,37 @@ export function normalizeA11yResult(url: string, raw: unknown, includeIncomplete
 /** Run axe-core through Puppeteer's isolated-world evaluator for every frame and merge the partial reports. */
 export async function runA11yAudit(page: Page, options: BrowserA11yOptions = {}): Promise<BrowserA11yResult> {
 	const request = serializeOptions(options);
+	// axe's finishRun expects partials in depth-first frame order, `false` for frames it could not reach.
 	const partials: Array<AxePartial | false> = [];
-	const tasks: AuditTask[] = [{ frame: page.mainFrame(), selector: request.selector }];
-	while (tasks.length > 0) {
-		const task = tasks.pop()!;
-		if (!task.frame) {
+	const visit = async (frame: Frame | null, selector?: string, frameContext?: unknown): Promise<void> => {
+		if (!frame) {
 			partials.push(false);
-			continue;
+			return;
 		}
-		const evaluated = (await task.frame.evaluate(evaluatePartial as never, {
-			tags: request.tags,
-			rules: request.rules,
-			selector: task.selector,
-			frameContext: task.frameContext,
-		})) as AxeFrameContextResult;
-		partials.push(evaluated.partial);
-		const children: AuditTask[] = [];
-		for (let index = 0; index < evaluated.partial.frames.length; index += 1) {
-			const spec = evaluated.partial.frames[index]!;
-			const frameContext = evaluated.frameContexts[index];
-			const frame = frameContext === undefined ? null : await resolveChildFrame(task.frame, spec).catch(() => null);
-			children.push({ frame, frameContext });
+		const evaluated = await frame.evaluate(evaluatePartial as never, { ...request, selector, frameContext });
+		const { partial, frameContexts } = evaluated as { partial: AxePartial; frameContexts: unknown[] };
+		partials.push(partial);
+		if (!partial.frames.length) return;
+		// Resolve all sibling selectors against the parent before a child's audit can change the page.
+		const children: Array<{ frame: Frame | null; context: unknown }> = [];
+		for (let index = 0; index < partial.frames.length; index += 1) {
+			const childContext = frameContexts[index];
+			const child =
+				childContext === undefined
+					? null
+					: await resolveChildFrame(frame, partial.frames[index]!.selector).catch(() => null);
+			children.push({ frame: child, context: childContext });
 		}
-		for (let index = children.length - 1; index >= 0; index -= 1) tasks.push(children[index]!);
-	}
-	const raw = (await page.evaluate(evaluateFinish as never, partials, request)) as AxeResults;
+		for (const child of children) await visit(child.frame, undefined, child.context);
+	};
+	await visit(page.mainFrame(), request.selector);
+	const raw = await page.evaluate(evaluateFinish as never, partials, request);
 	return normalizeA11yResult(page.url(), raw, options.includeIncomplete === true);
 }
 
 /** Build a standalone page-world axe audit script for the cmux backend. */
 export function buildA11yPageScript(options: BrowserA11yOptions = {}): string {
-	const request = JSON.stringify(serializeOptions(options));
-	return `(${evaluateStandalone.toString()})(${request})`;
+	return `(${evaluateStandalone.toString()})(${JSON.stringify(serializeOptions(options))})`;
 }
 
 function renderTarget(target: string[] | string[][]): string {

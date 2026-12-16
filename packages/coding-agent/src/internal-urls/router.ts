@@ -19,6 +19,7 @@ import { AgentProtocolHandler } from "./agent-protocol";
 import { AttachmentProtocolHandler } from "./attachment-protocol";
 import { CfgProtocolHandler } from "./cfg-protocol";
 import { ConflictProtocolHandler } from "./conflict-protocol";
+import { GitProtocolHandler } from "./git-protocol";
 import { HelpProtocolHandler } from "./help-protocol";
 import { HistoryProtocolHandler } from "./history-protocol";
 import { IssueProtocolHandler, PrProtocolHandler } from "./issue-pr-protocol";
@@ -27,11 +28,11 @@ import { McpProtocolHandler } from "./mcp-protocol";
 import { MemoryProtocolHandler } from "./memory-protocol";
 import { MrProtocolHandler } from "./mr-protocol";
 import { OmpProtocolHandler } from "./omp-protocol";
-import { OutProtocolHandler } from "./out-protocol";
 import { extractUriScheme, parseInternalUrl } from "./parse";
 import { ProcProtocolHandler } from "./proc-protocol";
 import { RuleProtocolHandler } from "./rule-protocol";
 import { SecurityProtocolHandler } from "./security-protocol";
+import { SessionProtocolHandler } from "./session-protocol";
 import { SkillProtocolHandler } from "./skill-protocol";
 import { SshProtocolHandler } from "./ssh-protocol";
 import type {
@@ -107,9 +108,9 @@ export class InternalUrlRouter {
 		this.register(new SkillProtocolHandler());
 		this.register(new RuleProtocolHandler());
 		this.register(new MemoryProtocolHandler());
-		this.register(new OutProtocolHandler());
 		this.register(new AgentProtocolHandler());
 		this.register(new HistoryProtocolHandler());
+		this.register(new SessionProtocolHandler());
 		this.register(new LocalProtocolHandler());
 		this.register(new ProcProtocolHandler());
 		this.register(new CfgProtocolHandler());
@@ -120,6 +121,7 @@ export class InternalUrlRouter {
 		this.register(new IssueProtocolHandler());
 		this.register(new PrProtocolHandler());
 		this.register(new MrProtocolHandler());
+		this.register(new GitProtocolHandler());
 		this.register(resourceFallback);
 		this.register(new OmpProtocolHandler());
 		this.register(new HelpProtocolHandler());
@@ -278,7 +280,7 @@ export class InternalUrlRouter {
 	 * (`:raw`/`:conflicts`) peeled, so it names the file `read` does. Any other selector — a line
 	 * range, `raw:1-20`, a malformed `:-10` — throws ToolError: the tool addresses a whole file, and
 	 * dropping the selector would mutate a file the caller never named. Device-backed schemes
-	 * (proc://, out://) refuse every selector: write approval judges the unpeeled URL, so
+	 * (proc://) refuse every selector: write approval judges the unpeeled URL, so
 	 * peeling one would act on a handle the gate never judged. Non-URLs pass through.
 	 */
 	peelWriteSelector(input: string, tool: string): string {
@@ -410,6 +412,17 @@ export class InternalUrlRouter {
 		const registered = this.#registered(input);
 		const hooks = registered?.handler.spec.write?.edits ? registered.handler.edit : undefined;
 		return hooks && registered && { url: parseInternalUrl(registered.url), scheme: registered.scheme, hooks };
+	}
+
+	/**
+	 * The local file a handler write of `input` rewrites (its scheme's `spec.write.rewrites`): its path,
+	 * `undefined` when the scheme cannot name it yet, `null` when the scheme declares no such file.
+	 */
+	rewrittenFile(input: string, session: ToolSession | undefined): string | undefined | null {
+		const registered = this.#registered(input);
+		const rewrites = registered?.handler.spec.write?.rewrites;
+		if (!registered || !rewrites) return null;
+		return rewrites(parseInternalUrl(registered.url), session);
 	}
 
 	/**

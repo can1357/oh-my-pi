@@ -36,16 +36,16 @@
     "@oh-my-pi/pi-ai": "catalog:",
     "@oh-my-pi/pi-catalog": "catalog:",
     "@oh-my-pi/pi-coding-agent": "catalog:",
+    "@oh-my-pi/pi-natives": "catalog:",
     "@oh-my-pi/pi-utils": "catalog:",
     "@oh-my-pi/typescript-edit-benchmark": "workspace:*",
-    "@stencil-hq/vibemon": "^0.3.2",
-    "@oh-my-pi/pi-natives": "catalog:",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "e2b": "2.67.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/bun": "catalog:",
-    "@types/react": "^19.1.0",
+    "@types/react": "^19.3.1",
     "@types/react-dom": "^19.1.0"
   },
   "engines": {

@@ -10,7 +10,8 @@
  *
  * {@link LoginDialogState} is what the OAuth flow drives (`showAuth`,
  * `showPrompt`, `showManualInput`, `showWaiting`, `showProgress`); the
- * terminal draws the flow's transcript in a box titled `Login to …`.
+ * terminal draws the flow's transcript in a titled box, the sign-in link
+ * under it unframed so it copies cleanly.
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
@@ -22,7 +23,7 @@ import { editLine } from "../settings/line-edit";
 import { ActionButton, applyEdit, applyMaskedEdit } from "./common";
 import { matchesSelectCancel } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { keyHintPlatform } from "../../keys/format";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { actionKbd, actionKeyId, formatKeyHint, kbdOf } from "../../keys/hints";
 import { bindingGlyph, keyTitle } from "../../styles/panels/common";
 
@@ -33,7 +34,7 @@ const PRESS_KEY_SUFFIX = /,?\s*then press\s+\S+\s*:?\s*$/i;
 /** Progress reporting a problem rather than a finished stage. */
 const PROGRESS_PROBLEM = /\b(?:fail(?:ed|ure)?|error|unavailable|in use|could ?n[o']t|unable)\b/i;
 /** The field's error when the flow asks for the manual code again. */
-const RETRY_MESSAGE = "Couldn't read a code from that. Paste the authorization code or the full redirect URL.";
+const RETRY_MESSAGE = "Couldn't complete sign-in with that. Paste the address from your browser or the code it shows.";
 /** Status while the browser half runs and the provider reports nothing. */
 const BROWSER_WAIT = "Waiting for you to finish in the browser…";
 
@@ -59,6 +60,7 @@ type LoginStep =
 
 interface LoginAuth {
 	readonly url: string;
+	readonly label?: string;
 	readonly launchUrl?: string;
 	readonly instructions?: string;
 	readonly device?: string;
@@ -93,7 +95,9 @@ function newField(secret = false, placeholder?: string): LoginField {
 
 /** The sign-in flow's live state. */
 export class LoginDialogState {
-	readonly providerName: string;
+	readonly terminalTitle: string;
+	readonly sheetTitle: string;
+	readonly #namedMethod: boolean;
 	readonly auth = signal<LoginAuth | undefined>(undefined);
 	readonly steps = signal<readonly LoginStep[]>([]);
 	readonly pieces = signal<readonly LoginPiece[]>([]);
@@ -112,7 +116,11 @@ export class LoginDialogState {
 		readonly onComplete: (success: boolean, message?: string) => void,
 		readonly openUrl: (url: string) => void,
 	) {
-		this.providerName = getOAuthProviders().find(p => p.id === providerId)?.name || providerId;
+		const provider = getOAuthProviders().find(p => p.id === providerId);
+		const name = provider?.name || providerId;
+		this.#namedMethod = provider?.loginGroup !== undefined;
+		this.terminalTitle = this.#namedMethod ? name : `Login to ${name}`;
+		this.sheetTitle = this.#namedMethod ? name : `Sign in to ${name}`;
 	}
 
 	get signal(): AbortSignal {
@@ -140,13 +148,20 @@ export class LoginDialogState {
 			{ kind: "url", url },
 			{
 				kind: "text",
-				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open`,
+				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
 				style: "dim",
 				href: url,
 			},
 		];
 		if (launchUrl && launchUrl !== url) {
-			pieces.push({ kind: "text", text: `Local shortcut (this machine only): ${launchUrl}`, style: "dim" });
+			pieces.push({
+				kind: "text",
+				text: this.#namedMethod
+					? `Sign-in link on this machine: ${launchUrl}`
+					: `Local shortcut (this machine only): ${launchUrl}`,
+				style: "dim",
+				...(this.#namedMethod ? { href: launchUrl } : {}),
+			});
 		}
 		if (instructions) pieces.push({ kind: "spacer" }, { kind: "text", text: instructions, style: "warning" });
 		this.pieces.set(pieces);
@@ -154,6 +169,9 @@ export class LoginDialogState {
 		const device = plain ? DEVICE_CODE_INSTRUCTIONS.exec(plain) : null;
 		this.auth.set({
 			url,
+			// The native sheet shows a browser-handoff label for grouped methods; the
+			// terminal transcript always prints the URL itself.
+			...(this.#namedMethod ? { label: "Open sign-in page" } : {}),
 			...(launchUrl && launchUrl !== url ? { launchUrl } : {}),
 			...(plain ? { instructions: plain } : {}),
 			...(device ? { device: device[2]! } : {}),
@@ -174,7 +192,9 @@ export class LoginDialogState {
 			this.pieces.set(pieces.map((piece, i) => (i === mounted ? { kind: "field", field } : piece)));
 			this.steps.set(
 				untrack(this.steps).map(step =>
-					step.kind === "input" && step.field === previous ? { ...step, field } : step,
+					step.kind === "input" && step.field === previous
+						? { kind: "input", message: step.message, field }
+						: step,
 				),
 			);
 		} else {
@@ -197,6 +217,16 @@ export class LoginDialogState {
 			() => {
 				if (this.#reject !== reject) return;
 				this.#resolve = this.#reject = undefined;
+				this.steps.set(
+					untrack(this.steps).map(step =>
+						step.kind === "input" && step.field === field ? { ...step, answer: "" } : step,
+					),
+				);
+				if (untrack(this.field) === field) {
+					this.pieces.set(
+						untrack(this.pieces).filter(piece => !(piece.kind === "field" && piece.field === field)),
+					);
+				}
 				reject(signal.reason instanceof Error ? signal.reason : new Error("Login input cancelled"));
 			},
 			{ once: true },
@@ -258,7 +288,14 @@ export class LoginDialogState {
 		const resolve = this.#resolve;
 		if (!resolve) return;
 		this.#resolve = this.#reject = undefined;
-		resolve(untrack(untrack(this.field).text));
+		const field = untrack(this.field);
+		// Retire the answered prompt without echoing what was typed or pasted.
+		this.steps.set(
+			untrack(this.steps).map(step =>
+				step.kind === "input" && step.field === field && step.answer === undefined ? { ...step, answer: "" } : step,
+			),
+		);
+		resolve(untrack(field.text));
 	}
 
 	cancel(): void {
@@ -332,7 +369,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 	return (
 		<col
 			term={() => ({
-				title: `Login to ${state.providerName}`,
+				title: state.terminalTitle,
 				pieces: state.pieces(),
 				caret: state.focused() && !state.terminalCursor(),
 			})}
@@ -359,14 +396,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 				else if (act === "submit" && untrack(() => state.activeField())) state.submit();
 			}}
 		>
-			<overlay
-				key="sheet"
-				role="omp.overlay.login"
-				head={`Sign in to ${state.providerName}`}
-				anchor="center"
-				size="md"
-				modal
-			>
+			<overlay key="sheet" role="omp.overlay.login" head={state.sheetTitle} anchor="center" size="md" modal>
 				<col gap="lg">
 					<col key="body" role="omp.login.body" gap="md">
 						{() => {
@@ -404,8 +434,8 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 											role="omp.login.url"
 											truncate="middle"
 											lines={1}
-											title={auth.url}
-											spans={[{ s: "mono", t: auth.url, href: auth.url } as TspSpan]}
+											title={auth.label ?? auth.url}
+											spans={[{ s: "mono", t: auth.label ?? auth.url, href: auth.url } as TspSpan]}
 										/>
 										<ActionButton
 											id="copy"
@@ -434,10 +464,17 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 							}
 							const status: JSXNode[] = [];
 							const live = steps.findLastIndex(step => step.kind === "progress");
+							const waitingForInput = steps.some(step => step.kind === "input" && step.answer === undefined);
+							const lastInput = steps.findLastIndex(step => step.kind === "input");
 							steps.forEach((step, index) => {
 								if (step.kind === "progress") {
+									const isLive =
+										index === live &&
+										!waitingForInput &&
+										lastInput < live &&
+										!PROGRESS_PROBLEM.test(step.message);
 									status.push(
-										index === live ? (
+										isLive ? (
 											<Live message={step.message} nodeKey={`p${index}`} />
 										) : (
 											<Done message={step.message} nodeKey={`p${index}`} />

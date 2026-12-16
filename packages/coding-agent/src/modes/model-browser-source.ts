@@ -1,5 +1,5 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
-import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
+import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
@@ -17,7 +17,7 @@ import type { ModelHubSource } from "./view-model/overlays/model-hub";
  * Supply live model-overlay preferences and runtime resolution from the host.
  * @param settings - Settings backing preferences, roles, and model perf
  * @param sessionServiceTier - The live session's effective tier for a model
- *   (`/fast`, `/fast ultra`, `/slow`, resumed tiers). Omit only where no session
+ *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
  */
 export function createModelBrowserSource(
@@ -59,7 +59,8 @@ export function createModelBrowserSource(
 			return cfgRetryFallbackChains.get(settings);
 		},
 		get modelRoleStorage() {
-			return cfgModelRoleStorage.get(settings);
+			// A session on a preset keeps role edits to itself (no persisted scope to pick).
+			return sessionModelPresetInEffect(settings) ? "session" : cfgModelRoleStorage.get(settings);
 		},
 		get cycleOrder() {
 			return cfgCycleOrder.get(settings);

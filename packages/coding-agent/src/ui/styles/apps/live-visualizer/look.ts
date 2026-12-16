@@ -1,12 +1,4 @@
-/**
- * `omp.app.live`: the call panel in the terminal. A rounded border box (sharp
- * below four cells) around two spectrum rows and the transcript row (cut from
- * its start, in `accent`); the bottom edge carries the status and key hints
- * (` ● listening · ␣ mute · ⎋ end `, just the status when that does not fit)
- * in the phase's color. The spectrum is two rows of eighth-blocks whose
- * heights follow the call energy, a carrier and a shimmer wave advanced by
- * the frame counter; the working phase's spinner also steps with the frame.
- */
+/** `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, status and hints on its bottom edge. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -70,9 +62,10 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${phase}`;
 	const edge = width - 2;
-	const full = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const basic = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const full = `${basic}· ${keyLabel(theme, "i")} mic · ${keyLabel(theme, "o")} speaker `;
 	const short = ` ${status} `;
-	const label = edge >= visibleWidth(full) + 1 ? full : edge >= visibleWidth(short) + 1 ? short : "";
+	const label = [full, basic, short].find(candidate => edge >= visibleWidth(candidate) + 1) ?? "";
 	const corner = right ? box.bottomRight : "";
 	if (label === "") rows.push(border(`${box.bottomLeft}${box.horizontal.repeat(edge)}${corner}`));
 	else {

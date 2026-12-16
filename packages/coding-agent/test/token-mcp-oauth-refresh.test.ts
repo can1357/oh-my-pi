@@ -6,153 +6,100 @@ import { refreshStoredManagedMcpOAuthCredential } from "@oh-my-pi/pi-coding-agen
 import type { MCPStoredOAuthCredential } from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-/** Capture the `resource` form field of the single refresh_token grant a helper call makes. */
-async function captureRefreshResource(
-	recoverServerUrlFromCredentialId: boolean,
-): Promise<{ resources: (string | null)[]; access: string | undefined }> {
-	// Credential id embeds a DIFFERENT origin than the token endpoint, so a
-	// recovered fallback resource survives same-origin filtering and is observable.
-	const provider = "mcp_oauth:profile:default:https://remote.example.test/mcp";
-	const resources: (string | null)[] = [];
-	const tokenServer = Bun.serve({
+const resource = "https://remote.example.test/mcp";
+const originalScope = "https://hub.example.test/mcp/access_as_user offline_access";
+const narrowedScope = "https://hub.example.test/mcp/access_as_user";
+
+function expiredGrant(tokenUrl: URL, fields: Partial<MCPStoredOAuthCredential> = {}): MCPStoredOAuthCredential {
+	return {
+		type: "oauth",
+		access: "access-0",
+		refresh: "refresh-0",
+		expires: Date.now() - 60_000,
+		tokenUrl: new URL("/token", tokenUrl).href,
+		...fields,
+	};
+}
+
+function tokenEndpoint(scope?: string) {
+	const requests: URLSearchParams[] = [];
+	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
-			const body = new URLSearchParams(await request.text());
-			resources.push(body.get("resource"));
-			return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 });
+			requests.push(new URLSearchParams(await request.text()));
+			return Response.json({
+				access_token: "access-1",
+				refresh_token: "refresh-1",
+				expires_in: 3600,
+				scope: requests.length === 1 ? scope : undefined,
+			});
 		},
 	});
+	return { server, requests };
+}
+
+async function refreshProbe(
+	provider: string,
+	fields: Partial<MCPStoredOAuthCredential>,
+	repeats: number,
+	recover = false,
+	scope?: string,
+) {
+	const { server, requests } = tokenEndpoint(scope);
+	const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 	try {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		await storage.credentials.reload();
-		const credential: MCPStoredOAuthCredential = {
-			type: "oauth",
-			access: "access-0",
-			refresh: "refresh-0",
-			expires: Date.now() - 60_000,
-			tokenUrl: `http://127.0.0.1:${tokenServer.port}/token`,
-		};
-		await storage.credentials.set(provider, credential);
-		const result = await refreshStoredManagedMcpOAuthCredential(storage, provider, {
-			forceRefresh: true,
-			recoverServerUrlFromCredentialId,
-		});
-		storage.close();
-		return { resources, access: result.credential?.access };
+		await storage.credentials.set(provider, expiredGrant(server.url, fields));
+		for (let i = 0; i < repeats; i++) {
+			const result = await refreshStoredManagedMcpOAuthCredential(storage, provider, {
+				forceRefresh: true,
+				recoverServerUrlFromCredentialId: recover,
+			});
+			expect(result.credential?.access).toBe("access-1");
+		}
+		return { requests, stored: storage.credentials.get(provider) as MCPStoredOAuthCredential };
 	} finally {
-		tokenServer.stop(true);
+		storage.close();
+		server.stop(true);
 	}
 }
 
-test("standalone refresh recovers the fallback resource from the credential id", async () => {
-	const { resources, access } = await captureRefreshResource(true);
-	expect(access).toBe("access-1");
-	expect(resources).toEqual(["https://remote.example.test/mcp"]);
+test.each([false, true])("refreshes the token (recover resource from credential ID=%s)", async recover => {
+	const { requests } = await refreshProbe(`mcp_oauth:profile:default:${resource}`, {}, 1, recover);
+	expect(requests.map(body => body.get("resource"))).toEqual([recover ? resource : null]);
 });
 
-test("refresh without server-url recovery advertises no resource", async () => {
-	const { resources, access } = await captureRefreshResource(false);
-	expect(access).toBe("access-1");
-	expect(resources).toEqual([null]);
-});
-
-/**
- * Two forced refreshes of one stored credential through the real store. The
- * token endpoint grants `grantedOnRefresh` on the first refresh and echoes no
- * scope on the second. Returns the `scope` each refresh request sent and the
- * scope left on the stored credential.
- */
-async function captureRefreshScopes(
-	resource: string | undefined,
-	grantedOnRefresh: string | undefined,
-): Promise<{ sent: (string | null)[]; stored: string | undefined }> {
-	// No server URL is recoverable from a non-profile id, so a credential with
-	// no `resource` exercises the positional-`undefined` resource path.
-	const provider = "mcp_oauth_scope_test";
-	const sent: (string | null)[] = [];
-	const tokenServer = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request) {
-			sent.push(new URLSearchParams(await request.text()).get("scope"));
-			const scope = sent.length === 1 ? grantedOnRefresh : undefined;
-			return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600, scope });
-		},
-	});
-	try {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
-		await storage.credentials.reload();
-		const credential: MCPStoredOAuthCredential = {
-			type: "oauth",
-			access: "access-0",
-			refresh: "refresh-0",
-			expires: Date.now() - 60_000,
-			tokenUrl: `http://127.0.0.1:${tokenServer.port}/token`,
-			resource,
-			scope: "https://hub.example.test/mcp/access_as_user offline_access",
-		};
-		await storage.credentials.set(provider, credential);
-		await refreshStoredManagedMcpOAuthCredential(storage, provider, { forceRefresh: true });
-		const second = await refreshStoredManagedMcpOAuthCredential(storage, provider, { forceRefresh: true });
-		storage.close();
-		return { sent, stored: (second.credential as MCPStoredOAuthCredential | undefined)?.scope };
-	} finally {
-		tokenServer.stop(true);
-	}
-}
-
-// Entra v2 refuses a scope-less refresh when the client is also the resource
-// (AADSTS90009), so every refresh must name the grant's scope.
-for (const resource of ["https://hub.example.test/mcp", undefined]) {
-	test(`refresh repeats the stored grant scope (resource ${resource ? "stored" : "absent"})`, async () => {
-		const scope = "https://hub.example.test/mcp/access_as_user offline_access";
-		const { sent, stored } = await captureRefreshScopes(resource, undefined);
-		expect(sent).toEqual([scope, scope]);
-		expect(stored).toBe(scope);
-	});
-}
-
-test("a narrower scope granted on refresh replaces the stored one", async () => {
-	const narrowed = "https://hub.example.test/mcp/access_as_user";
-	const { sent, stored } = await captureRefreshScopes(undefined, narrowed);
-	expect(sent).toEqual(["https://hub.example.test/mcp/access_as_user offline_access", narrowed]);
-	expect(stored).toBe(narrowed);
+// Entra v2 rejects a scope-less refresh grant when the client is also the resource.
+test.each([
+	["explicit resource", resource, undefined, originalScope],
+	["no resource", undefined, undefined, originalScope],
+	["narrowed grant", undefined, narrowedScope, narrowedScope],
+] as const)("preserves the granted scope: %s", async (_name, resource, grant, expected) => {
+	const { requests, stored } = await refreshProbe(
+		"mcp_oauth_scope_test",
+		{ resource, scope: originalScope },
+		2,
+		false,
+		grant,
+	);
+	expect(requests.map(body => body.get("scope"))).toEqual([originalScope, expected]);
+	expect(stored.scope).toBe(expected);
 });
 
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
 test("token refreshes and persists a rotating local MCP OAuth grant", async () => {
-	using tempDir = TempDir.createSync("@omp-token-mcp-oauth-");
+	using tempDir = TempDir.createSync("omp-token-mcp-oauth-");
 	const provider = "mcp_oauth:profile:default:https://mcp.example.test/MCP";
 	const dbPath = tempDir.join("agent.db");
-	const refreshTokens: string[] = [];
-	const tokenServer = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request) {
-			const body = new URLSearchParams(await request.text());
-			refreshTokens.push(body.get("refresh_token") ?? "");
-			return Response.json({
-				access_token: "access-1",
-				refresh_token: "refresh-1",
-				expires_in: 3600,
-			});
-		},
-	});
+	const { server: tokenServer, requests } = tokenEndpoint();
 
 	try {
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		const authStorage = new AuthStorage(store);
 		await authStorage.credentials.reload();
-		const credential: MCPStoredOAuthCredential = {
-			type: "oauth",
-			access: "access-0",
-			refresh: "refresh-0",
-			expires: Date.now() - 60_000,
-			tokenUrl: `http://127.0.0.1:${tokenServer.port}/token`,
-		};
-		await authStorage.credentials.set(provider, credential);
+		await authStorage.credentials.set(provider, expiredGrant(tokenServer.url));
 		authStorage.close();
 
 		const proc = Bun.spawn([process.execPath, cliEntry, "token", provider, "--force-refresh"], {
@@ -175,7 +122,7 @@ test("token refreshes and persists a rotating local MCP OAuth grant", async () =
 
 		expect(exitCode, stderr).toBe(0);
 		expect(stdout).toBe("access-1\n");
-		expect(refreshTokens).toEqual(["refresh-0"]);
+		expect(requests.map(body => body.get("refresh_token"))).toEqual(["refresh-0"]);
 
 		const persistedStore = await SqliteAuthCredentialStore.open(dbPath);
 		const persistedStorage = new AuthStorage(persistedStore);
@@ -198,7 +145,7 @@ test("token refreshes and persists a rotating local MCP OAuth grant", async () =
 }, 30_000);
 
 test("token refuses a managed MCP id scoped to another profile", async () => {
-	using tempDir = TempDir.createSync("@omp-token-mcp-oauth-xprofile-");
+	using tempDir = TempDir.createSync("omp-token-mcp-oauth-xprofile-");
 	// A non-expired row that the fall-through resolver WOULD hand back verbatim.
 	const foreignProvider = "mcp_oauth:profile:work:https://mcp.example.test/mcp";
 	const dbPath = tempDir.join("agent.db");

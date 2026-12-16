@@ -58,6 +58,20 @@ export interface TextField {
 /** Any control the user answers. */
 export type FormField = ChoiceField | TextField;
 
+/**
+ * One yes/no question of a `<booldeck>` deck ({@link HtmlForm.cards}): the user swipes it right (`true`), left
+ * (`false`) or skips it (no answer).
+ */
+export interface SwipeCard {
+	/** The `name` its answer is submitted under; empty when the card has none. */
+	name: string;
+	/** Its content in document order: pictures, diagrams, text, lists, code and tables, never fields. */
+	blocks: FormBlock[];
+	/** What swiping right and left mean: the card's `yes`/`no`, else its deck's, else `Yes`/`No`. */
+	yes: string;
+	no: string;
+}
+
 /** A renderable unit of a section, in document order. */
 export type FormBlock =
 	| { kind: "text"; spans: FormSpan[]; heading: boolean }
@@ -68,6 +82,8 @@ export type FormBlock =
 	| { kind: "image"; src: string; alt: string }
 	/** An inline `<svg>`, serialized whole. */
 	| { kind: "svg"; markup: string; alt: string }
+	/** A Mermaid diagram: `<pre class="mermaid">` or `<pre><code class="language-mermaid">`. */
+	| { kind: "mermaid"; source: string }
 	/**
 	 * A field. A radio/checkbox group whose later options come after other blocks of its section
 	 * (text between options) has `optionsEnd`: the index just past the last of those blocks.
@@ -82,11 +98,15 @@ export interface FormSection {
 	fieldset: boolean;
 }
 
-/** A parsed form: what to draw, the fields in document order, and `<input type="hidden">` pairs. */
+/**
+ * A parsed form: what to draw, the fields in document order, `<input type="hidden">` pairs, and the cards of
+ * its `<booldeck>` decks (merged into one deck, in order; the sections hold the text around them).
+ */
 export interface HtmlForm {
 	sections: FormSection[];
 	fields: FormField[];
 	hidden: [name: string, value: string][];
+	cards: SwipeCard[];
 }
 
 const SKIPPED: Record<string, true> = {
@@ -155,6 +175,17 @@ function appendSpan(spans: FormSpan[], text: string, style: FormSpanStyle | unde
 	else spans.push(style ? { text, style } : { text });
 }
 
+/** Joins the non-empty parts into one line, separated by " · ". */
+function joinSpans(parts: FormSpan[][]): FormSpan[] {
+	const joined: FormSpan[] = [];
+	for (const part of parts) {
+		if (part.length === 0) continue;
+		if (joined.length > 0) appendSpan(joined, " · ", undefined);
+		for (const span of part) appendSpan(joined, span.text, span.style);
+	}
+	return joined;
+}
+
 /**
  * Collapse whitespace like HTML layout does: runs become one space, spaces
  * next to a hard break vanish, and the ends are trimmed. Empty spans drop.
@@ -177,12 +208,42 @@ export function spansText(spans: readonly FormSpan[]): string {
 	return spans.map(span => span.text).join("");
 }
 
+/** The `#groups` key of a radio or checkbox: one field per type and name. Undefined for other controls. */
+function choiceGroupKey(control: Element): string | undefined {
+	const type = (control.getAttribute("type") ?? "").toLowerCase();
+	if (control.localName !== "input" || (type !== "radio" && type !== "checkbox")) return undefined;
+	return `${type}\0${control.getAttribute("name") ?? ""}`;
+}
+
+/** Whether {@link FormBuilder} makes a field of `control`: hidden inputs, buttons and file pickers ask nothing. */
+function isField(control: Element): boolean {
+	const type = (control.getAttribute("type") ?? "").toLowerCase();
+	return control.localName !== "input" || (type !== "hidden" && !IGNORED_INPUTS[type]);
+}
+
 /** An inline svg's accessible name: its `aria-label`, else its `<title>`. */
 function svgTitle(svg: Element): string {
 	const label = svg.getAttribute("aria-label");
 	if (label) return label.trim();
 	const title = svg.children.find(child => child.localName === "title");
 	return (title?.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** The diagram source of a Mermaid `<pre class="mermaid">` or `<pre><code class="language-mermaid">`. */
+function mermaidSource(pre: Element): string | undefined {
+	const code = pre.children.length === 1 && pre.children[0]!.localName === "code" ? pre.children[0] : undefined;
+	const classes = `${pre.getAttribute("class") ?? ""} ${code?.getAttribute("class") ?? ""}`;
+	return /(?:^|\s)(?:language-)?mermaid(?:\s|$)/i.test(classes) ? (pre.textContent ?? "").trim() : undefined;
+}
+
+/** A `yes`/`no` label attribute, whitespace collapsed; undefined when absent or blank. */
+function sideLabel(element: Element, name: "yes" | "no"): string | undefined {
+	return element.getAttribute(name)?.replace(/\s+/g, " ").trim() || undefined;
+}
+
+/** A placeholder paints as one hint row: its line breaks collapse to single spaces. */
+function placeholderAttr(control: Element): string {
+	return (control.getAttribute("placeholder") ?? "").replace(/[^\S\n]*\r?\n\s*/g, " ");
 }
 
 function numberAttr(element: Element, name: string): number | undefined {
@@ -197,6 +258,9 @@ class FormBuilder {
 	readonly #sections: FormSection[] = [];
 	readonly #fields: FormField[] = [];
 	readonly #hidden: [string, string][] = [];
+	readonly #cards: SwipeCard[] = [];
+	/** Inside a `<card>`: content only, no controls and no sections. */
+	#inCard = false;
 	/** Radio/checkbox groups by `type\0name`, with the section and block of their first option. */
 	readonly #groups = new Map<
 		string,
@@ -232,6 +296,7 @@ class FormBuilder {
 			sections: this.#sections.filter(section => section.blocks.length > 0 || section.title.length > 0),
 			fields: this.#fields,
 			hidden: this.#hidden,
+			cards: this.#cards,
 		};
 	}
 
@@ -264,8 +329,17 @@ class FormBuilder {
 				this.#label(node, style);
 				return;
 			case "fieldset":
+				// A card has no sections: its fieldset is a plain block.
+				if (this.#inCard) break;
 				this.#fieldset(node);
 				return;
+			case "booldeck":
+				if (!this.#inCard) this.#deck(node);
+				return;
+			case "card":
+				// A card inside a card is a card of its deck on its own, not part of this one.
+				if (this.#inCard) return;
+				break;
 			case "legend":
 				this.#flush(false);
 				this.#children(node, style);
@@ -275,10 +349,16 @@ class FormBuilder {
 			case "ol":
 				this.#list(node, tag === "ol");
 				return;
-			case "pre":
+			case "pre": {
 				this.#flush(false);
-				this.#section.blocks.push({ kind: "pre", text: (node.textContent ?? "").replace(/^\n/, "").trimEnd() });
+				const source = mermaidSource(node);
+				this.#section.blocks.push(
+					source === undefined
+						? { kind: "pre", text: (node.textContent ?? "").replace(/^\n/, "").trimEnd() }
+						: { kind: "mermaid", source },
+				);
 				return;
+			}
 			case "table":
 				this.#table(node);
 				return;
@@ -300,13 +380,35 @@ class FormBuilder {
 			this.#flush(true);
 			return;
 		}
-		if (BLOCK[tag]) {
+		if (BLOCK[tag] || tag === "fieldset") {
 			this.#flush(false);
 			this.#children(node, style);
 			this.#flush(false);
 			return;
 		}
 		this.#children(node, STYLE_OF[tag] ?? style);
+	}
+
+	/** A `<booldeck>` deck: each `<card>` in it becomes a {@link SwipeCard}; anything else inside is dropped. */
+	#deck(deck: Element): void {
+		this.#flush(false);
+		const yes = sideLabel(deck, "yes") ?? "Yes";
+		const no = sideLabel(deck, "no") ?? "No";
+		const outer = this.#section;
+		this.#inCard = true;
+		for (const card of deck.querySelectorAll("card")) {
+			this.#section = { title: [], blocks: [], fieldset: false };
+			this.#children(card, undefined);
+			this.#flush(false);
+			this.#cards.push({
+				name: card.getAttribute("name") ?? "",
+				blocks: this.#section.blocks,
+				yes: sideLabel(card, "yes") ?? yes,
+				no: sideLabel(card, "no") ?? no,
+			});
+		}
+		this.#inCard = false;
+		this.#section = outer;
 	}
 
 	/** Emit buffered inline content as a text block. */
@@ -345,10 +447,10 @@ class FormBuilder {
 	}
 
 	#label(label: Element, style: FormSpanStyle | undefined): void {
-		const target = label.getAttribute("for");
-		if (target && this.#labelFor.get(target) === label) return;
 		const controls = label.querySelectorAll(CONTROL_SELECTOR);
 		if (controls.length === 0) {
+			const target = label.getAttribute("for");
+			if (target && this.#labelFor.get(target) === label) return;
 			this.#children(label, style);
 			return;
 		}
@@ -417,29 +519,82 @@ class FormBuilder {
 			if (cells.some(row => row.length > 0)) this.#section.blocks.push({ kind: "table", rows: cells, headerRows });
 			return;
 		}
-		// A table of controls (a decision matrix): each row's text becomes a line and each
-		// unlabeled control borrows its column header as its label.
+		// A table of controls. In a decision matrix (a group's options side by side in one row)
+		// each row's text becomes a line and each unlabeled control borrows its column header as
+		// its label. A group spread down a column, one option per row, is a list of options
+		// instead: a shared header cannot tell them apart, so each is labeled by its row's text.
+		const rowKeys = rows.map(row =>
+			cellsOf(row).flatMap(cell => cell.querySelectorAll(CONTROL_SELECTOR).filter(isField).map(choiceGroupKey)),
+		);
+		// A merged cell moves the cells after it out of their rows and columns, so neither a row's
+		// text nor a column header can be trusted to label one option. A table with a rowspan or
+		// colspan other than 1 (a rowspan of 0 spans to the end of its section) keeps the matrix rules.
+		const merged = rows.some(row =>
+			cellsOf(row).some(cell =>
+				["rowspan", "colspan"].some(name => {
+					const span = Number.parseInt(cell.getAttribute(name) ?? "1", 10);
+					return !Number.isNaN(span) && span !== 1;
+				}),
+			),
+		);
+		const hasText = rows.map(row =>
+			cellsOf(row).some(cell => !cell.querySelector(CONTROL_SELECTOR) && this.#spansOf(cell).length > 0),
+		);
+		// A row without text cannot label its option. Its group still lists its options by row when
+		// at least two of its rows have text; with fewer, a lone text cell is more likely a question
+		// spanning the rows, so the group keeps the matrix rules.
+		const isRowOption = (key: string | undefined): key is string =>
+			!merged &&
+			key !== undefined &&
+			rowKeys.every(keys => keys.indexOf(key) === keys.lastIndexOf(key)) &&
+			rowKeys.filter((keys, at) => hasText[at] && keys.includes(key)).length > 1;
 		let header: FormSpan[][] = [];
-		for (const row of rows) {
+		for (const [index, row] of rows.entries()) {
 			const cells = cellsOf(row);
 			if (cells.every(cell => cell.localName === "th") && !row.querySelector(CONTROL_SELECTOR)) {
 				header = cells.map(cell => this.#spansOf(cell));
 				continue;
 			}
-			const text: FormSpan[] = [];
-			for (const cell of cells) {
-				if (cell.querySelector(CONTROL_SELECTOR)) continue;
-				const spans = this.#spansOf(cell);
-				if (spans.length === 0) continue;
-				if (text.length > 0) appendSpan(text, " · ", undefined);
-				for (const span of spans) appendSpan(text, span.text, span.style);
-			}
-			if (text.length > 0) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
+			const plain = cells.filter(cell => !cell.querySelector(CONTROL_SELECTOR)).map(cell => this.#spansOf(cell));
+			const text = joinSpans(plain);
+			const cellTexts = plain.map(spansText);
+			const keys = rowKeys[index]!;
+			// A row that holds only row options adds no line of its own: its text joins their labels.
+			// A card drops its controls, so its rows stay text.
+			const optionRow = !this.#inCard && hasText[index]! && keys.length > 0 && keys.every(isRowOption);
+			if (text.length > 0 && !optionRow) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
+			// A column header captions a row option group where its first option shows, when several
+			// groups share that row, or when no text or legend before the table asks the question.
+			const asked = this.#section.blocks.at(-1)?.kind === "text" || this.#section.title.length > 0;
+			const captioned = !this.#inCard && (new Set(keys.filter(isRowOption)).size > 1 || !asked);
 			cells.forEach((cell, column) => {
 				for (const control of cell.querySelectorAll(CONTROL_SELECTOR)) {
+					const key = choiceGroupKey(control);
 					const own = control.closest("label");
 					const spans = own && cell.contains(own) ? this.#spansOf(own) : this.#spansOf(cell);
-					this.#control(control, spans.length > 0 ? spans : (header[column] ?? []));
+					let label = spans.length > 0 ? spans : (header[column] ?? []);
+					if (optionRow) {
+						// The option's own label comes first, unless one of the row's cells already reads the same.
+						const named = spans.length > 0 ? spans : this.#detachedLabel(control);
+						label = joinSpans([cellTexts.includes(spansText(named)) ? [] : named, text]);
+					} else if (spans.length === 0 && isRowOption(key)) {
+						// A row option beside other controls takes its own label, else its row's text,
+						// which also shows above it. A row without text, such as "Other: <input>", lends
+						// it the text beside its other controls, else it keeps the column header.
+						const named = this.#detachedLabel(control);
+						const rowLabel =
+							named.length > 0
+								? named
+								: text.length > 0
+									? text
+									: joinSpans(cells.map(other => (other === cell ? [] : this.#spansOf(other))));
+						if (rowLabel.length > 0) label = rowLabel;
+					}
+					const caption = header[column];
+					if (captioned && isRowOption(key) && !this.#groups.has(key) && caption && caption.length > 0) {
+						this.#section.blocks.push({ kind: "text", spans: caption, heading: false });
+					}
+					this.#control(control, label);
 				}
 			});
 		}
@@ -455,6 +610,7 @@ class FormBuilder {
 
 	#control(control: Element, wrapping: FormSpan[] | undefined): void {
 		this.#flush(false);
+		if (this.#inCard) return;
 		const label = wrapping && wrapping.length > 0 ? wrapping : this.#detachedLabel(control);
 		const name = control.getAttribute("name") ?? "";
 		const required = control.hasAttribute("required");
@@ -486,7 +642,7 @@ class FormBuilder {
 				multiline: true,
 				label: label.length > 0 ? label : this.#nameLabel(name),
 				value: (control.textContent ?? "").replace(/^\r?\n/, ""),
-				placeholder: control.getAttribute("placeholder") ?? "",
+				placeholder: placeholderAttr(control),
 				required,
 				minLength: numberAttr(control, "minlength"),
 				maxLength: numberAttr(control, "maxlength"),
@@ -495,10 +651,9 @@ class FormBuilder {
 			return;
 		}
 		const type = (control.getAttribute("type") ?? "text").toLowerCase();
-		if (IGNORED_INPUTS[type]) return;
 		const value = control.getAttribute("value");
-		if (type === "hidden") {
-			if (name) this.#hidden.push([name, value ?? ""]);
+		if (!isField(control)) {
+			if (type === "hidden" && name) this.#hidden.push([name, value ?? ""]);
 			return;
 		}
 		if (type === "radio" || type === "checkbox") {
@@ -508,7 +663,7 @@ class FormBuilder {
 				checked: control.hasAttribute("checked"),
 				disabled: control.hasAttribute("disabled"),
 			};
-			const key = `${type}\0${name}`;
+			const key = choiceGroupKey(control)!;
 			const group = this.#groups.get(key);
 			if (group) {
 				group.field.options.push(option);
@@ -538,7 +693,7 @@ class FormBuilder {
 			multiline: false,
 			label: label.length > 0 ? label : this.#nameLabel(name),
 			value: value ?? "",
-			placeholder: control.getAttribute("placeholder") ?? "",
+			placeholder: placeholderAttr(control),
 			required,
 			min: numberAttr(control, "min"),
 			max: numberAttr(control, "max"),

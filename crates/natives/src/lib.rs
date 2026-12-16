@@ -30,10 +30,13 @@ pub mod audio;
 pub mod block;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod bundled_libc;
+pub mod chromium;
 pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
+#[cfg(target_os = "linux")]
+mod dbus_rt;
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;
@@ -57,6 +60,7 @@ pub mod line_match;
 pub mod live;
 pub mod memory;
 pub mod mermaid;
+mod nonce;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
@@ -86,7 +90,6 @@ pub mod text;
 pub mod tokens;
 pub mod transcripts;
 pub mod tts;
-pub mod tty_writer;
 pub(crate) mod utils;
 pub mod vectors;
 pub mod workspace;

@@ -24,8 +24,8 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
-import { type AnySetting, all } from "../config/registry";
-import type { SettingProvenance, Settings } from "../config/settings";
+import { type AnySetting, all, type Setting } from "../config/registry";
+import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
 import cfgApprovalTimeoutTemplate from "../prompts/tools/cfg-approval-timeout.md" with { type: "text" };
@@ -66,15 +66,6 @@ function allSettings(): AnySetting[] {
 const REDACTED = "<redacted>";
 /** Tree listings keep only the description's first sentence, capped here; single-setting reads show it whole. */
 const TREE_COMMENT_MAX_CHARS = 120;
-
-const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
-	env: "environment variable",
-	runtime: "session override",
-	overlay: "--config overlay",
-	project: "project config",
-	global: "global config",
-	default: "default",
-};
 
 /** A settings change awaiting the user's decision. Values are display-formatted, credentials redacted. */
 export interface CfgChangeRequest {
@@ -188,6 +179,21 @@ function applyPatch(record: unknown, patch: Record<string, unknown>): Record<str
 		else entries.set(key, entry);
 	}
 	return Object.fromEntries(entries);
+}
+
+/**
+ * What a `/save` hands the session's model preset instead of the global config: `true` when all of it,
+ * else the diverted entries of record `patch` (none when it all reaches config). Record writes are
+ * always patches, landing entry by entry.
+ */
+function presetDiverted(
+	leaf: AnySetting,
+	persistent: Settings,
+	patch: Record<string, unknown> | undefined,
+): true | string[] {
+	if (!patch) return persistent.sessionPresetDecides(leaf) ? true : [];
+	const keys = Object.keys(patch).filter(key => persistent.sessionPresetDecides(leaf, key));
+	return keys.length > 0 && keys.length === Object.keys(patch).length ? true : keys;
 }
 
 /**
@@ -454,9 +460,15 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		const finish = (
 			outcome: CfgWriteOutcome,
 			shadow?: { layer: SettingProvenance; scope: Settings },
+			diverted?: { preset: string; entries: true | string[] },
 		): InternalWriteResult => {
 			const effective = shadow ? shown(leaf.get(shadow.scope)) : undefined;
-			const details: CfgWriteDetails = { ...request, outcome, ...(effective !== undefined ? { effective } : {}) };
+			const details: CfgWriteDetails = {
+				...request,
+				outcome,
+				...(effective !== undefined ? { effective } : {}),
+				...(diverted ? { presetEdit: diverted.preset } : {}),
+			};
 			const text = prompt
 				.render(cfgWriteResultTemplate, {
 					...request,
@@ -465,8 +477,11 @@ export class CfgProtocolHandler implements ProtocolHandler {
 					patch: patch !== undefined,
 					declined: outcome === "declined",
 					unchanged: outcome === "unchanged",
-					saved: outcome === "applied" && save,
+					saved: outcome === "applied" && save && diverted?.entries !== true,
 					applied: outcome === "applied" && !save,
+					presetEdit: diverted?.entries === true,
+					presetEntries: Array.isArray(diverted?.entries) ? diverted.entries : undefined,
+					preset: diverted?.preset,
 					effective,
 					provenance: shadow ? PROVENANCE_LABELS[shadow.layer] : undefined,
 				})
@@ -527,15 +542,30 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		if (answer === "deny") return finish("declined");
 
 		if (!save) {
-			leaf.override(settings, value);
+			// A patch applies over the session's own override only, so the entries it leaves out keep the layer
+			// supplying them: a project preset's roles keep routing without ever granting.
+			leaf.override(settings, patch ? applyPatch(settings.ownOverrideValue(leaf), patch) : value);
 			host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
 			// A non-fallback env var outranks runtime overrides; report it instead of claiming the change.
 			const layer = shadowingLayer(leaf, settings, written, ABOVE_SESSION);
 			return finish("applied", layer ? { layer, scope: settings } : undefined);
 		}
 		const persistent = host.persistentSettings;
-		// A patch keeps the global record's other entries.
-		leaf.set(persistent, patch ? applyPatch(globalValue(leaf, persistent), patch) : value);
+		// Judged before writing: the write itself may edit the preset it asks about.
+		const presetName = persistent.sessionModelPreset?.preset;
+		const entries = presetName === undefined ? [] : presetDiverted(leaf, persistent, patch);
+		const diverted =
+			presetName !== undefined && (entries === true || entries.length > 0)
+				? { preset: presetName, entries }
+				: undefined;
+		if (patch) {
+			// A patch keeps the global record's other entries. Entry by entry, so a model role the session's
+			// preset decides becomes that session's edit instead of a write the preset hides.
+			const record = leaf as Setting<Record<string, unknown>>;
+			for (const key in patch) record.setEntry(persistent, key, patch[key] ?? undefined);
+		} else {
+			leaf.set(persistent, value);
+		}
 		await persistent.flush();
 		// A session sharing the persistent instance drops its override so the saved value takes effect,
 		// unless a patch keeps that override's other entries; a separate instance never reloads from disk,
@@ -543,15 +573,16 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		if (settings === persistent && !(patch && settings.hasRuntimeOverride(leaf))) {
 			leaf.clearOverride(settings);
 		} else {
-			leaf.override(settings, patch ? applyPatch(leaf.get(settings), patch) : value);
+			// Read after the flush so a concurrent save's entries are kept.
+			leaf.override(settings, patch ? applyPatch(settings.ownOverrideValue(leaf), patch) : value);
 			if (settings !== persistent) {
 				host.applied({ path: leaf.id, value: leaf.get(persistent), settings: persistent, save });
 			}
 		}
 		host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
 		// Judged on the persistent instance: a separate session carries the mirrored override above.
-		const layer = shadowingLayer(leaf, persistent, written, ABOVE_GLOBAL);
-		return finish("applied", layer ? { layer, scope: persistent } : undefined);
+		const layer = diverted?.entries === true ? undefined : shadowingLayer(leaf, persistent, written, ABOVE_GLOBAL);
+		return finish("applied", layer ? { layer, scope: persistent } : undefined, diverted);
 	}
 
 	async complete(): Promise<UrlCompletion[]> {

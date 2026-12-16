@@ -101,7 +101,7 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 	let clients: Client[];
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@omp-binja-transport-test-");
+		tmp = TempDir.createSync("omp-binja-transport-test-");
 		workers = [];
 		clients = [];
 	});
@@ -147,56 +147,59 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 		return client;
 	}
 
+	async function openWorker() {
+		const { worker, endpoint, binary, database } = await startWorker();
+		const client = await connect(endpoint);
+		await client.request("open", { path: binary, new: true, binary });
+		return { worker, endpoint, database, client };
+	}
+
 	/** Python that runs `body` after creating `marker`, so a test knows the request is running. */
 	function announcing(marker: string, body: string): string {
 		return `open(${JSON.stringify(marker)}, "w").close()\n${body}`;
 	}
 
-	for (const listener of LISTENERS) {
-		it(
-			`answers on its ${listener} listener only after the token, and answers every request it cannot run`,
-			async () => {
-				const { endpoint, binary, database } = await startWorker(listener);
+	it.each(LISTENERS)(
+		"authenticates on its %s listener and answers malformed requests",
+		async listener => {
+			const { endpoint, binary, database } = await startWorker(listener);
 
-				// The wrong token: closed unanswered.
-				const stranger = await connect(endpoint, `${TOKEN}-wrong`);
-				stranger.send({ id: 1, method: "status", params: {} });
-				await stranger.closed;
-				expect(stranger.unmatched).toEqual([]);
+			// The wrong token: closed unanswered.
+			const stranger = await connect(endpoint, `${TOKEN}-wrong`);
+			stranger.send({ id: 1, method: "status", params: {} });
+			await stranger.closed;
+			expect(stranger.unmatched).toEqual([]);
 
-				const client = await connect(endpoint);
-				expect(await client.request("status")).toEqual({ id: 1, ok: true, result: { open: false }, dirty: false });
-				const opened = await client.request("open", { path: binary, new: true, binary });
-				expect(opened).toMatchObject({ ok: true, result: { idb: database, format: "Stub" }, dirty: false });
-				expect(fs.readFileSync(database, "utf8")).toBe(NEW_DATABASE);
-				expect(await client.request("status")).toMatchObject({ ok: true, result: { open: true, idb: database } });
+			const client = await connect(endpoint);
+			expect(await client.request("status")).toEqual({ id: 1, ok: true, result: { open: false }, dirty: false });
+			const opened = await client.request("open", { path: binary, new: true, binary });
+			expect(opened).toMatchObject({ ok: true, result: { idb: database, format: "Stub" }, dirty: false });
+			expect(fs.readFileSync(database, "utf8")).toBe(NEW_DATABASE);
+			expect(await client.request("status")).toMatchObject({ ok: true, result: { open: true, idb: database } });
 
-				expect(await client.request("nope")).toEqual({
-					id: 4,
-					ok: false,
-					error: { type: "ValueError", message: "unknown method: nope" },
-				});
-				// A handler that raises, and a line that is not a request at all.
-				expect(await client.request("view", { kind: "xrefs" })).toMatchObject({
-					ok: false,
-					error: { type: "ValueError", message: "view xrefs needs a target" },
-				});
-				client.send("not json");
-				const malformed = await waitFor(() => client.unmatched[0], "the answer to a malformed line");
-				expect(malformed).toMatchObject({ id: null, ok: false, error: { type: "JSONDecodeError" } });
-				// None of that cost the connection.
-				expect(await client.request("status")).toMatchObject({ ok: true, result: { open: true } });
-			},
-			TEST_TIMEOUT_MS,
-		);
-	}
+			expect(await client.request("nope")).toEqual({
+				id: 4,
+				ok: false,
+				error: { type: "ValueError", message: "unknown method: nope" },
+			});
+			// A handler that raises, and a line that is not a request at all.
+			expect(await client.request("view", { kind: "xrefs" })).toMatchObject({
+				ok: false,
+				error: { type: "ValueError", message: "view xrefs needs a target" },
+			});
+			client.send("not json");
+			const malformed = await waitFor(() => client.unmatched[0], "the answer to a malformed line");
+			expect(malformed).toMatchObject({ id: null, ok: false, error: { type: "JSONDecodeError" } });
+			// None of that cost the connection.
+			expect(await client.request("status")).toMatchObject({ ok: true, result: { open: true } });
+		},
+		TEST_TIMEOUT_MS,
+	);
 
 	it(
 		"keeps the database and the exec namespace when a new connection replaces the old one, and exits after close",
 		async () => {
-			const { worker, endpoint, binary, database } = await startWorker();
-			const first = await connect(endpoint);
-			await first.request("open", { path: binary, new: true, binary });
+			const { worker, endpoint, database, client: first } = await openWorker();
 			expect((await first.request("exec", { code: "kept = 41" })).result).toMatchObject({ error: null });
 
 			const second = await connect(endpoint);
@@ -222,9 +225,7 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 	it(
 		"stops the running request on an interrupt frame, and cancels only the named request when the frame arrives first",
 		async () => {
-			const { endpoint, binary } = await startWorker();
-			const client = await connect(endpoint);
-			await client.request("open", { path: binary, new: true, binary });
+			const { client } = await openWorker();
 
 			const running = tmp.join("running");
 			const busy = client.request("exec", { code: announcing(running, "while True:\n    pass") }, 7);
@@ -249,9 +250,7 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 	it(
 		"closes every undo span it opens: committed when the interrupt comes at the commit, reverted when it comes as the span opens or the code raises",
 		async () => {
-			const { endpoint, binary } = await startWorker();
-			const client = await connect(endpoint);
-			await client.request("open", { path: binary, new: true, binary });
+			const { client } = await openWorker();
 			const exec = async (code: string) => (await client.request("exec", { code })).result;
 
 			// Span 1: the interrupt is raised exactly when the worker commits, which is too late.
@@ -297,9 +296,7 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 	it.skipIf(process.platform === "win32")(
 		"finishes the running request on SIGTERM, then saves and exits",
 		async () => {
-			const { worker, endpoint, binary, database } = await startWorker();
-			const client = await connect(endpoint);
-			await client.request("open", { path: binary, new: true, binary });
+			const { worker, database, client } = await openWorker();
 
 			const running = tmp.join("running");
 			const slow = client.request("exec", {

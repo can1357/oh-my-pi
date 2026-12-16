@@ -2,7 +2,8 @@
  * The ask card in the terminal (`omp.ask.card`): a box titled `Ask` (the
  * countdown, how many questions are answered) holding every question in one
  * scrolling column — the open one whole (header, mark and question capped at
- * four rows, its answer rows with descriptions, previews and notes), the rest
+ * four rows, a Ctrl+O expand/collapse hint while anything is cut, its answer
+ * rows with descriptions, previews and notes), the rest
  * folded to their question over a row of option chips — then the skip
  * notice. Collapsed (alt+h) it is one line naming the question.
  *
@@ -11,14 +12,21 @@
  * following the highlighted row.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Painter } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type PaintContext,
+	type Painter,
+} from "@oh-my-pi/pi-tui/term/paint";
+import { defineRoleWidget, type Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import type { AskDialogModel, AskFoldSummary, AskRow } from "../../overlays/panels/ask-dialog";
+import type { AskDialogModel, AskFoldSummary, AskPill, AskRow } from "../../overlays/panels/ask-dialog";
 import { foldPills, inlineCodeSpans, inlineText } from "../../overlays/panels/ask-dialog";
-import { bindingGlyph, boxRows, termOf } from "./common";
+import { bindingGlyph, boxRows, keyGlyph, termOf } from "./common";
 
 const DIALOG_HEIGHT_RATIO = 0.7;
 const MIN_DIALOG_ROWS = 10;
@@ -72,17 +80,25 @@ function previewRows(theme: Theme, preview: string, width: number): string[] {
 	return out;
 }
 
-function chipsLine(theme: Theme, summary: AskFoldSummary): string {
-	const note = (text: string | undefined) => (text ? theme.fg("dim", `  ✎ ${truncate(text, 60, "…")}`) : "");
-	if (summary.kind === "answer") return `${theme.fg("muted", summary.text.replace(/\s+/g, " "))}${note(summary.note)}`;
-	const { shown, hidden } = foldPills(summary.pills);
+/** ` ✎ note` (dim, cut at 60 cells) after an answer, or "" without one. */
+function noteSuffix(theme: Theme, note: string | undefined): string {
+	return note ? theme.fg("dim", `  ✎ ${truncate(note, 60, "…")}`) : "";
+}
+
+/** A folded choice as chips (chosen ones `✓`, overflow `+N`), then its note once a pill is chosen; shared with the HTML form fold. */
+export function pillChipsLine(theme: Theme, pills: readonly AskPill[], note: string | undefined): string {
+	const { shown, hidden } = foldPills(pills);
 	const chips = shown.map(pill =>
-		pill.chosen
-			? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
-			: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
+		pill.chosen ? theme.bg("selectedBg", theme.fg("success", ` ✓ ${pill.cut} `)) : theme.fg("dim", ` ${pill.cut} `),
 	);
-	if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
-	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? note(summary.note) : ""}`;
+	if (hidden > 0) chips.push(theme.fg("dim", ` +${hidden} `));
+	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? noteSuffix(theme, note) : ""}`;
+}
+
+function chipsLine(theme: Theme, summary: AskFoldSummary): string {
+	if (summary.kind === "answer")
+		return `${theme.fg("muted", summary.text.replace(/\s+/g, " "))}${noteSuffix(theme, summary.note)}`;
+	return pillChipsLine(theme, summary.pills, summary.note);
 }
 
 function foldedLines(theme: Theme, model: AskDialogModel, index: number, width: number): string[] {
@@ -170,6 +186,9 @@ function openLines(theme: Theme, model: AskDialogModel, width: number): { lines:
 	}
 	if (title.length === 0) title = [""];
 	title.forEach((line, i) => lines.push(`${i === 0 ? `${mark} ` : OPEN_INDENT}${line}`));
+	// The cut text is only readable through Ctrl+O, so say so right under it.
+	if (model.revealable)
+		lines.push(`${OPEN_INDENT}${theme.fg("dim", `${keyGlyph("ctrl+o")} ${model.expanded ? "collapse" : "expand"}`)}`);
 	const starts: number[] = [];
 	model.rows(question).forEach((row, i) => {
 		starts.push(lines.length);
@@ -230,21 +249,40 @@ function title(model: AskDialogModel): string {
 }
 
 const looks = new Map<string, Painter>();
+const lookMice = new Map<string, NonNullable<Widget["mouse"]>>();
 
 /**
  * Register another card drawn on the `omp.ask.card` role (an HTML form uses
  * the ask card's native roles): a card whose `term.look` is `look` paints
  * with `painter`.
  */
-export function defineAskCardLook(look: string, painter: Painter): void {
+export function defineAskCardLook(look: string, painter: Painter, mouse?: Widget["mouse"]): void {
 	looks.set(look, painter);
+	if (mouse) lookMice.set(look, mouse);
 }
 
-defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
+defineRoleWidget("col", "omp.ask.card", {
+	mouse(node, mouse, at, cx, hit) {
+		const look = termOf<{ look: string }>(node).look;
+		const handle = look === undefined ? undefined : lookMice.get(look);
+		return handle?.(node, mouse, at, cx, hit) ?? false;
+	},
+});
+
+// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
+
+function paintAskCard(node: UiNode, cx: PaintContext): Block {
+	// No free row in the dock: every look (the html form and swipe deck too) draws nothing.
+	if (cx.height === 0) return EMPTY_BLOCK;
 	const theme = cx.theme;
 	const term = termOf<{ model: AskDialogModel; look: string }>(node);
 	const look = term.look === undefined ? undefined : looks.get(term.look);
-	if (look) return look(node, cx);
+	// Under three rows there is no room for both borders and a body row, for the plain card and for a registered look alike.
+	const tight = (cx.height ?? Infinity) < PANEL_CHROME_ROWS + 1;
+	if (look && !tight) return look(node, cx);
+	// A look's first row is its box's top edge, carrying its own title: the same one-line title the plain card shows.
+	if (look) return { rows: look(node, cx).rows.slice(0, 1) };
 	const model = term.model;
 	if (!model || cx.width < 6) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
@@ -261,9 +299,19 @@ defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
 		return { rows: [truncate(`${label} ${theme.fg("muted", summary)}${more}${hint}`, cx.width, "…")] };
 	}
 	const terminalRows = model.options.terminalRows?.() ?? 40;
-	const skip = model.options.skipNotice?.();
-	const total = dialogHeight(theme, model, inner, terminalRows);
-	const bodyRows = Math.max(MIN_BODY_ROWS, total - PANEL_CHROME_ROWS - (skip ? 1 : 0));
+	// Under three rows there is no room for both borders and a body row: the card shrinks to its title on one row.
+	// A budget of 0 means the rest of the dock takes every row, so the card draws nothing (`slice(0, 0)`); a budget of 1
+	// is a row that is free, so the title shows. On a one-row terminal the composer takes the only row.
+	if (tight) {
+		const titleRow = truncate(theme.fg("accent", title(model)), cx.width, "…");
+		return { rows: terminalRows > 1 ? [titleRow].slice(0, cx.height) : [] };
+	}
+	const skip = (cx.height ?? Infinity) > PANEL_CHROME_ROWS + 1 ? model.options.skipNotice?.() : undefined;
+	// No taller than the rows the rest of the dock leaves (`cx.height`, set when the dock would outgrow the screen).
+	const total = Math.min(dialogHeight(theme, model, inner, terminalRows), cx.height ?? Infinity);
+	const chrome = PANEL_CHROME_ROWS + (skip ? 1 : 0);
+	const minimum = Math.max(1, Math.min(MIN_BODY_ROWS, (cx.height ?? Infinity) - chrome));
+	const bodyRows = Math.max(minimum, total - chrome);
 	let layout = column(theme, model, inner);
 	let overflow = layout.lines.length > bodyRows;
 	if (overflow) layout = column(theme, model, inner - 1);
@@ -293,6 +341,7 @@ defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
 			content.push(`${padTo(truncate(line, inner - 1, ""), inner - 1)}${bar}`);
 		}
 	}
-	if (skip) content.push(theme.fg("warning", truncate(`⚠ ${skip}`, inner, "…")));
+	if (skip)
+		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
 	return { rows: boxRows(theme, title(model), content, cx.width) };
-});
+}

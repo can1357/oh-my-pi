@@ -22,6 +22,7 @@ import {
 	createSurface,
 	effect,
 	type Host,
+	type HostOptions,
 	type KeyEvent,
 	type Reactive,
 	type Signal,
@@ -33,6 +34,8 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -48,12 +51,23 @@ function ensureTerminalStylesLoaded(): void {
 	require("../styles");
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays } from "./overlays";
 import { Transcript } from "./transcript";
 
 /** Configuration of {@link Shell.start}. */
-export interface ShellStartOptions {
+export interface ShellStartOptions extends Pick<
+	HostOptions,
+	| "screen"
+	| "copyOnSelect"
+	| "wheelLines"
+	| "scrollbar"
+	| "exitTranscript"
+	| "spinnerInterval"
+	| "reduceMotion"
+	| "clear"
+> {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
 	/** The native surface's role (Tern treats `omp.session` as omp's chat session). */
@@ -72,6 +86,7 @@ export interface ShellStartOptions {
 	readonly textSizing?: Accessor<boolean>;
 	/** The terminal clock painters read (scripted replays); default the wall clock. */
 	readonly clock?: Accessor<number>;
+	readonly fullscreenMouse?: Accessor<boolean>;
 }
 
 /**
@@ -106,6 +121,11 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
+	/** Bumped by every start and stop; a start whose generation moved on was cancelled by a later stop. */
+	#generation = 0;
+	/** The latest start until it settles; a stop that cancels it waits for it to hand back its late host. */
+	#starting: Promise<void> | undefined;
+	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
 	constructor() {
@@ -121,6 +141,8 @@ export class Shell {
 			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
 			dock: () => (this.#native() ? nativeDock : terminalDock),
 			layer: this.overlays.nodes,
+			coverInline: this.transcript.parked,
+			holdDock: () => this.dock.held(),
 		}));
 	}
 
@@ -136,6 +158,16 @@ export class Shell {
 	/** The running host (driver access, scrollback queries); undefined until started. */
 	get host(): Host | undefined {
 		return this.#host;
+	}
+
+	/**
+	 * Empty a panel slot the user is done with. A plain terminal holds a dock at the bottom in place
+	 * when it shrinks, so the panel's rows would stay blank: history replays instead when they would.
+	 * Not in a multiplexer: its history survives the clear, so a replay would duplicate it.
+	 */
+	dismissDock(name: DockSlot): void {
+		this.dock.slot(name).clear();
+		if (!insideMultiplexer(Bun.env)) this.#host?.replayHistory({ ifHeld: true });
 	}
 
 	/**
@@ -155,13 +187,35 @@ export class Shell {
 		return promise;
 	}
 
+	/**
+	 * Scroll the fullscreen transcript (a page, a line, its start or end); its end follows the tail
+	 * again. False when none is on screen (inline mode, a page up, Tern, not started).
+	 */
+	scrollTranscript(by: TranscriptScroll): boolean {
+		return this.#host?.scroll(by) ?? false;
+	}
+
 	/** Set inline mouse reporting; a modal screen's override lasts until it closes. */
 	setInlineMouse(tracking: MouseTracking): void {
 		this.#inlineMouse.set(tracking);
 	}
 
 	/** Start rendering on the process terminal. */
-	async start(options: ShellStartOptions): Promise<void> {
+	start(options: ShellStartOptions): Promise<void> {
+		const starting = this.#start(options, ++this.#generation).finally(() => {
+			if (this.#starting === starting) this.#starting = undefined;
+		});
+		this.#starting = starting;
+		return starting;
+	}
+
+	async #start(options: ShellStartOptions, generation: number): Promise<void> {
+		// Wait out a hand-back in progress; a failed one already rejected its own stop() callers and must not
+		// block the next host. Without one, start the driver in this tick: a reply to its probe can arrive next.
+		if (this.#stopping) {
+			await this.#stopping.catch(() => {});
+			if (generation !== this.#generation) return;
+		}
 		const host = await startHost({
 			surface: this.surface,
 			theme: options.theme,
@@ -171,6 +225,8 @@ export class Shell {
 			surfaceTitle: "omp",
 			...(options.role ? { role: options.role } : {}),
 			...(options.version ? { version: options.version } : {}),
+			// `/live` can hand its microphone and speaker to a remote Tern viewer (`src/live/remote-audio.ts`).
+			features: ["live-audio"],
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
 			...(options.native === undefined ? {} : { native: options.native }),
@@ -179,11 +235,36 @@ export class Shell {
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
 			...(options.textSizing ? { textSizing: options.textSizing } : {}),
 			...(options.clock ? { clock: options.clock } : {}),
+			...(options.spinnerInterval !== undefined ? { spinnerInterval: options.spinnerInterval } : {}),
+			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
+			...(options.screen ? { screen: options.screen } : {}),
+			copySelection: text =>
+				void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true }),
+			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
+			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
+			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
+			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
+			...(options.clear ? { clear: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
+		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
+		if (generation !== this.#generation) return this.#handBack(host);
 		this.#host = host;
 		this.#unwatchMouse = createRoot(dispose => {
-			effect(() => host.setMouse(this.overlays.mouse() ?? this.#inlineMouse()));
+			effect(() => {
+				const inline = this.#inlineMouse();
+				// Fullscreen owns button drags; native surfaces keep their existing mouse mode.
+				const fullscreen = !host.native && options.screen?.() === "fullscreen";
+				const tracking = !fullscreen
+					? inline
+					: options.fullscreenMouse?.() === false
+						? "off"
+						: inline === "any"
+							? "any"
+							: "drag";
+				host.setMouse(this.overlays.mouse() ?? tracking);
+			});
 			return dispose;
 		});
 		this.#theme = options.theme;
@@ -222,6 +303,8 @@ export class Shell {
 
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
+		// Cancels a start still awaiting its host; detaching stays synchronous for callers that do not await.
+		this.#generation++;
 		const host = this.#host;
 		this.#host = undefined;
 		this.#unwatchResize?.();
@@ -231,7 +314,19 @@ export class Shell {
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);
-		await host?.stop();
+		const handingBack = host ? this.#handBack(host) : this.#stopping;
+		// A start cancelled above may still be starting its host and hands that host back itself; its own failure
+		// belongs to its caller.
+		await Promise.all([handingBack, this.#starting?.catch(() => {})]);
+	}
+
+	/** Stop `host`, recording the hand-back so the next start waits for the terminal. */
+	#handBack(host: Host): Promise<void> {
+		const stopping = host.stop().finally(() => {
+			if (this.#stopping === stopping) this.#stopping = undefined;
+		});
+		this.#stopping = stopping;
+		return stopping;
 	}
 
 	/** See every input event before the focused node (see {@link InputInterceptor}). Newest first; returns its removal. */
@@ -282,16 +377,18 @@ export class Shell {
 	/** The node holding keyboard focus (reactive). */
 	readonly focused: Accessor<UiNode | null> = () => this.surface.focused();
 
-	/** Move keyboard focus; `null` returns it to the home node. */
+	/** Move keyboard focus, deferring it under a fullscreen overlay; `null` targets the home node. */
 	focus(node: UiNode | null): void {
-		this.surface.focus(node ?? this.#home);
+		const target = node ?? this.#home;
+		if (this.#native()) this.surface.focus(target);
+		else this.overlays.focusTerminal(target);
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */
 	setHome(node: UiNode | null): void {
 		const wasHome = this.surface.focused() === this.#home;
 		this.#home = node;
-		if (wasHome || this.surface.focused() === null) this.surface.focus(node);
+		if (wasHome || this.surface.focused() === null) this.focus(node);
 	}
 }
 

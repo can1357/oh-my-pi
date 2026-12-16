@@ -1,16 +1,9 @@
 import type { AgentMessage, AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
-import { ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { SettingsToolCallLoopGuard } from "../session/settings-tool-call-loop-guard";
 import { renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
-import { toolCommandCallName } from "../tools/tool-commands";
-
-import {
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardThreshold,
-} from "../session/settings";
 
 /** Capabilities the advisor loop guard borrows from its agent. */
 export interface AdvisorLoopGuardHost {
@@ -37,8 +30,10 @@ export interface AdvisorLoopGuardHost {
  */
 export class AdvisorLoopGuard {
 	readonly #host: AdvisorLoopGuardHost;
-	#guard: ToolCallLoopGuard | undefined;
-	#guardSettingsKey: string | undefined;
+	// Switching the guard off also forgets an issued corrective.
+	readonly #guard = new SettingsToolCallLoopGuard(() => {
+		this.#redirectIssued = false;
+	});
 	#redirectIssued = false;
 
 	constructor(host: AdvisorLoopGuardHost) {
@@ -47,18 +42,12 @@ export class AdvisorLoopGuard {
 
 	/** Clear detector and escalation state at an advisor update/context boundary. */
 	reset(): void {
-		this.#guard = undefined;
-		this.#guardSettingsKey = undefined;
+		this.#guard.reset();
 		this.#redirectIssued = false;
 	}
 	/** Records one completed advisor turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		if (context?.message.role !== "assistant") return;
-		const detection = this.#activeGuard()?.recordTurn({
-			message: context.message,
-			toolResults: context.toolResults,
-			injectedContext: (context.additionalMessages?.length ?? 0) > 0,
-		});
+		const detection = this.#guard.recordTurn(this.#host.settings, context);
 		if (!detection) return;
 		if (this.#redirectIssued) {
 			logger.warn("advisor ignored tool-call loop redirect; aborting update", {
@@ -78,8 +67,7 @@ export class AdvisorLoopGuard {
 		this.#redirectIssued = true;
 		// Re-arm after the first corrective. If it is ignored, the same bound
 		// trips again and hard-stops this update instead of running forever.
-		this.#guard = undefined;
-		this.#guardSettingsKey = undefined;
+		this.#guard.reset();
 		// A `user` message, not the primary's custom one: the advisor agent runs
 		// the default LLM converter, which keeps only LLM-native roles — a custom
 		// message would be dropped before the request and correct nothing.
@@ -94,22 +82,5 @@ export class AdvisorLoopGuard {
 		// The loop hands over its live array; a caller passing a detached snapshot
 		// still needs the corrective in the context the next request reads.
 		if (this.#host.liveMessages() !== messages) this.#host.appendMessage(redirect);
-	}
-
-	#activeGuard(): ToolCallLoopGuard | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(this.#host.settings) !== true) {
-			this.reset();
-			return undefined;
-		}
-		const threshold = cfgModelToolCallLoopGuardThreshold.get(this.#host.settings);
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(this.#host.settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${JSON.stringify(exemptTools)}`;
-		if (!this.#guard || this.#guardSettingsKey !== settingsKey) {
-			this.#guard = new ToolCallLoopGuard({ threshold, exemptTools, exemptionAlias: toolCommandCallName });
-			this.#guardSettingsKey = settingsKey;
-		}
-		return this.#guard;
 	}
 }

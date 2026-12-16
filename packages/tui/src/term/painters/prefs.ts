@@ -15,6 +15,7 @@
  * a role painter; such nodes are theirs to draw and drive (the widget leaves
  * them alone).
  */
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
@@ -22,8 +23,9 @@ import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/wid
 import { type Block, definePainter, type Hit, type PaintContext } from "../paint";
 import { type WidgetAction, widgetKeys } from "../keymap";
 import "../widgets/prefs";
-import { nodeState } from "./state";
+import { nodeState } from "../widgets";
 import {
+	findPrefsRow,
 	isSearching,
 	menuOptions,
 	PREFS_HOVER,
@@ -41,7 +43,7 @@ import {
 	selectedRow,
 } from "./prefs-model";
 import { styledText } from "./layout";
-import { keyCaps } from "./picker";
+import { keyCapsFor } from "./picker";
 import { type TabStripItem, tabBar } from "./tabs";
 
 /** Role of the child previewing the status line (drawn under the Appearance rows). */
@@ -248,7 +250,7 @@ export function inputLine(text: string, cursor: number, width: number, prompt = 
 	const atEnd = at >= text.length;
 	const shown = atEnd ? `${text} ` : text;
 	// Keep the caret inside the window: drop leading cells until it fits.
-	const graphemes = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(shown)];
+	const graphemes = [...segmentGraphemes(shown)];
 	let caret = graphemes.findIndex(g => g.index >= at);
 	if (caret < 0) caret = graphemes.length - 1;
 	let start = 0;
@@ -526,10 +528,15 @@ interface EditorRows {
 	optionCount?: number;
 }
 
+/**
+ * A choice menu's field. While the program filters it (`filter`, the open menu's draft and caret), a
+ * search line heads the options, which the program already narrowed to the matches.
+ */
 function choiceEditor(
 	theme: Theme,
 	row: TspPrefsRow,
 	option: string | undefined,
+	filter: { text: string; cursor: number } | undefined,
 	width: number,
 	preview: readonly string[] | undefined,
 	hover: number | undefined,
@@ -539,20 +546,31 @@ function choiceEditor(
 		0,
 		options.findIndex(candidate => candidate.value === option),
 	);
-	const list = selectList(theme, options, selected, width, MENU_ROWS, hover);
+	const list =
+		filter && options.length === 0
+			? { rows: [theme.fg("muted", "  No matches")], first: 0 }
+			: selectList(theme, options, selected, width, MENU_ROWS, hover);
+	const search = filter ? [menuFilterLine(theme, filter, width)] : [];
 	const field = formField(theme, width, {
 		label: row.label,
 		description: row.hint,
 		preview,
-		control: list.rows,
-		hint: `  ${caps("select.confirm")} to select · ${caps("select.cancel")} to go back`,
+		control: [...search, ...list.rows],
+		hint: `  ${caps(theme, "select.confirm")} to select · ${caps(theme, "select.cancel")} to go back`,
 	});
 	return {
 		rows: field.rows,
-		optionsAt: field.controlAt,
+		optionsAt: field.controlAt + search.length,
 		firstOption: list.first,
 		optionCount: Math.min(options.length, MENU_ROWS),
 	};
+}
+
+/** An open menu's filter: the search icon, then the text around its caret. */
+function menuFilterLine(theme: Theme, filter: { text: string; cursor: number }, width: number): string {
+	const prefix = ` ${theme.fg("accent", theme.symbols.icon("search"))} `;
+	const field = inputLine(filter.text, filter.cursor, Math.max(4, width - visibleWidth(prefix)), "");
+	return truncate(`${prefix}${theme.style("strong", field)}`, width);
 }
 
 function multiEditor(
@@ -579,10 +597,10 @@ function multiEditor(
 		control.options.findIndex(candidate => candidate.value === option),
 	);
 	const list = selectList(theme, options, selected, width, MULTI_ROWS, hover);
-	const back = `${caps("select.cancel")} to go back`;
+	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
-		? `  Click to toggle · drag selected items to reorder · ←/→ move · 1-9 place · ${back}`
-		: `  Click/${caps("select.confirm")}/␣ to toggle · ${back}`;
+		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
+		: `  ${["Click", caps(theme, "select.confirm"), keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/")} to toggle · ${back}`;
 	const field = formField(theme, width, { label: row.label, description: row.hint, control: list.rows, hint });
 	return {
 		rows: field.rows,
@@ -605,30 +623,47 @@ function textEditor(
 		description: row.hint,
 		control: [inputLine(draft, cursor ?? draft.length, width)],
 		error,
-		hint: `  ${caps("select.confirm")} to save · ${caps("select.cancel")} to cancel · Clear field to unset`,
+		hint: `  ${caps(theme, "select.confirm")} to save · ${caps(theme, "select.cancel")} to cancel · Clear field to unset`,
 	});
 	return { rows: field.rows };
 }
 
 // ─── Footer ─────────────────────────────────────────────────────────────────
 
-/** The primary key of a widget action as keycaps (`⎋`), as the keymap binds it. */
-function caps(action: WidgetAction): string {
+/** The primary key of a widget action as `theme`'s keycaps (`⎋`, `Esc` in ascii), as the keymap binds it. */
+function caps(theme: Theme, action: WidgetAction): string {
 	const [key] = widgetKeys(action);
-	if (key === undefined) return "";
-	return keyCaps(key.endsWith("+") ? [...key.slice(0, -1).split("+").slice(0, -1), "+"] : key.split("+"));
+	return key === undefined ? "" : keyCapsFor(theme, [key]);
 }
 
-function footerHint(props: TspPrefsProps, term: PrefsTerm | undefined, runs: readonly PrefsRun[]): string {
+function footerHint(
+	theme: Theme,
+	props: TspPrefsProps,
+	term: PrefsTerm | undefined,
+	runs: readonly PrefsRun[],
+): string {
 	if (term?.hint !== undefined) return term.hint;
-	const confirm = caps("select.confirm");
-	const close = `${caps("select.cancel")} to close`;
-	if (isSearching(props)) return `${confirm} to change · ⇥ to jump tabs · ${caps("select.cancel")} to exit search`;
-	if (term?.body) return `⇥ to switch tabs · ${close}`;
-	if (term?.sectionFocus)
-		return `${caps("select.up")}/${caps("select.down")} to jump sections · ⇥/${confirm} to settings · ←/→ to switch tabs · ${close}`;
-	const nav = runs.length >= 2 ? "⇥ to jump sections · ←/→ to switch tabs" : "⇥ to switch tabs";
-	return `${confirm}/␣ to change · ${nav} · Type to search · ${close}`;
+	const confirm = caps(theme, "select.confirm");
+	const cancel = caps(theme, "select.cancel");
+	const tab = keyCapsFor(theme, ["tab"]);
+	const switchTabs = `${keyCapsFor(theme, ["left", "right"])} to switch tabs`;
+	const close = `${cancel} to close`;
+	if (isSearching(props)) return `${confirm} to change · ${tab} to jump tabs · ${cancel} to exit search`;
+	if (term?.body) return `${tab} to switch tabs · ${close}`;
+	if (term?.sectionFocus) {
+		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
+		const settings = [tab, confirm].filter(part => part !== "").join("/");
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
+	}
+	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
+	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
+	return `${changeKeys} to change · ${nav} · Type to search · ${close}`;
 }
 
 // ─── Page strip ─────────────────────────────────────────────────────────────
@@ -709,7 +744,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const contentTop = 1 + strip.rows.length + 1 + (searching ? 1 : 0);
 	let content: string[];
 	const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined)();
-	const editingRow = editing ? findRow(props, editing.row) : undefined;
+	const editingRow = editing ? findPrefsRow(props, editing.row) : undefined;
 	if (editorNode) {
 		content = [...cx.paint(editorNode, inner).rows];
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
@@ -724,7 +759,10 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 			const menuPreview = term?.menuPreview?.rows.includes(editingRow.id)
 				? wrap(styledText(theme, term.menuPreview.line), inner)
 				: undefined;
-			editor = choiceEditor(theme, editingRow, editing.option, inner, menuPreview, optionHover);
+			const filter = editing.draft
+				? { text: editing.draft, cursor: editing.cursor ?? editing.draft.length }
+				: undefined;
+			editor = choiceEditor(theme, editingRow, editing.option, filter, inner, menuPreview, optionHover);
 		}
 		const footerNode =
 			control.k === "text" || control.k === "multi"
@@ -799,14 +837,9 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	for (let i = 0; i < contentRows; i++) rows.push(frameRow(theme, content[i] ?? "", width));
 	for (const line of previewRows) rows.push(frameRow(theme, line, width));
 	rows.push(frameRule(theme, width, theme.symbols.box.teeRight, theme.symbols.box.teeLeft));
-	rows.push(frameRow(theme, theme.fg("dim", footerHint(props, term, runs)), width));
+	rows.push(frameRow(theme, theme.fg("dim", footerHint(theme, props, term, runs)), width));
 	rows.push(frameRule(theme, width, theme.symbols.box.bottomLeft, theme.symbols.box.bottomRight));
 	return { rows, hits };
-}
-
-function findRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
-	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
-	return undefined;
 }
 
 /** While searching, the strip highlights the page of the selected result. */

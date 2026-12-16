@@ -4,6 +4,7 @@ import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
 	denyError,
+	extensionAnswerable,
 	requestApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -15,6 +16,8 @@ export interface EvalPreludeContext {
 	session: ToolSession;
 	/** Tool-call-shaped identifier assigned to this individual host invocation. */
 	toolCallId: string;
+	/** The eval call whose cell made this invocation; journal approval records point at it, as `toolCallId` is synthetic. */
+	parentToolCallId?: string;
 	/** Cancellation signal for the active eval cell. */
 	signal?: AbortSignal;
 	/**
@@ -26,6 +29,30 @@ export interface EvalPreludeContext {
 	context?: AgentToolContext;
 	/** Progress receiver shared with the active eval call. */
 	onUpdate?: AgentToolUpdateCallback<unknown>;
+	/**
+	 * Write `text` into the calling cell's output now, ahead of the call's own result: a call that later fails,
+	 * times out or loses its kernel keeps it. Absent when the call comes from no cell.
+	 */
+	print?: (text: string) => void;
+	/**
+	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
+	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
+	 */
+	syncFileChanges?: () => Promise<void>;
+}
+
+/** One host call of a prelude, as {@link EvalPreludeDefinition.describeCall} names and bounds it. */
+export interface EvalPreludeCallInfo {
+	/** The call as the cell wrote it (`tab.waitForDownload() on tab "main"`), for its stall error and a stopped cell's notice. */
+	call: string;
+	/**
+	 * The call's own budget in ms. The eval bridge stops waiting once the call has run this long plus
+	 * {@link cleanupMs}: it aborts the call and fails it inside the cell with a named error, the runtime left running.
+	 * Absent: the bridge never gives up on the call.
+	 */
+	budgetMs?: number;
+	/** How long the call may take past its budget to report and clean up after its own timeout. */
+	cleanupMs?: number;
 }
 
 /**
@@ -45,11 +72,6 @@ export interface EvalPreludeDefinition {
 	 */
 	summary?: string;
 	/**
-	 * Render `documentation` in the eval tool description instead of linking it
-	 * as an `help://eval/<name>` topic, so the first call needs no `read`.
-	 */
-	inlineDocumentation?: boolean;
-	/**
 	 * Short guide the session sends as a hidden message after the tool batch
 	 * holding this prelude's first call, so the model can start without reading
 	 * the `help://eval/<name>` topic (which keeps `documentation`) while the
@@ -57,6 +79,8 @@ export interface EvalPreludeDefinition {
 	 * longer holds it. Sessions that cannot send it list the prelude as read-first.
 	 */
 	firstCallDocumentation?: string;
+	/** The first-call guide is always nonblank; listings need not render a live getter just to check that. */
+	hasFirstCallGuide?: true;
 	/** JavaScript source installed into an ordinary JavaScript eval realm. */
 	javascript: string;
 	/** Python source installed into a Python eval kernel. */
@@ -85,6 +109,11 @@ export interface EvalPreludeDefinition {
 	 * bridge regardless.
 	 */
 	status?(parameters: unknown, result: AgentToolResult<unknown>): string | undefined;
+	/**
+	 * Name and budget of one host call before it runs. `cellTimeoutMs` is the calling cell's
+	 * ({@link EvalPreludeContext.cellTimeoutMs}). Omitted: calls are named after the prelude and never bounded by the bridge.
+	 */
+	describeCall?(parameters: unknown, cellTimeoutMs: number | undefined): EvalPreludeCallInfo;
 }
 
 /** A prelude whose snippets call back into its own host handler through `__omp_prelude__`. */
@@ -117,6 +146,13 @@ export function evalPreludeSummary(
 	return doc ? doc.split("\n", 1)[0] : undefined;
 }
 
+/** Whether a first call should trigger a guide, without rendering an unconditionally present guide. */
+export function hasEvalPreludeGuide(
+	definition: Pick<EvalPreludeDefinition, "firstCallDocumentation" | "hasFirstCallGuide">,
+): boolean {
+	return definition.hasFirstCallGuide === true || Boolean(definition.firstCallDocumentation?.trim());
+}
+
 /** Resolve a prelude from the session's live enabled set. Captured stale VM functions therefore fail closed. */
 export function findEnabledEvalPrelude(session: ToolSession, name: string): EvalPreludeDefinition | undefined {
 	const definition = session.getEvalPreludes?.().find(candidate => candidate.name === name);
@@ -138,7 +174,7 @@ export function noteEvalPreludesNamed(code: string, language: "py" | "js", sessi
 	if (!session.noteEvalPreludeCall) return;
 	const bare = code.replace(STRINGS_AND_COMMENTS[language], '""');
 	for (const definition of getEnabledEvalPreludes(session.getEvalPreludes?.() ?? [])) {
-		if (!definition.firstCallDocumentation?.trim()) continue;
+		if (!hasEvalPreludeGuide(definition)) continue;
 		const named =
 			new RegExp(`(?<![\\w$./-])(?:globalThis\\s*\\.\\s*)?${definition.name}(?![\\w$/-]|\\s*:)`).test(bare) ||
 			new RegExp(`\\{[^{}]*\\b${definition.name}\\s*[:,}=][^{}]*\\}\\s*=\\s*globalThis\\b`).test(bare);
@@ -173,17 +209,41 @@ async function approvePreludeInvocation(
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
-	const ui = context.context?.ui;
-	if (!ui || context.context?.hasUI === false) {
+	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
+	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
+	// may answer it; a context without one (no extension runner) shows the dialog alone.
+	const broker = context.context?.approvalBroker;
+	const { answer, by } = await untilAborted(context.signal, () =>
+		requestApproval(ui, subject, parameters, {
+			reason: resolved.reason,
+			signal: context.signal,
+			broker: broker
+				? {
+						broker,
+						subject: {
+							sessionId: context.session.getSessionId?.() ?? "",
+							approvalId: crypto.randomUUID(),
+							toolCallId: context.toolCallId,
+							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+							toolName: definition.name,
+							...(resolved.reason ? { reason: resolved.reason } : {}),
+							approvalMode: mode,
+							safetyChecks: false,
+						},
+						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+					}
+				: null,
+		}),
+	);
+	if (!ui) {
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	const answer = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, { reason: resolved.reason, signal: context.signal }),
-	);
-	if (answer === "deny") throw new Error(`Eval prelude call denied by user: ${definition.name}`);
+	if (answer === "deny") {
+		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	}
 }
 
 /**
@@ -216,6 +276,6 @@ export async function invokeEvalPrelude(
 	}
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
-	if (definition.firstCallDocumentation?.trim()) context.session.noteEvalPreludeCall?.(definition.name);
+	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
 	return definition.invoke(parameters, context);
 }

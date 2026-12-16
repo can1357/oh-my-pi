@@ -1,4 +1,6 @@
-import { FuzzyText } from "../../../utils/fuzzy";
+import type { SessionForkTrigger } from "../../../session/session-entries";
+import type { ConversationNode } from "../../../session/conversation-tree";
+import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
 export type SessionSelectorStatus = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
@@ -15,8 +17,18 @@ export interface SessionSelectorEntry {
 	firstMessage: string;
 	allMessagesText: string;
 	status?: SessionSelectorStatus;
+	/** `provider/model` of the session's last assistant reply; absent when it is not known. */
+	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
+	/** What created this session from its parent; absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation. */
+	branchOf?: string;
+	/** One-line excerpt of the session's last prompt, when the listing read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the reply to that prompt, when it has one. */
+	lastReply?: string;
 }
 
 /**
@@ -30,24 +42,28 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 	complete?: Promise<T[]>;
 }
 
-/** Returns the IDs of sessions whose recorded prompts match a query, best first. */
-export type SessionHistoryMatcher = (query: string) => string[];
+/** Reads a fork family's conversation tree from its sessions' paths, root first (see `readFamilyTree`). */
+export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<ConversationNode | undefined>;
+
+/** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
+export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
 
 function sessionSearchText(session: SessionSelectorEntry): string {
 	const parts = [
 		session.id,
 		session.title ?? "",
 		session.cwd ?? "",
-		session.firstMessage ?? "",
+		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
+		session.model ?? "",
 		session.path,
 	];
 	return parts.filter(Boolean).join(" ");
 }
 
 /**
- * Lowercased per-session search haystack, built once and cached on the
- * {@link SessionSelectorEntry} itself (so it dies with the listing that produced it).
+ * Lowercased search haystack, cached by row identity. A renamed row is a
+ * copy with a new title and must not inherit the original row's haystack.
  * Rebuilding it per keystroke — a ~4KB string join plus `toLowerCase` per
  * session — was one of the costs that made resume search visibly lag.
  *
@@ -56,20 +72,34 @@ function sessionSearchText(session: SessionSelectorEntry): string {
  * indexes are built transiently per scan visit instead (see
  * {@link scoreFuzzySession} callers).
  */
-const kSearchTextLower = Symbol("session.searchTextLower");
+const kSearchText = Symbol("sessionSelector.searchText");
+const kFuzzyText = Symbol("sessionSelector.fuzzyText");
+/** Cap the first-message head used for typo/acronym matching so fuzzy scoring skips multi-KB tool transcripts. */
+const FUZZY_HEAD_CHARS = 240;
 
-interface SearchableSessionInfo extends SessionSelectorEntry {
-	[kSearchTextLower]?: string;
+interface CachedSessionEntry extends SessionSelectorEntry {
+	[kSearchText]?: string;
+	[kFuzzyText]?: string;
+}
+
+function cacheNonEnumerable(session: SessionSelectorEntry, key: symbol, value: string): string {
+	// Non-enumerable so object spread on rename (`{ ...session, title }`) never copies a stale haystack.
+	Object.defineProperty(session, key, { value, configurable: true });
+	return value;
 }
 
 function sessionTextLower(session: SessionSelectorEntry): string {
-	const tagged = session as SearchableSessionInfo;
-	let textLower = tagged[kSearchTextLower];
-	if (textLower === undefined) {
-		textLower = sessionSearchText(session).toLowerCase();
-		tagged[kSearchTextLower] = textLower;
-	}
-	return textLower;
+	const cached = (session as CachedSessionEntry)[kSearchText];
+	if (cached !== undefined) return cached;
+	return cacheNonEnumerable(session, kSearchText, sessionSearchText(session).toLowerCase());
+}
+
+function sessionFuzzyTextLower(session: SessionSelectorEntry): string {
+	const cached = (session as CachedSessionEntry)[kFuzzyText];
+	if (cached !== undefined) return cached;
+	const head = session.firstMessage ? session.firstMessage.slice(0, FUZZY_HEAD_CHARS) : "";
+	const textLower = [session.title ?? "", session.cwd ?? "", head].filter(Boolean).join(" ").toLowerCase();
+	return cacheNonEnumerable(session, kFuzzyText, textLower);
 }
 
 function tokenizeSessionQuery(query: string): string[] {
@@ -113,13 +143,13 @@ function isLiteralMatch(textLower: string, tokens: string[]): boolean {
 function scoreFuzzySession<T extends SessionSelectorEntry>(
 	session: T,
 	index: number,
-	tokens: string[],
+	queries: FuzzyQuery[],
 	fuzzy: FuzzyText,
 ): RankedSessionMatch<T> | undefined {
 	let score = 0;
 	let worstTokenScore = Number.NEGATIVE_INFINITY;
-	for (const token of tokens) {
-		const match = fuzzy.match(token);
+	for (const query of queries) {
+		const match = query.match(fuzzy);
 		if (!match.matches) return undefined;
 		score += match.score;
 		worstTokenScore = Math.max(worstTokenScore, match.score);
@@ -128,163 +158,82 @@ function scoreFuzzySession<T extends SessionSelectorEntry>(
 	return { session, score, index };
 }
 
-function compareLiteralRank(a: RankedSessionMatch, b: RankedSessionMatch): number {
-	return compareSessionRecency(a.session, b.session) || a.index - b.index;
-}
+/** One query over a stable listing. Literal results are ready before the interruptible fuzzy scan. */
+export class SessionSearch<T extends SessionSelectorEntry> {
+	readonly tokens: string[];
+	readonly #exact: T[] = [];
+	readonly #titles: T[] = [];
+	readonly #literal: T[] = [];
+	readonly #misses: number[] = [];
 
-function compareFuzzyRank(a: RankedSessionMatch, b: RankedSessionMatch): number {
-	return a.score - b.score || compareSessionRecency(a.session, b.session) || a.index - b.index;
-}
-
-/** Exact titles lead partial titles; other matches retain their existing order. */
-function prioritizeTitleMatches<T extends SessionSelectorEntry>(
-	sessions: T[],
-	tokens: string[],
-	literal: RankedSessionMatch<T>[],
-): T[] {
-	const query = tokens.join(" ");
-	const exact: T[] = [];
-	const partial: T[] = [];
-	const titleMatches = new Set<T>();
-	// Title hits are literal matches, already ranked by recency and source index.
-	for (const { session } of literal) {
-		const title = session.title?.trim().toLowerCase().replace(/\s+/g, " ");
-		if (title === query) exact.push(session);
-		else if (title && isLiteralMatch(title, tokens)) partial.push(session);
-		else continue;
-		titleMatches.add(session);
-	}
-	if (titleMatches.size === 0) return sessions;
-	return [...exact, ...partial, ...sessions.filter(session => !titleMatches.has(session))];
-}
-
-/**
- * Filter and rank session picker search results.
- *
- * Exact and partial title matches lead. Other literal matches rank by recency
- * rather than a slightly better fuzzy position match. Pure fuzzy/acronym
- * matches still sort by fuzzy score after literal matches, but weak pure
- * fuzzy tokens are dropped as noise. `historyIds` (prompt-history matches)
- * merge in after the title matches, ahead of the other metadata matches.
- */
-export function rankSessionSearchMatches<T extends SessionSelectorEntry>(
-	allSessions: T[],
-	query: string,
-	historyIds: string[] = [],
-): T[] {
-	const tokens = tokenizeSessionQuery(query);
-	if (tokens.length === 0) return allSessions;
-
-	const literal: RankedSessionMatch<T>[] = [];
-	const fuzzyMatches: RankedSessionMatch<T>[] = [];
-	for (let index = 0; index < allSessions.length; index++) {
-		const session = allSessions[index]!;
-		const textLower = sessionTextLower(session);
-		if (isLiteralMatch(textLower, tokens)) {
-			literal.push({ session, score: 0, index });
-			continue;
+	constructor(
+		readonly sessions: T[],
+		query: string,
+	) {
+		this.tokens = tokenizeSessionQuery(query);
+		if (!this.tokens.length) return;
+		const phrase = this.tokens.join(" ");
+		for (let i = 0; i < sessions.length; i++) {
+			const session = sessions[i]!;
+			if (!isLiteralMatch(sessionTextLower(session), this.tokens)) {
+				this.#misses.push(i);
+				continue;
+			}
+			const title = session.title?.trim().toLowerCase().replace(/\s+/g, " ");
+			if (title === phrase) this.#exact.push(session);
+			else if (title && isLiteralMatch(title, this.tokens)) this.#titles.push(session);
+			else this.#literal.push(session);
 		}
-		const match = scoreFuzzySession(session, index, tokens, new FuzzyText(textLower));
-		if (match) fuzzyMatches.push(match);
+		this.#exact.sort(compareSessionRecency);
+		this.#titles.sort(compareSessionRecency);
+		this.#literal.sort(compareSessionRecency);
 	}
 
-	literal.sort(compareLiteralRank);
-	fuzzyMatches.sort(compareFuzzyRank);
-	const out: T[] = [];
-	for (const match of literal) out.push(match.session);
-	for (const match of fuzzyMatches) out.push(match.session);
-	return prioritizeTitleMatches(mergeSessionRanking(allSessions, out, historyIds), tokens, literal);
-}
-
-/**
- * Combine metadata matches with prompt-history matches for ranking, using both
- * signals rather than replacing one with the other.
- *
- * - `fuzzy` is the ordered metadata/session-text result.
- * - `historyIds` are session IDs whose recorded prompts matched the query,
- *   ordered by prompt-history rank (typically newest matching prompt first); duplicates are tolerated.
- *
- * Ranking: prompt-history matches lead in history order, then remaining
- * metadata matches keep their existing order. A metadata match is never dropped,
- * and history matches not present in `allSessions` (e.g. deleted or out-of-scope
- * sessions) are ignored since they cannot be resumed from here.
- */
-export function mergeSessionRanking<T extends SessionSelectorEntry>(
-	allSessions: T[],
-	fuzzy: T[],
-	historyIds: string[],
-): T[] {
-	if (historyIds.length === 0) return fuzzy;
-
-	const sessionsById = new Map<string, T>();
-	for (const session of allSessions) {
-		if (!sessionsById.has(session.id)) sessionsById.set(session.id, session);
+	/** Number of exact, title, and body literal matches before history or fuzzy additions. */
+	get literalCount(): number {
+		return this.#exact.length + this.#titles.length + this.#literal.length;
 	}
 
-	const historyMatches: T[] = [];
-	const historyPaths = new Set<string>();
-	for (const id of historyIds) {
-		const session = sessionsById.get(id);
-		if (!session || historyPaths.has(session.path)) continue;
-		historyMatches.push(session);
-		historyPaths.add(session.path);
+	/** Yields between candidates so input can interrupt an obsolete query without losing typo matches. */
+	*fuzzyMatches(): Generator<void, T[]> {
+		const ranked: RankedSessionMatch<T>[] = [];
+		const queries = this.tokens.map(token => new FuzzyQuery(token));
+		for (const index of this.#misses) {
+			const session = this.sessions[index]!;
+			const haystack = sessionFuzzyTextLower(session);
+			if (haystack) {
+				const match = scoreFuzzySession(session, index, queries, new FuzzyText(haystack));
+				if (match) ranked.push(match);
+			}
+			yield;
+		}
+		return ranked
+			.sort((a, b) => a.score - b.score || compareSessionRecency(a.session, b.session) || a.index - b.index)
+			.map(hit => hit.session);
 	}
-	if (historyMatches.length === 0) return fuzzy;
 
-	const metadataOnly = fuzzy.filter(session => !historyPaths.has(session.path));
-	return [...historyMatches, ...metadataOnly];
-}
-
-export interface SessionSelectorOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
-	onDelete?: (session: T) => Promise<boolean>;
 	/**
-	 * Rename the selected session to a user-supplied title; resolve with the
-	 * title as stored (the session canonicalizes it) or null when the rename
-	 * did not happen.
+	 * Exact titles, then partial titles, then sessions with a matching prompt,
+	 * then other text, then typos; literal tiers newest first. Prompt matches
+	 * arrive after a debounce, so they rank below titles and never push down a
+	 * title match the user already saw.
 	 */
-	onRename?: (session: T, title: string) => Promise<string | null>;
-	/** Persist the selected session's pin state (pin keys / the picker's Pin action). */
-	onSetPinned?: (session: T, pinned: boolean) => Promise<void>;
-	historyMatcher?: SessionHistoryMatcher;
-	/**
-	 * Complete folder listing when the constructor's `sessions` are a
-	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
-	 */
-	completeSessions?: Promise<T[]>;
-	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
-	loadAllSessions?: () => Promise<SessionListing<T>>;
-	/** Preloaded all-projects listing; cached so the first Tab toggle is instant. */
-	allSessions?: SessionListing<T>;
-	/** Picker heading; defaults to "Resume Session". */
-	title?: string;
-	/** Fixed scope label, or false to omit the scope suffix. */
-	scopeLabel?: string | false;
-	/**
-	 * Show each session's working directory in the list. Defaults to on when
-	 * the session files live in more than one directory (e.g. the folder scope
-	 * merging a repository's worktrees).
-	 */
-	showCwd?: boolean;
-	/**
-	 * Reads the live terminal height so the visible window fits the viewport.
-	 * Omitted only in tests; defaults to a conservative 24 rows.
-	 */
-	getTerminalRows?: () => number;
-	/**
-	 * Fill the whole viewport and pin the footer (hint + bottom border) to the
-	 * last rows, so the footer stops drifting as the list window changes height.
-	 * Set by the standalone `--resume` picker (fullscreen alternate screen); the
-	 * in-editor selector leaves it off and renders compactly.
-	 */
-	fillHeight?: boolean;
-	/** Set of pinned session ids to display with a pin indicator. */
-	pinnedIds?: ReadonlySet<string>;
-	/** Path of the live session, or a getter so detach/newSession stays accurate. */
-	currentSessionPath?: string | (() => string | undefined);
-	/**
-	 * The picker is the whole program (`omp --resume`): the native picker
-	 * fills the screen surface (`size:"screen"`) instead of floating as a
-	 * sheet over the transcript.
-	 */
-	standalone?: boolean;
+	rank(historyIds: string[], fuzzy: T[]): T[] {
+		if (!this.tokens.length) return this.sessions;
+		if (!historyIds.length) return [...this.#exact, ...this.#titles, ...this.#literal, ...fuzzy];
+		const matched = new Set(historyIds);
+		const result = [...this.#exact, ...this.#titles];
+		const placed = new Set(result.map(session => session.path));
+		// History IDs outside this listing (deleted or out of scope) cannot be resumed here, so they drop out.
+		const prompts = this.sessions.filter(session => matched.has(session.id) && !placed.has(session.path));
+		prompts.sort(compareSessionRecency);
+		for (const group of [prompts, this.#literal, fuzzy]) {
+			for (const session of group) {
+				if (placed.has(session.path)) continue;
+				placed.add(session.path);
+				result.push(session);
+			}
+		}
+		return result;
+	}
 }

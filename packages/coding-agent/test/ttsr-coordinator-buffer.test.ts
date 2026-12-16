@@ -1,5 +1,5 @@
-import { describe, expect, it, type Mock, vi } from "bun:test";
-import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
+import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
@@ -7,6 +7,7 @@ import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
 
 const CONDITION = "FORBIDDEN";
 
@@ -39,12 +40,12 @@ interface CoordinatorHostBundle {
 	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
 }
 
-function makeHost(): CoordinatorHostBundle {
+function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	const emitSessionEvent = vi.fn(async (_event: AgentSessionEvent) => undefined);
 	const followUp = vi.fn((_message: AgentMessage) => undefined);
 	const hasQueuedMessages = vi.fn(() => true);
 	const appendMessage = vi.fn((_message: AgentMessage) => undefined);
-	const state = { messages: [] as AgentMessage[], tools: [] };
+	const state = { messages: [] as AgentMessage[], tools };
 	const replaceMessages = vi.fn((messages: AgentMessage[]) => {
 		state.messages = messages.slice();
 	});
@@ -133,8 +134,8 @@ function toolDelta(message: AgentMessage, delta: string): AgentEvent {
 	});
 }
 
-function coordinatorFor(scope: string) {
-	const { host, emitSessionEvent } = makeHost();
+function coordinatorFor(scope: string, tools: readonly TtsrTool[] = []) {
+	const { host, emitSessionEvent } = makeHost(tools);
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -409,6 +410,277 @@ describe("TTSR stream buffers", () => {
 
 		const result = coordinator.afterToolCall({ toolCall } as AfterToolCallContext);
 		expect(result?.additionalContext).toContain("Test reminder");
+	});
+
+	it("delivers a once rule on the retry of a turn that errored before its tool ran", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const failed = assistantMessage([toolCall]);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(failed, JSON.stringify(toolCall.arguments)));
+		// The call completed streaming, so the rule matched it, but the provider failed the turn afterwards.
+		await coordinator.checkMessageUpdate(
+			update(failed, { type: "toolcall_end", contentIndex: 0, partial: failed as never, toolCall }),
+		);
+		coordinator.onAssistantMessageEnd({ ...failed, stopReason: "error" } as AssistantMessage);
+
+		const retried = { ...toolCall, id: "call-2" };
+		const retry = assistantMessage([retried]);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(retry, JSON.stringify(retried.arguments)));
+		coordinator.onAssistantMessageEnd({ ...retry, stopReason: "toolUse" } as AssistantMessage);
+
+		expect(coordinator.afterToolCall({ toolCall: retried } as AfterToolCallContext)?.additionalContext).toContain(
+			"Test reminder",
+		);
+	});
+
+	for (const order of ["tool-then-text", "text-then-tool"] as const) {
+		it(`delivers a rule matched by a tool call and by prose of one message once (${order})`, async () => {
+			const { host, followUp } = makeHost();
+			const manager = new TtsrManager({
+				enabled: true,
+				contextMode: "discard",
+				interruptMode: "never",
+				repeatMode: "once",
+			});
+			expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+			const coordinator = new TtsrCoordinator(host, manager);
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: { command: `echo ${CONDITION}` },
+			};
+			const text = { type: "text", text: CONDITION };
+			const toolFirst = order === "tool-then-text";
+			const message = assistantMessage(toolFirst ? [toolCall, text] : [text, toolCall]);
+			const toolIndex = toolFirst ? 0 : 1;
+			const matchTool = () =>
+				coordinator.checkMessageUpdate(
+					update(message, { type: "toolcall_end", contentIndex: toolIndex, partial: message as never, toolCall }),
+				);
+			const matchText = () =>
+				coordinator.checkMessageUpdate(
+					update(message, {
+						type: "text_delta",
+						contentIndex: 1 - toolIndex,
+						delta: CONDITION,
+						partial: message as AssistantMessage,
+					}),
+				);
+
+			coordinator.onAssistantMessageStart();
+			if (toolFirst) {
+				await matchTool();
+				await matchText();
+			} else {
+				await matchText();
+				await matchTool();
+			}
+			coordinator.onAssistantMessageEnd({ ...message, stopReason: "toolUse" } as AssistantMessage);
+			const reminder = coordinator.afterToolCall({ toolCall } as AfterToolCallContext)?.additionalContext;
+
+			expect(followUp.mock.calls.length + (reminder === undefined ? 0 : 1)).toBe(1);
+		});
+	}
+
+	it("leaves a rule an interrupt carries out of the tool reminder of the same message", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "prose-only",
+			repeatMode: "once",
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const message = assistantMessage([toolCall, { type: "text", text: CONDITION }]);
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+		await coordinator.checkMessageUpdate(
+			update(message, {
+				type: "text_delta",
+				contentIndex: 1,
+				delta: CONDITION,
+				partial: message as AssistantMessage,
+			}),
+		);
+
+		expect(host.agent.abort).toHaveBeenCalled();
+		// The tool may still complete before the interrupt's retry; it must not deliver the rule first.
+		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
+	});
+
+	// A `length` stop abandons its calls; a `toolUse` call the loop skips never reaches afterToolCall.
+	for (const stopReason of ["length", "toolUse"] as const) {
+		it(`releases the claim of a tool call that never delivered its reminder (${stopReason})`, async () => {
+			const { host, followUp } = makeHost();
+			const manager = new TtsrManager({
+				enabled: true,
+				contextMode: "discard",
+				interruptMode: "never",
+				repeatMode: "after-gap",
+				repeatGap: 1,
+			});
+			expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+			const coordinator = new TtsrCoordinator(host, manager);
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: { command: `echo ${CONDITION}` },
+			};
+			const undelivered = assistantMessage([toolCall]);
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(
+				update(undelivered, { type: "toolcall_end", contentIndex: 0, partial: undelivered as never, toolCall }),
+			);
+			coordinator.onAssistantMessageEnd({ ...undelivered, stopReason } as AssistantMessage);
+			coordinator.onTurnEnd();
+
+			const next = assistantMessage();
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(textDelta(next, CONDITION));
+			coordinator.onAssistantMessageEnd({ ...next, stopReason: "stop" } as AssistantMessage);
+
+			expect(followUp).toHaveBeenCalledTimes(1);
+		});
+	}
+
+	it("delivers the prose match of a response whose matched tool call is abandoned", async () => {
+		const { host, followUp } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "once",
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const message = assistantMessage([toolCall, { type: "text", text: CONDITION }]);
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+		await coordinator.checkMessageUpdate(
+			update(message, {
+				type: "text_delta",
+				contentIndex: 1,
+				delta: CONDITION,
+				partial: message as AssistantMessage,
+			}),
+		);
+		// A `length` stop abandons the call, so only the prose path can deliver the rule.
+		coordinator.onAssistantMessageEnd({ ...message, stopReason: "length" } as AssistantMessage);
+
+		expect(followUp).toHaveBeenCalledTimes(1);
+		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
+	});
+
+	it("keeps a tool call's bucket made before its response starts until the call delivers it", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const tool = { name: "bash" } as AgentTool;
+
+		// A final-only response is checked before its message_start, as a preflight would be.
+		await coordinator.beforeBridgedToolCall("call-1", tool, { command: `echo ${CONDITION}` });
+		coordinator.onAssistantMessageStart();
+		const result = coordinator.afterBridgedToolCall("call-1", { content: [{ type: "text", text: "ok" }] });
+
+		expect(result?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Test reminder") });
+	});
+
+	it("delivers the reminder of a bridged call still running when the turn ends", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const tool = { name: "bash" } as AgentTool;
+
+		// A backgrounded eval cell issues the call; the loop's turn ends, aborted, before it returns.
+		await coordinator.beforeBridgedToolCall("call-1", tool, { command: `echo ${CONDITION}` });
+		coordinator.onAssistantMessageEnd({ ...assistantMessage(), stopReason: "aborted" } as AssistantMessage);
+		coordinator.onTurnEnd();
+
+		const result = coordinator.afterBridgedToolCall("call-1", { content: [{ type: "text", text: "ok" }] });
+		expect(result?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Test reminder") });
+	});
+});
+
+/**
+ * Every partial check of a tool call re-derives its whole arguments, so checking
+ * each streamed delta of a large edit wedged the event loop for minutes.
+ */
+describe("TTSR tool stream pacing", () => {
+	afterEach(() => setSystemTime());
+
+	it("re-inspects a streaming edit only after a completed line and the check interval", async () => {
+		const matcherPaths = vi.fn((_args: unknown) => ["src/a.ts"]);
+		const { coordinator } = coordinatorFor("tool:edit", [{ name: "edit", matcherPaths }]);
+		const block: ToolCall = { type: "toolCall", id: "call-1", name: "edit", arguments: {} };
+		const message = assistantMessage([block]);
+		let input = "";
+		const stream = async (delta: string) => {
+			input += delta;
+			block.arguments = { input };
+			await coordinator.checkMessageUpdate(toolDelta(message, delta));
+		};
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		for (let line = 0; line < 200; line++) await stream(`const v${line} = ${line};\\n`);
+		expect(matcherPaths).toHaveBeenCalledTimes(1);
+
+		setSystemTime(1_250);
+		await stream("next");
+		expect(matcherPaths).toHaveBeenCalledTimes(2);
+	});
+
+	it("matches a condition split across deltas a paced check skipped", async () => {
+		const { coordinator, emitSessionEvent } = coordinatorFor("tool:bash");
+		const message = assistantMessage([{ type: "toolCall", id: "call-1", name: "bash", arguments: {} }]);
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(message, '{"command":"echo FOR'));
+		await coordinator.checkMessageUpdate(toolDelta(message, "BIDDEN\\n"));
+		expect(emitSessionEvent).not.toHaveBeenCalled();
+
+		setSystemTime(1_250);
+		await coordinator.checkMessageUpdate(toolDelta(message, "ls"));
+		expect(emitSessionEvent).toHaveBeenCalledTimes(1);
 	});
 });
 

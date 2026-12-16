@@ -42,6 +42,13 @@ pub mod host;
 pub mod mounts;
 pub mod session;
 pub mod sys;
+
+/// Whether external commands' file changes are tracked across their whole
+/// process tree (Linux `seccomp_unotify`), without environment injection.
+pub fn has_seccomp_tracking() -> bool {
+	sys::has_seccomp_tracking()
+}
+
 pub mod testkit;
 pub mod tools;
 pub mod vfs;
@@ -60,6 +67,7 @@ pub mod process;
 pub mod proctree;
 pub mod shell;
 pub mod taps;
+pub mod units;
 
 #[cfg(windows)]
 pub mod windows;
@@ -85,4 +93,4 @@ pub use shell::{
 	MinimizerResult, Shell, ShellExecuteOptions, ShellExecuteResult, ShellOptions, ShellRunOptions,
 	ShellRunResult, StreamSinks, execute_shell, execute_shell_streams,
 };
-pub use taps::{PipeStreamInfo, PipeStreamRead, PipeTaps};
+pub use taps::{PipeStreamInfo, PipeStreamLines, PipeStreamRead, PipeTaps, StreamKind};

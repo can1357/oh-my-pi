@@ -85,6 +85,22 @@ export interface ServingModel {
 	 * instead of the one the run started on.
 	 */
 	contextWindow?: number | null;
+	/**
+	 * A model explicitly picked since (model selector, `/switch`, `agent://<id>/model`) that has
+	 * not answered a turn yet. The fields above keep naming the model that served the last turn,
+	 * so observers show the pick without crediting it with that model's work.
+	 */
+	picked?: PickedModel;
+}
+
+/** An explicit model pick awaiting its first turn; see {@link ServingModel.picked}. */
+export interface PickedModel {
+	/** Full selector including routing and thinking level. */
+	selector: string;
+	/** Provider/id including routing, with no added thinking suffix. */
+	modelIdentity: string;
+	/** Thinking level the session runs the pick at. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
@@ -549,9 +565,9 @@ export function resolveRetryFallbackChainKey(
 
 /**
  * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (google-antigravity/x → google/x); an
+ * model's id and swaps the provider (openrouter/x → google/x); an
  * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-antigravity/x →
+ * bare id instead (openrouter/google/* : google-vertex/x →
  * openrouter/google/x). Ids the target provider lacks are skipped by the
  * candidate loop's registry lookup.
  */

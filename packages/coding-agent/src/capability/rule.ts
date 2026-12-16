@@ -1,8 +1,8 @@
 /**
  * Rules Capability
  *
- * Project-specific rules from Cursor (.mdc), Windsurf (.md), and Cline formats.
- * Translated to a canonical shape regardless of source format.
+ * Rules from `.omp/rules`, `.agent(s)/rules`, and plugin rule directories
+ * (Markdown with optional frontmatter), translated to a canonical shape.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { LinearRegExp } from "@oh-my-pi/pi-utils/regex";
@@ -368,6 +368,22 @@ function optimizeRuleCondition(condition: LinearRegExp): LinearRegExp {
  * invalid patterns.
  */
 export function compileRuleCondition(pattern: string): LinearRegExp {
+	let compiled = compiledRuleConditions.get(pattern);
+	if (!compiled) {
+		compiled = translateRuleCondition(pattern);
+		compiledRuleConditions.set(pattern, compiled);
+	}
+	// A copy keeps its own `lastIndex` and shares the engine, compiled once per pattern.
+	return new LinearRegExp(compiled);
+}
+
+/**
+ * Rule conditions by pattern. Every session's TTSR manager compiles its rules' conditions, and a
+ * rule rediscovery recompiles them all; without this, each recompiles the same automata.
+ */
+const compiledRuleConditions = new Map<string, LinearRegExp>();
+
+function translateRuleCondition(pattern: string): LinearRegExp {
 	const match = INLINE_FLAG_PREFIX.exec(pattern);
 	if (match && TRANSLATABLE_INLINE_FLAGS.test(match[1])) {
 		const flags = Array.from(new Set(match[1])).join("");

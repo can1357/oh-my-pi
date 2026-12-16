@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import * as vm from "node:vm";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	registerArtifactsDir,
@@ -10,59 +10,57 @@ import {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { AgentRegistry } from "../../src/registry/agent-registry";
-import type { AgentSession } from "../../src/session/agent-session";
 import { createHelpers } from "../../src/eval/js/shared/helpers";
 import { callSessionTool } from "../../src/eval/js/tool-bridge";
-import { loadPrelude, preludeHelper } from "../helpers/prelude-sandbox";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { AgentSession } from "../../src/session/agent-session";
+import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
+
+/** Host side of the helpers' text writes, without a session to journal them. */
+async function writeText(file: string, text: string): Promise<void> {
+	await Bun.write(file, text);
+}
 
 /**
- * The eval `agent()` helper always returns an `AgentHandle` — spawning is
- * asynchronous, so callers get a recoverable `agent://<id>` handle and
- * resolve results through `wait()`/`output()` instead of a bare string.
- * These lock the bridge call shape, the handle surface, the positional-arg
- * order, the missing-id error contract, and schema-aware `wait()` parsing.
- *
- * The prelude source is executed verbatim in a throwaway VM context with only
- * the host bridge (`__omp_call_tool__`) stubbed — no worker, no kernel — so the
- * test runs against the real shipped helper, not a re-implementation.
+ * Runs the shipped JS prelude against a stubbed host bridge and returns an evaluator for prelude code
+ * plus the bridge calls it made. Unknown bridge names fail loudly.
  */
-type AgentHelper = (prompt: string, opts?: Record<string, unknown>) => Promise<unknown>;
+function prelude(replies: Record<string, (args: Record<string, unknown>) => unknown>) {
+	const calls: Array<{ name: string; args: unknown }> = [];
+	const sandbox = loadPrelude(async (name, args) => {
+		calls.push({ name, args });
+		const reply = replies[name];
+		if (!reply) throw new Error(`unexpected bridge call ${name}`);
+		return reply(args);
+	});
+	const run = (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
+	return { sandbox, calls, run };
+}
+
+const agentReply =
+	(id = "a-1", agent = "task") =>
+	() => ({ id, agent });
+const waitReply = (text: string) => () => ({ items: [{ status: "completed", text }] });
 
 describe("eval js agent() handle", () => {
 	it("returns an AgentHandle carrying the bridge id, agent name, and agent:// uri", async () => {
-		let seenName: string | undefined;
-		let seenArgs: Record<string, unknown> | undefined;
-		const sandbox = loadPrelude(async (name, args) => {
-			seenName = name;
-			seenArgs = args;
-			return { id: "abc123", agent: "task" };
+		const { calls, run } = prelude({ __agent__: agentReply("abc123") });
+		expect(await run('agent("say hi", { label: "Greeter" }).then(h => ({ ...h }))')).toMatchObject({
+			kind: "agent",
+			id: "abc123",
+			agent: "task",
+			handle: "agent://abc123",
 		});
-		const handle = (await preludeHelper<AgentHelper>(sandbox, "agent")("say hi", {
-			label: "Greeter",
-		})) as Record<string, unknown>;
-		expect(seenName).toBe("__agent__");
-		expect(seenArgs).toEqual({ prompt: "say hi", label: "Greeter" });
-		expect(handle.kind).toBe("agent");
-		expect(handle.id).toBe("abc123");
-		expect(handle.agent).toBe("task");
-		expect(handle.handle).toBe("agent://abc123");
+		expect(calls).toEqual([{ name: "__agent__", args: { prompt: "say hi", label: "Greeter" } }]);
 	});
 
 	it("maps positional args onto named options in order", async () => {
-		let seenArgs: Record<string, unknown> | undefined;
-		const sandbox = loadPrelude(async (_name, args) => {
-			seenArgs = args;
-			return { id: "legacy", agent: "reviewer" };
-		});
-		const positionalAgent = preludeHelper<
-			(prompt: string, options?: unknown, ...rest: unknown[]) => Promise<unknown>
-		>(sandbox, "agent");
+		const { calls, run } = prelude({ __agent__: agentReply("legacy", "reviewer") });
 		const schema = { type: "object", properties: { ok: { type: "boolean" } } };
-
-		await positionalAgent("scout", "reviewer", "Legacy", schema, true, false, true, "strict", ["read"]);
-
-		expect(seenArgs).toEqual({
+		await run(
+			`agent("scout", "reviewer", "Legacy", ${JSON.stringify(schema)}, true, false, true, "strict", ["read"])`,
+		);
+		expect(calls[0]?.args).toEqual({
 			prompt: "scout",
 			agent: "reviewer",
 			label: "Legacy",
@@ -76,188 +74,103 @@ describe("eval js agent() handle", () => {
 	});
 
 	it("throws when the bridge omits the handle id", async () => {
-		const sandbox = loadPrelude(async () => ({ text: "lonely" }));
-		// The factory returns a thenable handle wrapper, so normalize to a Promise
-		// before asserting rejection (Bun's `.rejects` requires a real Promise).
-		await expect(Promise.resolve(preludeHelper<AgentHelper>(sandbox, "agent")("x"))).rejects.toThrow(
-			"agent() did not return a handle",
-		);
+		const { run } = prelude({ __agent__: () => ({ text: "lonely" }) });
+		await expect(run('agent("x")')).rejects.toThrow("agent() did not return a handle");
 	});
 
 	it("parses wait() text as JSON only when a schema was given", async () => {
-		const sandbox = loadPrelude(async name => {
-			if (name === "__agent__") return { id: "id-9", agent: "task" };
-			if (name === "__wait__") return { items: [{ status: "completed", text: '{"k":1}' }] };
-			throw new Error(`unexpected bridge call ${name}`);
-		});
-		const withSchema = (await preludeHelper<AgentHelper>(sandbox, "agent")("emit", {
-			schema: { type: "object" },
-		})) as { wait(): Promise<unknown> };
-		expect(await withSchema.wait()).toEqual({ k: 1 });
-
-		const plain = (await preludeHelper<AgentHelper>(sandbox, "agent")("emit")) as {
-			wait(): Promise<unknown>;
-		};
-		expect(await plain.wait()).toBe('{"k":1}');
-	});
-});
-
-describe("eval js immediate-handle contract", () => {
-	// Regression for #10986: the JS factories return immediately, so the
-	// documented pattern `const h = completion(...); await h.wait()` must work
-	// without first `await`-ing the factory itself.
-	it("exposes handle methods on the un-awaited factory result", async () => {
-		const sandbox = loadPrelude(async name => {
-			if (name === "__completion__") return { id: "c-1" };
-			if (name === "__wait__") return { items: [{ status: "completed", text: "OK" }] };
-			throw new Error(`unexpected bridge call ${name}`);
-		});
-		const completion = preludeHelper<(prompt: string, opts?: unknown) => { wait(): Promise<unknown> }>(
-			sandbox,
-			"completion",
-		);
-
-		const handle = completion("Return OK", { model: "smol" });
-		expect(typeof handle.wait).toBe("function");
-		expect(await handle.wait()).toBe("OK");
+		const { run } = prelude({ __agent__: agentReply("id-9"), __wait__: waitReply('{"k":1}') });
+		expect(await run('agent("emit", { schema: { type: "object" } }).then(h => h.wait())')).toEqual({ k: 1 });
+		expect(await run('agent("emit").then(h => h.wait())')).toBe('{"k":1}');
 	});
 
-	it("treats an un-awaited factory result as a single handle in wait()", async () => {
-		const sandbox = loadPrelude(async name => {
-			if (name === "__agent__") return { id: "a-2", agent: "task" };
-			if (name === "__wait__") return { items: [{ status: "completed", text: "done" }] };
-			throw new Error(`unexpected bridge call ${name}`);
+	// #10986: factories return immediately, so `const h = completion(...); await h.wait()` works un-awaited.
+	it("exposes handle methods on the un-awaited factory result and waits on it as one handle", async () => {
+		const { run } = prelude({
+			__completion__: () => ({ id: "c-1" }),
+			__agent__: agentReply("a-2"),
+			__wait__: waitReply("OK"),
 		});
-		const waitAll = preludeHelper<(handles: unknown) => Promise<unknown[]>>(sandbox, "wait");
-
-		expect(await waitAll(preludeHelper<AgentHelper>(sandbox, "agent")("go"))).toEqual(["done"]);
+		expect(await run('completion("Return OK", { model: "smol" }).wait()')).toBe("OK");
+		expect(await run('wait(agent("go"))')).toEqual(["OK"]);
 	});
 });
 
 describe("eval js wait() timeout (issue #12549)", () => {
-	type WaitCall = Record<string, unknown>;
-	type Waitable = { wait(...args: unknown[]): Promise<unknown> };
-	type WaitHelper = (handles: unknown, opts?: unknown, ...rest: unknown[]) => Promise<unknown[]>;
-
-	function loadWaitPrelude(): { sandbox: Record<string, unknown>; waitCalls: WaitCall[] } {
-		const waitCalls: WaitCall[] = [];
-		const sandbox = loadPrelude(async (name, args) => {
-			if (name === "__agent__") return { id: "a-1", agent: "task" };
-			if (name === "__wait__") {
-				waitCalls.push(args);
-				return { items: [{ status: "completed", text: "done" }] };
-			}
-			throw new Error(`unexpected bridge call ${name}`);
-		});
-		return { sandbox, waitCalls };
+	function waitPrelude() {
+		const env = prelude({ __agent__: agentReply(), __wait__: waitReply("done") });
+		const timeouts = () =>
+			env.calls
+				.filter(call => call.name === "__wait__")
+				.map(call => (call.args as { timeoutMs?: number }).timeoutMs);
+		return { ...env, timeouts };
 	}
 
-	it("treats a positional wait() timeout as seconds", async () => {
-		const { sandbox, waitCalls } = loadWaitPrelude();
-		const handle = await preludeHelper<AgentHelper>(sandbox, "agent")("go");
-
-		expect(await preludeHelper<WaitHelper>(sandbox, "wait")([handle], 30)).toEqual(["done"]);
-		expect(waitCalls).toEqual([{ items: [{ kind: "agent", id: "a-1" }], timeoutMs: 30_000 }]);
-	});
-
-	it("treats a positional handle.wait() timeout as seconds on resolved and pending handles", async () => {
-		const { sandbox, waitCalls } = loadWaitPrelude();
-		const agent = preludeHelper<(prompt: string) => Waitable>(sandbox, "agent");
-
-		expect(await ((await agent("resolved")) as Waitable).wait(45)).toBe("done");
-		expect(await agent("pending").wait(5)).toBe("done");
-		expect(waitCalls.map(call => call.timeoutMs)).toEqual([45_000, 5_000]);
-	});
-
-	it("keeps the options-object form", async () => {
-		const { sandbox, waitCalls } = loadWaitPrelude();
-		const agent = preludeHelper<AgentHelper>(sandbox, "agent");
-
+	it("treats positional timeouts as seconds and keeps the options-object form", async () => {
+		const { calls, run, timeouts } = waitPrelude();
+		expect(await run('agent("go").then(h => wait([h], 30))')).toEqual(["done"]);
+		expect(calls.at(-1)?.args).toEqual({ items: [{ kind: "agent", id: "a-1" }], timeoutMs: 30_000 });
 		// Each handle caches its result after the first wait, so use one per call.
-		await preludeHelper<WaitHelper>(sandbox, "wait")([await agent("first")], { timeout: 10 });
-		await ((await agent("second")) as Waitable).wait({ timeout: 2 });
-		expect(waitCalls.map(call => call.timeoutMs)).toEqual([10_000, 2_000]);
+		expect(await run('agent("resolved").then(h => h.wait(45))')).toBe("done");
+		expect(await run('agent("pending").wait(5)')).toBe("done");
+		await run('agent("first").then(h => wait([h], { timeout: 10 }))');
+		await run('agent("second").then(h => h.wait({ timeout: 2 }))');
+		expect(timeouts()).toEqual([30_000, 45_000, 5_000, 10_000, 2_000]);
 	});
 
-	it("rejects mixing an options object with positional args", async () => {
-		const { sandbox, waitCalls } = loadWaitPrelude();
-		const agent = preludeHelper<(prompt: string) => Waitable>(sandbox, "agent");
-		const resolved = (await agent("resolved")) as Waitable;
+	it.each([
+		'agent("x").then(h => wait([h], { timeout: 10 }, true))',
+		'agent("x").then(h => h.wait({ timeout: 1 }, 2))',
+		'agent("x").wait({ timeout: 1 }, 2)',
+	])("rejects mixing an options object with positional args: %s", async code => {
+		const { run, timeouts } = waitPrelude();
 		// The sandbox has its own TypeError constructor, so match on the message.
-		const mixed = /do not mix both forms/;
-
-		await expect(preludeHelper<WaitHelper>(sandbox, "wait")([resolved], { timeout: 10 }, true)).rejects.toThrow(
-			mixed,
-		);
-		await expect(resolved.wait({ timeout: 1 }, 2)).rejects.toThrow(mixed);
-		await expect(agent("pending").wait({ timeout: 1 }, 2)).rejects.toThrow(mixed);
-		expect(waitCalls).toEqual([]);
+		await expect(run(code)).rejects.toThrow(/do not mix both forms/);
+		expect(timeouts()).toEqual([]);
 	});
 });
 
 describe("eval js read() URI delegation", () => {
 	it("asks delegated URI paths for raw content, with line selectors", async () => {
-		const calls: Array<{ name: string; args: unknown }> = [];
-		const sandbox = loadPrelude(async (name, args) => {
-			calls.push({ name, args });
-			return { text: "resource contents" };
-		});
+		const { sandbox, calls, run } = prelude({ read: () => ({ text: "resource contents" }) });
 		sandbox.__omp_helpers__ = { hasRoot: () => false };
 
-		const result = await vm.runInContext(`read("skill://demo/notes.md", { offset: 10, limit: 5 })`, sandbox);
-		await vm.runInContext(`read("skill://demo/notes.md")`, sandbox);
-
-		expect(result).toBe("resource contents");
+		expect(await run(`read("skill://demo/notes.md", { offset: 10, limit: 5 })`)).toBe("resource contents");
+		await run(`read("skill://demo/notes.md")`);
 		expect(calls).toEqual([
 			{ name: "read", args: { path: "skill://demo/notes.md:raw:10-14" } },
 			{ name: "read", args: { path: "skill://demo/notes.md:raw" } },
 		]);
 	});
 
-	// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
-	const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
-		"\n",
-	);
-
 	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-spill-");
-		await Bun.write(path.join(tmp.path(), "7.log"), largeSpill);
-		const calls: Array<{ name: string; args: unknown }> = [];
-		const sandbox = loadPrelude(async (name, args) => {
-			calls.push({ name, args });
-			return { text: "from the read tool" };
-		});
+		// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
+		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
+			"\n",
+		);
+		using tmp = TempDir.createSync("eval-prelude-spill-");
+		await Bun.write(tmp.join("7.log"), largeSpill);
+		const { sandbox, calls, run } = prelude({});
 		sandbox.__omp_helpers__ = createHelpers({
 			cwd: () => process.cwd(),
 			env: new Map(),
 			localRoots: () => ({ local: tmp.path() }),
+			writeText,
 			emitStatus: () => {},
 		});
 
-		expect(await vm.runInContext(`read("local://7.log")`, sandbox)).toBe(largeSpill);
-		expect(await vm.runInContext(`read("local://7.log", { offset: 2, limit: 2 })`, sandbox)).toBe(
-			`${"w".repeat(60_000)}\nrow 0`,
-		);
+		expect(await run(`read("local://7.log")`)).toBe(largeSpill);
+		expect(await run(`read("local://7.log", { offset: 2, limit: 2 })`)).toBe(`${"w".repeat(60_000)}\nrow 0`);
 		expect(calls).toEqual([]);
 	});
 });
 
-describe("eval js workpool model selection", () => {
-	it("sends an exact selector through the shipped workpool helper", async () => {
-		const calls: Array<{ name: string; args: unknown }> = [];
-		const sandbox = loadPrelude(async (name, args) => {
-			calls.push({ name, args });
-			return { name: "chosen", agent: "scout", limit: 2 };
-		});
-		const create = sandbox.workpool as (agent: string, options: Record<string, unknown>) => Promise<unknown>;
-		await create("scout", { name: "chosen", model: "p/chosen:high" });
-		expect(calls).toEqual([
-			{
-				name: "__workpool__",
-				args: { op: "create", agent: "scout", name: "chosen", model: "p/chosen:high" },
-			},
-		]);
-	});
+it("sends an exact workpool model selector through the shipped helper", async () => {
+	const { calls, run } = prelude({ __workpool__: () => ({ name: "chosen", agent: "scout", limit: 2 }) });
+	await run('workpool("scout", { name: "chosen", model: "p/chosen:high" })');
+	expect(calls).toEqual([
+		{ name: "__workpool__", args: { op: "create", agent: "scout", name: "chosen", model: "p/chosen:high" } },
+	]);
 });
 
 describe("eval js output() options (issue #17455)", () => {
@@ -268,11 +181,12 @@ describe("eval js output() options (issue #17455)", () => {
 
 	// Over the 50 KB the read tool pages agent:// at, so only a verbatim read reaches the tail.
 	const rows = Array.from({ length: 4000 }, (_, i) => `ROW ${i + 1} ${"x".repeat(20)}`);
+	const scout = `${rows.join("\n")}\n`;
 
 	/** The prelude behind the real eval bridge: schema validation, then the built-in read tool on agent://. */
-	async function loadOutputPrelude(tmp: TempDir): Promise<Record<string, unknown>> {
-		const artifacts = path.join(tmp.path(), "artifacts");
-		await Bun.write(path.join(artifacts, "Scout.md"), `${rows.join("\n")}\n`);
+	async function outputPrelude(tmp: TempDir) {
+		const artifacts = tmp.join("artifacts");
+		await Bun.write(path.join(artifacts, "Scout.md"), scout);
 		await Bun.write(
 			path.join(artifacts, "Report.md"),
 			JSON.stringify({ files: [{ path: "a.ts" }, { path: "b.ts" }] }),
@@ -290,66 +204,52 @@ describe("eval js output() options (issue #17455)", () => {
 		};
 		const readTool = new ReadTool(session);
 		session.getToolByName = name => (name === "read" ? (readTool as unknown as AgentTool) : undefined);
-		const sandbox = loadPrelude((name, args) => callSessionTool(name, args, { session }));
+		const bridge: PreludeBridge = (name, args) => callSessionTool(name, args, { session });
+		const sandbox = loadPrelude(bridge);
 		sandbox.__omp_helpers__ = createHelpers({
 			cwd: () => tmp.path(),
 			env: new Map(),
 			localRoots: () => ({}),
+			writeText,
 			emitStatus: () => {},
 		});
-		return sandbox;
+		return (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
 	}
 
-	it("selects the offset/limit line window, verbatim past the read tool's page", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-lines-");
-		const sandbox = await loadOutputPrelude(tmp);
+	it("selects windows, queries JSON, and formats output", async () => {
+		using tmp = TempDir.createSync("eval-prelude-output-");
+		const out = await outputPrelude(tmp);
 
-		expect(await vm.runInContext(`output("Scout", { offset: 3990, limit: 2 })`, sandbox)).toBe(
-			`${rows[3989]}\n${rows[3990]}`,
-		);
-		expect(await vm.runInContext(`output("Scout")`, sandbox)).toBe(`${rows.join("\n")}\n`);
-		expect(await vm.runInContext(`output("Wide", { offset: 2, limit: 1 })`, sandbox)).toBe("last");
-		expect(await vm.runInContext(`output("Scout", "Shell", { limit: 1 })`, sandbox)).toEqual([
+		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
+		expect(await out(`output("Scout")`)).toBe(scout);
+		expect(await out(`output("Wide", { offset: 2, limit: 1 })`)).toBe("last");
+		expect(await out(`output("Scout", "Shell", { limit: 1 })`)).toEqual([
 			{ id: "Scout", content: rows[0] },
 			{ id: "Shell", content: "\x1b[31mred\x1b[0m plain" },
 		]);
-		await expect(vm.runInContext(`output("Scout", { offset: 4001 })`, sandbox)).rejects.toThrow(
-			"Offset 4001 is beyond end of output (4000 lines) for Scout",
-		);
-	});
-
-	it("extracts a JSON query and refuses to combine it with a line window", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-query-");
-		const sandbox = await loadOutputPrelude(tmp);
-
-		expect(await vm.runInContext(`output("Report", { query: ".files[1].path" })`, sandbox)).toBe('"b.ts"');
-		expect(await vm.runInContext(`output("Report", { query: ".files[5]" })`, sandbox)).toBe("null");
-		await expect(vm.runInContext(`output("Scout", { query: ".x" })`, sandbox)).rejects.toThrow(
-			"Output Scout is not valid JSON",
-		);
-		await expect(vm.runInContext(`output("Report", { query: ".files", limit: 1 })`, sandbox)).rejects.toThrow(
-			"query cannot be combined with offset/limit",
-		);
-	});
-
-	it("strips ANSI for format stripped and returns metadata for format json", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-format-");
-		const sandbox = await loadOutputPrelude(tmp);
-
-		expect(await vm.runInContext(`output("Shell", { format: "stripped" })`, sandbox)).toBe("red plain\n");
-		expect(await vm.runInContext(`output("Scout", { format: "json", offset: 2, limit: 1 })`, sandbox)).toEqual({
+		expect(await out(`output("Report", { query: ".files[1].path" })`)).toBe('"b.ts"');
+		expect(await out(`output("Report", { query: ".files[5]" })`)).toBe("null");
+		expect(await out(`output("Shell", { format: "stripped" })`)).toBe("red plain\n");
+		expect(await out(`output("Scout", { format: "json", offset: 2, limit: 1 })`)).toEqual({
 			id: "Scout",
 			path: path.join(tmp.path(), "artifacts", "Scout.md"),
 			line_count: 4000,
-			char_count: rows.join("\n").length + 1,
+			char_count: scout.length,
 			content: rows[1],
 			range: { start_line: 2, end_line: 2, total_lines: 4000 },
 		});
+		for (const [code, error] of [
+			[`output("Scout", { offset: 4001 })`, "Offset 4001 is beyond end of output (4000 lines) for Scout"],
+			[`output("Scout", { query: ".x" })`, "Output Scout is not valid JSON"],
+			[`output("Report", { query: ".files", limit: 1 })`, "query cannot be combined with offset/limit"],
+		]) {
+			await expect(out(code!)).rejects.toThrow(error);
+		}
 	});
 
 	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-superseded-");
-		const sandbox = await loadOutputPrelude(tmp);
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
+		const out = await outputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {
 			registry.register({
@@ -361,10 +261,9 @@ describe("eval js output() options (issue #17455)", () => {
 			});
 		}
 
-		expect(await vm.runInContext(`output("Scout", { limit: 1 })`, sandbox)).toContain("PREVIOUS run");
-		expect(await vm.runInContext(`output("Report", { query: ".files[0].path" })`, sandbox)).toBe('"a.ts"');
-
+		expect(await out(`output("Scout", { limit: 1 })`)).toContain("PREVIOUS run");
+		expect(await out(`output("Report", { query: ".files[0].path" })`)).toBe('"a.ts"');
 		registry.setStatus("Scout", "idle");
-		expect(await vm.runInContext(`output("Scout")`, sandbox)).toBe(`${rows.join("\n")}\n`);
+		expect(await out(`output("Scout")`)).toBe(scout);
 	});
 });

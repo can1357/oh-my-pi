@@ -99,7 +99,23 @@ export function encodeTsp(
 
 /** Encode `value` as a JSON-bodied message. */
 export function encodeTspJson(verb: TspVerb | "t", value: unknown, limit?: number): string {
-	return encodeTsp(verb, JSON.stringify(value), undefined, limit);
+	return encodeTsp(verb, stringifyTspJson(value), undefined, limit);
+}
+
+/** An escaped backslash, or a `\uXXXX` escape of a surrogate; the alternation keeps `\\ud800` (literal text) intact. */
+const SURROGATE_ESCAPE = /\\\\|\\ud[89a-f][0-9a-f]{2}/g;
+
+/**
+ * `JSON.stringify` for the wire. JavaScript strings may hold lone UTF-16
+ * surrogates, which `JSON.stringify` emits as `\udXXX` escapes; strict
+ * decoders (Tern) reject those and drop the whole message. Well-formed pairs
+ * are emitted raw, so every surrogate escape in the output is a lone one and
+ * becomes U+FFFD.
+ */
+export function stringifyTspJson(value: unknown): string {
+	const json = JSON.stringify(value);
+	if (!json.includes("\\ud")) return json;
+	return json.replace(SURROGATE_ESCAPE, match => (match.length === 2 ? match : "\\ufffd"));
 }
 
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
@@ -197,6 +213,19 @@ const isPicture: Check = v =>
 	"data" in v &&
 	isString(v.data);
 
+/** `audio-endpoints` entries: `{ id, label }` each. */
+const isAudioEndpoints: Check = v =>
+	Array.isArray(v) &&
+	v.every(
+		entry =>
+			typeof entry === "object" &&
+			entry !== null &&
+			"id" in entry &&
+			isId(entry.id) &&
+			"label" in entry &&
+			isString(entry.label),
+	);
+
 /**
  * Check each event before exposing it to typed listeners. Where the same tag has two
  * shapes, a present discriminator (`open`, `text`, `comment`) picks the downstream
@@ -216,12 +245,14 @@ const EVENT_SHAPES = {
 	],
 	select: [{ ...UI, item: isString }],
 	activate: [{ ...UI, item: isString }],
+	range: [{ ...UI, from: isNumber, to: isNumber }],
 	action: [
 		{ ...UI, act: isString, value: optional(isString), mods: optional(isStrings), checked: optional(isBoolean) },
 	],
 	change: [
 		{ ...UI, item: isString, value: isChangeValue, text: absent },
 		{ ...UI, value: isPicture, item: absent, text: absent },
+		{ ...UI, value: isString, item: absent, text: absent },
 		{ ...UI, text: isString },
 	],
 	comment: [
@@ -236,6 +267,9 @@ const EVENT_SHAPES = {
 	focus: [UI],
 	error: [{ sf: optional(isId), s: optional(isNumber), op: optional(isNumber), msg: isString }],
 	gone: [{ sf: optional(isId), ids: isStrings }],
+	"audio-endpoints": [{ endpoints: isAudioEndpoints, active: optional(isId) }],
+	"live-levels": [{ call: isId, input: isNumber, output: isNumber }],
+	"live-ended": [{ call: isId, error: optional(isString) }],
 } satisfies { [K in TspEvent["ev"]]: readonly EventShape<Extract<TspEvent, { ev: K }>>[] };
 
 function matches(value: Json, shape: Shape): boolean {
@@ -258,6 +292,10 @@ export type TspHelloReply = Extract<TspReply, { r: "hello" }>;
 const REPLY_SHAPES: Readonly<Record<string, Shape>> = {
 	hello: { v: isNumber, term: isString, kinds: isStrings, features: optional(isStrings) },
 	blobs: { have: isStrings },
+	"live-offer": { call: isId, sdp: optional(isString), error: optional(isString) },
+	"live-answer": { call: isId, error: optional(isString) },
+	"live-mute": { call: isId, error: optional(isString) },
+	"live-close": { call: isId },
 };
 
 /** Decode an `r` body; null when malformed or unknown. */
@@ -273,9 +311,12 @@ export interface TspHelloOptions {
 	/** Program name. Default `omp`. */
 	readonly app?: string;
 	readonly ver?: string;
-	/** Program features. Default `edit`, `undo`, `send`. */
+	/** Program features. Default {@link DEFAULT_HELLO_FEATURES}. */
 	readonly features?: readonly string[];
 }
+
+/** Features a program advertises unless it names its own. */
+export const DEFAULT_HELLO_FEATURES: readonly string[] = ["edit", "undo", "send"];
 
 /** The `hello` query as an APC string (the driver may send it with its startup probes). */
 export function encodeHelloQuery(options: TspHelloOptions = {}): string {
@@ -283,7 +324,7 @@ export function encodeHelloQuery(options: TspHelloOptions = {}): string {
 		q: "hello",
 		v: [TSP_VERSION],
 		app: options.app ?? "omp",
-		features: options.features ?? ["edit", "undo", "send"],
+		features: options.features ?? DEFAULT_HELLO_FEATURES,
 		...(options.ver === undefined ? {} : { ver: options.ver }),
 	};
 	return encodeTspJson("q", query);

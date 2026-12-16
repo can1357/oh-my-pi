@@ -11,10 +11,10 @@
  * Screen looks register role painters (`defineRolePainter("picker", role, …)`)
  * and compose the pieces exported here: entries/navigation order
  * ({@link pickerEntries}, {@link pickerNavIds}), the scroll window
- * ({@link pickerWindow}, {@link scrollWindow}, {@link scrollbar}), frame rows ({@link boxTop},
+ * ({@link scrollWindow}, {@link scrollbar}), frame rows ({@link boxTop},
  * {@link boxRow}, {@link boxRule}, {@link boxBottom}), list rows
  * ({@link selectRow}, {@link inlineRow}), the search row ({@link queryRow})
- * and the hint bar ({@link actionHint}, {@link keyCaps}). The `picker`
+ * and the hint bar ({@link actionHintFor}, {@link keyCapsFor}). The `picker`
  * widget (`../widgets/picker`) navigates through {@link pickerNavIds} and
  * {@link pickerPage}, so it works whichever painter draws the node.
  */
@@ -28,11 +28,10 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import { flattenLine } from "../../text/sanitize";
 import type { UiNode } from "../../node";
-import { type Signal, signal } from "../../reactive";
 import type { Theme } from "../../theme/contract";
+import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
-import { widgetState } from "../widgets";
 import { stack, styledText } from "./layout";
 
 // ─── Term facts ─────────────────────────────────────────────────────────────
@@ -130,21 +129,6 @@ export function pickerPage(node: UiNode): number {
 	return Math.max(1, pickerTerm(node).maxRows ?? PICKER_MAX_ROWS);
 }
 
-/**
- * A per-node terminal state signal shared by the `picker` widget and looks
- * (the hovered row): created on first use, so a painter reading it repaints
- * when the widget sets it.
- */
-export function pickerState<T>(node: UiNode, name: string, init: () => T): Signal<T> {
-	const map = widgetState(node);
-	let value = map.get(name) as Signal<T> | undefined;
-	if (!value) {
-		value = signal(init());
-		map.set(name, value as Signal<unknown>);
-	}
-	return value;
-}
-
 /** The item id under the pointer (set by the widget on pointer motion). */
 export const PICKER_HOVER = "hover";
 
@@ -178,28 +162,6 @@ export function scrollWindow(
 
 /** Picker state: the list window drawn last (its first row) and the list key it was drawn for. */
 export const PICKER_WINDOW = "window";
-
-/**
- * The list window of an edge-scrolling picker ({@link scrollWindow}): it
- * moves from the window drawn last only as far as the selection needs, and
- * centres the selection when the list opens or `key` changes (a new query, a
- * new scope; default the picker's `query`). The window is terminal-side
- * state of the node, kept by the painter (untracked: it is the painter's own
- * output).
- */
-export function pickerWindow(
-	node: UiNode,
-	total: number,
-	index: number,
-	visible: number,
-	key: string | undefined = (node.props() as TspPickerProps).query ?? undefined,
-): { start: number; end: number } {
-	const state = pickerState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
-	const last = state.peek();
-	const window = scrollWindow(total, index, visible, last !== null && last.key === key ? last.start : undefined);
-	if (last === null || last.start !== window.start || last.key !== key) state.set({ start: window.start, key });
-	return window;
-}
 
 /**
  * A scrollbar of `height` cells for `visible` of `total` rows starting at
@@ -323,40 +285,19 @@ export function queryRow(theme: Theme, query: string, width: number, placeholder
 
 // ─── Hints ──────────────────────────────────────────────────────────────────
 
-const KEY_CAPS: Readonly<Record<string, string>> = {
-	enter: "⏎",
-	return: "⏎",
-	esc: "⎋",
-	escape: "⎋",
-	tab: "⇥",
-	backspace: "⌫",
-	delete: "⌦",
-	space: "␣",
-	up: "↑",
-	down: "↓",
-	left: "←",
-	right: "→",
-	ctrl: "⌃",
-	alt: "⌥",
-	shift: "⇧",
-	super: "⌘",
-	pageup: "PgUp",
-	pagedown: "PgDn",
-	home: "Home",
-	end: "End",
-};
-
-/** Keycaps of a key chord (`["alt","enter"]` → `⌥⏎`). */
-export function keyCaps(keys: readonly string[]): string {
-	return keys.map(key => KEY_CAPS[key.toLowerCase()] ?? (key.length === 1 ? key.toUpperCase() : key)).join("");
+/** Draw keycaps in the theme's glyphs, preserving chords and alternative keys. */
+export function keyCapsFor(theme: Theme, keys: readonly string[]): string {
+	return formatKeyCaps(keys, keyStyleOf(theme.symbols, keyHintPlatform()));
 }
 
-/** The hint row of `actions`: `⏎ select · ⎋ close` (actions without keys are skipped). */
-export function actionHint(actions: readonly TspPickerAction[] | undefined): string {
+/** Draw enabled picker action hints with keycaps in the theme's glyphs. */
+export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] | undefined): string {
 	const parts: string[] = [];
 	for (const action of actions ?? []) {
 		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
-		parts.push(`${keyCaps(action.keys)} ${action.label.toLowerCase()}`);
+		const keycaps = keyCapsFor(theme, action.keys);
+		const label = action.label.toLowerCase();
+		parts.push(keycaps === "" ? label : `${keycaps} ${label}`);
 	}
 	return parts.join(" · ");
 }
@@ -422,7 +363,7 @@ export function paintPickerFooter(node: UiNode, theme: Theme, width: number): st
 	const props = node.props() as TspPickerProps;
 	const term = pickerTerm(node);
 	const rows: string[] = [];
-	const hint = term.hint === undefined ? actionHint(props.actions) : term.hint;
+	const hint = term.hint === undefined ? actionHintFor(theme, props.actions) : term.hint;
 	if (hint !== null && plainText(hint).length > 0) {
 		// A plain hint is muted; spans carry their own styles (a warning in its place).
 		const text = typeof hint === "string" ? theme.style("muted", hint) : styledText(theme, hint);
@@ -444,6 +385,19 @@ export function paintPickerFooter(node: UiNode, theme: Theme, width: number): st
  */
 export function sheetHit(node: UiNode, width: number, height: number): Hit {
 	return { row: 0, col: 0, width, height, node };
+}
+
+/** `body` framed in a box under `title`, with the {@link sheetHit} before `hits`: the sheet block of the default sheet and of looks that draw their own body. */
+export function boxedSheet(
+	node: UiNode,
+	theme: Theme,
+	width: number,
+	title: string | null | undefined,
+	body: readonly string[],
+	hits: readonly Hit[],
+): Block {
+	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
+	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
 }
 
 /** The default sheet: frame, head rows, search, list, preview, hint and notes. */
@@ -473,8 +427,7 @@ export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	body.push(...paintPickerFooter(node, theme, inner));
 	const title = term.title === undefined ? props.title : term.title;
-	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, title, body, hits);
 }
 
 const looks = new Map<string, Painter>();
