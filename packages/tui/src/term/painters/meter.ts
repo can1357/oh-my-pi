@@ -14,9 +14,36 @@ const BLOCK_ON = "▰";
 const BLOCK_OFF = "▱";
 const FILL = "█";
 const EMPTY = "░";
+const WAVE_BLOCKS = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 
 function clamp(value: number): number {
 	return Math.min(1, Math.max(0, value));
+}
+
+/** Resample normalized 0–1 `peaks` into `rows` stacked Unicode eighth-block rows of width `cols`. */
+export function waveRows(peaks: readonly number[], cols: number, rows = 1): string[] {
+	const steps = WAVE_BLOCKS.length - 1;
+	const out = Array.from({ length: rows }, () => "");
+	for (let col = 0; col < cols; col++) {
+		const start = Math.floor((col * peaks.length) / cols);
+		const end = Math.max(start + 1, Math.floor(((col + 1) * peaks.length) / cols));
+		let peak = 0;
+		for (let j = start; j < end && j < peaks.length; j++) {
+			const v = clamp(peaks[j]!);
+			if (v > peak) peak = v;
+		}
+		const height = Math.max(1, Math.round(peak * rows * steps));
+		for (let row = 0; row < rows; row++) {
+			const above = (rows - row - 1) * steps;
+			out[row] += WAVE_BLOCKS[Math.max(0, Math.min(steps, height - above))];
+		}
+	}
+	return out;
+}
+
+function wavePeaks(cx: PaintContext, props: TspMeterProps & { tone?: TspTone }, cells: number): string {
+	const [line = ""] = waveRows(props.peaks!, cells, 1);
+	return cx.theme.style(fillTone(props), line);
 }
 
 function fillTone(props: TspMeterProps & { tone?: TspTone }): string {
@@ -69,6 +96,9 @@ definePainter("meter", (node, cx) => {
 		const on = props.value === null ? 0 : Math.round(clamp(props.value) * steps);
 		gauge =
 			cx.theme.style(fillTone(props), BLOCK_ON.repeat(on)) + cx.theme.style("dim", BLOCK_OFF.repeat(steps - on));
+	} else if (props.style === "wave" && props.peaks && props.peaks.length > 0) {
+		const cells = Math.max(1, Math.min(TRACK_CELLS[props.size ?? "md"]!, cx.width));
+		gauge = wavePeaks(cx, props, cells);
 	} else {
 		const cells = Math.max(1, Math.min(TRACK_CELLS[props.size ?? "md"]!, cx.width));
 		gauge = bar(cx, props, cells);
