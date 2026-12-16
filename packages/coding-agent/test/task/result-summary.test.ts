@@ -141,7 +141,7 @@ describe("formatTaskResultSummary", () => {
 		expect(summary.match(/<task-result[\s>]/g)?.length).toBe(1);
 		expect(summary.match(/<\/task-result>/g)?.length).toBe(1);
 		expect(summary).toContain('model="evil&quot; &amp; &lt;fallback=&quot;true"');
-		expect(summary).not.toContain("fallback=");
+		expect(summary).not.toContain(' fallback="');
 		expect(summary).not.toContain('model="evil"');
 	});
 
