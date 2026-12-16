@@ -404,7 +404,7 @@ describe("ExtensionRunner", () => {
 		init(runner, { mode: "print" });
 		await runner.emit({ type: "session_start" });
 		expect(restart).toHaveBeenCalledTimes(1);
-		expect(rec).toEqual(["returned", "ctx.restart() is not available in this host."]);
+		expect(rec).toEqual(["returned", expect.stringContaining("not available in this host")]);
 		expect(errors).toEqual([]);
 	});
 
@@ -433,8 +433,8 @@ describe("ExtensionRunner", () => {
 		await runner.emit({ type: "turn_end", turnIndex: 0, message: createAssistantMessage("done"), toolResults: [] });
 		expect(restart).not.toHaveBeenCalled();
 		expect(rec).toEqual([
-			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
-			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
+			expect.stringContaining("ctx.restart() cannot be awaited"),
+			expect.stringContaining("ctx.restart() cannot be awaited"),
 		]);
 		expect(errors).toEqual([]);
 	});

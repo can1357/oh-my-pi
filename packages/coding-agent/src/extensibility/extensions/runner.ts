@@ -662,13 +662,13 @@ export function unavailableRestart(): Promise<void> {
 }
 
 /**
- * `ctx.restart()` inside a tool's `execute` or an agent-loop event handler. Awaiting it there would
- * deadlock: teardown waits for that tool or handler to finish before the process is replaced.
+ * `ctx.restart()` inside a tool, managed job, or agent-loop event handler. Awaiting it there would
+ * deadlock: teardown waits for that execution to finish before the process is replaced.
  */
 function restartFromAgentLoop(): Promise<void> {
 	return Promise.reject(
 		new Error(
-			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
+			"ctx.restart() cannot be awaited from a tool, managed job, or agent-loop event handler; schedule the restart after the execution returns.",
 		),
 	);
 }
@@ -725,7 +725,7 @@ export class ExtensionRunner {
 	#reloadHandler: () => Promise<void> = async () => {};
 	#shutdownHandler: ShutdownHandler = () => {};
 	#restartHandler?: () => Promise<void>;
-	/** Active tool/agent-loop execution whose teardown would wait on itself if it awaited a restart. */
+	/** Active tool, managed-job, or agent-loop execution whose teardown would wait on its own restart. */
 	#restartExecutionScope = new AsyncLocalStorage<{ active: boolean }>();
 	#resolvePlanReviewFn: NonNullable<ExtensionContextActions["resolvePlanReview"]> = () => false;
 	#getPendingPlanReviewFn: NonNullable<ExtensionContextActions["getPendingPlanReview"]> = () => undefined;
@@ -2181,7 +2181,7 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
-	/** Run a tool or event handler with a restart guard shared by every context used inside it. */
+	/** Run a tool, event handler, or managed job with a restart guard shared by every context inside it. */
 	async runWithRestartGuard<T>(fn: () => T | Promise<T>): Promise<T> {
 		const scope = { active: true };
 		try {
@@ -2306,7 +2306,10 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
-			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
+			startAsyncJob: jobHost
+				? (label, run, options) =>
+						startExtensionJob(jobHost, label, job => this.runWithRestartGuard(() => run(job)), options)
+				: undefined,
 			startAgent:
 				jobHost && agentAccess
 					? (spec, run) =>
