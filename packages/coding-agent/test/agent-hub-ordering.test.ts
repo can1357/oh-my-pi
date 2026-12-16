@@ -265,6 +265,22 @@ describe("Agent hub row ordering", () => {
 		expect(renderedAgentIds(hub)).toEqual(["alpha-one", "beta-two"]);
 	});
 
+	it("filters agents by their displayed task rather than hidden assignment text", () => {
+		const agents = new AgentRegistry();
+		reg(agents, "Alpha", { session: live() });
+		reg(agents, "Beta", { session: live() });
+		const observers = observersWith(
+			observed("Alpha", { assignment: "Complete assignment thoroughly: Check cache expiry" }),
+			observed("Beta", { task: "Check cache expiry" }, { description: "Review startup time" }),
+		);
+		const hub = makeHub(agents, { observers });
+		hub.handleInput("/cache expiry");
+		expect(renderedAgentIds(hub)).toEqual(["Alpha"]);
+		hub.press("escape");
+		hub.handleInput("/thoroughly");
+		expect(renderedAgentIds(hub)).toEqual([]);
+	});
+
 	it("bounds observer lookups and entry rendering to the viewport on large rosters", () => {
 		setSize(120, 12);
 		const agents = new AgentRegistry();
