@@ -186,6 +186,9 @@ pub struct StagedFile {
 	/// Clipboard state to publish once this file's write lands (hashline
 	/// `CUT`/`PUT` registers).
 	pub clipboard_after:    Option<crate::store::Clipboard>,
+	/// The operations of this file the engine rejected while others applied
+	/// (sloppy), as told to the model.
+	pub rejection:          Option<String>,
 }
 
 impl StagedFile {
@@ -211,6 +214,7 @@ impl StagedFile {
 			text_override: None,
 			record_snapshot: false,
 			clipboard_after: None,
+			rejection: None,
 		}
 	}
 }

@@ -6,7 +6,6 @@ from analyze import _classify_edit_args
 class SloppyHistoryTests(unittest.TestCase):
     def test_metrics_keep_raw_rows_out_of_verb_counts(self):
         rows = [
-            "@@:begin",
             '@@:open "a b.ts"',
             "@@:find",
             "*** Edit File: literal.ts",

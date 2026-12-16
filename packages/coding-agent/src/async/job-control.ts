@@ -27,6 +27,7 @@ import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
 import { isWaitingPollDetails } from "../tools/details/wait";
+import { shellStep } from "../tools/shell-commands";
 
 /**
  * Resolve a list of job ids to job records visible to the calling agent.
@@ -223,11 +224,13 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			latest.status === "running" ||
 			(current?.origin === "shellChild" && latest.status === "cancelled" && latest.endTime === undefined);
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		const step = shellStep(current?.process?.trace?.());
 		return {
 			id: latest.id,
 			type: latest.type,
 			status: running ? "running" : (latest.status as JobSnapshot["status"]),
 			label: latest.label,
+			...(step ? { step } : {}),
 			...(latest.intent ? { intent: latest.intent } : {}),
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
 			...(live && running ? { startedAtMs: latest.startTime } : {}),

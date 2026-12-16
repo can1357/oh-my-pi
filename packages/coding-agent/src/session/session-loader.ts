@@ -594,6 +594,10 @@ function hasImageUrl(value: unknown): value is { image_url: string } {
 	return typeof value === "object" && value !== null && "image_url" in value && typeof value.image_url === "string";
 }
 
+function hasAudioUrl(value: unknown): value is { audio_url: string } {
+	return typeof value === "object" && value !== null && "audio_url" in value && typeof value.audio_url === "string";
+}
+
 /** A persisted blob reference and the field that holds it. */
 interface BlobRefSite {
 	ref: string;
@@ -658,6 +662,9 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 
 	if (hasImageUrl(value) && isBlobRef(value.image_url)) {
 		sites.push(fieldSite(holder, "image_url", value.image_url, true));
+	}
+	if (hasAudioUrl(value) && isBlobRef(value.audio_url)) {
+		sites.push(fieldSite(holder, "audio_url", value.audio_url, true));
 	}
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
@@ -781,12 +788,9 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * the session lock — safe to call against a file another session is writing.
  */
 export async function loadSessionMessagesReadOnly(filePath: string, storage?: SessionStorage): Promise<AgentMessage[]> {
-	const entries = await loadEntriesFromFile(filePath, storage);
-	if (entries.length === 0) return [];
-	migrateToCurrentVersion(entries);
-	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
+	if (sessionEntries.length === 0) return [];
 	const blobs = new BlobStore(getBlobsDir());
-	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
 		transcript: true,
 		collapseCompactedHistory: true,
@@ -803,4 +807,28 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 	);
 	await resolveBlobRefs(displayMessages, blobs);
 	return displayMessages;
+}
+
+/**
+ * Whole text transcript of a session file along the persisted leaf path: every
+ * turn, each compaction inline as its summary, so turns number as in the file
+ * however often the context was compacted. Image blob refs stay unresolved; the
+ * transcript renders text only. No writer, no session lock.
+ */
+export async function loadSessionTranscriptReadOnly(
+	filePath: string,
+	storage?: SessionStorage,
+): Promise<AgentMessage[]> {
+	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
+	if (sessionEntries.length === 0) return [];
+	return buildSessionContext(sessionEntries, undefined, undefined, { transcript: true }).messages;
+}
+
+/** A session file's entries, migrated to the current version, legacy snapcompact frames repaired. */
+async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
+	const entries = await loadEntriesFromFile(filePath, storage);
+	if (entries.length === 0) return [];
+	migrateToCurrentVersion(entries);
+	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }
