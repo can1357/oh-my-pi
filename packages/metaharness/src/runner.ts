@@ -1078,8 +1078,19 @@ function repoBunVersion(): string {
 	return "1.4.0";
 }
 
-/** Native arch of the docker daemon (what non-emulated task containers run as). */
-function dockerServerArch(): "arm64" | "x64" {
+/**
+ * Arch task containers run as: `DOCKER_DEFAULT_PLATFORM` (`linux/amd64` runs emulated
+ * x64 containers on an arm64 daemon) wins over the daemon's native arch. Source mode
+ * mounts a Bun + deps tree for this arch, so a mismatch breaks every trial.
+ */
+export function dockerTaskArch(
+	defaultPlatform: string | undefined = process.env.DOCKER_DEFAULT_PLATFORM,
+): "arm64" | "x64" {
+	const platformArch = defaultPlatform?.trim().split("/")[1];
+	if (platformArch === "amd64") return "x64";
+	if (platformArch === "arm64") return "arm64";
+	if (platformArch)
+		throw new Error(`DOCKER_DEFAULT_PLATFORM=${defaultPlatform}: only linux/amd64 and linux/arm64 are supported`);
 	const r = spawnSync("docker", ["version", "--format", "{{.Server.Arch}}"], { encoding: "utf8" });
 	const a = (r.stdout ?? "").trim();
 	if (a === "arm64" || a === "aarch64") return "arm64";
@@ -1132,7 +1143,7 @@ function sourceDepsStamp(manifests: string[], bunVersion: string): string {
  * a manifest/lockfile or the pinned bun version changes; TS edits never invalidate it.
  */
 export function prepareSourceDeps(cfg: Config): SourceMount {
-	const arch = cfg.envType === "apple-container" ? "arm64" : dockerServerArch();
+	const arch = cfg.envType === "apple-container" ? "arm64" : dockerTaskArch();
 	const bunVersion = repoBunVersion();
 	const depsDir = path.join(cfg.jobsDir, "_bench", "_deps", `linux-${arch}`);
 	const pkgDirs = workspacePackageDirs();

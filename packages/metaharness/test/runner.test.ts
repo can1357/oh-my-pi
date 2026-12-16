@@ -6,6 +6,7 @@ import {
 	buildHarborEnv,
 	buildResumeArgs,
 	collectForwardEnv,
+	dockerTaskArch,
 	parseArgs,
 	readTrials,
 	resolveResumeConfig,
@@ -21,6 +22,14 @@ function tmpDir(): string {
 	tmpDirs.push(dir);
 	return dir;
 }
+
+describe("source-mount arch", () => {
+	it("follows DOCKER_DEFAULT_PLATFORM over the daemon's native arch", () => {
+		expect(dockerTaskArch("linux/amd64")).toBe("x64");
+		expect(dockerTaskArch("linux/arm64")).toBe("arm64");
+		expect(() => dockerTaskArch("linux/riscv64")).toThrow("only linux/amd64 and linux/arm64");
+	});
+});
 
 /** parseArgs with the required --model already supplied. */
 const parse = (...args: string[]) => parseArgs(["--model", "anthropic/claude-opus-4-8", ...args]);
