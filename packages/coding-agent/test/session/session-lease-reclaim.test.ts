@@ -136,6 +136,15 @@ try {
 
 type LeasePeer = Pick<Bun.Subprocess, "exited" | "kill">;
 
+async function closePeerSession(child: LeasePeer | undefined, manager: SessionManager) {
+	try {
+		child?.kill();
+		await child?.exited;
+	} finally {
+		await manager.close().catch(() => undefined);
+	}
+}
+
 class PeerClaimStorage extends FileSessionStorage {
 	armed = false;
 	daemonPid = 0;
@@ -1632,8 +1641,7 @@ describe("session leases after a daemon restart", () => {
 			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
 			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1691,8 +1699,7 @@ describe("session leases after a daemon restart", () => {
 			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
 			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1718,8 +1725,7 @@ describe("session leases after a daemon restart", () => {
 			if (!sibling) throw new Error("Expected a continuation journal");
 			expect(await Bun.file(sibling).text()).toContain("our turn");
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1747,8 +1753,7 @@ describe("session leases after a daemon restart", () => {
 			if (!sibling) throw new Error("Expected a continuation journal");
 			expect(await Bun.file(sibling).text()).toContain("retry turn");
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1836,8 +1841,7 @@ describe("session leases after a daemon restart", () => {
 			if (!sibling) throw new Error("Expected a continuation journal");
 			expect(await Bun.file(sibling).text()).toContain("zzzzzz");
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1865,8 +1869,7 @@ describe("session leases after a daemon restart", () => {
 			await expect(manager.close()).rejects.toThrow("were not saved");
 			expect(await Bun.file(file).text()).toBe(peerBody);
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1899,8 +1902,7 @@ describe("session leases after a daemon restart", () => {
 			if (!sibling) throw new Error("Expected a continuation journal");
 			expect(await Bun.file(sibling).text()).toContain("zzzzzz");
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1931,8 +1933,7 @@ describe("session leases after a daemon restart", () => {
 			await manager.close();
 			expect(await Bun.file(adopted).text()).toBe(adoptedOriginal);
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 
@@ -1994,8 +1995,7 @@ describe("session leases after a daemon restart", () => {
 			await expect(restored.close()).rejects.toThrow("were not saved");
 			expect(await Bun.file(file).text()).toBe(peerBody);
 		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
+			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
 });
