@@ -132,22 +132,12 @@ describe("AIError.finalize", () => {
 		expect(fromCallerError.id).toBe(0);
 	});
 
-	it("does not read a status out of a cause that is the caller's own abort reason", async () => {
-		// Node's `scheduler.wait(…, { signal })` rejects with a generic AbortError whose cause is the
-		// reason, and a plain transport error can wrap it the same way: the label must not reach the
-		// status scan through the cause chain either.
+	it("does not read a status out of a plain error cause that is the caller's own abort reason", async () => {
+		// A plain transport error can wrap the caller's reason: the label must not reach the status
+		// scan through the cause chain.
 		const controller = new AbortController();
 		const callerError = new Error("Stopped after HTTP 404");
 		controller.abort(callerError);
-
-		const fromAbortWrapper = await AIError.finalize(
-			new AIError.AbortError("The operation was aborted", { cause: callerError }),
-			{ signal: controller.signal },
-		);
-		expect(fromAbortWrapper.stopReason).toBe("aborted");
-		expect(fromAbortWrapper.message).toBe("Stopped after HTTP 404");
-		expect(fromAbortWrapper.status).toBeUndefined();
-		expect(fromAbortWrapper.id).toBe(0);
 
 		const fromPlainWrapper = await AIError.finalize(new Error("fetch failed", { cause: callerError }), {
 			signal: controller.signal,

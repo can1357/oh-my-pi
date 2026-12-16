@@ -5,6 +5,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	createToolScopedAbortReason,
 	resolveToolEffect,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
@@ -675,6 +676,7 @@ describe("agentLoop with AgentMessage", () => {
 	it.each([
 		[undefined, "Request was aborted"],
 		["Interrupted by user", "Interrupted by user"],
+		[createToolScopedAbortReason("", {}, "Tool call was cancelled"), "Request was aborted"],
 	])(
 		"emits an aborted assistant message when cancellation (reason %p) precedes provider events",
 		async (reason, expected) => {

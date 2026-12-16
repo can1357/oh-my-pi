@@ -605,6 +605,7 @@ describe("register-builtins lazy streams", () => {
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).toBe("Stopped after HTTP 404");
 		expect(result.errorStatus).toBeUndefined();
+		expect(result.errorId).toBeUndefined();
 	});
 
 	it("reads a tool-scoped caller reason and settles even if its cause getter throws", async () => {
