@@ -550,7 +550,9 @@ describe("usage policy diagnostics", () => {
 
 		const breached = breakdown([weekly(0.61)], [], { now: NOW, policy: options });
 		expect(breached).toContain("caps 7d≤60%");
-		expect(breached).toMatch(/⛔ capped 7d 61% >= 60% until \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(in 2d\)/);
+		expect(breached).toMatch(/⛔ capped 7d 61\.0% >= 60% until \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(in 2d\)/);
+		// The badge uses the shared formatter (`(usedFraction * 100).toFixed(1)`), like the usage rows.
+		expect(breakdown([weekly(0.9005)], [], { now: NOW, policy: options })).toContain("capped 7d 90.0% >= 60%");
 
 		const calm = breakdown([weekly(0.5)], [], { now: NOW, policy: options });
 		expect(calm).toContain("caps 7d≤60%");
@@ -670,7 +672,7 @@ describe("formatUsageBreakdown", () => {
 		};
 		const text = breakdown([report], [], { now: NOW, policy: options });
 		expect(text).toContain("caps google:openai:default:3p-5h≤20%");
-		expect(text).toContain("⛔ capped google:openai:default:3p-5h 25% >= 20%");
+		expect(text).toContain("⛔ capped google:openai:default:3p-5h 25.0% >= 20%");
 	});
 
 	it("keeps near-exhausted capacity fractional instead of rounding it to an exact need", () => {
