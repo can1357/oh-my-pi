@@ -166,11 +166,10 @@ describe("RPC plan mode", () => {
 			releaseActivation: () => activation.resolve(),
 			releaseContext: () => context.resolve(),
 			contextSent: contextSent.promise,
-			/** Switches to a fresh transcript the way `new_session` does and starts the controller's reconciler. */
-			switchSession: async () => {
-				await sessionManager.newSession();
-				return { reconciled: reconcile?.() };
-			},
+			/** Switches to a fresh transcript the way `new_session` does, before the session runs its reconciler. */
+			switchTranscript: () => sessionManager.newSession(),
+			/** Runs the controller's session switch reconciler, as the session does once the switch settles. */
+			reconcileSwitch: () => reconcile?.(),
 		};
 	}
 
@@ -315,12 +314,11 @@ describe("RPC plan mode", () => {
 	});
 
 	test("a session switch during the plan tool switch restores the tools and journals nothing in the new transcript", async () => {
-		const { controller, planning, tools, handler, journal, releaseActivation, switchSession } = await setup({
-			extensionWrite: true,
-			holdActivation: true,
-		});
+		const { controller, planning, tools, handler, journal, releaseActivation, switchTranscript, reconcileSwitch } =
+			await setup({ extensionWrite: true, holdActivation: true });
 		const entering = controller.setEnabled(true);
-		const { reconciled } = await switchSession();
+		await switchTranscript();
+		const reconciled = reconcileSwitch();
 		releaseActivation();
 		await Promise.all([entering, reconciled]);
 
@@ -331,18 +329,21 @@ describe("RPC plan mode", () => {
 	});
 
 	test("a session switch while plan mode context is steered in journals nothing in the new transcript", async () => {
-		const { controller, planning, tools, handler, journal, releaseContext, contextSent, switchSession } = await setup(
-			{
-				extensionWrite: true,
-				streaming: true,
-				holdContext: true,
-			},
-		);
+		const {
+			controller,
+			planning,
+			tools,
+			handler,
+			journal,
+			releaseContext,
+			contextSent,
+			switchTranscript,
+			reconcileSwitch,
+		} = await setup({ extensionWrite: true, streaming: true, holdContext: true });
 		const entering = controller.setEnabled(true);
 		await contextSent;
-		await (
-			await switchSession()
-		).reconciled;
+		await switchTranscript();
+		await reconcileSwitch();
 		releaseContext();
 		await entering;
 
@@ -351,4 +352,38 @@ describe("RPC plan mode", () => {
 		expect(tools()).toEqual(["read", "write", "bash"]);
 		expect(journal()).toEqual([]);
 	});
+
+	test.each([
+		{ step: "plan tool switch", options: { holdActivation: true } },
+		{ step: "plan mode steer", options: { streaming: true, holdContext: true } },
+	])(
+		"a $step that settles after the transcript switched but before its reconciler journals nothing in the new transcript",
+		async ({ options }) => {
+			const {
+				controller,
+				planning,
+				tools,
+				handler,
+				journal,
+				releaseActivation,
+				releaseContext,
+				contextSent,
+				switchTranscript,
+				reconcileSwitch,
+			} = await setup({ extensionWrite: true, ...options });
+			const entering = controller.setEnabled(true);
+			if (options.holdContext) await contextSent;
+			await switchTranscript();
+			releaseActivation();
+			releaseContext();
+			await entering;
+			expect(journal()).toEqual([]);
+
+			await reconcileSwitch();
+			expect(planning()).toBe(false);
+			expect(handler()).toBeUndefined();
+			expect(tools()).toEqual(["read", "write", "bash"]);
+			expect(journal()).toEqual([]);
+		},
+	);
 });

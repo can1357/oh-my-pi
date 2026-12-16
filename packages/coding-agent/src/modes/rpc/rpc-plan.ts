@@ -134,7 +134,10 @@ export class RpcPlanController {
 
 		// Plan state lands before the tool set: it decides how `propose` is presented.
 		const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+		// A reset bumps the epoch; a session switch changes the transcript before its reconciler runs that reset.
 		const epoch = this.#epoch;
+		const sessionId = session.sessionManager.getSessionId();
+		const superseded = () => epoch !== this.#epoch || session.sessionManager.getSessionId() !== sessionId;
 		session.setPlanModeState({
 			enabled: true,
 			planFilePath,
@@ -152,12 +155,12 @@ export class RpcPlanController {
 			}
 			throw error;
 		}
-		// A reset or session switch during an await already left plan mode; it must not land in the new transcript.
-		if (epoch !== this.#epoch) return;
+		// A reset or session switch during an await owns leaving plan mode; nothing may land in the new transcript.
+		if (superseded()) return;
 		session.setPlanProposalHandler(this.#onProposal);
 		if (session.isStreaming) {
 			await session.sendPlanModeContext({ deliverAs: "steer" });
-			if (epoch !== this.#epoch) return;
+			if (superseded()) return;
 		}
 		session.sessionManager.appendModeChange("plan", { planFilePath });
 	}
