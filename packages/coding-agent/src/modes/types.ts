@@ -3,7 +3,7 @@ import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -312,8 +312,8 @@ export interface PresentAssistantOptions {
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -537,6 +537,13 @@ export interface InteractiveModeContext {
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */
 	readonly viewSession: AgentViewSession;
+	/**
+	 * The session a session-scoped command (`/session`, `/context`, `/tools`, `/dump`, …) acts on:
+	 * {@link viewSession} when it is homed on this thread (main, or a focused in-process subagent), so a
+	 * focused view runs the same command against the agent it shows. Warns and returns undefined while a
+	 * worker-homed subagent is focused: its full session lives on that worker.
+	 */
+	commandSession(): AgentSession | undefined;
 	/** Bind idle maintenance to the given view (default: the current one), or release the UI activity binding on null. */
 	syncIdleMaintenanceView(target?: AgentViewSession | null): void;
 	/** Id of the focused agent, undefined when the main session is attached. */

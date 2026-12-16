@@ -1886,6 +1886,33 @@ export class Composer {
 		);
 	}
 
+	/**
+	 * Replace pasted-text chip `atom`'s content with `content`, or remove the chip when `content`
+	 * is empty. Ignored when `atom` is no longer in the draft.
+	 */
+	replacePaste(atom: PositionedAtom, content: string): void {
+		if (atom.data.type !== "paste") return;
+		const prev = this.#document.peek();
+		const before = this.#snapshot();
+		const current = prev.atoms.find(candidate => candidate.id === atom.id);
+		if (!current || current.data.type !== "paste") return;
+		if (content === "") {
+			const to = current.to + (prev.text[current.to] === " " ? 1 : 0);
+			const cursor = before.cursor;
+			this.#change(current.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - current.from), "edit");
+			return;
+		}
+		if (typeof current.data.content === "string" && current.data.content === content) return;
+		const { document, offset } = prev.updateAtom(
+			candidate => candidate.id === atom.id,
+			candidate => ({
+				data: { ...(candidate.data as Extract<RichTextAtom, { type: "paste" }>), content },
+			}),
+			this.#symbols,
+		);
+		this.#commitEdit(document, offset(before.cursor), "edit", before);
+	}
+
 	#restoreState(state: DraftState, cursor: number): void {
 		this.pendingImages.splice(0, this.pendingImages.length, ...state.images);
 		this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...state.links);

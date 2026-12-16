@@ -71,7 +71,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
+		agent: { appendMessage, state: { messages } },
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getTodoPhases: vi.fn(() => overrides.todoPhases ?? []),
