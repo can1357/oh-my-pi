@@ -469,7 +469,10 @@ function agentModel(session: ObservableSession | undefined, ref: AgentRecordLike
 	return servedModel(session, ref);
 }
 
-/** `sonnet-5.5 · low`: the model that produced the agent's work, whatever its session points at now. */
+/**
+ * `sonnet-5.5 · low`: the model that produced the agent's work, whatever its session points at now;
+ * after an explicit pick that has not answered yet, the pick and that model (`gpt-5.6-sol · high (was sonnet-5.5)`).
+ */
 function servedModel(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
 	// An agent only the observer knows gets a stand-in ref, so its badge resolves the same way.
 	const record: AgentRecordLike | undefined =
@@ -487,9 +490,11 @@ function servedModel(session: ObservableSession | undefined, ref: AgentRecordLik
 	const chip = record && hubModel(record, session);
 	if (!chip) return "";
 	// The level it ran at, not the one its session holds now (the chip's fallback for a selector without one).
-	const served = session?.progress?.resolvedThinkingLevel;
+	// A pick that has not answered yet runs at the level its session holds.
+	const served = chip.was === undefined ? session?.progress?.resolvedThinkingLevel : undefined;
 	const level = served ? (served !== "off" && served !== "inherit" ? served : undefined) : chip.level;
-	return line(level ? `${chip.text} · ${level}` : chip.text, TRUNCATE_LENGTHS.TITLE);
+	const text = level ? `${chip.text} · ${level}` : chip.text;
+	return line(chip.was === undefined ? text : `${text} (was ${chip.was})`, TRUNCATE_LENGTHS.TITLE);
 }
 
 /**
@@ -1675,6 +1680,17 @@ export class TrayFeed {
 				this.#memory.dismissed.add(item.key);
 				this.refresh();
 				return;
+			case "tray.dismiss_all": {
+				// Every settled card at once; live ones stay.
+				let any = false;
+				for (const card of this.items) {
+					if (card.item === "done" || isActive(card.status)) continue;
+					this.#memory.dismissed.add(card.key);
+					any = true;
+				}
+				if (any) this.refresh();
+				return;
+			}
 			case "jobs.open":
 				this.#host.showJobsSheet();
 				return;

@@ -41,7 +41,7 @@ test("terminal and native dividers follow the current symbol preset and the meth
 	const cases = [
 		["remote", "Server compacted"],
 		["snapcompact", "Snapcompacted"],
-		["spotlight", "Spotlighted"],
+		["spotlight", "Spotlit"],
 		["shake", "Shaken"],
 		["smolscan", "Smolscanned"],
 		["handoff", "Handed off"],

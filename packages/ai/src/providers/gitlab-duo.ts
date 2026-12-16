@@ -172,6 +172,7 @@ export function streamGitLabDuo(
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
 								onProviderRetry: options.onProviderRetry,
+								onProviderLatch: options.onProviderLatch,
 								fetch: options.fetch,
 								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
 								thinkingBudgetTokens: anthropicReasoningEffort
@@ -217,6 +218,7 @@ export function streamGitLabDuo(
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
 									onProviderRetry: options.onProviderRetry,
+									onProviderLatch: options.onProviderLatch,
 									fetch: options.fetch,
 									reasoning: reasoningEffort,
 									disableReasoning: options.disableReasoning,
@@ -258,6 +260,7 @@ export function streamGitLabDuo(
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
 									onProviderRetry: options.onProviderRetry,
+									onProviderLatch: options.onProviderLatch,
 									fetch: options.fetch,
 									reasoning: reasoningEffort,
 									// OpenAICompletionsOptions carries no forceReasoningOff; fold it

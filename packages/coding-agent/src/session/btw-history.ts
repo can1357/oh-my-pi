@@ -9,6 +9,7 @@ import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 export {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
+	formatBtwConversation,
 	getBtwCopyText,
 	getBtwLatestTurn,
 	getBtwRecordInject,
