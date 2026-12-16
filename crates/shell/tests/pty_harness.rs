@@ -90,7 +90,9 @@ fn obash_as_zsh_and_zsh_leave_the_same_screen() -> io::Result<()> {
 	}
 	let script = "if [ -t 0 ]; then print tty; fi; stty size; read line; print -r -- \"got:$line\"";
 	let run = |pty: &mut pty_support::Pty| -> io::Result<()> {
-		pty.read_until("24 80", TIMEOUT)?;
+		// Wait for the size line's CRLF before typing; otherwise terminal echo
+		// can insert input between the size digits and their line ending.
+		pty.read_until("24 80\r\n", TIMEOUT)?;
 		pty.write("abc\r")?;
 		pty.read_until("got:abc", TIMEOUT)?;
 		assert_eq!(pty.wait(TIMEOUT)?.code(), Some(0));

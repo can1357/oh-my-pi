@@ -27,8 +27,8 @@ beforeEach(async () => {
 	vi.spyOn(ModelRegistry.prototype, "refreshRuntimeProviders").mockImplementation(function (this: ModelRegistry) {
 		return refreshProviders.call(this, "offline");
 	});
-	tmp = await TempDir.create("@commit-extension-provider-");
-	agentTmp = await TempDir.create("@commit-extension-provider-agent-");
+	tmp = await TempDir.create("commit-extension-provider-");
+	agentTmp = await TempDir.create("commit-extension-provider-agent-");
 	setProjectDir(tmp.path());
 	setAgentDir(agentTmp.path());
 

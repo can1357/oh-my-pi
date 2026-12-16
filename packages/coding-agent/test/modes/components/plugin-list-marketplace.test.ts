@@ -184,6 +184,25 @@ describe("marketplace plugin detail", () => {
 		});
 	});
 
+	it("shortens the install path from the OS home directory when HOME is unset", async () => {
+		noRuntime();
+		const home = os.homedir();
+		const previousHome = process.env.HOME;
+		delete process.env.HOME;
+		try {
+			const installPath = `${home}/.omp/cache/plugins/plugin@mkt`;
+			const plugin = marketplace("plugin@mkt", { installPath });
+			await withPage({ start: { kind: "mkt", plugin } }, async page => {
+				const text = await page.until("~/.omp/cache/plugins/plugin@mkt");
+				expect(text).toContain("~/.omp/cache/plugins/plugin@mkt");
+				expect(text).not.toContain(home);
+			});
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+		}
+	});
+
 	it("renders and updates settings from the marketplace runtime package", async () => {
 		const runtime = npm("omp-commit", {
 			manifest: { version: "1.0.0", settings: { mainBranchProtection: { type: "boolean", default: true } } },

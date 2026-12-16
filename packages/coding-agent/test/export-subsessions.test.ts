@@ -7,6 +7,7 @@ import { $ } from "bun";
 import { exportFromFile, exportSessionToHtml, type SessionData } from "../src/export/html";
 import type { SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { collectSubSessions } from "../src/session/sub-sessions";
 
 function sessionJsonl(
@@ -83,6 +84,24 @@ describe("collectSubSessions", () => {
 		expect(subs.Beta).toMatchObject({ agentId: "Beta", parent: null, leafId: "b1" });
 	});
 
+	test("includes child transcripts saved in the active manager's backend in HTML", async () => {
+		const storage = new MemorySessionStorage();
+		await storage.writeText(mainFile, sessionJsonl("main", ["m1"]));
+		await storage.writeText(path.join(root, "main", "Alpha.jsonl"), sessionJsonl("remote-alpha", ["a1"]));
+		await writeSubs({ "Alpha.jsonl": sessionJsonl("local-alpha", ["unrelated"]) });
+		const manager = await SessionManager.open(mainFile, undefined, storage, {
+			initialCwd: root,
+			suppressBreadcrumb: true,
+		});
+		try {
+			const outputPath = await exportSessionToHtml(manager, undefined, path.join(root, "remote.html"));
+			const { subSessions } = await readExportData(outputPath);
+			expect(subSessions?.Alpha).toMatchObject({ header: { id: "remote-alpha" }, leafId: "a1" });
+		} finally {
+			await manager.close();
+		}
+	});
+
 	test("selects the leaf a late completion-probe usage entry restored", async () => {
 		const lateUsage = JSON.stringify({
 			type: "model_usage",
@@ -136,6 +155,32 @@ describe("collectSubSessions", () => {
 		expect((await collectSubSessions(mainFile)).Alpha.header).toMatchObject(subKeys);
 		expect(html).not.toContain(mainPreviousPath);
 		expect(html).not.toContain(subPreviousPath);
+	});
+
+	test("leaves committed system prompts out of standalone HTML and nested sessions, keeping the tree", async () => {
+		const committedHead = (id: string, parentId: string, prompt: string) =>
+			`${JSON.stringify({
+				type: "custom",
+				id,
+				parentId,
+				timestamp: "2026-06-12T00:00:01.000Z",
+				customType: "committed-head",
+				data: { modelKey: "test\u0000model\u0000", systemPrompt: [prompt], wire: undefined },
+			})}\n`;
+		await Bun.write(mainFile, `${sessionJsonl("main", ["m1"])}${committedHead("mh", "m1", "private-main-rules")}`);
+		await Bun.write(
+			path.join(root, "main/Alpha.jsonl"),
+			`${sessionJsonl("alpha", ["a1"])}${committedHead("ah", "a1", "private-sub-rules")}`,
+		);
+		const outputPath = path.join(root, "heads.html");
+
+		await exportFromFile(mainFile, { outputPath });
+
+		const data = await readExportData(outputPath);
+		expect(JSON.stringify(data)).not.toContain("private-");
+		expect(data.entries.find(entry => entry.id === "mh")).toMatchObject({ parentId: "m1" });
+		expect(data.leafId).toBe("mh");
+		expect(data.subSessions?.Alpha.entries.find(entry => entry.id === "ah")).toMatchObject({ parentId: "a1" });
 	});
 
 	for (const source of ["file", "manager"] as const) {
@@ -284,13 +329,14 @@ describe("collectSubSessions", () => {
 		]);
 	});
 
-	test("validates archived headers and keeps corruption diagnostics through the central parser", async () => {
+	test("reports corrupt archived transcripts but not the change journal", async () => {
 		await writeSubs({
 			"Partial.jsonl.gz": `${sessionJsonl("partial", ["p1"])}{bad\n`,
 			"NoHeader.jsonl.gz": '{"type":"message","id":"orphan"}\n',
 			"Empty.jsonl.gz": "",
 			"Current.jsonl": sessionJsonl("current", ["c1"]),
 			"Current.jsonl.gz": sessionJsonl("old", ["old1"]),
+			"changes.jsonl": '{"type":"change","agent":"Main","tool":"write"}\n',
 		});
 		const unreadable: string[] = [];
 

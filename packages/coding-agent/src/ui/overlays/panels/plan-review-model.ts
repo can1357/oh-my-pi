@@ -114,6 +114,9 @@ export interface NoteRef {
 	readonly annotationIndex: number;
 }
 
+/** The body geometry the annotation cursor is placed in. */
+type CursorFrame = Pick<PlanFrame, "maxOffset" | "regionRows" | "body">;
+
 /** What a new note is on: a body row or a whole section (`row` null). */
 export type NoteTarget = BodyAnchor | { readonly sectionIndex: number; readonly row: null; readonly context: null };
 
@@ -162,6 +165,13 @@ export class PlanReviewModel {
 	tocCursor = 0;
 	/** Where the body is scrolled, as a share of its range. */
 	progress = 0;
+	/**
+	 * The annotation cursor: how many rows below the scroll top it sits (0 is the top row). Any change to the body
+	 * geometry resets it to the top row (see {@link #geometry}).
+	 */
+	#inView = 0;
+	/** The body geometry the cursor was last placed in (view size and row count). */
+	#geometry = "";
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
@@ -223,6 +233,14 @@ export class PlanReviewModel {
 	/** The terminal face at `width` × `height`. */
 	frame(width: number, height: number, theme: Theme): PlanFrame {
 		this.#settle();
+		const first = planFrame(this, width, height, theme);
+		// A resize, reflow or footer change moves the rows the cursor counted from: the annotation goes back to the top visible row.
+		const geometry = `${width}x${height}x${first.body.anchors.length}x${first.regionRows}`;
+		if (geometry === this.#geometry) return first;
+		this.#geometry = geometry;
+		// Only a cursor below the top row was drawn somewhere the reset moves it from.
+		if (this.#inView === 0) return first;
+		this.#inView = 0;
 		return planFrame(this, width, height, theme);
 	}
 
@@ -250,14 +268,44 @@ export class PlanReviewModel {
 		return frame.maxOffset > 0 ? Math.round(this.progress * frame.maxOffset) : 0;
 	}
 
+	/** Scroll the body to `offset`; the annotation cursor goes back to the top row. */
 	#scrollTo(frame: PlanFrame, offset: number): void {
 		const clamped = Math.max(0, Math.min(Math.trunc(offset), frame.maxOffset));
 		if (frame.maxOffset > 0) this.progress = clamped / frame.maxOffset;
+		this.#inView = 0;
 	}
 
 	#scrollBy(delta: number): void {
 		const frame = this.reference();
 		this.#scrollTo(frame, this.offsetIn(frame) + delta);
+	}
+
+	/** The last body row a view whose top row is `top` shows. */
+	#viewBottom(frame: CursorFrame, top: number): number {
+		return Math.min(frame.body.anchors.length - 1, top + Math.max(0, frame.regionRows - 1));
+	}
+
+	/**
+	 * The body row the annotation cursor is on. It starts at the top row and stays inside the view. The scroll
+	 * stops at the last page, so the cursor walks the rows below the top to reach the plan's final lines.
+	 */
+	cursorRow(frame: CursorFrame): number {
+		const top = this.offsetIn(frame);
+		return Math.max(top, Math.min(this.#viewBottom(frame, top), top + this.#inView));
+	}
+
+	/** Put the annotation cursor on body row `row` while the view's top row is `top`. */
+	#setNote(frame: PlanFrame, top: number, row: number): void {
+		this.#inView = Math.max(top, Math.min(this.#viewBottom(frame, top), row)) - top;
+	}
+
+	/** Scroll the body by `delta` rows and move the annotation cursor by the same amount, kept inside the view. */
+	#moveBody(delta: number): void {
+		const frame = this.reference();
+		const row = this.cursorRow(frame) + delta;
+		const top = Math.max(0, Math.min(this.offsetIn(frame) + delta, frame.maxOffset));
+		this.#scrollTo(frame, top);
+		this.#setNote(frame, top, row);
 	}
 
 	/** The Contents entry of the last section starting at or above the scroll (`offsets`: each section's first body row). */
@@ -745,6 +793,7 @@ export class PlanReviewModel {
 		this.#setSections(plan);
 		this.#restore(state);
 		this.progress = 0;
+		this.#inView = 0;
 		this.tocCursor = 0;
 		this.deleted = [];
 		this.#undo = [];
@@ -919,14 +968,16 @@ export class PlanReviewModel {
 		if (id === "right" || text === "l" || id === "enter") return this.#setFocus("actions");
 		if (isUpKey(id, text)) {
 			const frame = this.reference();
-			if (this.offsetIn(frame) <= 0 && this.sidebarShown()) this.#setFocus("toc");
-			else this.#scrollTo(frame, this.offsetIn(frame) - 1);
+			const row = this.cursorRow(frame);
+			if (this.offsetIn(frame) <= 0 && row <= 0 && this.sidebarShown()) this.#setFocus("toc");
+			else this.#moveBody(-1);
 			return;
 		}
 		if (isDownKey(id, text)) {
 			const frame = this.reference();
-			if (this.offsetIn(frame) >= frame.maxOffset) this.#setFocus("actions");
-			else this.#scrollTo(frame, this.offsetIn(frame) + 1);
+			const row = this.cursorRow(frame);
+			if (this.offsetIn(frame) >= frame.maxOffset && row >= frame.body.anchors.length - 1) this.#setFocus("actions");
+			else this.#moveBody(1);
 			return;
 		}
 		this.#scrollKey(id, text);
@@ -936,28 +987,34 @@ export class PlanReviewModel {
 	#scrollKey(id: string, text: string | undefined): void {
 		const frame = this.reference();
 		const offset = this.offsetIn(frame);
+		const page = Math.max(1, frame.regionRows - 1);
 		switch (id) {
 			case "shift+up":
 				return this.#scrollTo(frame, offset - FAST_ROWS);
 			case "shift+down":
 				return this.#scrollTo(frame, offset + FAST_ROWS);
 			case "up":
-				return this.#scrollTo(frame, offset - 1);
+				return this.#moveBody(-1);
 			case "down":
-				return this.#scrollTo(frame, offset + 1);
+				return this.#moveBody(1);
 			case "pageUp":
-				return this.#scrollTo(frame, offset - Math.max(1, frame.regionRows - 1));
+				return this.#scrollTo(frame, offset - page);
 			case "pageDown":
-				return this.#scrollTo(frame, offset + Math.max(1, frame.regionRows - 1));
+				return this.#scrollTo(frame, offset + page);
 			case "home":
-				this.progress = 0;
-				return;
+				return this.#jumpBody(frame, false);
 			case "end":
-				this.progress = 1;
-				return;
+				return this.#jumpBody(frame, true);
 		}
-		if (text === "g") this.progress = 0;
-		else if (text === "G") this.progress = 1;
+		if (text === "g") this.#jumpBody(frame, false);
+		else if (text === "G") this.#jumpBody(frame, true);
+	}
+
+	/** Jump to the top, or to the last page with the annotation cursor on the plan's final row. */
+	#jumpBody(frame: PlanFrame, end: boolean): void {
+		this.progress = end ? 1 : 0;
+		if (end) this.#setNote(frame, this.offsetIn(frame), frame.body.anchors.length - 1);
+		else this.#inView = 0;
 	}
 
 	#tocKey(id: string, text: string | undefined): void {
@@ -1032,16 +1089,16 @@ export class PlanReviewModel {
 		this.#openEditor({ sectionIndex, row: null, context: null });
 	}
 
-	/** The body row at the top of the terminal's view. */
-	#topAnchor(): BodyAnchor | undefined {
+	/** The body row the annotation cursor is on (the top row until the cursor moves). */
+	#cursorAnchor(): BodyAnchor | undefined {
 		const frame = this.reference();
 		const anchors = frame.body.anchors;
 		if (anchors.length === 0) return undefined;
-		return anchors[Math.max(0, Math.min(anchors.length - 1, this.offsetIn(frame)))];
+		return anchors[this.cursorRow(frame)];
 	}
 
 	#annotateBody(): void {
-		const anchor = this.#topAnchor();
+		const anchor = this.#cursorAnchor();
 		if (anchor) this.#openEditor(anchor);
 	}
 
@@ -1138,7 +1195,7 @@ export class PlanReviewModel {
 		return row === anchor.row;
 	}
 
-	/** Notes `e` edits: the Contents section's, or those on the body's top row. */
+	/** Notes `e` edits: the Contents section's, or those on the body's annotation row. */
 	#noteCandidates(): NoteRef[] {
 		if (this.focus === "toc") {
 			const sectionIndex = this.toc[this.tocCursor];
@@ -1148,7 +1205,7 @@ export class PlanReviewModel {
 		}
 		if (this.focus !== "body") return [];
 		const frame = this.reference();
-		const anchor = this.#topAnchor();
+		const anchor = this.#cursorAnchor();
 		const section = anchor ? this.sections[anchor.sectionIndex] : undefined;
 		if (!anchor || !section) return [];
 		const refs: NoteRef[] = [];

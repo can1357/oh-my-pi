@@ -3,7 +3,13 @@ import { revisionAtLeast } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { FetchImpl, Model, ModelSpec } from "../types";
+import {
+	type FetchImpl,
+	type Model,
+	type ModelSpec,
+	SAMPLING_PARAMETER_NAMES,
+	STANDARD_SAMPLING_PARAMETERS,
+} from "../types";
 import { discoveryFetch } from "../utils";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -33,6 +39,7 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	"topK?": resilientNumber,
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -199,6 +206,12 @@ function normalizeModel(
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
 	const name = normalizeModelName(item.displayName, reference?.name ?? id);
+	// The ListModels contract disallows a top-k override when the model has no topK default.
+	const compat = {
+		...reference?.compat,
+		samplingParameters:
+			item.topK !== undefined && item.topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS,
+	};
 
 	if (reference) {
 		return {
@@ -208,6 +221,7 @@ function normalizeModel(
 			baseUrl,
 			contextWindow,
 			maxTokens,
+			compat,
 		};
 	}
 	return {
@@ -221,6 +235,7 @@ function normalizeModel(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		maxTokens,
+		compat,
 	};
 }
 

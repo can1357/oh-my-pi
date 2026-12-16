@@ -10,18 +10,12 @@ import { formatFreshnessNote } from "../tools/github-cache";
 import type { InternalResource, InternalUrl, ResolveContext } from "./types";
 
 /**
- * Resolve the working directory the protocol should use.
- *
- * Order:
- * 1. Caller-supplied `context.cwd` (the session that initiated `read`).
- * 2. First registered session via `AgentRegistry` (single-session fallback).
- * 3. `process.cwd()` (last resort).
- *
- * The cwd drives `gh repo view` / `glab repo view` and repo listings for
- * short-form URLs, so getting this right is what keeps reads of `issue://N`
- * or `mr://N/diff` from picking the wrong repo across concurrent sessions.
+ * Implicit Git and forge URLs use the checkout selected by the calling session.
+ * Explicit forge targets keep the caller's cwd, including for host trust checks.
+ * Without a caller, fall back to the first registered session's cwd, then process.cwd().
  */
-export function resolveCwd(context: ResolveContext | undefined): string {
+export function resolveCwd(context: ResolveContext | undefined, explicitTarget?: string): string {
+	if (!explicitTarget && context?.activeRepoRoot) return context.activeRepoRoot;
 	if (context?.cwd) return context.cwd;
 	for (const ref of AgentRegistry.global().list()) {
 		const cwd = ref.session?.sessionManager?.getCwd();

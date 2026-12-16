@@ -12,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const sessionStorageUrl = pathToFileURL(path.join(import.meta.dir, "../src/session/session-storage.ts")).href;
 
 test.skipIf(process.platform !== "linux")("bash tool children never inherit session or log descriptors", async () => {
-	await using root = TempDir.createSync("@omp-session-fd-");
+	await using root = TempDir.createSync("omp-session-fd-");
 	const transcript = root.join("session.jsonl");
 	const logsDir = root.join("logs");
 	const control = root.join("control.jsonl");

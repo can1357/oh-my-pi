@@ -355,6 +355,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/** `undefined` is the aggregate scope; provider scopes never stand in for it. */
 	#usageCache = new Map<Provider | undefined, UsageCacheEntry>();
 	#usageInflight = new Map<Provider | undefined, Promise<UsageReport[] | null>>();
+	/** Newest successful `/v1/usage` answer per scope: outlives the TTL and failed fetches; see {@link knownUsageReport}. */
+	#usageKnown = new Map<Provider | undefined, { reports: UsageReport[]; fetchedAt: number }>();
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	/** Exact deleted rows suppressed until their old deadline, including snapshots racing the DELETE acknowledgement. */
 	#deletedCredentialBlocks: Map<string, CredentialBlockSnapshot> = new Map();
@@ -378,8 +380,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#streamingActive = false;
 	/** Latched once the broker has answered 404 — never try the stream again. */
 	#streamingUnsupported = false;
-	/** Pending observed usage keyed by `installId\u0000app\u0000provider\u0000model`, merged until flush. */
-	#observedUsage = new Map<string, { client: ClientUsageIdentity; entry: ObservedUsageEntry }>();
+	/**
+	 * Pending observed usage keyed by `relayed\u0000installId\u0000app\u0000provider\u0000model`, merged
+	 * until flush. `relayed` marks usage recorded for another client (the auth-gateway's callers), kept
+	 * apart from this process's own even when both share an install id and app.
+	 */
+	#observedUsage = new Map<string, { client: ClientUsageIdentity; relayed: boolean; entry: ObservedUsageEntry }>();
 	#observedUsageTimer: Timer | undefined;
 	readonly #observedUsageFlushMs: number;
 	/** Latched once the broker answered 404 — old broker, never report again. */
@@ -1340,6 +1346,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async invalidateUsageCache(provider?: string, signal?: AbortSignal): Promise<void> {
 		this.#noteActivity();
 		this.#invalidateUsageCache();
+		this.#forgetKnownUsage(provider);
 		try {
 			await this.#client.notifyUsageStale(provider, signal);
 		} catch (err) {
@@ -1348,6 +1355,27 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			// A concurrent read may have reached the broker before it processed the
 			// notification. That response cannot seed the post-notification cache.
 			this.#invalidateUsageCache();
+			this.#forgetKnownUsage(provider);
+		}
+	}
+
+	/**
+	 * Drop the known reports an explicit invalidation (a redeemed reset, a user
+	 * refresh) declares stale, so selection reads nothing rather than limits
+	 * that no longer hold until the next fetch lands.
+	 */
+	#forgetKnownUsage(provider: string | undefined): void {
+		if (provider === undefined) {
+			this.#usageKnown.clear();
+			return;
+		}
+		this.#usageKnown.delete(provider);
+		const aggregate = this.#usageKnown.get(undefined);
+		if (aggregate) {
+			this.#usageKnown.set(undefined, {
+				...aggregate,
+				reports: aggregate.reports.filter(report => report.provider !== provider),
+			});
 		}
 	}
 
@@ -1453,6 +1481,28 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
 		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
+		return this.#credentialUsage(provider, credential, reports);
+	}
+
+	/**
+	 * Store hook consumed by `UsageService.known()`: the credential's report in the
+	 * newest successful broker answer covering `provider` (scoped or aggregate),
+	 * with its live header overlay, without a broker round trip.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		this.#noteActivity();
+		const scoped = this.#usageKnown.get(provider);
+		const aggregate = this.#usageKnown.get(undefined);
+		const newest = scoped && (!aggregate || scoped.fetchedAt >= aggregate.fetchedAt) ? scoped : aggregate;
+		return this.#credentialUsage(provider, credential, newest?.reports ?? null);
+	}
+
+	/** `credential`'s report among `reports` (account-pool filtered), merged with its live header overlay. */
+	#credentialUsage(
+		provider: Provider,
+		credential: OAuthCredential,
+		reports: UsageReport[] | null,
+	): UsageReport | null {
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
@@ -1602,7 +1652,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// Keep it scoped locally; a scoped response is never an aggregate cache.
 				const reports =
 					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
-				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
+				const fetchedAt = Date.now();
+				this.#usageCache.set(provider, { reports, fetchedAt });
+				this.#usageKnown.set(provider, { reports, fetchedAt });
 				return reports;
 			})
 			.catch(error => {
@@ -1631,9 +1683,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	recordObservedUsage(entries: ObservedUsageEntry[], client?: ClientUsageIdentity): void {
 		if (this.#closed || this.#observedUsageUnsupported) return;
+		const relayed = client !== undefined;
 		const identity = client ?? { installId: getInstallId(), hostname: os.hostname(), app: getAppName() };
 		for (const entry of entries) {
-			const key = `${identity.installId}\u0000${identity.app ?? ""}\u0000${entry.provider}\u0000${entry.model}`;
+			const key = `${relayed}\u0000${identity.installId}\u0000${identity.app ?? ""}\u0000${entry.provider}\u0000${entry.model}`;
 			const pending = this.#observedUsage.get(key);
 			if (pending) {
 				pending.entry.at = Math.max(pending.entry.at, entry.at);
@@ -1644,7 +1697,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				pending.entry.cacheWriteTokens += entry.cacheWriteTokens;
 				pending.entry.costUsd += entry.costUsd;
 			} else {
-				this.#observedUsage.set(key, { client: identity, entry: { ...entry } });
+				this.#observedUsage.set(key, { client: identity, relayed, entry: { ...entry } });
 			}
 		}
 		if (this.#observedUsage.size > 0 && this.#observedUsageTimer === undefined) {
@@ -1684,21 +1737,28 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#observedUsage.clear();
 		// One report per distinct client identity — usually one (this install),
 		// plus one per attributed gateway caller when running inside the gateway.
-		const groups = new Map<string, { client: ClientUsageIdentity; entries: ObservedUsageEntry[] }>();
-		for (const { client, entry } of batch) {
-			const key = `${client.installId}\u0000${client.app ?? ""}`;
+		const groups = new Map<
+			string,
+			{ client: ClientUsageIdentity; relayed: boolean; entries: ObservedUsageEntry[] }
+		>();
+		for (const { client, relayed, entry } of batch) {
+			const key = `${relayed}\u0000${client.installId}\u0000${client.app ?? ""}`;
 			const group = groups.get(key);
 			if (group) group.entries.push(entry);
-			else groups.set(key, { client, entries: [entry] });
+			else groups.set(key, { client, relayed, entries: [entry] });
 		}
-		for (const { client, entries } of groups.values()) {
+		for (const { client, relayed, entries } of groups.values()) {
 			try {
-				await this.#client.reportClientUsage({
-					installId: client.installId,
-					hostname: client.hostname,
-					app: client.app,
-					entries,
-				});
+				await this.#client.reportClientUsage(
+					{
+						installId: client.installId,
+						hostname: client.hostname,
+						app: client.app,
+						entries,
+					},
+					undefined,
+					{ relayed },
+				);
 			} catch (error) {
 				const status = error instanceof AIError.AuthBrokerError ? error.status : undefined;
 				// Only the broker's own 404 means the endpoint is missing; a proxy
@@ -1716,7 +1776,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// Merge the failed group back under the (possibly refilled) buffer so
 				// nothing is lost; bounded because entries are keyed per
 				// (identity, provider, model).
-				if (!this.#closed) this.recordObservedUsage(entries, client);
+				if (!this.#closed) this.recordObservedUsage(entries, relayed ? client : undefined);
 			}
 		}
 	}
@@ -1737,6 +1797,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#cache.clear();
 		this.#cacheCharacters = 0;
 		this.#usageOverlays.clear();
+		this.#usageKnown.clear();
 	}
 }
 

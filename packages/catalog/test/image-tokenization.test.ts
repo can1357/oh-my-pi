@@ -81,7 +81,10 @@ describe("resolveImageTokenization", () => {
 		["gpt-5.5", true],
 		["gpt-daybreak-blue-latest", true],
 		["gpt-5.3-codex", undefined],
-		["gpt-6.2-sol", undefined],
+		["gpt-6.2-sol", true],
+		["gpt-6.2-astra", true],
+		["gpt-6.3-astra", true],
+		["gpt-6.3-sol", undefined],
 		["gpt-7-luna", undefined],
 	])("prices Codex %s with 32px patches without claiming unmeasured models are verified", (id, verified) => {
 		const rule = ruleFor("openai-codex", id);
@@ -112,6 +115,22 @@ describe("resolveImageTokenization", () => {
 			expect(imageTokens(rule, { width: 2048, height: 2048 }, "original")).toBe(2442);
 		}
 		expect(resolveImageTokenization(getBundledModel("xai-oauth", "grok-4.5"))).toEqual(GPT_PATCH);
+	});
+
+	it("verifies the Google AI Ultra Interactions rate only for bundled models on google-interactions", () => {
+		for (const id of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]) {
+			expect(resolveImageTokenization(getBundledModel("google-ai-ultra", id))).toEqual({
+				regime: "fixed",
+				verified: true,
+				tokens: 1089,
+			});
+		}
+		expect(
+			resolveImageTokenization({ provider: "google-ai-ultra", api: "google-generative-ai", id: "gemini-4-neon" }),
+		).toEqual({ regime: "fixed", tokens: 1120 });
+		expect(
+			resolveImageTokenization({ provider: "google-ai-ultra", api: "google-interactions", id: "gemini-4-argon" }),
+		).toEqual({ regime: "fixed", tokens: 1120 });
 	});
 
 	it.each([
@@ -155,7 +174,12 @@ describe("resolveImageTokenization", () => {
 		const model = buildModel(fixtureModel("claude-opus-4-6", "anthropic-messages", "anthropic"));
 		expect(resolveImageTokenization(model)).toEqual(STANDARD);
 		expect(resolveImageTokenization({ ...model, identity: { ...model.identity, revision: "4.7.0" } })).toEqual(HIRES);
-		expect(resolveImageTokenization(getBundledModel("venice", "openai-gpt-55"))).toEqual(GPT_PATCH);
+		// `openai-gpt-55` drops the dot: it reads as GPT-5.5, not revision 55.
+		expect(resolveImageTokenization(getBundledModel("venice", "openai-gpt-55"))).toEqual(
+			resolveImageTokenization(getBundledModel("openai", "gpt-5.5")),
+		);
+		expect(getBundledModel("venice", "openai-gpt-55").identity?.revision).toBe("5.5.0");
+		expect(getBundledModel("venice", "claude-opus-45").identity?.revision).toBe("4.5.0");
 	});
 
 	it("uses the DeepSeek V4.1 Flash vision config, but not on unmeasured later or retired foreign rows", () => {

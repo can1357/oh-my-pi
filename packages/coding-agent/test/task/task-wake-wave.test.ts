@@ -29,7 +29,7 @@ describe("task wake waves", () => {
 			delivered.push(jobId);
 		});
 		const session = taskSession(
-			{ "async.enabled": true, "task.batch": true },
+			{ "task.batch": true },
 			{ asyncJobManager: manager, getAgentId: () => "Main" },
 		);
 		const tool = await TaskTool.create(session);

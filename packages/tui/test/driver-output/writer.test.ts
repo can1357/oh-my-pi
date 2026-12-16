@@ -89,13 +89,13 @@ describe("viewport", () => {
 });
 
 describe("images", () => {
-	it("writes the image sequences before the frame's rows, once", () => {
-		let queued = "\x1b_Ga=t,i=7;AAAA\x1b\\";
+	it("streams image data ahead of the frame's synchronized update and places before its rows, once", () => {
+		let queued = { uploads: "\x1b_Ga=t,i=7;AAAA\x1b\\", commands: "\x1b_Ga=p,U=1,i=7\x1b\\" };
 		const vt = new Vt({
 			images: {
 				takeSequences: () => {
 					const out = queued;
-					queued = "";
+					queued = { uploads: "", commands: "" };
 					return out;
 				},
 			},
@@ -104,7 +104,9 @@ describe("images", () => {
 		vt.present({ viewport: ["caption", "pic"], cursor: null });
 		const bytes = vt.since(mark);
 		expect(bytes.indexOf("\x1b_Ga=t")).toBeGreaterThanOrEqual(0);
-		expect(bytes.indexOf("\x1b_Ga=t")).toBeLessThan(bytes.indexOf("caption"));
+		expect(bytes.indexOf("\x1b_Ga=t")).toBeLessThan(bytes.indexOf("\x1b[?2026h"));
+		expect(bytes.indexOf("\x1b[?2026h")).toBeLessThan(bytes.indexOf("\x1b_Ga=p"));
+		expect(bytes.indexOf("\x1b_Ga=p")).toBeLessThan(bytes.indexOf("caption"));
 		const again = vt.writes.length;
 		vt.present({ viewport: ["caption", "pic"], cursor: null });
 		expect(vt.since(again)).toBe("");

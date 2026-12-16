@@ -6,6 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme } from "../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -27,6 +28,8 @@ const MODELS: Record<string, { selector: string; name: string }> = {
 	"other/opus": { selector: "other/opus", name: "Opus" },
 };
 
+const OPUS = { type: "model", ...MODELS.opus! } as const;
+
 function setup() {
 	const ctx = createInteractiveModeContext({
 		session: {
@@ -36,48 +39,54 @@ function setup() {
 		},
 	});
 	new InputController(ctx).setupKeyHandlers();
-	const submitted: string[] = [];
-	ctx.composer.onSubmit = text => {
-		submitted.push(text);
+	const submitted: [string, readonly RichTextPart[]][] = [];
+	ctx.composer.onSubmit = (text, richText) => {
+		submitted.push([text, richText]);
 	};
 	const term = attachTerminal(ctx);
-	const chip = `${currentTheme().symbols.symbol("mention.model")} Opus`;
-	return { ctx, term, submitted, chip };
+	return { ctx, term, submitted };
 }
 
 describe("model mention chips", () => {
 	it("collapse a typed mention once complete and submit its canonical selector", () => {
-		const { ctx, term, submitted, chip } = setup();
+		const { ctx, term, submitted } = setup();
 		term.type("ask ^opus");
 		expect(ctx.composer.text()).toBe("ask ^opus");
 		term.type(" to review");
-		expect(ctx.composer.text()).toBe(`ask ${chip} to review`);
+		expect(ctx.composer.richText()).toEqual(["ask ", OPUS, " to review"]);
 		term.press("enter");
-		expect(submitted).toEqual(["ask ^anthropic/opus to review"]);
+		expect(submitted).toEqual([["ask ^anthropic/opus to review", ["ask ", OPUS, " to review"]]]);
 	});
 
 	it("leave prose punctuation after a mention as text", () => {
-		const { ctx, term, chip } = setup();
+		const { ctx, term } = setup();
 		term.type("ask ^anthropic/opus,");
 		expect(ctx.composer.text()).toBe("ask ^anthropic/opus,");
 		term.type(" then");
-		expect(ctx.composer.text()).toBe(`ask ${chip}, then`);
+		expect(ctx.composer.richText()).toEqual(["ask ", OPUS, ", then"]);
 		term.press("backspace");
 		expect(ctx.composer.expandedText()).toBe("ask ^anthropic/opus, the");
 	});
 
-	it("leave unknown models, a taken label and local-execution drafts literal", () => {
-		const { ctx, chip } = setup();
-		ctx.composer.setDraft("^anthropic/opus and ^other/opus and ^nobody/x go");
-		expect(ctx.composer.text()).toBe(`${chip} and ^other/opus and ^nobody/x go`);
-		ctx.composer.setDraft("!echo ^anthropic/opus go");
-		expect(ctx.composer.text()).toBe("!echo ^anthropic/opus go");
+	it("keeps models with the same label distinct and leaves unknown models and shell drafts literal", () => {
+		const { ctx, term } = setup();
+		term.type("^anthropic/opus and ^other/opus and ^nobody/x go");
+		expect(ctx.composer.richText()).toEqual([
+			OPUS,
+			" and ",
+			{ type: "model", selector: "other/opus", name: "Opus" },
+			" and ^nobody/x go",
+		]);
+		ctx.composer.setRichText([]);
+		term.type("!echo ^anthropic/opus go");
+		expect(ctx.composer.richText()).toEqual(["!echo ^anthropic/opus go"]);
 	});
 
-	it("restore submitted tags of known pseudonyms as chips", () => {
-		const { ctx, chip } = setup();
-		ctx.composer.setDraft('<model agent="m1" name="Opus"/> review <model agent="m9" name="X"/>');
-		expect(ctx.composer.text()).toBe(`${chip} review <model agent="m9" name="X"/>`);
-		expect(ctx.composer.expandedText()).toBe('^anthropic/opus review <model agent="m9" name="X"/>');
+	it("preserves a restored model atom and submits its pseudonym tag", () => {
+		const { ctx, term, submitted } = setup();
+		const rich = [{ ...OPUS, agent: "m1" }, ' review <model agent="m9" name="X"/>'];
+		ctx.composer.setRichText(rich);
+		term.press("enter");
+		expect(submitted).toEqual([['<MDL id="1" agent="m1" name="Opus"/> review <model agent="m9" name="X"/>', rich]]);
 	});
 });

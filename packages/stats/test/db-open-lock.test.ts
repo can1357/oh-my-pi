@@ -7,7 +7,7 @@ import { getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-open-lock-");
+installStatsTestIsolation("pi-stats-open-lock-");
 
 function request(entryId: string, timestamp: number): MessageStats {
 	return {

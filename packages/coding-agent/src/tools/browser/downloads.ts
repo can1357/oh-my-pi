@@ -228,6 +228,15 @@ export class DownloadManager {
 				if (signal?.aborted) throw signal.reason;
 				throw error;
 			}
+		} else if (this.#relay) {
+			// A download that finished before the wait still makes this a wait: the site may then start several
+			// downloads without Chrome's prompt, as after any other. The one in hand is returned even if Chrome blocks more.
+			try {
+				await untilAborted(signal, this.#armRelayWait({}, false));
+			} finally {
+				// The download in hand ends the wait: the tab owns downloads again only while a wait or run says so.
+				this.#rearm();
+			}
 		}
 		const ready = this.#unclaimed.shift();
 		if (ready instanceof ToolError) throw ready;
@@ -348,9 +357,10 @@ export class DownloadManager {
 
 	/**
 	 * Arm the tab for a relay wait: the relay lets its site download freely and names the next download, and Chrome's
-	 * setting for the site is checked. A site Chrome blocks fails the wait at once.
+	 * setting for the site is checked. A site Chrome blocks fails the wait at once, unless `refuseBlocked` is false (the
+	 * wait already holds a download).
 	 */
-	async #armRelayWait(placement: DownloadPlacement): Promise<void> {
+	async #armRelayWait(placement: DownloadPlacement, refuseBlocked = true): Promise<void> {
 		const reply = await this.#sendRelay("OMP.armDownloads", {
 			armed: true,
 			wait: true,
@@ -362,6 +372,7 @@ export class DownloadManager {
 		if (setting.setting === "block") {
 			const error = `blocked by the multiple-downloads setting for ${setting.origin}`;
 			this.#note(error);
+			if (!refuseBlocked) return;
 			throw new ToolError(
 				`Download ${error} (state: blocked): Chrome lets this site start no download after its first. A policy holds the setting, or the user blocked the site at chrome://settings/content/automaticDownloads.`,
 			);

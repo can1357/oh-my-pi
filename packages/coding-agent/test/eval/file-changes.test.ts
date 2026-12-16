@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { FileChange } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -38,7 +37,7 @@ const SPAWN_CELLS = {
 		'import { execFileSync } from "node:child_process";',
 		"Bun.spawnSync([\"python3\", \"-c\", \"open('py.txt', 'w').write('p\\\\n')\"]);",
 		"execFileSync(\"node\", [\"-e\", \"require('node:fs').writeFileSync('node.txt', 'n\\\\n')\"]);",
-		"await Bun.$`bun -e ${\"await Bun.write('bun.txt', 'b\\\\n')\"}`;",
+		`await Bun.$\`bun -e \${"await Bun.write('bun.txt', 'b\\\\n')"}\`;`,
 		// An explicit environment still gets the cell's log.
 		"Bun.spawnSync([\"node\", \"-e\", \"require('node:fs').writeFileSync('env.txt', 'e\\\\n')\"], { env: { PATH: process.env.PATH } });",
 	].join("\n"),
@@ -150,7 +149,7 @@ describe("eval file changes", () => {
 		const root = await fs.realpath(sandbox.dir());
 		const cwd = path.join(root, "repo");
 		const artifacts = path.join(cwd, "private-artifacts");
-		await using scratch = await TempDir.create("@omp-eval-scratch-");
+		await using scratch = await TempDir.create("omp-eval-scratch-");
 		const temporary = scratch.join("note.txt");
 		const csv = path.join(cwd, "small.csv");
 		const large = path.join(cwd, "large.csv");
@@ -221,7 +220,7 @@ describe("eval file changes", () => {
 		expect(changes.map(change => [change.tool, path.basename(String(change.args?.path))])).toEqual([
 			["edit", "a.txt"],
 		]);
-		expect((changes[0]?.inner as EditToolDetails).diff).toBe("-1|one\n+1|1\n 2|two\n+3|three");
+		expect(changes[0]?.inner).toMatchObject({ diff: "-1|one\n+1|1\n 2|two\n+3|three" });
 	});
 
 	it("js: lists on each of two overlapping cells only what the programs it started changed", async () => {
@@ -268,9 +267,10 @@ describe("eval file changes", () => {
 		]);
 		const shown = String(changes[0]?.args?.content);
 		expect(shown.length).toBeLessThan(80_000);
-		expect(shown).toContain("… (truncated,");
+		const truncation = "\n… (truncated)";
+		expect(shown.endsWith(truncation)).toBe(true);
 		// The card shows the file's head.
-		expect(content.startsWith(shown.slice(0, shown.indexOf("\n… (truncated,")))).toBe(true);
+		expect(content.startsWith(shown.slice(0, -truncation.length))).toBe(true);
 		expect(await Bun.file(path.join(root, "big.txt")).text()).toBe(content);
 	});
 });

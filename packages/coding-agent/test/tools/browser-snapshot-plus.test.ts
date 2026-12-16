@@ -83,6 +83,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 			);
 			expect(filtered).toContain("Use brew.");
 			expect(filtered).not.toContain("Use apt.");
+			const optionsFirst = browserValue<string>(
+				await tab.run('return await tab.extract({ format: "text", selector: "#scope", filter: "macOS" });'),
+			);
+			expect(optionsFirst).toBe("Install macOS\n\nUse brew.\n\nSave settings");
+			const nullFormat = browserValue<string>(
+				await tab.call("extract", null, { format: "text", selector: "#scope", filter: "macOS" }),
+			);
+			expect(nullFormat).toBe(optionsFirst);
+			const unknownFormat = browserValue<string>(
+				await tab.run('return await tab.extract("outline").catch(error => String(error));'),
+			);
+			expect(unknownFormat).toContain('format must be "markdown" or "text", got "outline"');
 		} finally {
 			await tab.close();
 		}

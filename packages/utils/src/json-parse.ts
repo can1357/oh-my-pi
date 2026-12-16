@@ -138,7 +138,7 @@ export function repairJson(json: string): string {
  * so far, and an incomplete trailing atom rolls the enclosing container back
  * to its last valid prefix. In strict mode, end-of-input mid-value and trailing
  * garbage both throw, so a final parse never silently accepts a half-formed
- * tool call.
+ * tool call; only stray `}`/`]` after a complete value are skipped.
  */
 class RelaxedJson {
 	readonly #lex: JsonLexer;
@@ -159,6 +159,11 @@ class RelaxedJson {
 		const value = this.#value(false);
 		if (value === INCOMPLETE) return undefined;
 		lex.ws();
+		// Weak models close a complete value twice (`{"a":{}}}`); stray closers carry no content.
+		while (lex.peek() === RBRACE || lex.peek() === RBRACKET) {
+			lex.pos++;
+			lex.ws();
+		}
 		if (!this.#partial && !lex.atEnd) {
 			throw new SyntaxError(`Unexpected trailing characters at position ${lex.pos}`);
 		}

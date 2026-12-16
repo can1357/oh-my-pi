@@ -41,6 +41,21 @@ describe("callback port-env override", () => {
 		});
 	});
 
+	it("keeps a rule without port-env on its tunnelled port instead of the registered fallback", async () => {
+		process.env[BROKER_CALLBACK_PORT_ENV] = "1455";
+		const fixed: CompiledCallback = {
+			...callback,
+			port: 1455,
+			portEnv: undefined,
+			portFallback: false,
+			fallbackPort: 1457,
+		};
+		const options = await resolveCallbackOptions(fixed, "openai-codex");
+		expect(options.preferredPort).toBe(1455);
+		expect(options.allowPortFallback).toBe(false);
+		expect(options.fallbackPort).toBeUndefined();
+	});
+
 	it("rejects invalid ports", async () => {
 		process.env[ENV] = "70000";
 		await expect(resolveCallbackOptions(callback, "anthropic")).rejects.toThrow(ENV);

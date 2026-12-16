@@ -28,7 +28,7 @@ use std::fmt::Write as _;
 
 use bstr::{BString, ByteSlice};
 
-use super::{Child, Out, Turn};
+use super::{Child, Out, Placement, Turn};
 use crate::bash::{CallOutcome, ProcUsage, RunId, ShellApi, ToolCall};
 
 const USAGE: &str = "usage: time [-l | -v] [-p] utility [argument ...]\n";
@@ -315,7 +315,7 @@ impl Time {
 			Phase::Start(opts) => {
 				self
 					.child
-					.start(api, turn, &self.call, opts.command.clone(), false, "");
+					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
 				Phase::Running { opts, start: turn.now }
 			},
 			Phase::Running { opts, start } => match self.child.status {

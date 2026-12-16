@@ -144,7 +144,7 @@ describe("MCPManager.updateServerConfig", () => {
 	});
 
 	test("returns the in-flight reconnection so a fresh attempt can supersede it", async () => {
-		using cwd = TempDir.createSync("@omp-manager-update-");
+		using cwd = TempDir.createSync("omp-manager-update-");
 		// The connect hangs until released, then fails; the attempt aborts on the
 		// identity check once the definition is replaced.
 		const connectUrls: Array<string | undefined> = [];

@@ -25,6 +25,11 @@ class "gemini" {
 		revision ">=0" {
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
+		// Gemini 3.5 Flash-Lite cannot read 8px snapcompact frames at 2048px,
+		// 1568px, or `ultra_high` media resolution; give it kept archive text.
+		revision ">=3.5 <3.6" {
+			snapcompact-text-archive #true
+		}
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
@@ -110,6 +115,16 @@ class "gemini" {
 	revision ">=4 <5" {
 		fold-user-after-tool-result #true
 	}
+	// On Google AI Ultra (Interactions API), Gemini 4 Carbon edits from imaged
+	// `read` results within 2 misses over 80 attempts (1 per 40; 77/80 vs 79/80
+	// text at 2048px, 82.6% fewer input tokens); Neon missed the strict bar
+	on "google-ai-ultra" {
+		on-api "google-interactions" {
+			models "gemini-4-carbon" {
+				snapcompact-image-reads "catalog-endpoint"
+			}
+		}
+	}
 	// Gemini 4 models decode past one 65,536-token streaming segment only when
 	// the request's `maxOutputTokens` is larger (up to 1,048,576 minus input);
 	// the provider then follows Google's continuation tokens. The reported caps
@@ -137,7 +152,14 @@ class "gemini" {
 	// https://aistudio.google.com/docs/pricing
 	// https://cloud.google.com/vertex-ai/generative-ai/pricing
 	// https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-carbon-now-available/
-	on "google" "google-vertex" {
+	// From 2027-01-12 the Gemini API bills Gemini 4 cache writes at 1.25x the
+	// service tier's base input rate (the $4 tier here writes at $5), with the
+	// 95% cache-read discount unchanged; Vertex's price page lists no
+	// cache-write rate for Argon or Carbon, so the paid-write card is
+	// Gemini-API-only below.
+	// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+	// https://cloud.google.com/model-garden/pricing
+	on "google-vertex" {
 		models "gemini-4-argon" "gemini-4-carbon" {
 			cost-patch {
 				input 2
@@ -156,16 +178,67 @@ class "gemini" {
 			}
 		}
 	}
+	on "google" {
+		models "gemini-4-argon" "gemini-4-carbon" {
+			cost-patch {
+				input 2
+				output 10
+				cache-read 0.1
+				cache-write 0
+				effective-rates {
+					list-price {
+						effective-from "2026-12-01T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 0
+					}
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 5
+					}
+				}
+			}
+		}
+	}
 
 	// Gemini 4 Neon: $3/$15, cache read $0.15 on the paid Gemini API tier.
+	// Both price pages list its cache write at $3.75 (1.25x input) effective
+	// 2027-01-12, on the Gemini API and the Vertex global endpoint alike.
 	// https://aistudio.google.com/docs/pricing
-	on "google" {
+	// https://cloud.google.com/model-garden/pricing
+	on "google" "google-vertex" {
 		models "gemini-4-neon" {
 			cost-patch {
 				input 3
 				output 15
 				cache-read 0.15
 				cache-write 0
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 3.75
+					}
+				}
+			}
+		}
+	}
+
+	// Gemini 4 Hydrogen: both price pages list its cache write at $1.875
+	// (1.25x the $1.50 Standard input rate) effective 2027-01-12. Its base
+	// price tracks upstream, so only the dated write leg is pinned.
+	on "google" "google-vertex" {
+		models "gemini-4-hydrogen" {
+			cost-patch {
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 1.875
+					}
+				}
 			}
 		}
 	}
@@ -195,6 +268,28 @@ class "gemini" {
 	on-api "google-vertex" {
 		revision ">=3" {
 			requires-skip-thought-signature-on-first-function-call #true
+			// Vertex holds a functionCall until the model finishes generating it, so a
+			// large call leaves the stream silent for minutes; streamed `partialArgs`
+			// keep it flowing. The Gemini API rejects the field. This marks the field
+			// as accepted; requests carry it only when the caller opts in, since
+			// streamed calls with long arguments often fail as malformed.
+			// https://docs.cloud.google.com/gemini/platform/models/tools/function-calling#streaming-fc
+			stream-function-call-arguments #true
+		}
+		// Same page: "not supported in Gemini 3.1 Flash-Lite".
+		family "lite" {
+			revision ">=3.1 <3.2" {
+				stream-function-call-arguments #false
+			}
+		}
+	}
+	// The Interactions API buffers each function call the same way; on v1beta,
+	// Gemini 3+ streams it as `arguments_delta` chunks when asked (not on v1),
+	// again only on the caller's opt-in.
+	// https://ai.google.dev/gemini-api/docs/function-calling#stream-function-call-arguments
+	on-api "google-interactions" {
+		revision ">=3" {
+			stream-function-call-arguments #true
 		}
 	}
 
@@ -207,7 +302,7 @@ class "gemini" {
 		revision ">=2" {
 			web-search "gemini"
 			web-search-model "gemini-2.5-flash"
-			image-model "gemini-3-pro-image"
+			image-model "gemini-nano-banana-3"
 		}
 	}
 }
@@ -222,4 +317,39 @@ class "gemini" {
 			tokens 1120
 		}
 	}
+}
+
+// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Gemini 3+
+// bills a fixed budget per image regardless of pixels: 2048px packs more chars
+// per frame at the same bill. Gemini 4 Neon reads it at the text ceiling on
+// tool output (snapcompact research/bench_tool.py: F1 .998; 1568px 1.000 on
+// 1.5x the frames; `8on16-bw` .549, denser grids exhaust reasoning) and
+// recalls 800k chars of prose better than at 1568px (mono_prod.py: .925 vs .898).
+// Keep foveated middle pages out of `8on16-bw` above 1568px: at 2048px,
+// `8on16-bw` packs 256x128 cells into the same fixed token budget, dropping
+// Neon/Hydrogen/Carbon recall sharply and driving Carbon into 65k-token
+// thinking timeouts, while 1568px (`196x98`) stays legible.
+class "gemini" {
+	snapcompact-variant "8on22-bw"
+	snapcompact-dense-max-frame-size 1568
+	snapcompact-frame-size 2048
+
+	// Gemini 4 Hydrogen hits a 2048px legibility cliff on archive recall
+	// (Google AI Ultra and Devin) and Ultra tool/edit benchmarks; 1568px
+	// restores recall while keeping 8on16-bw foveation legible (`196x98`), and an
+	// explicit 2048px override still honors `snapcompact-dense-max-frame-size 1568`.
+	// The `hydrogen` family covers every logical id (bare, gateway-prefixed,
+	// effort, `-1m`, `:batch`) and the rolling `~google/gemini-hydrogen-latest`
+	// alias, which carries no revision.
+	family "hydrogen" {
+		snapcompact-frame-size 1568
+	}
+}
+
+// A call whose arguments never parsed (Interactions `malformed_tool_call`)
+// replays as `{__parseError, __rawJson}`, showing Gemini its own corrupt call as
+// a real one (observed: the next turn re-emitted the same broken call). Replay
+// leaves the call and its "not executed" result out.
+class "gemini" {
+	drop-unparsed-tool-calls #true
 }

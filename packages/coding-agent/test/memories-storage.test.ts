@@ -40,7 +40,7 @@ describe("memories/storage", () => {
 	let dbPath: string;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@test-memories-storage-");
+		tempDir = TempDir.createSync("test-memories-storage-");
 		dbPath = tempDir.join("state.db");
 	});
 
@@ -156,10 +156,12 @@ describe("memories/storage", () => {
 				getSessionDir: () => sessionDir,
 				getSessionId: () => "current-thread",
 				getCwd: () => PROJECT_CWD,
+				getBranch: () => [],
+				appendCustomEntry: () => "",
 			},
 			settings,
 			model,
-			refreshBaseSystemPrompt: async () => settled.resolve(),
+			proposeHeadRefresh: async () => settled.resolve(),
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {
 			find: () => model,
