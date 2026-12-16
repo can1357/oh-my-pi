@@ -249,6 +249,127 @@ describe("openai-completions encrypted reasoning traces", () => {
 		expect(assistant).toMatchObject({ thinking_blocks: [{ type: "redacted_thinking", data: trace }] });
 	});
 
+	it("seals a held trace before a LiteLLM thinking_blocks chunk", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ thinking_blocks: [{ type: "thinking", thinking: "litellm thought", signature: "sig123" }] },
+			{ content: "done" },
+		]);
+		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
+		expect(result.content[1]).toMatchObject({
+			type: "thinking",
+			thinking: "litellm thought",
+			thinkingSignature: "sig123",
+		});
+		expect(result.content.some(block => block.type === "thinking" && block.thinking.includes("rt1"))).toBe(false);
+	});
+
+	it("captures a cumulative trace that switches reasoning fields mid-trace once", async () => {
+		const { result } = await scriptedChat(cumulativeModel, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.0.QUJD" },
+			{ reasoning: "rt1.0.QUJDREVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("captures a cumulative mirrored trace once", async () => {
+		const { result } = await scriptedChat(cumulativeModel, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.0.QUJD", reasoning: "rt1.0.QUJD" },
+			{ reasoning_content: "rt1.0.QUJDREVGRw==", reasoning: "rt1.0.QUJDREVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("seals a held trace before same-chunk reasoning_details text", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{
+				reasoning: trace,
+				reasoning_details: [{ type: "reasoning.text", text: "detail thought", index: 0, format: "openai" }],
+			},
+			{ content: "done" },
+		]);
+		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
+		expect(result.content.some(block => block.type === "thinking" && block.thinking === "detail thought")).toBe(true);
+		expect(result.content.some(block => block.type === "thinking" && block.thinking.includes("rt1"))).toBe(false);
+	});
+
+	it("seals a second trace in the same turn after intervening text", async () => {
+		const second = "rt1.1.WFlaWQ==";
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ content: "mid" },
+			{ reasoning: second },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "mid" },
+			{ type: "redactedThinking", data: second },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("flushes a held trace into the partial output when the stream errors mid-trace", async () => {
+		// In-band error chunk: processed strictly after the trace chunk, so the
+		// hold is pending when the catch's finishOpenBlocksOnError flush runs
+		// (the same flush an abort takes).
+		const chunk = {
+			id: "chatcmpl-test",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: model.id,
+			choices: [{ index: 0, delta: { reasoning: trace } }],
+		};
+		const body = `data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ error: { message: "boom", type: "server_error" } })}\n\n`;
+		const result = await streamOpenAICompletions(
+			model,
+			{ messages: [userMessage("hi")] },
+			{
+				apiKey: "test-key",
+				reasoning: "low",
+				fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			},
+		).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toContainEqual({ type: "redactedThinking", data: trace });
+		expect(result.content.some(block => block.type === "thinking")).toBe(false);
+	});
+
+	it("drops the trace when plain replay lands on a non-configured reasoning field", () => {
+		const mixed = testModel({
+			id: "subq-savant-mixed-sig",
+			api: "openai-completions",
+			provider: "subq",
+			baseUrl: "https://api.subq.ai/v1",
+			reasoning: true,
+			compat: {
+				encryptedReasoningTrace: true,
+				reasoningContentField: "reasoning",
+				replayReasoningContent: true,
+			},
+		});
+		const assistant = replay(
+			[
+				{ type: "redactedThinking", data: trace },
+				{ type: "thinking", thinking: "plain thoughts", thinkingSignature: "reasoning_content" },
+				{ type: "text", text: "ready" },
+			],
+			mixed,
+		);
+		expect(assistant?.reasoning_content).toBe("plain thoughts");
+		expect(assistant?.reasoning).toBeUndefined();
+		expect(JSON.stringify(assistant)).not.toContain(trace);
+	});
+
 	it("reports a truncated trace-only stream as incomplete instead of completing", async () => {
 		const chunk = {
 			id: "chatcmpl-test",

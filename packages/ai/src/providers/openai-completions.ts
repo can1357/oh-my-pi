@@ -1413,6 +1413,7 @@ const streamOpenAICompletionsOnce = (
 				if (type === "redacted_thinking") {
 					const data = Reflect.get(entry, "data");
 					if (typeof data !== "string" || data.length === 0) return;
+					flushHeldEncryptedReasoning();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
 					liteLLMThinkingBlock = undefined;
@@ -1425,6 +1426,7 @@ const streamOpenAICompletionsOnce = (
 				const thinking = typeof rawThinking === "string" ? rawThinking : "";
 				const signature = typeof rawSignature === "string" ? rawSignature : "";
 				if (!thinking && !signature) return;
+				flushHeldEncryptedReasoning();
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				let block = currentBlock === liteLLMThinkingBlock ? liteLLMThinkingBlock : undefined;
 				if (!block || (thinking && block.thinkingSignature)) {
@@ -1536,6 +1538,7 @@ const streamOpenAICompletionsOnce = (
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
 			const emitHealedToolCall = (call: HealedToolCall): void => {
+				flushHeldEncryptedReasoning();
 				thinkingStream.boundary();
 				finishCurrentBlock(currentBlock);
 				const block: ToolCall & { partialArgs: string } = {
@@ -1563,6 +1566,7 @@ const streamOpenAICompletionsOnce = (
 				if (event.type === "text") {
 					appendProcessedText(event.text);
 				} else if (event.type === "thinking") {
+					flushHeldEncryptedReasoning();
 					thinkingStream.push("inline", event.thinking);
 				} else if (event.type === "thinkingEnd") {
 					thinkingStream.endInline();
@@ -1819,7 +1823,18 @@ const streamOpenAICompletionsOnce = (
 							let delta = raw;
 							if (explicitReasoningDeltasMayBeCumulative) {
 								const prior = lastCumulativeReasoning[field];
-								if (prior && raw.startsWith(prior)) delta = raw.slice(prior.length);
+								if (prior && raw.startsWith(prior)) {
+									delta = raw.slice(prior.length);
+								} else if (
+									encryptedReasoningTrace &&
+									heldEncryptedReasoning !== undefined &&
+									field !== heldEncryptedReasoningField &&
+									raw.startsWith(heldEncryptedReasoning)
+								) {
+									// Field switch mid-trace: this field's first snapshot
+									// repeats the held text, so only the extension is new.
+									delta = raw.slice(heldEncryptedReasoning.length);
+								}
 								lastCumulativeReasoning[field] = raw;
 							}
 							if (!delta) continue;
@@ -1849,6 +1864,7 @@ const streamOpenAICompletionsOnce = (
 							if (part?.type === "thinking" && Array.isArray(part.thinking)) {
 								for (const inner of part.thinking as Array<{ type?: unknown; text?: unknown } | null>) {
 									if (inner?.type === "text" && typeof inner.text === "string" && inner.text.length > 0) {
+										flushHeldEncryptedReasoning();
 										thinkingStream.push(MISTRAL_CONTENT_PARTS_SIGNATURE, inner.text);
 									}
 								}
@@ -1952,6 +1968,7 @@ const streamOpenAICompletionsOnce = (
 								});
 								if (unkeyedBatchedArrayEntry) unkeyedBatchBlocks[toolCallOffset] = block;
 							} else {
+								flushHeldEncryptedReasoning();
 								// Resuming a pending call after interleaved text/thinking:
 								// close the text/thinking block we drifted into.
 								if (currentBlock !== block && currentBlock && currentBlock.type !== "toolCall") {
@@ -3141,9 +3158,17 @@ export function convertMessages(
 			const encryptedReasoningTraces = msg.content.flatMap(block =>
 				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
 			);
+			// No `!toolCallIdRewritten` gate (unlike `reasoningOpaqueReplay`
+			// below): a trace is content the endpoint decrypts from the field
+			// itself, not state bound to provider-issued tool-call IDs, and
+			// cross-provider replays already strip redacted blocks upstream.
 			if (encryptedReasoningTracesEnabled && encryptedReasoningTraces.length > 0) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedReasoningTraces.join("");
+				// Drop the trace if plain replay landed on ANY reasoning field
+				// (signature field may differ from the configured field).
+				if (!assistantMsg.reasoning_content && !assistantMsg.reasoning && !assistantMsg.reasoning_text) {
+					assistantMsg[reasoningField] = encryptedReasoningTraces.join("");
+				}
 			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
