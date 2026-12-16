@@ -90,6 +90,7 @@ import {
 	scanConflictLines,
 	scanFileForConflicts,
 } from "./conflict-detect";
+import { repairCollapsedScheme } from "./details/fetch";
 import {
 	executeReadUrl,
 	fetchReadUrl,
@@ -958,11 +959,13 @@ export function expandFileUrlTarget(readPath: string): string {
 
 /**
  * Peel `?q=<question>` (ask a vision model about an image) from a plain path or a URL whose
- * scheme declares {@link SchemeSpec.imageQuestion}; every other URL owns its query string.
+ * scheme declares {@link SchemeSpec.imageQuestion}; every other URL owns its query string,
+ * a collapsed `https:/host` included, since `read` fetches that as a URL too.
  */
 export function splitImageQuestionTarget(readPath: string): { path: string; question?: string } {
-	if (readPath.includes("://")) {
-		const scheme = extractUriScheme(readPath);
+	const urlForm = repairCollapsedScheme(readPath);
+	if (urlForm.includes("://")) {
+		const scheme = extractUriScheme(urlForm);
 		if (!scheme || !InternalUrlRouter.instance().spec(scheme)?.imageQuestion) return { path: readPath };
 	}
 	if (parseSqlitePathCandidates(readPath).length > 0) return { path: readPath };
