@@ -7,6 +7,13 @@
 ### Changed
 
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- `omp` starts faster: the browser's accessibility audit now loads its `axe-core` engine on demand, so a launch no longer pays for it ([#16775](https://github.com/can1357/oh-my-pi/pull/16775) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
+### Added
+
+- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
+- The `/reload` completion shows whether context changes are held for the warm prompt cache.
 
 ### Fixed
 
@@ -330,9 +337,6 @@
 - An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
 - Hovering a background job under the working row shows its whole command
 - omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
-### Changed
-
-- `omp` starts faster: the browser's accessibility audit now loads its `axe-core` engine on demand, so a launch no longer pays for it ([#16775](https://github.com/can1357/oh-my-pi/pull/16775) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.6.1] - 2026-12-14
 
