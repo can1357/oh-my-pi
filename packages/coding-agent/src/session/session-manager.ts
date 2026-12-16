@@ -4265,7 +4265,7 @@ export class SessionManager {
 		if (current.ino === baseline.ino && current.dev === baseline.dev && current.size === this.#expectedDiskSize) {
 			if (current.mtimeNs === baseline.mtimeNs && !this.#claimRebound()) return;
 			const snapshot = this.#storage.readTextSync?.(file);
-			if (snapshot !== undefined && this.#foreignEntriesIn(snapshot)?.length === 0) {
+			if (snapshot !== undefined && readColdTransiently(() => this.#foreignEntriesIn(snapshot))?.length === 0) {
 				baseline.mtimeNs = current.mtimeNs;
 				this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 				return;
