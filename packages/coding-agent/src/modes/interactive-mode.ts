@@ -2053,6 +2053,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				const entry = this.#presenter.transcriptEntry(block);
 				return entry?.kind === "tool" ? entry.tool.call : undefined;
 			},
+			message: block => {
+				const entry = this.#presenter.transcriptEntry(block);
+				return entry?.kind === "message" ? entry.message : undefined;
+			},
 			receipts: () => this.drawsFleetReceipts(),
 			record: row => this.#recordFleetRow(row),
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
@@ -7551,7 +7555,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(sessionContext: SessionContext, options?: RenderSessionContextOptions): void {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
-		this.#forgetMainReceipts();
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
 
@@ -7562,17 +7565,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void> {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
-		this.#forgetMainReceipts();
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
-	}
-
-	/**
-	 * Receipts live in main's transcript alone: a replay of main notes again each one it draws, so a
-	 * delivery hides its rows only for those. Viewing another agent keeps them, since returning to
-	 * main may uncover its parked transcript rather than replay it.
-	 */
-	#forgetMainReceipts(): void {
-		if (this.viewSession === this.session) this.#fleet.forgetReceipts();
 	}
 
 	/** Park main before viewing an agent; reconcile optimistic prompts from durable history on return. */

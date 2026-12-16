@@ -5,6 +5,8 @@ import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus
 import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
 import { ResultCard, type ResultCardProps as Props } from "../src/ui/transcript/messages/result-card";
+import { structuredSummary } from "../src/task/report-summary";
+import { TRUNCATE_LENGTHS } from "../src/utils/render-utils";
 
 interface NativeCard {
 	readonly k: string;
@@ -109,5 +111,25 @@ describe("result card", () => {
 		const collapsed = rows({ ...base, status: "done", report });
 		expect(collapsed).toContain("~/project/config.ts");
 		expect(collapsed).not.toContain(`${os.homedir()}/project`);
+	});
+
+	it("shows home paths in the expanded report as ~, structured or text", () => {
+		const home = os.homedir();
+		const structured = JSON.stringify({ verdict: "clean", file: `${home}/project/config.ts` });
+		const text = ["All gates passed.", "", `- edited ${home}/project/config.ts`].join("\n");
+		for (const report of [structured, text]) {
+			const expanded = rows({ ...base, status: "done", report, expanded: true });
+			expect(expanded).toContain("~/project/config.ts");
+			expect(expanded).not.toContain(`${home}/project`);
+		}
+	});
+
+	it("caps a structured summary and the scalars it quotes at the shared truncation lengths", () => {
+		const quoted = "q".repeat(TRUNCATE_LENGTHS.SHORT);
+		const dropped = "d".repeat(TRUNCATE_LENGTHS.SHORT + 4);
+		const summary = structuredSummary({ quoted, dropped, summary: `${"word ".repeat(80)}end.` });
+		expect(summary).toContain(`quoted: ${quoted}`);
+		expect(summary).not.toContain("dropped");
+		expect(summary.length).toBe(TRUNCATE_LENGTHS.SUMMARY);
 	});
 });

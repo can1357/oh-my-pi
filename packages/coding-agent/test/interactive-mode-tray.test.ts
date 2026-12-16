@@ -551,6 +551,45 @@ describe("InteractiveMode tray", () => {
 		expect(text).not.toContain("Background job completed");
 	});
 
+	it("draws a delivery's row again once a repaired main transcript no longer shows its receipt", async () => {
+		const mode = await open();
+		sub("TrayNext", { session: childSession(new ModelRegistry(authStorage)), status: "running" });
+		const manager = session.sessionManager;
+		const start = manager.appendCustomMessageEntry(
+			"fleet-sent",
+			"",
+			true,
+			{ ref: "TrayReview", text: "go" },
+			"user",
+			1,
+		);
+		const receipt = {
+			ref: "TrayReview",
+			kind: "agent",
+			name: "TrayReview",
+			status: "done",
+			summary: "All gates passed.",
+			report: "All gates passed.",
+			run: "TrayReview@5000",
+		};
+		manager.appendCustomMessageEntry("fleet-receipt", "TrayReview done", true, receipt, "agent", 2, true);
+		const delivery = {
+			jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 }],
+		};
+		manager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 3);
+		await mode.renderInitialMessages();
+		expect(transcriptText(mode.shell)).not.toContain("Background job completed");
+
+		// While another agent is viewed, main's history is rewritten without the receipt; the delivery stays.
+		await mode.focusAgentSession("TrayNext");
+		manager.branch(start);
+		manager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 3);
+		await mode.unfocusSession();
+		const text = transcriptText(mode.shell);
+		expect(text).not.toContain("All gates passed.");
+		expect(text).toContain("Background job completed [task] TrayReview");
+	});
+
 	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {
 		const mode = await open();
 		const { promise, resolve } = Promise.withResolvers<string>();

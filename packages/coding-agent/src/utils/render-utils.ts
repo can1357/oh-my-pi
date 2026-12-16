@@ -118,6 +118,8 @@ export const TRUNCATE_LENGTHS = {
 	LINE: 110,
 	/** Very short (task previews, badges) */
 	SHORT: 40,
+	/** A result card's summary line */
+	SUMMARY: 200,
 	/** Idle recap status line (~40-word LLM reply) */
 	RECAP: 280,
 } as const;

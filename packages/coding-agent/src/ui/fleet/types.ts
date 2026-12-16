@@ -51,10 +51,8 @@ export interface FleetView {
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */
 	job(id: string): JobRun | undefined;
-	/** Whether job run `run` ({@link jobRunKey}) left a receipt in this transcript (its result card). */
+	/** Whether job run `run` ({@link jobRunKey}) left a receipt in the shown transcript (its result card; reactive). */
 	receipted(run: string): boolean;
-	/** The transcript holds the receipt of job run `run`: met as it is drawn or replayed. */
-	noteReceipt(run: string): void;
 }
 
 /** A background job's run, as its receipt and its `async-result` delivery name it: its id and when it settled. */

@@ -154,6 +154,7 @@ function fleet(overrides: Partial<FleetThreadsHost<ToolCall>> & { sessions?: Map
 		jobs: () => undefined,
 		transcript: () => [],
 		toolCall: call => call,
+		message: () => undefined,
 		receipts: () => true,
 		record: row => rows.push(row),
 		openableMentions: refs => new Set(refs),
@@ -550,6 +551,25 @@ function customMessage(customType: string, details: unknown): AgentMessage {
 	return { role: "custom", customType, content: "", display: true, details, timestamp: 1 } as AgentMessage;
 }
 
+/** Fleet threads over a transcript of messages, each block the message it shows. */
+function messageFleet(transcript: () => readonly AgentMessage[]): FleetThreads<AgentMessage> {
+	return new FleetThreads<AgentMessage>({
+		items: signal([]),
+		fleetJobs: signal([]),
+		observers: { getSession: () => undefined, onChange: () => () => {} },
+		jobs: () => undefined,
+		transcript,
+		toolCall: () => undefined,
+		message: block => block,
+		receipts: () => true,
+		record: () => {},
+		openableMentions: refs => new Set(refs),
+		act: () => {},
+		isTangent: () => false,
+		now: () => 10_000,
+	});
+}
+
 describe("receipts", () => {
 	it("record one receipt when a main-owned background agent settles, none for plain jobs or others", () => {
 		const jobs = jobManager([
@@ -885,8 +905,6 @@ describe("receipts", () => {
 	});
 
 	it("draw a replayed subagent's result once: its receipt card, not the delivery's rows under it", () => {
-		const { threads } = fleet();
-		const env = faceEnv(threads);
 		const receipt: Receipt = {
 			ref: "UxCharts",
 			kind: "agent",
@@ -903,10 +921,12 @@ describe("receipts", () => {
 			{ jobId: "bg_7", type: "bash", status: "completed", durationMs: 1000, endTime: 5_000 },
 		];
 		// Replay order: the receipt was recorded when its agent settled, the delivery after.
-		const faces = [customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt), customMessage("async-result", { jobs })].map(
-			message => messageFace(message, env)!,
-		);
+		const messages = [customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt), customMessage("async-result", { jobs })];
+		const threads = messageFleet(() => messages);
+		const env = faceEnv(threads);
+		const faces = messages.map(message => messageFace(message, env)!);
 		const text = Bun.stripANSI(printRows(() => faces.map(face => face.face()), 140).join("\n"));
+		threads.dispose();
 		expect(text.match(/UxCharts/g)).toHaveLength(1);
 		expect(text).toContain("UxCharts done · anthropic/claude-opus-5-5");
 		// An agent without a receipt, and a command job, keep their delivery rows.
@@ -914,9 +934,7 @@ describe("receipts", () => {
 		expect(text).toContain("bg_7");
 	});
 
-	it("hide a delivery's row only for the run whose receipt the transcript draws", () => {
-		const { threads } = fleet();
-		const env = faceEnv(threads);
+	it("hide a delivery's row only while the shown transcript holds that run's receipt", () => {
 		const receipt: Receipt = {
 			ref: "Verdict",
 			kind: "agent",
@@ -926,19 +944,23 @@ describe("receipts", () => {
 			report: "Clean.",
 			run: "Verdict@5000",
 		};
+		const shown = signal<readonly AgentMessage[]>([customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt)]);
+		const threads = messageFleet(shown);
+		const env = faceEnv(threads);
 		const delivery = (endTime: number) =>
 			customMessage("async-result", {
 				jobs: [{ jobId: "Verdict", type: "task", status: "completed", durationMs: 1000, endTime }],
 			});
 		const draw = (message: AgentMessage) =>
 			Bun.stripANSI(printRows(() => messageFace(message, env)!.face(), 140).join("\n"));
-		draw(customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt));
 		expect(draw(delivery(5_000))).not.toContain("Verdict");
 		// A later run of the same agent left no receipt (the tray was not drawn): its row stays.
 		expect(draw(delivery(9_000))).toContain("Background job completed [task] Verdict");
-		// A replay forgets the receipts it does not draw again (another session's transcript).
-		threads.forgetReceipts();
-		expect(draw(delivery(5_000))).toContain("Background job completed [task] Verdict");
+		// A transcript without the receipt (a repaired history, another agent's chat) shows the row again.
+		const later = delivery(5_000);
+		shown.set([later]);
+		expect(draw(later)).toContain("Background job completed [task] Verdict");
+		threads.dispose();
 	});
 });
 

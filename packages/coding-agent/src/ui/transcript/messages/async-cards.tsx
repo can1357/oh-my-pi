@@ -21,7 +21,7 @@
  * `omp.activity` (`panel.ts`), the `omp.custom` frame (`frame.ts`) and the
  * `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`).
  */
-import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -203,8 +203,8 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
  * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
  * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
  * draws nothing; a delivery with nothing else is hidden. The terminal skips the outcome row of a
- * job run whose receipt is in the transcript as well (that receipt is its one result card), but
- * keeps the run's notes.
+ * job run whose receipt the shown transcript holds as well (that receipt is its one result card),
+ * but keeps the run's notes; the rows follow as that receipt comes and goes.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
@@ -216,13 +216,13 @@ function AsyncResultBlock(props: {
 	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
-	const rows = asyncResultRows(details, indent, props.receipted);
+	const rows = computed(() => asyncResultRows(details, indent, props.receipted));
 	return (
 		<ToolActivity
-			visible={() => read(props.visible) && !(nativeRendering() ? empty : rows.length === 0)}
+			visible={() => read(props.visible) && !(nativeRendering() ? empty : rows().length === 0)}
 			chatPart="note"
 		>
-			<col role="omp.status-block" term={{ rows }}>
+			<col role="omp.status-block" term={() => ({ rows: rows() })}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
 					...jobNotes(job, indent).map(row => <NoteRow row={row} />),

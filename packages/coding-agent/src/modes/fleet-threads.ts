@@ -12,8 +12,10 @@
  *   addressee's state.
  * - **Receipts.** A background job of the main agent (a background subagent's, or a command's)
  *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
- *   as a display-only message (never in the model's context).
+ *   as a display-only message (never in the model's context). The job runs whose receipt the
+ *   shown transcript holds are read off its blocks, as its cards are ({@link FleetThreads.receipted}).
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	type Accessor,
 	batch,
@@ -85,6 +87,8 @@ export interface FleetThreadsHost<Block> {
 	readonly transcript: Accessor<readonly Block[]>;
 	/** The tool card registered on a block, if it has one. */
 	toolCall(block: Block): ToolCall | undefined;
+	/** The message a block shows, if it shows one: a receipt's names the job run it settled. */
+	message(block: Block): AgentMessage | undefined;
 	/** Receipts are drawn: a native host draws the tray. */
 	receipts(): boolean;
 	/** Draw `row` at the end of the main transcript now and record it in the session. */
@@ -113,6 +117,13 @@ function sameKnown(a: ReadonlyMap<string, Known>, b: ReadonlyMap<string, Known>)
 /** How a settled job ended, as a receipt says it. */
 function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
+}
+
+/** The job run ({@link jobRunKey}) an agent's receipt names, when `message` is one. */
+function receiptRun(message: AgentMessage | undefined): string | undefined {
+	if (message?.role !== "custom" || message.customType !== FLEET_RECEIPT_MESSAGE_TYPE) return undefined;
+	const details = message.details as Receipt | undefined;
+	return details?.kind === "agent" ? details.run : undefined;
 }
 
 /** Where a task result cut to its preview keeps the whole output (`<preview full-output="agent://…">`). */
@@ -294,8 +305,10 @@ export class FleetThreads<Block> implements FleetView {
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
-	/** Job runs ({@link jobRunKey}) whose receipt this transcript draws: noted as each is drawn, cleared before a replay. */
+	/** Job runs ({@link jobRunKey}) whose receipt the shown transcript holds: indexed with its cards. */
 	readonly #receipted = new Set<string>();
+	/** Bumped whenever {@link #receipted} changes: {@link FleetThreads.receipted} reads it. */
+	readonly #receiptsTick = signal(0);
 	readonly #edits = new Map<string, EditTally>();
 	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
 	readonly #tallied = new WeakSet<object>();
@@ -380,16 +393,8 @@ export class FleetThreads<Block> implements FleetView {
 	}
 
 	receipted(run: string): boolean {
+		this.#receiptsTick();
 		return this.#receipted.has(run);
-	}
-
-	noteReceipt(run: string): void {
-		this.#receipted.add(run);
-	}
-
-	/** Forget every receipt noted: the transcript is about to be replayed, which notes the ones it draws again. */
-	forgetReceipts(): void {
-		this.#receipted.clear();
 	}
 
 	job(id: string): JobRun | undefined {
@@ -538,12 +543,21 @@ export class FleetThreads<Block> implements FleetView {
 			this.#cardRoutes.update(n => n + 1);
 			start = 0;
 		}
+		let receipts = start === 0 && this.#receipted.size > 0;
+		if (start === 0) this.#receipted.clear();
 		runWithOwner(this.#cardScope, () => {
 			for (let i = start; i < blocks.length; i++) {
-				const call = this.#host.toolCall(blocks[i]!);
+				const block = blocks[i]!;
+				const call = this.#host.toolCall(block);
 				if (call) this.#indexCard(call, i);
+				const run = receiptRun(this.#host.message(block));
+				if (run !== undefined && !this.#receipted.has(run)) {
+					this.#receipted.add(run);
+					receipts = true;
+				}
 			}
 		});
+		if (receipts) this.#receiptsTick.update(n => n + 1);
 	}
 
 	#indexCard(call: ToolCall, index: number): void {
