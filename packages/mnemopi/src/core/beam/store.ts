@@ -556,11 +556,17 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
 				}
-				using staleStmt = beam.db.prepare<EmbeddingModelRow, [string]>(
-					"SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?",
-				);
-				const staleModels = staleStmt.all(active);
-				using liveStmt = beam.db.prepare<LiveMemoryRow, []>(`
+				// Finalize both statements before the first embed() await below: their `using`
+				// scope would otherwise span the rebuild, holding prepared statements on a
+				// database a concurrent close can shut underneath them.
+				let staleModels: EmbeddingModelRow[];
+				let live: EmbedItem[];
+				{
+					using staleStmt = beam.db.prepare<EmbeddingModelRow, [string]>(
+						"SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?",
+					);
+					staleModels = staleStmt.all(active);
+					using liveStmt = beam.db.prepare<LiveMemoryRow, []>(`
 							SELECT 'working_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId,
 								COALESCE(embed_text, content) AS content
 							FROM working_memory WHERE superseded_by IS NULL
@@ -568,7 +574,8 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 							SELECT 'episodic_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId, content
 							FROM episodic_memory WHERE superseded_by IS NULL
 						`);
-				const live = embeddableRows(liveStmt.all());
+					live = embeddableRows(liveStmt.all());
+				}
 
 				// Embed the whole corpus before touching anything stored. embed() handles the provider's
 				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
