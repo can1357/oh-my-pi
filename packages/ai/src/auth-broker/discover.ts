@@ -30,6 +30,7 @@ import {
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
+import { parseMaxUsedPct } from "../auth/usage-caps";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
 import { HybridAuthCredentialStore } from "./hybrid-store";
@@ -158,25 +159,6 @@ export function readPersistedAuthSettings(record: Readonly<Record<string, unknow
 		usageReservePct: readDottedValue(record, "retry.usageReservePct"),
 		encrypt: typeof encrypt === "boolean" ? encrypt : undefined,
 	};
-}
-
-/** Hard per-window usage caps (`maxUsedPct`): an object of non-empty window ids to percentages in (0, 100]. */
-function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<string, number>> | undefined {
-	if (value === undefined) return undefined;
-	if (value === null || typeof value !== "object" || Array.isArray(value)) {
-		throw new AIError.ConfigurationError(`${path} must be an object mapping usage windows to percentages`);
-	}
-	const caps: Record<string, number> = {};
-	for (const [window, pct] of Object.entries(value)) {
-		if (window.length === 0) {
-			throw new AIError.ConfigurationError(`${path} keys must be non-empty usage window ids`);
-		}
-		if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
-			throw new AIError.ConfigurationError(`${path}.${window} must be a number above 0 and at most 100`);
-		}
-		caps[window] = pct;
-	}
-	return caps;
 }
 
 function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {

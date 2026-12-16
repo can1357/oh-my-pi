@@ -9,6 +9,7 @@ import type {
 	OAuthCredential,
 } from "./types";
 import { DEFAULT_USAGE_RESERVE_PCT } from "./types";
+import { parseMaxUsedPct } from "./usage-caps";
 
 /** Whether every identity field set on `selector` matches `identity`. */
 export function matchesAuthAccountSelector(selector: AuthAccountSelector, identity: OAuthAccountIdentity): boolean {
@@ -108,24 +109,7 @@ export class AccountPolicies {
 					);
 				}
 			}
-			if (policy.maxUsedPct !== undefined) {
-				const caps: unknown = policy.maxUsedPct;
-				if (caps === null || typeof caps !== "object" || Array.isArray(caps)) {
-					throw new AIError.ConfigurationError(
-						`${path}.maxUsedPct must be an object mapping usage windows to percentages`,
-					);
-				}
-				for (const [window, pct] of Object.entries(caps)) {
-					if (window.length === 0) {
-						throw new AIError.ConfigurationError(`${path}.maxUsedPct keys must be non-empty usage window ids`);
-					}
-					if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
-						throw new AIError.ConfigurationError(
-							`${path}.maxUsedPct.${window} must be a finite number above 0 and at most 100`,
-						);
-					}
-				}
-			}
+			if (policy.maxUsedPct !== undefined) parseMaxUsedPct(policy.maxUsedPct, `${path}.maxUsedPct`);
 		}
 	}
 
