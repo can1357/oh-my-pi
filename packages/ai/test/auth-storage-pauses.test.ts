@@ -7,6 +7,7 @@ import {
 	SqliteAuthCredentialStore,
 	type UsageProvider,
 	type UsageReport,
+	nextUsageResetAtMs,
 } from "@oh-my-pi/pi-ai";
 import { ConfigurationError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -339,5 +340,243 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 		} finally {
 			auth.close();
 		}
+	});
+
+	it("honors belowRemainingPct threshold pauses on API key providers (single and multi-key)", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			await auth.credentials.set("synthetic", [{ type: "api_key", key: "syn-key-1" }]);
+			const row1 = auth.credentials.snapshot().credentials[0]!;
+			auth.pauses.set({
+				credentialId: row1.id,
+				startsAtMs: 0,
+				untilMs: null,
+				belowRemainingPct: 20,
+				reason: "protect synthetic quota",
+			});
+
+			const usedByKey: Record<string, number> = { "syn-key-1": 0.5, "syn-key-2": 0.1 };
+			auth.usage.setProvider("synthetic", {
+				id: "synthetic",
+				supports: () => true,
+				fetchUsage: async params => {
+					const key = params.credential.apiKey;
+					if (!key || usedByKey[key] === undefined) return null;
+					return {
+						provider: "synthetic",
+						fetchedAt: Date.now(),
+						limits: [
+							{
+								id: "synthetic:5h",
+								label: "5h",
+								scope: { provider: "synthetic", shared: true, windowId: "5h" },
+								window: { id: "5h", label: "5h", durationMs: 5 * 3_600_000, resetsAt: Date.now() + 3_600_000 },
+								amount: { unit: "percent", usedFraction: usedByKey[key]! },
+								status: usedByKey[key]! >= 1 ? "exhausted" : "ok",
+							},
+						],
+					};
+				},
+			});
+
+			// 50% remaining > 20% threshold: single key still serves.
+			await auth.usage.reports({ provider: "synthetic" });
+			expect(await auth.keys.get("synthetic", "sess-single-ok")).toBe("syn-key-1");
+
+			// 10% remaining <= 20% threshold: single key is paused -> returns undefined.
+			usedByKey["syn-key-1"] = 0.9;
+			await auth.usage.invalidate("synthetic");
+			await auth.usage.reports({ provider: "synthetic" });
+			expect(await auth.keys.get("synthetic", "sess-single-paused")).toBeUndefined();
+
+			// Multi-key pool: routes to the unpaused sibling key instead of falling back to the paused key.
+			await auth.credentials.set("synthetic", [
+				{ type: "api_key", key: "syn-key-1" },
+				{ type: "api_key", key: "syn-key-2" },
+			]);
+			const updatedRow1 = auth.credentials
+				.snapshot()
+				.credentials.find(e => e.credential.type === "api_key" && e.credential.key === "syn-key-1")!;
+			auth.pauses.set({
+				credentialId: updatedRow1.id,
+				startsAtMs: 0,
+				untilMs: null,
+				belowRemainingPct: 20,
+				reason: "protect synthetic quota",
+			});
+			await auth.usage.invalidate("synthetic");
+			await auth.usage.reports({ provider: "synthetic" });
+			expect(await auth.keys.get("synthetic", "sess-multi")).toBe("syn-key-2");
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("falls back to unpaused API keys when all OAuth accounts are paused, and throws only when no fallback exists", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			await auth.credentials.set("anthropic", [
+				oauth("account-a@example.com", "oauth-token-a", "acct-a"),
+				{ type: "api_key", key: "sk-ant-fallback-key" },
+			]);
+			const oauthRow = auth.credentials.snapshot().credentials.find(e => e.credential.type === "oauth")!;
+			auth.pauses.set({
+				credentialId: oauthRow.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused oauth",
+			});
+
+			// Unpaused stored API key still serves via KeyCascade fallback.
+			expect(await auth.keys.get("anthropic", "sess-fallback")).toBe("sk-ant-fallback-key");
+
+			// Pause the stored API key as well (and ensure no env key) -> surfaces the OAuth pause error.
+			const apiKeyRow = auth.credentials.snapshot().credentials.find(e => e.credential.type === "api_key")!;
+			auth.pauses.set({
+				credentialId: apiKeyRow.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused api key",
+			});
+			const prevEnv = process.env.ANTHROPIC_API_KEY;
+			delete process.env.ANTHROPIC_API_KEY;
+			try {
+				await expect(auth.keys.get("anthropic", "sess-none")).rejects.toThrow(/All anthropic accounts are paused/);
+			} finally {
+				if (prevEnv !== undefined) process.env.ANTHROPIC_API_KEY = prevEnv;
+			}
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("does not report all accounts paused when a non-paused sibling failed for another reason", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const pausedAccount = oauth("account-a@example.com", "token-a", "acct-a");
+			// Account B is unpaused, expired, and has an empty refresh token so preflight fails for non-pause reasons.
+			const deadAccount: OAuthCredential = {
+				type: "oauth",
+				access: "expired-token-b",
+				refresh: "",
+				expires: Date.now() - 60_000,
+				email: "account-b@example.com",
+				accountId: "acct-b",
+			};
+			await auth.credentials.set("anthropic", [pausedAccount, deadAccount]);
+			const rowA = auth.credentials
+				.snapshot()
+				.credentials.find(e => e.credential.type === "oauth" && e.credential.email === "account-a@example.com")!;
+			auth.pauses.set({
+				credentialId: rowA.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused A only",
+			});
+			const prevEnv = process.env.ANTHROPIC_API_KEY;
+			delete process.env.ANTHROPIC_API_KEY;
+			try {
+				let caught: unknown;
+				try {
+					const resolved = await auth.keys.get("anthropic", "sess-partial");
+					expect(resolved).toBeUndefined();
+				} catch (error) {
+					caught = error;
+				}
+				if (caught !== undefined) {
+					expect(String(caught)).not.toContain("All anthropic accounts are paused");
+				}
+			} finally {
+				if (prevEnv !== undefined) process.env.ANTHROPIC_API_KEY = prevEnv;
+			}
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("preserves target-only oauth.accessById for management operations on paused and allowExtraUsage=false accounts", async () => {
+		const policies: AuthAccountPolicy[] = [
+			{
+				provider: "anthropic",
+				account: { email: "account-a@example.com" },
+				allowExtraUsage: false,
+			},
+		];
+		const auth = await AuthStorage.create(":memory:", { accountPolicies: policies });
+		try {
+			await auth.credentials.set("anthropic", [oauth("account-a@example.com", "token-a", "account-a@example.com")]);
+			const rowA = auth.credentials.snapshot().credentials[0]!;
+			auth.usage.setProvider(
+				"anthropic",
+				mockUsageProvider({
+					"account-a@example.com": makeReport("account-a@example.com", 1, { status: "exhausted" }),
+				}),
+			);
+			await auth.usage.reports({ provider: "anthropic" });
+
+			// Normal routing rejects exhausted allowExtraUsage: false account.
+			const prevEnv = process.env.ANTHROPIC_API_KEY;
+			delete process.env.ANTHROPIC_API_KEY;
+			try {
+				await expect(auth.keys.get("anthropic", "sess-routed", { modelId: "claude-sonnet-4-5" })).rejects.toThrow(
+					/allowExtraUsage is false/,
+				);
+			} finally {
+				if (prevEnv !== undefined) process.env.ANTHROPIC_API_KEY = prevEnv;
+			}
+
+			// Target-only management access still succeeds so reset-credit listing/redemption can recover the account.
+			const byIdExhausted = await auth.oauth.accessById("anthropic", rowA.id);
+			expect(byIdExhausted?.ok).toBe(true);
+			if (byIdExhausted?.ok) expect(byIdExhausted.accessToken).toBe("token-a");
+
+			// Also succeeds while manually paused.
+			auth.pauses.set({
+				credentialId: rowA.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "manual pause",
+			});
+			const byIdPaused = await auth.oauth.accessById("anthropic", rowA.id);
+			expect(byIdPaused?.ok).toBe(true);
+			if (byIdPaused?.ok) expect(byIdPaused.accessToken).toBe("token-a");
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("nextUsageResetAtMs picks the earliest future window when unexhausted and the exhausted window when exhausted", () => {
+		const nowMs = Date.now();
+		const fiveHourReset = nowMs + 2 * 3_600_000;
+		const sevenDayReset = nowMs + 4 * 86_400_000;
+		const multiWindowOk = [
+			{
+				id: "anthropic:5h",
+				label: "5h",
+				scope: { provider: "anthropic", shared: true, windowId: "5h" },
+				window: { id: "5h", label: "5h", durationMs: 5 * 3_600_000, resetsAt: fiveHourReset },
+				amount: { unit: "percent" as const, usedFraction: 0.7 },
+				status: "ok" as const,
+			},
+			{
+				id: "anthropic:7d",
+				label: "7d",
+				scope: { provider: "anthropic", shared: true, windowId: "7d" },
+				window: { id: "7d", label: "7d", durationMs: 7 * 86_400_000, resetsAt: sevenDayReset },
+				amount: { unit: "percent" as const, usedFraction: 0.4 },
+				status: "ok" as const,
+			},
+		];
+		expect(nextUsageResetAtMs(multiWindowOk, nowMs)).toBe(fiveHourReset);
+
+		const multiWindowWeeklyExhausted = [
+			multiWindowOk[0]!,
+			{
+				...multiWindowOk[1]!,
+				amount: { unit: "percent" as const, usedFraction: 1 },
+				status: "exhausted" as const,
+			},
+		];
+		expect(nextUsageResetAtMs(multiWindowWeeklyExhausted, nowMs)).toBe(sevenDayReset);
 	});
 });

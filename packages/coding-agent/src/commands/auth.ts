@@ -12,7 +12,6 @@
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
-	AuthStorage,
 	CredentialRekeyError,
 	isSameOAuthAccount,
 	matchesReplacementCredential,
@@ -477,9 +476,7 @@ export default class Auth extends Command {
 				const target = resolveStoredAccountTarget(rows, account, provider);
 				const label = formatCredentialAccountLabel(target);
 				if (action === "resume") {
-					const authStorage = new AuthStorage(store);
-					await authStorage.credentials.reload();
-					const removed = authStorage.pauses.clear(target.id);
+					const removed = store.deleteCredentialPause(target.id);
 					process.stdout.write(
 						removed
 							? `Resumed ${provider} account ${label} (#${target.id}).\n`
@@ -533,15 +530,14 @@ export default class Auth extends Command {
 				const reason =
 					flags.reason?.trim() ||
 					(belowRemainingPct !== null ? `pause below ${belowRemainingPct}% remaining` : "paused by user");
-				const authStorage = new AuthStorage(store);
-				await authStorage.credentials.reload();
-				authStorage.pauses.set({
+				store.upsertCredentialPause({
 					credentialId: target.id,
 					startsAtMs,
 					untilMs,
 					belowRemainingPct,
 					reason,
 				});
+
 				const thresholdDesc = belowRemainingPct !== null ? ` when remaining <= ${belowRemainingPct}%` : "";
 				const startDesc =
 					startsAtMs > nowMs

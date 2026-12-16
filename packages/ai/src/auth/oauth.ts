@@ -240,8 +240,9 @@ export class OAuthAccounts implements OAuthApi {
 				providerKey,
 				undefined,
 				options,
-				{ checkUsage: false, allowBlocked: true, allowFallback: false },
+				{ checkUsage: false, allowBlocked: true, allowFallback: false, ignorePauses: true },
 			);
+
 			if (!resolved) {
 				return {
 					ok: false,

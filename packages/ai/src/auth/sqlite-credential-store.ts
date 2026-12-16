@@ -1346,7 +1346,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			CREATE INDEX IF NOT EXISTS idx_auth_credential_pauses_until ON auth_credential_pauses(until_ms) WHERE until_ms IS NOT NULL;
 		`);
-		this.#ensureColumn("auth_credential_pauses", "below_remaining_pct", "REAL DEFAULT NULL");
 	}
 
 	#createAuthChangeTrackingObjects(): void {
@@ -2541,11 +2540,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * EXISTS` skips established broker DBs, so the column arrives via ALTER and
 	 * legacy rows take its default (`client_usage.app` `''` reads as unlabeled).
 	 */
-	#ensureColumn(
-		table: "client_usage" | "clients" | "auth_credential_pauses",
-		column: string,
-		definition: string,
-	): void {
+	#ensureColumn(table: "client_usage" | "clients", column: string, definition: string): void {
 		const columns = this.#db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
 		if (!columns.some(existing => existing.name === column)) {
 			this.#db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);

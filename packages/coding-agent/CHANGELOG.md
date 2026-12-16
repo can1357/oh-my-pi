@@ -12,7 +12,7 @@
 
 ### Added
 
-- `omp auth pause <provider> <account>` and `omp auth resume <provider> <account>` pause and resume individual stored accounts with optional `--below <pct>`, `--in`, `--until` (`reset`, duration, or ISO timestamp), and `--reason` flags; `omp usage` displays paused and scheduled-pause badges alongside live quota ([#23105](https://github.com/can1357/oh-my-pi/issues/23105), [#22659](https://github.com/can1357/oh-my-pi/issues/22659)).
+- `omp auth pause <provider> <account>` and `omp auth resume <provider> <account>` pause and resume individual stored accounts with optional `--below <pct>`, `--in`, `--until` (`reset`, duration, or ISO timestamp), and `--reason` flags; `omp usage` displays paused and scheduled-pause badges alongside live quota ([#23106](https://github.com/can1357/oh-my-pi/pull/23106) by [@wtfsayo](https://github.com/wtfsayo)).
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 

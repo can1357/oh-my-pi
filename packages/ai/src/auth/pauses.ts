@@ -59,7 +59,7 @@ export function nextUsageResetAtMs(
 		}
 	}
 	if (futureResets.length === 0) return undefined;
-	return Math.max(...futureResets);
+	return Math.min(...futureResets);
 }
 
 /**

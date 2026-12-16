@@ -101,6 +101,8 @@ export type TryOAuthOptions = {
 	blockScopes?: readonly string[];
 	/** When false, a definitive failure of THIS credential returns undefined instead of falling back to the ranked/round-robin selector (target-only resolution). */
 	allowFallback?: boolean;
+	/** When true, bypass routing pauses and hard policies for target-only management access (e.g. quota-reset redemption). */
+	ignorePauses?: boolean;
 	/** Receives a non-definitive refresh failure that left this credential unusable; the caller filters for retryable ones. */
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** Receives a pause verdict when a candidate is excluded by an active pause or hard policy condition. */
@@ -318,23 +320,50 @@ export class CredentialSelector {
 		filter?: (credential: ApiKeyCredential) => boolean,
 	): Promise<ApiKeySelection | undefined> {
 		const nowMs = Date.now();
-		const credentials = this.#deps.pool
+		const entries = this.#deps.pool
 			.entries(provider)
 			.map((entry, index) => ({ credential: entry.credential, id: entry.id, index }))
 			.filter((entry): entry is { credential: ApiKeyCredential; id: number; index: number } => {
 				if (entry.credential.type !== "api_key") return false;
 				if (isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs)) return false;
 				return filter?.(entry.credential) ?? true;
-			})
-			.map(({ credential, index }) => ({ credential, index }));
+			});
 
-		if (credentials.length === 0) return undefined;
+		if (entries.length === 0) return undefined;
+
+		const strategy = this.#deps.strategies(provider);
+		const rankingContext: CredentialRankingContext = {
+			modelId: options?.modelId,
+		};
+		let eligibleEntries = entries;
+		if (entries.some(entry => hasActiveThresholdPause(this.#deps.pauses.get(entry.id), nowMs))) {
+			const checked = await Promise.all(
+				entries.map(async entry => {
+					const pause = this.#deps.pauses.get(entry.id);
+					if (!hasActiveThresholdPause(pause, nowMs)) return entry;
+					const usage = await this.#deps.usage.known(provider, entry.credential, options);
+					const verdict = evaluateAccountPause({
+						pause,
+						usage,
+						strategy,
+						rankingContext,
+						nowMs: Date.now(),
+					});
+					return verdict ? undefined : entry;
+				}),
+			);
+			eligibleEntries = checked.filter(
+				(entry): entry is { credential: ApiKeyCredential; id: number; index: number } => entry !== undefined,
+			);
+			if (eligibleEntries.length === 0) return undefined;
+		}
+
+		const credentials = eligibleEntries.map(({ credential, index }) => ({ credential, index }));
 		if (credentials.length === 1) return credentials[0];
 
 		const providerKey = providerTypeKey(provider, "api_key");
 		const order = this.#getCredentialOrder(providerKey, sessionId, credentials.length);
 		const fallback = credentials[order[0]];
-		const strategy = this.#deps.strategies(provider);
 		if (!strategy) {
 			for (const idx of order) {
 				const candidate = credentials[idx];
@@ -344,10 +373,6 @@ export class CredentialSelector {
 			}
 			return fallback;
 		}
-
-		const rankingContext: CredentialRankingContext = {
-			modelId: options?.modelId,
-		};
 		const blockScope = strategy.blockScope?.(rankingContext);
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const pinned = this.#pinnedApiKeySelection(provider, sessionId, credentials, providerKey, strategy, blockScopes);
@@ -613,6 +638,7 @@ export class CredentialSelector {
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
 		credentials: OAuthSelection[];
+		credentialIds: readonly number[];
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
@@ -650,7 +676,7 @@ export class CredentialSelector {
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			const policy = this.#deps.policies.forCredential(args.provider, selection.credential);
-			const credId = this.#deps.pool.entries(args.provider)[selection.index]?.id;
+			const credId = args.credentialIds[selection.index];
 			const pause = credId !== undefined ? this.#deps.pauses.get(credId) : undefined;
 			const pauseVerdict = evaluateAccountPause({
 				pause,
@@ -751,14 +777,15 @@ export class CredentialSelector {
 		// and token refresh, but are hard-excluded from routing (both strict and
 		// last-resort). When every allowed account is paused, fail closed with the
 		// pause reasons instead of falling through.
-		const pausedVerdicts = new Map<string, { credential: OAuthCredential; verdict: AccountPauseVerdict }>();
+		const pausedVerdicts = new Map<number, { credential: OAuthCredential; verdict: AccountPauseVerdict }>();
 		const recordPausedVerdict = (
 			credentialId: number | undefined,
 			credential: OAuthCredential,
 			verdict: AccountPauseVerdict,
 		): void => {
-			const key = credentialId !== undefined ? `id:${credentialId}` : (oauthAccountKey(credential) ?? "unknown");
-			if (!pausedVerdicts.has(key)) pausedVerdicts.set(key, { credential, verdict });
+			if (credentialId !== undefined && !pausedVerdicts.has(credentialId)) {
+				pausedVerdicts.set(credentialId, { credential, verdict });
+			}
 		};
 		const credentials: OAuthSelection[] = [];
 		for (const entry of allowed) {
@@ -919,6 +946,7 @@ export class CredentialSelector {
 					tier,
 					order: rankingOrder,
 					credentials,
+					credentialIds,
 					options,
 					strategy,
 					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
@@ -1253,7 +1281,7 @@ export class CredentialSelector {
 		if (transientRefreshFailure !== undefined) {
 			throw new AIError.OAuthRefreshUnavailableError(provider, transientRefreshFailure);
 		}
-		if (pausedVerdicts.size > 0) {
+		if (allowed.every(entry => pausedVerdicts.has(entry.id))) {
 			throw new AIError.MissingApiKeyError(provider, this.#describePausedPoolExhaustion(provider, pausedVerdicts));
 		}
 		return undefined;
@@ -1261,7 +1289,7 @@ export class CredentialSelector {
 
 	#describePausedPoolExhaustion(
 		provider: string,
-		verdicts: ReadonlyMap<string, { credential: OAuthCredential; verdict: AccountPauseVerdict }>,
+		verdicts: ReadonlyMap<number, { credential: OAuthCredential; verdict: AccountPauseVerdict }>,
 	): string {
 		const parts: string[] = [];
 		for (const { credential, verdict } of verdicts.values()) {
@@ -1356,6 +1384,7 @@ export class CredentialSelector {
 			blockScope,
 			blockScopes,
 			allowFallback = true,
+			ignorePauses = false,
 		} = usageOptions;
 		if (
 			!allowBlocked &&
@@ -1382,21 +1411,23 @@ export class CredentialSelector {
 			modelId: options?.modelId,
 			serviceTier: options?.serviceTier,
 		};
-		const activePause = credentialId !== undefined ? this.#deps.pauses.get(credentialId) : undefined;
-		const manualPauseVerdict = evaluateAccountPause({
-			pause: activePause,
-			usage: null,
-			rankingContext: effectiveRankingContext,
-			nowMs: Date.now(),
-		});
-		if (manualPauseVerdict) {
-			usageOptions.onPaused?.(credentialId, selection.credential, manualPauseVerdict);
-			return undefined;
+		const activePause = !ignorePauses && credentialId !== undefined ? this.#deps.pauses.get(credentialId) : undefined;
+		if (!ignorePauses) {
+			const manualPauseVerdict = evaluateAccountPause({
+				pause: activePause,
+				usage: null,
+				rankingContext: effectiveRankingContext,
+				nowMs: Date.now(),
+			});
+			if (manualPauseVerdict) {
+				usageOptions.onPaused?.(credentialId, selection.credential, manualPauseVerdict);
+				return undefined;
+			}
 		}
 
 		const accountPolicy = this.#deps.policies.forCredential(provider, selection.credential);
 		const needsHardPolicyUsage =
-			hasHardPausePolicy(accountPolicy) || hasActiveThresholdPause(activePause, Date.now());
+			!ignorePauses && (hasHardPausePolicy(accountPolicy) || hasActiveThresholdPause(activePause, Date.now()));
 		const planGate = providedPlanGate ?? this.#deps.strategies(provider)?.planGate?.({ modelId: options?.modelId });
 		const hasPlanRequirement = planGate !== undefined;
 		const applyPlanFilter = enforcePlanRequirement ?? hasPlanRequirement;
@@ -1405,18 +1436,21 @@ export class CredentialSelector {
 		// A usage report disqualifies the credential when it trips a hard pause condition
 		// (even on last-resort passes), fails the plan gate, or exhausts its scoped limits.
 		const rejectsUsage = (report: UsageReport | null, credential: OAuthCredential): boolean => {
-			const hardVerdict = evaluateAccountPause({
-				pause: activePause,
-				policy: this.#deps.policies.forCredential(provider, credential),
-				usage: report,
-				strategy,
-				rankingContext: effectiveRankingContext,
-				nowMs: Date.now(),
-			});
-			if (hardVerdict) {
-				usageOptions.onPaused?.(credentialId, credential, hardVerdict);
-				return true;
+			if (!ignorePauses) {
+				const hardVerdict = evaluateAccountPause({
+					pause: activePause,
+					policy: this.#deps.policies.forCredential(provider, credential),
+					usage: report,
+					strategy,
+					rankingContext: effectiveRankingContext,
+					nowMs: Date.now(),
+				});
+				if (hardVerdict) {
+					usageOptions.onPaused?.(credentialId, credential, hardVerdict);
+					return true;
+				}
 			}
+
 			return (
 				(applyPlanFilter && planGate?.(report) !== true) ||
 				(checkUsage &&
