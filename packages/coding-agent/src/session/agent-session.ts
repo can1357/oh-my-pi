@@ -600,7 +600,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -3438,6 +3438,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					void this.abort({ reason });
 				},
 				isBuiltInTool: name => this.hasBuiltInTool(name),
+				sessionId: () => this.sessionManager.getSessionId(),
+				// Compaction replaces the context, not the branch: the requests stay readable there.
+				requestMessages: () =>
+					this.sessionManager.getBranch().flatMap(entry => {
+						if (entry.type === "message") return [entry.message];
+						if (entry.type !== "custom_message") return [];
+						const message = customMessageEntryMessage(entry);
+						return message ? [message] : [];
+					}),
 			}),
 		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());

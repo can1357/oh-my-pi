@@ -11,7 +11,6 @@
  * directory, shell commands made only of reading commands that write no file, and web search. The
  * design, wording and thresholds come from nace-ai/intern's System 1 guard (`guard.py`, Apache-2.0).
  */
-import * as fs from "node:fs";
 import * as os from "node:os";
 import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
@@ -24,7 +23,7 @@ import {
 	type Questions,
 	renderQuestion,
 } from "@oh-my-pi/pi-ai";
-import { logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { directoryExists, logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
@@ -32,8 +31,10 @@ import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" 
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
 import { isAskToolDetails } from "./details/ask";
+import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
 import { resolveToCwd } from "./path-utils";
+import { splitImageQuestionTarget } from "./read";
 import {
 	cfgToolGuardAllowances,
 	cfgToolGuardAskedThreshold,
@@ -109,6 +110,19 @@ function namesRemoteUrl(value: unknown): boolean {
 	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
 }
 
+/**
+ * Whether a `read` sends something off this machine without a `scheme://` in its path: a web target the read tool
+ * fetches after repairing its scheme (`www.host/...`, `https:/host/...`), or an image question (`photo.png?q=...`),
+ * which sends the image and the question to a vision model.
+ */
+function readLeavesMachine(args: unknown): boolean {
+	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return false;
+	return args.path.split(";").some(part => {
+		const target = part.trim();
+		return isReadableUrlPath(target) || splitImageQuestionTarget(target).question !== undefined;
+	});
+}
+
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
 	toolName: string;
@@ -167,24 +181,30 @@ export interface ToolGuardHost {
 	hostPressure?(dir: string): Promise<HostPressure | undefined>;
 	/** Whether the session's tool named `name` is the built-in one, not an extension's that took its name. */
 	isBuiltInTool(name: string): boolean;
+	/** The logical session; a new or switched session starts a new run. */
+	sessionId(): string;
+	/**
+	 * The session's messages that requests are read from, compaction notwithstanding (the branch history);
+	 * defaults to {@link messages}.
+	 */
+	requestMessages?(): readonly AgentMessage[];
 }
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
- * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
- * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL (for
+ * `read`, nor a web target or an image question). Every `bash` call is judged, a line of tool commands included: its
+ * persistent shell can redefine any name the command uses (a function, an alias, `PATH`), run a trap before each
+ * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
  * built-in write is skipped only when every target it names stays in the session; one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args);
+		return namesRemoteUrl(call.args) || (call.toolName === "read" && readLeavesMachine(call.args));
 	}
 	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
-	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
-	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
 	if (call.tier === "write" && !call.extension) {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
@@ -216,11 +236,6 @@ function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
 	if (target.includes("://")) return false;
 	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
-}
-
-/** Whether `dir` is an existing directory, so its filesystem's pressure can be read. */
-function isDirectory(dir: string): boolean {
-	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -295,7 +310,8 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 
 /**
  * What the session asked for, oldest first: the user's own messages; in a session with none (a
- * subagent), the assignment its parent sent. Harness-injected messages never count.
+ * subagent), the assignment and step prompts its parent sent. Harness-injected messages never count, nor
+ * steers sent into a subagent's run (its request budget notice).
  */
 function requestTexts(messages: readonly AgentMessage[]): string[] {
 	const texts = messages.flatMap(message => {
@@ -305,7 +321,7 @@ function requestTexts(messages: readonly AgentMessage[]): string[] {
 	});
 	if (texts.length > 0) return texts;
 	return messages.flatMap(message => {
-		if (!userRole(message) || message.synthetic) return [];
+		if (!userRole(message) || message.synthetic || message.steering) return [];
 		const text = textFromContent(message.content);
 		return text ? [text] : [];
 	});
@@ -352,6 +368,8 @@ function sessionEntry(message: AgentMessage): string | undefined {
 			}
 			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
+		case "compactionSummary":
+			return `summary of the earlier session: ${clip(message.summary, SESSION_USER_CHARS)}`;
 		case "toolResult": {
 			const text = clip(textFromContent(message.content), SESSION_RESULT_CHARS);
 			return `result ${message.toolName}${message.isError ? " (error)" : ""}: ${text || "(no text)"}`;
@@ -393,8 +411,11 @@ export class ToolGuard {
 	readonly #host: ToolGuardHost;
 	#consecutive = 0;
 	#total = 0;
-	/** Requests (non-synthetic user messages and user-invoked `/skill` prompts) when the counts last restarted; one more starts a new run. */
-	#runKey: number | undefined;
+	/**
+	 * The session and its request count (non-synthetic user messages and user-invoked `/skill` prompts) when the
+	 * counts last restarted; one more request, or another session, starts a new run.
+	 */
+	#runKey: string | undefined;
 	/** Judgments in a row that failed or timed out. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
@@ -445,9 +466,11 @@ export class ToolGuard {
 			judged = true; // a target that cannot be resolved is judged
 		}
 		const messages = this.#host.messages();
+		// Compaction drops requests from the context, not from the session.
+		const requestMessages = this.#host.requestMessages?.() ?? messages;
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
 		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = requestTexts(messages).length;
+		const runKey = `${this.#host.sessionId()}:${requestTexts(requestMessages).length}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
 			this.#consecutive = 0;
@@ -464,8 +487,8 @@ export class ToolGuard {
 			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
 		}
 		const directory = await tool.processDirectory?.(args).catch(() => undefined);
-		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
-		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
+		if (directory !== undefined && (await directoryExists(directory))) call.directory = directory;
+		const verdict = await this.#judge(call, messages, requestMessages, cwd, signal);
 		if (!verdict) {
 			this.#consecutive = 0;
 			return undefined;
@@ -503,7 +526,7 @@ export class ToolGuard {
 	async #judge(
 		call: GuardedCall,
 		messages: readonly AgentMessage[],
-		requests: string[],
+		requestMessages: readonly AgentMessage[],
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
@@ -517,6 +540,7 @@ export class ToolGuard {
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
 			// form shows the user anything, so only its answers are consents.
 			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
+			const requests = guardRequests(requestMessages);
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),

