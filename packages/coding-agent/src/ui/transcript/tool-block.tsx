@@ -56,6 +56,7 @@ import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
 import { defaultPresenter } from "../tools/default";
+import { contextNotesDiagnostic, contextNotesPresenter } from "../tools/context-notes";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
@@ -370,11 +371,14 @@ export class ToolCall {
 
 	#viewOf(): ToolView | undefined {
 		const state = this.state();
-		const args = this.#displayArgs();
 		const result = this.#result();
 		// A call skipped to service steering input never ran: the generic card says so.
 		const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
 		const present = (by: ToolPresenter): ToolView | undefined => {
+			// The built-in notes card stays private when the generic card stands in (a steering skip, a
+			// presenter failure): that card would summarize and list the args, the notebook included.
+			const privateArgs = by === defaultPresenter && this.presenter === contextNotesPresenter;
+			const args = privateArgs ? undefined : this.#displayArgs();
 			const call = by.call?.(args, state);
 			let view = call;
 			if (result) {
@@ -384,6 +388,7 @@ export class ToolCall {
 				view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
 			if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
+			if (view && privateArgs) view = { ...view, term: { ...view.term, args: undefined } };
 			// A presenter's frameless default applies to views that do not say.
 			return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
 		};
@@ -1021,7 +1026,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		expired: view?.expired === true ? true : undefined,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
-		intent: callIntent(input.args),
+		intent: view?.intent ?? callIntent(input.args),
 		access: view?.access,
 		term: {
 			args: input.args,
@@ -1257,7 +1262,15 @@ function conciseLine(call: ToolCall): HubRecentLine {
 		args: call.facts.args(),
 		timestamp: call.calledAt,
 		status,
-		...(status === "error" && result ? { error: resultTextOnly(result) } : {}),
+		...(status === "error" && result
+			? {
+					// A notes failure's raw text can repeat the attempted note: the row keeps its diagnostic.
+					error:
+						call.presenter === contextNotesPresenter
+							? contextNotesDiagnostic(resultTextOnly(result))
+							: resultTextOnly(result),
+				}
+			: {}),
 	});
 }
 
