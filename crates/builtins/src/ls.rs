@@ -4298,12 +4298,17 @@ fn write_os_str<W: Write>(writer: &mut W, string: &OsStr) -> std::io::Result<()>
 	writer.write_all(&os_bytes_lossy(string))
 }
 
-#[test]
-fn grid_fits_zero_width_names_when_only_the_separator_takes_space() {
-	let names = ["\u{200b}", "\u{200c}"].into_iter().map(OsString::from);
-	let mut out = Vec::new();
-	display_grid(names, 2, GridDirection::TopToBottom, &mut out, false, 0).unwrap();
-	assert_eq!(out, "\u{200b}  \u{200c}\n".as_bytes());
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn grid_fits_zero_width_names_when_only_the_separator_takes_space() {
+		let names = ["\u{200b}", "\u{200c}"].into_iter().map(OsString::from);
+		let mut out = Vec::new();
+		display_grid(names, 2, GridDirection::TopToBottom, &mut out, false, 0).unwrap();
+		assert_eq!(out, "\u{200b}  \u{200c}\n".as_bytes());
+	}
 }
 }
 
