@@ -354,6 +354,56 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(enqueued.some(result => result.includes("SMALL-2"))).toBe(true);
 	});
 
+	it("enqueues a wave leader once when a reused job id's earlier result still sits on the yield queue", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			spilling.resolve();
+			await spill.promise;
+			return allocate();
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs: 30 });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		const parked = Promise.withResolvers<void>();
+		const firstQueued = Promise.withResolvers<void>();
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind !== "async-result") return enqueue(kind, entry);
+			const { jobId, result } = entry as AsyncResultEntry;
+			enqueued.push(jobId);
+			// The first run's result stays on the queue (a busy owner) while its row expires.
+			if (result.includes("SMALL-1")) {
+				firstQueued.resolve();
+				return parked.promise as never;
+			}
+			return enqueue(kind, entry);
+		});
+		manager.register("task", "small", async () => "SMALL-1", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:1",
+			id: "Small",
+		});
+		await firstQueued.promise;
+		await Bun.sleep(60);
+		expect(manager.getJob("Small")).toBeUndefined();
+
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:2", id: "Large" });
+		manager.register("task", "small", async () => "SMALL-2", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:2",
+			id: "Small",
+		});
+		await spilling.promise;
+		await Bun.sleep(0);
+		spill.resolve();
+		parked.resolve();
+		await settleOwnedJobs(manager);
+		expect(enqueued.filter(jobId => jobId === "Large")).toEqual(["Large"]);
+	});
+
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {
 		const { mock, manager } = await startSession({ agentId: MAIN_AGENT_ID });
 		manager.register("task", "/tan fix the flaky retry test", async () => "Fixed it. Next, run the migration.", {

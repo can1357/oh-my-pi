@@ -180,6 +180,8 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 
 interface TrackedJobLike {
 	id: string;
+	/** See {@link AsyncJob.deliveryGroup}. */
+	deliveryGroup?: string;
 	type: AsyncJobType;
 	status: string;
 	label: string;
@@ -378,6 +380,11 @@ export interface JobResultOptions {
 	/** Settled `wake: "all"` members a `wait` held with the rest of their wave; their push never left. */
 	heldAtEntry?: ReadonlySet<string>;
 	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
+	/**
+	 * `wake: "all"` waves still open for this report (see {@link openWaves}). A member of one stays held: it is
+	 * left out even when the final snapshot, read after the caller's own filter, already shows it settled.
+	 */
+	openWaves?: ReadonlySet<string>;
 }
 
 /**
@@ -453,7 +460,14 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const jobResults = snapshotJobs(session, uniqueJobs);
+	const open = options.openWaves;
+	const jobResults = snapshotJobs(session, uniqueJobs).filter(
+		(snapshot, index) =>
+			snapshot.status === "running" ||
+			!open ||
+			uniqueJobs[index]!.deliveryGroup === undefined ||
+			!open.has(uniqueJobs[index]!.deliveryGroup!),
+	);
 	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
 	const watchedByWait = new Set(
 		op === "wait"
