@@ -1436,41 +1436,47 @@ describe("ModelHub fast mode", () => {
 		expect(showWarning).not.toHaveBeenCalled();
 	});
 
-	test("F on the PLAN row applies the edit live while plan mode runs the plan model", async () => {
-		await using ui = await nativeShell();
-		const settings = Settings.isolated({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
-		const applyRoleFastMode = vi.fn();
-		const ctx = {
-			shell: ui.shell,
-			planModeEnabled: true,
-			session: {
-				model: GPT_55,
-				modelRegistry: makeRegistry(() => [GPT_55]),
-				scopedModels: [{ model: GPT_55 }],
-				serviceTierByFamily: {},
-				effectiveServiceTier: () => undefined,
-				realizedFastTier: () => undefined,
-				resolveRoleModelWithThinking: () => ({ model: GPT_55 }),
-				applyRoleFastMode,
-				refreshScopedModels: async () => {},
-			},
-			// `/plan` switched with `setModelTemporary`, which records the `temporary` marker.
-			sessionManager: { getLastModelChangeRole: () => "temporary" },
-			settings,
-			statusLine: { refresh: () => {} },
-			showStatus: () => {},
-			showWarning: () => {},
-			showError: (message: string) => {
-				throw new Error(message);
-			},
-		} as unknown as InteractiveModeContext;
-		new SelectorController(ctx).showModelSelector();
-		const picker = ui.node("picker");
-		const roles = (ui.node("picker").p as TspPickerProps).scopes!.find(scope => scope.id === "roles")!;
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: roles.id });
-		ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "role:plan" });
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "roles:fast" });
-		expect(settings.getModelRoleFast("plan")).toBe(true);
-		expect(applyRoleFastMode).toHaveBeenCalledWith("plan");
-	});
+	test.each([
+		["a temporary switch", "temporary"],
+		["no switch (PLAN is the current model)", "default"],
+	] as const)(
+		"F on the PLAN row applies the edit live while plan mode runs the plan model after %s",
+		async (_, lastRole) => {
+			await using ui = await nativeShell();
+			const settings = Settings.isolated({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
+			const applyRoleFastMode = vi.fn();
+			const ctx = {
+				shell: ui.shell,
+				planModeEnabled: true,
+				session: {
+					model: GPT_55,
+					modelRegistry: makeRegistry(() => [GPT_55]),
+					scopedModels: [{ model: GPT_55 }],
+					serviceTierByFamily: {},
+					effectiveServiceTier: () => undefined,
+					realizedFastTier: () => undefined,
+					resolveRoleModelWithThinking: () => ({ model: GPT_55 }),
+					applyRoleFastMode,
+					refreshScopedModels: async () => {},
+				},
+				// `/plan` records `temporary` when it switches models, nothing when PLAN is already the current model.
+				sessionManager: { getLastModelChangeRole: () => lastRole },
+				settings,
+				statusLine: { refresh: () => {} },
+				showStatus: () => {},
+				showWarning: () => {},
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showModelSelector();
+			const picker = ui.node("picker");
+			const roles = (ui.node("picker").p as TspPickerProps).scopes!.find(scope => scope.id === "roles")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: roles.id });
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "role:plan" });
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "roles:fast" });
+			expect(settings.getModelRoleFast("plan")).toBe(true);
+			expect(applyRoleFastMode).toHaveBeenCalledWith("plan");
+		},
+	);
 });

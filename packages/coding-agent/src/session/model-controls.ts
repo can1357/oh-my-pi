@@ -264,6 +264,12 @@ export class ModelControls {
 	restoreServiceTiers(tiers: ServiceTierByFamily): void {
 		this.#serviceTierByFamily = tiers;
 	}
+
+	/** Replace the per-family tiers, persisted, when they differ (restoring the pre-plan tiers). */
+	setServiceTiers(next: ServiceTierByFamily): void {
+		if (Bun.deepEquals(next, this.#serviceTierByFamily)) return;
+		this.#applyServiceTierByFamily(next);
+	}
 	resolveRoleModel(role: string): Model | undefined {
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
 			.model;

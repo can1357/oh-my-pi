@@ -74,7 +74,7 @@ import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-c
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
-import { type SessionEntry, type SessionTreeNode, TEMPORARY_MODEL_CHANGE_ROLE } from "../../session/session-entries";
+import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
 	readFamilyTree,
@@ -1362,18 +1362,17 @@ export class SelectorController {
 							this.ctx.settings.unsetProjectModelRoleFast(role);
 						else this.ctx.settings.clearProjectModelRoleFast(role);
 					}
-					// The active role's switch already happened: its new preference takes effect now. `/plan` moves
-					// onto the plan model with a temporary switch: while plan mode runs it, `plan` is the active role.
-					const lastRole = this.ctx.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
+					// The active role's switch already happened: its new preference takes effect now. While plan mode
+					// runs the plan model (a temporary switch, or none when PLAN is the current model), `plan` is the
+					// active role.
 					const activeRole =
-						lastRole === TEMPORARY_MODEL_CHANGE_ROLE &&
 						this.ctx.planModeEnabled &&
 						routedModelsAreEqual(
 							this.ctx.session.model,
 							this.ctx.session.resolveRoleModelWithThinking("plan").model,
 						)
 							? "plan"
-							: lastRole;
+							: (this.ctx.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default");
 					if (activeRole === role) {
 						this.ctx.session.applyRoleFastMode(role);
 						this.ctx.statusLine.refresh();

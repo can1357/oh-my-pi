@@ -1318,6 +1318,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #seedRoleFast: boolean;
 	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
 	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
+	/** The service tiers plan mode's PLAN fast preference replaced, returned when it ends ({@link setPlanModeState}). */
+	#prePlanServiceTiers: ServiceTierByFamily | undefined;
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
 	readonly #prewalk: PrewalkCoordinator;
@@ -10242,9 +10244,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setPlanModeState(state: PlanModeState | undefined): void {
+		const entering = state?.enabled === true && this.#planModeState?.enabled !== true;
+		const leaving = state?.enabled !== true && this.#planModeState?.enabled === true;
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) this.#forceHeadEvent();
+		if (entering || leaving) this.#forceHeadEvent();
 		this.#planModeState = state;
+		// Plan mode runs the PLAN role (its model switch is temporary, or none when PLAN is the current model):
+		// its fast preference applies while it is on, and leaving returns the tiers it replaced, as leaving
+		// returns the pre-plan model.
+		if (entering) {
+			const planModel = this.#models.resolveRoleModelWithThinking("plan").model;
+			this.#prePlanServiceTiers = planModel ? this.#models.serviceTierByFamily : undefined;
+			if (planModel) this.#models.applyRoleFastMode("plan", planModel);
+		} else if (leaving) {
+			const tiers = this.#prePlanServiceTiers;
+			this.#prePlanServiceTiers = undefined;
+			if (tiers) this.#models.setServiceTiers(tiers);
+		}
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = state.planFilePath;
