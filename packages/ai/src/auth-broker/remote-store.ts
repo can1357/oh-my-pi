@@ -1082,12 +1082,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Logout: disable every active credential for the provider on the broker,
+	 * Disable active credentials and, only on logout, manually parked logins,
 	 * then drop them from the local snapshot. Refresh fetches the authoritative
 	 * post-state in the background.
 	 */
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
-		const existing = this.listAuthCredentials(provider);
+		const existing: { id: number }[] = this.listAuthCredentials(provider).map(({ id }) => ({ id }));
+		if (disabledCause === LOGOUT_CAUSE) {
+			const disabled = await this.listDisabledCredentials(provider);
+			existing.push(...disabled.filter(row => row.provider === provider && row.cause === MANUAL_DISABLED_CAUSE));
+		}
 		for (const entry of existing) {
 			try {
 				await this.#client.disableCredential(entry.id, disabledCause);
