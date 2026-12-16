@@ -1387,6 +1387,18 @@ describe("spotlight shaping of any tool", () => {
 		expect(resultText(afterCompaction)).toBe(NEXT_BOARD);
 	});
 
+	it("does not collapse rows from a pruned result when the rest of the context stays in place", async () => {
+		const run = await experimentSession(ranked());
+		const context: Message[] = [{ role: "user", content: "triage the board", timestamp: 0 }, call("t1")];
+		run.session.getContextMessages = () => context;
+		context.push(shown("t1", await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1")), call("t2"));
+		const status = await agentCall(fakeTool("board", "status unavailable"), run, "t2");
+
+		context[2] = shown("t1", { content: [{ type: "text", text: "[result pruned]" }] });
+		context.push(shown("t2", status), call("t3"));
+		expect(resultText(await agentCall(fakeTool("board", NEXT_BOARD), run, "t3"))).toBe(NEXT_BOARD);
+	});
+
 	it("counts a sibling call's result of the same turn as seen before it lands in the context", async () => {
 		const run = await experimentSession(ranked());
 		const context: Message[] = [{ role: "user", content: "triage the board", timestamp: 0 }, call("t1", "t2")];

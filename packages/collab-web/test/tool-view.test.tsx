@@ -22,6 +22,62 @@ it("shows only the intent label whether it comes from args or completed executio
 	}
 });
 
+it("counts sloppy edit operations and files without mistaking raw body rows for headers", () => {
+	const input = [
+		"*** Edit File: a.ts",
+		"*** Find",
+		"[not-a-path]",
+		"*** Insert After",
+		"insert ordinary text",
+		"*** Edit File: b.ts",
+		"*** Find",
+		" *** Edit File: not-a-file",
+		"-removed",
+		"*** Replace",
+		"+*** ReplaceN",
+		"*** Find",
+		"old",
+		"*** ReplaceN",
+		"new",
+	].join("\n");
+	const html = render("edit", { args: { input } });
+	expect(html).toContain("a.ts");
+	expect(html).toContain("+1 more");
+	expect(html).toContain("3 ops");
+});
+
+it("summarizes colon edits by decoded file and action, not lookalikes in raw source", () => {
+	const input = [
+		"@@:open \"main\\u0020file.ts\"",
+		"@@:find",
+		"*** Edit File: ghost.ts",
+		"*** ReplaceN",
+		"\\@@:open escaped.ts",
+		" @@:repn",
+		"@@:rep",
+		"new text",
+		"@@:open b.ts",
+		"@@:find",
+		"name",
+		"@@:repn",
+		"alias",
+		"@@:open b.ts",
+		"@@:find",
+		"line",
+		"@@:before",
+		"*** Insert After",
+		"@@:find",
+		"line two",
+		"@@:after",
+		"\\@@:repn",
+		"*** End Patch",
+	].join("\n");
+	const html = render("edit", { args: { input } });
+	expect(html).toContain('class="tv-path">main file.ts</span>');
+	expect(html).toContain("+1 more");
+	expect(html).toContain("4 ops");
+});
+
 const image = { data: "aW1hZ2U=", mimeType: "image/png" };
 const art = {
 	tool: "generate_image",

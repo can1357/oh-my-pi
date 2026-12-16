@@ -258,6 +258,17 @@ describe("TodoTool operations", () => {
 		]);
 	});
 
+	it("treats an empty phase on append like an omitted one", async () => {
+		const { run } = await init({ A: ["a1"], B: ["b1"] });
+		await run({ op: "start", task: "b1" });
+		const result = await run({ op: "append", phase: "", items: ["b2"] });
+		expect(result.isError).toBeUndefined();
+		expect(layout(result.details?.phases)).toEqual([
+			["A", ["a1"]],
+			["B", ["b1", "b2"]],
+		]);
+	});
+
 	it("uses the first pending phase when no task is active, skipping closed phases", async () => {
 		const { run } = setup([
 			{ name: "Done", tasks: [{ content: "wait", status: "completed" }] },

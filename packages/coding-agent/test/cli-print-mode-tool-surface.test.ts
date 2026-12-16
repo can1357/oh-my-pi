@@ -24,8 +24,7 @@ async function runStartup(
 ): Promise<void> {
 	const authStorage = createInMemoryAuthStorage();
 	const parsed = parseArgs(argv);
-	// `noSession` keeps startup on an in-memory SessionManager: a persistent one takes the process-global
-	// session lease and writes a draft marker that nothing here would release.
+	// Keep startup in memory: a persistent manager would leave a draft ownership claim behind.
 	Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noLsp: true, noSession: true });
 	try {
 		await expect(

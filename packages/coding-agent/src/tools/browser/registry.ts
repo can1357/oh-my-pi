@@ -12,6 +12,7 @@ import {
 	gracefulKillTreeOnce,
 	isCdpWebSocketUrl,
 	normalizeAppArgs,
+	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
@@ -24,6 +25,7 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
+	seedOwnedProfilePreferences,
 	type StealthState,
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
@@ -450,6 +452,8 @@ async function openSpawnedHandle(
 	} else {
 		const port = await findFreeCdpPort();
 		const launchArgs = [...buildSpawnArgs(exe, appArgs), `--remote-debugging-port=${port}`];
+		const owned = ownedChromiumProfile(exe, appArgs);
+		if (owned !== null) await seedOwnedProfilePreferences(owned);
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
 			stdout: "ignore",
