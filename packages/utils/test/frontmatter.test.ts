@@ -50,3 +50,20 @@ it("repairs a leading HTML comment without normalizing the body's line endings",
 	expect(result.frontmatter).toEqual({ name: "x" });
 	expect(result.body).toBe("Step one.\r\nStep two.");
 });
+
+it.each([
+	["a longer opening rule", "----\nname: x\n---\nBody"],
+	["a longer closing rule", "---\nname: x\n----\nBody"],
+	["text after the opening delimiter", "---x\nname: x\n---\nBody"],
+])("with strictDelimiters, does not read %s as frontmatter", (_label, content) => {
+	expect(parseFrontmatter(content, { strictDelimiters: true })).toEqual({ frontmatter: {}, body: content });
+});
+
+it("with strictDelimiters, parses whole-line delimiters including CRLF and trailing blanks", () => {
+	const result = parseFrontmatter("---  \r\nname: x\r\n--- \r\nStep one.\r\nStep two.", {
+		strictDelimiters: true,
+		normalize: false,
+	});
+	expect(result.frontmatter).toEqual({ name: "x" });
+	expect(result.body).toBe("Step one.\r\nStep two.");
+});

@@ -295,6 +295,12 @@ describe("managed-skills primitives", () => {
 			);
 		});
 
+		it("keeps a body whose rules are longer than a frontmatter delimiter", async () => {
+			const body = "----\n\nname: Widget\n----\n\n# Steps";
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Explicit.", body });
+			expect((await parseSkill("foo")).body).toBe(body);
+		});
+
 		it("strips a body frontmatter block whose metadata needs the shared parser's recovery", async () => {
 			const body = "---\nname: foo\ndescription: Optimize: keep scar tissue.\n---\n\n# Foo";
 			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Explicit.", body });

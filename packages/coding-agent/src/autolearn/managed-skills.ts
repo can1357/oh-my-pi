@@ -199,8 +199,8 @@ export interface WriteManagedSkillInput {
 /**
  * Strip the `---` frontmatter blocks a body leads with. Callers often include one
  * although the tool generates it, which would leave the stored file with two.
- * Blocks go through the shared `parseFrontmatter` (with its recovery), and only
- * one carrying a skill metadata key (`name`, `description`, or the provenance
+ * Blocks go through the shared `parseFrontmatter` (with its recovery, and only
+ * whole-line `---` delimiters), and only one carrying a skill metadata key (`name`, `description`, or the provenance
  * key) counts, so a body opening with a horizontal rule (even one followed by a
  * `Key: value` Setext heading) keeps it. The stripped blocks' values are
  * discarded: the explicit `name` and `description` (or the stored ones on
@@ -213,6 +213,7 @@ export function stripBodyFrontmatter(raw: string): string {
 			rawKeys: true,
 			level: "off",
 			normalize: false,
+			strictDelimiters: true,
 		});
 		const keys = parsed.frontmatter;
 		if (!("name" in keys || "description" in keys || MANAGED_SKILL_PROVENANCE_KEY in keys)) break;
