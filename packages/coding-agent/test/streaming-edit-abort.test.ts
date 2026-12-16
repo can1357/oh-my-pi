@@ -43,8 +43,7 @@ describe("streaming edits", () => {
 			const temp = TempDir.createSync("stream-final-args-");
 			try {
 				const tool = new EditTool(fileToolSession(temp.path(), Settings.isolated()), "sloppy");
-				const patch = (path: string, value: string) =>
-					`@@:open ${path}\n@@:find\noriginal\n@@:rep\n${value}`;
+				const patch = (path: string, value: string) => `@@:open ${path}\n@@:find\noriginal\n@@:rep\n${value}`;
 				const args = { input: patch("target.txt", "authoritative") };
 				await Bun.write(temp.join("target.txt"), "original\n");
 				await Bun.write(temp.join("stale.txt"), "original\n");

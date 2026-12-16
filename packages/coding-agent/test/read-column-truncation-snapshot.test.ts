@@ -17,7 +17,11 @@ const LONG_LINE = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
 
 function createSession(cwd: string, maxColumns = COLUMN_CAP): ToolSession {
 	return fileToolSession(cwd, {
-		settings: Settings.isolated({ "edit.mode": "hashline", "tools.outputMaxColumns": maxColumns, "read.summarize.enabled": false }),
+		settings: Settings.isolated({
+			"edit.mode": "hashline",
+			"tools.outputMaxColumns": maxColumns,
+			"read.summarize.enabled": false,
+		}),
 	});
 }
 
