@@ -112,6 +112,16 @@ describe("model-denied 401 triage", () => {
 		await expect(loginQianfan({ onPrompt: async () => key, fetch: modelDenied })).resolves.toBe(key);
 	});
 
+	it("rejects a personal Token Plan key on the general Qianfan login", async () => {
+		const code = "token_plan_person_api_key_not_allowed";
+		await expect(
+			loginQianfan({
+				onPrompt: async () => "personal-key",
+				fetch: rejection(code, "Token Plan Person API key is not allowed for non-Token Plan Person requests"),
+			}),
+		).rejects.toMatchObject({ status: 401, code });
+	});
+
 	it.each([
 		["invalid_model", denied, false],
 		["invalid_iam_token", "invalid IAM token", true],

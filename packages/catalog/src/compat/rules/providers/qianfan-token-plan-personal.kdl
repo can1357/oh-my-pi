@@ -37,6 +37,7 @@ provider "qianfan-token-plan-personal" {
 	models "glm-5.3" "glm-5.3-flash" {
 		thinking-efforts "high"
 		thinking-default-level "high"
+		thinking-requires-effort #true
 		supports-reasoning-params #false
 		extra-body {
 			thinking {
