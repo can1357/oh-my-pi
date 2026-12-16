@@ -1112,7 +1112,7 @@ export class MCPCommandController {
 	}
 
 	/**
-	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload-plugins`).
+	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload keep`).
 	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
 	async reloadServers(): Promise<void> {
