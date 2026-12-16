@@ -334,6 +334,36 @@ describe("ACP builtin slash commands", () => {
 		]);
 	});
 
+	it.each([
+		{ overlayYaml: "extendedContext: true\n", cmd: "/extended-context off", effective: true, state: "on" },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
+		{ overlayYaml: "extendedContext: null\n", cmd: "/extended-context on", effective: false, state: "off" },
+	])(
+		"names the overlay that keeps extended context $state after $cmd",
+		async ({ overlayYaml, cmd, effective, state }) => {
+			using tempDir = TempDir.createSync("pi-extended-context-overlay-");
+			const overlay = tempDir.join("overlay.yml");
+			await Bun.write(overlay, overlayYaml);
+			// Ambient overlays would join the layers under test.
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			delete process.env.PI_CONFIG_FILES;
+			try {
+				const { output, runtime } = createRuntime();
+				runtime.settings = await Settings.loadReadOnly({
+					agentDir: tempDir.join("agent"),
+					cwd: tempDir.path(),
+					configFiles: [overlay],
+				});
+				expect(await run(cmd, runtime)).toEqual(CONSUMED);
+				expect(cfgExtendedContext.get(runtime.settings)).toBe(effective);
+				expect(output).toEqual([`Extended context stays ${state}: the --config overlay overrides it.`]);
+			} finally {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			}
+		},
+	);
+
 	it("forces a tool and returns remaining prompt text", async () => {
 		const { output, runtime, session } = createRuntime();
 		expect(await run("/force read inspect package.json", runtime)).toEqual({ prompt: "inspect package.json" });

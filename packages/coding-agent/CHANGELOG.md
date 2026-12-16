@@ -10,6 +10,7 @@
 
 - `/refresh` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload-plugins` and `/refresh` reload skills and custom commands in print mode; previously they did nothing there.
+- `/extended-context on|off` says when a `--config` or `PI_CONFIG_FILES` overlay keeps the old value, instead of reporting a change that did not happen.
 
 ## [19.7.0] - 2026-12-15
 

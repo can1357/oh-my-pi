@@ -1333,6 +1333,19 @@ export class Settings {
 	}
 
 	/**
+	 * Layer above the global config that holds `setting` (a value, or a `null` that unsets it), so a
+	 * global write does not take effect here; `undefined` when none does. Unlike {@link getProvenance},
+	 * a `null` names its layer instead of reading as the default.
+	 */
+	globalShadowedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
+		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
+		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
+		return undefined;
+	}
+
+	/**
 	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
 	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
 	 * `null` or empty. `undefined` when the global list is in effect.
