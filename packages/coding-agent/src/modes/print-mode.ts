@@ -310,7 +310,7 @@ async function runPrintModeCore(
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadPlugins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
