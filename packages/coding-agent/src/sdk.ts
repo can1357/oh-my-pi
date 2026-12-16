@@ -53,6 +53,7 @@ import {
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
@@ -315,8 +316,11 @@ import {
 	SPOTLIGHT_NOTICE_SOURCE,
 	startSpotlightExperiment,
 } from "./spotlight/session";
+import { releaseShellSessions } from "./exec/bash-executor";
 import { installSandboxRepoGuard } from "./sandbox/ledger";
+import { containedFileAccess, readFileText, withContainedFileAccess } from "./sandbox/file-access";
 import { buildSandboxPrompt } from "./sandbox/prompt";
+import { releaseSandboxHosts } from "./sandbox/shell-client";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
@@ -4978,18 +4982,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
 		// Last text each CLI prompt file yielded: the first build fails on an unreadable file, a later
-		// rebuild (a mid-save truncation, a moved file) keeps what the model already has.
+		// rebuild (a mid-save truncation, a moved file) keeps what the model already has. While the OS
+		// sandbox is active the read is contained: contained code can write these files (or swap them for
+		// a symlink or FIFO), so omp reads only what a contained process could.
 		const loadedPromptFiles = new Map<string, string>();
 		const readPromptFile = async (file: string, read: (file: string) => Promise<string>): Promise<string> => {
+			let contained = false;
 			try {
-				const text = await read(file);
+				// `throwWhenBlocked: false`: with no backend under `fallback: block` nothing can be contained against.
+				const text = await withContainedFileAccess(
+					toolSession,
+					() => {
+						contained = containedFileAccess() !== undefined;
+						return read(file);
+					},
+					{ throwWhenBlocked: false },
+				);
 				loadedPromptFiles.set(file, text);
 				return text;
 			} catch (error) {
 				const last = loadedPromptFiles.get(file);
-				if (last === undefined) throw error;
+				if (last === undefined) {
+					if (!contained || !isFsError(error)) throw error;
+					throw new Error(
+						`Prompt file ${file} is not readable under the OS sandbox (${error.message}). If the sandbox refused it, add its path to sandbox.filesystem.allowRead (a denyRead path cannot be allowed) or move the file where contained processes can read it.`,
+						{ cause: error },
+					);
+				}
 				logger.warn("Prompt file unreadable; keeping its last loaded text", { path: file, error: String(error) });
 				return last;
+			} finally {
+				// A contained read in flight across dispose pools the session's files host after dispose released it.
+				if (contained && hasSession && session.isDisposed) {
+					releaseSandboxHosts(`files:${sessionManager.getSessionId()}`);
+				}
 			}
 		};
 		// Discovered `model-instructions/*.md`, refreshed on every rebuild. Both the build and the
@@ -5184,12 +5210,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const files = options.promptFiles;
 			const [filePrompt, fileTemplate, fileAppend] = files
 				? await Promise.all([
-						files.systemPromptFile && readPromptFile(files.systemPromptFile, file => Bun.file(file).text()),
+						files.systemPromptFile && readPromptFile(files.systemPromptFile, readFileText),
 						files.systemPromptTemplateFile &&
 							readPromptFile(files.systemPromptTemplateFile, loadSystemPromptTemplateFile),
 						files.appendSystemPromptFile
 							? readPromptFile(files.appendSystemPromptFile, async file =>
-									expandAtImports(await Bun.file(file).text(), file),
+									expandAtImports(
+										await readFileText(file),
+										file,
+										containedFileAccess() ? { readFile: f => readFileText(f).catch(() => null) } : undefined,
+									),
 								)
 							: options.appendSystemPrompt === undefined
 								? loadDiscoveredAppendSystemPrompt()
@@ -7668,6 +7698,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await session.dispose();
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
+				// Prompt-file reads may have pooled the session's contained files host.
+				releaseShellSessions(sessionManager.getSessionId());
 				if (hasRegistered) unregisterUnlessParked();
 				if (asyncJobManager) {
 					if (AsyncJobManager.instance() === asyncJobManager) {
