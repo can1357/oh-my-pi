@@ -84,23 +84,27 @@ function oauthMatchesActiveIdentity(
 	);
 }
 
+/** The local-only/disconnect choice for a linked OAuth login, when the provider can revoke it upstream. */
+function logoutConnection(loginProvider: string): LogoutAccount["connection"] {
+	const policy = authPolicyFor(loginProvider);
+	const disconnectLabel = policy?.signOut?.label;
+	return disconnectLabel === undefined
+		? undefined
+		: {
+				disconnectLabel,
+				...(policy?.manageUrl
+					? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+					: {}),
+			};
+}
+
 export function toLogoutAccounts(
 	provider: string,
 	credentials: StoredAuthCredential[],
 	options: LogoutAccountOptions = {},
 ): LogoutAccount[] {
 	const loginProvider = options.loginProvider ?? provider;
-	const policy = authPolicyFor(loginProvider);
-	const disconnectLabel = policy?.signOut?.label;
-	const connection: LogoutAccount["connection"] =
-		disconnectLabel === undefined
-			? undefined
-			: {
-					disconnectLabel,
-					...(policy?.manageUrl
-						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
-						: {}),
-				};
+	const connection = logoutConnection(loginProvider);
 	return credentials
 		.map(row => {
 			const credential = row.credential;
@@ -144,6 +148,8 @@ export async function listLogoutAccounts(
 		activeApiKey: authStorage.keys.source(provider)?.kind === "api_key",
 		loginProvider,
 	});
+	// A parked login keeps the same local-only/disconnect choice as an active one.
+	const connection = logoutConnection(loginProvider);
 	for (const row of await listParkedLogins(authStorage, provider)) {
 		accounts.push({
 			credentialId: row.id,
@@ -152,6 +158,7 @@ export async function listLogoutAccounts(
 			detail: `OAuth credential #${row.id}`,
 			type: "oauth",
 			active: false,
+			...(connection ? { connection } : {}),
 		});
 	}
 	return accounts;

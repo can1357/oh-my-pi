@@ -713,6 +713,23 @@ describe("formatUsageBreakdown", () => {
 		expect(text).not.toContain("Fireworks");
 	});
 
+	it("tells parked project-only and host-only logins apart, and masks them under --redact", () => {
+		const now = Date.now();
+		const disabled = [
+			tombstone(31, "manual", { projectId: "project-alpha" }),
+			tombstone(32, "manual", { enterpriseUrl: "https://host-beta.example.test" }),
+		];
+		const text = breakdown(reports, accounts, { now, disabled: actionableDisables(disabled, accounts) });
+		expect(text).toContain("✗ project-alpha — disabled (manual)");
+		expect(text).toContain("✗ https://host-beta.example.test — disabled (manual)");
+		expect(text).not.toContain("✗ OAuth account");
+		const redaction = buildRedactionMap(["project-alpha", "https://host-beta.example.test"]);
+		const masked = breakdown(reports, accounts, { now, redaction, disabled: actionableDisables(disabled, accounts) });
+		expect(masked).not.toContain("project-alpha");
+		expect(masked).not.toContain("host-beta");
+		for (const mask of redaction.values()) expect(masked).toContain(`✗ ${mask} — disabled (manual)`);
+	});
+
 	it("labels a manually disabled account as manual, restorable without a new login", () => {
 		const now = Date.now();
 		const disabled = [tombstone(30, "manual", { email: "parked@example.test", disabledAtMs: now - 2 * HOUR })];

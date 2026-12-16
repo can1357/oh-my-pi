@@ -687,15 +687,6 @@ function shortDisableCause(cause: string): string {
 	return clause.length > 80 ? `${clause.slice(0, 77)}…` : clause;
 }
 
-/** Label for a disabled tombstone, masking each identity part under `--redact`. */
-function disabledIdentityLabel(summary: DisabledCredentialSummary, redaction?: Map<string, string>): string {
-	const base = summary.email ?? summary.accountId ?? "OAuth account";
-	const masked = redaction?.get(base) ?? base;
-	const org = summary.orgName ?? summary.orgId;
-	if (!org || org === base) return masked;
-	return `${masked} · ${redaction?.get(org) ?? org}`;
-}
-
 function accountOAuthIdentity(account: UsageAccountIdentity): OAuthAccountIdentity {
 	return {
 		email: account.email,
@@ -1011,7 +1002,7 @@ export function formatUsageBreakdown(
 		}
 
 		for (const summary of disabledByProvider.get(provider) ?? []) {
-			const label = disabledIdentityLabel(summary, redaction);
+			const label = accountIdentityLabel(summary, redaction);
 			const ago = summary.disabledAtMs !== undefined ? ` ${formatDuration(nowMs - summary.disabledAtMs)} ago` : "";
 			lines.push(
 				summary.cause === MANUAL_DISABLED_CAUSE
