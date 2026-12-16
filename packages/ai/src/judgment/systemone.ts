@@ -40,7 +40,8 @@ import {
 	type Questions,
 	tokenUsage,
 } from "./types";
-import { type DecodedJudgment, finiteNumber, type JudgmentImageAssets, type JudgmentWire } from "./wire";
+import { type DecodedJudgment, type JudgmentImageAssets, type JudgmentWire } from "./wire";
+import { finiteNumber } from "../utils/numbers";
 
 function decodeSystemOne(payload: unknown): DecodedJudgment | undefined {
 	if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;

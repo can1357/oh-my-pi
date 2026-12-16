@@ -1,5 +1,6 @@
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { tryParseJson } from "@oh-my-pi/pi-utils";
+import { finiteNumber } from "../utils/numbers";
 import * as AIError from "../error";
 import { calculateOpenAIUsageAccounting } from "../providers/openai-shared";
 import { jsonBodyError, postSpeechRequest, SpeechApiError } from "./transport";
@@ -35,17 +36,13 @@ interface ChatAudioPayload {
 	};
 }
 
-function tokenCount(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
 /** Usage from the chat completion, normalized onto the shared OpenAI accounting. */
 function chatAudioUsage(payload: ChatAudioPayload): Usage {
-	const prompt = tokenCount(payload.usage?.prompt_tokens) ?? 0;
+	const prompt = finiteNumber(payload.usage?.prompt_tokens) ?? 0;
 	const accounting = calculateOpenAIUsageAccounting({
 		promptTokens: prompt,
-		outputTokens: tokenCount(payload.usage?.completion_tokens) ?? 0,
-		cachedTokens: Math.min(tokenCount(payload.usage?.prompt_tokens_details?.cached_tokens) ?? 0, prompt),
+		outputTokens: finiteNumber(payload.usage?.completion_tokens) ?? 0,
+		cachedTokens: Math.min(finiteNumber(payload.usage?.prompt_tokens_details?.cached_tokens) ?? 0, prompt),
 		reasoningTokens: 0,
 		cacheWriteOpenRouter: undefined,
 		cacheWriteDeepSeek: undefined,

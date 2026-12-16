@@ -53,8 +53,3 @@ export interface JudgmentWire {
 	/** The response's answers and usage for `request`; `undefined` when the payload is not this API's response shape. */
 	decode(payload: unknown, request: JudgmentRequest): DecodedJudgment | undefined;
 }
-
-/** `value` when it is a finite number. */
-export function finiteNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
