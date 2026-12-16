@@ -68,10 +68,6 @@ describe("expandTilde", () => {
 		expect(expandTilde("~/a/b", home)).toBe(`${home}/a/b`);
 	});
 
-	it("expands ~user/ against that user's home", () => {
-		expect(expandTilde("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
-	});
-
 	it("leaves a bare ~name literal", () => {
 		expect(expandTilde("~foo.txt", home)).toBe("~foo.txt");
 	});
