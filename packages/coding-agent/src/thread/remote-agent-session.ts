@@ -620,6 +620,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -939,6 +940,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		return this.#command("setWorkPoolYieldItems", items);
+	}
+
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
 	}
 
 	/**
