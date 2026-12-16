@@ -217,7 +217,12 @@ import type {
 	ToolInfo,
 	TreePreparation,
 } from "../extensibility/extensions";
-import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import {
+	emitSessionShutdownEvent,
+	TOP_LEVEL_AGENT,
+	UNAVAILABLE_ANNOTATIONS,
+	unavailableRestart,
+} from "../extensibility/extensions";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -12482,7 +12487,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// OMP-owned Chromium alive (#5643).
 				void this.dispose().finally(() => process.exit(0));
 			},
-			restart: () => Promise.reject(new Error("ctx.restart() is not available in this host.")),
+			restart: unavailableRestart,
 			resolvePlanReview: () => false,
 			getPendingPlanReview: () => undefined,
 			openPlanReview: async () => false,

@@ -46,7 +46,7 @@ import type {
 	SessionStopEvent,
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
 	deobfuscateToolArguments,
@@ -405,6 +405,37 @@ describe("ExtensionRunner", () => {
 		await runner.emit({ type: "session_start" });
 		expect(restart).toHaveBeenCalledTimes(1);
 		expect(rec).toEqual(["returned", "ctx.restart() is not available in this host."]);
+		expect(errors).toEqual([]);
+	});
+
+	it("refuses ctx.restart() from a tool execute or an agent-loop event handler", async () => {
+		const { runner, errors } = await setup({
+			"restart-agent-loop.ts": ext(`
+				pi.registerTool({
+					name: "restart_tool",
+					label: "Restart tool",
+					description: "Requests a restart",
+					parameters: pi.typebox.Type.Object({}),
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push(error.message); }
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				});
+				pi.on("turn_end", async (_event, ctx) => {
+					try { await ctx.restart(); } catch (error) { globalThis.__rec.push(error.message); }
+				});`),
+		});
+		const restart = vi.fn(async () => {});
+		init(runner, { context: { restart }, mode: "tui" });
+		const registered = runner.getRegisteredTool("restart_tool");
+		if (!registered) throw new Error("expected registered restart tool");
+		await wrapRegisteredTool(registered, runner).execute("call", {}, undefined, undefined);
+		await runner.emit({ type: "turn_end", turnIndex: 0, message: createAssistantMessage("done"), toolResults: [] });
+		expect(restart).not.toHaveBeenCalled();
+		expect(rec).toEqual([
+			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
+			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
+		]);
 		expect(errors).toEqual([]);
 	});
 

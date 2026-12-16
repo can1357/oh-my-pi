@@ -230,6 +230,22 @@ const SESSION_BEFORE_EVENTS: Record<string, true> = {
 };
 
 /**
+ * Events whose handlers run outside the agent loop and its teardown, so awaiting `ctx.restart()`
+ * in them cannot deadlock against the handler itself. Every other event is dispatched while the
+ * session awaits that handler (agent loop, tool, session transition or teardown), so a restart
+ * awaited there would wait on itself.
+ */
+const RESTART_ALLOWED_EVENTS: Record<string, true> = {
+	agent_view_changed: true,
+	credential_disabled: true,
+	link_activate: true,
+	mcp_notification: true,
+	mode_changed: true,
+	resources_discover: true,
+	session_start: true,
+};
+
+/**
  * Events whose `signal` releases the dispatch: on abort the emitter stops
  * waiting, pending handler dialogs close, and late results are dropped. Other
  * events' signals (`session_before_compact`, `session_before_tree`) are
@@ -371,8 +387,16 @@ function createHandlerContext(
 	ui: ExtensionUIContext,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
+	blockRestart = false,
 ): ExtensionContext {
 	const scoped: ExtensionContext = Object.create(ctx);
+	if (blockRestart) {
+		Object.defineProperty(scoped, "restart", {
+			value: restartFromAgentLoop,
+			enumerable: true,
+			configurable: true,
+		});
+	}
 	Object.defineProperty(scoped, "ui", {
 		value: createHandlerUIContext(ui, handlerSignal, timeoutBudget),
 		enumerable: true,
@@ -639,6 +663,23 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	submit: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
+
+/** `ctx.restart()` for hosts without a restartable interactive session: every call rejects. */
+export function unavailableRestart(): Promise<void> {
+	return Promise.reject(new Error("ctx.restart() is not available in this host."));
+}
+
+/**
+ * `ctx.restart()` inside a tool's `execute` or an agent-loop event handler. Awaiting it there would
+ * deadlock: teardown waits for that tool or handler to finish before the process is replaced.
+ */
+function restartFromAgentLoop(): Promise<void> {
+	return Promise.reject(
+		new Error(
+			"ctx.restart() cannot be awaited from a tool or agent-loop event handler; schedule the restart after the handler returns.",
+		),
+	);
+}
 
 /** Host UI seam for attributing widgets without changing the extension's `setWidget` API. */
 export interface ExtensionHostUIContext extends ExtensionUIContext {
@@ -2212,7 +2253,8 @@ export class ExtensionRunner {
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
-			restart: () => this.restart(),
+			// A tool's execute context must not await restart: teardown waits for the tool to settle.
+			restart: delegation ? restartFromAgentLoop : () => this.restart(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
@@ -2321,9 +2363,7 @@ export class ExtensionRunner {
 	 * replaced; rejects where the host has no restart (non-interactive modes).
 	 */
 	restart(): Promise<void> {
-		if (!this.#restartHandler) {
-			return Promise.reject(new Error("ctx.restart() is not available in this host."));
-		}
+		if (!this.#restartHandler) return unavailableRestart();
 		return this.#restartHandler();
 	}
 
@@ -2421,6 +2461,7 @@ export class ExtensionRunner {
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
 									: undefined,
+								RESTART_ALLOWED_EVENTS[event.type] !== true,
 							);
 							result = await this.#toolRegistrationScope.run(registrationScope, () =>
 								handler(event, handlerContext),
