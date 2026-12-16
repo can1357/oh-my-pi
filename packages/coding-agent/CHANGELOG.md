@@ -40,7 +40,7 @@
 - A long paste whose text starts with `!` or `$ ` (such as Markdown opening with an image) is sent as a message instead of running its lines in the shell or Python ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
-- A session that fails to start before it takes its agent id, such as a resume without UI whose saved model cannot be restored, no longer replaces the skills and rules that `skill://` and `rule://` serve for the session already running in that process ([#23204](https://github.com/can1357/oh-my-pi/pull/23204) by [@sjawhar](https://github.com/sjawhar)).
+- The skills and rules that `skill://` and `rule://` serve to a caller that names no session belong to the newest live session: a session that fails to start (such as a resume without UI whose saved model cannot be restored) no longer replaces them, a session that ends hands them back to the session that held them before, and an older session's skill reload or prompt rebuild no longer takes them from a newer session ([#23204](https://github.com/can1357/oh-my-pi/pull/23204) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.7.0] - 2026-12-15
 

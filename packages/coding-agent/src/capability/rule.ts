@@ -423,7 +423,10 @@ export function getActiveRules(): readonly Rule[] {
 	return activeRules;
 }
 
-/** Replace the active rule snapshot. Called once per top-level session. */
+/**
+ * Replace the active rule snapshot. Sessions publish theirs through `holdProcessSnapshots`
+ * (session/process-snapshots); a worker thread mirrors its host's.
+ */
 export function setActiveRules(value: readonly Rule[]): void {
 	activeRules = value;
 	notifyActiveRulesListeners();
