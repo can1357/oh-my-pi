@@ -306,6 +306,7 @@ export interface SessionViewState {
 	isRetryRequestInFlight: boolean;
 	retryAttempt: number;
 	isTtsrAbortPending: boolean;
+	ttsrAbortTarget: number | undefined;
 	hasInterruptibleInput: boolean;
 	autoResolvedThinkingLevel: Effort | undefined;
 	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;

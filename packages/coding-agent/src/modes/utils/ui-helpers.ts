@@ -5,7 +5,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
@@ -25,7 +25,11 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { isLiveTranscriptMessage } from "../../session/transcript/messages";
+import {
+	isLiveTranscriptMessage,
+	isUserTurnInitiator,
+	TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+} from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -61,7 +65,7 @@ import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock, turnUsageTarget } from "../controllers/event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
@@ -340,6 +344,60 @@ export function imageLinksForMessage(
 	});
 }
 
+/**
+ * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
+ * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
+ * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
+ * turn did end. A row outside the model's context or a hidden record saved while the rerun waits (a voice
+ * turn, a background dispatch breadcrumb, a background job's result) is looked past; a saved rewind
+ * cancellation is not. The reminder is
+ * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
+ * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
+ * The empty aborted tail the loop appends after a tool-use response the rewind interrupted counts as that response.
+ */
+function rewoundByStreamRule(
+	messages: readonly AgentMessage[],
+	index: number,
+	pendingTarget: number | undefined,
+): boolean {
+	const reply = messages[index];
+	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
+	for (let next = index + 1; next < messages.length; next++) {
+		const message = messages[next];
+		if (message.role === "toolResult" || message.role === "developer") continue;
+		// Records saved while the rerun waits that start no turn are looked past: rows outside the model's
+		// context and hidden records (a finished background job's result). The rewind's reminder and a saved
+		// cancellation decide here.
+		if (
+			message.role === "custom" &&
+			(message.excludeFromContext === true || !message.display) &&
+			message.customType !== TTSR_REWIND_CANCELLED_MESSAGE_TYPE &&
+			message.customType !== "ttsr-injection" &&
+			!isUserTurnInitiator(message)
+		) {
+			continue;
+		}
+		return (
+			message.role === "custom" &&
+			message.customType === "ttsr-injection" &&
+			isRecord(message.details) &&
+			"matched" in message.details &&
+			!("deliveryId" in message.details)
+		);
+	}
+	if (pendingTarget === undefined) return false;
+	if (reply.timestamp === pendingTarget) return true;
+	// A rule that fired after a response ended with `toolUse` leaves that response as the target: the loop
+	// unwinds through its tools and appends an empty aborted tail, which belongs to the same rewind.
+	if (reply.content.length > 0) return false;
+	for (let previous = index - 1; previous >= 0; previous--) {
+		const message = messages[previous];
+		if (message.role === "toolResult" || message.role === "developer") continue;
+		if (message.role === "custom" && message.excludeFromContext === true) continue;
+		return message.role === "assistant" && message.timestamp === pendingTarget;
+	}
+	return false;
+}
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block
@@ -874,12 +932,23 @@ export class UiHelpers {
 						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => ctx.toolActivity !== "hidden" }),
 					);
 				}
-				const turnSummary = turnUsage.add(message);
+				// A rewound reply's run goes on in its rerun, as on the live path; if none follows, the turn
+				// closes on it (a clipped replay that missed the run's start shows no totals there either).
+				// The session's pending rewind is the live branch's: a replica (any branch, no controller to
+				// settle it later) does not take it. It holds between a scheduled continuation's loops too,
+				// while nothing streams and the rerun is still due.
+				const rewound = rewoundByStreamRule(messages, i, replica ? undefined : ctx.viewSession.ttsrAbortTarget);
+				const turnSummary = turnUsage.add(
+					message,
+					rewound
+						? { target: runStartUnseen ? undefined : turnUsageTarget(ctx, lastSegment ?? assistant) }
+						: undefined,
+				);
 				if (lastSegment) assistant.turnUsage.set(undefined);
 				(lastSegment ?? assistant).turnUsage.set(runStartUnseen ? undefined : turnSummary);
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
-				if (message.stopReason !== "toolUse") runStartUnseen = false;
+				if (message.stopReason !== "toolUse" && !rewound) runStartUnseen = false;
 				const request = assistantUsageIsBilled(message.usage)
 					? requestUsage(message, turnUsage.startedAt, items)
 					: undefined;
@@ -1009,7 +1078,12 @@ export class UiHelpers {
 					resolveTodoSnapshot();
 				}
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
-				// is counted whole.
+				// is counted whole. A saved rewind cancellation closes the turn on the rewound reply, as live,
+				// and the next run starts after it in view.
+				if (message.role === "custom" && message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE) {
+					turnUsage.settleRewound();
+					runStartUnseen = false;
+				}
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
 					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
@@ -1020,6 +1094,10 @@ export class UiHelpers {
 			}
 		}
 		flushPendingUsage();
+		// An idle transcript has no rerun coming; a streaming one, or a pending rewind's, may still bring it.
+		// A replica's history gets no later events: its tally settles here whatever the live session does.
+		const rerunDue = !replica && (ctx.viewSession.isStreaming || ctx.viewSession.isTtsrAbortPending);
+		if (!rerunDue) turnUsage.settleRewound();
 
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.
@@ -1039,8 +1117,9 @@ export class UiHelpers {
 			resolveTodoSnapshot();
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
-		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
-		if (!resume && !ctx.viewSession.isStreaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run, but a turn
+		// whose rewind's rerun is still due keeps its prompt's clock.
+		if (!resume && !rerunDue) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps

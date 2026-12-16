@@ -31,6 +31,7 @@ import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type:
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { SessionManager } from "./session-manager";
+import { TTSR_REWIND_CANCELLED_MESSAGE_TYPE } from "./transcript/messages";
 import { TtsrToolInspector } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
@@ -109,6 +110,8 @@ export class TtsrCoordinator {
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
+	/** Timestamp of the reply the pending abort interrupted (the retry's target). */
+	#abortTarget: number | undefined;
 	#retryToken = 0;
 	#resumePromise: Promise<void> | undefined;
 	#resumeResolve: (() => void) | undefined;
@@ -139,6 +142,11 @@ export class TtsrCoordinator {
 	/** Whether a TTSR-triggered stream abort is awaiting its continuation. */
 	get abortPending(): boolean {
 		return this.#abortPending;
+	}
+
+	/** Timestamp of the reply a pending TTSR abort interrupted; undefined while none is pending. */
+	get abortTarget(): number | undefined {
+		return this.#abortPending ? this.#abortTarget : undefined;
 	}
 
 	/** Current resume gate awaited by post-prompt recovery. */
@@ -808,6 +816,7 @@ export class TtsrCoordinator {
 		if (!shouldInterrupt) return false;
 
 		this.#abortPending = true;
+		this.#abortTarget = targetTimestamp;
 		this.#ensureResumePromise();
 		const abortReason = this.#formatAbortReason(matches);
 		this.#host.agent.abort(
@@ -904,27 +913,46 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					onSkip: () => this.resolveResume(),
-					onError: () => this.resolveResume(),
+					onSkip: () => this.#cancelRetryIfCurrent(retryToken),
+					onError: () => this.#cancelRetryIfCurrent(retryToken),
 				});
 			},
 			{
 				delayMs: 50,
-				// A skipped retry (the user's abort cancelled it) must not leave the latch for the next abort.
-				onSkip: () => {
-					if (this.#retryToken === retryToken) this.#cancelRetry();
-				},
+				// A skipped retry (the user's abort cancelled it) must not leave the latch for the next abort,
+				// and the rewound request stays the last of its turn.
+				onSkip: () => this.#cancelRetryIfCurrent(retryToken),
 			},
 		);
 		return true;
 	}
 
-	/** Drops a scheduled interrupt retry: clears the abort latch and its pending injections, then resumes. */
+	/**
+	 * Drops a scheduled interrupt retry: clears the abort latch and its pending injections, reports the
+	 * rewind cancelled (the rewound request stays the last of its turn), then resumes. A hidden record saves
+	 * the cancellation too, so a transcript replay (including a parked view's catch-up) ends the turn there.
+	 */
 	#cancelRetry(): void {
 		this.#abortPending = false;
 		this.#pendingInjections = [];
 		this.#pendingExcerpts = {};
 		this.#dropLoopToolBuckets();
+		this.#host.sessionManager.appendCustomMessageEntry(
+			TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+			"",
+			false,
+			undefined,
+			"agent",
+			undefined,
+			true,
+		);
+		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
 		this.resolveResume();
+	}
+
+	/** {@link cancelRetry} unless a newer interrupt took over the retry; then only resumes. */
+	#cancelRetryIfCurrent(retryToken: number): void {
+		if (this.#retryToken === retryToken) this.#cancelRetry();
+		else this.resolveResume();
 	}
 }

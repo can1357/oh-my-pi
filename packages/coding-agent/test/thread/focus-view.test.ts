@@ -137,6 +137,7 @@ function focusHarness(): FocusHarness {
 					streamingAtAgentStart.push(focus.controller?.target?.isStreaming === true);
 				events.push(event);
 			},
+			noteEmitted() {},
 			resetTranscriptAnchors() {},
 			watchRequests() {},
 			restorePendingReply() {},

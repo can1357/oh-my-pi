@@ -53,6 +53,12 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
 
+/**
+ * Hidden record, outside LLM context, that a TTSR rewind ended without its rerun: transcript replay closes the
+ * turn on the rewound reply there, as the live `ttsr_rewind_cancelled` event does.
+ */
+export const TTSR_REWIND_CANCELLED_MESSAGE_TYPE = "ttsr-rewind-cancelled";
+
 /** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
 export interface LiveTurn {
 	role: "user" | "assistant";
