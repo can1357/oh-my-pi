@@ -49,6 +49,9 @@ auth "anthropic" {
 		// grant from before one of these scopes falls back to its own scopes.
 		scopes "user:profile" "user:inference" "user:sessions:claude_code" "user:mcp_servers" \
 			"user:file_upload" "user:plugins"
+		// Claude Code adds voice-call permission to a login on its first `/voice call`
+		// (`voice_scope_expansion`); omp asks the same way when a Claude call starts.
+		on-demand-scopes "user:voice"
 		// 1-year logins (`anthropic-long-lived.kdl`) store no refresh token and must
 		// never refresh: fail them locally with a re-login error.
 		require "refresh"
@@ -65,6 +68,8 @@ auth "anthropic" {
 			refresh-expires-in "refresh_token_expires_in"
 			account-id "account.uuid"
 			email "account.email_address"
+			// What the grant now holds: tells whether an on-demand scope (voice) was added.
+			scope "scope"
 		}
 		after-refresh hook="anthropic-identity"
 	}

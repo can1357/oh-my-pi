@@ -704,6 +704,9 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 			case "scopes":
 				refresh.scopes = stringList(child);
 				break;
+			case "on-demand-scopes":
+				refresh.onDemandScopes = stringList(child);
+				break;
 			case "window-ms":
 				refresh.windowMs = singleInt(child);
 				break;

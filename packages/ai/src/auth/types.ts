@@ -339,8 +339,10 @@ export interface CredentialDisabledEvent {
  * - `auth-recovery`: a provider rejected the bearer with a 401.
  * - `usage-probe`: a background usage poll; advisory, so a definitive refresh
  *   failure never disables the credential (an interactive request decides).
+ * - `scope-expansion`: also ask for the provider's on-demand scopes, the permission a
+ *   feature adds to a login when first used (Anthropic voice calls).
  */
-export type OAuthRefreshReason = "auth-recovery" | "usage-probe";
+export type OAuthRefreshReason = "auth-recovery" | "usage-probe" | "scope-expansion";
 
 /** Configuration supplied when constructing credential storage. */
 export type AuthStorageOptions = {

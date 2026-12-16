@@ -417,6 +417,7 @@ auth "anthropic" {
         token url="…" body="json" { headers { User-Agent "…" } }   // defaults to the login token request
         require "projectId"
         scopes "user:profile" "user:inference"   // sent space-joined as `scope`; a 400 `invalid_scope` retries once without it
+        on-demand-scopes "user:voice"            // added to `scopes` only by a `scope-expansion` refresh (a feature's first use)
         window-ms 300000                         // renew this close to expiry (default 60000)
         dead-grant "invalid_grant" except-description="account_on_hold"   // only 400/401 refusals with these codes disable the login
         credential { … }                        // defaults to the login map

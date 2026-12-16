@@ -63,8 +63,12 @@ async function loginClient(policy: CompiledAuthProvider, signal?: AbortSignal) {
 
 function createRequestRefresh(rule: RequestRefresh, policy: CompiledAuthProvider): Refresher {
 	const provider = policy.id;
-	const scope = rule.scopes?.join(" ");
+	const routineScope = rule.scopes?.join(" ");
+	const expandedScope = rule.onDemandScopes?.length
+		? [...(rule.scopes ?? []), ...rule.onDemandScopes].join(" ")
+		: routineScope;
 	return async (credentials, signal, reason) => {
+		const scope = reason === "scope-expansion" ? expandedScope : routineScope;
 		for (const field of rule.require) {
 			if (!credentials[field as keyof OAuthCredentials]) {
 				throw new AIError.OAuthError(`${provider} credentials are missing ${field}; sign in again`, {

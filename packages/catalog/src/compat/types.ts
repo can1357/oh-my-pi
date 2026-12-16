@@ -596,6 +596,11 @@ export type CompiledRefresh =
 			require: string[];
 			/** Sent space-joined as `scope`; a 400 `invalid_scope` retries once without it. */
 			scopes?: string[];
+			/**
+			 * Asked for on top of `scopes` only by a `scope-expansion` refresh: permission a feature
+			 * adds to a login when first used (Anthropic voice calls), never on routine renewals.
+			 */
+			onDemandScopes?: string[];
 			/** Refresh once the access token is this close to expiry; the engine default otherwise. */
 			windowMs?: number;
 			/** When set, only these refusals disable the login; every other refresh failure keeps it. */

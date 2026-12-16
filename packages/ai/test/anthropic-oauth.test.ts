@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { mergeRefreshedCredential } from "@oh-my-pi/pi-ai/auth/refresh";
-import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth/types";
+import type { OAuthCredential, OAuthRefreshReason } from "@oh-my-pi/pi-ai/auth/types";
 import { isDefinitiveOAuthFailure } from "@oh-my-pi/pi-ai/error";
 import { claudeCodeAxiosVersion, getClaudeCodeVersion } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
@@ -39,10 +39,10 @@ function spyGlobalFetch(handler: (input: string | URL | Request, init?: RequestI
 	return vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(handler, { preconnect: fetch.preconnect }));
 }
 
-async function refreshAnthropic(credentials: OAuthCredentials) {
+async function refreshAnthropic(credentials: OAuthCredentials, reason?: OAuthRefreshReason) {
 	const refresh = getProviderDefinition("anthropic")?.refreshToken;
 	if (!refresh) throw new Error("anthropic refresh is unavailable");
-	return refresh(credentials);
+	return refresh(credentials, undefined, reason);
 }
 
 describe("anthropic oauth alignment", () => {
@@ -120,6 +120,25 @@ describe("anthropic oauth alignment", () => {
 		expect(result.expires).toBeGreaterThanOrEqual(before + 7_200_000);
 		expect(result.orgId ?? result.orgName).toBeUndefined();
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks for voice-call permission only on a scope-expansion refresh, and records what was granted", async () => {
+		const requested: string[] = [];
+		spyGlobalFetch(async (_input, init) => {
+			requested.push(JSON.parse(String(init?.body)).scope);
+			return Response.json({
+				access_token: "a2",
+				refresh_token: "r2",
+				expires_in: 3600,
+				scope: "user:inference user:profile user:voice",
+			});
+		});
+		await refreshAnthropic({ access: "a", refresh: "r", expires: 0 });
+		const expanded = await refreshAnthropic({ access: "a", refresh: "r", expires: 0 }, "scope-expansion");
+
+		expect(requested[0]?.split(" ")).not.toContain("user:voice");
+		expect(requested[1]?.split(" ")).toContain("user:voice");
+		expect(expanded.scope).toBe("user:inference user:profile user:voice");
 	});
 
 	it("keeps the login-stated grant end unless a refresh reports an earlier one", () => {
