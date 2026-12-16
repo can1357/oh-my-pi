@@ -43,6 +43,7 @@ definePainter("md", (node, cx) => {
 		marks: props.marks,
 		hyperlinks: cx.hyperlinks,
 		textSizing: cx.textSizing,
+		softWraps: cx.softWraps,
 		linkSchemes: schemes.length > 0 ? schemes : undefined,
 	});
 	if (frame.rows.length === 0) return EMPTY_BLOCK;

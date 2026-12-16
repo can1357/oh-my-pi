@@ -27,6 +27,24 @@ function mount(lines: readonly string[] | Signal<readonly string[]>, options: Te
 	return layer;
 }
 
+function mountMarkdown(text: string): void {
+	copied = [];
+	term = createTestTerminal(() => ({ main: <md text={text} /> }), {
+		columns: 20,
+		rows: 14,
+		screen: () => "fullscreen",
+		copySelection: picked => copied.push(picked),
+	});
+}
+
+/** Drags from the first cell to the end of the last non-empty row (or `to`) and releases. */
+function selectRows(to?: { row: number; col: number }): void {
+	const last = term.screen().findLastIndex(row => row.trim() !== "");
+	mouse("press", 0, 0);
+	mouse("drag", to?.row ?? last, to?.col ?? 19);
+	mouse("release", to?.row ?? last, to?.col ?? 19, "none");
+}
+
 function mouse(
 	action: MouseEvent["action"],
 	row: number,
@@ -213,5 +231,51 @@ describe("fullscreen transcript pointer", () => {
 		mouse("press", 0, 2);
 		mouse("release", 0, 5);
 		expect(copied).toEqual(["HiZ"]);
+	});
+});
+
+describe("fullscreen copy of wrapped markdown", () => {
+	it("rejoins a wrapped paragraph into one line, keeping a cut URL intact", () => {
+		const text = "alpha beta gamma delta https://example.com/some/long/path?q=1 end";
+		mountMarkdown(text);
+		expect(term.screen().filter(row => row.trim() !== "").length).toBeGreaterThan(3);
+		selectRows();
+		expect(copied).toEqual([text]);
+	});
+
+	it("rejoins list items without their continuation indent and keeps item boundaries", () => {
+		const text = "- one two three four five six\n- seven";
+		mountMarkdown(text);
+		selectRows();
+		expect(copied).toEqual([text]);
+	});
+
+	it("keeps paragraph boundaries as blank lines", () => {
+		const text = "first paragraph wraps past twenty\n\nsecond";
+		mountMarkdown(text);
+		selectRows();
+		expect(copied).toEqual([text]);
+	});
+
+	it("copies a partial selection across a wrap as the selected words on one line", () => {
+		mountMarkdown("alpha beta gamma delta epsilon zeta");
+		const [first, second] = term.screen();
+		expect(first).toStartWith("alpha beta gamma");
+		expect(second).toStartWith("delta epsilon zeta");
+		mouse("press", 0, 6);
+		mouse("drag", 1, 4);
+		mouse("release", 1, 4, "none");
+		expect(copied).toEqual(["beta gamma delta"]);
+	});
+
+	it("keeps copying table rows one per line", () => {
+		mountMarkdown("| a | b |\n|---|---|\n| one two three four | x |");
+		selectRows();
+		const rows = term
+			.screen()
+			.map(row => row.trimEnd())
+			.filter(row => row !== "");
+		expect(rows.length).toBeGreaterThan(3);
+		expect(copied).toEqual([rows.join("\n")]);
 	});
 });

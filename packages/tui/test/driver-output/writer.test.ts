@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { SOFT_WRAP_SPACE, SOFT_WRAP_START } from "@oh-my-pi/pi-tui/text/soft-wrap";
 import { duplicated, lines, Vt } from "./vt";
 
 const CURSOR_HIDE = "\x1b[?25l";
@@ -234,6 +235,22 @@ describe("fullscreen", () => {
 		expect(vt.transcript()).toEqual(["a", "b", "status"]);
 		expect(vt.present({ history: { id: 2, rows: ["b"] }, viewport: ["status"], cursor: null })).toBe(2);
 		expect(vt.transcript()).toEqual(["a", "b", "status"]);
+	});
+});
+
+describe("soft-wrap marks", () => {
+	const rows = [`one${SOFT_WRAP_SPACE}`, `${SOFT_WRAP_START}two`];
+
+	it.each([
+		["viewport", { viewport: rows, cursor: null }],
+		["history", { history: { id: 1, rows }, viewport: ["status"], cursor: null }],
+		["fullscreen", { viewport: [], cursor: null, fullscreen: rows }],
+	] as const)("never reach the terminal in a %s frame", (_kind, frame) => {
+		const vt = new Vt({ rows: 6 });
+		const mark = vt.writes.length;
+		vt.present(frame);
+		expect(vt.since(mark)).not.toContain("pi-wrap");
+		expect(vt.screen().slice(0, 2)).toEqual(["one", "two"]);
 	});
 });
 

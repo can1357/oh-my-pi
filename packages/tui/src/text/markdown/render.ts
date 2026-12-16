@@ -20,6 +20,7 @@ import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
+import { wrapSoft } from "../soft-wrap";
 import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
@@ -104,6 +105,12 @@ export interface MarkdownOptions {
 	 * copying the whole block yields the hairlines, not the fence markdown.
 	 */
 	readonly codeFrame?: boolean;
+	/**
+	 * Mark the rows a paragraph, list item, quote or code line wraps onto ({@link wrapSoft}) so a
+	 * host that copies rows can rejoin them (default false). The rows must go through the frame
+	 * writer, which removes the marks.
+	 */
+	readonly softWraps?: boolean;
 }
 
 /** A code row drawn at column 0 of the full width, outside every container. */
@@ -136,6 +143,8 @@ const SGR_RESET = "\x1b[0m";
 
 interface Renderer {
 	readonly options: MarkdownOptions;
+	/** Wraps prose and code lines: {@link wrapSoft} when the rows carry soft-wrap marks. */
+	readonly wrap: (text: string, width: number) => string[];
 	readonly styles: MarkdownStyles;
 	readonly inline: InlineEnvironment;
 	/** Context of top-level prose. */
@@ -199,11 +208,11 @@ function renderBlocks(r: Renderer, tokens: readonly Token[], width: number, ctx:
 function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContext): Row[] {
 	switch (token.type) {
 		case "paragraph":
-			return wrap(renderInline(r.inline, (token as Tokens.Paragraph).tokens, ctx), width);
+			return r.wrap(renderInline(r.inline, (token as Tokens.Paragraph).tokens, ctx), width);
 		case "text": {
 			const text = token as Tokens.Text;
 			const inline = text.tokens ? renderInline(r.inline, text.tokens, ctx) : ctx.text(text.text);
-			return wrap(inline, width);
+			return r.wrap(inline, width);
 		}
 		case "heading":
 			return wrap(renderHeading(r, token as Tokens.Heading, ctx), width);
@@ -437,7 +446,8 @@ function renderColumns(
 
 /** The renderer of blocks drawn beside others or inside a box: literal code rows (column 0 of the full row) take their indented form. */
 function boxedRenderer(r: Renderer): Renderer {
-	return r.options.codeIndent === 0 ? { ...r, options: { ...r.options, codeIndent: 2 } } : r;
+	if (r.options.codeIndent !== 0 && r.wrap === wrap) return r;
+	return { ...r, wrap, options: r.options.codeIndent === 0 ? { ...r.options, codeIndent: 2 } : r.options };
 }
 
 /** A row's text (a literal row's, for blocks a {@link boxedRenderer} drew, has none). */
@@ -922,9 +932,9 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
 		const line = mayHaveUrl ? linkUrls(lines[i]!) : lines[i]!;
-		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
+		if (indent > 0) out.push(...r.wrap(spaces(indent) + line, width));
 		else if (line === "") out.push({ literal: "" });
-		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
+		else for (const literal of r.wrap(line, r.fullWidth)) out.push({ literal });
 	}
 	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
 	return out;
@@ -1124,6 +1134,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	const latex: LatexOptions = { trueColor: options.theme.depth === "truecolor", italics: options.theme.italics };
 	return {
 		options,
+		wrap: options.softWraps ? wrapSoft : wrap,
 		styles,
 		inline: {
 			styles,
@@ -1358,6 +1369,7 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
+		options.softWraps ?? false,
 		options.linkSchemes?.join(",") ?? "",
 		links,
 	].join("|");

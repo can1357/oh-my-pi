@@ -3,6 +3,7 @@ import type { MouseEvent } from "../driver/contract";
 import { withImageGutter } from "../driver/images/viewport";
 import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
+import { type SoftWrapRow, softWrapRow } from "../text/soft-wrap";
 import type { Theme } from "../theme/contract";
 import type { SelectionMotion } from "./backend";
 import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
@@ -213,20 +214,38 @@ export class TranscriptPointer {
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
-		const lines: string[] = [];
+		const picked: { text: string; left: number; right: number; soft: SoftWrapRow | undefined }[] = [];
 		for (let row = bounds.first; row <= bounds.last; row++) {
 			const raw = doc.line(row);
+			// Offsets of the marks index the visible text, which sized text (OSC 66) reshapes.
+			const soft = raw.includes("\x1b]66;") ? undefined : softWrapRow(raw);
 			if (row !== bounds.first && row !== bounds.last) {
-				lines.push(plainTranscriptText(raw).trimEnd());
+				const text = plainTranscriptText(raw);
+				picked.push({ text, left: 0, right: text.length, soft });
 				continue;
 			}
 			const { text, cells } = transcriptLine(raw);
 			const left =
 				row === bounds.first ? (cells.find(cell => cell.col + cell.width > bounds.start)?.start ?? text.length) : 0;
 			const right = row === bounds.last ? (cells.findLast(cell => cell.col < bounds.end)?.end ?? 0) : text.length;
-			lines.push(text.slice(left, right).trimEnd());
+			picked.push({ text, left, right, soft });
 		}
-		const text = lines.join("\n");
+		// A row the wrap split from the row above rejoins it: with the whitespace the wrap replaced, or
+		// with nothing where it cut a word; the continued row's indent and padding are not copied.
+		let text = "";
+		for (let i = 0; i < picked.length; i++) {
+			const row = picked[i]!;
+			const above = picked[i - 1];
+			const below = picked[i + 1];
+			const joinsAbove = above?.soft?.end !== undefined && row.soft?.start !== undefined;
+			const joinsBelow = row.soft?.end !== undefined && below?.soft?.start !== undefined;
+			const from = joinsAbove ? Math.max(row.left, row.soft!.start!) : row.left;
+			const to = joinsBelow ? Math.min(row.right, row.soft!.end!) : row.right;
+			const piece = row.text.slice(from, to).trimEnd();
+			if (i === 0) text = piece;
+			else if (!joinsAbove) text += `\n${piece}`;
+			else if (piece) text += (text === "" || text.endsWith("\n") ? "" : above!.soft!.joiner) + piece;
+		}
 		if (!text) return false;
 		this.host.copy(text);
 		return true;
