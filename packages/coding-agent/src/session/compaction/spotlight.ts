@@ -176,13 +176,11 @@ export function buildRegionBrief(region: ShakeRegion, maxChars: number): string 
 	const header =
 		region.kind === "toolResult" || region.kind === "toolExchange"
 			? `[t${region.turnIndex} ${region.toolName}${region.toolArgsSummary ? ` ${region.toolArgsSummary}` : ""}${region.isError ? " ERROR" : ""}]`
-			: region.kind === "toolCallArg"
-				? `[t${region.turnIndex} call ${region.toolName}.${region.argKey}${region.toolArgsSummary ? ` ${region.toolArgsSummary}` : ""}]`
-				: region.kind === "block"
-					? `[t${region.turnIndex} ${region.label} block ~${region.tokens}t]`
-					: region.kind === "thinking"
-						? `[t${region.turnIndex} assistant thinking ~${region.tokens}t]`
-						: `[t${region.turnIndex} ${region.label} prose ~${region.tokens}t]`;
+			: region.kind === "block"
+				? `[t${region.turnIndex} ${region.label} block ~${region.tokens}t]`
+				: region.kind === "thinking"
+					? `[t${region.turnIndex} assistant thinking ~${region.tokens}t]`
+					: `[t${region.turnIndex} ${region.label} prose ~${region.tokens}t]`;
 
 	const budget = Math.max(40, maxChars - header.length - 1);
 	const lines = region.originalText
@@ -353,8 +351,6 @@ export async function rankShakeRegionsWithSpotlight(
 		if (region.kind === "toolExchange") {
 			if (toolResultCallIds.has(region.toolCallId) || seenExchangeCallIds.has(region.toolCallId)) continue;
 			seenExchangeCallIds.add(region.toolCallId);
-		} else if (region.kind === "toolCallArg") {
-			if (toolResultCallIds.has(region.toolCallId)) continue;
 		}
 		primaryIndices.push(i);
 	}
@@ -469,14 +465,14 @@ export async function rankShakeRegionsWithSpotlight(
 			const idx = primaryIndices[p];
 			const region = regions[idx];
 			rawScores[idx] = normalizedItems[p];
-			if (region.kind === "toolResult" || region.kind === "toolCallArg" || region.kind === "toolExchange") {
+			if (region.kind === "toolResult" || region.kind === "toolExchange") {
 				const prev = scoreByToolCallId.get(region.toolCallId) ?? 0;
 				if (normalizedItems[p] > prev) scoreByToolCallId.set(region.toolCallId, normalizedItems[p]);
 			}
 		}
 		for (let i = 0; i < regions.length; i++) {
 			const region = regions[i];
-			if (region.kind === "toolCallArg" || region.kind === "toolExchange") {
+			if (region.kind === "toolExchange") {
 				const paired = scoreByToolCallId.get(region.toolCallId);
 				if (paired !== undefined) rawScores[i] = paired;
 			}

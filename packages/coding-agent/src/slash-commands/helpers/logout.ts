@@ -1,6 +1,5 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
-import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../modes/view-model/chrome/format";
+import { authPolicyFor, providerAccessOff, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
@@ -37,7 +36,7 @@ function oauthDetail(provider: string, row: StoredAuthCredential, label: string)
 	if (credential.type === "api_key") return `stored API key #${row.id}`;
 	const parts: string[] = [];
 	// Signed in, but the grant lacks the provider's `required-scope`.
-	if (providerAccessOff(provider, credential.scope)) parts.push(`${connectedProviderName(provider)} off`);
+	if (providerAccessOff(provider, credential.scope)) parts.push(`${providerDisplayName(provider)} off`);
 	const email = nonEmpty(credential.email);
 	const accountId = nonEmpty(credential.accountId);
 	const projectId = nonEmpty(credential.projectId);
@@ -108,7 +107,7 @@ export function toLogoutAccounts(
 			const label = linked ? (nonEmpty(credential.email) ?? "Account") : oauthLabel(row);
 			const detail = linked
 				? providerAccessOff(loginProvider, credential.scope)
-					? `Connected · ${connectedProviderName(loginProvider)} off`
+					? `Connected · ${providerDisplayName(loginProvider)} off`
 					: "Connected"
 				: oauthDetail(provider, row, label);
 			const active =

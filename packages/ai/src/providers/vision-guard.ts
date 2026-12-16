@@ -1,17 +1,46 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, ImageContent, Model, TextContent } from "../types";
+import type { Api, ImageContent, Model, TextContent, UserContentBlock } from "../types";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
+export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
+export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
+
+/**
+ * Flatten `audio` and `video` blocks for providers that only speak text + images:
+ * videos degrade to their contact-sheet preview image (if present) and audio degrades
+ * to a placeholder note. Returns the original array when no audio/video blocks appear.
+ */
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+): ReadonlyArray<TextContent | ImageContent> {
+	if (!content.some(block => block.type === "audio" || block.type === "video")) {
+		return content as ReadonlyArray<TextContent | ImageContent>;
+	}
+	const out: Array<TextContent | ImageContent> = [];
+	for (const block of content) {
+		if (block.type === "text" || block.type === "image") {
+			out.push(block);
+		} else if (block.type === "video") {
+			if (block.preview) out.push(block.preview);
+			else out.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
+		} else if (block.type === "audio") {
+			out.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+		}
+	}
+	return out;
+}
+
 export function partitionVisionContent(
-	content: ReadonlyArray<TextContent | ImageContent>,
+	content: ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 ): {
 	textBlocks: TextContent[];
 	imageBlocks: ImageContent[];
 	omittedImages: boolean;
 } {
-	const textBlocks = content.filter((block): block is TextContent => block.type === "text");
-	const imageBlocks = content.filter((block): block is ImageContent => block.type === "image");
+	const flattened = flattenFallbackMediaBlocks(content);
+	const textBlocks = flattened.filter((block): block is TextContent => block.type === "text");
+	const imageBlocks = flattened.filter((block): block is ImageContent => block.type === "image");
 	return {
 		textBlocks,
 		imageBlocks: supportsImages ? imageBlocks : [],

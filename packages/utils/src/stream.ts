@@ -1,5 +1,6 @@
 const trailingEvents = new WeakSet<ServerSentEvent>();
 
+import { setImmediate } from "node:timers/promises";
 import { abortableSource } from "./abortable";
 import { parseStreamingJson } from "./json-parse";
 import { isWhitespace } from "./json-lexer";
@@ -630,6 +631,76 @@ export async function* readSseEvents(
 	}
 }
 
+/** Maximum input per cooperative parse turn (bytes for byte input, UTF-16 code units for text). */
+export const JSONL_PARSE_WINDOW = 64 * 1024;
+
+/** Cut at a physical newline, exceeding the window only if the first line itself does not fit. */
+export function jsonlWindowEnd(buffer: string | Uint8Array, start: number, window: number): number {
+	const limit = start + window;
+	if (limit >= buffer.length) return buffer.length;
+	let newline: number;
+	if (typeof buffer === "string") {
+		newline = buffer.lastIndexOf("\n", limit - 1);
+		if (newline < start) newline = buffer.indexOf("\n", limit);
+	} else {
+		newline = buffer.lastIndexOf(LF, limit - 1);
+		if (newline < start) newline = buffer.indexOf(LF, limit);
+	}
+	return newline === -1 ? buffer.length : newline + 1;
+}
+
+interface LenientJsonlOptions {
+	onMalformedRecord?: () => void;
+}
+
+function* parseJsonlWindows<T>(buffer: string, options: LenientJsonlOptions, budget: number): Generator<void, T[]> {
+	let entries: T[] | undefined;
+	let cursor = 0;
+	let window = budget;
+	let work = 0;
+	while (cursor < buffer.length) {
+		const end = jsonlWindowEnd(buffer, cursor, window);
+		const attempted = end - cursor;
+		// Count attempted input, not just consumed bytes: a malformed line near
+		// the start can otherwise trigger many parses in the same turn.
+		if (work > 0 && work + attempted > budget) {
+			yield;
+			work = 0;
+		}
+		work += attempted;
+		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor, end);
+		if (values.length > 0) {
+			const batch = values as T[];
+			if (!entries) entries = batch;
+			else for (const entry of batch) entries.push(entry);
+		}
+		if (error) {
+			let malformedStart = read;
+			while (malformedStart < buffer.length && isWhitespace(buffer.charCodeAt(malformedStart))) malformedStart++;
+			const nextNewline = buffer.indexOf("\n", malformedStart);
+			const malformedEnd = nextNewline === -1 ? buffer.length : nextNewline;
+			if (buffer.substring(malformedStart, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
+			if (nextNewline === -1) break;
+			cursor = nextNewline + 1;
+			// In cooperative mode start at one line after an error, then widen again on success.
+			window = Number.isFinite(budget) ? 1 : budget;
+		} else if (done) {
+			cursor = end;
+			window = Math.min(budget, Math.max(window, attempted) * 2);
+		} else if (read !== cursor) {
+			cursor = read;
+		} else if (end < buffer.length) {
+			// Bun accepts a JSON value split over multiple physical lines. Retry
+			// the unfinished value with a larger window, not as a malformed line.
+			window = Math.max(window, attempted) * 2;
+		} else {
+			if (buffer.substring(cursor).trim().length > 0) options.onMalformedRecord?.();
+			break;
+		}
+	}
+	return entries ?? [];
+}
+
 /**
  * Parse a complete JSONL string, skipping malformed lines instead of throwing.
  *
@@ -642,40 +713,21 @@ export async function* readSseEvents(
  * const entries = parseJsonlLenient<MyType>(fileContents);
  * ```
  */
-export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecord?: () => void } = {}): T[] {
-	let entries: T[] | undefined;
-	let cursor = 0;
-	const len = buffer.length;
+export function parseJsonlLenient<T>(buffer: string, options: LenientJsonlOptions = {}): T[] {
+	// With no work limit the iterator runs straight to completion.
+	const windows = parseJsonlWindows<T>(buffer, options, Number.POSITIVE_INFINITY);
+	let result = windows.next();
+	while (!result.done) result = windows.next();
+	return result.value;
+}
 
-	while (cursor < len) {
-		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor);
-		if (values.length > 0) {
-			const ext = values as T[];
-			if (!entries) {
-				entries = ext;
-			} else {
-				// A batch after a malformed line may exceed the argument limit of push(...values).
-				for (const entry of ext) entries.push(entry);
-			}
-		}
-		if (error) {
-			let malformedStart = read;
-			while (malformedStart < len && isWhitespace(buffer.charCodeAt(malformedStart))) {
-				malformedStart++;
-			}
-			const nextNewline = buffer.indexOf("\n", malformedStart);
-			const malformedEnd = nextNewline === -1 ? len : nextNewline;
-			if (buffer.substring(malformedStart, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
-			if (nextNewline === -1) break;
-			cursor = nextNewline + 1;
-			continue;
-		}
-		if (read === cursor) {
-			if (buffer.substring(cursor).trim().length > 0) options.onMalformedRecord?.();
-			break;
-		}
-		cursor = read;
-		if (done) break;
+/** Lenient full-content parsing that yields to the event loop between newline-cut windows. */
+export async function parseJsonlLenientAsync<T>(buffer: string, options: LenientJsonlOptions = {}): Promise<T[]> {
+	const windows = parseJsonlWindows<T>(buffer, options, JSONL_PARSE_WINDOW);
+	let result = windows.next();
+	while (!result.done) {
+		await setImmediate();
+		result = windows.next();
 	}
-	return entries ?? [];
+	return result.value;
 }
