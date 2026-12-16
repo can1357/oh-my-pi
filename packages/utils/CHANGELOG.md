@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed project dotenv values derived from IPC markers leaking into custom tool environments ([#15632](https://github.com/can1357/oh-my-pi/pull/15632) by [@Komzpa](https://github.com/Komzpa))
+- Fixed `bun run` failing with `EBADF: Bad file descriptor` in bash tool calls ([#15632](https://github.com/can1357/oh-my-pi/pull/15632) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed

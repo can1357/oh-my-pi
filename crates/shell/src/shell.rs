@@ -1296,11 +1296,39 @@ fn is_macos_malloc_stack_logging_var(key: &str) -> bool {
 	matches!(key, "MallocStackLogging" | "MallocStackLoggingNoCompact")
 }
 
+/// Node/Bun IPC channel environment variables.
+///
+/// These pointers describe the agent's own worker channel; a tool-call child
+/// that inherits them misinterprets fd 3 as its control channel and `bun run`
+/// inside a bash tool call dies with `EBADF: Bad file descriptor
+/// (posix_spawn())`.
+pub const NODE_IPC_CHANNEL_ENV_VARS: [&str; 2] =
+	["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"];
+
+/// Whether `key` is one of [`NODE_IPC_CHANNEL_ENV_VARS`].
+///
+/// Windows env names are case-insensitive, so `node_channel_fd` binds there
+/// like `NODE_CHANNEL_FD`.
+#[cfg(windows)]
+pub fn is_node_ipc_channel_var(key: &str) -> bool {
+	NODE_IPC_CHANNEL_ENV_VARS
+		.iter()
+		.any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// Whether `key` is one of [`NODE_IPC_CHANNEL_ENV_VARS`].
+///
+/// POSIX env names are case-sensitive.
+#[cfg(not(windows))]
+pub fn is_node_ipc_channel_var(key: &str) -> bool {
+	NODE_IPC_CHANNEL_ENV_VARS.contains(&key)
+}
+
 fn should_skip_env_var(key: &str) -> bool {
 	if exported_function_name(key.as_bytes()).is_some() {
 		return true;
 	}
-	if is_macos_malloc_stack_logging_var(key) {
+	if is_macos_malloc_stack_logging_var(key) || is_node_ipc_channel_var(key) {
 		return true;
 	}
 
