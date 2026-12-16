@@ -5,6 +5,7 @@
 ### Added
 
 - TSP `overlay` props take `meta` (muted text after the title) and `end` (a child drawn at the title row's end).
+- Added the TSP `hold` feature: an `editor` or `input` lists the keys whose holds it wants reported in its `hold` prop, and the terminal sends a `hold` event when one of those keys is held and again when the hold ends.
 
 ## [19.7.0] - 2026-12-15
 

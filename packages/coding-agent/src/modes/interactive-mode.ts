@@ -7823,7 +7823,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler {
 		return {
-			enabled: () => cfgSttEnabled.get(settings),
+			// Reactive (a field's `hold` prop follows it): the frame's dictation state is set exactly while stt.enabled is.
+			enabled: () => this.#frame.dictation() !== undefined,
+			hosted: () => this.shell.host?.feature("hold") === true,
 			onStart: () => void this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
 			onEnd: () => void this.#sttController?.stop(),
 		};
