@@ -3743,8 +3743,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			// Finish the pair wherever the markdown landed, even if we must republish it in a new root.
 			await updateResultSidecar(id, path.join(dir, `${id}.json`), finalized.structuredOutput);
 			const current = resultRoot();
-			if (!current) break;
-			if (dir !== current) continue;
+			if (current && dir !== current) continue;
 			outputPath = candidatePath;
 			outputMeta = {
 				lineCount: rawOutput.split("\n").length,

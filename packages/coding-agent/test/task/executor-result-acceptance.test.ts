@@ -336,6 +336,49 @@ describe("runSubprocess result acceptance", () => {
 		expect(AgentRegistry.global().staleAcceptedRuns()).toEqual([]);
 	});
 
+	it("reports the published pair when the remote parent sessionDir disappears after the sidecar write", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		let closed = false;
+		Object.defineProperty(parent, "sessionDir", {
+			get() {
+				if (closed) throw new Error("remote parent closed");
+				return artifactsDir;
+			},
+		});
+		const harness = createHarness();
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+		const data = { report: "accepted verdict" };
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitTerminalYield(data);
+			return true;
+		});
+		const persist = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await persist(file, content);
+			if (file === path.join(artifactsDir, `${AGENT_ID}.json`)) closed = true;
+			return bytes;
+		});
+
+		const result = await runSubprocess(
+			executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
+		);
+
+		const expectedOutput = JSON.stringify(data, null, 2);
+		expect(closed).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(expectedOutput);
+		expect(result.outputPath).toBe(path.join(artifactsDir, `${AGENT_ID}.md`));
+		expect(result.outputMeta).toEqual({
+			lineCount: expectedOutput.split("\n").length,
+			charCount: expectedOutput.length,
+		});
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.json`)).json()).toEqual(data);
+	});
+
 	it("finishes the old result pair when a parent continuation starts during the markdown write", async () => {
 		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
 		const next = path.join(artifactsDir, "next");
