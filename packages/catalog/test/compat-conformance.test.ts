@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import rules from "../src/compat/rules.json";
+import { resolveDecodedAudioBudget } from "../src/compat/request-size";
 import { getBundledModels, getBundledProviders } from "../src/models";
 
 /**
@@ -123,6 +124,20 @@ describe("compat rules conformance", () => {
 				// Provider-scoped family selectors must name a family of SOME class.
 				const known = rules.taxonomy.classes.some(cls => cls.families.some(f => f.id === rule.family));
 				if (!known) offenders.push(`family ${rule.family} (${rule.source})`);
+			}
+		}
+		expect(offenders).toEqual([]);
+	});
+
+	test("every bundled model with audio input resolves a decoded-audio budget", () => {
+		// Without one the coding agent never drops old recordings, and a long listening session ends in a provider
+		// rejection that every retry repeats (#22686). Declare the model line's budget beside its audio input.
+		const offenders: string[] = [];
+		for (const provider of getBundledProviders()) {
+			for (const model of getBundledModels(provider)) {
+				if (model.input.includes("audio") && !resolveDecodedAudioBudget(model)) {
+					offenders.push(`${provider}/${model.id}`);
+				}
 			}
 		}
 		expect(offenders).toEqual([]);

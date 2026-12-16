@@ -404,7 +404,7 @@ export const cfgImagesEvictionStep = register({
 		group: "Images",
 		label: "Image Eviction Step",
 		description:
-			"When a conversation holds more images (or image bytes) than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image past the limit.",
+			"When a conversation holds more images, image bytes or decoded audio than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image or recording past the limit.",
 		options: [
 			{ value: "0", label: "0%", description: "Drop exactly what is over; a cache break per new image" },
 			{ value: "10", label: "10%", description: "Small steps" },

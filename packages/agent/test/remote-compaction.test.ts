@@ -2499,6 +2499,43 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
+	test.each(["v2", "codex-v2"])(
+		"keeps a user's recording out of V2 replacement history, leaving a note naming its source (%s)",
+		async protocol => {
+			const { model, preparation } = protocolCase(
+				protocol,
+				{
+					messagesToSummarize: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "how is my tone here?" },
+								{
+									type: "audio",
+									data: Buffer.from("RIFF-recording").toString("base64"),
+									mimeType: "audio/wav",
+									durationSeconds: 35,
+									sourcePath: "local://take-1.wav",
+								},
+							],
+							timestamp: 1,
+						},
+					],
+				},
+				{ input: ["text", "image", "audio"] },
+			);
+			const { fetch } = recordFetch(() => compactionSse({ type: "compaction", encrypted_content: "enc_v2" }));
+
+			const result = await runCompact(preparation, model, { fetch });
+
+			// Replacement history replays verbatim on every later request, beyond the request-time audio budget.
+			const retained = JSON.stringify(getCompactionV2PreserveData(result.preserveData)?.replacementHistory);
+			expect(retained).toContain("how is my tone here?");
+			expect(retained).not.toContain("input_audio");
+			expect(retained).toContain("[audio omitted: compacted history; 35s; source: local://take-1.wav]");
+		},
+	);
+
 	test("retains custom turns the host marks as user-written in V2 replacement history", async () => {
 		const iso = (n: number) => new Date(n).toISOString();
 		const preparation = v2Preparation({
