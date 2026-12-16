@@ -6,7 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { MissingApiKeyError, OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
@@ -694,6 +694,60 @@ describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
 			{ exactOnly: true },
 		);
 		expect(resolved.model).toBe(later);
+	});
+
+	test("skips a candidate whose OAuth refresh is unavailable for a later credentialed one", async () => {
+		const [primary, later] = mockModels;
+		const getApiKey = vi.fn(async (model: Model, _sessionId?: string) => {
+			if (model === primary) throw new OAuthRefreshUnavailableError(model.provider, new Error("503"));
+			return "test-key";
+		});
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true },
+		);
+		expect(resolved.model).toBe(later);
+	});
+
+	test("leaves a transient OAuth refresh failure on the primary to the session's retries", async () => {
+		const [primary, parent] = mockModels;
+		const getApiKey = vi.fn(async (model: Model, _sessionId?: string) => {
+			if (model === primary) throw new OAuthRefreshUnavailableError(model.provider, new Error("503"));
+			return "test-key";
+		});
+		// Neither a lone per-call selector nor the parent fallback turns a transient refresh into a startup failure.
+		for (const [parentPattern, exactOnly] of [
+			[undefined, true],
+			["openai/gpt-4o", false],
+		] as const) {
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5"],
+				parentPattern,
+				{ getAvailable: () => [primary, parent], getApiKey },
+				undefined,
+				"spawn-id",
+				{ exactOnly },
+			);
+			expect(resolved).toMatchObject({ model: primary, authFallbackUsed: false });
+		}
+	});
+
+	test("probes a later upstream pin of the same aggregator model", async () => {
+		const groq = "openrouter/z-ai/glm-4.7@groq";
+		const hostKey = vi.fn((model: Model) => (route(model) === groq ? "host-key" : undefined));
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			[GLM_CEREBRAS, groq],
+			undefined,
+			{ getAvailable: () => [getBundledModel("openrouter", "z-ai/glm-4.7")!], getApiKey: async () => undefined },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: hostKey },
+		);
+		expect(route(resolved.model)).toBe(groq);
 	});
 
 	test("probes candidates through the child's host key callback, not the registry", async () => {

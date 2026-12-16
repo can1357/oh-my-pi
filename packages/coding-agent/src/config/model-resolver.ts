@@ -27,7 +27,7 @@ import type { ModelSpeed } from "./service-tier";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Api, ApiKey, Model, ModelSpec } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { MissingApiKeyError, OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -2105,19 +2105,25 @@ export async function resolveModelOverrideWithAuthFallback(
 
 	// A pool-restricted session throws when none of its accounts can serve a provider: that candidate
 	// just has no working credentials, and the restriction itself stays in force for the session.
-	const credentialFor = async (model: Model<Api>): Promise<"authenticated" | "keyless" | "missing"> => {
+	// A transient OAuth refresh failure is not a missing credential: a later candidate may serve, and
+	// otherwise the selection stays put so the session's own transient-error retries handle it.
+	const credentialFor = async (
+		model: Model<Api>,
+	): Promise<"authenticated" | "keyless" | "missing" | "unavailable"> => {
 		let key: ApiKey | undefined;
 		try {
 			key = options?.getApiKey ? await options.getApiKey(model) : await modelRegistry.getApiKey(model, sessionId);
 		} catch (error) {
 			if (error instanceof MissingApiKeyError) return "missing";
+			if (error instanceof OAuthRefreshUnavailableError) return "unavailable";
 			throw error;
 		}
 		// A host resolver function settles the key per request; supplying one is the credential.
 		if (typeof key === "function" || isAuthenticated(key)) return "authenticated";
 		return key === kNoAuth ? "keyless" : "missing";
 	};
-	if ((await credentialFor(primary.model)) !== "missing") {
+	const primaryCredential = await credentialFor(primary.model);
+	if (primaryCredential === "authenticated" || primaryCredential === "keyless") {
 		return { ...primary, authFallbackUsed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
@@ -2127,12 +2133,14 @@ export async function resolveModelOverrideWithAuthFallback(
 		: resolveConfiguredModelPatterns(modelPatterns, settings);
 	for (const pattern of candidatePatterns) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
-		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		if ((await credentialFor(candidate.model)) !== "missing") {
+		// One aggregator model pinned to another upstream is a distinct candidate with its own credential.
+		if (!candidate.model || routedModelsAreEqual(candidate.model, primary.model)) continue;
+		const credential = await credentialFor(candidate.model);
+		if (credential === "authenticated" || credential === "keyless") {
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
-	if (options?.exactOnly || !parentActiveModelPattern) {
+	if (options?.exactOnly || !parentActiveModelPattern || primaryCredential === "unavailable") {
 		return { ...primary, authFallbackUsed: false };
 	}
 
