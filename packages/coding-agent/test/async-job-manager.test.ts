@@ -1031,6 +1031,44 @@ describe("AsyncJobManager", () => {
 		expect(delivered).toEqual(["solo", "a", "b"]);
 	});
 
+	test("releases a wave's held results when its window ends while a member still runs, each settle restarting it", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ waveHoldMs: () => 1_000 });
+			const delivered: string[] = [];
+			manager.registerDeliverySink("Main", jobId => {
+				delivered.push(jobId);
+			});
+			const runs = new Map<string, PromiseWithResolvers<string>>();
+			for (const id of ["a", "b", "slow"]) {
+				const run = Promise.withResolvers<string>();
+				runs.set(id, run);
+				manager.register("task", id, () => run.promise, { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			}
+			const finish = async (id: string) => {
+				runs.get(id)!.resolve(`${id} done`);
+				await manager.getJob(id)?.promise;
+			};
+			const elapse = async (ms: number) => {
+				vi.advanceTimersByTime(ms);
+				await manager.drainDeliveries({ timeoutMs: 2_000 });
+			};
+
+			await finish("a");
+			await elapse(600);
+			// `b` settling restarts the window: `a`'s own would have ended at 1000ms.
+			await finish("b");
+			await elapse(600);
+			expect(delivered).toEqual([]);
+			await elapse(500);
+			expect(delivered).toEqual(["a", "b"]);
+			expect(manager.getJob("slow")?.status).toBe("running");
+
+			// The last member delivers at once.
+			await finish("slow");
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+			expect(delivered).toEqual(["a", "b", "slow"]);
+		}));
+
 	test("cancelling a wave's last running job releases a held result that outlived retention", () =>
 		withFakeTimers(async () => {
 			const manager = new AsyncJobManager({ retentionMs: 25 });

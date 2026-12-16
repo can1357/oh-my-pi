@@ -165,6 +165,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		queued: job.queued,
 		foreground: job.foreground,
 		deliveryGroup: job.deliveryGroup,
+		waveHeldUntil: job.waveHeldUntil,
 		foregroundWindowSpent: job.foregroundWindowSpent,
 		process: process
 			? {

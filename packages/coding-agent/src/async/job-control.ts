@@ -45,9 +45,9 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 	return out;
 }
 
-/** Wave keys (see {@link AsyncJob.deliveryGroup}) with a running job in `jobs`: their settled members are still held. */
-export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
-	return new Set(jobs.flatMap(job => (job.status === "running" && job.deliveryGroup ? [job.deliveryGroup] : [])));
+/** Whether `job` is a settled wave member whose push its wave still holds at `now` (see {@link AsyncJob.deliveryGroup}). */
+export function waveHeld(job: Pick<AsyncJob, "waveHeldUntil">, now = Date.now()): boolean {
+	return job.waveHeldUntil !== undefined && job.waveHeldUntil > now;
 }
 
 /** One {@link leftWave} leg per running job, keyed by its abort signal so row copies share it. */
@@ -75,21 +75,22 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded, as are wave members held while
- * a job of their wave is still running (see {@link AsyncJob.deliveryGroup}).
+ * and currently watched results are excluded, as are wave members their wave
+ * still holds (see {@link AsyncJob.deliveryGroup}).
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
-	const jobs = manager.getAllJobs({ ownerId });
-	const open = openWaves(jobs);
-	return jobs.filter(
-		job =>
-			(job.status === "completed" ||
-				job.status === "failed" ||
-				(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
-			!manager.isJobResultConsumed(job.id) &&
-			!manager.isDeliverySuppressed(job.id) &&
-			(job.deliveryGroup === undefined || !open.has(job.deliveryGroup)),
-	);
+	const now = Date.now();
+	return manager
+		.getAllJobs({ ownerId })
+		.filter(
+			job =>
+				(job.status === "completed" ||
+					job.status === "failed" ||
+					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
+				!manager.isJobResultConsumed(job.id) &&
+				!manager.isDeliverySuppressed(job.id) &&
+				!waveHeld(job, now),
+		);
 }
 
 /**
@@ -182,6 +183,8 @@ interface TrackedJobLike {
 	id: string;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
+	/** See {@link AsyncJob.waveHeldUntil}. */
+	waveHeldUntil?: number;
 	type: AsyncJobType;
 	status: string;
 	label: string;
@@ -381,9 +384,8 @@ export interface JobResultOptions {
 	heldAtEntry?: ReadonlySet<string>;
 	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
 	/**
-	 * Hold members of `wake: "all"` waves still open (see {@link openWaves}): a settled member stays out of the
-	 * report while another member of its wave reads running. Both are judged from the report's own final snapshot,
-	 * so a worker's row copies cannot hold a wave that the snapshot already shows closed.
+	 * Leave out settled `wake: "all"` members their wave still holds (see {@link waveHeld}), judged from fresh rows:
+	 * a worker's row copies cannot hold a member the manager already released.
 	 */
 	holdOpenWaves?: boolean;
 }
@@ -461,21 +463,13 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const snapshots = snapshotJobs(session, uniqueJobs);
-	const open = options.holdOpenWaves
-		? new Set(
-				snapshots.flatMap((snapshot, index) => {
-					const group = uniqueJobs[index]!.deliveryGroup;
-					return snapshot.status === "running" && group !== undefined ? [group] : [];
-				}),
-			)
-		: undefined;
-	const jobResults = snapshots.filter(
+	const now = Date.now();
+	const jobResults = snapshotJobs(session, uniqueJobs).filter(
 		(snapshot, index) =>
 			snapshot.status === "running" ||
-			!open ||
+			!options.holdOpenWaves ||
 			uniqueJobs[index]!.deliveryGroup === undefined ||
-			!open.has(uniqueJobs[index]!.deliveryGroup!),
+			!waveHeld(manager.getJob(snapshot.id) ?? uniqueJobs[index]!, now),
 	);
 	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
 	const watchedByWait = new Set(

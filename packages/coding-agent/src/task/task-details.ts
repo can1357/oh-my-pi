@@ -136,8 +136,8 @@ export interface TaskParams {
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
 	/**
-	 * Batch form: `"each"` (default) delivers every background result as it lands; `"all"` holds them
-	 * until the call's last one settles, then delivers them together. Per-item `wake` overrides it.
+	 * Batch form: `"each"` (default) delivers every background result as it lands; `"all"` holds each
+	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
 	 */
 	wake?: "each" | "all";
 }

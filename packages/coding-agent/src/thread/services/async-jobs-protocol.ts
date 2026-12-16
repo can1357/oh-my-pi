@@ -68,6 +68,7 @@ export interface AsyncJobWire {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
+	readonly waveHeldUntil?: number;
 	readonly foregroundWindowSpent?: boolean;
 	/** The job's process: command line, start directory, and its live pids at projection time. */
 	readonly process?: {

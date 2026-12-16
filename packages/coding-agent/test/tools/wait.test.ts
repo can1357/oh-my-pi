@@ -313,6 +313,32 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(early.id)).toBe(true);
 	});
 
+	test("a wait on a wave returns its held member once the hold window ends, while a sibling still runs", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const [early, late] = [waveJob(manager, "early"), waveJob(manager, "late")];
+		let returned = false;
+		const waiting = new WaitTool(session(manager)).execute("wait", {}).finally(() => {
+			returned = true;
+		});
+		early.resolve("early done");
+		await flushMicrotasks();
+		// Past the settle window, inside the 5s minimum hold of an instant run.
+		vi.advanceTimersByTime(4_000);
+		await flushMicrotasks();
+		expect(returned).toBe(false);
+
+		vi.advanceTimersByTime(2_000);
+		await flushMicrotasks();
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[late.id, "running"],
+		]);
+		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
 	test("repeated waits on a running wave member share one abort listener, detached once its run settles", async () => {
 		const manager = quietManager();
 		const member = waveJob(manager, "member");
@@ -366,42 +392,6 @@ describe("wait", () => {
 		const other = runningJob(manager, "other");
 		const waiting = new WaitTool(session(snapshotRows(manager))).execute("wait", {});
 		first.resolve("first done");
-		other.resolve("other done");
-		await flushMicrotasks();
-		vi.advanceTimersByTime(2_000);
-		const result = await waiting;
-		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
-			[last.id, "running"],
-			[other.id, "completed"],
-		]);
-		expect(manager.isJobResultConsumed(first.id)).toBe(false);
-	});
-
-	test("a wave member a worker-style snapshot first reads as settled after the wave filter stays held", async () => {
-		vi.useFakeTimers();
-		const manager = quietManager();
-		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
-		const other = runningJob(manager, "other");
-		// The worker's copy of `first` reads settled once `other` settles, while `last` still runs.
-		let settledCopy = false;
-		const rows = new Proxy(manager, {
-			get(target, key) {
-				if (key === "getJob")
-					return (id: string) => {
-						const job = target.getJob(id);
-						if (!job) return undefined;
-						if (target.getJob(other.id)?.status === "completed") settledCopy = true;
-						return id === first.id && settledCopy
-							? { ...job, status: "completed", resultText: "first done", endTime: Date.now() }
-							: { ...job };
-					};
-				if (key === "getAllJobs")
-					return (filter?: AsyncJobFilter) => target.getAllJobs(filter).map(job => ({ ...job }));
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		const waiting = new WaitTool(session(rows)).execute("wait", {});
 		other.resolve("other done");
 		await flushMicrotasks();
 		vi.advanceTimersByTime(2_000);
@@ -467,8 +457,8 @@ describe("wait", () => {
 		});
 		const result = await new WaitTool(session(rows)).execute("wait", {});
 		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
-			[other, "completed"],
 			[first.id, "completed"],
+			[other, "completed"],
 			[last.id, "completed"],
 		]);
 		parked.release();

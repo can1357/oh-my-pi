@@ -10,7 +10,7 @@ Spawned {{count}} background agent{{ "s" if not singular }} using {{agentLabel}}
 {% if showListing %}{% for started_agent in started %}- `{{ started_agent.agentId }}` (job `{{ started_agent.jobId }}`)
 {% endfor %}{% endif %}
 {% if waveCount %}
-{{waveCount}} of them share one wave (`wake: "all"`): their results deliver together once the last settles.
+{{waveCount}} of them share one wave (`wake: "all"`): results that land close together deliver as one batch.
 {% endif %}
 {% if lifecycle %}
 read proc:// lists jobs/services; read proc://<id> inspects status/output without consuming delivery; write proc://<id>/kill with empty `content` cancels/stops.

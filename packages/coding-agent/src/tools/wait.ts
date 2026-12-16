@@ -21,10 +21,10 @@ import {
 	buildJobResult,
 	describeEvictedJob,
 	leftWave,
-	openWaves,
 	settledJobIds,
 	snapshotJobs,
 	undeliveredJobs,
+	waveHeld,
 } from "../async/job-control";
 import {
 	hasLiveOwnedService,
@@ -323,25 +323,57 @@ function stillRunning(job: AsyncJob): boolean {
 }
 
 /**
- * The running jobs among `jobs` plus every other member of their open `wake: "all"` waves (see {@link openWaves}):
- * settled ones held for the rest of their wave, and cancelled ones. A wait watches, awaits and reports a wave whole.
+ * The running jobs among `jobs` plus the settled `wake: "all"` members their wave still holds (see {@link waveHeld}):
+ * a wait watches those too, so their release cannot push them while it reports them.
  */
 function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
-	const open = openWaves(jobs);
-	return jobs.filter(job => stillRunning(job) || (job.deliveryGroup !== undefined && open.has(job.deliveryGroup)));
+	const now = Date.now();
+	return jobs.filter(job => stillRunning(job) || waveHeld(job, now));
 }
 
-/**
- * One promise per job outside a wave and one per wave, settling once every member of it has left the wave
- * (see {@link leftWave}), the same point the manager releases it.
- */
+/** One promise per running job; a wave member's settles once it leaves its wave (see {@link leftWave}). */
 function settleLegs(jobs: readonly AsyncJob[]): Promise<void>[] {
-	return Array.from(Map.groupBy(jobs, job => job.deliveryGroup ?? job).values(), members =>
-		Promise.all(members.map(job => (job.deliveryGroup === undefined ? job.promise : leftWave(job)))).then(
+	return jobs.filter(stillRunning).map(job =>
+		(job.deliveryGroup === undefined ? job.promise : leftWave(job)).then(
 			() => {},
 			() => {},
 		),
 	);
+}
+
+/** Settles when the first member among `jobs` that its wave holds is released; never when none is held. */
+function holdLeg(jobs: readonly AsyncJob[]): { promise: Promise<void>; clear(): void } {
+	const now = Date.now();
+	const release = Math.min(...jobs.filter(job => waveHeld(job, now)).map(job => job.waveHeldUntil!));
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (!Number.isFinite(release)) return { promise, clear: () => {} };
+	const timer = setTimeout(resolve, release - now);
+	return { promise, clear: () => clearTimeout(timer) };
+}
+
+/**
+ * Settles once the jobs `read` returns have something to report: a job outside a wave settles, or a wave releases
+ * a member (its hold window ends, or none of its siblings runs). A member its wave holds is not news yet, so a wait
+ * keeps blocking through the window as the manager does, each sibling that settles restarting it. Never settles
+ * while nothing runs or is held.
+ */
+async function nextReport(read: () => readonly AsyncJob[]): Promise<void> {
+	for (let rows = waitedJobs(read()); rows.length > 0; rows = waitedJobs(read())) {
+		const running = new Set(rows.filter(stillRunning).map(job => job.id));
+		const hold = holdLeg(rows);
+		try {
+			const released = await Promise.race([
+				...settleLegs(rows).map(leg => leg.then(() => false)),
+				hold.promise.then(() => true),
+			]);
+			if (released) return;
+		} finally {
+			hold.clear();
+		}
+		const now = Date.now();
+		if (read().some(job => running.has(job.id) && !stillRunning(job) && !waveHeld(job, now))) return;
+	}
+	await Promise.withResolvers<void>().promise;
 }
 
 /**
@@ -481,8 +513,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					refreshed = true;
 				},
 			);
-			// A job, or a whole wave, that settles while the daemon is still being reached ends the wait without it (#16303).
-			const settled = manager ? settleLegs(waitedJobs(manager.getAllJobs({ ownerId: senderId }))) : [];
+			// A result that lands while the daemon is still being reached ends the wait without it (#16303).
+			const settled = manager ? [nextReport(() => manager.getAllJobs({ ownerId: senderId }))] : [];
 			await awaitRefresh(Promise.race([refresh, ...settled]));
 			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
@@ -727,8 +759,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
-			// A wave's members deliver together: its first member to settle has nothing to report yet.
-			const jobLegs = settleLegs(waited).map(leg => leg.then(() => "job" as const));
+			// A member its wave holds is not news yet: the wait wakes once something is reportable.
+			const jobLegs = waited.length > 0 ? [nextReport(watchedJobs).then(() => "job" as const)] : [];
 			wake = await Promise.race([...jobLegs, ...otherLegs]);
 			if (wake === "job" && watchedJobs().some(job => job.status === "running")) {
 				const settle = Promise.withResolvers<void>();
@@ -744,10 +776,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				}
 			}
 			const watched = wake === "timeout" && manager ? watchedJobs() : [];
-			// A member settled inside a still-open wave is held, not news: the elapsed report reads the rest.
-			const openAtTimeout = openWaves(watched);
+			// A member its wave still holds is not news yet: the elapsed report reads the rest.
 			const candidates = watched.filter(
-				job => job.deliveryGroup === undefined || job.status === "running" || !openAtTimeout.has(job.deliveryGroup),
+				job => job.deliveryGroup === undefined || job.status === "running" || !waveHeld(job),
 			);
 			if (manager && candidates.length && candidates.every(job => job.status === "running")) {
 				const tailAbort = new AbortController();
