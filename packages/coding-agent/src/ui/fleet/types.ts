@@ -31,16 +31,22 @@ export interface JobRun {
 	readonly durationMs: number;
 }
 
+/** Markdown with its fleet references shortened to chips: the text an `md` node draws and its marks, in text order. */
+export interface FleetMentions {
+	readonly text: string;
+	readonly marks: readonly TspSpan[];
+}
+
 export interface FleetView {
 	/** Agent `id`'s fleet state (reactive); undefined when the fleet does not know it. */
 	status(id: string): TspTrayStatus | undefined;
 	/** Agent `id`'s thread while it is unfolded (reactive). */
 	thread(id: string): AgentThread | undefined;
 	/**
-	 * The fleet marks of Markdown `text`: one ranged span per prose mention of a known agent or job,
-	 * none inside a `taken` mark's range, in text order (reactive).
+	 * Markdown `text` with each prose `agent://<id>` / `proc://<id>` reference to a known agent or job
+	 * drawn as its chip, the text's own `taken` marks kept (reactive); undefined when it references none.
 	 */
-	marks(text: string, taken?: readonly TspSpan[]): readonly TspSpan[] | undefined;
+	mentions(text: string, taken?: readonly TspSpan[]): FleetMentions | undefined;
 	/** Open item `ref` for a mention chip's click (`fleet.thread`): an agent's chat, else its thread. */
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */

@@ -91,10 +91,12 @@ export function resolveOpenAIEffortControlState<TEffort extends string>(
 	sessionId: string,
 	parentSessionId: string | undefined,
 	fork = false,
+	/** Where the parent's states live: `states`, or the parent's own map (`parentProviderSessionState`). */
+	parentStates: Map<string, OpenAIEffortControlState<TEffort>> | undefined,
 ): OpenAIEffortControlState<TEffort> {
 	const ownSession = parentSessionId === undefined || parentSessionId === sessionId;
 	if (ownSession && !fork) return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
-	const source = states.get(keyOf(ownSession ? sessionId : parentSessionId));
+	const source = ownSession ? states.get(keyOf(sessionId)) : parentStates?.get(keyOf(parentSessionId));
 	return source ? { ...structuredClone(source), sessionId } : createOpenAIEffortControlState(sessionId);
 }
 

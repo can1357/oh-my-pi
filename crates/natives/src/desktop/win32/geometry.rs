@@ -7,6 +7,17 @@ use super::super::{
 	types::DesktopDisplay,
 };
 
+/// Only the private scene grid uses DIPs. Its actual on-screen placement
+/// remains in physical DWM bounds, even on monitors with a negative origin.
+pub(super) fn logical_edge(physical: u32, dpi: u32) -> CoreResult<u32> {
+	let dpi = u64::from(dpi);
+	(u64::from(physical) * 96 + dpi / 2)
+		.checked_div(dpi)
+		.and_then(|n| u32::try_from(n).ok())
+		.filter(|&n| n > 0)
+		.ok_or_else(|| DesktopError::invalid_coordinate_frame("invalid logical canvas dimensions"))
+}
+
 #[derive(Debug)]
 pub(super) struct PhysicalLayout {
 	left:              i32,
@@ -78,6 +89,12 @@ mod tests {
 			pixel_height: 0,
 			is_primary: x == 0 && y == 0,
 		}
+	}
+
+	#[test]
+	fn window_canvas_uses_logical_units_at_fractional_monitor_scale() {
+		assert_eq!(logical_edge(1501, 144).unwrap(), 1001);
+		assert_eq!(logical_edge(900, 144).unwrap(), 600);
 	}
 
 	#[test]
