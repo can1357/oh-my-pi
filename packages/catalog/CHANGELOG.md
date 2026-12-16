@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the Hopscotch provider, an OpenAI-compatible gateway whose live roster lists `<serving-provider>/<model>` ids. Sign in with `/login hopscotch` or set `HOPSCOTCH_API_KEY`.
+- Added the Hopscotch provider, an OpenAI-compatible gateway whose live roster lists `<serving-provider>/<model>` ids. Sign in with `/login hopscotch` or set `HOPSCOTCH_API_KEY`. ([#23168](https://github.com/can1357/oh-my-pi/pull/23168) by [@robpalumbowow](https://github.com/robpalumbowow))
 
 ### Changed
 
