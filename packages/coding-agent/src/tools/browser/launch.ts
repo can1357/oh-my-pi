@@ -1474,9 +1474,9 @@ async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserA
 	}
 }
 
-async function sendLocaleOverride(client: PuppeteerCdpClient, locale: string): Promise<boolean> {
+async function sendLocaleOverride(client: PuppeteerCdpClient, locale?: string): Promise<boolean> {
 	try {
-		await client.send("Emulation.setLocaleOverride", { locale });
+		await client.send("Emulation.setLocaleOverride", locale ? { locale } : {});
 		return true;
 	} catch (error) {
 		logger.debug("Failed to apply locale override", {
@@ -1486,7 +1486,10 @@ async function sendLocaleOverride(client: PuppeteerCdpClient, locale: string): P
 	}
 }
 
-const pageLocaleOverrides = new WeakMap<Page, string>();
+const pageLocaleOverrides = new WeakMap<
+	Page,
+	{ locale: string; onFrame: (frame: Frame) => Promise<void> | undefined }
+>();
 const sessionLocaleOverrides = new WeakMap<CDPSession, string>();
 
 async function applySessionLocaleOverride(session: CDPSession, locale: string): Promise<void> {
@@ -1501,20 +1504,53 @@ async function applySessionLocaleOverride(session: CDPSession, locale: string): 
 async function applyPageLocaleOverride(page: Page, locale: string): Promise<void> {
 	const pageClient = resolvePageClient(page);
 	if (!pageClient) return;
-	const applyFrameLocaleOverride = (frame: Frame) => {
-		const currentLocale = pageLocaleOverrides.get(page);
-		if (currentLocale && frame.client && frame.client !== resolvePageClient(page)) {
-			return applySessionLocaleOverride(frame.client, currentLocale);
-		}
-	};
-	if (!pageLocaleOverrides.has(page)) {
-		page.on("frameattached", applyFrameLocaleOverride);
-		page.on("framenavigated", applyFrameLocaleOverride);
+	let entry = pageLocaleOverrides.get(page);
+	if (entry) {
+		entry.locale = locale;
+	} else {
+		const onFrame = (frame: Frame) => {
+			const current = pageLocaleOverrides.get(page);
+			const session = frame.client;
+			if (current && session && session !== resolvePageClient(page)) {
+				return applySessionLocaleOverride(session, current.locale);
+			}
+		};
+		entry = { locale, onFrame };
+		pageLocaleOverrides.set(page, entry);
+		page.on("frameattached", onFrame);
+		page.on("framenavigated", onFrame);
 	}
-	pageLocaleOverrides.set(page, locale);
 	// Use Puppeteer's own session so later page.emulateLocale() calls share the same renderer override.
 	await applySessionLocaleOverride(pageClient, locale);
-	await Promise.all(page.frames().map(applyFrameLocaleOverride));
+	await Promise.all(page.frames().map(entry.onFrame));
+}
+
+/** Sync the OOPIF fallback after Puppeteer updates the page locale. */
+export async function syncPageLocaleOverride(page: Page, locale: string | undefined): Promise<void> {
+	const pageClient = resolvePageClient(page);
+	const entry = pageLocaleOverrides.get(page);
+	if (locale !== undefined) {
+		if (pageClient) sessionLocaleOverrides.set(pageClient, locale);
+		if (entry) {
+			entry.locale = locale;
+			await Promise.all(page.frames().map(entry.onFrame));
+		}
+		return;
+	}
+
+	if (pageClient) sessionLocaleOverrides.delete(pageClient);
+	if (!entry) return;
+	page.off("frameattached", entry.onFrame);
+	page.off("framenavigated", entry.onFrame);
+	pageLocaleOverrides.delete(page);
+	await Promise.all(
+		page.frames().map(frame => {
+			const session = frame.client;
+			if (session && session !== pageClient && sessionLocaleOverrides.delete(session)) {
+				return sendLocaleOverride(wrapSession(session), undefined);
+			}
+		}),
+	);
 }
 
 /** Configure UA override on the browser + auto-attach to new targets. */

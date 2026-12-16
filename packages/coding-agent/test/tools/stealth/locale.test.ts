@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { BrowserEmulationController } from "@oh-my-pi/pi-coding-agent/tools/browser/emulation";
 import {
 	applyStealthPatches,
 	buildStealthInjectionScriptForTest,
@@ -6,6 +7,7 @@ import {
 	connectPuppeteer,
 	launchHeadlessBrowser,
 	loadPuppeteer,
+	STEALTH_LOCALE,
 	STEALTH_SCRIPTS,
 	type StealthState,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -299,14 +301,18 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			await page.reload();
 			expect(await page.evaluate(readLocale)).toBe("en-US");
 
-			const pendingFrame = page.waitForFrame(frame => frame.url() === fixture.otherUrl);
-			await page.evaluate(`(() => {
-				const iframe = document.createElement("iframe");
-				iframe.src = ${JSON.stringify(fixture.otherUrl)};
-				document.body.append(iframe);
-			})()`);
-			const frame = await pendingFrame;
-			expect(frame.client).not.toBe(page.mainFrame().client);
+			const attachCrossSiteFrame = async (url: string) => {
+				const pendingFrame = page.waitForFrame(frame => frame.url() === url);
+				await page.evaluate(`(() => {
+					const iframe = document.createElement("iframe");
+					iframe.src = ${JSON.stringify(url)};
+					document.body.append(iframe);
+				})()`);
+				const frame = await pendingFrame;
+				expect(frame.client).not.toBe(page.mainFrame().client);
+				return frame;
+			};
+			const frame = await attachCrossSiteFrame(fixture.otherUrl);
 			expect(await frame.evaluate(readLocale)).toBe("en-US");
 
 			// Mirror production multi-tab workers: a second Puppeteer connection shares Chromium
@@ -318,12 +324,29 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			await applyStealthPatches(secondBrowser, secondTab, { browserSession: null, override: null });
 			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
 
-			await page.emulateLocale("de-DE");
-			expect(await page.evaluate(readLocale)).toBe("de-DE");
-			await secondTab.emulateLocale("de-DE");
-			expect(await secondTab.evaluate(readLocale)).toBe("de-DE");
-			await secondTab.emulateLocale("en-US");
-			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
+			const baseUserAgent = await page.evaluate(() => navigator.userAgent);
+			const emulation = new BrowserEmulationController(page, {}, {}, baseUserAgent, STEALTH_LOCALE);
+			try {
+				await emulation.emulate({ locale: "de-DE" });
+				expect(await page.evaluate(readLocale)).toBe("de-DE");
+				expect(await frame.evaluate(readLocale)).toBe("de-DE");
+				const frameAfterEmulate = await attachCrossSiteFrame(`${fixture.otherUrl}?after-emulate`);
+				expect(await frameAfterEmulate.evaluate(readLocale)).toBe("de-DE");
+
+				await secondTab.emulateLocale("de-DE");
+				expect(await secondTab.evaluate(readLocale)).toBe("de-DE");
+				await secondTab.emulateLocale("en-US");
+				expect(await secondTab.evaluate(readLocale)).toBe("en-US");
+
+				await emulation.emulate({ locale: null });
+				expect(await page.evaluate(readLocale)).toBe("en-US");
+				expect(await frame.evaluate(readLocale)).toBe("en-US");
+				expect(await frameAfterEmulate.evaluate(readLocale)).toBe("en-US");
+				const frameAfterReset = await attachCrossSiteFrame(`${fixture.otherUrl}?after-reset`);
+				expect(await frameAfterReset.evaluate(readLocale)).toBe("en-US");
+			} finally {
+				emulation.dispose();
+			}
 			await page.close();
 			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
 		} finally {
