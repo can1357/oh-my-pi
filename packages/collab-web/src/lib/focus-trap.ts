@@ -40,9 +40,18 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, option
 		target?.focus();
 
 		return () => {
-			if (previous?.isConnected) {
-				previous.focus();
+			if (!previous?.isConnected) return;
+			const activeEl = document.activeElement;
+			// Don't steal focus back from another modal dialog that took over (e.g. session-ended alertdialog).
+			if (
+				activeEl instanceof HTMLElement &&
+				activeEl !== document.body &&
+				!container?.contains(activeEl) &&
+				activeEl.closest('[aria-modal="true"]') !== null
+			) {
+				return;
 			}
+			previous.focus();
 		};
 	}, [active, containerRef, initialFocusRef]);
 
