@@ -1786,6 +1786,22 @@ describe("omp usage with only manually disabled accounts", () => {
 		process.exitCode = 0;
 	});
 
+	it("masks the project and enterprise host of a parked login in JSON", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const authStorage = new AuthStorage(store);
+		const identity = { projectId: "private-project", enterpriseUrl: "https://private.example.test" };
+		const [row] = await store.upsertAuthCredential("anthropic", oauth("access-parked", identity));
+		expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+		await runUsageCommand({ noExtensions: true, json: true, redact: true });
+		expect(JSON.parse(out.stdout).disabledCredentials[0]).toMatchObject({
+			projectId: expect.any(String),
+			enterpriseUrl: expect.any(String),
+		});
+		for (const value of Object.values(identity)) expect(out.stdout).not.toContain(value);
+	});
+
 	it("shows the parked login and its enable hint instead of 'No credentials found'", async () => {
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		const authStorage = new AuthStorage(store);

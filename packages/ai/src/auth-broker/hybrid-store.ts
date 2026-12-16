@@ -143,6 +143,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		else this.#broker.updateAuthCredential(id, credential);
 	}
 
+	async signOutParkedLogin(
+		provider: string,
+		id: number,
+		revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+		signal?: AbortSignal,
+	) {
+		if (!isLocalId(id)) return this.#broker.signOutParkedLogin(provider, id, revoke, signal);
+		const result = await this.#local.signOutParkedLogin(provider, -id, revoke);
+		if (result.removed) this.#returnToBrokerIfEmpty(provider);
+		return result;
+	}
+
 	/** Parked logins created by the local toggle command use negative hybrid ids. */
 	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
 		if (!isLocalId(id)) return this.#broker.removeParkedLogin(provider, id);

@@ -2100,6 +2100,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	async signOutParkedLogin(
+		provider: string,
+		id: number,
+		revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+	) {
+		const row = this.#credentialState(id);
+		if (row?.provider !== provider || row.disabled_cause !== MANUAL_DISABLED_CAUSE) return { removed: false };
+		const credential = deserializeCredential({ id, ...row });
+		if (credential?.type !== "oauth") return { removed: false };
+		const signOutError = await revoke(credential);
+		const removed = await this.removeParkedLogin(provider, id);
+		return signOutError === undefined ? { removed } : { removed, signOutError };
+	}
+
 	/** Remove only the selected parked login, even if a peer has since enabled it. */
 	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
 		return (

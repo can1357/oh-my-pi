@@ -1223,6 +1223,8 @@ export interface OAuthRefreshByIdOptions {
 
 /** How {@link OAuthApi.signOut} removes a login. */
 export interface OAuthSignOutOptions {
+	/** Refuse an active row when a broker client requested a parked login. */
+	parkedOnly?: boolean;
 	signal?: AbortSignal;
 }
 

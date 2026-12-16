@@ -711,6 +711,10 @@ export class CredentialPool implements CredentialsApi {
 		this.reset(provider);
 	}
 
+	async signOutParkedLogin(...args: Parameters<NonNullable<AuthCredentialStore["signOutParkedLogin"]>>) {
+		return this.#store.signOutParkedLogin?.(...args) ?? { removed: false };
+	}
+
 	/**
 	 * Remove one stored credential for a provider.
 	 */

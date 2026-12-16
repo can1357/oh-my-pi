@@ -14,6 +14,7 @@ import type {
 	DisabledCredentialSummary,
 	OAuthCredential,
 	OAuthRefreshReason,
+	OAuthSignOutResult,
 	StoredAuthCredential,
 	StoredCredentialBlock,
 } from "./types";
@@ -77,6 +78,13 @@ export interface CredentialRowStore {
 	 * Remote stores await broker persistence before updating their snapshot.
 	 */
 	deleteAuthCredential(id: number, disabledCause: string): Promise<boolean>;
+	/** Disconnect a parked OAuth grant on the machine that owns the refresh token. */
+	signOutParkedLogin?(
+		provider: string,
+		id: number,
+		revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+		signal?: AbortSignal,
+	): Promise<OAuthSignOutResult>;
 	/** Forget a parked login without reactivating it or touching an active row. */
 	removeParkedLogin?(provider: string, id: number): Promise<boolean>;
 	tryDisableAuthCredentialIfMatches(

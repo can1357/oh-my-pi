@@ -953,6 +953,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	async signOutParkedLogin(
+		provider: string,
+		id: number,
+		_revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+		signal?: AbortSignal,
+	) {
+		const result = await this.#client.disableCredential(id, LOGOUT_CAUSE, signal, provider);
+		return { removed: result.ok, signOutError: result.signOutError };
+	}
+
 	/** Confirm the parked id belongs to this provider before requesting logout. */
 	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
 		const rows = await this.listDisabledCredentials(provider);

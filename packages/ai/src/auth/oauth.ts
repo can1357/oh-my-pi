@@ -161,17 +161,20 @@ export class OAuthAccounts implements OAuthApi {
 		credentialId: number,
 		options: OAuthSignOutOptions = {},
 	): Promise<OAuthSignOutResult> {
-		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
-		if (!credential) return { removed: await this.#deps.pool.removeById(provider, credentialId) };
 		const signOut = getProviderDefinition(provider)?.signOut;
-		let signOutError: string | undefined;
-		if (signOut && credential.type === "oauth") {
+		const revoke = async (credential: OAuthCredential): Promise<string | undefined> => {
 			try {
-				await signOut(credential, { signal: options.signal });
+				await signOut?.(credential, { signal: options.signal });
+				return undefined;
 			} catch (error) {
-				signOutError = error instanceof Error ? error.message : String(error);
+				return error instanceof Error ? error.message : String(error);
 			}
+		};
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		if (!credential || options.parkedOnly) {
+			return this.#deps.pool.signOutParkedLogin(provider, credentialId, revoke, options.signal);
 		}
+		const signOutError = credential.type === "oauth" ? await revoke(credential) : undefined;
 		const removed = await this.#deps.pool.removeById(provider, credentialId);
 		return signOutError === undefined ? { removed } : { removed, signOutError };
 	}

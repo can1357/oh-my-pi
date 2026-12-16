@@ -231,6 +231,8 @@ function collectIdentityStrings(
 	for (const summary of disabled) {
 		add(summary.email);
 		add(summary.accountId);
+		add(summary.projectId);
+		add(summary.enterpriseUrl);
 		add(summary.orgId);
 		add(summary.orgName);
 	}
@@ -1871,16 +1873,9 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				const stats = computeProviderWindowStats(filteredReports.filter(peer => peer.provider === report.provider));
 				if (stats.length > 0) capacity[report.provider] = stats;
 			}
-			let disabledForJson = disabled;
-			if (redaction) {
-				disabledForJson = disabledForJson.map(summary => ({
-					...summary,
-					email: maskIdentity(redaction, summary.email),
-					accountId: maskIdentity(redaction, summary.accountId),
-					orgId: maskIdentity(redaction, summary.orgId),
-					orgName: maskIdentity(redaction, summary.orgName),
-				}));
-			}
+			const disabledForJson = redaction
+				? disabled.map(summary => redactUsageAccountForJson(summary, redaction))
+				: disabled;
 			const payload = {
 				generatedAt: nowMs,
 				reports: trimmed,

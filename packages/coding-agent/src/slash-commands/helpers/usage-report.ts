@@ -1,5 +1,5 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { sanitizeText, withTimeout } from "@oh-my-pi/pi-utils";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import {
@@ -20,7 +20,7 @@ import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
-import { formatManuallyDisabledOAuthAccount, isManuallyDisabledOAuthAccount } from "../../session/auth-account-toggle";
+import { formatManuallyDisabledOAuthAccount, listParkedLogins } from "../../session/auth-account-toggle";
 
 /**
  * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
@@ -35,26 +35,8 @@ export async function requestUsageReports(session: {
 	return session.fetchUsageReports();
 }
 
-/** How long usage views wait for the manually disabled logins; the list is optional, so a slow broker skips it. */
-export const MANUAL_USAGE_DISABLES_TIMEOUT_MS = 1_500;
-
-/**
- * Display lines for the manually disabled OAuth logins; empty when the credential store is
- * unavailable or does not answer within {@link MANUAL_USAGE_DISABLES_TIMEOUT_MS}.
- */
 export async function listManualUsageDisables(authStorage: AuthStorage | undefined): Promise<string[]> {
-	if (!authStorage) return [];
-	try {
-		const rows = await withTimeout(
-			authStorage.credentials.listDisabled(),
-			MANUAL_USAGE_DISABLES_TIMEOUT_MS,
-			"Disabled-account lookup timed out",
-		);
-		return rows.filter(isManuallyDisabledOAuthAccount).map(formatManuallyDisabledOAuthAccount);
-	} catch {
-		// Usage can still display reports if the credential store is temporarily unavailable.
-		return [];
-	}
+	return authStorage ? (await listParkedLogins(authStorage)).map(formatManuallyDisabledOAuthAccount) : [];
 }
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {

@@ -1,8 +1,6 @@
-import type { DisabledCredentialSummary } from "@oh-my-pi/pi-ai";
-import { withTimeout } from "@oh-my-pi/pi-utils";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { formatManuallyDisabledOAuthAccount, isManuallyDisabledOAuthAccount } from "../../session/auth-account-toggle";
+import { formatManuallyDisabledOAuthAccount, listParkedLogins } from "../../session/auth-account-toggle";
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
@@ -131,20 +129,6 @@ export function toLogoutAccounts(
 			if (left.active !== right.active) return left.active ? -1 : 1;
 			return left.label.localeCompare(right.label) || left.credentialId - right.credentialId;
 		});
-}
-
-/** A slow or unavailable broker must not hide active accounts from the logout picker. */
-export async function listParkedLogins(auth: AuthStorage, provider?: string): Promise<DisabledCredentialSummary[]> {
-	try {
-		const rows = await withTimeout(
-			auth.credentials.listDisabled(provider),
-			1_500,
-			"Disabled-account lookup timed out",
-		);
-		return rows.filter(isManuallyDisabledOAuthAccount);
-	} catch {
-		return [];
-	}
 }
 
 /** Stored accounts `/logout` can remove for `provider`, active first. Reloads the store to see other processes' changes. */

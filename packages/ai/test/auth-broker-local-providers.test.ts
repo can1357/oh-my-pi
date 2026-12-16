@@ -9,6 +9,7 @@ import {
 	RemoteAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -23,6 +24,7 @@ const loginCallbacks = { onAuth: () => {}, onPrompt: async () => "", onProgress:
 describe("logins an auth broker stores but does not serve", () => {
 	let temp: TempDir;
 	let brokerStorage: AuthStorage;
+	let brokerDb: SqliteAuthCredentialStore;
 	let handle: AuthBrokerServerHandle;
 
 	/** Make the broker persist `UNSERVED` rows but leave them out of every snapshot, as a broker that pauses it does. */
@@ -76,7 +78,8 @@ describe("logins an auth broker stores but does not serve", () => {
 
 	beforeEach(async () => {
 		temp = await TempDir.create("auth-broker-local-providers-");
-		brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		brokerDb = new SqliteAuthCredentialStore(new Database(":memory:"));
+		brokerStorage = new AuthStorage(brokerDb);
 		handle = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });
 	});
 
@@ -241,6 +244,34 @@ describe("logins an auth broker stores but does not serve", () => {
 			expect(await client.credentials.removeById("other", row!.id)).toBe(false);
 			expect(await client.credentials.removeById(provider, row!.id)).toBe(true);
 			expect((await brokerStorage.credentials.listDisabled(provider))[0]?.cause).toBe("deleted by user");
+		} finally {
+			client.close();
+		}
+	});
+
+	test.each(["local", "broker"])("disconnects a parked %s grant without reactivating it", async location => {
+		const provider = "google-ai-ultra";
+		const local = await openAgentDb();
+		const db = location === "local" ? local : brokerDb;
+		if (location === "local") local.markBrokerLocalProvider(provider);
+		const [row] = await db.upsertAuthCredential(provider, { ...LOGIN, type: "oauth", expires: Date.now() + 3600000 });
+		expect(db.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		const client = await openClient(local);
+		const hook = vi.spyOn(getProviderDefinition(provider)!, "signOut").mockImplementation(async () => {
+			expect(db.listAuthCredentials(provider)).toEqual([]);
+			throw new Error("revocation refused");
+		});
+		try {
+			const id = location === "local" ? -row!.id : row!.id;
+			expect(await client.oauth.signOut("anthropic", id)).toMatchObject({ removed: false });
+			expect(hook).not.toHaveBeenCalled();
+			expect(await client.oauth.signOut(provider, id)).toEqual({
+				removed: true,
+				signOutError: "revocation refused",
+			});
+			expect(hook).toHaveBeenCalledTimes(1);
+			expect(hook).toHaveBeenCalledWith(expect.objectContaining({ refresh: LOGIN.refresh }), expect.anything());
+			expect(db.enableAuthCredential(row!.id)).toBe(false);
 		} finally {
 			client.close();
 		}

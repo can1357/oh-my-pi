@@ -1,3 +1,5 @@
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import type { AuthStorage } from "./auth-storage";
 import { type DisabledCredentialSummary, MANUAL_DISABLED_CAUSE, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import {
@@ -10,6 +12,22 @@ import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 /** Whether a disabled row is an OAuth login the user parked with `omp auth disable`. */
 export function isManuallyDisabledOAuthAccount(summary: DisabledCredentialSummary): boolean {
 	return summary.type === "oauth" && summary.cause === MANUAL_DISABLED_CAUSE;
+}
+
+export const PARKED_LOGINS_TIMEOUT_MS = 1_500;
+
+/** A slow or unavailable broker must not hide active accounts from usage or logout. */
+export async function listParkedLogins(auth: AuthStorage, provider?: string): Promise<DisabledCredentialSummary[]> {
+	try {
+		const rows = await withTimeout(
+			auth.credentials.listDisabled(provider),
+			PARKED_LOGINS_TIMEOUT_MS,
+			"Disabled-account lookup timed out",
+		);
+		return rows.filter(isManuallyDisabledOAuthAccount);
+	} catch {
+		return [];
+	}
 }
 
 /** One display line for a manually disabled OAuth login: provider, account label, and `disabled (manual)`. */
