@@ -125,6 +125,7 @@ function historyEventWithoutValues(event: ShellTraceHistoryEvent): ShellTraceHis
 		case "CmdExpanded":
 			return { ...event, argv: [], assigns: [], ...(event.redirs ? { redirs: [] } : {}) };
 		case "FuncEnter":
+		case "Spawn":
 			return { ...event, argv: [] };
 		// An unnamed iteration still counts its loop, without binding a value.
 		case "IterStart":

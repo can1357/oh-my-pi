@@ -94,8 +94,13 @@ function makeHarness(
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
 			refresh() {},
 		},
-		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
+		hud: {
+			status: { background: { inView: { set() {} } } },
+			jobs: { inView: { set() {} } },
+			tangents: { viewed: { set() {} } },
+		},
 		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {
 			counts.render++;
