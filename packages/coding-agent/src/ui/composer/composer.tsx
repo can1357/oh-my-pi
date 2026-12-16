@@ -2033,9 +2033,12 @@ export class Composer {
 			!signal.aborted &&
 			revision === this.#revision &&
 			cursor === this.#cursor();
+		// Providers read the flattened draft, where a chip is only its label: a token reaching into
+		// one (the `#1` of `📷 #1`) is the chip's text, not the user's, and could never be replaced.
+		const inChip = (prefix: string) => this.#document.peek().overlapsAtom(cursor - prefix.length, cursor);
 		const show = (result: AutocompleteSuggestions | null) => {
 			if (!current()) return;
-			if (!result?.items.length) {
+			if (!result?.items.length || inChip(result.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2053,7 +2056,7 @@ export class Composer {
 
 		const showMention = (snapshot: UnifiedMentionSnapshot | null, isFinal: boolean) => {
 			if (!current()) return;
-			if (!snapshot) {
+			if (!snapshot || inChip(snapshot.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
