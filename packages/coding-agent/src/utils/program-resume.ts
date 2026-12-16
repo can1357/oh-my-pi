@@ -44,9 +44,13 @@ function hasControlChar(text: string): boolean {
 	return false;
 }
 
+export const PROGRAM_RESUME_MODES = ["restore", "resume"] as const;
+export type ProgramResumeMode = (typeof PROGRAM_RESUME_MODES)[number];
+
 /** Live session metadata read when emitting OSC 7577 resume reports. */
 export interface ProgramResumeSource {
-	mode?(): "restore" | "resume";
+	/** Session flag reported over OSC 7577. Defaults to `restore` when omitted. */
+	mode?(): ProgramResumeMode;
 	/** Resolved session file path when materialized on disk (`isSessionOnDisk()`), else undefined. */
 	sessionFile(): string | undefined;
 	/** Current session working directory. */
@@ -83,7 +87,7 @@ const runtime: {
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[]; mode?: "restore" | "resume" },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; mode?: ProgramResumeMode },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();

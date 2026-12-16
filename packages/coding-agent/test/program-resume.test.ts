@@ -8,6 +8,7 @@ import {
 	formatResumeClear,
 	formatResumeReport,
 	initProgramResume,
+	type ProgramResumeMode,
 	reportProgramResume,
 	resendProgramResume,
 	resetProgramResumeForTests,
@@ -153,7 +154,7 @@ describe("OSC 7577 program resume reporting", () => {
 		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
 		const baseCmd = ["/usr/local/bin/omp"];
 		const launchArgs = ["--restore", "/tmp/old.jsonl", "--config=work.yml", "initial prompt"];
-		let mode: "restore" | "resume" = "resume";
+		let mode: ProgramResumeMode = "resume";
 		const file = path.resolve("/tmp/current.jsonl");
 		let persisted = false;
 		initProgramResume({

@@ -1,6 +1,7 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
+import { PROGRAM_RESUME_MODES } from "../utils/program-resume";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
@@ -593,7 +594,7 @@ export const cfgTerminalShowProgress = register({
 export const cfgTerminalProgramResumeMode = register({
 	id: "terminal.programResumeMode",
 	type: "enum",
-	values: ["restore", "resume"] as const,
+	values: PROGRAM_RESUME_MODES,
 	default: "restore",
 });
 
