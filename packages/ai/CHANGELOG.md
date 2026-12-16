@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `getEnvApiKey("steel")` resolves `STEEL_API_KEY` ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15

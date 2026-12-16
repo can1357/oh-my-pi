@@ -12,6 +12,7 @@
 
 ### Added
 
+- `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Added `providers.fetch: steel` (`STEEL_API_KEY` or `STEEL_BASE_URL`): a page that refuses direct fetches and the headless browser, such as an Akamai 403, is read through Steel's hosted browser instead of failing ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
