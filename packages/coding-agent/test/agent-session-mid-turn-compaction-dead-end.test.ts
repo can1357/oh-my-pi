@@ -115,6 +115,33 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 		expect(state.compactionStarts).toBe(2);
 	});
 
+	it("skips cut-point probes until the fixed prompt shrinks during a tool loop", async () => {
+		const prepare = vi.spyOn(compactionModule, "prepareCompaction");
+		const [first, second, third, done] = toolLoop("noop-1", "noop-2", "noop-3");
+		let probesWhileBlocked: number | undefined;
+		const state = await createSession({
+			thresholdTokens: 10_000,
+			responses: [
+				() => {
+					state.session.agent.setSystemPrompt(["fixed instructions ".repeat(5_000)]);
+					return first;
+				},
+				second,
+				() => {
+					probesWhileBlocked = prepare.mock.calls.length;
+					state.session.agent.setSystemPrompt(["Test"]);
+					return third;
+				},
+				done,
+			],
+		});
+
+		await state.session.prompt("Run three tools before answering");
+		expect(probesWhileBlocked).toBe(0);
+		expect(state.notices.filter(message => message.includes("cannot create headroom"))).toHaveLength(1);
+		expect(state.compactionResults).toBe(1);
+	});
+
 	it("re-attempts after the new tool boundary finishes persisting (#7153)", async () => {
 		// message_end persistence is fire-and-forget: the re-arm probe must wait for the persistence barrier, or it
 		// sees the old no-cut-point branch and sends another over-threshold request.

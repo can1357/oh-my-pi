@@ -4162,6 +4162,17 @@ export class SessionMaintenance {
 				return;
 			}
 		}
+		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
+		// A later cut cannot shrink the system prompt or tool schemas. Check their live
+		// size before waiting for the journal, unless a larger window could help.
+		if (
+			shouldThresholdCompact &&
+			!this.isBackgroundCompacting &&
+			!this.#contextPromotionSource() &&
+			this.#thresholdFixedContextDeadEnd()
+		) {
+			return;
+		}
 		const persistedDeadEnd = this.#midTurnCompactionDeadEnds.has(activeMessages);
 		if (persistedDeadEnd) {
 			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
@@ -4181,7 +4192,7 @@ export class SessionMaintenance {
 			this.#midTurnCompactionDeadEnds.delete(activeMessages);
 			this.#midTurnDeadEndPendingPrePrompt = undefined;
 		}
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+		if (!shouldThresholdCompact) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
@@ -4221,7 +4232,9 @@ export class SessionMaintenance {
 			phase: "mid_turn",
 			detachPostCommit: true,
 		});
-		if (result.automaticContinuationBlocked) {
+		// Promotion can fail, or fixed context can grow while persistence settles.
+		// Only a history-dependent failure needs a cut-point guard.
+		if (result.automaticContinuationBlocked && !this.#fixedContextExceedsRecoveryBand()) {
 			const deadEndFirstKeptId = model
 				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
@@ -4905,6 +4918,14 @@ export class SessionMaintenance {
 		return this.#promoteContextModel();
 	}
 
+	#contextPromotionSource(): Model | undefined {
+		const model = this.#model;
+		if (!model?.contextPromotionTarget) return undefined;
+		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.())
+			return undefined;
+		return model;
+	}
+
 	/**
 	 * Switch to a larger-context sibling when context promotion is enabled and a
 	 * target with a strictly larger window (and a usable key) exists. Returns true
@@ -4914,8 +4935,7 @@ export class SessionMaintenance {
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
 	async #promoteContextModel(): Promise<boolean> {
-		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
-		const currentModel = this.#model;
+		const currentModel = this.#contextPromotionSource();
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
@@ -6960,7 +6980,7 @@ export class SessionMaintenance {
 		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
 			return COMPACTION_CHECK_NONE;
 		}
-		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
+		// Recheck at dispatch for every strategy, even if a mid-run check preceded persistence.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			// A competing threshold pass would invalidate the background handoff's snapshot.
 			if (this.isBackgroundCompacting) return COMPACTION_CHECK_NONE;
