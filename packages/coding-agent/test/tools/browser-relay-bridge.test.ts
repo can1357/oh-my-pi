@@ -2327,6 +2327,26 @@ describe("RelayBridge downloads", () => {
 			error: { message: expect.stringContaining("run `omp browser-relay install`") },
 		});
 	});
+
+	it("keeps a download for the worker that adopts the tab while only a discovering client holds its sessions", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		// The supervisor's registry connection attaches to every tab and listens for no downloads.
+		await openPage(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/export.csv" }),
+		});
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1, { armed: false });
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ targetId: pageId(1), download: { state: "in_progress" } },
+			{ targetId: pageId(1), download: { state: "complete", filename: "/d/export.csv" } },
+		]);
+		// A second arm repeats nothing.
+		await arm(bridge, workerConn, 1);
+		expect(events(worker, "OMP.download")).toHaveLength(2);
+	});
 });
 
 describe("RelayBridge hidden frames", () => {

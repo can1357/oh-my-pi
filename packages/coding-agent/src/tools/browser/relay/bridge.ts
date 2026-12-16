@@ -118,6 +118,8 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
+	/** Tabs whose downloads this connection listens for, each named by an `OMP.armDownloads` from its omp tab worker. */
+	readonly downloadTabs = new Set<string>();
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
@@ -2334,12 +2336,16 @@ export class RelayBridge {
 		if (!tab) return;
 		this.#downloadOwners.tabClosed(tabKey);
 		this.#tabPdfs.delete(tabKey);
+		this.#heldTabEvents.delete(tabKey);
 		if (this.#downloadNames.delete(tabKey)) void this.#syncDownloadNaming(tab.instanceId);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
 		tab.overlayMounted = false;
 		this.#retractTab(tab);
 		this.#tabs.delete(tabKey);
-		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
+		for (const conn of this.#conns.values()) {
+			conn.claims.delete(tabKey);
+			conn.downloadTabs.delete(tabKey);
+		}
 	}
 
 	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean } = {}): void {
@@ -2925,7 +2931,8 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		// A worker arming the tab listens: what came while no worker drove it is its now.
+		conn.downloadTabs.add(tab.tabKey);
+		// A worker arming the tab listens. It takes what came while no worker listened.
 		const held = this.#heldTabEvents.get(tab.tabKey);
 		if (held) {
 			this.#heldTabEvents.delete(tab.tabKey);
@@ -3136,8 +3143,9 @@ export class RelayBridge {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
 		const drivers = this.#tabDrivers(tabKey);
 		for (const conn of drivers) this.#emit(conn, method, event);
-		if (drivers.length > 0 || method !== "OMP.download") return;
-		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
+		if (method !== "OMP.download" || drivers.some(conn => conn.downloadTabs.has(tabKey))) return;
+		// Chrome detached the tab for its PDF viewer and the worker left, while a client that only discovers tabs may
+		// still hold sessions on it. The next worker that arms the tab gets the event.
 		const now = Date.now();
 		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
 		held.push({ method, params: event, at: now });
