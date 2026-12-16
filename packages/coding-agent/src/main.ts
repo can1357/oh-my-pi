@@ -898,15 +898,17 @@ async function runInteractiveMode(
 	}
 
 	if (join && guestEnded) {
-		try {
-			if (!(await joinCollabSession(mode, join.link, guestEnded.resolve))) {
-				throw new Error("Stop hosting first (/collab stop)");
-			}
-		} catch (error) {
-			await mode.shutdown({
-				cancellable: false,
-				guestExit: { code: 1, message: `Failed to join collab session: ${errorMessage(error)}` },
-			});
+		const joining = joinCollabSession(mode, join.link, guestEnded.resolve)
+			.then(joined => {
+				if (!joined) throw new Error("Stop hosting first (/collab stop)");
+			})
+			.catch((error): CollabGuestExit => ({
+				code: 1,
+				message: `Failed to join collab session: ${errorMessage(error)}`,
+			}));
+		const guestExit = await Promise.race([guestEnded.promise, joining]);
+		if (guestExit) {
+			await mode.shutdown({ cancellable: false, guestExit });
 			return;
 		}
 	}

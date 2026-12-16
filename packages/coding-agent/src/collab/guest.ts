@@ -224,6 +224,8 @@ export async function joinCollabSession(
 export class CollabGuestLink {
 	#ctx: InteractiveModeContext;
 	readonly #onEnd?: (exit: CollabGuestExit) => void;
+	/** Settles after cleanup and reports the chosen exit before an interrupted join returns. */
+	#dedicatedEnd?: Promise<void>;
 	#socket: CollabSocket | null = null;
 	#roomId = "";
 	/**
@@ -364,6 +366,7 @@ export class CollabGuestLink {
 			key = await importRoomKey(parsed.key);
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
+			if (this.#dedicatedEnd) return this.#dedicatedEnd;
 			await this.#restoreLocalSession();
 			throw err;
 		}
@@ -493,6 +496,7 @@ export class CollabGuestLink {
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
 			this.#joinReject = null;
+			if (this.#dedicatedEnd) return this.#dedicatedEnd;
 			try {
 				await this.#restoreLocalSession();
 			} catch (restoreError) {
@@ -1021,13 +1025,12 @@ export class CollabGuestLink {
 
 	/** Tear down a dedicated guest, then report its end; it has no local conversation to fall back to. */
 	async #endDedicated(onEnd: (exit: CollabGuestExit) => void, exit: CollabGuestExit): Promise<void> {
-		if (this.#left) return;
-		try {
-			await this.#restoreLocalSession();
-		} catch (error) {
-			exit = { code: 1, message: `${exit.message}; cleanup failed: ${toError(error).message}` };
-		}
-		onEnd(exit);
+		if (this.#left) return this.#dedicatedEnd;
+		this.#dedicatedEnd = this.#restoreLocalSession().then(
+			() => onEnd(exit),
+			error => onEnd({ code: 1, message: `${exit.message}; cleanup failed: ${toError(error).message}` }),
+		);
+		return this.#dedicatedEnd;
 	}
 
 	#restoreLocalSession(): Promise<boolean> {

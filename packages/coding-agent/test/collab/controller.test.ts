@@ -555,6 +555,63 @@ describe("interactive collaboration startup", () => {
 		expect(await hosts()).toEqual([]);
 	});
 
+	it.each(["welcome", "snapshot"] as const)("exits 0 on /leave while the initial %s is pending", async phase => {
+		const remote = await startRemote();
+		const waiting = Promise.withResolvers<InteractiveMode>();
+		const releaseSnapshot = Promise.withResolvers<void>();
+		const render = InteractiveMode.prototype.renderInitialMessages;
+		spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function (
+			this: InteractiveMode,
+			options,
+		) {
+			mode = this;
+			if (phase === "snapshot" && this.sessionManager.getHeader()?.parentSession === remote.sessionId) {
+				waiting.resolve(this);
+				await releaseSnapshot.promise;
+			}
+			await render.call(this, options);
+		});
+		if (phase === "welcome") {
+			globalThis.WebSocket = class extends FakeWebSocket {
+				override send(data: Uint8Array): void {
+					if (this.role === "guest" && mode) {
+						// Hold the hello so no welcome can arrive before the user leaves.
+						waiting.resolve(mode);
+						return;
+					}
+					super.send(data);
+				}
+			} as unknown as typeof WebSocket;
+		}
+		const leave = CollabGuestLink.prototype.leave;
+		spyOn(CollabGuestLink.prototype, "leave").mockImplementation(function (this: CollabGuestLink, reason) {
+			const leaving = leave.call(this, reason);
+			releaseSnapshot.resolve();
+			return leaving;
+		});
+
+		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(
+			new Error("unexpected prompt after cancelled join"),
+		);
+		const expectExit = observeGuestExit();
+		const running = runStartup(remote.link);
+		try {
+			const local = await Promise.race([
+				waiting.promise,
+				running.then(error => {
+					throw error ?? new Error("guest exited before joining");
+				}),
+			]);
+			await executeBuiltinSlashCommand("/leave", { ctx: local });
+			expect(await running).toBeUndefined();
+			expectExit(0, "Left collab session (left)");
+			expect(input).not.toHaveBeenCalled();
+			expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);
+		} finally {
+			releaseSnapshot.resolve();
+		}
+	});
+
 	it("exits 0 on /leave without resuming or hosting a local session", async () => {
 		const remote = await startRemote();
 		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (
