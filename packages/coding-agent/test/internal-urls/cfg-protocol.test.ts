@@ -240,6 +240,7 @@ describe("CfgProtocolHandler", () => {
 	it.each([
 		{
 			name: "value",
+			layer: "--config overlay",
 			setting: cfgAdvisorEnabled,
 			overlay: { advisor: { enabled: null } },
 			url: "cfg://advisor/enabled/save",
@@ -248,6 +249,7 @@ describe("CfgProtocolHandler", () => {
 		// A `null` on the group unsets every setting in it, above a project value.
 		{
 			name: "value under a null group",
+			layer: "--config overlay",
 			setting: cfgAdvisorEnabled,
 			overlay: { advisor: null },
 			project: { advisor: { enabled: true } },
@@ -257,14 +259,25 @@ describe("CfgProtocolHandler", () => {
 		// The saved rule equals the default list's last entry, so the default's suffix must not read as a merge.
 		{
 			name: "prepending list",
+			layer: "--config overlay",
 			setting: cfgBashInterceptorPatterns,
 			overlay: { bashInterceptor: { patterns: null } },
 			url: "cfg://bashInterceptor/patterns/save",
 			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
 		},
-		// The project `null` drops the global entries the overlay's rule would otherwise go in front of.
+		{
+			name: "prepending list under a null group",
+			layer: "--config overlay",
+			setting: cfgBashInterceptorPatterns,
+			overlay: { bashInterceptor: null },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+		// The project `null` drops the global entries the overlay's rule would otherwise go in front of, so the
+		// project keeps the save from taking effect, not the overlay.
 		{
 			name: "prepending list over a project null",
+			layer: "project config",
 			setting: cfgBashInterceptorPatterns,
 			overlay: {
 				bashInterceptor: { patterns: [{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." }] },
@@ -274,8 +287,8 @@ describe("CfgProtocolHandler", () => {
 			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
 		},
 	])(
-		"names the overlay that keeps a saved $name from taking effect",
-		async ({ setting, overlay, project, url, content }) => {
+		"names the $layer that keeps a saved $name from taking effect",
+		async ({ layer, setting, overlay, project, url, content }) => {
 			await using dir = TempDir.createSync("omp-cfg-null-overlay-");
 			const cwd = path.join(dir.path(), "project");
 			const overlayPath = path.join(dir.path(), "overlay.yml");
@@ -297,7 +310,7 @@ describe("CfgProtocolHandler", () => {
 			const before = setting.get(settings);
 
 			const shadowed = await write(url, content, settings);
-			expect(asked[0]?.shadowedBy).toContain("--config overlay");
+			expect(asked[0]?.shadowedBy).toContain(layer);
 			expect(shadowed.details?.cfg?.effective).toBeDefined();
 			expect(setting.get(settings)).toEqual(before);
 		},

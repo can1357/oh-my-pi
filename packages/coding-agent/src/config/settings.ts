@@ -1344,8 +1344,7 @@ export class Settings {
 	/**
 	 * Highest layer above the global config that holds `setting`: a value, or a `null` on it or on a
 	 * group above it, which unsets it; `undefined` when none does. Unlike {@link getProvenance}, a `null`
-	 * names its layer instead of reading as the default. A list that merges keeps the global entries
-	 * under a layer that holds entries of its own.
+	 * names its layer instead of reading as the default.
 	 */
 	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
 		const segments = setting.segments;
@@ -1358,7 +1357,7 @@ export class Settings {
 	/**
 	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
 	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
-	 * `null` or empty. `undefined` when the global list is in effect.
+	 * `null` or empty, or sits under a `null` group. `undefined` when the global list is in effect.
 	 */
 	listReplacedBy(setting: AnySetting): SettingProvenance | undefined {
 		const segments = setting.segments;
@@ -1368,7 +1367,8 @@ export class Settings {
 			["project", projectLayerForMerge(this.#project)],
 		] as const) {
 			const value = getByPath(values, segments);
-			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
+			const nulledGroup = value === undefined && holdsPath(values, segments);
+			if (value === null || nulledGroup || (Array.isArray(value) && value.length === 0)) return layer;
 		}
 		return this.#parent?.listReplacedBy(setting);
 	}

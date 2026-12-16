@@ -293,12 +293,15 @@ function shadowingLayer(
 	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
-	if (keepsGlobalListEntries(setting, settings, owner, effective, value)) return undefined;
+	// A layer that drops a merged list's global entries keeps the write from taking effect, whoever adds entries.
+	const replacedBy = mergedListReplacedBy(setting, settings);
+	if (!replacedBy && keepsGlobalListEntries(setting, owner, effective, value)) return undefined;
+	const layer = replacedBy && above.includes(replacedBy) ? replacedBy : owner;
 	if (!isRecord(value) || !isRecord(effective)) {
-		return Bun.deepEquals(effective, value) ? undefined : owner;
+		return Bun.deepEquals(effective, value) ? undefined : layer;
 	}
 	for (const key in value) {
-		if (!Bun.deepEquals(entryOf(effective, key) ?? null, value[key])) return owner;
+		if (!Bun.deepEquals(entryOf(effective, key) ?? null, value[key])) return layer;
 	}
 	return undefined;
 }
@@ -326,7 +329,8 @@ function saveShadowingLayer(
 	const global = globalValue(setting, persistent);
 	if (
 		above.includes(owner) &&
-		keepsGlobalListEntries(setting, persistent, owner, effective, global ?? setting.default)
+		!mergedListReplacedBy(setting, persistent) &&
+		keepsGlobalListEntries(setting, owner, effective, global ?? setting.default)
 	) {
 		return undefined;
 	}
@@ -342,21 +346,25 @@ function saveShadowingLayer(
 	return undefined;
 }
 
+/** Layer whose empty list or `null` drops the global entries of `setting`, a list that merges. */
+function mergedListReplacedBy(setting: AnySetting, settings: Settings): SettingProvenance | undefined {
+	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
+	return merge === "prepend" || merge === "append" ? settings.listReplacedBy(setting) : undefined;
+}
+
 /**
  * Whether the project or `--config` overlay list that owns `setting` keeps `globalList` in effect:
  * a `merge: "prepend" | "append"` list adds its own entries around the global ones instead of
- * replacing them, unless a layer above the global config replaces it with an empty list or `null`.
+ * replacing them. Callers first rule out a layer that drops the global entries ({@link mergedListReplacedBy}).
  */
 function keepsGlobalListEntries(
 	setting: AnySetting,
-	settings: Settings,
 	owner: SettingProvenance,
 	effective: unknown,
 	globalList: unknown,
 ): boolean {
 	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
 	if ((owner !== "project" && owner !== "overlay") || (merge !== "prepend" && merge !== "append")) return false;
-	if (settings.listReplacedBy(setting)) return false;
 	if (!Array.isArray(effective) || !Array.isArray(globalList) || effective.length <= globalList.length) return false;
 	const offset = merge === "prepend" ? effective.length - globalList.length : 0;
 	return globalList.every((entry, index) => Bun.deepEquals(effective[offset + index], entry));
