@@ -11,6 +11,15 @@
  */
 import type * as fs from "node:fs";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { getPreservedArchive } from "@oh-my-pi/snapcompact";
+import type { CustomMessageContent } from "../../../session/messages";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+	isIdleCompactionMarkerInfo,
+} from "../../../session/compaction/labels";
+import { pairedIdleCompaction } from "../../../session/transcript/idle-compaction-marker";
+import type { CompactionSummary } from "../../transcript/messages/summaries";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
@@ -25,7 +34,7 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
-import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
+import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
@@ -36,9 +45,9 @@ import { sendOperatorMessage } from "../../../registry/agent-chat";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
-/** An entry the viewer replays: a message, or the last frame of a backgrounded call's job ({@link jobResultOf}). */
+/** An entry the viewer replays: a message, a compaction, or a backgrounded call's final job frame ({@link jobResultOf}). */
 type ViewerEntry =
-	| SessionMessageEntryLike
+	| Extract<AgentTranscriptEntry, { type: "message" | "compaction" }>
 	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
 
 /** The registry entry the viewer reads. */
@@ -145,8 +154,16 @@ export type ViewerBlock =
 			readonly usage: TurnUsageSummary | undefined;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
-	| { readonly kind: "compaction"; readonly id: string; readonly summary: string; readonly tokensBefore: number }
+	| (CompactionSummary & { readonly kind: "compaction"; readonly id: string; readonly frameCount: number })
+	| { readonly kind: "handoff"; readonly id: string; readonly content: CustomMessageContent }
+	| { readonly kind: "compactionMarker"; readonly id: string; readonly info: IdleCompactionMarkerInfo }
 	| { readonly kind: "branch"; readonly id: string; readonly summary: string };
+
+/** Keep the divider metadata, not the archive frames and provider payloads of each pass. */
+function compactionBlock(id: string, message: CompactionSummary, frameCount: number): ViewerBlock {
+	const { summary, method, idle, tokensBefore, tokensAfter, warning } = message;
+	return { kind: "compaction", id, summary, method, idle, tokensBefore, tokensAfter, warning, frameCount };
+}
 
 const POLL_MS = 250;
 /** Every Nth idle poll re-reads the sentinels (rewrites that keep size and mtime). */
@@ -241,7 +258,6 @@ export class AgentTranscriptViewerModel {
 	#idlePolls = 0;
 	#tools = new Map<string, ToolCall>();
 	#tally = new TurnUsageTally();
-	#turnStartedAt: number | undefined;
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
 	/** The registry entry and progress last shown. */
@@ -507,14 +523,15 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
+	/** Messages, compactions and recorded job frames, noting the model (the first reply's, a model change's). */
 	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
 		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
-			} else if (entry.type === "model_change") this.model = entry.model;
+			} else if (entry.type === "compaction") messages.push(entry);
+			else if (entry.type === "model_change") this.model = entry.model;
 			else {
 				const data = jobResultOf(entry);
 				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
@@ -536,7 +553,6 @@ export class AgentTranscriptViewerModel {
 	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
 		this.#tally.reset();
-		this.#turnStartedAt = undefined;
 		this.#append(entries);
 	}
 
@@ -553,21 +569,16 @@ export class AgentTranscriptViewerModel {
 				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
 			}
+			if (entry.type === "compaction") {
+				added.push(compactionBlock(entry.id, entry, getPreservedArchive(entry.preserveData)?.frames.length ?? 0));
+				continue;
+			}
 			const message = entry.message;
+			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
+			this.#tally.observe(message);
 			switch (message.role) {
 				case "user":
 				case "developer": {
-					// Only a prompt the user wrote starts the turn's clock: an agent-attributed one
-					// (a subagent's assignment, an advisor's redirect) does not.
-					if (message.role === "user" && message.attribution !== "agent") {
-						this.#turnStartedAt = message.timestamp;
-						this.#tally.reset();
-					} else if (message.role === "developer" && message.synthetic) {
-						// A synthetic developer message starts a fresh run (auto-continue, an approved
-						// plan): only one the user set off is that run's prompt.
-						this.#tally.reset();
-						this.#turnStartedAt = message.userInitiated ? message.timestamp : undefined;
-					}
 					if (message.role !== "user") break;
 					if (message.parentIrc) {
 						added.push({
@@ -594,7 +605,7 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "assistant": {
-					const usage = this.#tally.add(message, this.#turnStartedAt);
+					const usage = this.#tally.add(message);
 					added.push({ kind: "assistant", id: entry.id, message, usage });
 					for (const part of message.content) {
 						if (part.type !== "toolCall") continue;
@@ -631,12 +642,26 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "compactionSummary":
-					added.push({
-						kind: "compaction",
-						id: entry.id,
-						summary: message.summary,
-						tokensBefore: message.tokensBefore,
-					});
+					added.push(compactionBlock(entry.id, message, message.images?.length ?? 0));
+					break;
+				case "custom":
+					if (message.display === false) break;
+					if (message.customType === "handoff") {
+						added.push({ kind: "handoff", id: entry.id, content: message.content });
+					} else if (
+						message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
+						isIdleCompactionMarkerInfo(message.details)
+					) {
+						const previous = added.at(-1) ?? untrack(this.blocks).at(-1);
+						const idle = previous?.kind === "compaction" && pairedIdleCompaction(previous, message.details);
+						if (idle) {
+							const merged = { ...previous, idle };
+							if (added.length) added[added.length - 1] = merged;
+							else this.blocks.set(untrack(this.blocks).with(-1, merged));
+						} else {
+							added.push({ kind: "compactionMarker", id: entry.id, info: message.details });
+						}
+					}
 					break;
 				case "branchSummary":
 					added.push({ kind: "branch", id: entry.id, summary: message.summary });

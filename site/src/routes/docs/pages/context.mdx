@@ -89,11 +89,13 @@ Because `/handoff` prepares its summary in the background, it does not abruptly 
 
 ### Drop bulk without summarizing (`/shake`)
 
-| Command | Removes | Recovery |
+A shake changes what the model receives, not what you see in the conversation. The session appends the reductions to the current branch and displays a compaction divider. Resuming the branch reuses the reductions; branching from before the shake leaves them behind.
+
+| Command | Excludes from model context | Where the original remains |
 | --- | --- | --- |
 | `/shake` or `/shake elide` | Eligible tool outputs, large fenced/XML blocks, and reasoning blocks of older turns | Saved to recoverable `local://N.log` spill files in persisted sessions. |
-| `/shake images` | Image blocks from the active context | Not recoverable (no spill file created). |
-| `/shake thinking` | Stored reasoning blocks not required for native provider replay | Not recoverable (no spill file created). |
+| `/shake images` | Image blocks from the active context | Original session messages; no spill file. |
+| `/shake thinking` | Reasoning blocks not required for native provider replay | Original session messages; no spill file. |
 
 If a result removed by `/shake elide` becomes important later, ask omp to read the `local://N.log` reference from its placeholder.
 
