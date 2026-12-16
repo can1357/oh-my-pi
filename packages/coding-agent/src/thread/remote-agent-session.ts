@@ -53,7 +53,7 @@ import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -98,6 +98,7 @@ import { installLazyShellTraces, installLazyShellTracesInMessages } from "../ses
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
+import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
@@ -193,8 +194,13 @@ export function emptyMirrorState(): SessionMirrorState {
 
 /** Published state of a mirror that never received (or no longer has) data from its home. */
 function emptyPublishedState(): PublishedSessionState {
-	const { sessionStats, effectiveExtensionRoots, ...rest } = emptyMirrorState();
-	return { ...rest, ownSessionStats: sessionStats, extensionRoots: effectiveExtensionRoots };
+	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...rest } = emptyMirrorState();
+	return {
+		...rest,
+		pendingWake: hasPendingWake,
+		ownSessionStats: sessionStats,
+		extensionRoots: effectiveExtensionRoots,
+	};
 }
 
 /** View state of a mirror main has not watched yet. */
@@ -254,6 +260,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Main agent registry the worker session uses for wake decisions. */
+	readonly agentRegistry?: AgentRegistryApi | null;
 	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
 	readonly retainHome?: () => () => void;
 }
@@ -298,6 +306,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #abandonOn = new Set<AbortSignal>();
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
+	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#state: PublishedSessionState;
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
@@ -339,6 +348,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
+		this.#agentRegistry = init.agentRegistry ?? undefined;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
@@ -443,7 +453,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get hasPendingWake(): boolean {
-		return this.#state.hasPendingWake;
+		const pending = this.#state.pendingWake;
+		return typeof pending === "boolean"
+			? pending
+			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
 	}
 
 	get messages(): AgentMessage[] {
@@ -613,6 +626,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -934,6 +948,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
+	}
+
 	/**
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the
@@ -1111,7 +1129,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			...this.#state,
 			isStreaming: false,
 			runStartedAt: undefined,
-			hasPendingWake: false,
+			pendingWake: false,
 			streamMessage: null,
 		};
 		if (wasRunning) this.applyRunState("idle");

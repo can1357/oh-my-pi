@@ -186,7 +186,7 @@ describe("GitProtocolHandler", () => {
 		expect(patch.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).toContain(
 			"+export const feature = 1;",
 		);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await expect(read.execute("read-after-rebuild", { path: "git://branch/main" })).rejects.toThrow(
 			"git:// requires a git repository",
 		);
