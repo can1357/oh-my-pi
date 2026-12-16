@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	getProjectDir,
 	isEnoent,
+	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
 	prompt,
@@ -252,6 +253,27 @@ function resolveCollision(
 
 let activeSkills: readonly Skill[] = [];
 
+/** Observers of {@link setActiveSkills} ({@link onActiveSkillsChange}). */
+const activeSkillsListeners = new Set<() => void>();
+
+/** Calls `listener` after the active skill snapshot is replaced; returns the unsubscribe. */
+export function onActiveSkillsChange(listener: () => void): () => void {
+	activeSkillsListeners.add(listener);
+	return () => {
+		activeSkillsListeners.delete(listener);
+	};
+}
+
+function notifyActiveSkillsListeners(): void {
+	for (const listener of Array.from(activeSkillsListeners)) {
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Skills: active-skills listener failed", { error: String(error) });
+		}
+	}
+}
+
 /**
  * Process-global snapshot of skills the active session loaded.
  * Read by internal URL protocol handlers (skill://).
@@ -260,18 +282,33 @@ export function getActiveSkills(): readonly Skill[] {
 	return activeSkills;
 }
 
-/** Replace the active skill snapshot. Sessions publish theirs through `holdProcessSnapshots` (session/process-snapshots). */
+/**
+ * Replace the active skill snapshot. Sessions publish theirs through `holdProcessSnapshots`
+ * (session/process-snapshots); a worker thread mirrors its host's.
+ */
 export function setActiveSkills(value: readonly Skill[]): void {
 	activeSkills = value;
+	notifyActiveSkillsListeners();
 }
 
 /** Reset the active skill snapshot. Test-only. */
 export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
+	notifyActiveSkillsListeners();
+}
+
+/** The caller of {@link isNameClaimedByAuthoredSkill}: a tool session. */
+export interface SkillNameCaller {
+	/** The session's own skills. */
+	readonly skills?: readonly Skill[];
+	/** A subagent or `/tan` clone: its own list holds copies of its owner's skills, which its owner's reloads leave stale. */
+	readonly subagent?: boolean;
 }
 
 /**
- * Whether `name` is already claimed by an active authored (non-managed) skill.
+ * Whether `name` is already claimed by an authored (non-managed) skill in the process-wide list or, for a top-level
+ * caller, in its own list. The process-wide list is the owning session's (a worker thread mirrors it), so it follows
+ * the owner's reloads and holds the authored skills a subagent's `skills` allowlist leaves out of the subagent's list.
  *
  * Managed (auto-learn) skills resolve dead-last in discovery, so an authored
  * skill of the same name always wins (see `loadSkills`) and a managed skill
@@ -279,10 +316,9 @@ export function resetActiveSkillsForTests(): void {
  * `manage_skill` create consults this to refuse the write up front instead of
  * reporting a false "Created" for a skill that can never appear.
  */
-export function isNameClaimedByAuthoredSkill(name: string): boolean {
-	return getActiveSkills().some(
-		skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID,
-	);
+export function isNameClaimedByAuthoredSkill(name: string, caller: SkillNameCaller = {}): boolean {
+	const claims = (skill: Skill) => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID;
+	return (!caller.subagent && (caller.skills?.some(claims) ?? false)) || getActiveSkills().some(claims);
 }
 
 /**

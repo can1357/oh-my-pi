@@ -6,6 +6,7 @@ import { initializeWithSettings, resetCapabilityForTests } from "../../src/capab
 import { type Rule, resetActiveRulesForTests, setActiveRules } from "../../src/capability/rule";
 import { cfgDisabledProviders } from "../../src/config/model-settings";
 import { Settings } from "../../src/config/settings";
+import { resetActiveSkillsForTests, type Skill, setActiveSkills } from "../../src/extensibility/skills";
 import type { MainThreadLink } from "../../src/thread/protocol";
 import type { WorkerPeer } from "../../src/thread/services";
 import { settingsThreadService } from "../../src/thread/services/settings";
@@ -27,6 +28,7 @@ beforeEach(() => {
 	testState = beginSettingsTest();
 	resetCapabilityForTests();
 	resetActiveRulesForTests();
+	resetActiveSkillsForTests();
 	tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-settings-mirror-"));
 });
 
@@ -40,6 +42,7 @@ afterEach(() => {
 	worker = undefined;
 	resetCapabilityForTests();
 	resetActiveRulesForTests();
+	resetActiveSkillsForTests();
 	restoreSettingsTestState(testState);
 	fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -64,6 +67,17 @@ function rule(name: string): Rule {
 		path: `/rules/${name}.md`,
 		content: name,
 		_source: { provider: "test", providerName: "Test", path: `/rules/${name}.md`, level: "project" },
+	};
+}
+
+function skill(name: string): Skill {
+	return {
+		name,
+		description: name,
+		filePath: `/skills/${name}/SKILL.md`,
+		baseDir: `/skills/${name}`,
+		source: "native:user",
+		_source: { provider: "native", providerName: "Pi", path: `/skills/${name}/SKILL.md`, level: "user" },
 	};
 }
 
@@ -200,5 +214,18 @@ describe("settings worker mirror", () => {
 		release();
 		await pushes();
 		expect(await probe("switches")).toEqual({ disabled: [], bound: null });
+	});
+
+	it("inherits the active skills live", async () => {
+		setActiveSkills([skill("a")]);
+		const probe = await startWorker();
+
+		expect(await probe("skills")).toEqual(["a"]);
+		// So a worker subagent's `manage_skill` and `learn` refuse its host's authored names, whatever its allowlist keeps.
+		expect(await probe("claimed", "a")).toBe(true);
+
+		setActiveSkills([skill("a"), skill("b")]);
+		await pushes();
+		expect(await probe("skills")).toEqual(["a", "b"]);
 	});
 });

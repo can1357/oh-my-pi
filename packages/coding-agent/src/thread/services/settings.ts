@@ -21,7 +21,7 @@
  *
  * Boot globals also carry main's global instance (installed as the worker's `settings` singleton),
  * the instance driving process-wide effects, and a `watch` subscription for capability provider
- * switches and the active rule snapshot.
+ * switches and the active rule and skill snapshots.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import {
@@ -39,6 +39,7 @@ import {
 	type SettingsMirrorState,
 	type SettingsMirrorWrite,
 } from "../../config/settings";
+import { getActiveSkills, onActiveSkillsChange, type Skill, setActiveSkills } from "../../extensibility/skills";
 import type { AgentStorageApi } from "../../session/agent-storage";
 import type { ThreadId } from "../identity";
 import type { WorkerThreadLink } from "../protocol";
@@ -76,6 +77,7 @@ export interface Sequenced<T> {
 export interface SettingsWatchSnapshot {
 	readonly switches: Sequenced<ProviderSwitches>;
 	readonly rules: Sequenced<readonly Rule[]>;
+	readonly skills: Sequenced<readonly Skill[]>;
 }
 
 /** Boot globals of {@link settingsThreadService}. */
@@ -84,10 +86,11 @@ export interface SettingsThreadGlobals {
 	readonly global: Settings | null;
 	/** Instance driving main's process-wide effects, if any. */
 	readonly effects: Settings | null;
-	/** Subscribe to provider-switch and active-rule changes; resolves with the current snapshots. */
+	/** Subscribe to provider-switch, active-rule and active-skill changes; resolves with the current snapshots. */
 	readonly watch: (
 		onSwitches: (switches: Sequenced<ProviderSwitches>) => void,
 		onRules: (rules: Sequenced<readonly Rule[]>) => void,
+		onSkills: (skills: Sequenced<readonly Skill[]>) => void,
 	) => SettingsWatchSnapshot | Promise<SettingsWatchSnapshot>;
 }
 
@@ -102,8 +105,10 @@ const peerSubscriptions = new Map<ThreadId, Set<() => void>>();
 
 let switchesSeq = 0;
 let rulesSeq = 0;
+let skillsSeq = 0;
 const switchWatchers = new Set<() => void>();
 const rulesWatchers = new Set<() => void>();
+const skillsWatchers = new Set<() => void>();
 let processHooksInstalled = false;
 
 function subscriptionsOf(threadId: ThreadId): Set<() => void> {
@@ -126,6 +131,10 @@ function installProcessHooks(): void {
 	onActiveRulesChange(() => {
 		rulesSeq++;
 		for (const watcher of Array.from(rulesWatchers)) watcher();
+	});
+	onActiveSkillsChange(() => {
+		skillsSeq++;
+		for (const watcher of Array.from(skillsWatchers)) watcher();
 	});
 }
 
@@ -247,7 +256,7 @@ function mainGlobals(peer: WorkerPeer): SettingsThreadGlobals {
 	return {
 		global: isSettingsInitialized() ? Settings.instance : null,
 		effects: effectsSettings() ?? null,
-		watch: (onSwitches, onRules) => {
+		watch: (onSwitches, onRules, onSkills) => {
 			installProcessHooks();
 			const stopSwitches = subscribe(
 				subscriptions,
@@ -259,9 +268,15 @@ function mainGlobals(peer: WorkerPeer): SettingsThreadGlobals {
 				rulesWatchers,
 				coalesce(() => settlePush(onRules({ seq: rulesSeq, value: getActiveRules() }), stopRules)),
 			);
+			const stopSkills = subscribe(
+				subscriptions,
+				skillsWatchers,
+				coalesce(() => settlePush(onSkills({ seq: skillsSeq, value: getActiveSkills() }), stopSkills)),
+			);
 			return {
 				switches: { seq: switchesSeq, value: providerSwitches() },
 				rules: { seq: rulesSeq, value: getActiveRules() },
+				skills: { seq: skillsSeq, value: getActiveSkills() },
 			};
 		},
 	};
@@ -318,6 +333,7 @@ async function bootWorker(globals: unknown): Promise<void> {
 	if (globals.effects && globals.effects !== globals.global) bindEffects(globals.effects);
 	let lastSwitches = -1;
 	let lastRules = -1;
+	let lastSkills = -1;
 	const onSwitches = (switches: Sequenced<ProviderSwitches>): void => {
 		if (switches.seq <= lastSwitches) return;
 		lastSwitches = switches.seq;
@@ -328,13 +344,19 @@ async function bootWorker(globals: unknown): Promise<void> {
 		lastRules = rules.seq;
 		setActiveRules(rules.value);
 	};
-	const current = await globals.watch(onSwitches, onRules);
+	const onSkills = (skills: Sequenced<readonly Skill[]>): void => {
+		if (skills.seq <= lastSkills) return;
+		lastSkills = skills.seq;
+		setActiveSkills(skills.value);
+	};
+	const current = await globals.watch(onSwitches, onRules, onSkills);
 	onSwitches(current.switches);
 	onRules(current.rules);
+	onSkills(current.skills);
 }
 
 /**
- * Settings, capability provider switches and active rules for subagent workers; see the module
+ * Settings, capability provider switches and active rules and skills for subagent workers; see the module
  * doc for the mirror protocol and write routing.
  */
 export const settingsThreadService: ThreadService = {

@@ -3,7 +3,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
-import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
+import { isNameClaimedByAuthoredSkill, type SkillNameCaller } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -44,14 +44,14 @@ function textResult(text: string, details: Record<string, unknown>, isError?: tr
 	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
 }
 
-function isClaimedSkillName(name: string): boolean {
+function isClaimedSkillName(name: string, caller: SkillNameCaller): boolean {
 	let safeName: string;
 	try {
 		safeName = sanitizeSkillName(name);
 	} catch {
 		return false;
 	}
-	return isNameClaimedByAuthoredSkill(safeName);
+	return isNameClaimedByAuthoredSkill(safeName, caller);
 }
 
 /**
@@ -92,7 +92,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
 		// A managed skill resolves below an authored one of the same name, so minting it would never surface.
-		if (skill.action === "create" && isClaimedSkillName(skill.name)) {
+		if (skill.action === "create" && isClaimedSkillName(skill.name, this.session)) {
 			return textResult(
 				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
 				{ skill: null, shadowed: true },

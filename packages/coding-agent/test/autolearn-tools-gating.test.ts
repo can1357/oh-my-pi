@@ -70,10 +70,25 @@ function withManagedSkills(resetSkills = false): () => string {
 	return () => home;
 }
 
+function authoredSkill(home: string, name: string): Skill {
+	const baseDir = path.join(home, "authored", name);
+	return {
+		name,
+		description: `An authored ${name} skill.`,
+		filePath: path.join(baseDir, "SKILL.md"),
+		baseDir,
+		source: "native:user",
+		_source: { provider: "native", providerName: "Pi", path: path.join(baseDir, "SKILL.md"), level: "user" },
+	};
+}
+
 describe("manage_skill execute", () => {
 	const home = withManagedSkills(true);
 
-	const tool = () => ManageSkillTool.createIf(makeSession({ "autolearn.enabled": true }))!;
+	const tool = (extra: Partial<ToolSession> = {}) =>
+		ManageSkillTool.createIf(makeSession({ "autolearn.enabled": true }, extra))!;
+	const create = { action: "create", name: "demo", description: "When to demo.", body: "# Demo" } as const;
+	const demoFile = () => Bun.file(path.join(getManagedSkillsDir(), "demo", "SKILL.md"));
 
 	it("create writes the managed SKILL.md; delete removes it", async () => {
 		const file = path.join(getManagedSkillsDir(), "demo", "SKILL.md");
@@ -100,27 +115,9 @@ describe("manage_skill execute", () => {
 	});
 
 	it("refuses to create a managed skill an authored skill of the same name would shadow", async () => {
-		const authored: Skill = {
-			name: "demo",
-			description: "An authored demo skill.",
-			filePath: path.join(home(), "authored", "demo", "SKILL.md"),
-			baseDir: path.join(home(), "authored", "demo"),
-			source: "native:user",
-			_source: {
-				provider: "native",
-				providerName: "Pi",
-				path: path.join(home(), "authored", "demo", "SKILL.md"),
-				level: "user",
-			},
-		};
-		setActiveSkills([authored]);
+		setActiveSkills([authoredSkill(home(), "demo")]);
 
-		const result = await tool().execute("c", {
-			action: "create",
-			name: "demo",
-			description: "When to demo.",
-			body: "# Demo",
-		});
+		const result = await tool().execute("c", create);
 
 		// Reported as an error, not a false "Created".
 		expect(result.isError).toBe(true);
@@ -128,12 +125,36 @@ describe("manage_skill execute", () => {
 		expect(text).toMatch(/authored skill/i);
 		expect(text).not.toContain("Created");
 		// Nothing was written, so the managed skill can never surface.
-		expect(await Bun.file(path.join(getManagedSkillsDir(), "demo", "SKILL.md")).exists()).toBe(false);
+		expect(await demoFile().exists()).toBe(false);
+	});
+
+	// The process-wide list is the host session's; a worker thread mirrors it (test/thread/settings-mirror.test.ts).
+	it("refuses it when a subagent's allowlist leaves out the host's skill", async () => {
+		setActiveSkills([authoredSkill(home(), "demo")]);
+
+		const result = await tool({ subagent: true, skills: [authoredSkill(home(), "other")] }).execute("a", create);
+
+		expect(result.isError).toBe(true);
+		expect(await demoFile().exists()).toBe(false);
+	});
+
+	it("refuses it when only a top-level session's own list holds the authored skill", async () => {
+		const result = await tool({ skills: [authoredSkill(home(), "demo")] }).execute("s", create);
+
+		expect(result.isError).toBe(true);
+		expect(await demoFile().exists()).toBe(false);
+	});
+
+	it("creates it when only a subagent's inherited copy holds a skill its owner no longer has", async () => {
+		const result = await tool({ subagent: true, skills: [authoredSkill(home(), "demo")] }).execute("i", create);
+
+		expect(result.isError).toBeUndefined();
+		expect(await demoFile().exists()).toBe(true);
 	});
 });
 
 describe("learn execute", () => {
-	withManagedSkills();
+	const home = withManagedSkills(true);
 	let remembered: string[];
 	beforeEach(() => {
 		remembered = [];
@@ -172,6 +193,28 @@ describe("learn execute", () => {
 		expect(remembered).toEqual([lesson.memory]);
 		expect(await skillFile(skill.name).exists()).toBe(true);
 		expect(result.details).toEqual({ skill: skill.name, action: "create" });
+	});
+
+	it("does not mint a managed skill an authored skill in the calling session already names", async () => {
+		const session: ToolSession = { ...learnSession(), skills: [authoredSkill(home(), skill.name)] };
+
+		const result = await new LearnTool(session).execute("l-shadow", lesson);
+
+		expect(result.isError).toBe(true);
+		expect(result.details).toEqual({ skill: null, shadowed: true });
+		expect(remembered).toEqual([lesson.memory]);
+		expect(await skillFile(skill.name).exists()).toBe(false);
+	});
+
+	it("does not mint it for a subagent whose skill allowlist leaves out the host's authored skill", async () => {
+		setActiveSkills([authoredSkill(home(), skill.name)]);
+		const session: ToolSession = { ...learnSession(), subagent: true, skills: [authoredSkill(home(), "other")] };
+
+		const result = await new LearnTool(session).execute("l-allowlist", lesson);
+
+		expect(result.isError).toBe(true);
+		expect(result.details).toEqual({ skill: null, shadowed: true });
+		expect(await skillFile(skill.name).exists()).toBe(false);
 	});
 
 	it("reports both committed writes when refreshing session skills fails", async () => {
