@@ -2086,7 +2086,7 @@ export async function resolveModelOverrideWithAuthFallback(
 			if (isAllowList(enabledModels)) markAllowList(lookupModels);
 		}
 		lookupRegistry = { getAvailable: () => lookupModels };
-		inEnabledScope = enabledPatterns.length > 0 ? model => scopeAdmits(lookupModels, model) : undefined;
+		inEnabledScope = enabledPatterns.length > 0 ? scopedModelMembership(lookupModels) : undefined;
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
 	// An exact-only lookup re-applies the selector's `@upstream` pin, which can leave a pinned scope route.
@@ -2374,6 +2374,16 @@ export function filterAvailableModelsByEnabledPatterns(
 }
 
 /**
+ * Models the active `enabledModels` scope resolves to over `models` (an allow list for scoped
+ * lookups), or `undefined` when no scope is configured.
+ */
+export function enabledModelPool(settings: Settings, models: Model<Api>[]): Model<Api>[] | undefined {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) return undefined;
+	return filterAvailableModelsByEnabledPatterns(models, patterns, settings);
+}
+
+/**
  * Membership test for the active `enabledModels` scope resolved over `models`, or `undefined` when
  * no scope is configured. A scope entry pinned to one upstream admits only that route; an unpinned
  * entry admits the model on any route.
@@ -2382,19 +2392,19 @@ export function enabledModelScope(
 	settings: Settings,
 	models: Model<Api>[],
 ): ((model: Model<Api>) => boolean) | undefined {
-	const patterns = cfgEnabledModels.get(settings);
-	if (patterns.length === 0) return undefined;
-	const scoped = filterAvailableModelsByEnabledPatterns(models, patterns, settings);
-	return model => scopeAdmits(scoped, model);
+	const pool = enabledModelPool(settings, models);
+	return pool && scopedModelMembership(pool);
 }
 
-/** A pinned scope entry admits only its upstream; an unpinned entry admits the model on any route. */
-function scopeAdmits(scoped: readonly Model<Api>[], model: Model<Api>): boolean {
-	return scoped.some(entry => {
-		if (!modelsAreEqual(entry, model)) return false;
-		const pin = getUpstreamPin(entry);
-		return pin === undefined || pin === getUpstreamPin(model);
-	});
+/**
+ * Membership test over a resolved scope pool: the {@link findScopedModelIndex} slot rule, plus the
+ * Bedrock inference profiles the scoped resolver synthesizes from a Bedrock model in the pool.
+ */
+export function scopedModelMembership(scoped: readonly Model<Api>[]): (model: Model<Api>) => boolean {
+	const slots = scoped.map(model => ({ model }));
+	return model =>
+		findScopedModelIndex(slots, model) !== -1 ||
+		resolveBedrockInferenceProfileReference(model.provider, model.id, scoped) !== undefined;
 }
 function findExactCliModel(
 	selector: string,

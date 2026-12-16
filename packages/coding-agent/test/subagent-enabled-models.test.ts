@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
-import { getBundledModel, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -58,7 +58,8 @@ function registerModels(provider: string, ids: string[]): void {
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const provider of ["scope-test", "scope-disc", "late-provider"]) registry.unregisterProvider(provider);
+	for (const provider of ["scope-test", "scope-disc", "late-provider", "openrouter"])
+		registry.unregisterProvider(provider);
 	authStorage.close();
 	await fs.rm(tempDir, { recursive: true, force: true });
 });
@@ -203,6 +204,18 @@ test.each([
 	expect(routes.map(route => inScope?.(route))).toEqual([...expected]);
 });
 
+test("admits a Bedrock inference profile that an amazon-bedrock wildcard scope synthesizes", () => {
+	const rows = getBundledModels("amazon-bedrock");
+	const profile = parseModelPattern(
+		"amazon-bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5",
+		rows,
+	).model;
+	if (!profile) throw new Error("Expected the inference profile to resolve");
+	const inScope = enabledModelScope(Settings.isolated({ enabledModels: ["amazon-bedrock/*"] }), rows);
+	expect(inScope?.(profile)).toBe(true);
+	expect(enabledModelScope(Settings.isolated({ enabledModels: ["anthropic/*"] }), rows)?.(profile)).toBe(false);
+});
+
 test("keeps a pinned enabledModels route when an offline child is limited to its parent's provider", async () => {
 	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
 	if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");
@@ -317,6 +330,59 @@ test.each<[string, string[], Record<string, string[]>, string[] | undefined]>([
 		enableLsp: false,
 	});
 	expect(childChain).toEqual(expected);
+});
+
+test.each<[string, string[], Record<string, string[]>]>([
+	["an ordered candidate", ["openrouter/z-ai/glm-4.7", "openrouter/z-ai/glm-5"], {}],
+	["an inherited default chain entry", ["openrouter/z-ai/glm-4.7"], { default: ["openrouter/z-ai/glm-5"] }],
+])("writes %s onto the upstream a pinned enabledModels entry allows", async (_label, modelOverride, chains) => {
+	registerModels("openrouter", ["z-ai/glm-4.7", "z-ai/glm-5"]);
+	let childChain: unknown;
+	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+		childChain = options?.settings
+			? cfgRetryFallbackChains.get(options.settings)["subagent:pinned-retry"]
+			: undefined;
+		return { session: yieldingChild(), extensionsResult: {}, setToolUIContext: () => {} } as never;
+	});
+	cfgEnabledModels.override(settings, ["openrouter/z-ai/glm-4.7@cerebras", "openrouter/z-ai/glm-5@cerebras"]);
+	cfgRetryFallbackChains.override(settings, chains);
+	await runSubprocess({
+		cwd: tempDir,
+		agent: { name: "worker", description: "Test worker", systemPrompt: "Inspect the target.", source: "bundled" },
+		task: "Inspect the target.",
+		index: 0,
+		id: "pinned-retry",
+		modelOverride,
+		settings,
+		modelRegistry: registry,
+		enableLsp: false,
+	});
+	expect(childChain).toEqual(["openrouter/z-ai/glm-5@cerebras"]);
+});
+
+test("switches a scoped session onto the allowed upstream of an unpinned retry selector", () => {
+	registerModels("openrouter", ["z-ai/glm-4.7", "z-ai/glm-5"]);
+	cfgEnabledModels.override(settings, ["openrouter/z-ai/glm-4.7@cerebras", "openrouter/z-ai/glm-5@cerebras"]);
+	installRetryFallbackRole(settings, "subagent:pinned-switch", {
+		primary: "openrouter/z-ai/glm-4.7@cerebras",
+		chain: ["openrouter/z-ai/glm-5"],
+	});
+	const current = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", registry.getAvailable()).model;
+	const recovery = new TurnRecovery({
+		model: () => current,
+		thinkingLevel: () => undefined,
+		sessionManager: { getSessionId: () => "pinned-switch" },
+		settings,
+		modelRegistry: registry,
+		configWarnings: [],
+		modelFallbackScopedToEnabledModels: () => true,
+	} as unknown as TurnRecoveryHost);
+	const candidates = recovery.findRetryFallbackCandidates(
+		"subagent:pinned-switch",
+		"openrouter/z-ai/glm-4.7@cerebras",
+		current,
+	);
+	expect(candidates.map(candidate => candidate.raw)).toEqual(["openrouter/z-ai/glm-5"]);
 });
 
 test("keeps an inherited entry the registry cannot resolve yet in the child retry chain", async () => {

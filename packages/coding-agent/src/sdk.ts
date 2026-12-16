@@ -5612,7 +5612,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						// A provider-side chain switches models without the client's enabledModels check,
+						// so a scoped subagent never opts into one.
+						disableServerSideFallback:
+							options.disableServerSideFallback ||
+							(isSubagentSession && cfgEnabledModels.get(settings).length > 0),
 					}),
 					currentCostGate,
 				),

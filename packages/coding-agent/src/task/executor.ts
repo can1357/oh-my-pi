@@ -41,6 +41,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	enabledModelPool,
 	enabledModelScope,
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
@@ -48,6 +49,7 @@ import {
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
+	type ModelLookupRegistry,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
@@ -356,7 +358,7 @@ interface SubagentRetryFallbackCandidate {
 
 function resolveSubagentRetryFallbackCandidates(
 	modelPatterns: string[],
-	modelRegistry: ModelRegistry,
+	modelRegistry: ModelLookupRegistry,
 	settings: Settings,
 ): SubagentRetryFallbackCandidate[] {
 	const candidates: SubagentRetryFallbackCandidate[] = [];
@@ -5803,28 +5805,37 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
-			// Leaves resolved out-of-scope candidates out of the child's retry chain; the child's retry
-			// recovery checks the scope again before every switch.
-			const inEnabledModelScope = enabledModelScope(settings, modelRegistry.getAvailable());
-			const isAllowedRetryModel = (candidate: Model<Api> | undefined): boolean =>
-				candidate !== undefined &&
-				(allowedProvider === undefined || candidate.provider === allowedProvider) &&
-				(inEnabledModelScope === undefined || inEnabledModelScope(candidate));
+			// Retry selectors resolve inside the enabledModels pool, so an unpinned selector lands on the
+			// route the scope allows (as the initial selection does) and is written to the chain as that route.
+			// The child's retry recovery checks the scope again before every switch.
+			const enabledPool = enabledModelPool(settings, modelRegistry.getAvailable());
+			const retryLookup: ModelLookupRegistry = enabledPool ? { getAvailable: () => enabledPool } : modelRegistry;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => isAllowedRetryModel(candidate.model),
+				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, retryLookup, subagentSettings).filter(
+					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
 				),
 				// An entry the registry cannot resolve yet stays: the child may register it later, and its
-				// retry recovery checks the enabledModels scope before switching to it. Offline mode keeps
-				// dropping it because only the parent's provider is reachable.
+				// retry recovery checks the enabledModels scope before switching to it. An entry only the
+				// full registry resolves is outside the scope. Offline mode drops unresolved entries too,
+				// because only the parent's provider is reachable.
 				inheritedFallbackChain:
-					allowedProvider === undefined && inEnabledModelScope === undefined
+					allowedProvider === undefined && enabledPool === undefined
 						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate === undefined ? allowedProvider === undefined : isAllowedRetryModel(candidate);
+						: inheritedRetryFallbackChain?.flatMap(entry => {
+								const scoped = resolveModelOverride([entry], retryLookup, subagentSettings);
+								if (scoped.model) {
+									if (allowedProvider !== undefined && scoped.model.provider !== allowedProvider) return [];
+									const selector = formatModelStringWithRouting(scoped.model);
+									return [
+										scoped.explicitThinkingLevel
+											? formatModelSelectorValue(selector, scoped.thinkingLevel)
+											: selector,
+									];
+								}
+								if (allowedProvider !== undefined) return [];
+								return resolveModelOverride([entry], modelRegistry, subagentSettings).model ? [] : [entry];
 							}),
 				model,
 				authFallbackUsed,
