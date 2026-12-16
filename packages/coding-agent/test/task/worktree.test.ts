@@ -239,17 +239,91 @@ describe("worktree isolation helpers", () => {
 				const longTaskId = "orchestrate-goal-execution.Test1-0982d2a";
 
 				const handle = await ensureIsolation(repo, longTaskId);
-
-				expect(isoResolve).toHaveBeenCalledWith(null);
-				expect(isoStart.mock.calls.map(call => call[0])).toEqual([Btrfs, Rcopy]);
-				expect(handle).toMatchObject({ backend: Rcopy, fellBack: true, fallbackReason: unavailable.message });
-				const isolationSegment = path.basename(path.dirname(handle.mergedDir));
-				expect(path.basename(handle.mergedDir)).toBe("m");
-				expect(isolationSegment).not.toContain(longTaskId);
-				expect(isolationSegment.length).toBeLessThanOrEqual(12);
+				try {
+					expect(isoResolve).toHaveBeenCalledWith(null);
+					expect(isoStart.mock.calls.map(call => call[0])).toEqual([Btrfs, Rcopy]);
+					expect(handle).toMatchObject({ backend: Rcopy, fellBack: true, fallbackReason: unavailable.message });
+					const isolationSegment = path.basename(path.dirname(handle.mergedDir));
+					expect(path.basename(handle.mergedDir)).toBe("m");
+					expect(isolationSegment).not.toContain(longTaskId);
+					expect(isolationSegment.length).toBeLessThanOrEqual(12);
+				} finally {
+					await cleanupIsolation(handle);
+				}
 			});
 		});
 
+		it("starts isolated checkouts from clean HEAD even when the parent checkout is dirty", async () => {
+			await withRcopyIsolation(async () => {
+				const parentOnly = path.join(repo, "parent-only.txt");
+				await writeFiles(repo, {
+					"merged.txt": "parent dirty tracked change\n",
+					"parent-only.txt": "parent-only untracked\n",
+				});
+				await runGit(repo, ["add", "merged.txt"]);
+				vi.spyOn(natives, "isoStart").mockImplementation(async (_backend, source, merged) => {
+					await fs.cp(source, merged, { recursive: true });
+				});
+
+				try {
+					const handle = await ensureIsolation(repo, "dirty-parent-clean-head");
+					try {
+						const [status, mergedContent, parentOnlyExists] = await Promise.all([
+							runGit(handle.mergedDir, ["status", "--porcelain=v1"]),
+							fs.readFile(path.join(handle.mergedDir, "merged.txt"), "utf8"),
+							Bun.file(path.join(handle.mergedDir, "parent-only.txt")).exists(),
+						]);
+
+						expect(status).toBe("");
+						expect(mergedContent).toBe("base version\n");
+						expect(parentOnlyExists).toBe(false);
+					} finally {
+						await cleanupIsolation(handle);
+					}
+				} finally {
+					await runGit(repo, ["reset", "-q", "--hard", initialSha]);
+					await fs.rm(parentOnly, { force: true });
+				}
+			});
+		});
+
+		it("keeps independent nested repositories and local commit identity in the clean source", async () => {
+			await withRcopyIsolation(async () => {
+				const previousName = await runGit(repo, ["config", "--get", "user.name"]).catch(() => "");
+				await runGit(repo, ["config", "user.name", "Local Only Identity"]);
+				const excludePath = path.join(repo, ".git", "info", "exclude");
+				const previousExclude = await fs.readFile(excludePath, "utf8").catch(() => "");
+				const nested = path.join(repo, "vendor", "inner");
+				await fs.mkdir(nested, { recursive: true });
+				await runGit(nested, ["init", "-q"]);
+				await runGit(nested, ["config", "user.email", "inner@example.invalid"]);
+				await runGit(nested, ["config", "user.name", "Inner"]);
+				await commitFiles(nested, { "inner.txt": "committed\n" }, "inner");
+				await writeFiles(nested, { "inner.txt": "dirty nested edit\n" });
+				await fs.appendFile(excludePath, "vendor/\n");
+				vi.spyOn(natives, "isoStart").mockImplementation(async (_backend, source, merged) => {
+					await fs.cp(source, merged, { recursive: true });
+				});
+				try {
+					const handle = await ensureIsolation(repo, "nested-and-identity");
+					try {
+						const isolatedNested = path.join(handle.mergedDir, "vendor", "inner");
+						expect(await runGit(isolatedNested, ["rev-parse", "HEAD"])).toBe(
+							await runGit(nested, ["rev-parse", "HEAD"]),
+						);
+						expect(await fs.readFile(path.join(isolatedNested, "inner.txt"), "utf8")).toBe("committed\n");
+						expect(await runGit(handle.mergedDir, ["config", "user.name"])).toBe("Local Only Identity");
+					} finally {
+						await cleanupIsolation(handle);
+					}
+				} finally {
+					if (previousName) await runGit(repo, ["config", "user.name", previousName]);
+					else await runGit(repo, ["config", "--unset", "user.name"]);
+					await fs.writeFile(excludePath, previousExclude);
+					await fs.rm(path.join(repo, "vendor"), { recursive: true, force: true });
+				}
+			});
+		});
 		describe("after rewinding the shared fixture", () => {
 			beforeEach(async () => {
 				await Promise.all([runGit(repo, ["reset", "-q", "--hard", initialSha]), runGit(repo, ["stash", "clear"])]);
@@ -263,6 +337,94 @@ describe("worktree isolation helpers", () => {
 					runGit(repo, ["stash", "list"]),
 					fs.readFile(path.join(repo, "merged.txt"), "utf8"),
 				]);
+
+			it("merges task branches while preserving unrelated untracked files", async () => {
+				await fs.mkdir(path.join(repo, "finish-2026-09-22"), { recursive: true });
+				const untrackedPath = path.join(repo, "finish-2026-09-22", "additive.patch");
+				await fs.writeFile(untrackedPath, "manual landing note\n");
+				try {
+					const result = await mergeTaskBranches(repo, [TASK]);
+
+					const [mergedContent, untrackedContent, status, stashList] = await Promise.all([
+						fs.readFile(path.join(repo, "merged.txt"), "utf8"),
+						fs.readFile(untrackedPath, "utf8"),
+						runGit(repo, ["status", "--porcelain=v1"]),
+						runGit(repo, ["stash", "list"]),
+					]);
+					expect(result).toEqual({ failed: [], merged: [TASK_BRANCH] });
+					expect(mergedContent).toBe("task branch change\n");
+					expect(untrackedContent).toBe("manual landing note\n");
+					expect(status).toBe("?? finish-2026-09-22/");
+					expect(stashList).toBe("");
+				} finally {
+					await fs.rm(path.join(repo, "finish-2026-09-22"), { recursive: true, force: true });
+				}
+			});
+
+			it("reports a real untracked path collision instead of hiding it in the merge stash", async () => {
+				const collisionBranch = "task/untracked-collision";
+				await runGit(repo, ["checkout", "-q", "-b", collisionBranch, initialSha]);
+				await commitFiles(repo, { "collision.txt": "task output\n" }, "add collision fixture");
+				await runGit(repo, ["checkout", "-q", "main"]);
+				await writeFiles(repo, { "collision.txt": "local untracked\n" });
+				try {
+					const result = await mergeTaskBranches(repo, [{ branchName: collisionBranch, taskId: "task-1" }]);
+					const [status, unmerged, content] = await Promise.all([
+						runGit(repo, ["status", "--porcelain=v1"]),
+						runGit(repo, ["ls-files", "--unmerged"]),
+						fs.readFile(path.join(repo, "collision.txt"), "utf8"),
+					]);
+
+					expect(result.merged).toEqual([]);
+					expect(result.failed).toEqual([collisionBranch]);
+					expect(result.conflict).toContain(collisionBranch);
+					expect(result.conflict).toContain("collision.txt");
+					expect(status).toBe("?? collision.txt");
+					expect(unmerged).toBe("");
+					expect(content).toBe("local untracked\n");
+				} finally {
+					await runGit(repo, ["branch", "-D", collisionBranch]).catch(() => {});
+					await fs.rm(path.join(repo, "collision.txt"), { force: true });
+				}
+			});
+
+			it("lands branches ahead of an untracked collision and reports only the remainder", async () => {
+				const collisionBranch = "task/sequential-collision";
+				await runGit(repo, ["checkout", "-q", "-b", collisionBranch, initialSha]);
+				await commitFiles(repo, { "collision.txt": "task output\n" }, "add collision fixture");
+				await runGit(repo, ["checkout", "-q", "main"]);
+				await writeFiles(repo, { "collision.txt": "local untracked\n" });
+				try {
+					const result = await mergeTaskBranches(repo, [TASK, { branchName: collisionBranch, taskId: "task-2" }]);
+					expect(result.merged).toEqual([TASK_BRANCH]);
+					expect(result.failed).toEqual([collisionBranch]);
+					expect(result.conflict).toContain("collision.txt");
+					expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("task branch change\n");
+					expect(await fs.readFile(path.join(repo, "collision.txt"), "utf8")).toBe("local untracked\n");
+				} finally {
+					await runGit(repo, ["branch", "-D", collisionBranch]).catch(() => {});
+					await fs.rm(path.join(repo, "collision.txt"), { force: true });
+				}
+			});
+
+			it("without baseSha only the cherry-picked tip commit can collide", async () => {
+				const legacyBranch = "task/legacy-tip-only";
+				await runGit(repo, ["checkout", "-q", "-b", legacyBranch, initialSha]);
+				await commitFiles(repo, { "older.txt": "older commit\n" }, "older commit");
+				await commitFiles(repo, { "tip.txt": "tip commit\n" }, "tip commit");
+				await runGit(repo, ["checkout", "-q", "main"]);
+				await writeFiles(repo, { "older.txt": "local untracked\n" });
+				try {
+					const result = await mergeTaskBranches(repo, [{ branchName: legacyBranch, taskId: "task-1" }]);
+					expect(result).toEqual({ failed: [], merged: [legacyBranch] });
+					expect(await fs.readFile(path.join(repo, "older.txt"), "utf8")).toBe("local untracked\n");
+					expect(await fs.readFile(path.join(repo, "tip.txt"), "utf8")).toBe("tip commit\n");
+				} finally {
+					await runGit(repo, ["branch", "-D", legacyBranch]).catch(() => {});
+					await fs.rm(path.join(repo, "older.txt"), { force: true });
+					await fs.rm(path.join(repo, "tip.txt"), { force: true });
+				}
+			});
 
 			it("lands a pick beside staged, unstaged, and untracked edits without touching them", async () => {
 				await writeFiles(repo, { "staged.txt": "local staged change\n", "scratch.txt": "untracked\n" });
