@@ -236,6 +236,8 @@ export interface Usage {
 	output: number;
 	/** Conversation tokens read from the prompt cache. */
 	cacheRead: number;
+	/** The provider omitted its cache counter; `cacheRead` is zero for accounting, not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** Conversation tokens written to the prompt cache (cache creation). */
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */

@@ -303,6 +303,11 @@ describe("AgentSession prompt-cache status", () => {
 			append(usage({}));
 			expectStatus(later, { state: "warm", lastReply: { cachedTokens: 0, promptTokens: 1 } });
 
+			session.sessionManager.appendMessage({ ...reply(model, usage({ cacheRead: 768 })), stopReason: "error" });
+			expectStatus(later, { lastReply: { cachedTokens: 768, promptTokens: 769 } });
+			append({ ...usage({}), cacheReadMissing: true });
+			expect(session.getPromptCacheStatus(later)?.lastReply).toBeUndefined();
+
 			// A reply that reported no usage leaves nothing to report.
 			session.sessionManager.appendMessage({ ...reply(model, { ...usage({}), input: 0 }), stopReason: "aborted" });
 			expect(session.getPromptCacheStatus(later)?.lastReply).toBeUndefined();
@@ -320,6 +325,17 @@ describe("AgentSession prompt-cache status", () => {
 			createSession(sonnet());
 			append(usage({}));
 			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
+		});
+
+		it("shows the new Codex miss instead of the previous model's cache tier", () => {
+			append(usage({ cacheRead: 50_000 }));
+			model = getBundledModel("openai-codex", "gpt-5.6-sol") as Model;
+			session.agent.setModel(model);
+			append({ ...usage({}), input: 1200, totalTokens: 1201 });
+			const status = session.getPromptCacheStatus(Date.now());
+			expect(status?.lastReply).toEqual({ cachedTokens: 0, promptTokens: 1200 });
+			expect(status?.ttlMs).toBeUndefined();
+			expect(status?.reason).toBeUndefined();
 		});
 
 		it("assumes a five-minute lifetime for a model that declares none", () => {

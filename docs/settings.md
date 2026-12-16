@@ -1094,7 +1094,7 @@ The `cost` segment shows recorded session costs. For an active provider/model wi
 
 The `cache` segment (in the `full` and `nerd` presets) uses a dim database glyph for a hit and a struck-through glyph in the warning colour for a miss (Unicode `●`/`⊘`, ASCII `cache`/`!cache`). Hover in Tern for details or click to open `/session`. Subagents hide the marker.
 
-For logged-in Codex, omp doesn't track an expiry time. The marker shows what the last reply read from cache, including zero, not what the next request will reuse. A `?` means the latest reply didn't report usage for a previously observed entry. When omp knows the prefix changed, for example after compaction, it shows the invalidation instead.
+For logged-in Codex, omp doesn't track an expiry time. The marker shows what the last reply read from cache, including zero, not what the next request will reuse. A `?` means no cache count is available for that reply. When omp knows the prefix changed, for example after compaction, it shows the invalidation instead.
 
 For providers with a tracked lifetime, the marker estimates whether the next message can reuse the cache. It appears after the first cache read or write. Reopened sessions infer the entry from the newest cached reply. Expiry, a missed refresh, compaction or changes to the model, thinking level, tools, system prompt or cache retention can invalidate it.
 

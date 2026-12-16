@@ -132,7 +132,7 @@ export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): read
 	if (status.expiresAt === undefined) {
 		const head = status.lastReply
 			? `Last reply ${reportText(status.lastReply)}`
-			: "Cache unverified — last reply reported no usage";
+			: "Cache unverified — no cache count for the last reply";
 		return [head, `Next message sends ~${formatNumber(status.nextTokens)}; cache reads unknown until it replies`];
 	}
 	const cached = status.inferred ? "Likely cached" : "Cached";
@@ -163,7 +163,7 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 				},
 			]
 		: untracked
-			? [{ label: "Last reply", value: "reported no cache usage" }]
+			? [{ label: "Last reply", value: "cache count unavailable" }]
 			: [];
 	if (status.state === "cold" && knownState(status)) {
 		return [

@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Corrected the Codex cache policy description: provider-managed retention does not guarantee a cache hit.
+- Codex consumers can distinguish a missing cache-read count from a cache miss with `Usage.cacheReadMissing`.
 
 ## [19.7.0] - 2026-12-15
 

@@ -7640,47 +7640,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const entry: ObservedPromptCacheEntry | undefined = live
 			? { ...confirmed, change, inferred: false }
 			: this.#inferredPromptCacheEntry();
-		if (!entry) return this.#reportedPromptCacheStatus(nextTokens);
+		// A miss on the current model can leave the previous model's cache entry in place.
+		if (!entry || entry.change?.kind === "model") {
+			const reported = this.#reportedPromptCacheStatus(nextTokens);
+			if (reported || !entry) return reported;
+		}
 		return promptCacheStatus(entry, {
 			nowMs,
 			warming: live ? view?.warming : undefined,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
-			lastReply: isPromptCachePersistent(entry.model) ? this.#lastPromptCacheReport(entry.model) : undefined,
+			lastReply: this.#lastPromptCacheReport(entry.model)?.report,
 		});
 	}
 
 	/**
-	 * A branch with no confirmed entry whose newest reply came from the current model, one whose cache lifetime omp
-	 * does not track: its report is all there is to show (the provider reports no writes, so a miss confirms
-	 * nothing). Cold without a reason, which the idle gate treats as no status.
+	 * Without an entry for the current model, display its last report without confirming a warm prefix.
+	 * The idle gate treats cold without a reason as no status.
 	 */
 	#reportedPromptCacheStatus(nextTokens: number | undefined): PromptCacheStatus | undefined {
-		const reply = this.#branchPromptCacheScanned().lastReply;
 		const model = this.model;
-		if (!reply || !model || !isPromptCachePersistent(model)) return undefined;
-		const lastReply = this.#lastPromptCacheReport(model);
-		if (!lastReply) return undefined;
+		if (!model) return undefined;
+		const observation = this.#lastPromptCacheReport(model);
+		if (!observation) return undefined;
 		return {
 			state: "cold",
 			inferred: true,
 			tier: resolvePromptCacheTier(model, undefined, false) ?? "short",
-			touchedAt: reply.timestamp,
+			touchedAt: observation.timestamp,
 			cachedTokens: 0,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
-			lastReply,
+			lastReply: observation.report,
 		};
 	}
 
 	/**
-	 * What the provider reported reading from the prompt cache on the branch's newest reply, when that reply
-	 * was requested from `model` and reported its prompt. A failed reply's usage, or none, reports nothing.
+	 * A failed response can still report billable usage. Show that read without treating it as cache confirmation.
 	 */
-	#lastPromptCacheReport(model: Model): PromptCacheReport | undefined {
+	#lastPromptCacheReport(model: Model): { timestamp: number; report?: PromptCacheReport } | undefined {
+		if (!isPromptCachePersistent(model)) return undefined;
 		const reply = this.#branchPromptCacheScanned().lastReply;
-		if (!reply || reply.stopReason === "error") return undefined;
-		if (reply.provider !== model.provider || requestedModelId(reply) !== model.id) return undefined;
+		if (!reply || reply.provider !== model.provider || requestedModelId(reply) !== model.id) return undefined;
 		const promptTokens = promptTokensOf(reply.usage);
-		return promptTokens > 0 ? { cachedTokens: reply.usage.cacheRead, promptTokens } : undefined;
+		if (!promptTokens) return undefined;
+		if (reply.usage.cacheReadMissing) return { timestamp: reply.timestamp };
+		return { timestamp: reply.timestamp, report: { cachedTokens: reply.usage.cacheRead, promptTokens } };
 	}
 
 	/**
