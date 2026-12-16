@@ -10188,10 +10188,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		// Checking for an earlier eval call must not keep the whole branch's assistant output in memory.
-		const historyHasEval = readColdTransiently(() =>
-			this.sessionManager.getBranchView().some(entry => entry.type === "message" && isEvalActivity(entry.message)),
-		);
+		// Result names stay resident. Only an interrupted call can require reading stowed replies.
+		const branch = this.sessionManager.getBranchView();
+		const historyHasEval =
+			branch.some(entry => entry.type === "message" && hasEvalResult(entry.message)) ||
+			readColdTransiently(() =>
+				branch.some(
+					entry => entry.type === "message" && entry.message.role === "assistant" && isEvalActivity(entry.message),
+				),
+			);
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {

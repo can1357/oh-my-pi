@@ -165,6 +165,13 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 	return [...blocks, ...links];
 }
 
+function messageText(message: Extract<AgentMessage, { role: "user" | "assistant" | "toolResult" }>, separator = "") {
+	return textContent(
+		readColdTransiently(() => message.content),
+		separator,
+	);
+}
+
 /** Inner blocks of a turn: markdown code/quotes/links, commands and tool output. */
 export function collectBlocks(target: Target): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
