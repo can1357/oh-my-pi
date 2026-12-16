@@ -5656,6 +5656,44 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * The model that writes the threshold pass's handoff when the active model stands behind a native compaction it
+	 * cannot replay and cannot hold the history behind it, as a switch away from the compacting model leaves it: the
+	 * newest model on the branch that replays that compaction and has configured credentials. It reads the
+	 * compaction, so one request replaces the active model's summary of all that history.
+	 */
+	#nativeHandoffWriter(): Model | undefined {
+		const active = this.#model;
+		if (!active) return undefined;
+		const branch = this.#host.sessionManager.getBranchView();
+		const latest = getLatestCompactionEntry(branch);
+		if (!latest || canReplayRemoteCompaction(latest.preserveData, active) || this.contextFitsModel(active)) {
+			return undefined;
+		}
+		// A retry fallback stands in because that kind of model just failed; the handoff would wait out the same failure.
+		const primary = this.#host.retryFallbackPrimary?.();
+		if (primary && canReplayRemoteCompaction(latest.preserveData, primary)) return undefined;
+		// Offline mode keeps auxiliary requests on the active provider.
+		const offline = cfgOffline.get(this.#host.settings);
+		const available = this.#host.modelRegistry.getAvailable();
+		const checked = new Set<string>();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if (message.role !== "assistant") continue;
+			const key = `${message.provider}/${message.model}`;
+			if (checked.has(key)) continue;
+			checked.add(key);
+			if (offline && message.provider !== active.provider) continue;
+			const writer = available.find(model => model.provider === message.provider && model.id === message.model);
+			if (writer && canReplayRemoteCompaction(latest.preserveData, writer)) {
+				return this.#host.modelRegistry.fitContextWindow(writer, this.#host.settings);
+			}
+		}
+		return undefined;
+	}
+
+	/**
 	 * Whether the stored context, as `model` reads it, fits `model`'s usable window
 	 * (`contextWindow - reserve`), using the same reserve resolution as
 	 * compaction. This is deliberately independent of `compaction.enabled`: an
@@ -6682,6 +6720,8 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
+			/** Writer of this pass's handoff, chosen on its first attempt (see `#nativeHandoffWriter`); fallbacks keep it. */
+			handoffWriter?: Model;
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
 			/**
@@ -6736,11 +6776,23 @@ export class SessionMaintenance {
 		// were being persisted), drop the stale request rather than fall through
 		// to ordinary summary compaction: no summary-provider request was agreed.
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
-		const methods =
+		const configuredMethods =
 			options.methodsOverride ??
 			resolveCompactionMethodOrder(
 				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
 			);
+		// One handoff by a model that reads the native compaction instead of the active model's summary of the history
+		// behind it, which its window cannot hold; it runs even outside `methodOrder`, as plan approval's does. Chosen
+		// once per pass, so a fallback attempt indexes the same method list.
+		const handoffWriter =
+			options.methodIndex !== undefined
+				? options.handoffWriter
+				: reason === "threshold" && configuredMethods.length > 0
+					? this.#nativeHandoffWriter()
+					: undefined;
+		const methods: CompactionMethod[] = handoffWriter
+			? ["handoff", ...configuredMethods.filter(method => method !== "handoff")]
+			: configuredMethods;
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
@@ -6835,6 +6887,7 @@ export class SessionMaintenance {
 		const tryNextMethod = () =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
+				handoffWriter,
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
@@ -7187,8 +7240,17 @@ export class SessionMaintenance {
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
 				const model = this.#model;
 				if (!model) throw new Error("No model selected for handoff");
+				if (handoffWriter) {
+					this.#host.emitNotice(
+						"info",
+						`Compaction: ${handoffWriter.provider}/${handoffWriter.id} writes a handoff from the compacted history ${model.id} cannot hold.`,
+						"compaction",
+					);
+				}
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					model,
+					model: handoffWriter ?? model,
+					// The writer reads the native compaction, not the history behind it that the live messages carry.
+					messages: handoffWriter && this.#host.buildDisplaySessionContext(handoffWriter).messages,
 					autoTriggered: true,
 					signal: autoCompactionSignal,
 				});

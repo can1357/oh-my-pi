@@ -1155,20 +1155,22 @@ export class Agent {
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. A caller that must pin a different prompt
-	 * passes it explicitly, and gives up that prefix.
+	 * passes it explicitly, and gives up that prefix. `model` defaults to the active
+	 * model; a request sent to another model passes it, so its messages, tools and
+	 * provider transform are shaped for that model.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
+		model: Model | undefined = this.#state.model,
 	): Promise<Context> {
-		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
 		const messages = normalizeMessagesForProvider(llmMessages, model);
 		// The committed head, like the main loop's next request, so the side request reads its cached prefix.
 		const wire = this.#wireToolsFor(model);
 		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
-		const toolOptions = this.#toolOptions(ownedDialect);
+		const toolOptions = this.#toolOptions(ownedDialect, model);
 		const tools = ownedDialect
 			? []
 			: wire

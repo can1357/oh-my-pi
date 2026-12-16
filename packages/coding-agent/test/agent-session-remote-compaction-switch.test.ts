@@ -1,8 +1,10 @@
 /**
  * An OpenAI remote compaction stores the compacted history in an opaque, provider-bound payload and only a placeholder
  * summary. A model that cannot replay that payload must read the history behind it instead of the placeholder, from
- * the first request after the switch, and a target too small for that history must compact it before sending. A
- * session-only switch onto such a target lands at once and leaves that compaction to the target's next turn.
+ * the first request after the switch, and a target too small for that history must compact it before sending: the
+ * model that reads the compaction hands off in one request, and the target summarizes the history itself only when
+ * that handoff fails. A session-only switch onto such a target lands at once and leaves that compaction to the
+ * target's next turn.
  */
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -17,6 +19,8 @@ import { createInteractiveModeContext } from "./helpers/interactive-mode-context
 const FACT = "COMPACTED-FACT";
 const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
 const NATIVE_STATE = "opaque-native-state";
+const HANDOFF_GOAL = "Continue from the handoff";
+const HANDOFF = `## Goal\n${HANDOFF_GOAL}`;
 
 const gpt = getBundledModel("openai", "gpt-5.4")!;
 const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
@@ -92,12 +96,78 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(toGpt).toContain(PLACEHOLDER);
 	});
 
-	it("compacts the history before the first request to a target whose window cannot hold it", async () => {
-		const { session, mock, compactSpy } = startSession(160, { "compaction.methodOrder": ["soft"] });
+	it("hands off from the model that reads the compaction before the first request to a target that cannot hold the history behind it", async () => {
+		const { session, sessionManager, mock, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+			"compaction.idleEnabled": false,
+		});
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
 
-		await session.setModel({ ...claude, contextWindow: 64_000, maxTokens: 8_000 });
+		await session.setModel(smallClaude);
 		await session.prompt("What came before the compaction?");
 
+		// One request by the model that reads the compaction, over its compact context.
+		expect(handoffSpy).toHaveBeenCalledTimes(1);
+		const [context, handoffModel] = handoffSpy.mock.calls[0]!;
+		expect(handoffModel.provider).toBe("openai");
+		expect(countFacts(JSON.stringify(context.messages))).toBe(0);
+		expect(JSON.stringify(context.messages)).toContain(NATIVE_STATE);
+		expect(compactSpy).not.toHaveBeenCalled();
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		expect(latest?.type === "compaction" && latest.method).toBe("handoff");
+
+		const toClaude = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(toClaude).toContain(HANDOFF_GOAL);
+		expect(toClaude).not.toContain(PLACEHOLDER);
+		expect(countFacts(toClaude)).toBeLessThan(80);
+	});
+
+	it("hands off from the newest model that reads the compaction, past a newer one that cannot", async () => {
+		const { session, sessionManager } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+			"compaction.idleEnabled": false,
+		});
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
+		// Claude (credentialed by the harness) answered after the compaction: the newest model on the branch, but no
+		// reader of it.
+		sessionManager.appendMessage(userMessage("And now?"));
+		sessionManager.appendMessage(
+			assistantMessage("Claude reply.", { api: claude.api, provider: claude.provider, model: claude.id }),
+		);
+
+		await session.setModel(smallClaude);
+		await session.prompt("What came before the compaction?");
+
+		expect(handoffSpy).toHaveBeenCalledTimes(1);
+		expect(handoffSpy.mock.calls[0]![1].provider).toBe("openai");
+	});
+
+	it("leaves the history to the target when offline mode keeps requests on its provider", async () => {
+		const { session, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["soft"],
+			"models.offline": true,
+		});
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
+
+		await session.setModel(smallClaude);
+		await session.prompt("What came before the compaction?");
+
+		expect(handoffSpy).not.toHaveBeenCalled();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(compactSpy.mock.calls[0]![1].provider).toBe("anthropic");
+	});
+
+	it("summarizes the history with the target when that handoff fails", async () => {
+		const { session, mock, compactSpy } = startSession(160, { "compaction.methodOrder": ["soft"] });
+		const handoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockRejectedValue(new Error("usage limit reached"));
+
+		await session.setModel(smallClaude);
+		await session.prompt("What came before the compaction?");
+
+		expect(handoffSpy).toHaveBeenCalledTimes(1);
+		expect(handoffSpy.mock.calls[0]![1].provider).toBe("openai");
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		const [preparation, compactionModel] = compactSpy.mock.calls[0]!;
 		expect(compactionModel.provider).toBe("anthropic");
@@ -147,6 +217,8 @@ describe("switch after an OpenAI remote compaction", () => {
 			"compaction.idleEnabled": false,
 			...extra,
 		});
+		// No handoff reaches the target, so its own methods compact the history.
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockRejectedValue(new Error("usage limit reached"));
 
 		await session.setModel(target);
 		await session.prompt("What came before the compaction?");
