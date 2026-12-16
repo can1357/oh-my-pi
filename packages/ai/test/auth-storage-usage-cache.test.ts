@@ -14,6 +14,7 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
+import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 
 const claude = claudeUsage.claudeUsageProvider;
@@ -415,6 +416,77 @@ function gatedProvider(later?: UsageReport) {
 	});
 	return { provider, started, release, state };
 }
+
+describe("AuthStorage usage cache: on-demand allowance", () => {
+	it("keeps Ultra out of idle polls and inference while reusing one report per account for two minutes", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const provider = googleAiUltraUsageProvider.id;
+		const rows = [1, 2].map(id => ({ ...oauthRow(id, `${id}@example.com`), provider }));
+		let calls = 0;
+		const { storage } = await setup(
+			{
+				provider: googleAiUltraUsageProvider,
+				usageFetch: routedFetch(() => {
+					calls++;
+					return Response.json({ remainingPercentage: 95 });
+				}),
+			},
+			rows,
+		);
+
+		storage.usage.setRefreshInterval(30_000);
+		expect(await storage.usage.reports({ background: true })).toEqual([]);
+		expect(await storage.keys.get(provider, "session", { modelId: "gemini-4-neon" })).toMatch(/^oat-[12]$/);
+		expect(calls).toBe(0);
+		const reports = await storage.usage.reports({
+			baseUrlResolver: () => "https://generativelanguage.googleapis.com/v1beta",
+		});
+		expect(reports).toHaveLength(2);
+		expect(calls).toBe(2);
+
+		now += 119_999;
+		await storage.usage.invalidate();
+		expect(await storage.usage.reports({ provider })).toEqual(reports);
+		expect(await storage.usage.reports({ background: true })).toEqual(reports);
+		expect(calls).toBe(2);
+
+		now += 1;
+		await storage.usage.reports({ background: true });
+		expect(calls).toBe(2);
+		await storage.usage.reports();
+		expect(calls).toBe(4);
+	});
+
+	it("shares a manual refresh with an ongoing probe but discards a success superseded by a 429", async () => {
+		const { provider, started, release, state } = gatedProvider();
+		provider.minRefreshIntervalMs = 120_000;
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const { credential } = oauthRow(1, "a@example.com");
+		if (credential.type !== "oauth") throw new Error("expected an OAuth login");
+		await store.saveOAuth(provider.id, credential);
+		const storage = await open(store, { provider });
+		const credentialId = store.listAuthCredentials(provider.id)[0].id;
+
+		const pending = storage.usage.reports();
+		await started.promise;
+		await storage.usage.invalidate(provider.id);
+		const report = makeReport("a@example.com");
+		release.resolve(report);
+		expect(await pending).toEqual([withCredentialId(report, credentialId)]);
+		expect(state.calls).toBe(1);
+
+		storage.blocks.upsert({
+			credentialId,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: Date.now() + 60_000,
+		});
+		await storage.usage.invalidate();
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(state.calls).toBe(1);
+	});
+});
 
 describe("AuthStorage usage cache: explicit invalidation", () => {
 	it("preserves failed-probe cooldown across repeated invalidation and storage recreation", async () => {

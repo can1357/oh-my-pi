@@ -5,7 +5,7 @@
  * agy credential directory; inference always runs through the official CLI.
  */
 import * as path from "node:path";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
 import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -17,7 +17,7 @@ import { StepWriter } from "./antigravity-cli/step-writer";
 /** Per-request settings supported by the ACP transport. */
 export interface AntigravityCliOptions extends StreamOptions {
 	/** Selected model's native `thought_level`. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 }
 
 interface RetainedHost {
