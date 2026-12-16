@@ -7,6 +7,7 @@ export * from "./streaming-output";
 export * from "../task";
 export * from "../web/search";
 export * from "./ask";
+export * from "./ask-host";
 export * from "./ast-edit";
 export * from "./ast-grep";
 export * from "./bash";

@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { nativeShell } from "../../../helpers/native-shell";
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -242,4 +243,41 @@ test("a two-row dock already full of a widget and a composer shows no ask title"
 	} finally {
 		term.dispose();
 	}
+});
+
+test("HtmlFormDialog renders custom title and reactive queued count in terminal and Tern", async () => {
+	const model = new HtmlFormModel(parseHtmlForm(HTML_FORM), { onSubmit() {}, onCancel() {} });
+	const queued = signal(2);
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<HtmlFormDialog
+					key="ask"
+					model={model}
+					title="Worker Ask"
+					queued={queued}
+					timeout={12_000}
+					now={() => 0}
+				/>,
+			],
+		}),
+		{ columns: 80, rows: 16 },
+	);
+	try {
+		expect(term.screen()[0]).toContain("Worker Ask · +2 queued (12s)");
+		queued.set(0);
+		term.render();
+		expect(term.screen()[0]).toContain("Worker Ask (12s)");
+		expect(term.screen()[0]).not.toContain("queued");
+	} finally {
+		term.dispose();
+	}
+
+	await using ui = await nativeShell();
+	const ternModel = new HtmlFormModel(parseHtmlForm(HTML_FORM), { onSubmit() {}, onCancel() {} });
+	const ternQueued = signal(1);
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model: ternModel, title: "Worker Ask", queued: ternQueued }));
+	const head = ui.tree(ui.node("row", "head").id);
+	expect(head.c?.[0]?.p).toMatchObject({ spans: [{ s: "accent", t: "Worker Ask" }] });
+	expect(head.c?.[1]?.p).toMatchObject({ spans: [{ s: "muted", t: "+1 queued" }] });
 });

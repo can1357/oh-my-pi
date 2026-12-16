@@ -17,6 +17,7 @@ import { spansText } from "../../../tools/html-form/parse";
 import "../../styles/forms";
 import type { HtmlFormLook } from "../../styles/forms/html-form";
 import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
+import { formatAskHeaderMeta, sanitizeAskTitle } from "./header";
 import {
 	ACTION_ACT,
 	CANCEL_ENTRY,
@@ -38,6 +39,8 @@ export interface HtmlFormProps {
 	readonly model: HtmlFormModel;
 	/** A title replacing "Ask · N of M answered" (terminal). */
 	readonly title?: string;
+	/** Reactive count of additional queued dialogs waiting behind this one. */
+	readonly queued?: () => number;
 	/** Rows of the terminal (the card takes at most 70%). */
 	readonly terminalRows?: () => number;
 	/** What became of each picture (by `c<section>.<block>` key). */
@@ -534,10 +537,12 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 	});
 	// The countdown restarts on every key; when it runs out the draft is sent as it is.
 	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
+	const title = sanitizeAskTitle(props.title);
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
 		model,
-		...(props.title ? { title: props.title } : {}),
+		...(title ? { title } : {}),
+		queued: props.queued?.() ?? 0,
 		terminalRows: props.terminalRows?.() ?? 40,
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
@@ -565,10 +570,10 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			}}
 		>
 			<row key="head" motionKey="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
+				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: title ?? "ask" }]} />
 				{() => {
-					const progress = model.progress();
-					return progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null;
+					const right = formatAskHeaderMeta(model.progress() ?? "", props.queued?.() ?? 0);
+					return right ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: right }]} /> : null;
 				}}
 			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>

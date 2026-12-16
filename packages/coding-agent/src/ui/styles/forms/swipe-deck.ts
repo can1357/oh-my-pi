@@ -17,6 +17,7 @@ import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hexToRgb } from "@oh-my-pi/pi-utils/color";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
+import { formatAskBoxTitle } from "../../forms/html-form/header";
 import type { Arrival, Decision, SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
 import { actionKey, formatKeyHint } from "../../keys/hints";
 import { defineAskCardLook } from "../panels/ask-dialog";
@@ -41,6 +42,10 @@ import {
 export type SwipeDeckLook = {
 	readonly look: "omp.swipe-deck";
 	readonly model: SwipeDeckModel;
+	/** Title in place of "Ask". */
+	readonly title?: string;
+	/** Additional queued dialogs waiting behind this one. */
+	readonly queued?: number;
 	/** Rows of the terminal (the card takes at most 70%). */
 	readonly terminalRows: number;
 	/** What became of each picture (by `c<section>.<block>` and `k<card>.<block>` key). */
@@ -108,9 +113,9 @@ export function swipeDeckKeyHints(model: SwipeDeckModel): string {
 	return [...deckKeys(model), composer].join(" · ");
 }
 
-function title(model: SwipeDeckModel, remaining: number | undefined): string {
-	const head = `Ask · ${model.progress()}`;
-	return remaining === undefined ? head : `${head} (${Math.ceil(remaining / 1000)}s)`;
+function title(look: Partial<SwipeDeckLook>): string {
+	const remainingSeconds = look.remaining === undefined ? undefined : Math.ceil(look.remaining / 1000);
+	return formatAskBoxTitle(look.title, "Ask", look.model?.progress() ?? "", look.queued, remainingSeconds);
 }
 
 /** `text` centred in `width` cells. */
@@ -378,7 +383,7 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const terminalRows = look.terminalRows ?? 40;
 	const index = model.current();
-	const head = title(model, look.remaining);
+	const head = title(look);
 	if (model.hidden()) {
 		const left = model.verdicts().filter((verdict, at) => verdict === undefined && at !== index).length;
 		const summary =
