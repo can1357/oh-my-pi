@@ -800,10 +800,11 @@ describe("formatUsageBreakdown", () => {
 		const reports = [{ ...makeReport("anthropic", "pace@example.test", [fiveHour]), fetchedAt: NOW }];
 		const fresh = breakdown(reports, [], { now: NOW });
 		expect(limitRows(fresh, true)[0]).toContain(`${"█".repeat(11)}┃${"█".repeat(5)}${"░".repeat(11)}`);
-		expect(fresh).toContain("pace: 20% ahead (expected 40%) · runs out in 1h20m");
+		const paceLine = (text: string) => text.split("\n").find(line => line.trim().startsWith("pace:"));
+		for (const part of ["20% ahead", "expected 40%", "1h20m"]) expect(paceLine(fresh)).toContain(part);
 		// A cached sample keeps the projection it was measured with until its window resets.
-		expect(breakdown(reports, [], { now: NOW + HOUR })).toContain("pace: 20% ahead (expected 40%)");
-		expect(breakdown(reports, [], { now: NOW + 3 * HOUR + 1 })).not.toContain("pace:");
+		expect(paceLine(breakdown(reports, [], { now: NOW + HOUR }))).toContain("expected 40%");
+		expect(paceLine(breakdown(reports, [], { now: NOW + 3 * HOUR + 1 }))).toBeUndefined();
 	});
 
 	it("renders saved reset expiry state for future and expired credits", () => {

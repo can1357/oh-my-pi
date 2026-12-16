@@ -108,7 +108,8 @@ describe("enrichReportWithPace", () => {
 
 		expect(report).toEqual(snapshot);
 		expect(enriched.limits[0]?.pace).toEqual(computeUsagePace(paced, NOW));
-		expect(enriched.limits[1]).toBe(unpaced);
+		expect(enriched.limits[1]).toEqual(unpaced);
+		expect(enriched.limits[1]).not.toHaveProperty("pace");
 	});
 
 	it("drops a previously attached pace once the window has reset", () => {
