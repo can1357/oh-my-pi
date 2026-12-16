@@ -4,7 +4,7 @@ import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import type { GalleryFixture } from "./types";
 
 /** What `sed -i` and a Python script changed, as a bash result lists it (`details.changes`). */
-function galleryFileChanges() {
+function galleryFileChanges(extraRoutes: readonly string[] = []) {
 	const changes = new FileChanges();
 	changes.add({
 		path: "src/config.ts",
@@ -18,6 +18,13 @@ function galleryFileChanges() {
 		after: "export function login(): Response {\n\treturn new Response(null, { status: 204 });\n}\n",
 	});
 	changes.add({ path: "src/generated/legacy.ts", before: "export const legacy = true;\n", after: null });
+	for (const route of extraRoutes) {
+		changes.add({
+			path: `src/generated/handlers/${route}.ts`,
+			before: null,
+			after: `export const route = "/${route}";\n`,
+		});
+	}
 	return changes.details();
 }
 
@@ -96,7 +103,11 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 
 	changes: {
 		label: "Files a call changed",
-		args: fileChangeCalls("gallery", "bash", await galleryFileChanges())[0]!.args,
+		args: fileChangeCalls(
+			"gallery",
+			"bash",
+			await galleryFileChanges(["account", "billing", "feed", "help", "inbox", "logout", "search", "settings"]),
+		)[0]!.args,
 		result: { content: [] },
 	},
 
