@@ -3,16 +3,8 @@ import * as fs from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { statPathByHandle } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { skewPathIdentity } from "../fixtures/open-journal";
-
-function descriptorStat(file: string) {
-	const fd = fs.openSync(file, "r");
-	try {
-		return fs.fstatSync(fd, { bigint: true });
-	} finally {
-		fs.closeSync(fd);
-	}
-}
 
 it("loads a virtual journal through a file storage subclass without requiring a host file", async () => {
 	const content = JSON.stringify({ type: "session", id: "virtual", version: 3, timestamp: "t", cwd: "/c" }) + "\n";
@@ -52,7 +44,7 @@ it.each(["native", "wrapped read", "wrapped stat"])(
 			if (mode === "wrapped stat") storage.statSync = storage.statSync.bind(storage);
 			const loaded = await loadSessionFile(file, storage);
 			expect(loaded.entries[0]?.id).toBe("replacement");
-			expect(loaded.sourceIdentity?.ino).toBe(descriptorStat(file).ino);
+			expect(loaded.sourceIdentity?.ino).toBe(statPathByHandle(file)!.ino);
 		} finally {
 			swap.mockRestore();
 		}
@@ -70,7 +62,7 @@ it.each(["before read", "after read", "unchanged"])(
 		fs.writeFileSync(file, journal("first"));
 		fs.writeFileSync(next, journal("other"));
 		const expected = when === "before read" ? next : file;
-		const { ino, dev } = descriptorStat(expected);
+		const { ino, dev } = statPathByHandle(expected)!;
 		using _skew = skewPathIdentity(file);
 		const storage = new FileSessionStorage();
 		const read = storage.readText.bind(storage);
@@ -129,7 +121,7 @@ it("binds a wrapped read to a replacement above the streaming threshold", async 
 	};
 	const loaded = await loadSessionFile(file, storage);
 	expect(loaded.entries[0]?.id).toBe("large");
-	expect(loaded.sourceIdentity?.ino).toBe(descriptorStat(file).ino);
+	expect(loaded.sourceIdentity?.ino).toBe(statPathByHandle(file)!.ino);
 });
 
 it.each(["directory", "denied"])("keeps a parsed snapshot if its wrapped path becomes unreadable: %s", async kind => {
@@ -139,7 +131,7 @@ it.each(["directory", "denied"])("keeps a parsed snapshot if its wrapped path be
 		file,
 		JSON.stringify({ type: "session", id: "snapshot", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
 	);
-	const original = descriptorStat(file);
+	const original = statPathByHandle(file)!;
 	const storage = new FileSessionStorage();
 	const read = storage.readText.bind(storage);
 	const open = spyOn(fs, "openSync");
@@ -170,7 +162,7 @@ it("binds a small native load to the descriptor actually read when the journal i
 		JSON.stringify({ type: "session", id: "replacement", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n";
 	fs.writeFileSync(file, original);
 	fs.writeFileSync(next, replacement);
-	const originalIno = descriptorStat(file).ino;
+	const originalIno = statPathByHandle(file)!.ino;
 	const open = fs.promises.open.bind(fs.promises);
 	const swap = spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
 		fs.renameSync(next, file);
@@ -178,7 +170,7 @@ it("binds a small native load to the descriptor actually read when the journal i
 	});
 	try {
 		const loaded = await loadSessionFile(file);
-		const current = descriptorStat(file);
+		const current = statPathByHandle(file)!;
 		expect(loaded.entries[0]?.id).toBe("replacement");
 		expect(loaded.sourceSize).toBe(Buffer.byteLength(replacement, "utf8"));
 		expect(loaded.sourceIdentity?.ino).toBe(current.ino);
@@ -222,7 +214,7 @@ it.each([
 	storage.readText = storage.readText.bind(storage);
 	const wrapped = await loadSessionFile(file, storage);
 	expect(wrapped.sourceSize).toBe(written.length);
-	expect(wrapped.sourceIdentity?.ino).toBe(descriptorStat(file).ino);
+	expect(wrapped.sourceIdentity?.ino).toBe(statPathByHandle(file)!.ino);
 	class MeasuredStorage extends FileSessionStorage {
 		override statSync(path: string) {
 			return super.statSync(path);
@@ -230,5 +222,5 @@ it.each([
 	}
 	const measured = await loadSessionFile(file, new MeasuredStorage());
 	expect(measured.sourceSize).toBe(written.length);
-	expect(measured.sourceIdentity?.ino).toBe(descriptorStat(file).ino);
+	expect(measured.sourceIdentity?.ino).toBe(statPathByHandle(file)!.ino);
 });
