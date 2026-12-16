@@ -55,6 +55,7 @@ function makeBizFetch(
 		businessResponse?: Response;
 		customerResponse?: Response;
 		keyListResponse?: Response;
+		projectTokenResponse?: Response;
 	} = {},
 ) {
 	const requests: RecordedRequest[] = [];
@@ -94,7 +95,10 @@ function makeBizFetch(
 		const suffix = "/access_tokens";
 		if (url.startsWith(`${KEYS_URL}/`) && url.endsWith(suffix) && method === "POST") {
 			const apiKeyId = decodeURIComponent(url.slice(`${KEYS_URL}/`.length, -suffix.length));
-			return bizEnvelope({ accessToken: `pat-for-${apiKeyId}`, tokenType: "Bearer", expiresIn: 3600 });
+			return (
+				options.projectTokenResponse ??
+				bizEnvelope({ accessToken: `pat-for-${apiKeyId}`, tokenType: "Bearer", expiresIn: 3600 })
+			);
 		}
 		throw new Error(`unexpected fetch: ${method} ${url}`);
 	};
@@ -359,6 +363,19 @@ describe("zai oauth flow", () => {
 
 			expect(error).toBeInstanceOf(AIError.OAuthError);
 			expect(error).toHaveProperty("kind", "token-refresh");
+			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
+		});
+
+		it("disables the login when Z.ai reports project tokens are turned off for the account", async () => {
+			const { fetchMock } = makeBizFetch({
+				existingKeys: [{ name: "oh-my-pi", apiKey: "existing-key" }],
+				projectTokenResponse: bizEnvelope({ enable: false }),
+			});
+			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+
+			const error = await refreshZai(stored).catch((caught: unknown) => caught);
+
+			expect(error).toBeInstanceOf(AIError.OAuthError);
 			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
 		});
 

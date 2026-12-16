@@ -70,38 +70,18 @@ function unwrapEnvelope(body: unknown, operation: string, kind: ZaiTokenStage): 
 	return body;
 }
 
-async function getJson(
+/** GETs `url`, or POSTs `body` as JSON when given; returns the parsed body. */
+async function requestJson(
+	fetchImpl: FetchImpl,
 	url: string,
 	headers: Record<string, string>,
-	fetchImpl: FetchImpl,
 	signal: AbortSignal | undefined,
+	body?: Record<string, string | number>,
 ): Promise<unknown> {
 	const response = await fetchImpl(url, {
-		method: "GET",
-		headers,
-		signal: ptree.combineSignals(signal, 30_000),
-	});
-	const responseBody = await response.text();
-	if (!response.ok) {
-		throw new AIError.ProviderHttpError(
-			`HTTP request failed. status=${response.status}; url=${url}; body=${responseBody}`,
-			response.status,
-		);
-	}
-	return responseBody.length > 0 ? JSON.parse(responseBody) : undefined;
-}
-
-async function postJson(
-	url: string,
-	body: Record<string, string | number>,
-	headers: Record<string, string>,
-	fetchImpl: FetchImpl,
-	signal: AbortSignal | undefined,
-): Promise<unknown> {
-	const response = await fetchImpl(url, {
-		method: "POST",
-		headers: { ...headers, "Content-Type": "application/json" },
-		body: JSON.stringify(body),
+		method: body ? "POST" : "GET",
+		headers: body ? { ...headers, "Content-Type": "application/json" } : headers,
+		body: body && JSON.stringify(body),
 		signal: ptree.combineSignals(signal, 30_000),
 	});
 	const responseBody = await response.text();
@@ -141,7 +121,7 @@ async function businessLogin(
 	signal: AbortSignal | undefined,
 ): Promise<string> {
 	const data = unwrapEnvelope(
-		await postJson(BUSINESS_LOGIN_URL, { token: oauthAccessToken }, {}, fetchImpl, signal),
+		await requestJson(fetchImpl, BUSINESS_LOGIN_URL, {}, signal, { token: oauthAccessToken }),
 		"business login",
 		"token-exchange",
 	) as { access_token?: unknown; accessToken?: unknown } | undefined;
@@ -185,7 +165,7 @@ async function issueProjectToken(
 	const auth = { Authorization: `Bearer ${bizToken}` };
 
 	const customer = unwrapEnvelope(
-		await getJson(`${BIZ_BASE}/api/biz/customer/getCustomerInfo`, auth, fetchImpl, signal),
+		await requestJson(fetchImpl, `${BIZ_BASE}/api/biz/customer/getCustomerInfo`, auth, signal),
 		"customer lookup",
 		kind,
 	) as { organizations?: ZaiOrganization[] } | undefined;
@@ -202,14 +182,14 @@ async function issueProjectToken(
 		});
 	}
 
-	const keysUrl = `${BIZ_BASE}/api/biz/v1/organization/${organizationId}/projects/${projectId}/api_keys`;
+	const keysUrl = `${BIZ_BASE}/api/biz/v1/organization/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/api_keys`;
 	const existing = asKeyArray(
-		unwrapEnvelope(await getJson(keysUrl, auth, fetchImpl, signal), "api key list", kind),
+		unwrapEnvelope(await requestJson(fetchImpl, keysUrl, auth, signal), "api key list", kind),
 	).find(key => key.name === KEY_NAME);
 	const keyRecord =
 		existing ??
 		(unwrapEnvelope(
-			await postJson(keysUrl, { name: KEY_NAME, usageScene: CODING_PLAN_USAGE_SCENE }, auth, fetchImpl, signal),
+			await requestJson(fetchImpl, keysUrl, auth, signal, { name: KEY_NAME, usageScene: CODING_PLAN_USAGE_SCENE }),
 			"api key create",
 			kind,
 		) as Record<string, unknown> | undefined);
@@ -226,18 +206,20 @@ async function issueProjectToken(
 	// The lifetime counts from the request, not the server's `expiresAt`, so local clock skew cannot extend it.
 	const requestedAt = Date.now();
 	const issued = unwrapEnvelope(
-		await postJson(
-			`${keysUrl}/${encodeURIComponent(apiKey)}/access_tokens`,
-			{ clientType: "zcode", clientVersion: ZCODE_CLIENT_VERSION },
-			auth,
-			fetchImpl,
-			signal,
-		),
+		await requestJson(fetchImpl, `${keysUrl}/${encodeURIComponent(apiKey)}/access_tokens`, auth, signal, {
+			clientType: "zcode",
+			clientVersion: ZCODE_CLIENT_VERSION,
+		}),
 		"project token",
 		kind,
 	) as { enable?: unknown; accessToken?: unknown; expiresIn?: unknown } | undefined;
+	// An explicit opt-out is account state, not a transient fault: retrying cannot succeed.
 	if (issued?.enable === false) {
-		throw new AIError.OAuthError("Z.ai project tokens are disabled for this account", { kind, provider: "zai" });
+		throw new AIError.OAuthError("Z.ai project tokens are disabled for this account", {
+			kind,
+			provider: "zai",
+			definitive: true,
+		});
 	}
 	const access = trimmedString(issued?.accessToken);
 	const expiresIn = issued?.expiresIn;
