@@ -190,7 +190,7 @@ export class RpcPlanController {
 			session.sessionManager.appendModeChange("plan", { planFilePath });
 		}
 		// The agent waits for the user's feedback in chat instead of being prompted to ask or propose again.
-		if (stillPlanning) session.awaitUserBeforePlanDecision();
+		if (sameReview && stillPlanning) session.awaitUserBeforePlanDecision();
 		const text = prompt.render(rpcPlanNotApprovedPrompt, {
 			stillPlanning,
 			title: normalizePlanTitle(resolvedTitle).title,

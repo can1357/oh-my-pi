@@ -157,7 +157,7 @@ describe("RPC plan mode", () => {
 	});
 
 	test("a late approve after leaving and re-entering plan mode does not touch the new plan mode", async () => {
-		const { controller, propose, planning, reference } = await setup();
+		const { controller, propose, planning, reference, awaitsUser } = await setup();
 		controller.setEnabled(true);
 		const { result, approval } = await propose();
 		controller.setEnabled(false);
@@ -168,5 +168,6 @@ describe("RPC plan mode", () => {
 		expect(text(await result)).not.toContain("Plan approved");
 		expect(planning()).toBe(true);
 		expect(reference()).toBeUndefined();
+		expect(awaitsUser()).toBe(false);
 	});
 });
