@@ -874,33 +874,27 @@ export class FileSessionStorage implements SessionStorage {
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
+			if (!this.#publishStagedSync(tempPath, target, options)) {
+				throw new SessionFileReplacedError(target);
+			}
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		// The freshness check through the final rename runs under the
-		// cross-process publish lock: no cooperating writer can slip an
-		// append between the size check and the rename.
-		try {
-			this.#withPublishLock(target, () => {
-				this.#assertExpectedFile(target, options?.expectedSize, options?.expectedIdentity);
-				if (options?.commitGuard && !options.commitGuard()) {
-					throw new SessionFileReplacedError(target);
-				}
-				try {
-					this.renameSync(tempPath, target);
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					const published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-					if (!published) {
-						throw new SessionFileReplacedError(target);
-					}
-				}
-			});
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
+	}
+
+	#publishStagedSync(tempPath: string, target: string, options: SessionStorageWriteOptions | undefined): boolean {
+		return this.#withPublishLock(target, () => {
+			this.#assertExpectedFile(target, options?.expectedSize, options?.expectedIdentity);
+			if (options?.commitGuard && !options.commitGuard()) return false;
+			try {
+				this.renameSync(tempPath, target);
+				return true;
+			} catch (err) {
+				if (!hasFsCode(err, "EPERM")) throw toError(err);
+				return this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+			}
+		});
 	}
 
 	async updateSessionTitle(
@@ -1027,41 +1021,9 @@ export class FileSessionStorage implements SessionStorage {
 		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
-		// Guard-check + rename MUST NOT be separated by an await. A concurrent
-		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
-		// publish a fresh body between the check and the rename, and this stale
-		// staged body would overwrite it. Sync rename closes that window.
-		try {
-			if (stageGuard && !stageGuard()) {
+			if ((stageGuard && !stageGuard()) || !this.#publishStagedSync(tempPath, target, options)) {
 				this.#discardTemp(tempPath, target);
-				return;
 			}
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
-		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback): a cooperating appender or rewrite cannot
-			// interleave, and appenders re-open a replaced path before writing.
-			// The guard rechecks inside the lock so a lease rebind during lock
-			// acquisition cannot publish under a peer's session ownership.
-			const published = this.#withPublishLock(target, () => {
-				this.#assertExpectedFile(target, options?.expectedSize, options?.expectedIdentity);
-				if (options?.commitGuard && !options.commitGuard()) return false;
-				try {
-					this.renameSync(tempPath, target);
-					return true;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					return this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-				}
-			});
-			if (!published) this.#discardTemp(tempPath, target);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
@@ -1230,13 +1192,11 @@ export class FileSessionStorage implements SessionStorage {
 	 * Throws {@link SessionLockError} while another writer holds the lock.
 	 */
 	replaceSessionFileSync(fpath: string, replacement: string, unchanged: () => boolean): boolean {
-		let replaced = false;
-		this.#withPublishLock(fpath, () => {
-			if (!unchanged()) return;
+		return this.#withPublishLock(fpath, () => {
+			if (!unchanged()) return false;
 			this.renameSync(replacement, fpath);
-			replaced = true;
+			return true;
 		});
-		return replaced;
 	}
 
 	#canClaimJournal(sessionId: string, sessionPath: string): boolean {
