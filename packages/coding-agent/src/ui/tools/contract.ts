@@ -78,6 +78,8 @@ export interface ToolView {
 	readonly tools?: readonly TspPickerAction[];
 	/** What a shell call did through its filesystem (the `tool` node's `access`). */
 	readonly access?: TspToolProps["access"];
+	/** The node's plain step line when the call's own `i` intent should not stand for it. */
+	readonly intent?: string;
 	/**
 	 * Facts only the terminal look needs (a bash timeout, a grep scope): the
 	 * tool block puts them on the node's `term` prop, which the native backend

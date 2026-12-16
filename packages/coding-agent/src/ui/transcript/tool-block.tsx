@@ -370,11 +370,12 @@ export class ToolCall {
 
 	#viewOf(): ToolView | undefined {
 		const state = this.state();
-		const args = this.#displayArgs();
 		const result = this.#result();
 		// A call skipped to service steering input never ran: the generic card says so.
 		const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
 		const present = (by: ToolPresenter): ToolView | undefined => {
+			// The generic card summarizes args; a skipped notes save must not print the notebook.
+			const args = by === defaultPresenter && this.name === "context_notes" ? undefined : this.#displayArgs();
 			const call = by.call?.(args, state);
 			let view = call;
 			if (result) {
@@ -1021,10 +1022,10 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		expired: view?.expired === true ? true : undefined,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
-		intent: callIntent(input.args),
+		intent: view?.intent ?? callIntent(input.args),
 		access: view?.access,
 		term: {
-			args: input.args,
+			args: input.name === "context_notes" ? undefined : input.args,
 			...view?.term,
 			label: input.label,
 			expanded: input.expanded,

@@ -811,9 +811,11 @@ export class TranscriptPresenter {
 		// A same-named tool that is not the built-in (an extension's) without hooks draws the
 		// generic card, never the built-in's presenter.
 		const registered = toolPresenter(spec.name);
+		// A resumed notebook can outlive the opt-in tool: keep its private text behind the disclosure.
+		const archivedNotes = spec.name === "context_notes" && !spec.tool;
 		const presenter = renderer
 			? legacyPresenter(renderer, registered ?? defaultPresenter)
-			: !builtIn && registered
+			: !builtIn && registered && !archivedNotes
 				? defaultPresenter
 				: undefined;
 		const call = new ToolCall({
