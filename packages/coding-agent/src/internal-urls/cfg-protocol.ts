@@ -290,10 +290,12 @@ function shadowingLayer(
 	above: readonly SettingProvenance[],
 ): SettingProvenance | undefined {
 	const provenance = setting.provenance(settings);
-	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
+	const nulledBy = provenance === "default" ? settings.globalShadowedBy(setting) : undefined;
+	const owner = nulledBy ?? provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
-	if (keepsGlobalListEntries(setting, owner, effective, value)) return undefined;
+	// A `null` replaces a merged list, so only a layer that configures entries keeps the global ones.
+	if (!nulledBy && keepsGlobalListEntries(setting, owner, effective, value)) return undefined;
 	if (!isRecord(value) || !isRecord(effective)) {
 		return Bun.deepEquals(effective, value) ? undefined : owner;
 	}

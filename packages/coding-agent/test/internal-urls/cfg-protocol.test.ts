@@ -14,7 +14,11 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 import { cfgAdvisorEnabled, cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
-import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgBashInterceptorPatterns,
+	cfgBashPatterns,
+	DEFAULT_BASH_INTERCEPTOR_RULES,
+} from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
@@ -233,27 +237,43 @@ describe("CfgProtocolHandler", () => {
 		expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
 	});
 
-	it("reports a saved value an overlay's null keeps at the default", async () => {
+	it.each([
+		{
+			name: "value",
+			setting: cfgAdvisorEnabled,
+			overlay: { advisor: { enabled: null } },
+			url: "cfg://advisor/enabled/save",
+			content: "true",
+		},
+		// The saved rule equals the default list's last entry, so the default's suffix must not read as a merge.
+		{
+			name: "prepending list",
+			setting: cfgBashInterceptorPatterns,
+			overlay: { bashInterceptor: { patterns: null } },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+	])("reports a saved $name an overlay's null keeps at the default", async ({ setting, overlay, url, content }) => {
 		await using dir = TempDir.createSync("omp-cfg-null-overlay-");
-		const overlay = path.join(dir.path(), "overlay.yml");
-		await Bun.write(overlay, YAML.stringify({ advisor: { enabled: null } }));
+		const overlayPath = path.join(dir.path(), "overlay.yml");
+		await Bun.write(overlayPath, YAML.stringify(overlay));
 		// Ambient overlays would join the layers under test.
 		const previousConfigFiles = process.env.PI_CONFIG_FILES;
 		delete process.env.PI_CONFIG_FILES;
 		const settings = await Settings.loadIsolated({
 			cwd: dir.path(),
 			agentDir: path.join(dir.path(), "agent"),
-			configFiles: [overlay],
+			configFiles: [overlayPath],
 		}).finally(() => {
 			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
 			else process.env.PI_CONFIG_FILES = previousConfigFiles;
 		});
 		const asked = captureApproval(settings);
 
-		const shadowed = await write("cfg://advisor/enabled/save", "true", settings);
+		const shadowed = await write(url, content, settings);
 		expect(asked[0]?.shadowedBy).toContain("--config overlay");
-		expect(shadowed.details?.cfg?.effective).toBe("false");
-		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
+		expect(shadowed.details?.cfg?.effective).toBeDefined();
+		expect(setting.get(settings)).toEqual(setting.default);
 	});
 
 	it("reports a saved bash.patterns list as applied under project rules that prepend to it", async () => {

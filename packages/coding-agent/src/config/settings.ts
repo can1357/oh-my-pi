@@ -1331,11 +1331,12 @@ export class Settings {
 	}
 
 	/**
-	 * Layer above the global config that holds `setting` (a value, or a `null` that unsets it), so a
-	 * global write does not take effect here; `undefined` when none does. Unlike {@link getProvenance},
-	 * a `null` names its layer instead of reading as the default.
+	 * Highest layer above the global config that holds `setting`, with a value or with a `null` that
+	 * unsets it; `undefined` when none does. Unlike {@link getProvenance}, a `null` names its layer
+	 * instead of reading as the default. A list that merges keeps the global entries under a layer that
+	 * holds entries of its own.
 	 */
-	globalShadowedBy(setting: AnySetting): SettingProvenance | undefined {
+	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
 		const segments = setting.segments;
 		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
 		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
