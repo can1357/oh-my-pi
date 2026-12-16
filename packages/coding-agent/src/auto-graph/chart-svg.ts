@@ -2973,6 +2973,11 @@ function drawCalendar(spec: RenderSpec): Layer {
 	};
 }
 
+/** Least width a heatmap gives each series column before narrowing the label column. */
+const MIN_HEAT_CELL_WIDTH = 32;
+/** Least font size a heatmap figure shrinks to before clipping. */
+const MIN_HEAT_FONT_SIZE = 8;
+
 /**
  * A matrix of rows by series. `heat`: tinted cells on one sequential ramp of
  * the lead color (each column on its own ramp, in its own color, when shaded
@@ -2983,7 +2988,11 @@ function drawCalendar(spec: RenderSpec): Layer {
 function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	const { series } = spec;
 	const heat = style === "heat";
-	const left = PAD + labelColumnWidth(spec) + 10;
+	const strong = strongCategories(spec);
+	const labelLimit = heat ? spec.width - 2 * PAD - 10 - series.length * MIN_HEAT_CELL_WIDTH : Infinity;
+	if (heat) requireChartWidth(spec.width, spec.width - labelLimit, "this heatmap's series columns");
+	const layout = categoryLayout(spec, strong, labelLimit);
+	const left = PAD + layout.width + 10;
 	const count = spec.categories.length;
 	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
 	const perSeries = spec.shading === "series";
@@ -3024,14 +3033,14 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		shade(series.flatMap(entry => (entry.points[row] ? [entry.points[row]!.value] : []))),
 	);
 	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, spec.width - 2 * PAD + 8, rowHeight));
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, layout));
 	// Whether any column printed factors of a reference row, which the header then names.
 	let factorNoted = false;
 	series.forEach((entry, index) => {
 		const { x, width } = columns[index]!;
 		const column = multiples?.[index];
-		// Characters a cell's figure or note keeps.
-		const cellChars = Math.max(4, Math.floor((width - 6) / (TICK_SIZE * ADVANCE)));
+		// Characters a cell's note keeps outside heatmaps.
+		const cellChars = Math.max(1, Math.floor((width - 6) / (TICK_SIZE * ADVANCE)));
 		const values = entry.points.flatMap(point => (point ? [point.value] : []));
 		const own = shade(values);
 		// Bars reach their stated spread (`32 ± 7`) too.
@@ -3052,7 +3061,15 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 			const middle = y + rowHeight / 2;
 			if (!point) {
 				const note = entry.notes[row];
-				if (note) parts.push(noteText(heat ? x + width / 2 : x + 4, middle, clip(note, cellChars), heat));
+				if (note)
+					parts.push(
+						noteText(
+							heat ? x + width / 2 : x + 4,
+							middle,
+							heat ? fitText(note, width - 6, TICK_SIZE) : clip(note, cellChars),
+							heat,
+						),
+					);
 				return;
 			}
 			const best = entry.best === row || spec.leaders?.[row] === index;
@@ -3063,13 +3080,19 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 				);
 				// The best cell of a column is outlined in the success color.
 				if (best) parts.push(outline(x + 1.5, y + 1.5, width - 3, rowHeight - 3, "success"));
+				const bold = point.emphasis || best || level >= INK_LEVEL;
+				const room = width - 6;
+				const full = measure(point.text, TICK_SIZE * (bold ? SEMIBOLD_WIDTH : 1));
+				const sized = full <= room ? TICK_SIZE : Math.max(MIN_HEAT_FONT_SIZE, (TICK_SIZE * room) / full);
+				const size = Math.floor(sized * 10) / 10;
+				const face = size * (bold ? SEMIBOLD_WIDTH : 1);
+				const label = measure(point.text, face) <= room ? point.text : fitText(point.text, room, face);
 				const style = {
-					size: TICK_SIZE,
+					size,
 					fill: point.value === 0 ? "muted" : "fg",
 					anchor: "middle",
-					weight: point.emphasis || best || level >= INK_LEVEL ? 600 : undefined,
+					weight: bold ? 600 : undefined,
 				} as const;
-				const label = clip(point.text, cellChars);
 				parts.push(
 					level >= INK_LEVEL
 						? ink(x + width / 2, middle, label, style)
@@ -3860,6 +3883,9 @@ function drawSlope(spec: RenderSpec): Layer {
 
 // ── Butterfly: opposing amounts back to back ─────────────────────────────────
 
+/** Least plot width between a butterfly chart's category gutter and its figure rails. */
+const MIN_BUTTERFLY_PLOT = 80;
+
 /**
  * Two opposing amounts per category as bars from one spine: the first series
  * (the losing side: removed, losses) leftward in the error tone, the second
@@ -3882,10 +3908,14 @@ function drawButterfly(spec: RenderSpec): Layer {
 	const figures = sides.map(entry => categories.map((_, at) => pointText(entry, at)));
 	const widest = (labels: readonly string[]) => Math.max(0, ...labels.map(label => measure(label, TICK_SIZE)));
 	const netWidth = Math.max(measure("net", TICK_SIZE), widest(nets.map(netText)) * SEMIBOLD_WIDTH) + 12;
+	const leftRail = widest(figures[0]!) + 8;
+	const rightRail = widest(figures[1]!) + 8;
+	const gutters = 2 * PAD + LABEL_GAP + leftRail + rightRail + netWidth;
+	requireChartWidth(spec.width, gutters + MIN_BUTTERFLY_PLOT, "this butterfly chart's labels, figures and plot");
 	const strong = strongCategories(spec);
-	const column = categoryLayout(spec, strong);
-	const left = PAD + column.width + LABEL_GAP + widest(figures[0]!) + 8;
-	const right = spec.width - PAD - netWidth - widest(figures[1]!) - 8;
+	const column = categoryLayout(spec, strong, spec.width - gutters - MIN_BUTTERFLY_PLOT);
+	const left = PAD + column.width + LABEL_GAP + leftRail;
+	const right = spec.width - PAD - rightRail - netWidth;
 	const spine = (left + right) / 2;
 	const reach = Math.max(...sides.flatMap(entry => entry.points.map(size)), 1);
 	const span = (value: number) => (Math.abs(value) / reach) * (right - spine);

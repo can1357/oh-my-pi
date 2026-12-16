@@ -1045,4 +1045,83 @@ describe("chart width", () => {
 		expect(svg).toContain('viewBox="0 0 720 ');
 		expect(outside(svg)).toEqual([]);
 	});
+
+	it("budgets a butterfly chart's label column and rejects a viewport too small for its rails", () => {
+		const table = analyzeTable(
+			["Feature", "Removed", "Added"],
+			[
+				["First long category name that fills the label column", "123456", "987654"],
+				["Second long category name that fills the label column", "500000", "300000"],
+				["Third long category name that fills the label column", "100000", "200000"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("butterfly");
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec, { width: 366 });
+		expect(svg).toContain('viewBox="0 0 366 ');
+		const bars = [
+			...svg.matchAll(
+				/<rect x="[\d.-]+" y="[\d.]+" width="([\d.]+)" height="[\d.]+"[^>]*fill="var\(--(?:error|success)\)"/g,
+			),
+		].map(([, width]) => Number(width));
+		expect(bars).toHaveLength(6);
+		const values = [123456, 987654, 500000, 300000, 100000, 200000];
+		const scales = bars.map((width, at) => width / values[at]!);
+		expect(Math.max(...scales) / Math.min(...scales)).toBeLessThan(1.05);
+		expect(bars.every(width => width > 2.5)).toBe(true);
+		expect(outside(svg)).toEqual([]);
+
+		const crowded = {
+			...spec,
+			series: spec.series.map((entry, index) => ({
+				...entry,
+				points: entry.points.map(point =>
+					point ? { ...point, text: index === 0 ? "123,456,789,012" : "987,654,321,098" } : null,
+				),
+			})),
+		};
+		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("fits heatmap figures inside their columns at a narrow viewport", () => {
+		const table = analyzeTable(
+			["Service", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+			[
+				["authentication and session management service", "1234", "5678", "2345", "6789", "3456", "7890", "4567"],
+				["background job scheduling and worker pool", "4321", "8765", "5432", "9876", "6543", "1987", "7654"],
+				["search indexing and query planning service", "1111", "2222", "3333", "4444", "5555", "6666", "7777"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("heatmap");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 320 });
+		expect(svg).toContain('viewBox="0 0 320 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		const cells = new Map<number, number>();
+		for (const [, x, width] of svg.matchAll(
+			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="[\d.]+" rx="4" fill="var\(--c1\)"/g,
+		))
+			cells.set(Number(x), Number(width));
+		expect(cells.size).toBe(7);
+		const figures = [...svg.matchAll(/<text ([^>]*)>([^<]+)<\/text>/g)]
+			.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+			.filter(
+				({ attrs, content }) =>
+					attrs.includes('text-anchor="middle"') &&
+					attrs.includes('fill="var(--fg)"') &&
+					/^[\d.]+…?$/.test(content),
+			);
+		expect(figures).toHaveLength(21);
+		for (const { attrs, content } of figures) {
+			const x = Number(/x="([\d.]+)"/.exec(attrs)![1]);
+			const size = Number(/font-size="([\d.]+)"/.exec(attrs)![1]);
+			const bold = attrs.includes('font-weight="600"');
+			const cell = [...cells].find(([left, width]) => x >= left && x <= left + width)!;
+			expect(cell).toBeDefined();
+			const rendered =
+				[...content].reduce((sum, char) => sum + (char === "…" ? 1 : 0.64), 0) * size * (bold ? 1.25 : 1);
+			expect(rendered).toBeLessThanOrEqual(cell[1] - 3);
+		}
+	});
 });
