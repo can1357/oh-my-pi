@@ -35,6 +35,7 @@ import {
 	cfgComposerShape,
 	cfgComposerTokenRate,
 	cfgMarketplaceAutoUpdate,
+	cfgPasteEnhanced,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
 	cfgStartupQuiet,
@@ -399,6 +400,26 @@ describe("startup prepaint frame", () => {
 		term.press("enter");
 		expect(await submitted).toEqual(expect.objectContaining({ text: "ready" }));
 		expect(mode.composer.text()).toBe("");
+	});
+
+	it("drops enhanced paste in a running session when paste.enhanced is turned off, and takes it back when turned on (#22449)", async () => {
+		const pasteOn = "\x1b[?5522h";
+		const pasteOff = "\x1b[?5522l";
+		const output = () => term.memory.output.join("");
+		const { mode } = await adopt(await prepaint());
+		await mode.init({ suppressWelcomeIntro: true });
+		expect(output().lastIndexOf(pasteOn)).toBeGreaterThan(output().lastIndexOf(pasteOff));
+
+		// A terminal that refuses the 5522 read (cmux answers EPERM) loses every paste while the mode is on.
+		cfgPasteEnhanced.set(mode.settings, false);
+		await term.settle();
+		expect(output().lastIndexOf(pasteOff)).toBeGreaterThan(output().lastIndexOf(pasteOn));
+		term.paste("plain text");
+		await term.waitFor(() => mode.composer.text() === "plain text");
+
+		cfgPasteEnhanced.set(mode.settings, true);
+		await term.settle();
+		expect(output().lastIndexOf(pasteOn)).toBeGreaterThan(output().lastIndexOf(pasteOff));
 	});
 
 	it("keeps submit gated during initialization, then dispatches with steer", async () => {

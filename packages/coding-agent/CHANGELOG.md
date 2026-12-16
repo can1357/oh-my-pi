@@ -10,6 +10,7 @@
 ### Added
 
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
+- `paste.enhanced: false` (Settings → Interaction → Enhanced Paste) turns off OSC 5522 enhanced paste, right away in a running session, for terminals whose paste action then fails, such as cmux 2.0 with `Enhanced paste failed: EPERM`: the terminal's normal paste works again ([#22449](https://github.com/can1357/oh-my-pi/issues/22449))
 
 ### Changed
 

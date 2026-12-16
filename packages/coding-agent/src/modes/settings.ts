@@ -1666,6 +1666,19 @@ export const cfgEmojiAutocomplete = register({
 	},
 });
 
+export const cfgPasteEnhanced = register({
+	id: "paste.enhanced",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Enhanced Paste",
+		description:
+			"Ask the terminal for OSC 5522 enhanced paste, so images and styled text arrive through its paste action. Turn it off when that paste fails (for example `Enhanced paste failed: EPERM`): the terminal's normal paste works again, but pastes through it are plain text only. The paste-image shortcut (Ctrl+V by default) still reads the local clipboard.",
+	},
+});
+
 export const cfgPasteLargeMenuThreshold = register({
 	id: "paste.largeMenuThreshold",
 	type: "number",

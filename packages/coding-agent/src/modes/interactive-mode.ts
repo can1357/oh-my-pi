@@ -382,6 +382,7 @@ import {
 	cfgTuiScrollbar,
 	cfgTuiExitTranscript,
 	cfgTuiFullscreenMouse,
+	cfgPasteEnhanced,
 	cfgTuiTextSizing,
 	cfgTuiTight,
 	cfgTuiTitlePrefix,
@@ -596,6 +597,7 @@ const cfgLiveUiSettings = combine({
 	"tui.scrollbar": cfgTuiScrollbar,
 	"tui.exitTranscript": cfgTuiExitTranscript,
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
+	"paste.enhanced": cfgPasteEnhanced,
 	"tui.titleState": cfgTuiTitleState,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
 	"tui.titlePrefix": cfgTuiTitlePrefix,
@@ -2579,7 +2581,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#startShell(options.clearInitialTerminalHistory === true);
 			this.#ownsStartedUi = true;
 			// The keys were wired before the terminal started: it takes enhanced paste now.
-			this.#inputController.enableEnhancedPaste();
+			this.#inputController.syncEnhancedPaste();
 		}
 		this.#bindShellHost();
 		pushTerminalTitle();
@@ -3952,6 +3954,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			)
 		)
 			this.#syncFrameSettings();
+		if (any("paste.enhanced")) this.#inputController.syncEnhancedPaste();
 		if (any("tui.titleState")) setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		if (any("tui.titlePrefix")) setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
@@ -7148,7 +7151,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} finally {
 			// The handoff left enhanced paste off with the other input modes.
 			setTerminalTitleHandoff(false);
-			this.#inputController.enableEnhancedPaste();
+			this.#inputController.syncEnhancedPaste();
 		}
 	}
 
