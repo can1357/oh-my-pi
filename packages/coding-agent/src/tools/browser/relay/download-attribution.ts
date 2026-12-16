@@ -141,10 +141,13 @@ export class DownloadAttributor {
 		return false;
 	}
 
-	/** Item `itemKey` stopped running; its owner is kept a while for Chrome's late changes. */
-	finished(itemKey: string): void {
+	/** Item `itemKey` stopped running. Its owner is kept a while for Chrome's late changes. Returns false for a later change. */
+	finished(itemKey: string): boolean {
 		const entry = this.#owners.get(itemKey);
-		if (entry && entry.finishedAt === undefined) entry.finishedAt = this.#now();
+		if (!entry) return true;
+		if (entry.finishedAt !== undefined) return false;
+		entry.finishedAt = this.#now();
+		return true;
 	}
 
 	/**

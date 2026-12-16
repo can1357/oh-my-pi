@@ -3126,7 +3126,7 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state !== "in_progress") this.#downloadOwners.finished(itemKey);
+		if (item.state !== "in_progress" && !this.#downloadOwners.finished(itemKey)) return;
 		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item });
 	}
 

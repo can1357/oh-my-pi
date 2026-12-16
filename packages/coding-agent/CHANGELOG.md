@@ -64,9 +64,7 @@
 - Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
-- A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved.
-- A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight))
-- A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
+- A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved, or a later wait could take the same file again ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.7.0] - 2026-12-15
 

@@ -2389,6 +2389,22 @@ describe("RelayBridge downloads", () => {
 		]);
 	});
 
+	it("does not hold a late change of an ended download for the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [, outgoingConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, outgoingConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		const ended = item(5, { state: "complete", filename: "/d/export.csv" });
+		await fromExt(bridge, ext, { t: "download", download: ended });
+		// The worker took the file, and the run ended.
+		await arm(bridge, outgoingConn, 1, { armed: false });
+		// Chrome sends one more change of the ended item.
+		await fromExt(bridge, ext, { t: "download", download: { ...ended, bytesReceived: 8, fileSize: 8 } });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1, { armed: false });
+		expect(events(worker, "OMP.download")).toEqual([]);
+	});
+
 	it("drops a held download once it outlives the hold when the tab is adopted with no intervening event", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
 		await openPage(bridge, ext, 1);
