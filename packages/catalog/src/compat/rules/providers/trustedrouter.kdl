@@ -23,6 +23,6 @@ provider "trustedrouter" {
 	// Thinking-off is `reasoning: { enabled: false }`; intensity stays on the
 	// top-level `reasoning_effort`. Rows with mandatory reasoning clamp to
 	// their lowest published effort instead (`lowest-effort`, set per row by
-	// discovery), and effort-only rows with a `none` tier use `none-effort`.
+	// discovery), and rows that advertise a `none` effort use `none-effort`.
 	reasoning-disable-mode "cline-enabled-false"
 }

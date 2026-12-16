@@ -6115,11 +6115,14 @@ function mapTrustedRouterModel(
 		: undefined;
 
 	const supportsReasoningParam = params !== undefined ? params.includes("reasoning") : true;
+	// A row that advertises a `none` effort is switched off with
+	// `reasoning_effort: "none"` rather than the host-wide
+	// `reasoning: { enabled: false }`, which some routes ignore.
 	const disableMode: OpenAICompat["reasoningDisableMode"] = !supportsReasoning
 		? undefined
 		: !canDisable
 			? "lowest-effort"
-			: !supportsReasoningParam && rawEfforts.includes("none")
+			: rawEfforts.includes("none")
 				? "none-effort"
 				: undefined;
 	const supportsToolChoice = params !== undefined ? params.includes("tool_choice") : true;

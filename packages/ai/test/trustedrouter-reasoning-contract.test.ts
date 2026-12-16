@@ -165,8 +165,24 @@ describe("TrustedRouter inference request routing", () => {
 		expect(body().reasoning).toBeUndefined();
 	});
 
-	test("switches reasoning off with reasoning: { enabled: false } when reasoning is disableable", async () => {
+	test("switches reasoning off with reasoning_effort: none when the row advertises a none effort", async () => {
 		const model = await discoverModel();
+		const { body, fetch } = captureBody();
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] };
+
+		await streamOpenAICompletions(model, context, { apiKey: "sk-tr-test", disableReasoning: true, fetch }).result();
+
+		expect(body().reasoning_effort).toBe("none");
+		expect(body().reasoning).toBeUndefined();
+	});
+
+	test("switches reasoning off with reasoning: { enabled: false } when the effort ladder has no none", async () => {
+		const model = await discoverModel({
+			mandatory: false,
+			default_enabled: true,
+			supported_efforts: ["high", "low"],
+			default_effort: "high",
+		});
 		const { body, fetch } = captureBody();
 		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] };
 
@@ -226,8 +242,8 @@ describe("TrustedRouter inference request routing", () => {
 
 		await streamSimple(model, context, { apiKey: "sk-tr-test", disableReasoning: true, fetch }).result();
 
-		expect(body().reasoning).toEqual({ enabled: false });
-		expect(body().reasoning_effort).toBeUndefined();
+		expect(body().reasoning_effort).toBe("none");
+		expect(body().reasoning).toBeUndefined();
 	});
 
 	test("never sends identity-derived reasoning_effort when no effort ladder is published", async () => {
