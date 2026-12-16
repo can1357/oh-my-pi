@@ -16,10 +16,9 @@ const CONTROL = buildStealthInjectionScriptForTest([]);
 /**
  * The launcher claims `en-US,en`. Launching with a different accept language gives the patch
  * something to correct: natively the page, the header and a worker all say `fr-FR,fr`.
- * `--lang=en-US` pins Chromium's ICU locale, which `--accept-lang` deliberately does not touch
- * (Chrome treats the header list and the UI locale as independent).
+ * The launcher independently pins Chromium's ICU locale to `en-US`.
  */
-const HOST_ARGS = ["--accept-lang=fr-FR,fr", "--lang=en-US"] as const;
+const HOST_ARGS = ["--accept-lang=fr-FR,fr"] as const;
 const HOST_LANGUAGES = ["fr-FR", "fr"];
 const CLAIMED_LANGUAGES = ["en-US", "en"];
 
@@ -211,7 +210,7 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			headerLanguages: HOST_LANGUAGES,
 			worker: native.worker,
 		});
-		expect(patched.intl.dateTimeLocale).toBe("en-US");
+		expect(native.intl.dateTimeLocale).toBe("en-US");
 		expect(native.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
 		expect(patched.header).toStartWith("fr-FR,fr");
 		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
@@ -271,6 +270,29 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 				expect(report.headerLanguages).toEqual(report.languages);
 				expect(report.intl.dateTimeLocale).toBe("en-US");
 			}
+		} finally {
+			await closeLaunchedBrowser(browser);
+		}
+	}, 60_000);
+
+	it("corrects a mismatched Intl locale across reload and lets the page emulate another locale", async () => {
+		const browser = await launchHeadlessBrowser({ headless: true, args: ["--lang=fr-FR"] });
+		try {
+			const page = await browser.browser.newPage();
+			await page.goto(fixture.url);
+			const readLocale = () => page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale);
+			// Chromium canonicalizes fr-FR to its packaged "fr" bundle on some platforms; fall back to
+			// emulateLocale only if a minimal build lacks the fr pack and starts in en-US.
+			if ((await readLocale()) === "en-US") await page.emulateLocale("fr-FR");
+			expect(await readLocale()).not.toBe("en-US");
+
+			await applyStealthPatches(browser.browser, page, { browserSession: null, override: null });
+			expect(await readLocale()).toBe("en-US");
+			await page.reload();
+			expect(await readLocale()).toBe("en-US");
+
+			await page.emulateLocale("de-DE");
+			expect(await readLocale()).toBe("de-DE");
 		} finally {
 			await closeLaunchedBrowser(browser);
 		}

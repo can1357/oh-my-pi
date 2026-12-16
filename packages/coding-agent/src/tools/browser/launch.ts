@@ -121,6 +121,11 @@ export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
+const STEALTH_LOCALE = primaryLocale(STEALTH_ACCEPT_LANGUAGE);
+
+function primaryLocale(acceptLanguage: string): string {
+	return acceptLanguage.split(",", 1)[0].trim();
+}
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
 // Dedicated workers inherit their page's override; shared and service workers are targets of their own.
@@ -977,6 +982,26 @@ export interface LaunchHeadlessResult {
 	userDataDir?: string;
 }
 
+function localeLaunchArgs(platform: NodeJS.Platform, callerArgs: readonly string[]): string[] {
+	if (
+		platform === "darwin" &&
+		callerArgs.some(arg => arg === "-AppleLanguages" || arg.startsWith("-AppleLanguages="))
+	) {
+		return [];
+	}
+	const langPrefix = "--lang=";
+	const callerLocale = callerArgs
+		.findLast(arg => arg.startsWith(langPrefix) && arg.length > langPrefix.length)
+		?.slice(langPrefix.length);
+	const args = callerLocale ? [] : [`${langPrefix}${STEALTH_LOCALE}`];
+	if (platform === "darwin") {
+		// Chromium uses macOS AppleLanguages for ICU even when --lang is set.
+		const appleLocale = callerLocale && /^[A-Za-z0-9_-]+$/.test(callerLocale) ? callerLocale : STEALTH_LOCALE;
+		args.push("-AppleLanguages", `(${appleLocale})`);
+	}
+	return args;
+}
+
 /**
  * Base Chromium argv shared by process-local puppeteer launches and the
  * daemon-owned shared browser unit: sandbox/stealth flags, window size, and
@@ -984,7 +1009,7 @@ export interface LaunchHeadlessResult {
  */
 export function buildHeadlessLaunchArgs(
 	viewport: { width: number; height: number },
-	features: HeadlessLaunchFeatures & { headless?: boolean; platform?: NodeJS.Platform } = {},
+	features: HeadlessLaunchFeatures & { headless?: boolean; platform?: NodeJS.Platform; args?: readonly string[] } = {},
 ): string[] {
 	const platform = features.platform ?? process.platform;
 	// The emulated viewport fills a headless window minus the browser chrome it would draw.
@@ -1001,6 +1026,7 @@ export function buildHeadlessLaunchArgs(
 		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
 		`--window-size=${window.width},${window.height}`,
 		...RENDERER_PRIORITY_ARGS,
+		...localeLaunchArgs(platform, features.args ?? []),
 	];
 	if (features.headless) launchArgs.push(headlessScreenInfo(window, platform));
 	// Unified headless Chrome still owns a hidden native window; some Windows
@@ -1041,6 +1067,7 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	const launchArgs = buildHeadlessLaunchArgs(initialViewport, {
 		headless: opts.headless,
 		insecure: opts.insecure,
+		args: opts.args,
 	});
 	for (const arg of opts.args ?? []) {
 		if (!launchArgs.includes(arg)) launchArgs.push(arg);
@@ -1468,6 +1495,16 @@ async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserA
 	}
 }
 
+async function sendLocaleOverride(client: PuppeteerCdpClient, locale: string): Promise<void> {
+	try {
+		await client.send("Emulation.setLocaleOverride", { locale });
+	} catch (error) {
+		logger.debug("Failed to apply locale override", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 /** Configure UA override on the browser + auto-attach to new targets. */
 async function configureUserAgentTargets(
 	browser: Browser,
@@ -1769,6 +1806,7 @@ const STEALTH_PROBE = `(() => {
 		plugins: navigator.plugins?.length ?? 0,
 		cores: navigator.hardwareConcurrency,
 		language: navigator.languages?.[0] ?? navigator.language,
+		intlLocale: Intl.DateTimeFormat().resolvedOptions().locale,
 		h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
 		webdriver: navigator.webdriver,
 		focused: document.hasFocus(),
@@ -1787,6 +1825,7 @@ interface StealthProbe {
 	plugins: number;
 	cores: number;
 	language: string;
+	intlLocale: string;
 	h264: string;
 	webdriver: boolean;
 	focused: boolean;
@@ -1819,8 +1858,7 @@ function stealthScriptsFor(probe: StealthProbe, platform: string): readonly stri
 	if (probe.plugins === 0) scripts.push(stealthPluginsScript);
 	// A single-core report is the usual headless tell; the worker needs the same answer.
 	if (probe.cores > 0 && probe.cores < 4) scripts.push(stealthHardwareScript, stealthWorkerScript);
-	const language = STEALTH_ACCEPT_LANGUAGE.split(",")[0];
-	if (probe.language !== language) scripts.push(stealthLocaleScript, stealthWorkerScript);
+	if (probe.language !== STEALTH_LOCALE) scripts.push(stealthLocaleScript, stealthWorkerScript);
 	if (!probe.h264) scripts.push(stealthCodecsScript);
 	if (
 		probe.outerHeight <= probe.innerHeight ||
@@ -1860,8 +1898,20 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	if (client) {
 		await sendUserAgentOverride(client, state.override);
 	}
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
-	const scripts = state.stealthScripts ?? [];
+	let intlLocale: string | undefined;
+	if (state.stealthScripts === undefined) {
+		const probe = await probeStealth(page);
+		state.stealthScripts = stealthScriptsFor(probe, state.override.platform);
+		intlLocale = probe.intlLocale;
+	} else if (client) {
+		intlLocale = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale).catch(() => undefined);
+	}
+	const claimedLocale = primaryLocale(state.override.acceptLanguage);
+	// The renderer allows one locale override owner. Share Puppeteer's primary session with emulateLocale.
+	if (client && claimedLocale && intlLocale && intlLocale !== claimedLocale) {
+		await sendLocaleOverride(client, claimedLocale);
+	}
+	const scripts = state.stealthScripts;
 	state.stealthSource = scripts.length > 0 ? buildStealthInjectionScript(scripts) : undefined;
 	const targetState = {
 		browserSession: state.browserSession,
@@ -1870,10 +1920,9 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	};
 	await configureUserAgentTargets(browser, targetState);
 	state.browserSession = targetState.browserSession;
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
 	// No patch needed means no bootstrap at all: every native the page can inspect stays native.
-	if (state.stealthScripts.length > 0) {
-		await page.evaluateOnNewDocument(buildStealthInjectionScript(state.stealthScripts));
+	if (targetState.stealthSource) {
+		await page.evaluateOnNewDocument(targetState.stealthSource);
 	}
 }
 
