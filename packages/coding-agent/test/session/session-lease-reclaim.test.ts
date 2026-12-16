@@ -993,6 +993,26 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it("reclaims an empty journal still awaiting its first header", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-empty-reclaim-");
+		const file = dir.join("empty.jsonl");
+		await Bun.write(file, "");
+		const id = Bun.randomUUIDv7();
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(id, file);
+		if (!release) throw new Error("Could not claim the empty file");
+		try {
+			const peer = await daemon.restart();
+			expect(storage.hasSessionClaim(id, file)).toBe(true);
+			expect(await peer.call(SESSION_LEASES_KIND, "probe", { profile: getSessionsDir(), ids: [id] })).toEqual([
+				true,
+			]);
+		} finally {
+			release();
+		}
+	}, 30_000);
+
 	it("claims a confirmed empty file on a first claim", async () => {
 		using dir = TempDir.createSync("omp-empty-claim-");
 		const file = dir.join("empty.jsonl");

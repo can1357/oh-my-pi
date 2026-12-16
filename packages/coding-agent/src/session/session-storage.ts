@@ -1229,6 +1229,18 @@ export class FileSessionStorage implements SessionStorage {
 		return replaced;
 	}
 
+	#canClaimJournal(sessionId: string, sessionPath: string): boolean {
+		if (readSessionHeaderIdSync(sessionPath) === sessionId || !this.existsSync(sessionPath)) return true;
+		// A confirmed empty file is explicit fresh initialization, not an
+		// unidentifiable journal: claiming it lets the caller write its header.
+		try {
+			const stat = fs.statSync(sessionPath);
+			return stat.isFile() && stat.size === 0;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Share one daemon ownership claim between managers of this session in this realm. */
 	claimSession(
 		sessionId: string,
@@ -1237,20 +1249,7 @@ export class FileSessionStorage implements SessionStorage {
 	): (() => void) | null {
 		if (this.isSessionClaimLost(sessionId)) {
 			if (!this.hasSessionClaim(sessionId, sessionPath)) return null;
-		} else {
-			const onDisk = readSessionHeaderIdSync(sessionPath);
-			if (onDisk !== sessionId && this.existsSync(sessionPath)) {
-				// A confirmed empty file is explicit fresh initialization, not an
-				// unidentifiable journal: claiming it lets the caller write its header.
-				let empty = false;
-				try {
-					empty = fs.statSync(sessionPath).size === 0;
-				} catch {
-					empty = false;
-				}
-				if (!empty) return null;
-			}
-		}
+		} else if (!this.#canClaimJournal(sessionId, sessionPath)) return null;
 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
 			share: true,
 			managed: options?.managed,
@@ -1304,8 +1303,7 @@ export class FileSessionStorage implements SessionStorage {
 		if (!publish) return false;
 		let reclaimed = false;
 		try {
-			const onDisk = readSessionHeaderIdSync(sessionPath);
-			if (onDisk !== sessionId && this.existsSync(sessionPath)) return false;
+			if (!this.#canClaimJournal(sessionId, sessionPath)) return false;
 			reclaimed = reclaimLocalLease(profile, key, publishKey);
 			return reclaimed;
 		} finally {
