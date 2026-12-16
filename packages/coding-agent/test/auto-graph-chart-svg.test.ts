@@ -893,10 +893,12 @@ describe("chart width", () => {
 			["Extend the margins", "+3.0 / +3.3 / -2.5 / +1.9%"],
 		],
 	);
-	/** One chart per layout path that sizes itself to the viewport: bars, a grid and a diverging plot. */
+	const calendarTable = analyzeTable(["Day", "Commits"], DAILY_COMMITS);
+	/** One chart per layout path that sizes itself to the viewport: bars, a grid, a calendar and a diverging plot. */
 	const charts: Record<string, (options?: { width: number }) => string> = {
 		"grouped bars": options => renderChartSvg(buildChart(grouped, planChart(grouped)!)!, options),
 		heatmap: options => renderChartSvg(buildChart(heat, planChart(heat)!)!, options),
+		calendar: options => renderChartSvg(buildChart(calendarTable, planChart(calendarTable)!)!, options),
 		"signed bars": options => renderChartSvg(buildChart(signed, planChart(signed)!)!, options),
 	};
 
@@ -913,7 +915,7 @@ describe("chart width", () => {
 		return [...rects, ...texts];
 	}
 
-	describe.each([366, 1300])("at a viewport of %i units", width => {
+	describe.each([320, 366, 1300])("at a viewport of %i units", width => {
 		it.each(Object.keys(charts))("lays out %s inside it with finite geometry", kind => {
 			const svg = charts[kind]!({ width });
 			expect(svg).toContain(`width="${width}" height="`);
@@ -948,5 +950,99 @@ describe("chart width", () => {
 		const first = charts["grouped bars"]!();
 		expect(() => charts["grouped bars"]!({ width })).toThrow(RangeError);
 		expect(charts["grouped bars"]!()).toBe(first);
+	});
+
+	it("rejects a viewport narrower than the layout minimum", () => {
+		expect(() => charts.calendar!({ width: 96 })).toThrow(RangeError);
+		expect(() => charts["grouped bars"]!({ width: 319 })).toThrow(RangeError);
+	});
+
+	it("draws visible calendar cells at the minimum viewport", () => {
+		const svg = charts.calendar!({ width: 320 });
+		const cells = [
+			...svg.matchAll(
+				/<g><title>[\d-]+: [^<]*<\/title><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/g,
+			),
+		];
+		expect(cells).toHaveLength(DAILY_COMMITS.length);
+		for (const [, x, y, width, height] of cells) {
+			expect(Number(x)).toBeGreaterThanOrEqual(0);
+			expect(Number(y)).toBeGreaterThanOrEqual(0);
+			expect(Number(width)).toBeGreaterThan(0);
+			expect(Number(height)).toBeGreaterThan(0);
+		}
+	});
+
+	it("rejects a narrow viewport for a status matrix instead of reversing the value axis", () => {
+		const table = analyzeTable(
+			["Name", "Layout preserved", "Machine parseable", "Renderable", "Documented", "Score"],
+			[
+				[
+					"A very long category name that needs plenty of room in the label column",
+					"ok",
+					"FAIL",
+					"ok",
+					"FAIL",
+					"42",
+				],
+				["Another long category name that needs plenty of room too", "FAIL", "ok", "FAIL", "ok", "17"],
+				["Short", "ok", "ok", "ok", "ok", "9"],
+			],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(spec.matrix).toHaveLength(4);
+		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 720 });
+		expect(svg).toContain('viewBox="0 0 720 ');
+		expect(outside(svg)).toEqual([]);
+	});
+
+	it("rejects a narrow viewport for a diverging chart's callout and figure rail", () => {
+		const base = buildChart(signed, planChart(signed)!)!;
+		const spec = {
+			...base,
+			annotations: [{ kind: "callout" as const, category: 0, series: 0, text: "regression requiring follow-up" }],
+		};
+		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 720 });
+		expect(svg).toContain('viewBox="0 0 720 ');
+		expect(outside(svg)).toEqual([]);
+	});
+
+	it("lays out a slope chart whose stage gutters fit the viewport", () => {
+		const table = analyzeTable(
+			["Model", "Baseline", "Iter 1", "Iter 2"],
+			[
+				["Alpha", "10 ms", "8 ms", "6 ms"],
+				["Beta", "12 ms", "11 ms", "9 ms"],
+				["Gamma", "14 ms", "13 ms", "12 ms"],
+				["Delta", "15 ms", "16 ms", "17 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("slope");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 366 });
+		expect(svg).toContain('viewBox="0 0 366 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		expect(outside(svg)).toEqual([]);
+	});
+
+	it("rejects a slope viewport whose stage labels leave no room for the plot", () => {
+		const table = analyzeTable(
+			["Model", "Baseline", "Iter 1", "Iter 2"],
+			[
+				["A very long category name that takes the whole gutter and more", "10 ms", "8 ms", "6 ms"],
+				["Second long category name for the slope rows and labels", "12 ms", "11 ms", "9 ms"],
+				["Third long category name in the same chart", "14 ms", "13 ms", "12 ms"],
+				["Short", "15 ms", "16 ms", "17 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("slope");
+		const spec = buildChart(table, plan)!;
+		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 720 });
+		expect(svg).toContain('viewBox="0 0 720 ');
+		expect(outside(svg)).toEqual([]);
 	});
 });
