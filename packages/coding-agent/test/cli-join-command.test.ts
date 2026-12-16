@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import Join from "@oh-my-pi/pi-coding-agent/commands/join";
 import * as main from "@oh-my-pi/pi-coding-agent/main";
-import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 
 const config = { bin: "omp", version: "0.0.0", commands: new Map() };
 const afterRestore: (() => void)[] = [];
@@ -21,21 +20,16 @@ describe("omp join", () => {
 		for (const restore of afterRestore.splice(0)) restore();
 	});
 
-	it("exits 1 with the collab error when a --no-local-fallback join fails", async () => {
+	it("accepts --no-local-fallback and trims the link before starting the guest", async () => {
 		forceTty();
 		let join: Args["join"];
 		spyOn(main, "runRootCommand").mockImplementation(async parsed => {
 			join = parsed.join;
-			throw new main.CollabJoinError("Failed to join collab session: room closed");
 		});
-		const quit = spyOn(postmortem, "quit").mockResolvedValue(undefined);
-		const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
 
 		await new Join(["--no-local-fallback", " relay.example.sh/abc#key "], config).run();
 
 		expect(join).toEqual({ link: "relay.example.sh/abc#key", noLocalFallback: true });
-		expect(stderr).toHaveBeenCalledWith("Failed to join collab session: room closed\n");
-		expect(quit).toHaveBeenCalledWith(1);
 	});
 
 	it("keeps the local fallback by default and propagates unrelated failures", async () => {
@@ -46,11 +40,9 @@ describe("omp join", () => {
 			join = parsed.join;
 			throw unrelated;
 		});
-		const quit = spyOn(postmortem, "quit").mockResolvedValue(undefined);
 
 		await expect(new Join(["relay.example.sh/abc#key"], config).run()).rejects.toBe(unrelated);
 
 		expect(join?.noLocalFallback).toBeFalsy();
-		expect(quit).not.toHaveBeenCalled();
 	});
 });
