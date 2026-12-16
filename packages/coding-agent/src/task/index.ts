@@ -87,7 +87,12 @@ import {
 } from "./settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
-import { workerResultInstructions, workerResultSchema } from "../worker-result";
+import {
+	resolveWorkerResultRequest,
+	type WorkerResultContract,
+	workerResultInstructions,
+	workerResultSchema,
+} from "../worker-result";
 
 function createUsageTotals(): Usage {
 	return {
@@ -361,8 +366,9 @@ function validateWorkerResultRequest(item: TaskItem | TaskParams, label: string)
 			? `${label} \`outputSchema\` uses the reserved \`${WORKER_RESULT_SCHEMA_MARKER}\` key. Request a worker report with \`workerResult\` instead.`
 			: undefined;
 	}
-	if (mode !== "status") {
-		return `${label} has invalid \`workerResult\` ${JSON.stringify(mode)}: use "status", or omit it.`;
+	const contract = resolveWorkerResultRequest(mode);
+	if (typeof contract === "string") {
+		return `${label} has invalid \`workerResult\` ${JSON.stringify(mode)}: ${contract}, or omit it.`;
 	}
 	if (item.outputSchema !== undefined) {
 		return `${label} sets both \`workerResult\` and \`outputSchema\`: the worker report is the output contract. Drop \`outputSchema\`.`;
@@ -371,6 +377,14 @@ function validateWorkerResultRequest(item: TaskItem | TaskParams, label: string)
 		return `${label} \`workerResult\` always validates strictly: drop \`schemaMode\` or set it to "strict".`;
 	}
 	return undefined;
+}
+
+/** The contract of a spawn whose `workerResult` passed {@link validateWorkerResultRequest}. */
+function workerResultContractOf(params: TaskParams): WorkerResultContract | undefined {
+	if (params.workerResult === undefined) return undefined;
+	const contract = resolveWorkerResultRequest(params.workerResult);
+	if (typeof contract === "string") throw new Error(`Unvalidated workerResult request: ${contract}`);
+	return contract;
 }
 
 function validateSpawnParams(
@@ -1013,9 +1027,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * declares `structured: true` (resolved in the shared subagent policy).
 	 */
 	#resultParams(params: TaskParams): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured"> {
-		if (params.workerResult !== undefined) {
-			return { outputSchema: workerResultSchema(params.workerResult), schemaMode: "strict" };
-		}
+		const contract = workerResultContractOf(params);
+		if (contract) return { outputSchema: workerResultSchema(contract), schemaMode: "strict" };
 		if (!this.#isStructured()) return { structured: false };
 		return {
 			...(Object.hasOwn(params, "outputSchema") ? { outputSchema: params.outputSchema } : {}),
@@ -1026,9 +1039,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** The child's prompt context: the batch's shared `context`, then an opted-in worker report contract. */
 	#spawnContext(params: TaskParams): string | undefined {
 		const shared = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
-		if (params.workerResult === undefined) return shared;
-		const contract = workerResultInstructions(params.workerResult);
-		return shared ? `${shared}\n\n${contract}` : contract;
+		const contract = workerResultContractOf(params);
+		if (!contract) return shared;
+		const instructions = workerResultInstructions(contract);
+		return shared ? `${shared}\n\n${instructions}` : instructions;
 	}
 
 	/**

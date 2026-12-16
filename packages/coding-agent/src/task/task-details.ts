@@ -2,7 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { HandedOffJob } from "../session/agent-session-types";
-import type { WorkerResult, WorkerResultMode } from "../worker-result";
+import type { WorkerResult, WorkerResultMode, WorkerResultRequest } from "../worker-result";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -95,8 +95,11 @@ export interface TaskItem {
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
-	/** Opt-in typed worker report; the spawn yields a validated {@link WorkerResult} instead of an `outputSchema` payload. */
-	workerResult?: WorkerResultMode;
+	/**
+	 * Opt-in typed worker report; the spawn yields a validated {@link WorkerResult} instead of an `outputSchema`
+	 * payload. `{ lean4 }` fixes the proposition the worker must prove.
+	 */
+	workerResult?: WorkerResultRequest;
 	/** Eval-defined tool names exposed to this child. */
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
@@ -129,7 +132,7 @@ export interface TaskParams {
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
 	/** See {@link TaskItem.workerResult} (flat form). */
-	workerResult?: WorkerResultMode;
+	workerResult?: WorkerResultRequest;
 	/** Eval-defined tool names exposed to the flat-form child. */
 	tools?: string[];
 	/** Batch form (`task.batch`): one subagent per item. */

@@ -152,7 +152,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { validateWorkerResult, workerResultModeOfSchema } from "../worker-result";
+import { validateWorkerResult, workerResultContractOfSchema } from "../worker-result";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -892,7 +892,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	let { rawOutput, exitCode, stderr } = args;
 	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
 	// A worker report is only ever a strictly validated yield: never a permissive override, never parsed prose.
-	const workerReport = workerResultModeOfSchema(outputSchema) !== undefined;
+	const workerReport = workerResultContractOfSchema(outputSchema) !== undefined;
 	const mode = workerReport ? "strict" : (args.outputSchemaMode ?? "permissive");
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
@@ -3629,11 +3629,11 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	stderr = finalized.stderr;
 	// An opted-in worker report counts only from a run that itself succeeded through a valid yield;
 	// a transport failure, abort, or timeout never becomes a report. Rejection fails the run.
-	const workerResultMode = workerResultModeOfSchema(args.outputSchema);
+	const workerResultContract = workerResultContractOfSchema(args.outputSchema);
 	let workerResult: SingleResult["workerResult"];
 	const reportOutput = finalized.structuredOutput;
 	if (
-		workerResultMode !== undefined &&
+		workerResultContract !== undefined &&
 		reportOutput?.status === "valid" &&
 		exitCode === 0 &&
 		finalized.hasYield &&
@@ -3643,8 +3643,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!monitor.runtimeLimitExceeded()
 	) {
 		try {
-			const report = await validateWorkerResult(reportOutput.data, workerResultMode, signal);
-			workerResult = { mode: workerResultMode, report };
+			const report = await validateWorkerResult(reportOutput.data, workerResultContract, signal);
+			workerResult = { mode: workerResultContract.mode, report };
 		} catch (error) {
 			const message = `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`;
 			finalized = { ...finalized, structuredOutput: { ...reportOutput, status: "invalid", error: message } };

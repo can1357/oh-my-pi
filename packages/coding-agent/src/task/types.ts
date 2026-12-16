@@ -38,7 +38,8 @@ export interface SubagentEventPayload {
 // Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Opt-in typed worker report (`src/worker-result.ts`); replaces `outputSchema` for the spawn.
-const workerResultInputSchema = type('"status"');
+// `lean4` carries the proposition the parent fixes; the worker supplies only its proof.
+const workerResultInputSchema = type('"status"').or({ lean4: "string", "+": "reject" });
 
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;

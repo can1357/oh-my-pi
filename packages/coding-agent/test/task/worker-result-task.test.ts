@@ -18,7 +18,11 @@ import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-s
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { workerResultInstructions, workerResultSchema } from "@oh-my-pi/pi-coding-agent/worker-result";
+import {
+	type WorkerResultContract,
+	workerResultInstructions,
+	workerResultSchema,
+} from "@oh-my-pi/pi-coding-agent/worker-result";
 import {
 	childSessionDefaults,
 	executorOptions,
@@ -34,6 +38,8 @@ const taskAgent: AgentDefinition = {
 	systemPrompt: "You are a task agent.",
 	source: "bundled",
 };
+
+const STATUS: WorkerResultContract = { mode: "status" };
 
 const blocked = {
 	status: "blocked" as const,
@@ -73,7 +79,7 @@ function workerRun(id: string, data: unknown, providerError?: string): ExecutorO
 		},
 	} as unknown as AgentSession);
 	return executorOptions(id, {
-		outputSchema: workerResultSchema("status"),
+		outputSchema: workerResultSchema(STATUS),
 		outputSchemaMode: "strict",
 		outputSchemaSource: "caller",
 		settings: Settings.isolated(),
@@ -97,8 +103,9 @@ describe("task workerResult request validation", () => {
 		],
 		[{ ...base, workerResult: "status", schemaMode: "permissive" }, "always validates strictly"],
 		[{ ...base, workerResult: "yaml" }, 'invalid `workerResult` "yaml"'],
+		[{ ...base, workerResult: { lean4: "True # x" } }, "forbidden syntax"],
 		[
-			{ ...base, outputSchema: { ...workerResultSchema("status"), "x-omp-worker-result": "status" } },
+			{ ...base, outputSchema: { ...workerResultSchema(STATUS), "x-omp-worker-result": "status" } },
 			"reserved `x-omp-worker-result` key",
 		],
 		[{ ...base, outputSchema: '{"x-omp-worker-result":"status"}' }, "reserved `x-omp-worker-result` key"],
@@ -155,22 +162,32 @@ describe("task workerResult dispatch", () => {
 			context: "# Goal\nShared.",
 			tasks: [
 				{ name: "Worker", task: "Deploy.", solutionSpace: "one fix", workerResult: "status" },
+				{
+					name: "Prover",
+					task: "Prove it.",
+					solutionSpace: "one proof",
+					workerResult: { lean4: "∀ n : Nat, n + 0 = n" },
+				},
 				{ name: "Plain", task: "Read.", solutionSpace: "one fix" },
 			],
 		} as TaskParams);
-		await Promise.all([manager.getJob("Worker")?.promise, manager.getJob("Plain")?.promise]);
+		await Promise.all(["Worker", "Prover", "Plain"].map(id => manager.getJob(id)?.promise));
 
 		const worker = spawns.find(spawn => spawn.id === "Worker");
 		expect(worker).toMatchObject({
-			outputSchema: workerResultSchema("status"),
+			outputSchema: workerResultSchema(STATUS),
 			outputSchemaMode: "strict",
 			outputSchemaSource: "caller",
 		});
 		expect(worker?.context).toContain("# Goal\nShared.");
-		expect(worker?.context).toContain(workerResultInstructions("status"));
+		expect(worker?.context).toContain(workerResultInstructions(STATUS));
+		const prover = spawns.find(spawn => spawn.id === "Prover");
+		const lean: WorkerResultContract = { mode: "lean4", statement: "∀ n : Nat, n + 0 = n" };
+		expect(prover).toMatchObject({ outputSchema: workerResultSchema(lean), outputSchemaMode: "strict" });
+		expect(prover?.context).toContain(workerResultInstructions(lean));
 		const plain = spawns.find(spawn => spawn.id === "Plain");
 		expect(plain?.outputSchema).toBeUndefined();
-		expect(plain?.context).not.toContain(workerResultInstructions("status"));
+		expect(plain?.context).not.toContain(workerResultInstructions(STATUS));
 	});
 });
 
@@ -189,7 +206,7 @@ describe("worker report finalization", () => {
 	it.each([
 		["a blank summary", { ...blocked, summary: "   " }],
 		["a missing requestedActions", { status: "retryable", summary: "Flaky.", evidence: [] }],
-		["an undeclared field", { ...blocked, approved: true }],
+		["leanProof outside lean4", { ...blocked, leanProof: { proof: "trivial" } }],
 		["an unknown status", { ...blocked, status: "approved" }],
 	])("fails the run on %s instead of reporting it", async (_label, data) => {
 		const result = await runSubprocess(workerRun("Invalid", data));
@@ -218,7 +235,7 @@ describe("worker report finalization", () => {
 			doneAborted: false,
 			signalAborted: false,
 			yieldItems: undefined,
-			outputSchema: workerResultSchema("status"),
+			outputSchema: workerResultSchema(STATUS),
 			outputSchemaMode: "permissive",
 			outputSchemaSource: "caller",
 		});
@@ -235,7 +252,7 @@ describe("worker report finalization", () => {
 			doneAborted: false,
 			signalAborted: false,
 			yieldItems: [{ status: "success", data: { status: "blocked" }, schemaOverridden: true }],
-			outputSchema: workerResultSchema("status"),
+			outputSchema: workerResultSchema(STATUS),
 			outputSchemaMode: "permissive",
 			outputSchemaSource: "caller",
 		});
