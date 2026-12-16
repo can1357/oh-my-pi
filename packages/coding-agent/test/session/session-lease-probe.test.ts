@@ -1,15 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
 	probeSessionLeases,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-4: import { daemonBuildId } from "../../src/daemon/build";
-import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import { __resetDirsFromEnvForTests, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { daemonClient } from "../../src/daemon/client";
 import { daemonDir, daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
@@ -17,7 +17,67 @@ import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
-const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
+const DROP_LISTENER = path.join(import.meta.dir, "../fixtures/lease-drop-listener.ts");
+
+interface DropListener {
+	readonly drops: number;
+	/** Closes stdin. The listener then stops and removes its socket. */
+	stop(): Promise<void>;
+	kill(): void;
+}
+
+/** Runs the drop listener on `socket` in its own process and resolves once it listens. */
+async function dropListener(socket: string): Promise<DropListener> {
+	const child = Bun.spawn([process.execPath, DROP_LISTENER, socket], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const ready = Promise.withResolvers<void>();
+	let drops = 0;
+	void (async () => {
+		let buffered = "";
+		for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+			buffered += chunk;
+			for (let newline = buffered.indexOf("\n"); newline >= 0; newline = buffered.indexOf("\n")) {
+				const line = buffered.slice(0, newline);
+				buffered = buffered.slice(newline + 1);
+				if (line === "ready") ready.resolve();
+				else if (line === "drop") drops++;
+			}
+		}
+		ready.reject(new Error(`Drop listener exited: ${await new Response(child.stderr).text()}`));
+	})();
+	await ready.promise;
+	let stopped = false;
+	return {
+		get drops() {
+			return drops;
+		},
+		async stop() {
+			if (!stopped) child.stdin.end();
+			stopped = true;
+			await child.exited;
+		},
+		kill() {
+			child.kill("SIGKILL");
+		},
+	};
+}
+
+/** The journal's physical records as written: title slot, header id, then each entry's identity and text. */
+function journal(file: string) {
+	const [title, header, ...entries] = fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line));
+	return {
+		title: title.type,
+		header: header.id,
+		entries: entries.map(entry => ({ id: entry.id, parentId: entry.parentId, content: entry.message?.content })),
+	};
+}
 
 /** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
 async function owner(id: string, dir: TempDir) {
@@ -188,6 +248,49 @@ describe("session lease bridge", () => {
 		}
 	}, 15_000);
 
+	// The listener runs on this test's main thread. The lease bridge blocks that thread in Atomics.wait
+	// while it awaits a reply. The drop cannot land until that wait ends. This covers the 10 s reply timeout.
+	it("enrolls an offline draft after a lease reply timed out on a stalled endpoint", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-dropped-daemon-");
+		const id = Bun.randomUUIDv7();
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
+		expect(release).not.toBeNull();
+		const socket = daemonEndpoint();
+		let attempts = 0;
+		const barrier = Bun.listen({
+			unix: socket,
+			socket: {
+				open(connection) {
+					attempts++;
+					connection.end();
+				},
+				data() {},
+			},
+		});
+		let second: (() => void) | null = null;
+		try {
+			await waitFor(() => attempts >= 1, "dropped daemon connection");
+			barrier.stop(true);
+			fs.rmSync(socket, { force: true });
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"offline draft enrollment after a dropped connection",
+				10_000,
+			);
+			second = storage.claimSession(Bun.randomUUIDv7(), dir.join("second.jsonl"), { draftCwd: dir.path() });
+			expect(second).not.toBeNull();
+		} finally {
+			second?.();
+			release!();
+			barrier.stop(true);
+		}
+	}, 30_000);
+
 	it("enrolls an offline draft after its daemon dropped the first connection", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-dropped-daemon-");
@@ -244,10 +347,93 @@ Bun.listen({
 			release!();
 			barrier.kill("SIGKILL");
 			await barrier.exited;
-			fs.rmSync(socket, { force: true });
+			// The real daemon owns the socket by now. The harness removes its dir either way.
 			fs.rmSync(notice, { force: true });
 		}
 	}, 30_000);
+
+	it("keeps two offline sessions saving after repeated dropped lease connections", async () => {
+		await using daemon = await IsolatedDaemon.create(); // Started only after the drops.
+		using root = TempDir.createSync("omp-lease-disk-");
+		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		setAgentDir(root.join("agent")); // A private profile for both claims.
+		const sessionDir = root.join("sessions");
+		const managers = ["A", "B"].map(() => SessionManager.create(root.path(), sessionDir, new FileSessionStorage()));
+		const user = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+		const ids: string[][] = [[], []];
+		let listener: DropListener | undefined;
+		try {
+			for (const [index, manager] of managers.entries()) {
+				await manager.ensureOnDisk();
+				ids[index].push(manager.appendMessage(user(`${"AB"[index]} before`)));
+			}
+			listener = await dropListener(daemonEndpoint());
+			// More losses than the old per-process cap of three. Stock 19.6.1 fences the profile on the
+			// first loss and stops retrying. The disk assertions below then report its lost entries.
+			await waitFor(() => listener!.drops >= 4, "four dropped lease connections", 10_000).catch(() => undefined);
+			const drops = listener.drops;
+			for (const [index, manager] of managers.entries()) {
+				ids[index].push(manager.appendMessage(user(`${"AB"[index]} during`)));
+			}
+			await listener.stop();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const sessionIds = managers.map(manager => manager.getSessionId());
+			const params = { profile: getSessionsDir(), ids: sessionIds };
+			// Checked after the disk assertions. A stock build then fails on lost entries first.
+			const recognized = await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).every(Boolean),
+				"broker recognition of both original claims",
+				12_000,
+			).then(
+				() => true,
+				() => false,
+			);
+			for (const [index, manager] of managers.entries()) {
+				ids[index].push(manager.appendMessage(user(`${"AB"[index]} after`)));
+			}
+			const files = managers.map(manager => manager.getSessionFile()!);
+			const closeErrors = await Promise.all(
+				managers.map(manager =>
+					manager.close().then(
+						() => undefined,
+						(error: Error) => error.message,
+					),
+				),
+			);
+			for (const [index, file] of files.entries()) {
+				const label = "AB"[index];
+				const [before, during, after] = ids[index];
+				expect(journal(file)).toEqual({
+					title: "title",
+					header: sessionIds[index],
+					entries: [
+						{ id: before, parentId: null, content: `${label} before` },
+						{ id: during, parentId: before, content: `${label} during` },
+						{ id: after, parentId: during, content: `${label} after` },
+					],
+				});
+				const reopened = await SessionManager.open(file, sessionDir, new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				expect(reopened.getSessionId()).toBe(sessionIds[index]);
+				expect(reopened.getEntries().map(entry => [entry.id, entry.parentId])).toEqual([
+					[before, null],
+					[during, before],
+					[after, during],
+				]);
+			}
+			expect(closeErrors).toEqual([undefined, undefined]);
+			expect(drops).toBeGreaterThan(3);
+			expect(recognized).toBe(true);
+		} finally {
+			listener?.kill();
+			await Promise.all(managers.map(manager => manager.close().catch(() => undefined)));
+			if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+			__resetDirsFromEnvForTests();
+		}
+	}, 60_000);
 
 	it("exposes draft owners, refuses contention and fenced claims, and reclaims a crashed owner's lease", async () => {
 		await using _daemon = await IsolatedDaemon.running();

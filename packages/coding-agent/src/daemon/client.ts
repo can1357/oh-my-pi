@@ -312,7 +312,7 @@ function handshake(conn: IpcConnection, token: string, handlers: LinkHandlers): 
 					if (reply.error === DAEMON_SHUTTING_DOWN) throw new DaemonTransientError(reply.error);
 					throw new DaemonRejectedError(reply.error);
 				}
-				if (!isWelcome(reply)) throw new Error("Malformed daemon welcome");
+				if (!isWelcome(reply)) throw new TypeError("Malformed daemon welcome");
 				if (reply.v !== DAEMON_PROTOCOL_VERSION) {
 					throw new DaemonRejectedError(
 						`Daemon protocol ${reply.v} does not match client protocol ${DAEMON_PROTOCOL_VERSION}`,
