@@ -946,9 +946,12 @@ export async function buildApprovalPrompt(
 		...(compactBlock ? [compactBlock] : []),
 		...appendix,
 	].join("\n");
+	// A shell call's command whole, so a host can draw it as the transcript draws the call.
+	const command = tool.name === "bash" && isRecord(args) ? args.command : undefined;
 	return {
 		full: sanitizeText(full),
 		compact: sanitizeText(compact),
+		...(typeof command === "string" && command !== "" ? { shellCommand: sanitizeText(command) } : {}),
 		...(session ? { session } : {}),
 		...(grants.length > 0 ? { grants } : {}),
 	};
@@ -966,7 +969,10 @@ export async function presentApproval(
 ): Promise<ExtensionApprovalAnswer> {
 	const dialogOptions = signal ? { signal } : undefined;
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), dialogOptions));
+	return approvalAnswerForChoice(
+		prompt,
+		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
+	);
 }
 
 /**

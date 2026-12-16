@@ -1,5 +1,6 @@
 auth "zai-coding-plan" {
 	name "Z.AI (GLM Coding Plan · Sign in)"
+	connected-name "Z.AI Coding Plan"
 	logo "zai"
 	login "oauth-code" {
 		client-id "client_P8X5CMWmlaRO9gyO-KSqtg" env="ZAI_OAUTH_CLIENT_ID"

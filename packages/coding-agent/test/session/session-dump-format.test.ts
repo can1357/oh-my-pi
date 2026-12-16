@@ -69,6 +69,34 @@ describe("formatSessionDumpText tool parameters", () => {
 });
 
 describe("formatSessionDumpText markdown-headings transcript", () => {
+	it("uses portable handoff and completed marker headings without exposing stale terminal text", () => {
+		const out = formatSessionDumpText({
+			messages: [
+				{
+					role: "custom",
+					customType: "handoff",
+					content: "Continue with the migration",
+					display: true,
+					timestamp: 1,
+				},
+				{
+					role: "custom",
+					customType: "idle-compaction-marker",
+					content: "\uF017 stale label",
+					display: true,
+					excludeFromContext: true,
+					details: { method: "shake", trigger: "model-switch", tokensBefore: 380, tokensFreed: 200 },
+					timestamp: 2,
+				},
+			],
+		});
+		expectText(
+			out,
+			["## 🤝 Handed off", "Continue with the migration", "## 🫨 Shaken · on model switch · 200 tokens freed"],
+			["stale label"],
+		);
+	});
+
 	it("renders the main /dump transcript with legacy markdown role headings, not native envelopes", () => {
 		const args = { [INTENT_FIELD]: "Reading the file", path: "src/foo.ts" };
 		const out = formatSessionDumpText({
