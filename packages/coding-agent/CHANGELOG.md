@@ -16,6 +16,8 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added opt-in `tools.guardRules` setting: best-effort checks that ask before top-level bash commands read credentials or send secrets over the network, and before `read`/`grep` of credential files ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
+- Added `discard_changes` and `kills_harness` guard rules under `tools.guardRules`: ask before a git command would discard uncommitted work or a `pkill`/`killall` would stop omp ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

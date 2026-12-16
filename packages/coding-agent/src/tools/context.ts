@@ -4,6 +4,7 @@ import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
+import type { ResolvedExecuteTimeApproval } from "./approval";
 
 export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
@@ -57,6 +58,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
+		/** Set by `resolveApproval` on the context a function-valued `approval` receives: the mode and
+		 *  `tools.approval` policies the call is resolved under. A caller may resolve under another mode
+		 *  than `settings` configures (the ACP permission gate asks under `always-ask` when `yolo` is
+		 *  only the schema default), so an approval that skips work whose answer the mode would ignore
+		 *  reads this rather than `settings`. */
+		approvalResolution?: ResolvedExecuteTimeApproval;
 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
 		approvalBroker?: ApprovalBroker;
 		toolSecrets?: ToolSecretBoundary;
