@@ -167,9 +167,15 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		[policyYaml({ maxUsedPct: 60 }), `${P0}.maxUsedPct must be an object mapping usage windows to percentages`],
 		[policyYaml({ maxUsedPct: [60] }), `${P0}.maxUsedPct must be an object mapping usage windows to percentages`],
 		[policyYaml({ maxUsedPct: { "": 60 } }), `${P0}.maxUsedPct keys must be non-empty usage window ids`],
-		[policyYaml({ maxUsedPct: { "7d": 0 } }), `${P0}.maxUsedPct.7d must be a number above 0 and at most 100`],
-		[policyYaml({ maxUsedPct: { "7d": 100.5 } }), `${P0}.maxUsedPct.7d must be a number above 0 and at most 100`],
-		[policyYaml({ maxUsedPct: { "7d": "60" } }), `${P0}.maxUsedPct.7d must be a number above 0 and at most 100`],
+		[policyYaml({ maxUsedPct: { "7d": 0 } }), `${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`],
+		[
+			policyYaml({ maxUsedPct: { "7d": 100.5 } }),
+			`${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`,
+		],
+		[
+			policyYaml({ maxUsedPct: { "7d": "60" } }),
+			`${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`,
+		],
 		[policyYaml({ provider: " openai-codex" }), `${P0}.provider must not contain surrounding whitespace`],
 		["retry:\n  usageReservePct: .inf\n", "retry.usageReservePct must be a finite number"],
 	])("rejects malformed account policy config %#: %s", async (yaml, error) => {
