@@ -454,7 +454,7 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 /** Qualify passages by their witnessed pairs, then charge one marker per contiguous omission. */
 function payingRuns(run: Run, view: View, minRun: number, keep: readonly boolean[]): boolean[] {
 	const { lines } = view;
-	const mask = witnessedRuns(lines, run.state.seen, minRun, keep);
+	const mask = witnessedRuns(lines, run.state.context, run.state.provisional, minRun, keep);
 	for (let i = 0; i < lines.length;) {
 		if (!mask[i]) {
 			i++;

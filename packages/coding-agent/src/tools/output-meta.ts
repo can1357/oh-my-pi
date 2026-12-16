@@ -11,7 +11,7 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
@@ -420,10 +420,7 @@ export function outputMeta(): OutputMetaBuilder {
 /**
  * Append output notice to tool result content if meta is present.
  */
-function appendOutputNotice(
-	content: (TextContent | ImageContent)[],
-	meta: OutputMeta | undefined,
-): (TextContent | ImageContent)[] {
+function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
@@ -597,8 +594,8 @@ async function spillLargeResultToArtifact(
 				maxLines: tailLines,
 			});
 
-	// Replace text blocks with single truncated block, keep images
-	const newContent: (TextContent | ImageContent)[] = [];
+	// Replace text blocks with single truncated block, keep non-text media blocks
+	const newContent: UserContentBlock[] = [];
 	for (const block of result.content) {
 		if (block.type !== "text") {
 			newContent.push(block);

@@ -2659,6 +2659,15 @@ mod tests {
 		assert!(msg.contains(ERR_UNTERMINATED_ADDRESS));
 	}
 
+	#[test]
+	fn malformed_address_ranges_report_unexpected_comma() {
+		for script in ["1,", "1,p"] {
+			let err = compile(vec![ScriptValue::StringVal(script.to_owned())], &mut ctx())
+				.unwrap_err();
+			assert!(err.to_string().contains("unexpected `,'"), "{script:?}: {err}");
+		}
+	}
+
 	// compile_sequence
 	fn empty_line() -> ScriptCharProvider {
 		ScriptCharProvider::new("")

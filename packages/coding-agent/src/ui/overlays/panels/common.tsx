@@ -115,7 +115,7 @@ export function EscCloseButton(props: { readonly act?: string; readonly nodeKey?
 export function IconButton(props: {
 	readonly name: string;
 	readonly act: string;
-	readonly title: string;
+	readonly title: Reactive<string>;
 	/** Accessible name: defaults to the title. */
 	readonly aria?: string;
 	/** A toggle that is on. */

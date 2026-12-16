@@ -47,6 +47,42 @@ describe("day-first dates and non-ASCII units", () => {
 });
 
 describe("measure columns", () => {
+	it("reads tight scores beside slash-named rows as scores like the rest of their column", () => {
+		const table = analyzeTable(
+			["Format", "Passed", "Total tokens"],
+			[
+				["Legacy `*** Find [all]` / `*** Replace`", "24/24", "145,672"],
+				["Raw `@find` / `@rep[n]`", "23/24", "168,376"],
+				["Diff `rep[n]`", "23/24", "198,113"],
+				["Hashline", "24/24", "236,418"],
+			],
+		);
+		const passed = table.columns[1]!;
+		expect(passed.mixed).toBe(false);
+		expect(passed.cells.map(cell => cell.kind === "number" && cell.dim)).toEqual([
+			"percent",
+			"percent",
+			"percent",
+			"percent",
+		]);
+	});
+
+	it("keeps a spaced pair under a slash-named row out of its column's scores", () => {
+		const table = analyzeTable(
+			["Metric", "Value"],
+			[
+				["Edit / read calls", "85 / 147"],
+				["Pass rate", "12/12"],
+				["Suites", "11/12"],
+			],
+		);
+		expect(table.columns[1]!.cells.map(cell => cell.kind === "number" && cell.dim)).toEqual([
+			"fraction",
+			"percent",
+			"percent",
+		]);
+	});
+
 	it("keeps grouped case IDs as labels and plots real counts with the same table", () => {
 		const table = analyzeTable(
 			["Case", "Seed", "sse.log line", "Block index", "Lines", "Files"],

@@ -391,8 +391,8 @@ const INIT_SHAPE_HINT =
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
-/** Default phase name for flat `init` and `append` to an empty list. */
-const DEFAULT_INIT_PHASE = "Tasks";
+/** Default phase name for flat `init` and `append` to an empty list; imported foreign plans land in it too. */
+export const DEFAULT_INIT_PHASE = "Tasks";
 
 function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	// Models routinely flatten the single-phase init into `{op:"init", items:[...]}`
@@ -433,10 +433,6 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 }
 
 function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
-	if (entry.phase === "") {
-		errors.push("Missing phase name for append operation");
-		return phases;
-	}
 	if (!entry.items || entry.items.length === 0) {
 		errors.push("Missing items for append operation");
 		return phases;
@@ -456,9 +452,11 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	}
 	if (hasDuplicate) return phases;
 
-	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
+	// A blank `phase` is how schema-filling models spell "omitted"; both pick the default phase.
+	const requested = entry.phase?.trim() ? entry.phase : undefined;
+	const active = requested === undefined ? nextActionableTask(phases) : undefined;
 	const name =
-		entry.phase ??
+		requested ??
 		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, name);
@@ -714,7 +712,8 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 	return { phases, errors };
 }
 
-function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
+/** The model-facing summary of a todo list (remaining items, then progress); imported foreign plans reuse it. */
+export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
 	const tasks = phases.flatMap(phase => phase.tasks);
 	if (tasks.length === 0) {
 		if (errors.length > 0) return `Errors: ${errors.join("; ")}`;
@@ -860,7 +859,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
 		return {
-			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};

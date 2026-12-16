@@ -1,4 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import { PUBLIC_TRANSCRIPT_KINDS, withoutThinkingDetail } from "../session/transcript-view";
 import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { HostEvalPreludeDefinition } from "../eval/preludes";
@@ -156,6 +158,7 @@ async function archiveView(
 	params: ArchiveParams,
 	cwd: string,
 	recapJournal: string | undefined,
+	visibility: { includeThinking: boolean },
 	signal?: AbortSignal,
 ): Promise<ArchiveView<unknown>> {
 	// A session id prefix as given, or a `.jsonl` transcript path resolved against the cwd.
@@ -165,7 +168,10 @@ async function archiveView(
 		const budget = params.budget ?? DEFAULT_TRANSCRIPT_BUDGET;
 		return archiveTranscript(ref(params.id), {
 			budget,
-			detail: params.detail ?? "auto",
+			detail: visibility.includeThinking
+				? (params.detail ?? "auto")
+				: withoutThinkingDetail(params.detail ?? "auto"),
+			kinds: visibility.includeThinking ? undefined : PUBLIC_TRANSCRIPT_KINDS,
 			turns: params.turns,
 			window: resolveWindow(params),
 			signal,
@@ -176,7 +182,9 @@ async function archiveView(
 	if (params.action === "session") return archiveSession(ref(params.id), count);
 	if (params.action === "messages")
 		return archiveMessages(ref(params.id), {
-			kinds: params.kinds,
+			kinds: visibility.includeThinking
+				? params.kinds
+				: (params.kinds?.filter(kind => kind !== "thinking") ?? PUBLIC_TRANSCRIPT_KINDS),
 			window: resolveWindow(params),
 			limit: count,
 			signal,
@@ -187,6 +195,7 @@ async function archiveView(
 		window: resolveWindow(params),
 		limit: count,
 		subagents: "subagents" in params && params.subagents === true,
+		includeThinking: visibility.includeThinking,
 	});
 	switch (params.action) {
 		case "sessions":
@@ -199,7 +208,10 @@ async function archiveView(
 			return archiveRecaps(scope(), recapJournal);
 		case "grep": {
 			const sources = params.sources ?? ["user", "assistant", "thinking", "args", "result"];
-			const options = { sources, tools: toolList(params.tool) };
+			const options = {
+				sources: visibility.includeThinking ? sources : sources.filter(source => source !== "thinking"),
+				tools: toolList(params.tool),
+			};
 			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope(), signal);
 		}
 	}
@@ -242,7 +254,14 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 			// A session rooted in an agent dir of its own journals its recaps in that dir's history.db; the
 			// other views list sessions under the process agent dir and read its journal.
 			const recapJournal = session.sessionManager?.getRecapJournalPath?.();
-			const view = await archiveView(parsed, session.cwd, recapJournal, context.signal);
+			const reader = session.getActiveModel?.();
+			const view = await archiveView(
+				parsed,
+				session.cwd,
+				recapJournal,
+				{ includeThinking: !!reader && readerIncludesThinking(reader) },
+				context.signal,
+			);
 			return { content: [{ type: "text", text: view.text }], details: view.records };
 		},
 		status: describeArchiveCall,

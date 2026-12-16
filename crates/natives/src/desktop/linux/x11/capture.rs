@@ -1,3 +1,5 @@
+mod scoped;
+
 use std::sync::Arc;
 
 use image::{Rgba, RgbaImage};
@@ -438,6 +440,14 @@ impl X11Capture {
 				Ok((composite, frame))
 			},
 			Target::Window(id) => {
+				if let Some(viewer) = crate::desktop::viewer::capturing_viewer_window() {
+					if &viewer.id != id {
+						return Err(DesktopError::invalid_target("viewer capture target changed"));
+					}
+					let (image, frame, _) =
+						self.isolated_window(&viewer, None, true, &crate::desktop::control::check)?;
+					return Ok((image, frame));
+				}
 				let client = id.parse::<Window>().map_err(|_| {
 					DesktopError::window_not_found(format!("invalid X11 window id {id}"))
 				})?;
@@ -974,7 +984,8 @@ impl X11Capture {
 			alpha: self
 				.pictformats
 				.as_deref()
-				.map_or(0, |formats| visual_alpha(formats, visual)),
+				.and_then(|formats| visual_alpha(formats, visual))
+				.unwrap_or(0),
 		};
 		let cookie = self
 			.conn
@@ -1015,7 +1026,7 @@ impl X11Capture {
 	}
 }
 
-fn visual_alpha(formats: &QueryPictFormatsReply, visual: u32) -> u32 {
+fn visual_alpha(formats: &QueryPictFormatsReply, visual: u32) -> Option<u32> {
 	let format = formats
 		.screens
 		.iter()
@@ -1028,7 +1039,7 @@ fn visual_alpha(formats: &QueryPictFormatsReply, visual: u32) -> u32 {
 				.iter()
 				.find(|format| format.id == entry.format)
 		});
-	format.map_or(0, |format| {
+	format.map(|format| {
 		u32::from(format.direct.alpha_mask)
 			.checked_shl(u32::from(format.direct.alpha_shift))
 			.unwrap_or(0)
@@ -1425,6 +1436,13 @@ impl Drop for NamedPixmap<'_> {
 struct ServerGrab<'a>(&'a RustConnection);
 
 impl<'a> ServerGrab<'a> {
+	fn checked(conn: &'a RustConnection) -> CoreResult<Self> {
+		let request = conn.grab_server().map_err(request_failed)?;
+		let grab = Self(conn);
+		request.check().map_err(request_failed)?;
+		Ok(grab)
+	}
+
 	fn new(conn: &'a RustConnection) -> CoreResult<Self> {
 		conn.grab_server().map_err(request_failed)?.ignore_error();
 		Ok(Self(conn))
@@ -1619,6 +1637,71 @@ mod tests {
 			.expect("popup border");
 		list_windows(conn, &[red, blue]);
 		(red, blue, frame)
+	}
+
+	#[test]
+	#[ignore = "requires Xvfb with Composite and XRes"]
+	fn isolated_client_never_reads_popup_frame_or_root_and_rejects_foreign_owner() {
+		let (_server, display) = start_server();
+		let (client, _) = x11rb::connect(Some(&display)).unwrap();
+		let capture = X11Capture::connect(Some(&display), DisplaySelector::Active).unwrap();
+		let (red, blue, _) = covered_pair(&client);
+		let windows = capture.windows().unwrap();
+		let target = |id: Window| DesktopWindow {
+			pid: Some(std::process::id()),
+			..windows
+				.iter()
+				.find(|window| window.id == id.to_string())
+				.unwrap()
+				.clone()
+		};
+		let window = target(red);
+		assert!(
+			capture
+				.isolated_window(&window, None, false, &|| Ok(()))
+				.is_err()
+		);
+		redirect_top_levels(&client);
+		client
+			.clear_area(false, red, 0, 0, 0, 0)
+			.unwrap()
+			.check()
+			.unwrap();
+		assert!(
+			capture
+				.isolated_window(&target(blue), None, false, &|| Ok(()))
+				.is_err(),
+			"ancestor frame is not the client pixmap"
+		);
+		let (pixels, frame, _) = capture
+			.isolated_window(&window, None, false, &|| Ok(()))
+			.unwrap();
+		assert_eq!(pixel(&pixels, POPUP), [255, 0, 0, 255]);
+		assert_eq!(pixel(&pixels, STRIP), [255, 0, 0, 255]);
+		let forged = DesktopWindow { pid: Some(1), ..window.clone() };
+		assert!(
+			capture
+				.isolated_window(&forged, Some(&frame), false, &|| Ok(()))
+				.is_err()
+		);
+		// Same local PID, but a different server-attested X client.
+		let (other, _) = x11rb::connect(Some(&display)).unwrap();
+		let embedded =
+			self::window(&other, red, (0, 0, 30, 30), &CreateWindowAux::new().background_pixel(BLUE));
+		other.sync().unwrap();
+		assert!(
+			capture
+				.isolated_window(&window, Some(&frame), false, &|| Ok(()))
+				.is_err()
+		);
+		other.destroy_window(embedded).unwrap().check().unwrap();
+		self::window(&client, red, (0, 0, 30, 30), &CreateWindowAux::new().override_redirect(1));
+		client.sync().unwrap();
+		assert!(
+			capture
+				.isolated_window(&window, Some(&frame), false, &|| Ok(()))
+				.is_err()
+		);
 	}
 
 	fn pixel(image: &RgbaImage, (x, y): (u32, u32)) -> [u8; 4] {
@@ -2193,18 +2276,18 @@ mod tests {
 			red:   0x00ff_0000,
 			green: 0x0000_ff00,
 			blue:  0x0000_00ff,
-			alpha: visual_alpha(&formats, 7),
+			alpha: visual_alpha(&formats, 7).unwrap(),
 		};
 		assert_eq!(masks.alpha, 0xf000_0000);
 		let image = zpixmap_to_rgba(&0xfaff_0000u32.to_le_bytes(), 1, 1, 32, 32, 32, true, masks)
 			.expect("padding does not affect alpha");
 		assert_eq!(pixel(&image, (0, 0)), [255, 0, 0, 255]);
 		formats.formats[0].direct.alpha_mask = 0;
-		masks.alpha = visual_alpha(&formats, 7);
+		masks.alpha = visual_alpha(&formats, 7).unwrap();
 		let image = zpixmap_to_rgba(&RED.to_le_bytes(), 1, 1, 32, 32, 32, true, masks)
 			.expect("opaque depth-32 format");
 		assert_eq!(pixel(&image, (0, 0)), [255, 0, 0, 255]);
-		assert_eq!(visual_alpha(&formats, 99), 0);
+		assert_eq!(visual_alpha(&formats, 99), None);
 	}
 
 	#[test]

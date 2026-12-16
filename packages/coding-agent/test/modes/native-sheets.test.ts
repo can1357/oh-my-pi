@@ -106,7 +106,6 @@ describe("sheets Tern draws", () => {
 			"",
 			theme.style("strong", "Messages"),
 			`${theme.fg("dim", "User:")} 2`,
-			`${theme.fg("dim", "Append-Only:")} on`,
 			"",
 			theme.style("strong", "MCP Servers"),
 			theme.fg("dim", "None connected"),
@@ -115,15 +114,12 @@ describe("sheets Tern draws", () => {
 
 		const screen = expectLayout(ui, "sessionInfo", "md", "center", "Session info");
 		expect(screen.k).toBe("col");
-		// The id leads the identity fields; a provider fact printed with the counts joins the provider.
+		// The id leads the identity fields.
 		const [identity] = ui.children(screen);
 		expect(ui.children(identity!).map(field => field.id.split("/").at(-1))).toEqual(["id", "file"]);
 		expect(ui.node("kv").p).toMatchObject({
 			role: "omp.info.kv",
-			items: [
-				{ k: "Name", v: [{ s: "mono", t: "parity" }] },
-				{ k: "Append-only", v: [{ s: "mono", t: "on" }] },
-			],
+			items: [{ k: "Name", v: [{ s: "mono", t: "parity" }] }],
 		});
 		// A line that is no `Key: value` pair is a note of its group.
 		const servers = ui.children(screen).at(-2)!;
@@ -170,16 +166,21 @@ describe("sheets Tern draws", () => {
 		expect(ui.node("item", "ultrafast").p.icon).toBe("rocket");
 	});
 
-	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+	it("mounts the jobs sheet as Background jobs and closes it on Escape", async () => {
 		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+		expect(sheetOf(ui).props).toEqual({
+			role: "omp.overlay.jobs",
+			size: "lg",
+			anchor: "center",
+			modal: true,
+			aria: "Background jobs",
+		});
 
-		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
-		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
+		ui.type(ESCAPE);
 		closed();
 	});
 
