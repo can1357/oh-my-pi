@@ -195,6 +195,7 @@ import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
 import {
 	type JsonSelector,
+	isJsonQueryText,
 	parseJsonSelector,
 	readJson,
 	resolveJsonReadPath,
@@ -2575,8 +2576,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						const kind = normalizedScheme === "ssh" ? "SSH file" : "file";
 						throw new ToolError(`JSON selectors require a regular ${kind}, not a directory.`);
 					}
-					// A binary Git blob (an image or PDF) keeps its media route below; jq reads only text.
-					if (normalizedScheme === "ssh" || typeof resource.content === "string") {
+					// A Git blob that is not JSON text (an image, PDF, or source file) keeps its usual route below.
+					if (
+						normalizedScheme === "ssh" ||
+						(typeof resource.content === "string" && isJsonQueryText(urlQuery.jsonPath, resource.content))
+					) {
 						const content =
 							typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
 						return readJson(

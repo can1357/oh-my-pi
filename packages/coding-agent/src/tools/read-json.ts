@@ -413,6 +413,13 @@ async function isJsonQueryFile(filePath: string): Promise<boolean> {
 	});
 }
 
+/** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */
+export function isJsonQueryText(name: string, content: string): boolean {
+	return (
+		JSON_FILE_PATTERN.test(name) || opensLikeJson(Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8"))
+	);
+}
+
 /** Admit a file already located by a URL, without interpreting its literal path as a selector. */
 export async function resolveLocatedJsonReadPath(
 	absolutePath: string,

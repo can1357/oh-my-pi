@@ -8,6 +8,8 @@ import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -316,6 +318,21 @@ describe("GitProtocolHandler", () => {
 			await expect(read.execute("show-directory-query", { path: "git://show/main:nested?q=keys" })).rejects.toThrow(
 				/not a directory/,
 			);
+		});
+
+		it("reads a committed non-JSON text file whole when the URL carries a selector key", async () => {
+			const result = await read.execute("show-text-query", { path: "git://show/main:README.md?raw=true" });
+			expect(result.content).toEqual([{ type: "text", text: "# Demo\nhello world" }]);
+		});
+
+		it("lists a git show directory to the shell filesystem", async () => {
+			await Bun.write(path.join(repoDir, "nested/sub/inner.txt"), "inner\n");
+			git(repoDir, "add", "nested/sub/inner.txt");
+			git(repoDir, "commit", "-m", "Add nested directory");
+			const filesystem = new InternalUrlFilesystem({ context: { cwd: repoDir }, tier: "read" });
+			const listing = await filesystem.handle({ op: ShellFsOp.ReadDir, path: "git://show/main:nested" });
+			expect(listing.entries).toContainEqual({ name: "data.json", fileType: ShellFsFileType.File });
+			expect(listing.entries).toContainEqual({ name: "sub", fileType: ShellFsFileType.Dir });
 		});
 
 		it("does not treat a query with unrelated keys as a JSON selector", async () => {
