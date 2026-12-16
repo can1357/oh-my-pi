@@ -7,6 +7,12 @@
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added `openrouter-transcriptions` (Kilo Gateway) and `openai-chat-transcribe` (audio-capable chat models) transcription runners ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 - HTTP 400/413 request dumps replace recorded `input_audio` data with a length marker ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+- Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
+- Updating the managed `agy` binary deletes downloaded releases older than the previous one
+
+### Fixed
+
+- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
 
 ## [19.7.0] - 2026-12-15
 
