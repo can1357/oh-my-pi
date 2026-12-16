@@ -24,24 +24,19 @@ export interface PromptCacheStatusInputs {
 }
 
 /**
- * Status of `entry` at `nowMs`; undefined when its model declares no lifetime
- * for the tier and the provider does not keep entries forever. A lapsed
- * lifetime is the reason whenever it holds: it is certain, and a change in the
- * next request only matters while the entry would otherwise still be live. A
- * refresh in flight that the provider sent before the entry lapsed holds expiry
- * off: it moves the touch once it hits. One sent after it cannot revive it.
+ * Status of `entry` at `nowMs`. The entry lapses its lifetime after the last
+ * touch, or later while a keepalive renewal holds it. A lapsed lifetime is the
+ * reason whenever it holds: it is certain, and a change in the next request
+ * only matters while the entry would otherwise still be live. A refresh in
+ * flight that the provider sent before the entry lapsed holds expiry off: it
+ * moves the touch once it hits. One sent after it cannot revive it.
  */
-export function promptCacheStatus(
-	entry: ObservedPromptCacheEntry,
-	inputs: PromptCacheStatusInputs,
-): PromptCacheStatus | undefined {
+export function promptCacheStatus(entry: ObservedPromptCacheEntry, inputs: PromptCacheStatusInputs): PromptCacheStatus {
 	const persistent = isPromptCachePersistent(entry.model);
-	const ttlMs = persistent ? undefined : entry.ttlMs;
-	if (!persistent && ttlMs === undefined) return undefined;
 	const warming = persistent ? undefined : inputs.warming;
+	const expiresAt = persistent ? undefined : Math.max(entry.touchedAt + entry.ttlMs, entry.keptAliveUntil ?? 0);
 	let reason: PromptCacheColdReason | undefined;
-	if (ttlMs !== undefined) {
-		const expiresAt = entry.touchedAt + ttlMs;
+	if (expiresAt !== undefined) {
 		const heldOff = warming?.state === "refreshing" && warming.sentAt !== undefined && warming.sentAt < expiresAt;
 		if (inputs.nowMs >= expiresAt && !heldOff) reason = { kind: "expired", at: expiresAt };
 	}
@@ -52,7 +47,7 @@ export function promptCacheStatus(
 		inferred: entry.inferred,
 		tier: entry.tier,
 		touchedAt: entry.touchedAt,
-		ttlMs,
+		...(persistent ? {} : { ttlMs: entry.ttlMs, expiresAt }),
 		cachedTokens: entry.promptTokens,
 		nextTokens: inputs.nextTokens,
 		warming: warming && {

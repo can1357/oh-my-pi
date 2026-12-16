@@ -1,0 +1,29 @@
+import { expect, test } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
+import { spec } from "./helpers/ucatalog2";
+
+test("prompt-cache refresh method per endpoint", () => {
+	const anthropic = buildModel(
+		spec("anthropic-messages", "anthropic", "claude-sonnet-5", {
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+		}),
+	);
+	const bedrock = buildModel(
+		spec("bedrock-converse-stream", "amazon-bedrock", "eu.anthropic.claude-opus-5-5", {
+			baseUrl: "https://bedrock-runtime.eu-west-1.amazonaws.com",
+			reasoning: true,
+		}),
+	);
+	const openrouter = buildModel(
+		spec("openai-completions", "openrouter", "anthropic/claude-sonnet-5", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: true,
+		}),
+	);
+	expect(promptCacheRefresh(anthropic)).toBe("prewarm");
+	expect(promptCacheRefresh({ ...anthropic, baseUrl: "https://claude-proxy.example" })).toBeUndefined();
+	expect(promptCacheRefresh(bedrock)).toBe("replay");
+	expect(promptCacheRefresh(openrouter)).toBeUndefined();
+});

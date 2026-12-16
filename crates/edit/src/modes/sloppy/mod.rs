@@ -231,17 +231,23 @@ impl ModeEngine for SloppyEngine {
 				Applied::Changed { text, rejected } => {
 					let mut file = stage_update(&read, text)?;
 					file.after_preview = notes;
-					file
-						.after_preview
-						.extend(rejected.map(|error| format!("{PARTIAL_NOTICE}\n{error}")));
+					if let Some(error) = rejected {
+						let message = error.to_string();
+						file
+							.after_preview
+							.push(format!("{PARTIAL_NOTICE}\n{message}"));
+						file.rejection = Some(message);
+					}
 					file
 				},
 				Applied::Unchanged(error) => {
 					let mut file = staged_file(&read, FileOp::Noop);
 					file.after.clone_from(&read.text);
+					let message = error.to_string();
 					file
 						.after_preview
-						.push(format!("{PARTIAL_NOTICE}\n{error}"));
+						.push(format!("{PARTIAL_NOTICE}\n{message}"));
+					file.rejection = Some(message);
 					unchanged.push(if multi_file {
 						remessage(error, |message| format!("[{}]: {message}", read.resolved.display))
 					} else {

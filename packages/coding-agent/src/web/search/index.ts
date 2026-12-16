@@ -40,7 +40,7 @@ import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./que
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
-	SEARCH_PROVIDER_LABELS,
+	getSearchProviderLabel,
 	SearchProviderError,
 	type SearchFailureDetail,
 	type SearchResponse,
@@ -83,11 +83,6 @@ export interface SearchQueryParams extends SearchToolParams {
  */
 function searchFamilyOf(model: Model<Api>): string | undefined {
 	return modelKind(model) === "search" ? model.id : model.webSearch;
-}
-
-function searchFamilyLabel(family: string): string {
-	const labels: Readonly<Record<string, string>> = SEARCH_PROVIDER_LABELS;
-	return Object.hasOwn(labels, family) ? labels[family]! : family;
 }
 
 /** Distinct search families of the `web` chain `auto` walks, in chain order. */
@@ -360,7 +355,7 @@ async function executeSearch(
 			candidates = candidates.filter(candidate => searchFamilyOf(candidate.model) === family);
 			if (candidates.length === 0) {
 				return searchError(
-					`${searchFamilyLabel(family)} is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain.`,
+					`${getSearchProviderLabel(family)} is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain.`,
 				);
 			}
 		}
@@ -587,10 +582,10 @@ async function executeSearch(
 				? `No web search model matches selector "${selector}".`
 				: keylessSkipped
 					? family !== undefined
-						? `${searchFamilyLabel(family)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
+						? `${getSearchProviderLabel(family)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
 						: "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
 					: family !== undefined
-						? `${searchFamilyLabel(family)} web search is unavailable. Configure its credentials or omit the provider argument to use the configured chain.`
+						? `${getSearchProviderLabel(family)} web search is unavailable. Configure its credentials or omit the provider argument to use the configured chain.`
 						: "No web search model configured.";
 		return searchError(message);
 	}

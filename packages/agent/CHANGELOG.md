@@ -4,12 +4,63 @@
 
 ### Added
 
-- `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
 - `AgentTool.matcherSections(args)` returns each touched file's section of a multi-file payload, so pre-execution TTSR gates judge each file on its own ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- Removed `AppendOnlyContextManager` and `InheritedToolDescriptions`. Use `Agent.commitWireTools()` to pin the tool definitions sent to model providers.
+
+### Added
+
+- Added `WireTools` to manage the tool definitions sent with model requests. Use the `Agent` methods `commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()`, and `adoptWireTools()` to pin, carry forward, preview, restore, and inherit tool definitions, respectively. Compare committed request settings with `wireToolsHash`, `systemPromptHash`, `wireModelKey`, and `sameToolSchemas`.
+- Added `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` to observe model requests as they are handed to the provider, after the before-model-call gate. The loop callback also receives the provider context used to build the request.
 
 ### Fixed
 
-- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+- Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
+- Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+
+### Fixed
+
+- Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- `onTurnEnd` hooks now receive a `continuesTurn` flag that indicates whether the next request resumes the current turn or starts a new one ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
+- Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
+
+### Fixed
+
+- Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
+- Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 
 ## [19.4.10] - 2026-12-09
 

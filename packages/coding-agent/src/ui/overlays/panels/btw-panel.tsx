@@ -3,10 +3,12 @@
  * The `/btw` side-answer sheet: the question as head (spinner while streaming or branching), the answer, and a
  * footer of status and key hints. Capability checks (`canFollowUp`, …) are asked when the state changes.
  */
-import { type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { type Accessor, type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { BtwAnswerBody } from "./btw-answer";
+import { BtwImages } from "./btw-question";
 import { Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
@@ -55,6 +57,8 @@ export class BtwPanelState {
 
 export interface BtwPanelProps {
 	readonly question: string;
+	readonly images?: readonly ImageContent[];
+	readonly showImages?: Accessor<boolean>;
 	readonly state: BtwPanelState;
 	canFollowUp(): boolean;
 	/** Absent: branching is always offered. */
@@ -168,6 +172,7 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				{() => (state.status() === "streaming" || state.status() === "branching") && <spinner />}
 				<text lines={1} truncate="end" spans={head} />
 			</row>
+			<BtwImages images={props.images} showImages={props.showImages} />
 			{body}
 			{() => {
 				const { status, hints, note } = footerOf(props);

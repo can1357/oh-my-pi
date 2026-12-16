@@ -3,10 +3,9 @@ import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	ProviderPayload,
-	TextContent,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -424,12 +423,42 @@ export function transformNativeReplayText<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
+/**
+ * What one {@link redactToolResult} pass learned about a result's `details`
+ * object under the obfuscator's `projection`.
+ */
+export interface ToolDetailsRedaction {
+	readonly details: unknown;
+	readonly projection: object;
+	/** Regex values collected from the details, in collection order. */
+	readonly values: readonly string[];
+	/** Whether redaction could change some detail key or string. */
+	readonly dirty: boolean;
+	/** `contentKey` of a shared-values set under which redacting the details is the identity. */
+	readonly fixedUnder: string;
+}
+
 /** Mask execution output before it crosses into hooks, events, or history. */
 export function obfuscateToolResult(
 	obfuscator: SecretObfuscator,
 	result: AgentToolResult<unknown>,
+	known?: ToolDetailsRedaction,
 ): AgentToolResult<unknown> {
-	if (!obfuscator.obfuscates()) return result;
+	return redactToolResult(obfuscator, result, known).result;
+}
+
+/**
+ * {@link obfuscateToolResult}, also reporting what it learned about the
+ * details when it returns them as-is. Given such a report for the same
+ * details object under the current projection, the details are not walked
+ * again: pass one only when nothing can have mutated them since.
+ */
+export function redactToolResult(
+	obfuscator: SecretObfuscator,
+	result: AgentToolResult<unknown>,
+	known?: ToolDetailsRedaction,
+): { result: AgentToolResult<unknown>; details?: ToolDetailsRedaction } {
+	if (!obfuscator.obfuscates()) return { result };
 	return obfuscator.batch(() => {
 		const sharedRegexSecretValues = new SecretValueSet();
 		const projectionKey = obfuscator.projectionKey;
@@ -441,11 +470,39 @@ export function obfuscateToolResult(
 		const content = result.content;
 		const metadata = result.providerMetadata;
 		for (const block of content) mapToolResultBlock(block, collect);
-		mapToolResultDetails(result.details, collect);
+		const reused =
+			known !== undefined && known.details === result.details && known.projection === projectionKey
+				? known
+				: undefined;
+		let detailsValues: readonly string[];
+		let detailsDirty = false;
+		if (reused) {
+			detailsValues = reused.values;
+			detailsDirty = reused.dirty;
+		} else {
+			const collected = new SecretValueSet();
+			mapToolResultDetails(result.details, text => {
+				if (obfuscator.collectTextForObfuscation(text, collected)) detailsDirty = true;
+				return text;
+			});
+			detailsValues = [...collected];
+		}
+		for (const value of detailsValues) sharedRegexSecretValues.add(value);
+		needsRedaction ||= detailsDirty;
 		if (metadata) mapToolResultMetadata(metadata, collect);
+		const learned = (): ToolDetailsRedaction | undefined =>
+			projectionKey === obfuscator.projectionKey
+				? {
+						details: result.details,
+						projection: projectionKey,
+						values: detailsValues,
+						dirty: detailsDirty,
+						fixedUnder: sharedRegexSecretValues.contentKey,
+					}
+				: undefined;
 		// All strings (including detail keys) were clean under one registry, so
 		// a second tree walk with the empty shared set cannot change any field.
-		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return result;
+		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return { result, details: learned() };
 		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 		let mappedContent: typeof content | undefined;
 		for (let index = 0; index < content.length; index++) {
@@ -455,27 +512,48 @@ export function obfuscateToolResult(
 			mappedContent ??= content.slice();
 			mappedContent[index] = mapped;
 		}
-		const details = mapToolResultDetails(result.details, redact);
+		// Redaction is a function of the text, the shared values and the
+		// registry: details known fixed under these values stay as they are,
+		// unless something minted since they were learned.
+		const keepDetails =
+			projectionKey === obfuscator.projectionKey &&
+			((!detailsDirty && sharedRegexSecretValues.size === 0) ||
+				reused?.fixedUnder === sharedRegexSecretValues.contentKey);
+		const details = keepDetails ? result.details : mapToolResultDetails(result.details, redact);
 		const providerMetadata = metadata && mapToolResultMetadata(metadata, redact);
-		if (!mappedContent && details === result.details && providerMetadata === metadata) return result;
-		return { ...result, content: mappedContent ?? content, details, providerMetadata };
+		const detailsReport = details === result.details ? learned() : undefined;
+		if (!mappedContent && details === result.details && providerMetadata === metadata)
+			return { result, details: detailsReport };
+		return {
+			result: { ...result, content: mappedContent ?? content, details, providerMetadata },
+			details: detailsReport,
+		};
 	});
 }
 
-function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
-	const { providerFile } = block;
-	const url = typeof block.url === "string" ? transform(block.url) : block.url;
-	let mappedFile = providerFile;
-	if (providerFile) {
-		const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
-		const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
-		if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+	if (block.type === "image") {
+		const { providerFile } = block;
+		const url = typeof block.url === "string" ? transform(block.url) : block.url;
+		let mappedFile = providerFile;
+		if (providerFile) {
+			const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
+			const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
+			if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+		}
+		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
-	return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
+	if (block.type === "video" && block.preview) {
+		const preview = mapToolResultBlock(block.preview, transform);
+		return preview === block.preview
+			? block
+			: { ...block, preview: preview.type === "image" ? preview : block.preview };
+	}
+	return block;
 }
 
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
@@ -515,6 +593,7 @@ function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
+	if (metadata.type !== "computer") return metadata;
 	const { screenshot, acknowledgedSafetyChecks } = metadata;
 	let mappedScreenshot = screenshot;
 	if (screenshot.file_id !== undefined) {
@@ -547,13 +626,13 @@ function mapToolResultMetadata(
  * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
-export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
+export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
 	obfuscator: SecretObfuscator,
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): C | (TextContent | ImageContent)[] {
+): C | UserContentBlock[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): UserContentBlock => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
 		if (text === block.text) return block;

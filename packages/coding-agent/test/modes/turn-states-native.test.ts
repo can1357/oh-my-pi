@@ -199,7 +199,29 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
 	});
 
-	it("shows a cancellable leading compaction chip on cold resume and model switch, and dismisses it on Backspace at offset 0", async () => {
+	it("reports manual snapcompaction once, in the token divider", async () => {
+		const { mode, session } = harness;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Earlier work", timestamp: 1 });
+		manager.appendMessage(message);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "Continue", timestamp: 11 });
+		vi.spyOn(session, "compact").mockImplementation(async () => {
+			const summary = "Earlier work summarized";
+			const tokensBefore = 692_000;
+			manager.appendCompaction(summary, undefined, firstKeptEntryId, tokensBefore, {
+				method: "snapcompact",
+				tokensAfter: 98_000,
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return { summary, firstKeptEntryId, tokensBefore, details: { method: "snapcompact" } };
+		});
+		await using ui = await nativeShell(mode.shell);
+		expect(await mode.handleCompactCommand()).toBe("ok");
+		const rows = ui.surface().main.filter(node => JSON.stringify(ui.tree(node.id)).includes("Snapcompacted"));
+		expect(rows.map(node => node.p.role)).toEqual(["omp.compaction"]);
+	});
+
+	it("marks a cancellable compaction on the context meter on cold resume and model switch, cancelled by Backspace at offset 0 or a click", async () => {
 		const { mode, session } = harness;
 		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
 		session.sessionManager.appendMessage(message);
@@ -214,30 +236,29 @@ describe("turn states", () => {
 		mode.syncComposerState();
 		await using ui = await nativeShell(mode.shell);
 
-		const line = () => ui.get(parentOf(ui.node("editor")));
-		// Old resumed session (timestamp: 10) already shows the chip before any model switch.
+		const meter = () => ui.node("meter", "context");
+		const cancelling = expect.objectContaining({ act: "compaction.cancel" });
+		// Old resumed session (timestamp: 10) is already marked before any model switch; the draft's line holds no chip.
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
 			reason: "idle-timeout",
 			targetTokens: 80_000,
 		});
-		const initialChip = ui.get(line().c[0]!);
-		expect(initialChip.p).toMatchObject({
-			role: "omp.composer.mode",
+		expect(meter().p.marks).toContainEqual({
+			at: expect.any(Number),
+			icon: "context.shrink",
 			tone: "accent",
-			title: "Shake compaction to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
-			actions: { click: "compaction.cancel" },
+			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			act: "compaction.cancel",
 		});
-		expect(ui.get(initialChip.c[0]!).k).toBe("icon");
-		expect(ui.get(initialChip.c[0]!).p).toMatchObject({ name: "vibrate" });
-		expect(ui.get(initialChip.c[1]!).p.spans).toEqual([{ s: "accent strong", t: "<80k" }]);
+		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
 
-		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the chip.
+		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the mark.
 		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
 		expect(session.getPendingColdCompaction()).toBeUndefined();
-		expect(line().c).toHaveLength(1);
+		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
 
-		// Switching models afterwards re-arms the chip as a model-switch compaction.
+		// Switching models afterwards re-arms it as a model-switch compaction; a click on the mark cancels that.
 		const other = getBundledModel("openai", "gpt-4o-mini")!;
 		await session.setModel(other);
 		await Promise.resolve();
@@ -246,6 +267,14 @@ describe("turn states", () => {
 			reason: "model-switch",
 			targetTokens: 80_000,
 		});
-		expect(line().c).toHaveLength(2);
+		expect(meter().p.marks).toContainEqual(
+			expect.objectContaining({
+				title: "Shake to <80k tokens on send (model switch) · ⌫ at start or click to cancel",
+				act: "compaction.cancel",
+			}),
+		);
+		ui.send({ ev: "action", sf: ui.sf, id: meter().id, act: "compaction.cancel" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
 	});
 });

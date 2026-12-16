@@ -155,7 +155,11 @@ function extractRevision(cls: CompiledClass, bare: string): string | undefined {
 		if (tail === undefined) continue;
 		const digit = tail.search(/[0-9]/);
 		if (digit === -1) return undefined;
-		const revision = parseRevisionPrefix(tail.slice(digit));
+		let value = tail.slice(digit);
+		// `gpt-52-codex` and `claude-opus-45` drop the dot: two lone digits are major and minor.
+		// A real two-digit major (`gpt-10`) would misread as 1.0: revisit the prefix before one ships.
+		if (rule.collapsed && /^[0-9]{2}(?![0-9a-z.])/.test(value)) value = `${value[0]}.${value.slice(1)}`;
+		const revision = parseRevisionPrefix(value);
 		return revision ? formatRevision(revision) : undefined;
 	}
 	return undefined;
@@ -501,6 +505,25 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 		const split = wireModel.length - suffix.length;
 		if (split <= 0) continue;
 		if (wireModel.slice(split).toLowerCase() === suffix) return wireModel.slice(0, split);
+	}
+	return undefined;
+}
+
+/**
+ * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves, so the
+ * frontier chart plots that route as the model. The route is separately
+ * priced, so a reference found by stripping it lends no cost. Reference-only
+ * markers outside that set (`-search`) name a distinct model and stay on their
+ * own point.
+ */
+export function frontierMarkerPlain(wireModel: string): string | undefined {
+	const lower = wireModel.toLowerCase();
+	for (const marker of rules.taxonomy.discovery.frontierTrailingMarkers) {
+		const split = wireModel.length - marker.length - 1;
+		if (split <= 0 || !lower.endsWith(marker)) continue;
+		const separator = wireModel[split];
+		if (separator === "-" || separator === ":") return wireModel.slice(0, split);
 	}
 	return undefined;
 }
