@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added `ImageGenerationRequest.reasoning`, a thinking effort for image models with a reasoning ladder: Gemini image models send it as `generationConfig.thinkingConfig.thinkingLevel`, and an effort outside the model's ladder is omitted ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed

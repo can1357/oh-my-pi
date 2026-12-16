@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+
 ### Fixed
 
 - Fixed Google Gemini 3.1 Flash Image and Flash Lite Image offering no thinking levels; they now expose `minimal` (the default) and `high`, the ladder Google documents for them ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
