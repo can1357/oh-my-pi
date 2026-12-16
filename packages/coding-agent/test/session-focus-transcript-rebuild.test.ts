@@ -26,6 +26,7 @@ import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
+import { testModel } from "./helpers/t-model-3";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -284,6 +285,7 @@ function createFixture(
 	ctx.renderSessionContextIncrementally = helpers.renderSessionContextIncrementally.bind(helpers);
 	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	ctx.parkView = helpers.parkView.bind(helpers);
+	ctx.showActiveModelNotice = helpers.showActiveModelNotice.bind(helpers);
 	const eventController = new EventController(ctx);
 	ctx.eventController = eventController;
 	const focus = new SessionFocusController(ctx, registry, () => lifecycle);
@@ -364,6 +366,31 @@ afterAll(() => {
 });
 
 describe("focus blackout and task progress across a focus rebuild", () => {
+	it("keeps plan notices in their own transcript and only repeats them after a model switch", async () => {
+		const { ctx, focus, main, worker } = createFixture(makeSession([], true), makeSession([], true));
+		const plan = testModel({ provider: "google-ai-ultra", id: "MAIN_PLAN" });
+		Object.assign(main.session, { model: plan });
+		Object.assign(worker.session, { model: testModel({ provider: "google-ai-ultra", id: "WORKER_PLAN" }) });
+		await ctx.renderInitialMessages();
+		await main.emit({ type: "agent_start" });
+
+		await focus.focusAgent("Worker");
+		await worker.emit({ type: "agent_start" });
+		expect(count(ctx, "WORKER_PLAN")).toBe(1);
+		await focus.unfocus();
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		await main.emit({ type: "agent_start" });
+		expect(rendered(ctx)).not.toContain("WORKER_PLAN");
+		expect(count(ctx, "MAIN_PLAN")).toBe(1);
+
+		Object.assign(main.session, { model: testModel({ id: "OTHER" }) });
+		await main.emit({ type: "model_changed" });
+		Object.assign(main.session, { model: plan });
+		await main.emit({ type: "model_changed" });
+		expect(count(ctx, "MAIN_PLAN")).toBe(2);
+	});
+
 	it("keeps main's mounted history on append but drops it if a parked prompt was replaced", async () => {
 		const messages = [user("MAIN_PROMPT", 1)];
 		const { ctx, focus } = createFixture(

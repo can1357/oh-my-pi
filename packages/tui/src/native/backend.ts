@@ -587,6 +587,9 @@ export class NativeBackend {
 			case "features":
 			case "visible":
 			case "checkout":
+			case "audio-endpoints":
+			case "live-levels":
+			case "live-ended":
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;

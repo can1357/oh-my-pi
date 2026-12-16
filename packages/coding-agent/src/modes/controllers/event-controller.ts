@@ -3368,15 +3368,16 @@ export class EventController {
 	/**
 	 * The run status a settled turn leaves: `done` with a result to read,
 	 * `error` with the failure, or `idle` when there is nothing new — the user
-	 * interrupted, or a pending auto-retry will start the turn over (a cancelled
-	 * retry leaves the user at the prompt). Reads the turn's own `agent_end`
-	 * messages for the reason `sendErrorNotification` does.
+	 * interrupted, a pending auto-retry will start the turn over (a cancelled
+	 * retry leaves the user at the prompt), or a voice call delegated the turn
+	 * (the call speaks its answer; no "ready" marker mid-conversation). Reads
+	 * the turn's own `agent_end` messages for the reason `sendErrorNotification` does.
 	 */
 	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
 		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
-		if (!last || last.stopReason === "aborted") return { state: "idle" };
+		if (!last || last.stopReason === "aborted" || this.ctx.session.activeVoiceCall) return { state: "idle" };
 		return { state: "done" };
 	}
 
@@ -3422,7 +3423,8 @@ export class EventController {
 		if (options?.interrupted) return;
 		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
-		this.sendCompletionNotification(event);
+		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.
+		if (!this.ctx.session.activeVoiceCall) this.sendCompletionNotification(event);
 	}
 
 	/**

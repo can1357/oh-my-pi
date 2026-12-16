@@ -88,7 +88,7 @@ import {
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { formatProviderName } from "../view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
@@ -1493,7 +1493,7 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(options?: NewSessionOptions, label?: string): Promise<void> {
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1513,7 +1513,7 @@ export class CommandController {
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
-		this.ctx.present(() => successLineView(label));
+		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
 		// The old session's rows leave terminal scrollback too.
 		this.ctx.shell.host?.replayHistory();
@@ -2859,7 +2859,7 @@ export function renderUsageReports(
 
 	for (const { provider, providerReports } of providerEntries) {
 		lines.push("");
-		const providerName = formatProviderName(provider);
+		const providerName = providerDisplayName(provider);
 		const activeAccount = resolveActiveAccount?.(provider);
 
 		const limitGroups = new Map<
