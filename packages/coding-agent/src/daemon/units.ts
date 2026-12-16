@@ -529,10 +529,13 @@ export class UnitTable {
 		return caps;
 	}
 
-	/** Whether a module still owns live state it cannot transfer to the next daemon image. */
-	blocksUpgrade(): boolean {
-		for (const module of this.#modules.values()) if (module.blocksUpgrade?.()) return true;
-		return false;
+	/** Why a module cannot transfer its live state to the next daemon image, if any. */
+	upgradeBlocker(): string | undefined {
+		for (const module of this.#modules.values()) {
+			const reason = module.upgradeBlocker?.();
+			if (reason) return `${module.kind}: ${reason}`;
+		}
+		return undefined;
 	}
 
 	/** Initialize every module; a module whose init throws is logged and left serving without it. */

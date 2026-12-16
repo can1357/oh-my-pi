@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
 import {
@@ -20,9 +21,10 @@ import {
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
-import { SESSION_LEASES_KIND } from "../../src/session/move-control";
+import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
+import { SessionManager } from "../../src/session/session-manager";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
-import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 let harness: IsolatedDaemon;
 
@@ -178,6 +180,102 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 });
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	it.each(["crash", "upgrade"] as const)(
+		"keeps an idle journal exclusively owned through a daemon %s",
+		async mode => {
+			const first = await daemonClient();
+			const { pid, startedAt } = first.welcome.daemon;
+			harness.track(pid);
+			const manager = SessionManager.create(harness.dir, path.join(harness.dir, "journals"));
+			const sessionId = manager.getSessionId();
+			const sessionFile = manager.getSessionFile()!;
+			const profile = getSessionsDir();
+			const probe = (peer: DaemonClient) =>
+				peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [sessionId] });
+			const resumesElsewhere = async () => {
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						"-e",
+						`
+					import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+					const [file, dir] = process.argv.slice(-2);
+					const renamed = await SessionManager.renameSessionTitle(file, "other writer");
+					const session = await SessionManager.open(file, dir);
+					session.appendMessage({ role: "user", content: "entry from the other writer", timestamp: Date.now() });
+					await session.close();
+					process.stdout.write(JSON.stringify({ renamed, file: session.getSessionFile() }));
+					`,
+						sessionFile,
+						path.dirname(sessionFile),
+					],
+					{ env: process.env, stdout: "pipe", stderr: "pipe" },
+				);
+				const [code, output, error] = await Promise.all([
+					child.exited,
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+				]);
+				expect(code, error).toBe(0);
+				const fork: { renamed: string | null; file: string } = JSON.parse(output);
+				expect(fork.renamed).toBeNull();
+				expect(fork.file).not.toBe(sessionFile);
+				expect(await Bun.file(fork.file).text()).toContain("entry from the other writer");
+			};
+			let successor: DaemonClient | undefined;
+			try {
+				await manager.ensureOnDisk();
+				manager.appendMessage({ role: "user", content: "original before replacement", timestamp: 1 });
+				await manager.flush();
+				expect(await probe(first)).toEqual([true]);
+				if (mode === "crash") {
+					process.kill(pid, "SIGKILL");
+					await waitFor(() => !daemonLockHeld(), "the killed daemon to release its lock");
+					await closeDaemonClient();
+					await resumesElsewhere(); // The original cannot have reconnected yet.
+					successor = await daemonClient();
+					harness.track(successor.welcome.daemon.pid);
+					expect(successor.welcome.daemon.pid).not.toBe(pid);
+				} else {
+					successor = await upgradeToNewer();
+					expect(successor.welcome.daemon.pid).toBe(pid);
+					expect(successor.welcome.daemon.startedAt).toBeGreaterThan(startedAt);
+				}
+				expect(await probe(successor)).toEqual([true]);
+				await resumesElsewhere();
+				manager.appendMessage({ role: "user", content: "original after replacement", timestamp: 2 });
+				await manager.flush();
+				const journal = await Bun.file(sessionFile).text();
+				expect(journal).toContain("original after replacement");
+				expect(journal).not.toContain("entry from the other writer");
+				const move = await successor.call<{ token: string; owners: SessionOwnerInfo[] }>(
+					SESSION_LEASES_KIND,
+					"beginMove",
+					{ profile },
+				);
+				try {
+					expect(move.owners).toContainEqual({
+						id: sessionId,
+						file: sessionFile,
+						cwd: harness.dir,
+						directories: [],
+					});
+				} finally {
+					await successor.call(SESSION_LEASES_KIND, "endMove", { token: move.token });
+				}
+			} finally {
+				try {
+					await manager.close();
+				} finally {
+					if (mode === "upgrade") successor?.close();
+				}
+			}
+			const peer = await daemonClient();
+			expect(await probe(peer)).toEqual([false]);
+		},
+		30_000,
+	);
+
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;

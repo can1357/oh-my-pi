@@ -3,7 +3,7 @@ import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { DaemonRejectedError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
-import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
+import type { DurableGrant, LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
@@ -15,8 +15,7 @@ let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
 
-// A dead control channel invalidates *all* claims from this connection. The
-// host tests the shared flag before each managed append, even mid-event-loop.
+// The host must not write through a bridge whose move listener or RPC connection is gone.
 function disconnect(error: unknown): void {
 	if (lost) return;
 	lost = true;
@@ -29,7 +28,7 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
-async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+async function call(request: LeaseRequest): Promise<boolean | boolean[] | DurableGrant | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
@@ -44,7 +43,7 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			return null;
 		}
 	}
-	if (request.method === "claim" && !listener) {
+	if ((request.method === "claim" || request.method === "resume") && !listener) {
 		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
 		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
 		listener = await daemon.attach(unit.id, channel);
@@ -63,6 +62,17 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
+	if (
+		request.method === "claim" &&
+		request.params.lifetime &&
+		result &&
+		typeof result === "object" &&
+		"durable" in result &&
+		result.durable === true
+	) {
+		return { durable: true };
+	}
+	if (request.method === "resume" && result === true) return true;
 	if (
 		request.method === "probe" &&
 		Array.isArray(result) &&

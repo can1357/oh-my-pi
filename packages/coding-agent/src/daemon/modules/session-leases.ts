@@ -1,5 +1,8 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import { leaseLockPath, SessionLeaseStore } from "../../session/lease-store";
 import {
 	type MoveControl,
 	type ProjectPathMove,
@@ -15,9 +18,10 @@ const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart:
 const ACK_TIMEOUT_MS = 30_000;
 
 interface Lease {
-	owner: string;
+	owner?: string;
 	profile: string;
 	refs: number;
+	lifetime?: string;
 	session?: SessionOwnerInfo;
 }
 
@@ -92,7 +96,7 @@ async function allReplies(work: Iterable<Promise<void>>): Promise<void> {
 	}
 }
 
-/** Claims and fences belong to RPC connections, not to the room lease, tunnel, pid, or advertised session id. */
+/** Coordinates journal claims and project moves; managed claims outlive their RPC connections. */
 export class SessionLeasesModule implements DaemonModule {
 	readonly kind = SESSION_LEASES_KIND;
 	readonly version = SESSION_LEASES_CAPABILITY.version;
@@ -104,12 +108,62 @@ export class SessionLeasesModule implements DaemonModule {
 	readonly #moves = new Map<string, Move>();
 	readonly #listeners = new Map<string, Listener>();
 	readonly #invitations = new Map<string, Listener>();
+	#store?: SessionLeaseStore;
+	#storeError?: unknown;
+	#stateDir?: string;
 
 	constructor(private readonly ackTimeoutMs = ACK_TIMEOUT_MS) {}
 
-	/** An upgrade must not invalidate live journals' claims or thaw an in-progress project move. */
-	blocksUpgrade(): boolean {
-		return this.#claims.size !== 0 || this.#moves.size !== 0;
+	/** Restore lifetime-backed claims before accepting RPCs, even after an unplanned exit. */
+	init(context: ModuleContext): void {
+		try {
+			this.#stateDir = context.stateDir;
+			this.#store = new SessionLeaseStore(this.#stateDir);
+			for (const { key, profile, token, session } of this.#store.load()) {
+				this.#claims.set(key, { profile, lifetime: token, session, refs: 1 });
+				this.#claimFor(key);
+			}
+			this.#storeError = undefined;
+		} catch (error) {
+			this.#storeError = error;
+			throw error;
+		}
+	}
+
+	async dispose(): Promise<void> {
+		this.#store?.close();
+		this.#store = undefined;
+	}
+
+	/** Moves and connection-only claims cannot be handed off to a replacement. */
+	upgradeBlocker(): string | undefined {
+		if (this.#moves.size) return "a project move is active";
+		for (const lease of this.#claims.values()) {
+			if (!lease.lifetime) return "connection-only session leases are held";
+		}
+		return undefined;
+	}
+
+	#claimFor(key: string): Lease | undefined {
+		const lease = this.#claims.get(key);
+		if (lease?.lifetime && !lease.owner) {
+			const lock = leaseLockPath(this.#stateDir!, lease.lifetime);
+			if (!FileLock.isHeld(lock)) {
+				fs.rmSync(lock, { force: true });
+				this.#deleteClaim(key, lease);
+				return undefined;
+			}
+		}
+		return lease;
+	}
+
+	#saveClaim(key: string, lease: Lease, session = lease.session): void {
+		if (lease.lifetime) this.#store!.save(key, lease.profile, lease.lifetime, session);
+	}
+
+	#deleteClaim(key: string, lease: Lease): void {
+		if (lease.lifetime) this.#store!.delete(key);
+		this.#claims.delete(key);
 	}
 
 	policy(): UnitPolicy {
@@ -167,6 +221,7 @@ export class SessionLeasesModule implements DaemonModule {
 
 	async call(_ctx: ModuleContext, method: string, raw: unknown, client: ModuleClient): Promise<unknown> {
 		if (!isRecord(raw)) throw new Error(`Invalid ${this.kind}.${method} parameters`);
+		if (this.#storeError !== undefined) throw this.#storeError;
 		const owner = client.connectionId;
 		if (method === "listen") {
 			let listener = this.#listeners.get(owner);
@@ -192,6 +247,7 @@ export class SessionLeasesModule implements DaemonModule {
 			method === "beginMove" ||
 			method === "claim" ||
 			method === "release" ||
+			method === "resume" ||
 			method === "probe" ||
 			method === "updateOwner"
 		) {
@@ -202,7 +258,9 @@ export class SessionLeasesModule implements DaemonModule {
 				if (!Array.isArray(raw.ids) || !raw.ids.every(id => typeof id === "string")) {
 					throw new Error("Invalid session ids");
 				}
-				return raw.ids.map(id => this.#claims.has(`session:${id}`) || this.#reservations.has(`session:${id}`));
+				return raw.ids.map(
+					id => this.#claimFor(`session:${id}`) !== undefined || this.#reservations.has(`session:${id}`),
+				);
 			}
 			if (method === "beginMove") {
 				if (fence) throw this.#fenceError(fence);
@@ -216,10 +274,13 @@ export class SessionLeasesModule implements DaemonModule {
 					busy: false,
 					orphan: false,
 				};
+				const owners: SessionOwnerInfo[] = [];
+				for (const key of this.#claims.keys()) {
+					const session = this.#claimFor(key)?.session;
+					if (session) owners.push(session);
+				}
 				this.#moves.set(move.token, move);
 				this.#fences.set(profile, move);
-				const owners: SessionOwnerInfo[] = [];
-				for (const { session } of this.#claims.values()) if (session) owners.push(session);
 				return { token: move.token, owners };
 			}
 			if (typeof key !== "string") throw new Error("Invalid session lease key");
@@ -227,10 +288,21 @@ export class SessionLeasesModule implements DaemonModule {
 			if (!sessionKey && !(key.startsWith("publish:") && path.isAbsolute(key.slice(8)))) {
 				throw new Error("Invalid session lease key");
 			}
-			const lease = this.#claims.get(key);
+			const lease = this.#claimFor(key);
+			if (method === "resume") {
+				if (!lease?.lifetime || lease.lifetime !== raw.lifetime || lease.profile !== profile) {
+					throw new Error("Cannot resume session lease: its durable grant is missing");
+				}
+				if (!this.#listeners.get(owner)?.tunnel) throw new Error("Cannot resume without a move listener");
+				if (lease.owner !== owner && this.#moves.size)
+					throw new Error("Cannot resume leases during a project move");
+				lease.owner = owner;
+				return true;
+			}
 			const reentrant = lease?.owner === owner && lease.profile === profile;
 			if (method === "release") {
-				if (reentrant && --lease.refs === 0) this.#claims.delete(key);
+				if (reentrant && lease.refs === 1) this.#deleteClaim(key, lease);
+				else if (reentrant) lease.refs--;
 				return;
 			}
 			if (raw.session !== undefined && !sessionInfo(raw.session, key)) {
@@ -239,6 +311,7 @@ export class SessionLeasesModule implements DaemonModule {
 			if (method === "updateOwner") {
 				if (!raw.session || !reentrant) throw new Error("No such session owner on this connection and profile");
 				if (this.#fences.size) throw new Error("Cannot update session owner information during a project move");
+				this.#saveClaim(key, lease, raw.session);
 				lease.session = raw.session;
 				return;
 			}
@@ -254,10 +327,25 @@ export class SessionLeasesModule implements DaemonModule {
 				if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
 					throw new Error("Cannot update session owner information during a project move");
 				}
+				if (raw.session) this.#saveClaim(key, lease, raw.session);
 				lease.refs++;
 				if (raw.session) lease.session = raw.session;
 			} else {
-				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session });
+				const lifetime = raw.lifetime;
+				if (lifetime !== undefined) {
+					if (
+						typeof lifetime !== "string" ||
+						!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(lifetime) ||
+						!this.#stateDir ||
+						!FileLock.isHeld(leaseLockPath(this.#stateDir, lifetime))
+					) {
+						throw new Error("Invalid session lease lifetime lock");
+					}
+				}
+				const grant: Lease = { owner, profile, refs: 1, session: raw.session, lifetime };
+				this.#saveClaim(key, grant);
+				this.#claims.set(key, grant);
+				if (lifetime) return { durable: true };
 			}
 			return true;
 		}
@@ -356,7 +444,7 @@ export class SessionLeasesModule implements DaemonModule {
 			const sends = new Map<string, Set<string>>();
 			for (const id of ids) {
 				const key = `session:${id}`;
-				const lease = this.#claims.get(key);
+				const lease = this.#claimFor(key);
 				if (lease && lease.profile !== move.profile) {
 					throw new Error(`Cannot freeze session ${id}: it is owned by profile ${lease.profile}`);
 				}
@@ -368,7 +456,7 @@ export class SessionLeasesModule implements DaemonModule {
 				}
 				// Unclaimed ids are fenced even against other profiles; the coordinator can hold its own temporary keys.
 				if (!lease || (lease.owner === move.coordinator && !lease.session)) continue;
-				if (!lease.session || !this.#listeners.get(lease.owner)?.tunnel) {
+				if (!lease.session || !lease.owner || !this.#listeners.get(lease.owner)?.tunnel) {
 					throw new Error(`Cannot freeze session ${id}: writer has no move listener`);
 				}
 				if (move.participants.get(lease.owner)?.ids.has(id)) continue;
@@ -411,15 +499,18 @@ export class SessionLeasesModule implements DaemonModule {
 				}
 				p.adopted = true;
 				for (const id of p.ids) {
-					const lease = this.#claims.get(`session:${id}`);
+					const key = `session:${id}`;
+					const lease = this.#claims.get(key);
 					if (lease?.owner !== owner || !lease.session) continue;
 					const s = lease.session;
-					lease.session = {
+					const session = {
 						id: s.id,
 						file: remapMovePath(s.file, paths),
 						cwd: s.cwd && remapMovePath(s.cwd, paths),
 						directories: s.directories?.map(d => remapMovePath(d, paths)),
 					};
+					this.#saveClaim(key, lease, session);
+					lease.session = session;
 				}
 			}),
 		);
@@ -492,7 +583,11 @@ export class SessionLeasesModule implements DaemonModule {
 			listener.tunnel = undefined;
 			tunnel?.close();
 		}
-		for (const [key, lease] of this.#claims) if (lease.owner === owner) this.#claims.delete(key);
+		for (const [key, lease] of this.#claims) {
+			if (lease.owner !== owner) continue;
+			if (lease.lifetime) lease.owner = undefined;
+			else this.#claims.delete(key);
+		}
 		for (const move of this.#moves.values()) {
 			const participant = move.participants.get(owner);
 			if (participant) {
