@@ -1612,7 +1612,12 @@ export class SessionManager {
 	#projectLocation = new ProjectLocation();
 	readonly #snapshotResources = new WeakMap<
 		SessionManagerStateSnapshot,
-		{ owned: ArtifactManager | null; adopted: ArtifactManagerApi | null; location: ProjectLocation }
+		{
+			owned: ArtifactManager | null;
+			adopted: ArtifactManagerApi | null;
+			location: ProjectLocation;
+			ready: Promise<void> | undefined;
+		}
 	>();
 
 	#suppressBreadcrumb = false;
@@ -3584,6 +3589,8 @@ export class SessionManager {
 			owned: this.#artifactManager,
 			adopted: this.#adoptedArtifactManager,
 			location: this.#projectLocation,
+			ready:
+				this.#pendingArtifactCopy?.sessionFile === this.#sessionFile ? this.#pendingArtifactCopy?.done : undefined,
 		});
 		return snapshot;
 	}
@@ -3599,6 +3606,7 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
+		if (options?.persist !== false) clone.#adoptedArtifactManager = this.#adoptedArtifactManager;
 		if (persist && this.#pendingArtifactCopy && this.#pendingArtifactCopy.sessionFile === this.#sessionFile) {
 			const { sessionFile, done } = this.#pendingArtifactCopy;
 			const inherited = { sessionFile, done, hops: new Map<string, ArtifactCopyHop>(), inherited: true };
@@ -3651,13 +3659,12 @@ export class SessionManager {
 		const artifacts = this.#snapshotResources.get(snapshot);
 		this.#artifactManager = artifacts?.owned ?? null;
 		const sessionDir = artifactsDirectoryFor(snapshot.sessionFile);
-		if (this.#artifactManager && this.#artifactManager.sessionDir !== sessionDir) {
+		const ready = artifacts?.ready;
+		if ((this.#artifactManager || ready) && this.#artifactManager?.sessionDir !== sessionDir) {
 			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => snapshot.sessionId });
-			this.#artifactManager.adoptContinuation(
-				root,
-				sessionDir,
-				this.#pendingArtifactCopy?.done ?? Promise.resolve(),
-			);
+			if (this.#artifactManager)
+				this.#artifactManager.adoptContinuation(root, sessionDir, ready ?? Promise.resolve());
+			else this.#artifactManager = new ArtifactManager(root, sessionDir, ready);
 		}
 		this.#adoptedArtifactManager = artifacts?.adopted ?? null;
 

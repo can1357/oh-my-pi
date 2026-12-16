@@ -302,6 +302,41 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
+	it("detached child output stays in the adopted spill namespace", async () => {
+		using dir = TempDir.createSync("omp-detached-child-");
+		const parent = SessionManager.create(dir.path(), dir.path());
+		const child = SessionManager.create(dir.path(), dir.path());
+		child.adoptArtifactManager(parent.getArtifactManager());
+		const id = await parent.saveArtifact("parent");
+		const detached = child.cloneCurrentSession();
+		try {
+			await child.newSession();
+			const saved = await detached.saveArtifact("late output");
+			if (!saved || !id) throw new Error("Missing spill");
+			expect(saved).not.toBe(id);
+			expect(await Bun.file((await parent.getArtifactPath(saved))!).text()).toBe("late output");
+			expect(await Bun.file((await parent.getArtifactPath(id))!).text()).toBe("parent");
+		} finally {
+			await Promise.all([parent.close(), child.close(), detached.close()]);
+		}
+	});
+
+	it("a discarded child cannot write late output into its former parent's root", async () => {
+		using dir = TempDir.createSync("omp-dropped-child-");
+		const parent = SessionManager.create(dir.path(), dir.path());
+		const child = SessionManager.create(dir.path(), dir.path());
+		child.adoptArtifactManager(parent.getArtifactManager());
+		const detached = child.cloneCurrentSession({ persist: false });
+		try {
+			const id = await detached.saveArtifact("private output");
+			if (!id) throw new Error("Missing local spill");
+			expect(await parent.getArtifactPath(id)).toBeNull();
+			expect(await Bun.file((await detached.getArtifactPath(id))!).text()).toBe("private output");
+		} finally {
+			await Promise.all([parent.close(), child.close(), detached.close()]);
+		}
+	});
+
 	it("a clone waits for the outgoing artifact copy before allocating", async () => {
 		using dir = TempDir.createSync("omp-clone-copy-");
 		await Bun.write(dir.join("source", "local", "0.log"), "previous zero");
@@ -321,6 +356,23 @@ describe("continuation artifacts", () => {
 				release();
 				await clone.close();
 			}
+		});
+	});
+
+	it("restores the first copy barrier before allocating spills after a second fork", async () => {
+		using dir = TempDir.createSync("omp-restore-copy-");
+		await Bun.write(dir.join("source", "local", "0.log"), "original zero");
+		await withBlockedContinuation(dir, async (manager, root, release) => {
+			const entry = manager.appendMessage({ role: "user", content: "fork me", timestamp: 1 });
+			const snapshot = manager.captureState();
+			manager.createBranchedSession(entry, { copyArtifacts: true });
+			manager.restoreState(snapshot);
+			const saving = manager.saveArtifact("new output");
+			await expectPending(saving);
+			release();
+			const id = await saving;
+			expect(await Bun.file(path.join(root, "local", "0.log")).text()).toBe("original zero");
+			expect(await Bun.file(path.join(root, "local", id + ".log")).text()).toBe("new output");
 		});
 	});
 
@@ -385,6 +437,33 @@ describe("continuation artifacts", () => {
 			}
 		},
 	);
+
+	it("rollback releases the restored spill root from an unrelated destination copy", async () => {
+		using dir = TempDir.createSync("omp-rollback-pending-");
+		const { manager } = await openContested(dir);
+		const shared = manager.getArtifactManager();
+		const snapshot = manager.captureState();
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const copy = fs.promises.cp.bind(fs.promises);
+		const held = spyOn(fs.promises, "cp").mockImplementation(async (from, to, options) => {
+			blocked.resolve();
+			await release.promise;
+			await copy(from, to, options);
+		});
+		try {
+			await manager.rewriteEntries();
+			await blocked.promise;
+			manager.restoreState(snapshot);
+			const restored = await withTimeout(shared.getPath("1"), 2000, new Error("restored root still waiting"));
+			if (!restored) throw new Error("Missing source spill");
+			expect(await Bun.file(restored).text()).toBe("original output");
+		} finally {
+			release.resolve();
+			held.mockRestore();
+			await manager.close();
+		}
+	});
 
 	it("rebinds live children when rollback undoes a continuation", async () => {
 		using dir = TempDir.createSync("omp-rollback-continuation-");
