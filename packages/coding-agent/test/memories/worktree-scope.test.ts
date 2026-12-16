@@ -24,7 +24,7 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
-import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
+import { isSqliteBusyError, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { initBareRepository, initRepository, linkWorktree } from "../helpers/worktree-layout";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
@@ -125,7 +125,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 
 	beforeEach(() => {
 		temp = TempDir.createSync("omp-memory-worktree-scope-");
-		root = fs.realpathSync.native(temp.path());
+		root = standardizeProjectPath(fs.realpathSync.native(temp.path()));
 		main = path.join(root, "projects", "app");
 		worktree = path.join(root, "worktrees", "feature-x");
 		initRepository(path.join(main, ".git"));
@@ -201,21 +201,29 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.mkdirSync(path.join(mainDocs, "Guide"), { recursive: true });
 		const folders = ["", "guide", "only-here"];
 		const expected = ["Docs", path.join("Docs", "Guide"), path.join("Docs", "only-here")];
+		const existsSync = fs.existsSync;
+		const aliases = new Set([path.join(main, "docs"), path.join(mainDocs, "guide")]);
 
 		// On a case-sensitive volume the differently-cased destination does not exist, so every component keeps its spelling.
-		for (const platform of ["linux", "darwin"] as const) {
-			for (let index = 0; index < folders.length; index++) {
-				expect(normalizeScopeCwd(path.join(worktreeDocs, folders[index]), platform)).toBe(
-					keyOf(path.join(main, "docs", folders[index])),
-				);
+		// Stand in for those lookups explicitly: a darwin platform argument does not make the host filesystem case-sensitive.
+		const caseSensitive = spyOn(fs, "existsSync").mockImplementation(
+			input => !aliases.has(String(input)) && existsSync(input),
+		);
+		try {
+			for (const platform of ["linux", "darwin"] as const) {
+				for (let index = 0; index < folders.length; index++) {
+					expect(normalizeScopeCwd(path.join(worktreeDocs, folders[index]), platform)).toBe(
+						keyOf(path.join(main, "docs", folders[index])),
+					);
+				}
 			}
+		} finally {
+			caseSensitive.mockRestore();
 		}
 
 		// A case-insensitive macOS volume opens the lowercase spelling too. Stand in for that lookup only; the real directory
 		// entries supply the primary checkout's casing, and no symlink is resolved.
-		const existsSync = fs.existsSync;
-		const aliases = new Set([path.join(main, "docs"), path.join(mainDocs, "guide")]);
-		const exists = spyOn(fs, "existsSync").mockImplementation(
+		const caseInsensitive = spyOn(fs, "existsSync").mockImplementation(
 			input => aliases.has(String(input)) || existsSync(input),
 		);
 		try {
@@ -225,7 +233,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				expect(scope).toBe(keyOf(path.join(main, expected[index])));
 			}
 		} finally {
-			exists.mockRestore();
+			caseInsensitive.mockRestore();
 		}
 	});
 

@@ -18,14 +18,18 @@ export function initBareRepository(gitDir: string): void {
 
 /**
  * What `git worktree add` leaves behind: the worktree's `.git` pointer, and its entry under the common dir, which
- * records the worktree's `.git` file in `gitdir`. The test container has no git, so the layout is written by hand.
+ * records the worktree's `.git` file in `gitdir`. `relativePointer` keeps the checkout's pointer relative for the
+ * discovery and native-worktree tests that cover that spelling. The test container has no git, so the layout is written
+ * by hand.
  */
-export function linkWorktree(commonDir: string, worktree: string): void {
+export function linkWorktree(commonDir: string, worktree: string, options?: { relativePointer?: boolean }): void {
 	const adminDir = path.join(commonDir, "worktrees", path.basename(worktree));
+	const pointer = options?.relativePointer ? path.relative(worktree, adminDir) : adminDir;
 	fs.mkdirSync(adminDir, { recursive: true });
 	fs.mkdirSync(worktree, { recursive: true });
+	fs.writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
 	fs.writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feature\n");
-	fs.writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+	fs.writeFileSync(path.join(adminDir, "commondir"), `${path.relative(adminDir, commonDir)}\n`);
 	fs.writeFileSync(path.join(adminDir, "gitdir"), `${path.join(worktree, ".git")}\n`);
-	fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${adminDir}\n`);
+	fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${pointer}\n`);
 }

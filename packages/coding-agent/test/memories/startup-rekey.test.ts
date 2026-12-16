@@ -8,7 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getMemoryRoot, startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
 import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import { initRepository, linkWorktree } from "../helpers/worktree-layout";
 
@@ -38,7 +38,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		process.env.XDG_DATA_HOME = "/nonexistent-xdg-data";
 		process.env.XDG_STATE_HOME = "/nonexistent-xdg-state";
 		temp = TempDir.createSync("omp-memory-startup-rekey-");
-		const root = fs.realpathSync.native(temp.path());
+		const root = standardizeProjectPath(fs.realpathSync.native(temp.path()));
 		agentDir = path.join(root, "agent");
 		main = path.join(root, "projects", "app");
 		worktree = path.join(root, "worktrees", "feature-x");
