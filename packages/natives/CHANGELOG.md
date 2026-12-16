@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `envRemove` in `Shell` or `PtySession.startArgv()` to drop inherited variables before applying explicit `sessionEnv` or `env` values ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -12,14 +16,6 @@
 
 ### Added
 
-- Use `envRemove` in `Shell` or `PtySession.startArgv()` to drop inherited variables before applying explicit `sessionEnv` or `env` values ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
-- `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
-- A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
-- Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.
-- Desktop sessions show a separate animated agent cursor for pointer actions that never moves the user's pointer and is left out of captures (macOS, Windows, X11 with a compositor); `DesktopSessionOptions.agentCursor` turns it off and `DesktopFeatureCapabilities.agentCursor` reports availability.
-- On macOS, AX tree lines show where links, web areas and file rows lead (`url="…"`, inline `data:` URLs omitted), and `axSnapshotDelta` rows carry `url`, so a page navigation appears as a changed web area.
-- Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
-- System-output recordings on macOS and Windows keep real time: stretches where nothing played are recorded as silence, and a recording with no sound returns a silent WAV.
 - List microphones and speakers with `listAudioDevices()`. Select a microphone with `AudioCapture.open(rate, onAudio, { deviceId })` or a speaker with the `LiveWebRtcPeer` option `outputDeviceId`.
 - Inspect per-call audio quality with `LiveWebRtcPeer.stats()`, including packet loss, concealed frames, Opus mode and bandwidth, bitrate, jitter, packet arrival gaps, playback buffer depth, and underruns. Set `PI_LIVE_AUDIO_DUMP=<dir>` to save decoded and played audio and raw and processed microphone audio as WAV files.
 - `DesktopSession` can bind captures to a verified window owner, sample raw frames, track accessibility tree changes, and manage bounded gestures. Use `canvasBasis` to anchor annotations to a window without reading its pixels.
