@@ -1,0 +1,32 @@
+provider "qianfan-token-plan-personal" {
+	default-model "qianfan-code-latest"
+	env "QIANFAN_TOKEN_PLAN_PERSONAL_API_KEY"
+
+	// The plan documents chat completions, not a model-list endpoint. Bundle the
+	// console-selected alias and stable, explicitly selectable chat models.
+	seed api="openai-completions" base-url="https://qianfan.baidubce.com/v2/tokenplan/personal" bundle="always" precedence="seed" {
+		model "qianfan-code-latest" name="Qianfan Code (console-selected)" {
+			// The console can switch backends; use a conservative text budget and
+			// leave model-specific thinking controls to the pinned ids below.
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=128000 max-tokens=16384
+		}
+		model "glm-5.3" name="GLM-5.3" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=131072
+		}
+		model "glm-5.3-flash" name="GLM-5.3-Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=131072
+		}
+	}
+
+	supports-store #false
+	supports-developer-role #false
+}

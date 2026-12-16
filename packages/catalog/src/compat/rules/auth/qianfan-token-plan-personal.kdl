@@ -1,0 +1,9 @@
+auth "qianfan-token-plan-personal" {
+	name "Qianfan Token Plan (Personal)"
+	login "api-key" {
+		auth-url "https://console.bce.baidu.com/qianfan/resource/token-plan"
+		instructions "Copy your personal Token Plan API key from My Subscriptions"
+		prompt "Paste your Qianfan personal Token Plan API key"
+		validate "chat-completions" label="Qianfan Token Plan (Personal)" base-url="https://qianfan.baidubce.com/v2/tokenplan/personal" model="qianfan-code-latest"
+	}
+}

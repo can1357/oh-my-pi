@@ -279,6 +279,9 @@ export function resolveOpenAIRequestSetup(
 ): OpenAIRequestSetup {
 	let apiKey = options.apiKey;
 	if (!apiKey) {
+		if (model.provider === "qianfan-token-plan-personal") {
+			throw new AIError.MissingApiKeyError(model.provider);
+		}
 		if (!$env.OPENAI_API_KEY) {
 			throw new AIError.MissingApiKeyError(
 				undefined,
