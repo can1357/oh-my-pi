@@ -29,6 +29,7 @@ import {
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
+import { configureAgyConversationSweep } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
@@ -1416,6 +1417,14 @@ export const cfgProvidersMuseCodeStoreResponses = register({
 // Process-wide too, so side requests that call `completeSimple`/`streamSimple`
 // directly (titles, commit messages, memories) follow the setting.
 effect(cfgProvidersMuseCodeStoreResponses, enabled => configureProviderStoreResponses({ "muse-code": enabled }));
+
+/** Config-file only: daily deletion of agy conversations untouched for 14 days. */
+export const cfgProvidersAntigravityCliConversationSweep = register({
+	id: "providers.antigravity-cli.conversationSweep",
+	type: "boolean",
+	default: true,
+});
+effect(cfgProvidersAntigravityCliConversationSweep, enabled => configureAgyConversationSweep(enabled));
 
 export const cfgProvidersOpenaiCodexDaybreak = register({
 	id: "providers.openai-codex.daybreak",
