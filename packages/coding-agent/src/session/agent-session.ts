@@ -4008,10 +4008,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
-		// An agent handed in already holding queued messages shows them from the start (`get_state` lists them),
-		// so `queue_update` announces changes against that queue, not against an empty one.
-		this.#lastEmittedQueueSnapshot = this.getQueuedMessages();
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
+		// An agent handed in already holding queued messages shows them from the start (`get_state` lists them),
+		// so `queue_update` announces changes against that queue, not against an empty one. Seeded after the
+		// subscription above: reading it before would count as a read while detached.
+		this.#lastEmittedQueueSnapshot = this.getQueuedMessages();
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
 		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
@@ -8521,8 +8522,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		// The queue can change while the listener is off (a queued prompt taken back during a foreground
-		// compaction): announce what it missed, as if it had just changed.
-		this.#handleAgentQueueChange();
+		// compaction): announce what it missed, as if it had just changed. A read taken meanwhile (a collab host
+		// welcoming a guest mid-compaction) may hold an intermediate queue, so it is announced even when the queue
+		// nets out unchanged and there is otherwise nothing to announce.
+		const reannounce = this.#queueReadWhileDetached;
+		this.#queueReadWhileDetached = false;
+		this.#handleAgentQueueChange(reannounce);
 		this.#scheduleRunCheck();
 	}
 
@@ -14223,6 +14228,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.queuedMessageCount > 0 || this.agent.peekLiveSteeredMessages().some(isDisplayableQueuedMessage);
 	}
 
+	/** Set by a queue read taken while the session is detached from its agent: such a reader can hold an intermediate
+	 *  snapshot the session never announced, so the reconnect announces the settled queue even when it nets out
+	 *  unchanged. Without it a collab host that welcomed a guest mid-compaction would keep that sample. */
+	#queueReadWhileDetached = false;
+
 	/** The user input listed as queued, in display order; `liveSteered` counts the steering the agent already took. */
 	#queuedUserMessages(): { steering: AgentMessage[]; followUp: AgentMessage[]; liveSteered: number } {
 		const sent = [...this.agent.peekLiveSteeredMessages(), ...this.agent.peekDeliveringMessages("steering")].filter(
@@ -14240,6 +14250,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  response (the model switches to it then), and messages on their way into the next request
 	 *  (recorded once it opens). `liveSteered` counts the steering among them. */
 	getQueuedMessages(): QueueSnapshot {
+		if (this.#unsubscribeQueueChange === undefined) this.#queueReadWhileDetached = true;
 		const { steering, followUp, liveSteered } = this.#queuedUserMessages();
 		return {
 			steering: steering.map(queueChipText),
@@ -14251,6 +14262,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** {@link getQueuedMessages} without the rich text behind each chip, for a caller that only shows or ships the texts. */
 	getQueuedMessageTexts(): Omit<QueueSnapshot, "richText"> {
+		if (this.#unsubscribeQueueChange === undefined) this.#queueReadWhileDetached = true;
 		const { steering, followUp, liveSteered } = this.#queuedUserMessages();
 		return { steering: steering.map(queueChipText), followUp: followUp.map(queueChipText), liveSteered };
 	}
@@ -14263,16 +14275,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  agent-authored aside, or a claim/restore round-trip) never re-emits. */
 	#lastEmittedQueueSnapshot: QueueSnapshot;
 
-	#handleAgentQueueChange(): void {
+	#handleAgentQueueChange(force = false): void {
 		this.#wakeQueueDrainWaiters();
-		this.#emitQueueUpdateIfChanged();
+		this.#emitQueueUpdateIfChanged(force);
 	}
 
-	#emitQueueUpdateIfChanged(): void {
+	#emitQueueUpdateIfChanged(force = false): void {
 		this.#pruneSteeringArrivals();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
+			!force &&
 			last.steering.length === snapshot.steering.length &&
 			last.followUp.length === snapshot.followUp.length &&
 			last.liveSteered === snapshot.liveSteered &&
