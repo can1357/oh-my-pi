@@ -1,6 +1,14 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { listSessions, listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	findMostRecentNonEmptySession,
+	findMostRecentSession,
+	listSessions,
+	listSessionsForPicker,
+	listSessionsReadOnly,
+	resolveResumableSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { MemorySessionStorage, type SessionStorageStat } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
 const SESSION_DIR = "/sessions/project";
 
@@ -17,6 +25,122 @@ function setup(firstPrompt: string | null) {
 	else writeSession(storage, file, firstPrompt);
 	return { storage, file, readSpy: spyOn(storage, "readTextSlices") };
 }
+
+class TimedStorage extends MemorySessionStorage {
+	readonly times = new Map<string, number>();
+
+	put(name: string, time: number, header: { id: string; timestamp?: string; origin?: "chrome" }, body = ""): string {
+		const file = `${SESSION_DIR}/${name}.jsonl`;
+		this.times.set(file, time);
+		this.writeTextSync(file, `${JSON.stringify({ type: "session", timestamp: "2026-01-01", ...header })}\n${body}`);
+		return file;
+	}
+
+	override statSync(file: string): SessionStorageStat {
+		const stat = super.statSync(file);
+		const mtimeMs = this.times.get(file) ?? stat.mtimeMs;
+		return { size: stat.size, mtimeMs, mtime: new Date(mtimeMs) };
+	}
+}
+
+describe("newest matching session", () => {
+	const prompt = '{"type":"message","message":{"role":"user","content":"hello"}}\n';
+
+	it("leaves older transcripts unopened on a recent hit, but reaches the oldest match and a miss", async () => {
+		const storage = new TimedStorage();
+		const oldest = storage.put("first", 0, { id: "old" }, prompt);
+		for (let i = 1; i < 128; i++) storage.put(`s${i}`, i, { id: `other-${i}` }, prompt);
+		const newest = storage.put("last", 128, { id: "recent" }, prompt);
+		const reads = spyOn(storage, "readTextSlices");
+		const stats = spyOn(storage, "statSync");
+		const recent = await resolveResumableSession("REC", "/repo", SESSION_DIR, storage);
+		expect(recent?.session.path).toBe(newest);
+		expect(stats).toHaveBeenCalledTimes(storage.times.size);
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBe(newest);
+		expect(await findMostRecentSession(SESSION_DIR, storage)).toBe(newest);
+		expect(reads.mock.calls.some(([file]) => file === oldest)).toBe(false);
+
+		const old = await resolveResumableSession("old", "/repo", SESSION_DIR, storage);
+		expect(old?.session.path).toBe(oldest);
+		expect(await resolveResumableSession("absent", "/repo", SESSION_DIR, storage)).toBeUndefined();
+		const all = await listSessions(SESSION_DIR, storage);
+		expect(recent).toEqual({ session: all[0], scope: "local" });
+		expect(old).toEqual({ session: all[all.length - 1], scope: "local" });
+	});
+
+	it("breaks equal Date ties by creation time and then descending path, not fractional mtime", async () => {
+		const storage = new TimedStorage();
+		storage.put("zzz", 9.9, { id: "same-first" });
+		storage.put("aaa", 9.7, { id: "same-second", timestamp: "2026-02-01" });
+		const winner = storage.put("bbb", 9.1, { id: "same-last", timestamp: "2026-02-01" });
+		const match = await resolveResumableSession("same", "/repo", SESSION_DIR, storage);
+		expect(match?.session.path).toBe(winner);
+		expect(match?.session).toEqual((await listSessions(SESSION_DIR, storage))[0]);
+	});
+
+	it("finishes a tie spanning the scan boundary before accepting a matching prefix", async () => {
+		const storage = new TimedStorage();
+		for (let i = 0; i < 64; i++) storage.put(`a${i}`, 10, { id: `same-${i}` }, prompt);
+		const winner = storage.put("z", 10, { id: "same-winner" }, prompt);
+		expect(await findMostRecentSession(SESSION_DIR, storage)).toBe(winner);
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBe(winner);
+		const match = await resolveResumableSession("same", "/repo", SESSION_DIR, storage);
+		expect(match?.session.path).toBe(winner);
+		expect(match?.session).toEqual((await listSessions(SESSION_DIR, storage))[0]);
+	});
+
+	it("keeps foreign and empty rows for explicit resume and finds assistant evidence between windows", async () => {
+		const storage = new TimedStorage();
+		const padding = `${JSON.stringify({ type: "custom", data: "x".repeat(33_000) })}\n`;
+		const reply = '{"type":"message","message":{"role":"assistant","content":"answer"}}\n';
+		const foreign = storage.put("moved_original", 3, { id: "replacement", origin: "chrome" });
+		const empty = storage.put("empty", 2, { id: "stub" });
+		const answered = storage.put("answered", 1, { id: "reply" }, padding + reply + padding);
+		expect(await findMostRecentSession(SESSION_DIR, storage)).toBe(empty);
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBe(answered);
+		const moved = await resolveResumableSession("ORIG", "/repo", SESSION_DIR, storage);
+		expect(moved?.session.path).toBe(foreign);
+		expect((await resolveResumableSession("moved", "/repo", SESSION_DIR, storage))?.session).toEqual(moved?.session);
+		expect((await resolveResumableSession("stub", "/repo", SESSION_DIR, storage))?.session.path).toBe(empty);
+		expect(moved?.session).toEqual((await listSessionsReadOnly(SESSION_DIR, storage))[0]);
+	});
+
+	it("skips a transcript that disappears between stat and read", async () => {
+		const storage = new TimedStorage();
+		const gone = storage.put("gone", 2, { id: "match-new" });
+		const older = storage.put("other", 1, { id: "match-old" });
+		const read = storage.readTextSlices.bind(storage);
+		spyOn(storage, "readTextSlices").mockImplementationOnce(async (...args) => {
+			await storage.unlink(gone);
+			return read(...args);
+		});
+		expect((await resolveResumableSession("match", "/repo", SESSION_DIR, storage))?.session.path).toBe(older);
+	});
+
+	it("rechecks negative and positive cache entries after size and same-size mtime changes", async () => {
+		const storage = new TimedStorage();
+		const file = storage.put("current", 1, { id: "before" });
+		storage.writeTextSync(file, "not JSON\n");
+		const reads = spyOn(storage, "readTextSlices");
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBeNull();
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBeNull();
+		expect(reads).toHaveBeenCalledTimes(1);
+		storage.put("current", 1, { id: "before" }, prompt);
+		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBe(file);
+		storage.put("current", 2, { id: "edited" }, prompt);
+		expect((await resolveResumableSession("edited", "/repo", SESSION_DIR, storage))?.session.path).toBe(file);
+		expect(await resolveResumableSession("before", "/repo", SESSION_DIR, storage)).toBeUndefined();
+		expect(reads).toHaveBeenCalledTimes(3);
+	});
+
+	it("recovers an orphaned backup before looking for the newest session", async () => {
+		await using dir = await TempDir.create("session-recovery-");
+		const file = dir.join("lost.jsonl");
+		await Bun.write(`${file}.123.bak`, '{"type":"session","id":"recovered"}\n');
+		expect(await findMostRecentSession(dir.path())).toBe(file);
+		expect((await resolveResumableSession("recovered", "/repo", dir.path()))?.session.path).toBe(file);
+	});
+});
 
 describe("session listing scan cache", () => {
 	it("serves an unchanged file from cache without re-reading it", async () => {
