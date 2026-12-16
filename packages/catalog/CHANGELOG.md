@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
