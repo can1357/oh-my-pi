@@ -302,6 +302,13 @@ export class NativeSteps {
 	project(blocks: readonly TranscriptBlock[]): readonly TranscriptBlock[] {
 		const next = new Map<TranscriptBlock, Section>();
 		const out: TranscriptBlock[] = [];
+		// Read-only requests extend the open group in place, leaving their empty replies after it.
+		let readTail = blocks.length;
+		while (readTail > 0) {
+			const reply = blocks[readTail - 1]!;
+			if (reply.usage || this.#kind(reply) !== "reply" || reply.native()[0]!.children().length) break;
+			readTail--;
+		}
 		let start = 0;
 		let tools = false;
 		const ownsChange = (id: string, end: number) => {
@@ -311,7 +318,10 @@ export class NativeSteps {
 		const flush = (end: number, usage?: StepUsage): void => {
 			if (tools) {
 				const lead = blocks[start]!;
-				const tail = end === blocks.length;
+				const last = blocks[end - 1]!;
+				const tail =
+					end === blocks.length ||
+					(end === readTail && !isSettled(last.node) && last.native()[0]?.props().role === "omp.tool.read");
 				let run = this.#shown.get(lead);
 				const old = run?.step.peek();
 				if (

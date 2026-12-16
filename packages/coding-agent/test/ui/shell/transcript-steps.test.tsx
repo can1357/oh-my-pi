@@ -6,6 +6,7 @@ import type { Shell, Transcript } from "../../../src/ui/shell";
 import "../../../src/ui/tools/ast-edit";
 import "../../../src/ui/tools/edit";
 import "../../../src/ui/tools/web-search";
+import { ReadGroup, ReadGroupBlock } from "../../../src/ui/transcript/read-group";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 
@@ -254,6 +255,22 @@ describe("native step groups", () => {
 		expect(first.node.disposed).toBe(false);
 		toggle(step(), false);
 		expect(ui.children(step())[1]!.p.target).toBe("bun test");
+	});
+
+	it("keeps completed reads open across read-only replies until the answer starts", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const group = new ReadGroup();
+		for (const id of ["a", "b", "c"]) {
+			transcript.append(() => <col role="omp.assistant" />);
+			if (id === "a") transcript.append(() => ReadGroupBlock({ group }));
+			group.updateArgs({ path: `${id}.ts` }, id);
+			group.updateResult({ content: [] }, false, id);
+		}
+		expect(ui.node("tool").p).toMatchObject({ status: "done", target: "a.ts, b.ts, c.ts" });
+		answer(transcript);
+		expect(roles(ui.children(ui.surface().main[0]!))).toEqual(["omp.step.head"]);
 	});
 
 	it("separates model replies without usage rows and leaves the terminal, prose and hidden calls alone", async () => {
