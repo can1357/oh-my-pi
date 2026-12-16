@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added OS process containment through MXC (seatbelt, bubblewrap, processcontainer): `sandboxSupport()`, `sandboxDiscoverPaths(env)` and `SandboxProcess.spawn()` run an argv under read-write/read-only/denied path lists with an `allow`, `deny` or loopback-`proxy` network; `SandboxSupport.networkMissing`/`networkReason` explain unavailable network modes ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added `VcsCommitOptions.hookRunner` (runs a commit's hooks in place of the host) and `setRepoGuard()` in `@oh-my-pi/pi-natives/vcs` (refuses git operations on a repository with a `Refused` `VcsError`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
+### Changed
+
+- Git operations no longer follow symlinks planted in `.git` in place of `HEAD`, refs, the commit message or worktree and submodule entries, and return only commit ids present in the repository ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
+### Fixed
+
+- The native addon loader ignores `PI_NATIVES_DIR`, `XDG_DATA_HOME` and `LOCALAPPDATA` from a project's dotenv files ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
 ## [19.8.1] - 2026-12-18
 
 ### Added
@@ -62,18 +75,6 @@
 - Fixed Windows `setValue` writing a native text field or combo box whose top-level window is disabled (behind a modal dialog) and returning success; it now throws `InputFailed` with nothing written ([#22660](https://github.com/can1357/oh-my-pi/pull/22660) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed built-in `rm -f` silently ignoring errors other than nonexistent names, such as `Permission denied`, and `rm` without `-f` reporting every failed lookup as `No such file or directory`. `rm -r` no longer empties a directory swapped in while it runs ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed the embedded shell hanging when a subshell ends on an error message, such as `( : ${x:?unset} )`, while its stderr cannot accept output right away ([#22561](https://github.com/can1357/oh-my-pi/pull/22561) by [@sjawhar](https://github.com/sjawhar)).
-### Added
-
-- Added OS process containment through MXC (seatbelt, bubblewrap, processcontainer): `sandboxSupport()`, `sandboxDiscoverPaths(env)` and `SandboxProcess.spawn()` run an argv under read-write/read-only/denied path lists with an `allow`, `deny` or loopback-`proxy` network; `SandboxSupport.networkMissing`/`networkReason` explain unavailable network modes ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
-- Added `VcsCommitOptions.hookRunner` (runs a commit's hooks in place of the host) and `setRepoGuard()` in `@oh-my-pi/pi-natives/vcs` (refuses git operations on a repository with a `Refused` `VcsError`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
-
-### Changed
-
-- Git operations no longer follow symlinks planted in `.git` in place of `HEAD`, refs, the commit message or worktree and submodule entries, and return only commit ids present in the repository ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
-
-### Fixed
-
-- The native addon loader ignores `PI_NATIVES_DIR`, `XDG_DATA_HOME` and `LOCALAPPDATA` from a project's dotenv files ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ## [19.5.1] - 2026-12-11
 
