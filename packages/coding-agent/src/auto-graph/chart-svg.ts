@@ -3915,7 +3915,13 @@ function drawSlope(spec: RenderSpec): Layer {
 			else labels.push(label);
 		}
 		for (const label of spreadApart(labels, plotTop - 8, plotBottom, 11))
-			parts.push(text(xs[index]!, label.y, label.text, { size: 10, fill: "muted", anchor: "middle" }));
+			parts.push(
+				text(xs[index]!, label.y, fitText(label.text, stageGap - 4, 10), {
+					size: 10,
+					fill: "muted",
+					anchor: "middle",
+				}),
+			);
 	}
 	const place = (labels: StageLabel[], entry: ChartSeries) => {
 		for (const label of labels) label.y = scale.at(entry.points[label.names[0]!]!.value);

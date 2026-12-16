@@ -1643,6 +1643,33 @@ describe("chart width", () => {
 		}
 	});
 
+	it("fits intermediate slope figures to the available stage spacing", () => {
+		const table = analyzeTable(
+			["Model", "Baseline", "Iteration 1", "Iteration 2", "Iteration 3"],
+			[
+				["Alpha", "9 ms", "8.00 ± 1.00 ms", "8.00 ± 1.00 ms", "7 ms"],
+				["Beta", "12 ms", "11 ms", "9 ms", "7 ms"],
+				["Gamma", "14 ms", "13 ms", "12 ms", "11 ms"],
+				["Delta", "15 ms", "16 ms", "17 ms", "18 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("slope");
+		const spec = buildChart(table, plan)!;
+		const full = "8.00 ± 1.00 ms";
+		expect([...renderChartSvg(spec).matchAll(new RegExp(`>${full}</text>`, "g"))]).toHaveLength(2);
+		const svg = renderChartSvg(spec, { width: 366 });
+		const figures = [...svg.matchAll(/<text ([^>]*)>(8[^<]*)<\/text>/g)]
+			.filter(([, attrs]) => attrs!.includes('font-size="10"') && attrs!.includes('text-anchor="middle"'))
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }));
+		expect(figures).toHaveLength(2);
+		const advances: Record<string, number> = { " ": 0.32, ".": 0.32, "±": 0.7, m: 0.98, s: 0.4, "…": 0.7 };
+		const width = (content: string) => [...content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 10;
+		const gap = figures[1]!.x - figures[0]!.x;
+		expect(gap).toBeGreaterThanOrEqual((width(figures[0]!.content) + width(figures[1]!.content)) / 2 - 0.01);
+		for (const figure of figures) expect(figure.content.endsWith("…")).toBe(true);
+	});
+
 	it("thins timeline tick labels to fit the remaining plot width", () => {
 		const table = analyzeTable(
 			["Phase", "Duration"],
