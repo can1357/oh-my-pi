@@ -100,6 +100,7 @@ import {
 	subsequenceMatch,
 } from "../../autocomplete/tokens";
 import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
+import { selectKeyId } from "../../config/keybindings/matchers";
 import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser";
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
@@ -2554,9 +2555,12 @@ export class Composer {
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#finishJump(key)) return true;
+		const bindings = getKeybindings();
+		const open = this.#completion();
+		const select = open?.items.length ? selectKeyId(key, bindings) : "";
 		const vim = this.#vim;
 		if (vim) {
-			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && this.#completion() !== null) {
+			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && open) {
 				this.#closeCompletion();
 				return true;
 			}
@@ -2564,13 +2568,14 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			if (vim.handle(key)) {
+			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			const navigating = select === "up" || select === "down" || select === "pageUp" || select === "pageDown";
+			if (!navigating && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
 			}
 		}
 		if (this.#backslashSubmit(key)) return true;
-		const bindings = getKeybindings();
 		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
@@ -2580,7 +2585,6 @@ export class Composer {
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");
-		const open = this.#completion();
 		if (open) {
 			if (bindings.matches(key, "tui.select.cancel")) {
 				this.#closeCompletion();
@@ -2611,13 +2615,11 @@ export class Composer {
 			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
 			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
-				selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
-				selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
+			if (select === (up ? "down" : "up")) selected = (open.selected + count - 1) % count;
+			else if (select === (up ? "up" : "down")) selected = (open.selected + 1) % count;
+			else if (select === (up ? "pageDown" : "pageUp"))
 				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
+			else if (select === (up ? "pageUp" : "pageDown"))
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {
