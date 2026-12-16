@@ -1058,7 +1058,8 @@ export interface ExtensionContext {
 	 * directory was removed or the teardown failed); rejects when the host cannot restart the
 	 * session (only interactive TUI sessions can), or when called from a tool's `execute` or an
 	 * agent-loop event handler (`turn_end`, `message_end`, `agent_end`, …), where awaiting it
-	 * would deadlock teardown against that handler. Call it from a command or shortcut handler,
+	 * would deadlock teardown against that handler; a callback scheduled with `ctx.setTimeout`
+	 * restarts after the tool or handler returns. Call it from a command or shortcut handler,
 	 * or from `session_start`.
 	 */
 	restart(): Promise<void>;

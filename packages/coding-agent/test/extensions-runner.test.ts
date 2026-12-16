@@ -439,6 +439,61 @@ describe("ExtensionRunner", () => {
 		expect(errors).toEqual([]);
 	});
 
+	it("lifts the restart guard after a tool or agent-loop handler returns", async () => {
+		const { runner, errors } = await setup({
+			"restart-later.ts": ext(`
+				pi.registerTool({
+					name: "restart_later_tool",
+					label: "Restart later tool",
+					description: "Schedules a restart after returning",
+					parameters: pi.typebox.Type.Object({}),
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push("tool direct: " + error.message); }
+						ctx.setTimeout(async () => {
+							try { await ctx.restart(); } catch (error) { globalThis.__rec.push("tool timer: " + error.message); }
+							finally { globalThis.__restartTimerDone?.(); }
+						}, 0);
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				});
+				pi.on("turn_end", async (_event, ctx) => {
+					try { await ctx.restart(); } catch (error) { globalThis.__rec.push("turn direct: " + error.message); }
+					ctx.setTimeout(async () => {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push("turn timer: " + error.message); }
+						finally { globalThis.__restartTimerDone?.(); }
+					}, 0);
+				});`),
+		});
+		const timersDone = Promise.withResolvers<void>();
+		let timers = 0;
+		Reflect.set(globalThis, "__restartTimerDone", () => {
+			timers++;
+			if (timers === 2) timersDone.resolve();
+		});
+		try {
+			const restart = vi.fn(async () => {});
+			init(runner, { context: { restart }, mode: "tui" });
+			const registered = runner.getRegisteredTool("restart_later_tool");
+			if (!registered) throw new Error("expected registered restart tool");
+			await wrapRegisteredTool(registered, runner).execute("call", {}, undefined, undefined);
+			await runner.emit({
+				type: "turn_end",
+				turnIndex: 0,
+				message: createAssistantMessage("done"),
+				toolResults: [],
+			});
+			await timersDone.promise;
+			expect(restart).toHaveBeenCalledTimes(2);
+			expect(rec).toEqual([
+				expect.stringMatching(/^tool direct: ctx\.restart\(\) cannot be awaited/),
+				expect.stringMatching(/^turn direct: ctx\.restart\(\) cannot be awaited/),
+			]);
+			expect(errors).toEqual([]);
+		} finally {
+			Reflect.deleteProperty(globalThis, "__restartTimerDone");
+		}
+	});
+
 	it("does not abort a session_start handler that registers an autocomplete provider without UI", async () => {
 		// The registration runs first inside the try/catch guarding the whole init routine, as pi extensions do.
 		const { runner, loaded, errors } = await setup({
