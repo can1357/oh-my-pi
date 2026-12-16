@@ -334,6 +334,49 @@ describe("BlobRegistry persistence", () => {
 		expect((await registry.registerBytes("image", "image/png", bytes)).path).not.toBe(entry.path);
 	});
 
+	it("keeps an expired persisted publication's remote delete for the first purge", async () => {
+		// The persisted upload is live when the registry is constructed, then its
+		// window lapses before any operation runs. The initial load sweep must not
+		// discard the entry: its `publication.delete` is the only record that can
+		// remove the remote object, so the first purge still has to select it.
+		let clock = 1_000_000;
+		const persist = makePersist(800);
+		const token = "0".repeat(31) + "2";
+		const remoteDelete = { method: "DELETE", url: "https://images.example/expired.png" };
+		await Bun.write(
+			persist.indexPath,
+			JSON.stringify({
+				version: 2,
+				entries: [
+					{
+						key: "expired-upload",
+						token,
+						mimeType: "image/png",
+						ext: "png",
+						bytes: 4,
+						touchedAt: clock,
+						publication: {
+							url: "https://images.example/expired.png",
+							destination: "imgur",
+							bytes: 4,
+							delete: remoteDelete,
+						},
+					},
+				],
+			}),
+		);
+
+		const registry = new BlobRegistry({ persist, now: () => clock });
+		clock += 1_000;
+		const plan = await registry.purge();
+		expect(plan.purgedBlobs).toBe(1);
+		expect(plan.remoteDeletes).toEqual([remoteDelete]);
+
+		const applied = await registry.purge({ apply: true });
+		expect(applied.purgedBlobs).toBe(1);
+		expect(await registry.lookup("expired-upload")).toBeNull();
+	});
+
 	it("serves images the session store already externalized without rewriting them", async () => {
 		const persist = makePersist(60_000);
 		const sessionStore = new SessionBlobStore(persist.blobsDir);

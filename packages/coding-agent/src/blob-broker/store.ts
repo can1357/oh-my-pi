@@ -350,6 +350,11 @@ export class BlobRegistry {
 		let dropped = 0;
 		for (const entry of this.#entries.values()) {
 			if (!this.#expired(entry)) continue;
+			// An expired entry carrying a remote-delete action survives the sweep:
+			// dropping it would discard the only record that can remove the remote
+			// object, and no later purge could select it. `purge` drops it once the
+			// delete has replayed (or the caller accepts the local-only removal).
+			if (entry.publication?.delete) continue;
 			this.#drop(entry);
 			dropped++;
 		}
