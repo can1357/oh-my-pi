@@ -64,7 +64,7 @@ export function nameInput(gesture: Gesture, input: OverlayInput): { gesture: Ges
 			if (input.buttons === 0) return { gesture: NO_GESTURE, verb: "Moving" };
 			const { pressedAt } = gesture;
 			if (!pressedAt) {
-				if (!input.buttons) return { gesture, verb: "Moving" };
+				if (input.buttons === undefined) return { gesture, verb: "Moving" };
 				return { gesture: { pressedAt: { x: input.x, y: input.y }, dragging: true }, verb: "Dragging" };
 			}
 			const dragging =

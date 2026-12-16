@@ -51,6 +51,10 @@ it("interrupts a glide at press and follows the held pointer through release bef
 		expect(pointer.layer.querySelector(".chip")?.textContent).toBe("Moving");
 		pointer.input({ kind: "move", x: 360, y: 200 });
 		expect(playing.has(cursor)).toBe(true);
+		// A button held whose press was never drawn is a drag: it interrupts the glide too.
+		pointer.input({ kind: "move", x: 500, y: 300, buttons: 1 });
+		expect(playing.size).toBe(0);
+		expect(cursor.style.getPropertyValue("transform")).toBe("translate(500.00px, 300.00px)");
 	} finally {
 		vi.clearAllTimers();
 		vi.useRealTimers();
