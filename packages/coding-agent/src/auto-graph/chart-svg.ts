@@ -322,7 +322,7 @@ function drawDocument(spec: RenderSpec): string {
 	}
 	let caption = "";
 	if (spec.caption) {
-		caption = text(PAD, height + 14, clip(spec.caption, Math.floor((spec.width - 2 * PAD) / (TICK_SIZE * ADVANCE))), {
+		caption = text(PAD, height + 14, fitText(spec.caption, spec.width - 2 * PAD, TICK_SIZE), {
 			size: TICK_SIZE,
 			fill: "muted",
 		});

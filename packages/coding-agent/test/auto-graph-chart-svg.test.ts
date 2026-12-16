@@ -966,6 +966,42 @@ describe("chart width", () => {
 		expect(charts["grouped bars"]!()).toBe(first);
 	});
 
+	it("fits captions to their measured viewport width", () => {
+		const table = analyzeTable(
+			["Scenario", "Latency"],
+			[
+				["Alpha", "1 ms"],
+				["Bravo", "3 ms"],
+				["Charlie", "2 ms"],
+				["Delta", "4 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const caption = "WARNING: MEMORY REQUIREMENTS ARE APPROXIMATE VALUES";
+		const spec = { ...base, caption };
+		expect(renderChartSvg(spec)).toContain(`>${caption}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const shown = [...svg.matchAll(/<text ([^>]*)>(WARNING:[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(shown).toBeDefined();
+		const advances: Record<string, number> = {
+			W: 0.99,
+			M: 0.87,
+			I: 0.3,
+			R: 0.7,
+			U: 0.74,
+			V: 0.69,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = [...shown!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(shown!.x + width).toBeLessThanOrEqual(320);
+		expect(shown!.content).not.toBe(caption);
+		expect(shown!.content.endsWith("…")).toBe(true);
+	});
+
 	it.each([0, -5, Number.NaN, Number.POSITIVE_INFINITY])("rejects a width of %p instead of drawing", width => {
 		const first = charts["grouped bars"]!();
 		expect(() => charts["grouped bars"]!({ width })).toThrow(RangeError);
