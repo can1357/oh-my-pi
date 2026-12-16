@@ -449,6 +449,36 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 	}
 }
 
+/**
+ * `/refresh [tree]`. A main session first runs the host's plugin reload (plugin roots, task agents,
+ * file commands, TUI MCP servers); a subagent reloads only its own skills and commands. `tree` then
+ * refreshes every live subagent below the session.
+ */
+async function handleRefresh(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const mode = command.args.trim().toLowerCase();
+	if (mode !== "" && mode !== "tree") return usage("Usage: /refresh [tree]", runtime);
+	const { session } = runtime;
+	const changed =
+		session.agentKind === "main"
+			? await session.foldHead(() => runtime.reloadPlugins())
+			: await session.refreshContext();
+	const lines = [
+		changed
+			? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
+			: "Nothing to apply; the model already has the current context.",
+	];
+	if (mode === "tree") {
+		const tree = await session.refreshSubagents();
+		const failed = tree.failed.length > 0 ? `; failed: ${tree.failed.join(", ")}` : "";
+		lines.push(
+			tree.refreshed + tree.failed.length === 0
+				? "No live subagents to refresh."
+				: `Refreshed ${tree.refreshed} subagent${tree.refreshed === 1 ? "" : "s"} (${tree.changed} changed)${failed}.`,
+		);
+	}
+	await runtime.output(lines.join("\n"));
+}
+
 /** `/rename [title]` in ACP mode: set the typed title, or generate one (in the background when the host supports it). */
 async function handleRename(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<void> {
 	const { session, sessionManager } = runtime;
@@ -576,16 +606,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description:
 			"Reload everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; breaks the prompt cache once",
 		acpDescription: "Reload context sources and apply them now",
-		handle: async (_command, runtime) => {
-			// Plugin roots, task agents, file commands and (in the TUI) MCP servers; the fold covers the rest.
-			if (!(await runtime.session.foldHead(() => runtime.reloadPlugins()))) {
-				await runtime.output("Nothing to apply; the model already has the current context.");
-				return;
-			}
-			await runtime.output(
-				"Applied the held context changes. The next request rewrites the cached prompt (one cache break).",
-			);
-		},
+		subcommands: subcommands({ tree: "Also refresh every live subagent below this session" }),
+		acpInputHint: "[tree]",
+		allowArgs: true,
+		handle: handleRefresh,
 	},
 	{
 		name: "shake",
