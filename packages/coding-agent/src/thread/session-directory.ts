@@ -58,6 +58,14 @@ export function findLocalSession(key: string): AgentSession | undefined {
 	return localSessions.get(key)?.deref();
 }
 
+/** Live local runtimes, including nested sessions; never calls into a remote proxy. */
+export function* localAgentSessions(): IterableIterator<AgentSession> {
+	for (const reference of localSessions.values()) {
+		const session = reference.deref();
+		if (session) yield session;
+	}
+}
+
 /** Whether `value` is a session registered on this thread (identity, not shape). */
 export function isRegisteredLocalSession(value: unknown): value is AgentSession {
 	if (typeof value !== "object" || value === null) return false;

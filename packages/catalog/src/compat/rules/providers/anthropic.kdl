@@ -15,11 +15,13 @@ provider "anthropic" {
 	}
 	// `max_tokens: 0` reads the prompt, writes or refreshes the cache at its
 	// breakpoints, and returns usage with empty content and no output billed;
-	// the cache warmer refreshes with it instead of a one-token replay.
-	// Rejected with streaming, budget thinking, forced tool_choice, structured
-	// outputs, and inside Message Batches. First-party endpoint only.
+	// the cache warmer refreshes with it. Rejected with streaming, budget
+	// thinking, forced tool_choice, structured outputs, and inside Message
+	// Batches. First-party endpoint only; an endpoint that refuses it is not
+	// refreshed at all (no replay fallback: Anthropic does not bound a
+	// replay's billed output).
 	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-	prompt-cache-prewarm #true
+	prompt-cache-refresh "prewarm"
 
 	// Curated Anthropic models that are live or limited-availability on the
 	// first-party `/v1/models` endpoint but that stencil.so has not catalogued
@@ -110,8 +112,7 @@ provider "anthropic" {
 	}
 	// The official endpoint carries at most 600 images and documents per
 	// request, 100 on models with a 200k-token window: every Claude line before
-	// 4.6, including separator-collapsed revisions (`claude-opus-45` parses as
-	// 45). A custom baseUrl keeps the conservative 90.
+	// 4.6. A custom baseUrl keeps the conservative 90.
 	// https://platform.claude.com/docs/en/build-with-claude/vision
 	image-count-budget 90
 	official-image-count-budget 600
@@ -123,9 +124,6 @@ provider "anthropic" {
 	request-encoding-rejection "request_body_encoding_invalid|Unsupported Content-Encoding|request body is not valid JSON"
 	class "anthropic" {
 		revision "<4.6" {
-			official-image-count-budget 100
-		}
-		revision ">=10 <46" {
 			official-image-count-budget 100
 		}
 		revision ">=3.7 <4.6" {
