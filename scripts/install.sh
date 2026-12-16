@@ -710,8 +710,8 @@ lexical_normpath() {
 
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root (absolute PI_CONFIG_DIR used as-is, ~user/... as a sibling of $HOME,
-# otherwise $HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
+# root (absolute PI_CONFIG_DIR used as-is, otherwise $HOME/$PI_CONFIG_DIR,
+# default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
 # state to.
 remove_state() {
     set --
@@ -730,8 +730,6 @@ remove_state() {
         # before the relative-path fallback would join it as `$HOME/~\...`.
         "~"\\*) state_root="$HOME${PI_CONFIG_DIR#"~"}" ;;
         "~"/*) state_root="$HOME/${PI_CONFIG_DIR#"~/"}" ;;
-        # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde rule.
-        "~"*/*) state_root="$(dirname "$HOME")/${PI_CONFIG_DIR#?}" ;;
         *) state_root="$HOME/${PI_CONFIG_DIR:-.omp}" ;;
     esac
     # Lexical normalization (never follows symlinks): `~/link/../state` must

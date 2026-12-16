@@ -252,9 +252,11 @@ describe("absolute PI_CONFIG_DIR", () => {
 		expect(getConfigDirName()).toBe("~/omp-custom-name");
 	});
 
-	it("expands ~user/ against that user's home", () => {
+	it("leaves a ~user/ PI_CONFIG_DIR literal under home", () => {
+		// Another user's home is never guessed (no user-database lookup):
+		// the value stays literal and home-joins like any relative name.
 		process.env.PI_CONFIG_DIR = "~otheruser/omp";
-		expect(getBaseConfigRoot()).toBe(path.join(path.dirname(os.homedir()), "otheruser", "omp"));
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "~otheruser", "omp"));
 	});
 
 	it("leaves a bare ~name literal", () => {

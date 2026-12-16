@@ -56,13 +56,12 @@ export function isFullyQualifiedPath(filePath: string, platform: NodeJS.Platform
 	return true;
 }
 
-/** Expands a leading `~` (`~`, `~/…`, `~\…`, `~user/…`) to a home directory, without spawning a shell.
+/** Expands a leading `~` (`~`, `~/…`, `~\…`) to the home directory, without spawning a shell.
  *
  * - `~`, `~/…`, `~\…` resolve under `home`, the current user's home directory.
- * - `~user/…` (forward slash, every platform) resolves under that user's home,
- *   derived as a sibling of the current home (`dirname(home)/user/…`), so
- *   standard layouts work without a user-database lookup. A bare `~name` with
- *   no trailing path stays literal: it is usually a filename (`~foo.txt`).
+ * - Anything starting `~name` (bare or `~user/…`) stays literal: it is usually
+ *   a filename (`~foo.txt`), and another user's home cannot be derived without
+ *   a user-database lookup, so it is never guessed.
  * - Anything else (absolute, relative, empty) passes through unchanged.
  */
 export function expandTilde(filePath: string, home?: string): string {
@@ -70,10 +69,6 @@ export function expandTilde(filePath: string, home?: string): string {
 	if (filePath === "~") return h;
 	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
 		return h + filePath.slice(1);
-	}
-	const userMatch = /^~([^/]+)\/(.*)$/.exec(filePath);
-	if (userMatch) {
-		return path.join(path.dirname(h), userMatch[1]!, userMatch[2]!);
 	}
 	return filePath;
 }

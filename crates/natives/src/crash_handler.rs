@@ -663,12 +663,8 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 	if let Ok(rest) = path.strip_prefix("~") {
 		return normalize_absolute(&home.join(rest));
 	}
-	// `~user/...`: sibling of home (JS `expandTilde` rule).
-	if let Some(sibling) = tilde_user_dir(home, config_dir) {
-		return normalize_absolute(&sibling);
-	}
-	// Everything else (bare names, `~name` literals, drive-relative Windows
-	// paths): resolve against home, exactly as before.
+	// Everything else (bare names, `~name` literals including `~user/...`,
+	// drive-relative Windows paths): resolve against home, exactly as before.
 	let mut base = PathBuf::from(home);
 	push_normalized(&mut base, path);
 	base
@@ -718,29 +714,6 @@ fn normalize_absolute(path: &Path) -> PathBuf {
 		}
 	}
 	base
-}
-
-/// `~user/...` resolves under a sibling of home, mirroring JS `expandTilde`.
-fn tilde_user_dir(home: &Path, config_dir: &OsStr) -> Option<PathBuf> {
-	let after_tilde = config_dir.to_str()?.strip_prefix('~')?;
-	let (user, rest) = after_tilde.split_once('/')?;
-	if user.is_empty() {
-		return None;
-	}
-	let mut base = home
-		.parent()
-		.map(PathBuf::from)
-		.unwrap_or_else(|| PathBuf::from("/"));
-	base.push(user);
-	// On Windows a leading `\` is a rooted separator (`push` would reset to
-	// the drive root), so strip it for parity with JS `path.join`. On POSIX
-	// `\` is a literal filename character that JS keeps, so keep it here too.
-	#[cfg(windows)]
-	let rest = rest.trim_start_matches(['/', '\\']);
-	#[cfg(not(windows))]
-	let rest = rest.trim_start_matches('/');
-	base.push(rest);
-	Some(base)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -927,13 +900,15 @@ mod tests {
 	}
 
 	#[test]
-	fn resolve_logs_dir_expands_tilde_user_pi_config_dir() {
+	fn resolve_logs_dir_leaves_tilde_user_pi_config_dir_under_home() {
+		// Another user's home is never guessed (no user-database lookup):
+		// the value stays literal and resolves under home like JS.
 		let dir = resolve_logs_dir(
 			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("~other/state")),
 			None,
 		);
-		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/~other/state/logs"));
 	}
 
 	#[test]
@@ -949,16 +924,6 @@ mod tests {
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home\\state/logs"));
 	}
 
-	#[cfg(windows)]
-	#[test]
-	fn resolve_logs_dir_strips_backslash_root_after_tilde_user_on_windows() {
-		// JS `path.join(sibling, '\\state')` strips the rooted separator;
-		// Rust `push` must too, or the path resets to the drive root.
-		let dir =
-			resolve_logs_dir(Path::new(r"C:\Users\alice"), Some(OsStr::new(r"~bob/\state")), None);
-		assert_eq!(dir, PathBuf::from(r"C:\Users\bob\state\logs"));
-	}
-
 	#[test]
 	fn resolve_logs_dir_normalizes_dotdot_after_tilde_expansion() {
 		// JS `path.join` normalizes lexically: `~/link/../state` is
@@ -970,16 +935,6 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
-	}
-
-	#[test]
-	fn resolve_logs_dir_normalizes_dotdot_after_tilde_user_expansion() {
-		let dir = resolve_logs_dir(
-			Path::new("/tmp/pi-natives-test-home"),
-			Some(OsStr::new("~other/link/../state")),
-			None,
-		);
-		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
 	}
 
 	#[cfg(windows)]
