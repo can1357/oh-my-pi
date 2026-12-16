@@ -24,6 +24,7 @@ import {
 	getOwner,
 	type Host,
 	type JSXNode,
+	nativeRendering,
 	onCleanup,
 	Owner,
 	runWithOwner,
@@ -68,7 +69,13 @@ import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
-import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
+import {
+	GroupedSpotlightNotice,
+	type SpotlightGroupItem,
+	SpotlightNotice,
+	type SpotlightOpeners,
+	spotlightItem,
+} from "../../ui/transcript/figures/spotlight";
 import type { FigureCell } from "../../ui/transcript/figures/svg";
 import {
 	AssistantMessageBlock,
@@ -82,7 +89,7 @@ import type { ServedModelMismatch } from "../../session/transcript/served-model-
 import type { TurnUsageSummary } from "../view-model/overlays/usage-row";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadPresenter } from "../../ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock, type ReadPresenter, readLabel } from "../../ui/transcript/read-group";
 import {
 	sameToolResult,
 	ToolBlock,
@@ -90,6 +97,7 @@ import {
 	type ToolCallResult,
 	type ToolPresentation,
 } from "../../ui/transcript/tool-block";
+import { shortenPath } from "../../utils/render-utils";
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFace, type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
@@ -151,6 +159,8 @@ export interface PresenterHost {
 	linkTargets(): ReadonlyMap<string, string>;
 	/** Open the Spotlight sheet of a shaped tool result (its notice's action); `reduced` is the text the model saw. */
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
+	/** Choose among a read group's shaped files with an original, then open the chosen one's Spotlight sheet. */
+	openSpotlightGroup?(items: readonly SpotlightGroupItem[]): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
 	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
@@ -880,7 +890,16 @@ export class TranscriptPresenter {
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
-				return result && !call.facts.partial() ? this.#spotlightNotice(call.id, result) : undefined;
+				const item = result && !call.facts.partial() ? spotlightItem(call.id, call.name, result) : undefined;
+				if (!item) return undefined;
+				return (
+					<SpotlightNotice
+						toolCallId={item.toolCallId}
+						spotlight={item.spotlight}
+						hidden={() => display.toolActivity() === "hidden"}
+						onOpen={() => this.#host.openSpotlight?.(item.spotlight, item.reduced)}
+					/>
+				);
 			};
 			return [<ToolBlock call={call} />, notice];
 		};
@@ -959,21 +978,6 @@ export class TranscriptPresenter {
 			pending.updateResult(change.result, false, change.id, at);
 			pending.seal();
 		}
-	}
-
-	/** The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. */
-	#spotlightNotice(toolCallId: string, result: ToolCallResult): JSXNode {
-		const spotlight = spotlightDetails(result.details);
-		if (!spotlight || !(spotlight.original || spotlight.holdout || spotlight.gated)) return undefined;
-		const reduced = result.content.map(part => part.text ?? "").join("");
-		return (
-			<SpotlightNotice
-				toolCallId={toolCallId}
-				spotlight={spotlight}
-				hidden={() => this.#host.display.toolActivity() === "hidden"}
-				onOpen={() => this.#host.openSpotlight?.(spotlight, reduced)}
-			/>
-		);
 	}
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool {
@@ -1071,13 +1075,33 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
-			const notices = (): JSXNode[] => {
-				const nodes = group.entries().map(read => read.result && this.#spotlightNotice(read.id, read.result));
-				const unattached = group.unattached();
-				if (unattached) for (const [id, result] of unattached) nodes.push(this.#spotlightNotice(id, result));
-				return nodes;
+			// One inventory of the group's shaped results feeds both its one notice (Tern rolls it into its work fold)
+			// and, natively, the marks on its rows (a read of several paths: on its first), each opening that read's
+			// own sheet.
+			const openers: SpotlightOpeners = {
+				onOpen: (spotlight, reduced) => this.#host.openSpotlight?.(spotlight, reduced),
+				onChoose: items => this.#host.openSpotlightGroup?.(items),
 			};
-			return [ReadGroupBlock({ group }), notices];
+			const items = computed(() => {
+				const shaped: SpotlightGroupItem[] = [];
+				for (const read of group.entries()) {
+					const item = read.result && spotlightItem(read.id, readLabel(read), read.result);
+					if (item) shaped.push(item);
+				}
+				const unattached = group.unattached();
+				if (unattached)
+					for (const [id, result] of unattached) {
+						const label = shortenPath(spotlightDetails(result.details)?.original?.path ?? id);
+						const item = spotlightItem(id, label, result);
+						if (item) shaped.push(item);
+					}
+				return shaped;
+			});
+			const notice = (): JSXNode => (
+				<GroupedSpotlightNotice items={items()} hidden={() => display.toolActivity() === "hidden"} {...openers} />
+			);
+			const spotlight = () => (nativeRendering() && items().length > 0 ? { items: items(), openers } : undefined);
+			return [ReadGroupBlock({ group, spotlight }), notice];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
 		const pending: PendingTool = {
