@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 
 const { AuthFailed, ContextOverflow, EmptyResponse, PayloadRejected, ThinkingLoop, Timeout, Transient, UsageLimit } =
 	AIError.Flag;
@@ -199,6 +200,29 @@ describe("AIError.finalize", () => {
 		});
 		expect(AIError.is(throttle.id, AIError.Flag.Abort)).toBe(true);
 		expect(AIError.is(throttle.id, UsageLimit)).toBe(false);
+	});
+
+	it("keeps quota evidence beyond the OpenAI message cap when a bare cancellation wins", async () => {
+		const error = await captureOpenAIHttpError(
+			Response.json({ error: { message: `${"x".repeat(4096)} You exceeded your current quota` } }, { status: 429 }),
+		);
+		expect(error.message).not.toContain("exceeded your current quota");
+		const options = {
+			provider: "openai",
+			rawRequestDump: { provider: "openai", api: "openai-completions", model: "gpt-test" },
+			capturedErrorResponse: error.captured,
+		};
+		const ordinary = await AIError.finalize(error, options);
+		expect(AIError.is(ordinary.id, UsageLimit)).toBe(true);
+
+		const controller = new AbortController();
+		controller.abort();
+		const cancelled = await AIError.finalize(error, { ...options, signal: controller.signal });
+		expect(cancelled.stopReason).toBe("aborted");
+		expect(cancelled.message).toBe("Request was aborted");
+		expect(cancelled.status).toBe(429);
+		expect(AIError.is(cancelled.id, UsageLimit)).toBe(true);
+		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
 	});
 
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {

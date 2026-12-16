@@ -6,12 +6,7 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import {
-	formatErrorMessageWithRetryAfter,
-	getHeadersFromError,
-	getShouldRetryFromHeaders,
-	stripRetryAfterHint,
-} from "../utils/retry-after";
+import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
 import { callerAbortReason, isAbortError, isBareAbortReason } from "./abort";
 import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
@@ -209,21 +204,32 @@ function normalizeFailureBody(text: string, status: number | undefined): { cause
 }
 
 /**
- * Whether the provider failure a cancellation raced is an exhausted quota: its classification carries
- * {@link Flag.UsageLimit}, or a usage-limit status says nothing else — a blank 429/402 body is a limit
- * on status alone, as on {@link finalize}'s blank-body path. A blank body that names a retry window is a
- * throttle, which stays a plain cancellation. Never throws.
+ * Whether the provider failure a cancellation raced is an exhausted quota. Classify the full formatted
+ * failure, including a captured body beyond the thrown message's cap, as the ordinary path does. A blank
+ * 429/402 body is also a limit on status alone, as on {@link finalize}'s blank-body path, unless it names
+ * a retry window — that is a throttle, which stays a plain cancellation. Never throws.
  */
-function providerReportsUsageLimit(
+async function providerReportsUsageLimit(
 	error: unknown,
 	opts: FinalizeOptions,
 	errorStatus: number | undefined,
 	currentStatus: number | undefined,
-): boolean {
+): Promise<boolean> {
 	try {
-		if (is(classifyProviderError(error, errorStatus, currentStatus, opts.api), Flag.UsageLimit)) return true;
+		const errorId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
+		if (is(errorId, Flag.UsageLimit)) return true;
+		const message = await formatMessage(error, opts);
+		const id = classifyMessage({
+			api: opts.api,
+			provider: opts.provider,
+			model: opts.model,
+			errorId,
+			errorMessage: message,
+			errorStatus: currentStatus,
+		});
+		if (is(id, Flag.UsageLimit)) return true;
 		if (!isUsageLimitStatus(currentStatus)) return false;
-		return normalizeFailureBody(formatErrorMessageWithRetryAfter(error), currentStatus).blankUsageLimit;
+		return normalizeFailureBody(message, currentStatus).blankUsageLimit;
 	} catch {
 		return false;
 	}
@@ -322,7 +328,11 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	}
 	// The quota the provider reported is such a verdict too: the cancellation that won the
 	// race must not send recovery back to the same credential as a reasonless abort.
-	if (aborted && !is(finalId, Flag.UsageLimit) && providerReportsUsageLimit(error, opts, errorStatus, currentStatus)) {
+	if (
+		aborted &&
+		!is(finalId, Flag.UsageLimit) &&
+		(await providerReportsUsageLimit(error, opts, errorStatus, currentStatus))
+	) {
 		finalId = addFlag(finalId & ~Flag.Abort, Flag.UsageLimit);
 	}
 
