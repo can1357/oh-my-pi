@@ -32,7 +32,13 @@ import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
-import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
+import {
+	extractUriScheme,
+	type InternalUrl,
+	InternalUrlRouter,
+	type SchemeSpec,
+	sessionResolveContext,
+} from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
@@ -197,7 +203,15 @@ import {
 import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
-import { parseJsonSelector, readJson, resolveJsonReadPath, splitJsonQueryTarget } from "./read-json";
+import {
+	type JsonSelector,
+	isJsonQueryText,
+	parseJsonSelector,
+	readJson,
+	resolveJsonReadPath,
+	resolveLocatedJsonReadPath,
+	splitJsonQueryTarget,
+} from "./read-json";
 import {
 	isProseSummaryPath,
 	MAX_SUMMARY_BYTES,
@@ -919,6 +933,18 @@ interface LocatedRead {
 	path: string;
 	sel?: string;
 	spec: SchemeSpec;
+	jsonSelector?: JsonSelector;
+}
+
+const JSON_SELECTOR_QUERY_KEYS = new Set(["q", "query", "raw", "compact", "offset", "limit"]);
+
+/** Do not take a selector from a URL with a protocol-owned query or fragment. */
+function parseUrlJsonSelector(url: InternalUrl, queryString: string): JsonSelector | null {
+	if (url.hash) return null;
+	for (const key of url.searchParams.keys()) {
+		if (!JSON_SELECTOR_QUERY_KEYS.has(key)) return null;
+	}
+	return parseJsonSelector(queryString);
 }
 
 interface FilesystemReadOptions {
@@ -2660,37 +2686,45 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					`Invalid selector ':${peeled.sel}' on '${peeled.path}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
 				);
 			}
-			// SSH owns arbitrary URL queries. Only a recognized read-only JSON selector
-			// is peeled here; its filter never reaches the remote path or shell.
-			const sshQuery = extractUriScheme(peeled.path) === "ssh" ? splitJsonQueryTarget(peeled.path) : null;
-			const sshSelector =
-				sshQuery &&
-				!parseInternalUrl(peeled.path).hash &&
-				[...new URLSearchParams(sshQuery.queryString).keys()].every(key =>
-					["q", "query", "raw", "compact", "offset", "limit"].includes(key),
-				)
-					? parseJsonSelector(sshQuery.queryString)
-					: null;
-			const target = await internalRouter.target(
-				sshQuery && sshSelector ? sshQuery.jsonPath : normalizedPath,
-				sessionResolveContext(this.session, { signal }),
-			);
+			// Only the file view of git:// takes JSON selectors; log, diff, and other views own their queries.
+			// Resolve the file without its query so the filter never reaches the protocol handler.
+			const urlQuery =
+				normalizedScheme === "ssh" || normalizedScheme === "git" ? splitJsonQueryTarget(peeled.path) : null;
+			if (urlQuery) {
+				const url = parseInternalUrl(peeled.path);
+				const selector =
+					normalizedScheme === "ssh" || url.rawHost.toLowerCase() === "show"
+						? parseUrlJsonSelector(url, urlQuery.queryString)
+						: null;
+				if (selector) {
+					const resource = await internalRouter.resolve(
+						urlQuery.jsonPath,
+						sessionResolveContext(this.session, { signal }),
+					);
+					if (resource.isDirectory) {
+						const kind = normalizedScheme === "ssh" ? "SSH file" : "file";
+						throw new ToolError(`JSON selectors require a regular ${kind}, not a directory.`);
+					}
+					// A Git blob that is not JSON text (an image, PDF, or source file) keeps its usual route below.
+					if (
+						normalizedScheme === "ssh" ||
+						(typeof resource.content === "string" && isJsonQueryText(urlQuery.jsonPath, resource.content))
+					) {
+						const content =
+							typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
+						return readJson(
+							this.session,
+							{ url: peeled.path, content, selector },
+							peeled.sel,
+							signal,
+							programmatic,
+						);
+					}
+				}
+			}
+			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				if (sshSelector) {
-					const resource = await internalRouter.resolve(url, sessionResolveContext(this.session, { signal }));
-					if (resource.isDirectory)
-						throw new ToolError("JSON selectors require a regular SSH file, not a directory.");
-					const content =
-						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(
-						this.session,
-						{ url: peeled.path, content, selector: sshSelector },
-						peeled.sel,
-						signal,
-						programmatic,
-					);
-				}
 				if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
@@ -2706,7 +2740,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						if (!(error instanceof McpResourceNotFoundError) || url.includes("://")) throw error;
 					}
 				} else {
-					located = { url, path: target.path, sel: target.sel, spec: target.spec };
+					// Only a located file can take this selector, not a virtual view of a file-backed scheme.
+					// Like a plain file, it ignores query keys that are not selector keys.
+					const query = target.url.hash ? null : splitJsonQueryTarget(url);
+					const selector = query && parseJsonSelector(query.queryString);
+					located = {
+						url,
+						path: target.path,
+						sel: target.sel,
+						spec: target.spec,
+						jsonSelector: selector ?? undefined,
+					};
 				}
 			}
 		}
@@ -2832,18 +2876,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
 				return readSqlite(sqlitePath, signal);
 			}
-			// local:// locates backing files without its URL query;
-			// restore it only for JSON reads, leaving other schemes' query semantics alone.
-			const jsonQuery = located?.url.indexOf("?") ?? -1;
-			const jsonScheme = jsonQuery >= 0 && located ? extractUriScheme(located.url) : null;
-			const jsonReadPath =
-				located && jsonScheme === "local"
-					? `${literalSplit.path}${located.url.slice(jsonQuery)}`
-					: literalSplit.path;
-			const jsonPath =
-				located && jsonQuery < 0
-					? null
-					: await resolveJsonReadPath(this.session, jsonReadPath, suffixCache, signal);
+			const jsonPath = located
+				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
+				: await resolveJsonReadPath(this.session, literalSplit.path, suffixCache, signal);
 			if (jsonPath) {
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));

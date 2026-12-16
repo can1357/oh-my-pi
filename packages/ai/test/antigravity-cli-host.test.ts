@@ -420,6 +420,57 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		}
 	});
 
+	it("runs a tool call whose announcement arrives late, then orders the next call after its own announcement", async () => {
+		const harness = new Harness();
+		const announcementTimeoutMs = 2_000;
+		const host = new AgyHost({
+			announcementTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						const result = options.onCall("read", { path: "a" }, sessionId);
+						// ACP lags MCP: the wait for the announcement expires before agy's tool_call update lands.
+						harness.timers.find(timer => timer.delayMs === announcementTimeoutMs && !timer.cancelled)!.callback();
+						if ((await result).isError) throw new Error("late-announced call was rejected");
+						announce(options, sessionId, "t1");
+						// The late t1 must not stand in for t2: text agy streamed before t2 belongs ahead of the call.
+						const second = options.onCall("read", { path: "b" }, sessionId);
+						// Drain microtasks so an already-credited announcement would let b park before agy's ACP channel catches up.
+						for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+						harness.emitText(options, sessionId, "reading b");
+						announce(options, sessionId, "t2");
+						await second;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			expect(parked.output.stopReason).toBe("toolUse");
+			messages.push(parked.output, readResult(parked, "A"));
+
+			const next = await step(harness, host, messages);
+			expect(next.output.stopReason).toBe("toolUse");
+			expect(next.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
+			expect(next.output.content[0]).toEqual({ type: "text", text: "reading b" });
+			messages.push(next.output, readResult(next, "B"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.content).toEqual([{ type: "text", text: "done" }]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
 	it("drops a cancelled prompt's usage when the next step runs on another model", async () => {
 		const harness = new Harness();
 		const holdLimitMs = 1_000;
