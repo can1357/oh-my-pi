@@ -157,6 +157,17 @@ describe("task.batch schema gating", () => {
 		expect(typeof items.outputSchema).toBe("object");
 	});
 
+	it("describes tools as eval-defined only when eval.tools.enabled is on", async () => {
+		const flat = wireProperties(await taskTool({ "task.batch": false, "eval.tools.enabled": true }));
+		expect(flat.tools).toMatchObject({
+			description: "Names of eval-defined tools only; built-in tools come from the agent profile.",
+		});
+		const batch = itemProperties(await taskTool({ "task.batch": true, "eval.tools.enabled": true }));
+		expect(batch.tools).toMatchObject({
+			description: "Names of eval-defined tools only; built-in tools come from the agent profile.",
+		});
+	});
+
 	it.each([false, true])("hides effort until task.enableEffort is enabled (batch: %p)", async batch => {
 		const session = createSession({ "task.batch": batch });
 		const tool = await TaskTool.create(session);

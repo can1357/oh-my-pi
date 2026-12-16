@@ -49,7 +49,13 @@ import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
-import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
+import {
+	createEvalCustomTools,
+	describeEvalTools,
+	evalToolsEnabled,
+	isBuiltinToolAvailable,
+	stripBuiltinToolNames,
+} from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
@@ -97,6 +103,30 @@ function createUsageTotals(): Usage {
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
+}
+
+/** Built-in tool names stripped from a spawn item before eval validation, keyed by item. */
+const strippedBuiltinTools = new WeakMap<object, string[]>();
+
+/** Built-ins removed from streamed spawn params, retained for speculative validation. */
+const speculativeBuiltinTools = new WeakMap<object, string[]>();
+
+function appendTaskNotices(
+	result: AgentToolResult<TaskToolDetails>,
+	notices: readonly string[],
+): AgentToolResult<TaskToolDetails> {
+	if (notices.length === 0) return result;
+	const noticeText = notices.join("\n");
+	let appended = false;
+	const content = result.content.map(part => {
+		if (!appended && part.type === "text" && typeof part.text === "string") {
+			appended = true;
+			return { ...part, text: `${part.text}\n\n${noticeText}` };
+		}
+		return part;
+	});
+	if (!appended) content.push({ type: "text", text: noticeText });
+	return { ...result, content };
 }
 
 function addUsageTotals(target: Usage, usage: Partial<Usage>): void {
@@ -311,6 +341,13 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
+/** Reject a non-array `tools`, or non-string entries, on calls that bypass the wire schema (lenient validation). */
+function validateTools(tools: unknown, label: string): string | undefined {
+	if (tools === undefined) return undefined;
+	if (Array.isArray(tools) && tools.every(name => typeof name === "string")) return undefined;
+	return `${label} has an invalid \`tools\` value. Use an array of tool-name strings.`;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -367,6 +404,8 @@ function validateSpawnParams(
 			if (effortError) return effortError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
+			const toolsError = validateTools(item.tools, label);
+			if (toolsError) return toolsError;
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
@@ -390,6 +429,7 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
+		validateTools(params.tools, "The call") ??
 		validateModel(params, "The call", settings)
 	);
 }
@@ -411,7 +451,15 @@ function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "
  */
 function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if (Array.isArray(params.tasks) && params.tasks.length > 0) {
-		return params.tasks;
+		// Copy each item before stripping: pre-execute planning and `execute`
+		// resolve separately, and the correction record keys on the stripped
+		// item — mutating the caller's `tasks[]` in place would leave the later
+		// resolve with nothing to strip and no notice to report.
+		return params.tasks.map(source => {
+			const item: TaskItem = { ...source };
+			stripBuiltinToolNames(item, strippedBuiltinTools);
+			return item;
+		});
 	}
 	const item: TaskItem = { name: params.name, agent: params.agent, task: params.task };
 	if (params.steps !== undefined) item.steps = params.steps;
@@ -421,6 +469,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("tools" in params) item.tools = params.tools;
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
+	stripBuiltinToolNames(item, strippedBuiltinTools);
 	if ("model" in params) item.model = params.model;
 	return [item];
 }
@@ -863,7 +912,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#defaultAgent(),
 				this.session.settings,
 			);
-			return typeof plan === "string" ? undefined : plan.spawns;
+			if (typeof plan === "string") return undefined;
+			return plan.spawns.map((spawn, index) => {
+				const builtins = strippedBuiltinTools.get(plan.items[index]!);
+				if (builtins) speculativeBuiltinTools.set(spawn, builtins);
+				return spawn;
+			});
 		},
 		start: (toolCallId, spawn, index, signal) => this.#startSpeculative(toolCallId, spawn, index, signal),
 	};
@@ -1087,12 +1141,31 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
-		let blocking: boolean;
+		let policy;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			policy = await this.#resolveSpawnPreflight(spawn);
 		} catch {
 			return undefined;
 		}
+		// A built-in the chosen agent lacks is re-added as an eval tool at dispatch, so the running
+		// speculative child (launched with the stripped list) would be rejected on adopt. Refuse it.
+		if (
+			(speculativeBuiltinTools.get(spawn) ?? []).some(
+				name => !isBuiltinToolAvailable(name, policy.effectiveAgent, this.session),
+			)
+		) {
+			return undefined;
+		}
+		const evalToolNames = spawn.tools ?? [];
+		if (evalToolNames.length > 0) {
+			if (this.session.getPlanModeState?.()?.enabled === true) return undefined;
+			try {
+				await describeEvalTools(this.session, evalToolNames, signal);
+			} catch {
+				return undefined;
+			}
+		}
+		const blocking = policy.effectiveAgent.blocking === true;
 		const detached = this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
@@ -1236,6 +1309,39 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 		const policies = preflights.map(preflight => preflight.policy!);
 		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
+		const toolNotices: string[] = [];
+		const unavailableBuiltins: string[] = [];
+		spawnItems.forEach((item, index) => {
+			const policy = policies[index]!;
+			for (const name of strippedBuiltinTools.get(item) ?? []) {
+				if (isBuiltinToolAvailable(name, policy.effectiveAgent, this.session)) {
+					toolNotices.push(
+						`Note: \`${name}\` is a built-in tool provided by agent \`${policy.agentName}\`; it was removed from \`tools\`, which accepts eval-defined tools only.`,
+					);
+				} else {
+					unavailableBuiltins.push(name);
+					item.tools = [...(item.tools ?? []), name];
+					const spawn = normalizedSpawnParams[index]!;
+					spawn.tools = [...(spawn.tools ?? []), name];
+				}
+			}
+		});
+		if (unavailableBuiltins.length > 0) {
+			try {
+				await describeEvalTools(this.session, unavailableBuiltins, signal);
+			} catch (error) {
+				return appendTaskNotices(
+					createTaskModeError(`Task execution failed: ${error instanceof Error ? error.message : String(error)}`),
+					toolNotices,
+				);
+			}
+		}
+		if (this.session.getPlanModeState?.()?.enabled === true && unavailableBuiltins.length > 0) {
+			return appendTaskNotices(
+				createTaskModeError("Task execution failed: Eval-defined tools are unavailable in plan mode."),
+				toolNotices,
+			);
+		}
 
 		// Execution mode is per item: an item whose agent type declares
 		// `blocking: true` runs inline on this turn (the parent waits on its
@@ -1281,7 +1387,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				signal,
 				onUpdate,
 			);
-			return appendAdvisory(result, advisory);
+			return appendTaskNotices(appendAdvisory(result, advisory), toolNotices);
 		}
 
 		// Coordination only makes sense for spawns that keep running after this
@@ -1460,7 +1566,28 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 					details: buildAsyncDetails(),
 				});
-				return appendAdvisory(
+				return appendTaskNotices(
+					appendAdvisory(
+						{
+							content: [
+								{
+									type: "text",
+									text: renderSpawnFeedback(false),
+								},
+							],
+							details: buildAsyncDetails(),
+						},
+						advisory,
+					),
+					toolNotices,
+				);
+			}
+			onUpdate?.({
+				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
+				details: buildAsyncDetails(),
+			});
+			return appendTaskNotices(
+				appendAdvisory(
 					{
 						content: [
 							{
@@ -1471,23 +1598,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						details: buildAsyncDetails(),
 					},
 					advisory,
-				);
-			}
-			onUpdate?.({
-				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
-			});
-			return appendAdvisory(
-				{
-					content: [
-						{
-							type: "text",
-							text: renderSpawnFeedback(false),
-						},
-					],
-					details: buildAsyncDetails(),
-				},
-				advisory,
+				),
+				toolNotices,
 			);
 		}
 
@@ -1555,13 +1667,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
-		return appendAdvisory(
-			{
-				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
-				...(merged.isError ? { isError: true } : {}),
-				details: buildAsyncDetails(),
-			},
-			advisory,
+		return appendTaskNotices(
+			appendAdvisory(
+				{
+					content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
+					...(merged.isError ? { isError: true } : {}),
+					details: buildAsyncDetails(),
+				},
+				advisory,
+			),
+			toolNotices,
 		);
 	}
 
