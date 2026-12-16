@@ -46,6 +46,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi, ProjectLocation, type SpillAllocation } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
+import { OfflineLeaseContention } from "./lease-client";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
@@ -3596,7 +3597,12 @@ export class SessionManager {
 			) {
 				throw new SessionMoveRefusedError(`Cannot relocate "${this.#sessionFile}": ownership was lost.`);
 			}
-			this.#storage.updateSessionOwner?.(this.#sessionId, file, { draftCwd: cwd, draftDirectories: directories });
+			try {
+				this.#storage.updateSessionOwner?.(this.#sessionId, file, { draftCwd: cwd, draftDirectories: directories });
+			} catch (error) {
+				if (error instanceof OfflineLeaseContention) throw new SessionMoveRefusedError(error.message);
+				throw error;
+			}
 		}
 	}
 

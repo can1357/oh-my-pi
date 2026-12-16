@@ -515,6 +515,46 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it("keeps a usable writer after offline enrollment is refused during a move", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-offline-move-");
+		const root = await fs.promises.realpath(dir.path());
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(root, root, storage);
+		let peer: ReturnType<typeof launchClaimant> | undefined;
+		try {
+			const { file, id, original, target } = await prepareMove(manager, root);
+			const update = storage.updateSessionOwner.bind(storage);
+			const handoff = spyOn(storage, "updateSessionOwner").mockImplementationOnce((...args) => {
+				update(...args);
+				peer = launchClaimant(path.join(daemon.dir, "claimed"), `session:${id}`);
+			});
+			try {
+				await expect(manager.moveTo(target, target)).rejects.toBeInstanceOf(SessionMoveRefusedError);
+				expect(peer).toBeDefined();
+				expect(manager.getSessionFile()).toBe(file);
+				expect(await fs.promises.readdir(target)).toEqual([]);
+				expect(() => storage.writeTextSync(file, "unowned")).toThrow();
+				expect(await Bun.file(file).text()).toBe(original);
+			} finally {
+				handoff.mockRestore();
+			}
+			manager.appendMessage({ role: "user", content: "later", timestamp: 2 });
+			await manager.flush();
+			const sibling = manager.getSessionFile();
+			if (!sibling) throw new Error("Missing continuation journal");
+			expect(journal(await Bun.file(sibling).text())).toMatchObject({
+				continuationOf: id,
+				turns: ["before", "later"],
+			});
+			expect(await Bun.file(file).text()).toBe(original);
+		} finally {
+			peer?.kill();
+			await peer?.exited;
+			await manager.close();
+		}
+	}, 30_000);
+
 	it("never treats a refused offline enrollment as ownership on retry", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-refused-enrollment-");

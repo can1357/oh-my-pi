@@ -183,7 +183,7 @@ function stopEmptyRetry(): void {
 	}
 }
 
-class OfflineLeaseContention extends Error {}
+export class OfflineLeaseContention extends Error {}
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
 	lease.error = error instanceof Error ? error : new Error(String(error));
@@ -478,8 +478,8 @@ export function localLeaseOwnerFile(profile: string, key: string): string | unde
 
 /** Reset local owner metadata without contacting the broker (a refused relocation restores the source). */
 export function restoreLocalOwnerInfo(profile: string, owner: SessionOwnerInfo): void {
-	const lease = localWriterLease(profile, `session:${owner.id}`);
-	if (lease) lease.session = { ...owner };
+	const lease = heldKeys.get(`session:${owner.id}`);
+	if (lease?.profile === profile && lease.share) lease.session = { ...owner };
 }
 
 /** This realm's stored owner metadata for a held session lease, if any. */
