@@ -1563,6 +1563,54 @@ describe("chart width", () => {
 		}
 	});
 
+	it("fits a long histogram axis title inside a narrow viewport", () => {
+		const header = "End-to-end request latency across successful production requests (ms)";
+		const table = analyzeTable(
+			[header, "Requests"],
+			Array.from({ length: 24 }, (_, at) => [`${at * 5}–${at * 5 + 4}`, String(100 + at * 10)]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("histogram");
+		const spec = buildChart(table, plan)!;
+		expect(spec.axis).toBe(header);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const title = [...svg.matchAll(/<text ([^>]*)>(End-to-end[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(title).toBeDefined();
+		const advances: Record<string, number> = {
+			E: 0.58,
+			n: 0.64,
+			d: 0.64,
+			"-": 0.37,
+			t: 0.4,
+			o: 0.62,
+			e: 0.62,
+			r: 0.42,
+			q: 0.64,
+			u: 0.64,
+			s: 0.53,
+			a: 0.62,
+			l: 0.28,
+			c: 0.55,
+			y: 0.6,
+			g: 0.64,
+			h: 0.64,
+			p: 0.64,
+			m: 0.98,
+			i: 0.28,
+			f: 0.36,
+			" ": 0.32,
+			"(": 0.4,
+			")": 0.4,
+			"…": 0.7,
+		};
+		const width = [...title!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(title!.x - width / 2).toBeGreaterThanOrEqual(0);
+		expect(title!.x + width / 2).toBeLessThanOrEqual(320);
+		expect(title!.content.endsWith("…")).toBe(true);
+	});
+
 	it("keeps Sankey node names and totals inside a narrow viewport", () => {
 		const table = analyzeTable(
 			["From", "To", "Jobs"],

@@ -1698,8 +1698,10 @@ function drawHistogram(spec: RenderSpec): Layer {
 	});
 	let height = plotBottom + 22;
 	if (spec.axis) {
-		const name = clip(spec.axis, 60);
-		parts.push(text((left + right) / 2, height + 8, name, { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
+		const center = (left + right) / 2;
+		const room = 2 * Math.min(center - PAD, spec.width - PAD - center);
+		const name = fitText(clip(spec.axis, 60), room, TICK_SIZE);
+		parts.push(text(center, height + 8, name, { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
 		height += 18;
 	}
 	return {
