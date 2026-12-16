@@ -52,4 +52,41 @@ describe("OAuthCallbackFlow port fallback policy", () => {
 		// The error fires before login() opens the browser.
 		expect(flow.authUrlCalls).toBe(0);
 	});
+
+	it("moves to the registered fallback port instead of failing a strict redirectUri", async () => {
+		const blocker = occupyPort();
+		// A port the provider has also registered: taken to learn a free number, then released for the flow.
+		const spare = occupyPort();
+		spare.release();
+		try {
+			const { flow, redirectUri, stop } = await startCallbackFlow({
+				preferredPort: blocker.port,
+				redirectUri: `http://localhost:${blocker.port}/auth/callback`,
+				callbackPath: "/auth/callback",
+				allowPortFallback: false,
+				fallbackPort: spare.port,
+			});
+			await stop();
+			expect(flow.authUrlCalls).toBe(1);
+			expect(redirectUri).toBe(`http://localhost:${spare.port}/auth/callback`);
+		} finally {
+			blocker.release();
+		}
+	});
+
+	it("names both ports when the registered fallback port is busy too", async () => {
+		const serveSpy = vi.spyOn(Bun, "serve").mockImplementation(() => {
+			throw new Error("EADDRINUSE");
+		});
+		const flow = new ProbeCallbackFlow(
+			{ onAuth: () => {}, signal: AbortSignal.timeout(1_000) },
+			{ preferredPort: 14581, redirectUri: "http://localhost:14581/callback", fallbackPort: 14583 },
+		);
+
+		const error = await flow.login().catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(ConfigurationError);
+		expect((error as Error).message).toContain("14581");
+		expect((error as Error).message).toContain("14583");
+		expect(serveSpy.mock.calls.map(([opts]) => opts.port)).toEqual([14581, 14583]);
+	});
 });

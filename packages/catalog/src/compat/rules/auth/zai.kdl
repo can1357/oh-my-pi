@@ -1,5 +1,6 @@
 auth "zai" {
 	name "Z.AI (GLM Coding Plan · API key)"
+	connected-name "Z.AI (API Key)"
 	login "api-key" {
 		auth-url "https://z.ai/manage-apikey/apikey-list"
 		instructions "Copy your API key from the dashboard"

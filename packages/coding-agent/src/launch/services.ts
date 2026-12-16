@@ -21,11 +21,12 @@ import {
 	type UnitSnapshot,
 } from "../daemon/protocol";
 import { shellProcessCommand } from "../exec/shell-process";
+import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
 import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
 import { resolveToCwd } from "../tools/path-utils";
-import { cfgLaunchEnabled, cfgLaunchPersist } from "../tools/settings";
+import { cfgLaunchEnabled, cfgLaunchOwnerNotifications, cfgLaunchPersist } from "../tools/settings";
 
 /** Unit kind of every named service. */
 const SERVICE_KIND = "proc";
@@ -69,6 +70,12 @@ interface OwnedService {
 interface ServiceSession extends ToolSession {
 	[serviceStateKey]?: {
 		owned: Map<string, OwnedService>;
+		/**
+		 * Units this session started or adopted on its lease without an owner
+		 * (`launch.ownerNotifications: false`): no owner events track them, but the
+		 * lease must still be retaken after a daemon reconnect, by key → scope.
+		 */
+		unownedLeases: Map<string, { scope: UnitScope; id: string }>;
 		listeners: Set<() => void>;
 		subscribed: boolean;
 	};
@@ -76,6 +83,7 @@ interface ServiceSession extends ToolSession {
 function serviceState(session: ToolSession): NonNullable<ServiceSession[typeof serviceStateKey]> {
 	return ((session as ServiceSession)[serviceStateKey] ??= {
 		owned: new Map(),
+		unownedLeases: new Map(),
 		listeners: new Set(),
 		subscribed: false,
 	});
@@ -107,6 +115,11 @@ export function hasLiveOwnedService(session: ToolSession): boolean {
 	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
 }
 
+/** Names already tracked by this session; reading them makes no daemon request. */
+export function liveOwnedServiceNames(session: ToolSession): string[] {
+	return [...serviceState(session).owned.keys()];
+}
+
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted || !hasLiveOwnedService(session)) return Promise.resolve();
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -125,6 +138,16 @@ function serviceOwner(session: ToolSession): string | null | undefined {
 	return session.getSessionId?.() ?? session.getAgentId?.();
 }
 
+/**
+ * Owner recorded on a unit this session starts or adopts: none when the project opts out of
+ * owner notifications (`launch.ownerNotifications: false`), unless an explicit `notify` regex
+ * needs an owner to report to.
+ */
+function openOwner(session: ToolSession, notify?: string): string | undefined {
+	if (notify === undefined && !cfgLaunchOwnerNotifications.get(session.settings)) return undefined;
+	return serviceOwner(session) ?? undefined;
+}
+
 function track(session: ToolSession, unit: UnitSnapshot): void {
 	if (unit.kind !== SERVICE_KIND) return;
 	const owner = serviceOwner(session);
@@ -138,6 +161,15 @@ function track(session: ToolSession, unit: UnitSnapshot): void {
 			scope: unit.scope,
 			leased: unit.policy.hold === "leases",
 		});
+}
+
+/** Remember a unit this session opened on its lease without an owner, so a daemon reconnect retakes the lease. */
+function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
+	const leases = serviceState(session).unownedLeases;
+	// An owned, non-lease or ended unit under this name is no longer ours to keep leased.
+	if (unit.owner !== undefined || unit.policy.hold !== "leases" || TERMINAL_STATES[unit.state])
+		leases.delete(unit.key);
+	else leases.set(unit.key, { scope: unit.scope, id: unit.id });
 }
 
 function notifyListeners(session: ToolSession): void {
@@ -187,6 +219,38 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 					});
 				});
 		}
+		// Retaken without an owner, so opting out of owner notifications stays in force.
+		for (const [key, { scope, id }] of serviceState(session).unownedLeases) {
+			client
+				.open({ kind: SERVICE_KIND, scope, key, awaitReady: false })
+				.then(result => {
+					// The name now holds a different unit (another session's replacement): it is not ours to keep.
+					if (result.unit.id !== id) {
+						// Only forget the entry this retake was for: a service this session started under the
+						// same name while the retake was pending is tracked under its own id and stays.
+						const leases = serviceState(session).unownedLeases;
+						if (leases.get(key)?.id === id) leases.delete(key);
+						if (result.lease !== undefined) {
+							void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+						}
+						return;
+					}
+					trackUnownedLease(session, result.unit);
+					// The unit turned owned or stopped living on leases: give the lease back.
+					if (
+						result.lease !== undefined &&
+						(result.unit.owner !== undefined || result.unit.policy.hold !== "leases")
+					) {
+						void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+					}
+				})
+				.catch(error => {
+					logger.warn("Failed to retake a service lease after a daemon reconnect", {
+						service: key,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+		}
 	});
 	const detach = (): void => {
 		unsubscribeNotify();
@@ -194,6 +258,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 		unsubscribe({ preservePending: true });
 		state.subscribed = false;
 		state.owned.clear();
+		state.unownedLeases.clear();
 		notifyListeners(session);
 	};
 	session.registerDisposeCallback?.(detach);
@@ -219,6 +284,13 @@ async function serviceRef(
 	name: string,
 ): Promise<{ kind: string; scope: UnitScope; key: string }> {
 	return { kind: SERVICE_KIND, scope: await sessionScope(session), key: name };
+}
+
+/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. */
+export async function listRegisteredServicePids(signal: AbortSignal): Promise<number[]> {
+	const client = await untilAborted(signal, daemonClient);
+	const { units } = await client.request({ op: "list", kind: SERVICE_KIND }, signal);
+	return units.flatMap(unit => unit.pids);
 }
 
 export async function listServices(session: ToolSession, signal?: AbortSignal): Promise<UnitSnapshot[]> {
@@ -401,7 +473,7 @@ export async function startService(
 			label: params.name,
 			proc,
 			policy,
-			owner: serviceOwner(session) ?? undefined,
+			owner: openOwner(session, params.notify),
 			replace: true,
 			awaitReady: readyInterrupt === undefined,
 			lease: !persist,
@@ -419,6 +491,7 @@ export async function startService(
 	});
 	const launched = opened.unit;
 	track(session, launched);
+	trackUnownedLease(session, launched);
 	const notifyArmed = params.notify !== undefined;
 	const readyPending = (unit: UnitSnapshot): boolean =>
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
@@ -457,10 +530,15 @@ export async function adoptService(
 	name: string,
 	pid: number,
 	signal?: AbortSignal,
-): Promise<UnitSnapshot> {
+): Promise<{ unit: UnitSnapshot; retiredJobId?: string }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(name)) throw new ToolError(SERVICE_NAME_RULE);
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
+	const retire =
+		session.asyncJobManager &&
+		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+			ownerId: session.getAgentId?.() ?? undefined,
+		});
 	const persist = cfgLaunchPersist.get(session.settings);
 	const { unit } = await request(
 		session,
@@ -471,14 +549,16 @@ export async function adoptService(
 			adopt: pid,
 			// Held like a started service: on this process's lease, or until stopped.
 			policy: persist ? { hold: "persist" } : { hold: "leases", idleMs: 0, onIdle: "stop" },
-			owner: serviceOwner(session) ?? undefined,
+			owner: openOwner(session),
 			awaitReady: false,
 			lease: !persist,
 		},
 		signal,
 	);
+	const retiredJobId = retire?.();
 	track(session, unit);
-	return unit;
+	trackUnownedLease(session, unit);
+	return { unit, retiredJobId };
 }
 
 export async function sendService(
@@ -500,6 +580,7 @@ export async function stopService(session: ToolSession, name: string, signal?: A
 		signal,
 	);
 	track(session, unit);
+	serviceState(session).unownedLeases.delete(name);
 	return unit;
 }
 
@@ -520,7 +601,8 @@ export async function restartService(session: ToolSession, name: string, signal?
 /** Remove an adopted service from the project registry without signalling its process. */
 export async function detachService(session: ToolSession, name: string, signal?: AbortSignal): Promise<UnitSnapshot> {
 	const { unit } = await request(session, { op: "detach", unit: await serviceRef(session, name) }, signal);
-	const owned = serviceState(session).owned;
+	const { owned, unownedLeases } = serviceState(session);
+	unownedLeases.delete(name);
 	if (owned.get(name)?.id === unit.id) {
 		owned.delete(name);
 		notifyListeners(session);
@@ -567,6 +649,8 @@ export async function modeService(
 		throw error;
 	}
 	track(session, unit);
+	// A quiet (ownerless) service turned session-held now lives on this lease; turned persistent or detached, it no longer does.
+	trackUnownedLease(session, unit);
 	return unit;
 }
 

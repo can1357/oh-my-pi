@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -197,6 +198,7 @@ export class SessionStatsTracker {
 		let committedCreditCost = 0;
 		let committedAcuCost = 0;
 		let hasCredits = false;
+		let tokensMissingCalls = 0;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
 		const addUsage = (usage: Usage): void => {
@@ -208,6 +210,7 @@ export class SessionStatsTracker {
 			totalTokens += usage.totalTokens;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
+			if (usage.tokensMissing) tokensMissingCalls++;
 			const credits = usage.credits;
 			if (credits !== undefined) {
 				hasCredits = true;
@@ -264,6 +267,7 @@ export class SessionStatsTracker {
 			},
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
+			...(tokensMissingCalls > 0 ? { tokensMissingCalls } : undefined),
 			...(hasCredits
 				? {
 						credits: {
@@ -307,13 +311,15 @@ export class SessionStatsTracker {
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
 			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
 			anchorIndex = activeMessages.indexOf(assistant);
 			if (anchorIndex === -1) {
 				anchorIndex = activeMessages.findIndex(
 					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
 				);
 			}
+			// A branch-local shake may have credited this anchor without altering the journal row.
+			const projected = activeMessages[anchorIndex];
+			if (projected?.role === "assistant") anchorAssistant = projected;
 		}
 
 		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
@@ -446,38 +452,20 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/**
-	 * Apply an estimated prompt-prefix reduction to the current provider anchor.
-	 *
-	 * History after the anchor is estimated live by {@link getContextBreakdown};
-	 * callers must pass only savings from entries already included in the
-	 * anchor's provider-reported prompt. Persisting the correction on the
-	 * assistant snapshot keeps reloads accurate, and the next successful
-	 * assistant response naturally replaces it with a fresh provider anchor.
-	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
-		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
-
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
-		}
+	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]> {
+		const snapshot = assistant.contextSnapshot ?? {
+			promptTokens: calculatePromptTokens(assistant.usage),
+			...this.#currentNonMessageSnapshot(),
+			compactionEpoch: this.#compactionEpoch,
+		};
+		return {
+			...snapshot,
+			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+		};
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
@@ -510,11 +498,14 @@ export class SessionStatsTracker {
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

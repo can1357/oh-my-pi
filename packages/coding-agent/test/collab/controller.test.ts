@@ -131,7 +131,7 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 				return () => state.sessionChangeCallbacks.delete(cb);
 			},
 		},
-		composer: { setText: () => {} },
+		composer: { setText: () => {}, clearDraft: () => {} },
 		statusLine: {
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.shift()?.();

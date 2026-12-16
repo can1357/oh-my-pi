@@ -9,7 +9,8 @@
  * Sentinels form a FIFO matched to replies in send order; stray DA1 replies
  * are swallowed all the same.
  */
-import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
+import * as os from "node:os";
+import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
@@ -17,17 +18,20 @@ import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
+import { kittyFilesProbeable, kittyQueryFile } from "../images/kitty";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
 import type {
 	CursorShape,
-	KeyboardScreenModes,
 	MouseTracking,
+	ScreenSwitch,
 	TerminalIdentity,
 	TerminalInput,
 	TerminalPort,
+	TerminalStdinListenerMap,
 } from "../io";
 import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
+import { windowsTerminalCellAspect } from "../caps/windows-terminal";
 import {
 	type Env,
 	hasMultiplexerSession,
@@ -97,6 +101,8 @@ export interface ProcessInputOptions {
 	readonly tmux?: TmuxRunner;
 	/** The Windows console input mode switch (native console only). Default: `@oh-my-pi/pi-natives`. */
 	readonly consoleMode?: ConsoleMode;
+	/** Reads Windows Terminal's displayed cell aspect from its settings (genuine local WT only). */
+	readonly windowsTerminalCell?: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
 	readonly decoder?: Omit<InputDecoderOptions, "clock" | "backspaceIsCtrl">;
 }
 
@@ -104,6 +110,17 @@ export interface ProcessInputOptions {
 export interface ConsoleMode {
 	enable(): number | null;
 	restore(mode: number): void;
+	/**
+	 * Read the console's input in batches on a native thread, in place of `stdin` (libuv takes
+	 * ConPTY input about 1 KiB per 10 ms, so a terminal paste of an image crawled). Returns the
+	 * stop function; null when the console cannot be read that way, and `stdin` reads it.
+	 * `onFail` hears a reader that stopped on its own (a failed console read): no input comes anymore.
+	 */
+	read?(
+		onText: (text: string) => void,
+		onResize: (columns: number, rows: number) => void,
+		onFail: (reason: string) => void,
+	): (() => void) | null;
 }
 
 const nativeConsoleMode: ConsoleMode = {
@@ -111,9 +128,30 @@ const nativeConsoleMode: ConsoleMode = {
 	restore: mode => {
 		restoreConsoleInputMode(mode);
 	},
+	read: (onText, onResize, onFail) => {
+		// Chunks the thread queued before stop still arrive after it: they belong to no session.
+		let stopped = false;
+		const reader = startConsoleInputReader((error, chunk) => {
+			if (stopped) return;
+			if (error) {
+				logger.warn("console input read failed", { error: String(error) });
+				onFail(String(error));
+				return;
+			}
+			if (chunk.columns !== undefined && chunk.rows !== undefined) onResize(chunk.columns, chunk.rows);
+			if (chunk.text) onText(chunk.text);
+		});
+		if (!reader) return null;
+		return () => {
+			stopped = true;
+			reader.stop();
+		};
+	},
 };
 
 const DA1 = "\x1b[c";
+/** Image id of the kitty file query (`a=q` keeps nothing under it). */
+const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -130,6 +168,17 @@ const PROBE_GUARD_END = "\x1b[28m\x1b[?7h\x1b8";
  * exit so the shell after us does not inherit it either.
  */
 const NORMAL_KEYS = "\x1b[?1l\x1b>";
+
+/** Raw-mode restore failures of a revoked pty (terminal closed), which needs no restoring. */
+const REVOKED_TTY_ERRNOS = ["EIO", "EBADF", "ENXIO", "ENOTTY"] as const;
+
+/** Whether `error` is a revoked-pty errno, as `.code` or as Bun's codeless "setRawMode failed with errno: <n>". */
+function isRevokedTtyError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code) return (REVOKED_TTY_ERRNOS as readonly string[]).includes(code);
+	const errno = error instanceof Error ? /setRawMode failed with errno: (\d+)$/.exec(error.message)?.[1] : undefined;
+	return errno !== undefined && REVOKED_TTY_ERRNOS.some(name => os.constants.errno[name] === Number(errno));
+}
 /** OSC 9;4 progress: indeterminate, and cleared. */
 const PROGRESS_ACTIVE = "\x1b]9;4;3\x07";
 const PROGRESS_CLEAR = "\x1b]9;4;0;\x07";
@@ -141,6 +190,8 @@ let nextNotifyProbe = 1;
 /** DECSCUSR parameters (steady shapes; 0 hands the shape back to the terminal's configuration). */
 const CURSOR_SHAPES: Readonly<Record<CursorShape, number>> = { default: 0, block: 2, underline: 4, bar: 6 };
 const MOUSE_MODES: Readonly<Record<Exclude<MouseTracking, "off">, number>> = { click: 1000, drag: 1002, any: 1003 };
+const ALTERNATE_SCROLL_ON = "\x1b[?1007h";
+const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
@@ -161,18 +212,15 @@ const EMOJI_PROBE_REPORTS = 2;
  * disagrees with the pty size waits for the SIGWINCH that makes them agree.
  */
 const HERDR_INBAND_SETTLE_MS = 500;
+/**
+ * Windows Terminal applies font and cell size settings live, which resizes the
+ * grid: its settings are re-read once a burst of resizes settles.
+ */
+const WT_CELL_REREAD_MS = 250;
 
 interface Sentinel {
 	settled: boolean;
 	settle(): void;
-}
-
-function sameCapabilities(a: TerminalCapabilities, b: TerminalCapabilities): boolean {
-	for (const key in a) {
-		const field = key as keyof TerminalCapabilities;
-		if (JSON.stringify(a[field]) !== JSON.stringify(b[field])) return false;
-	}
-	return true;
 }
 
 export class ProcessTerminalInput implements TerminalInput {
@@ -199,7 +247,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #schemeOwner: boolean;
 	/** In-band reports yield to the pty size once they disagree for long (see `#armHerdrSettle`). */
 	readonly #ptyOwnsSize: boolean;
-	readonly #baseline: TerminalCapabilities;
+	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
+	readonly #windowsTerminal: boolean;
+	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
+	#baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
 	readonly #capabilityListeners = new Set<(capabilities: TerminalCapabilities) => void>();
@@ -213,6 +264,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#wasRaw = false;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
+	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
+	#helloUnanswered = false;
 	#size: { columns: number; rows: number };
 	#sentinels: Sentinel[] = [];
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
@@ -238,6 +291,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#tmuxApcTitlesOff = false;
 	/** Console input mode to put back (native Windows console). */
 	#savedConsoleMode: number | null = null;
+	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
+	#stopConsoleReader: (() => void) | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -251,6 +306,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
+	/** The pending kitty file query's answer. */
+	#kittyFileQuery: { ok: boolean } | null = null;
 	#sixelAdvertised = false;
 	#sixelGeometry = false;
 	#forcedImages: boolean;
@@ -262,7 +319,22 @@ export class ProcessTerminalInput implements TerminalInput {
 	#cpr: PromiseWithResolvers<{ row: number; col: number } | null> | null = null;
 	/** Herdr only: drops an applied in-band report the pty size has not come to match. */
 	#cancelHerdrSettle: (() => void) | null = null;
+	/** Bumped per settings read; a read that lands after a newer one began (or after stop) is dropped. */
+	#cellAspectRead = 0;
+	#cellAspectDebounce: (() => void) | null = null;
+	/** Ends `start()`'s wait on its settings read; `#quiesce()` calls it so a stop never waits on the filesystem. */
+	#releaseCellAspectWait: (() => void) | null = null;
 	// Emoji presentation.
+	/**
+	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reported reset, so we own it.
+	 * It is set only while the writer has the alternate screen up and cleared on leaving it: some terminals (Kaku)
+	 * apply it to the normal screen too, where it would turn the wheel into history navigation instead of scrollback.
+	 * iTerm2 resets it on every `OSC 133;A` prompt mark, so it is re-asserted on each alternate-screen entry and
+	 * whenever mouse reporting turns off there.
+	 */
+	#alternateScroll = false;
+	/** The writer has the alternate screen up (see {@link switchScreen}). */
+	#alternate = false;
 	/** DEC 2027 (grapheme clustering) was reset and we set it (cleared on stop). */
 	#graphemeClustering = false;
 	/** WezTerm's Unicode version was pushed and set to 14 (popped on stop). */
@@ -273,6 +345,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#startup = false;
 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
 	#emojiProbe: { row: number; col: number }[] | null = null;
+	#lastIdempotentRestore = "";
+	#lastPopRestore = "";
 
 	constructor(port: TerminalPort, options: ProcessInputOptions = {}) {
 		this.#port = port;
@@ -293,6 +367,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
+		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
+		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
 		// A grid-owning multiplexer inside the Herdr terminal (one known only by TERM
@@ -353,7 +429,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	get tspExpected(): boolean {
-		return this.#started && this.#helloSent && isTernPane(this.#env);
+		return this.#started && this.#helloSent && !this.#helloUnanswered && isTernPane(this.#env);
 	}
 
 	onHelloSettled(listener: () => void): () => void {
@@ -364,17 +440,30 @@ export class ProcessTerminalInput implements TerminalInput {
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
+		this.#lastIdempotentRestore = "";
+		this.#lastPopRestore = "";
 		this.#enterRawMode();
-		this.#stdin.on("data", this.#onData);
+		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
+		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
+		if (this.#savedConsoleMode !== null) {
+			this.#stopConsoleReader =
+				this.#consoleMode.read?.(
+					this.#onData,
+					(columns, rows) => this.#resize({ columns, rows }),
+					() => this.#disconnected("stdin failed"),
+				) ?? null;
+		}
+		if (!this.#stopConsoleReader) this.#stdin.on("data", this.#onData);
 		this.#stdin.on("end", this.#onEnd);
 		this.#stdin.on("close", this.#onClose);
 		this.#stdin.on("error", this.#onError);
-		this.#stdin.resume();
+		if (!this.#stopConsoleReader) this.#stdin.resume();
 		this.#stdout.on("resize", this.#onOsResize);
 		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
 		this.#events.on("exit", this.#onExit);
 		this.#size = this.#osSize();
-		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
+		// Awaited with the probes: the first frame (a resumed transcript's images included) lays images out with it.
+		const cellAspect = this.#windowsTerminal ? this.#awaitCellAspect() : undefined;
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
 		this.#rearmPaste = this.#multiplexer === "tmux";
 		this.#startup = true;
@@ -399,7 +488,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 		const { promise: timeout, resolve } = Promise.withResolvers<void>();
 		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
-		await Promise.race([Promise.all([keyboard, background, modes]), timeout]);
+		await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), timeout]);
 		cancel();
 		this.#startup = false;
 	}
@@ -455,6 +544,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
 		this.#schemeDebounce = null;
+		this.#cellAspectDebounce = null;
+		this.#releaseCellAspectWait?.();
 		this.#reportedDark = null;
 		this.#cancelHerdrSettle = null;
 		while (this.#sentinels.length) this.#sentinels[0]!.settle();
@@ -469,11 +560,26 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#syncCprPending();
 
-		this.#port.write(this.#restoreSequence());
+		const idempotentRestore = this.#idempotentRestoreSequence();
+		const popRestore = this.#popRestoreSequence();
+		this.#lastIdempotentRestore = idempotentRestore;
+		this.#lastPopRestore = popRestore;
+		this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
 		this.#rearmPaste = false;
+	}
+
+	restoreSequence(options?: { readonly idempotentOnly?: boolean }): string {
+		const idempotent = this.#started ? this.#idempotentRestoreSequence() : this.#lastIdempotentRestore;
+		if (options?.idempotentOnly) return idempotent;
+		const pop = this.#started ? this.#popRestoreSequence() : this.#lastPopRestore;
+		return `${idempotent}${pop}`;
+	}
+
+	stdinListeners(): TerminalStdinListenerMap {
+		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
 	stop(): void {
@@ -484,6 +590,8 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#drain?.finish();
 			this.#drain = undefined;
 			this.#decoder.clear();
+			this.#stopConsoleReader?.();
+			this.#stopConsoleReader = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -523,6 +631,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#glyphPhase = "idle";
 		this.#helloSent = false;
 		this.#graphemeClustering = false;
+		this.#alternateScroll = false;
+		this.#alternate = false;
 		this.#unicodeVersionPushed = false;
 		this.#graphemeStatus = null;
 		this.#identity = { ...this.#identity, richNotifications: false };
@@ -550,7 +660,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		if (tracking === this.#mouse) return;
 		let out = this.#mouse === "off" ? "" : `\x1b[?${MOUSE_MODES[this.#mouse]}l`;
-		out += tracking === "off" ? "\x1b[?1006l" : `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
+		if (tracking !== "off") out += `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
+		else out += this.#alternateScroll && this.#alternate ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
 		this.#mouse = tracking;
 		this.#port.write(out);
 	}
@@ -607,22 +718,44 @@ export class ProcessTerminalInput implements TerminalInput {
 		return request.promise;
 	}
 
+	/**
+	 * Ask whether the terminal loads kitty images from our files (`t=f`), naming `path` (a PNG):
+	 * true when it answers OK ahead of the query's DA1 sentinel. Unanswered (a terminal that ignores
+	 * the query answers DA1 alone), refused, or not asked (see `kittyFilesProbeable`; nothing is
+	 * written then): false. Bounded by the startup probe wait.
+	 */
+	queryKittyFile(path: string): Promise<boolean> {
+		const query = kittyQueryFile(path, KITTY_FILE_QUERY_ID);
+		const probeable = kittyFilesProbeable(this.#env, { images: this.#capabilities.images, ssh: this.#identity.ssh });
+		if (!this.#started || !probeable || query === null || this.#kittyFileQuery) return Promise.resolve(false);
+		const answer = { ok: false };
+		this.#kittyFileQuery = answer;
+		const { promise: timeout, resolve } = Promise.withResolvers<void>();
+		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
+		return Promise.race([this.#probe(query, () => {}), timeout]).then(() => {
+			cancel();
+			if (this.#kittyFileQuery === answer) this.#kittyFileQuery = null;
+			return answer.ok;
+		});
+	}
+
 	passthrough(sequence: string): string {
 		return wrapPassthrough(sequence, this.#multiplexer);
 	}
 
-	keyboardScreenModes(): KeyboardScreenModes {
+	switchScreen(alternate: boolean): ScreenSwitch {
+		this.#alternate = alternate;
+		const scroll = this.#alternateScroll ? (alternate ? ALTERNATE_SCROLL_ON : ALTERNATE_SCROLL_OFF) : "";
 		if (this.#kittyFlags !== null) {
 			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
-			return {
-				enterAlt: `\x1b[>${this.#kittyFlags}u`,
-				leaveAltBefore: "\x1b[<u",
-				leaveAltAfter: `\x1b[=${this.#kittyFlags};1u`,
-			};
+			return alternate
+				? { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` }
+				: { before: `\x1b[<u${scroll}`, after: `\x1b[=${this.#kittyFlags};1u` };
 		}
 		// modifyOtherKeys is one global flag: re-assert on entry, never reset on exit.
-		return { enterAlt: this.#modifyOtherKeys ? "\x1b[>4;2m" : "", leaveAltBefore: "", leaveAltAfter: "" };
+		if (alternate) return { before: "", after: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}` };
+		return { before: scroll, after: "" };
 	}
 
 	// ── Lifecycle internals ───────────────────────────────────────────────
@@ -644,18 +777,15 @@ export class ProcessTerminalInput implements TerminalInput {
 		try {
 			stdin.setRawMode(this.#wasRaw);
 		} catch (error) {
-			// A revoked pty (terminal closed) cannot be restored and needs no restoring.
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "EIO" || code === "EBADF" || code === "ENXIO" || code === "ENOTTY") return;
+			if (isRevokedTtyError(error)) return;
 			throw error;
 		}
 	}
 
-	#restoreSequence(): string {
+	#idempotentRestoreSequence(): string {
 		let out = this.#progress ? PROGRESS_CLEAR : "";
 		if (this.#reportFocus) out += "\x1b[?1004l";
 		if (this.#mouse !== "off") out += `\x1b[?${MOUSE_MODES[this.#mouse]}l\x1b[?1006l`;
-		if (this.#kittyFlags !== null) out += "\x1b[<u";
 		if (this.#modifyOtherKeys) out += "\x1b[>4;0m";
 		if (this.#win32Input) out += "\x1b[?9001l";
 		if (this.#inBandResize) out += "\x1b[?2048l";
@@ -667,8 +797,15 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#cursorShape !== undefined && this.#cursorShape !== "default") out += "\x1b[0 q";
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
 		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
-		if (this.#titlePushed) out += "\x1b[23;0t";
+		if (this.#alternateScroll) out += ALTERNATE_SCROLL_OFF;
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
+		return out;
+	}
+
+	#popRestoreSequence(): string {
+		let out = "";
+		if (this.#kittyFlags !== null) out += "\x1b[<u";
+		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
 	}
@@ -743,7 +880,38 @@ export class ProcessTerminalInput implements TerminalInput {
 	#resize(size: { columns: number; rows: number }): void {
 		if (size.columns === this.#size.columns && size.rows === this.#size.rows) return;
 		this.#size = size;
+		if (this.#windowsTerminal && this.#started) {
+			this.#cellAspectDebounce?.();
+			this.#cellAspectDebounce = this.#schedule(WT_CELL_REREAD_MS, () => {
+				this.#cellAspectDebounce = null;
+				void this.#readCellAspect();
+			});
+		}
 		for (const listener of this.#resizeListeners) listener(size.columns, size.rows);
+	}
+
+	#readCellAspect(): Promise<void> {
+		const read = ++this.#cellAspectRead;
+		return this.#readWindowsTerminalCell(this.#env, this.#platform).then(
+			cellAspect => {
+				if (this.#started && read === this.#cellAspectRead) this.#update({ cellAspect });
+			},
+			(error: unknown) => {
+				logger.debug("pi-tui: Windows Terminal cell aspect read failed", { error: String(error) });
+			},
+		);
+	}
+
+	/** The startup read, as a wait that also ends when `#quiesce()` releases it. */
+	#awaitCellAspect(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const release = (): void => {
+			if (this.#releaseCellAspectWait === release) this.#releaseCellAspectWait = null;
+			resolve();
+		};
+		this.#releaseCellAspectWait = release;
+		void this.#readCellAspect().finally(release);
+		return promise;
 	}
 
 	#schedule(ms: number, fn: () => void): () => void {
@@ -760,7 +928,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#update(patch: Partial<TerminalCapabilities>): void {
 		const next = { ...this.#capabilities, ...patch };
-		if (sameCapabilities(next, this.#capabilities)) return;
+		if (Bun.deepEquals(next, this.#capabilities)) return;
 		this.#capabilities = next;
 		for (const listener of this.#capabilityListeners) listener(next);
 	}
@@ -804,8 +972,8 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#modeQueries(): string {
 		// DECRQM: synchronized output, in-band resize, color-scheme reports, bracketed paste,
-		// xterm scroll-to-bottom on output/keypress.
-		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p";
+		// xterm scroll-to-bottom on output/keypress, alternate scroll.
+		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p\x1b[?1007$p";
 		// Grapheme clustering (emoji presentation widths); a multiplexer's grid decides those itself.
 		if (!insideMultiplexer(this.#env)) out += "\x1b[?2027$p";
 		// XTVERSION and the cell size in pixels. iTerm2 answers `CSI 16 t` in points, so it is also asked
@@ -847,6 +1015,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		const env = this.#env;
 		const override = env.PI_TUI_NATIVE;
 		if (override === "0") return "PI_TUI_NATIVE=0";
+		// Tern's own per-run switch, which its SDKs and agent CLI wrappers honor too; `PI_TUI_NATIVE=1` doesn't override it.
+		if (env.TERN_TSP === "0") return "TERN_TSP=0";
 		// tmux makes APC bodies the pane title unless the hosting terminal asked for TSP through `@tern-tsp`.
 		if (env.TMUX) {
 			return tmuxSessionSpeaksTsp(env, this.#tmux) ? null : "inside a tmux session without the @tern-tsp option";
@@ -892,12 +1062,35 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#notifyProbe = null;
 		if (this.#glyphPhase === "support") this.#glyphPhase = "idle";
 		// Tern answers the `hello` ahead of DA1; tmux answers DA1 itself, so its DA1 says nothing.
-		if (this.#helloSent && this.#multiplexer !== "tmux")
+		if (this.#helloSent && this.#multiplexer !== "tmux") {
+			if (!this.#capabilities.tsp) this.#onHelloUnanswered();
 			for (const listener of this.#helloSettledListeners) listener();
+		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+	}
+
+	/**
+	 * No Tern reads this pane: a `TERM_PROGRAM=tern` here was inherited by an
+	 * emulator launched from a Tern shell (an editor's xterm.js terminal), which
+	 * must not get Tern's profile (Kitty Unicode placeholders, OSC 99). Identify
+	 * it without that name; what the probes reported stands.
+	 */
+	#onHelloUnanswered(): void {
+		this.#helloUnanswered = true;
+		if (this.#identity.id !== "tern") return;
+		const detected = detectTerminal(this.#env, {
+			platform: this.#platform,
+			conpty: this.#conpty,
+			tmux: this.#tmux,
+			inheritedProgram: true,
+		});
+		this.#identity = { ...detected.identity, version: this.#identity.version };
+		this.#baseline = detected.capabilities;
+		const { truecolor, colors, hyperlinks, textSizing, images, styledUnderlines } = detected.capabilities;
+		this.#update({ truecolor, colors, hyperlinks, textSizing, images, styledUnderlines });
 	}
 
 	/** Whether to measure the U+FE0F advance: an unknown profile that 2027 did not settle, still in startup. */
@@ -1117,6 +1310,9 @@ export class ProcessTerminalInput implements TerminalInput {
 				this.#settleCursor(position);
 				return;
 			}
+			case "kittyGraphics":
+				if (this.#kittyFileQuery && reply.id === KITTY_FILE_QUERY_ID) this.#kittyFileQuery.ok = reply.ok;
+				return;
 			case "da2":
 			case "dsr":
 				return;
@@ -1166,6 +1362,14 @@ export class ProcessTerminalInput implements TerminalInput {
 				}
 				if (on || this.#graphemeClustering) this.#setVs16Wide(true);
 				else if (status === 4) this.#setVs16Wide(false);
+				return;
+			case 1007:
+				// Pages on the alternate screen without mouse reporting scroll by the wheel's arrow keys.
+				// Reset but settable (iTerm2's default): ours to set, on the alternate screen only.
+				if (status === 2 && !this.#alternateScroll) {
+					this.#alternateScroll = true;
+					if (this.#alternate) this.#port.write(ALTERNATE_SCROLL_ON);
+				}
 				return;
 			case 1010:
 			case 1011:

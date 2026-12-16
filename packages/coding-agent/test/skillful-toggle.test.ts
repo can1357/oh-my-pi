@@ -26,7 +26,7 @@ describe("skillful setting and /skillful session toggle", () => {
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
-	const sharedDir = TempDir.createSync("@pi-skillful-shared-");
+	const sharedDir = TempDir.createSync("pi-skillful-shared-");
 	const sharedAuthStorage = createInMemoryAuthStorage();
 	const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, sharedDir.join("models.yml"));
 	let session: AgentSession | undefined;
@@ -122,6 +122,28 @@ describe("skillful setting and /skillful session toggle", () => {
 		const found = notices(s);
 		expect(found).toHaveLength(1);
 		const content = found[0].role === "custom" ? found[0].content : "";
+		expect(content).toContain("skill://<name>");
+		expect(content).not.toContain("- test-skill:");
+	});
+
+	it("drops an extension-hidden skill from the listing but keeps it loadable (#21279)", async () => {
+		const s = await createSession();
+		await s.setSkillHidden("test-skill", true);
+		expect(promptText(s)).not.toContain("- test-skill:");
+		expect(s.skills.some(skill => skill.name === "test-skill")).toBe(true);
+		await s.setSkillHidden("test-skill", false);
+		expect(promptText(s)).toContain("- test-skill:");
+	});
+
+	it("keeps an extension-hidden skill out of the mid-session skillful notice (#21279)", async () => {
+		const s = await createSession({ skillful: false });
+		await s.setSkillHidden("test-skill", true);
+		s.agent.appendMessage(userMessage("earlier work"));
+		const promptBefore = s.agent.state.systemPrompt;
+		expect(await s.toggleSkillful()).toBe(true);
+		expect(s.agent.state.systemPrompt).toBe(promptBefore);
+		const [notice] = notices(s);
+		const content = notice?.role === "custom" ? notice.content : "";
 		expect(content).toContain("skill://<name>");
 		expect(content).not.toContain("- test-skill:");
 	});

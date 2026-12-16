@@ -13,6 +13,7 @@
  * nodes carry the data, the look decides the rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { HubRecentLine } from "../pickers/agent-hub";
@@ -93,9 +94,37 @@ export interface ToolLook {
 
 const looks = new Map<string, ToolLook>();
 
-/** Register the look `key` (a tool name, or a shared look a view names in `term.look`). */
+/** Nodes whose look already failed and was logged. */
+const failedNodes = new WeakSet<UiNode>();
+
+/**
+ * Register the look `key` (a tool name, or a shared look a view names in `term.look`). Views carry
+ * model-supplied args before validation: a look that throws on wrong-typed ones paints the generic card.
+ */
 export function defineToolLook(key: string, look: ToolLook): void {
-	looks.set(key, look);
+	if (key === "default") {
+		looks.set(key, look);
+		return;
+	}
+	looks.set(key, {
+		...look,
+		paint: (node, cx) => {
+			try {
+				return look.paint(node, cx);
+			} catch (error) {
+				const fallback = looks.get("default");
+				if (!fallback) throw error;
+				if (!failedNodes.has(node)) {
+					failedNodes.add(node);
+					logger.warn("Tool look failed; painting the generic card", {
+						look: key,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				return fallback.paint(node, cx);
+			}
+		},
+	});
 }
 
 /** The look registered as `key`. */

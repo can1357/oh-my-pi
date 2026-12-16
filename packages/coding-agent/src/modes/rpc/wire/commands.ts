@@ -200,16 +200,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "live_start",
-		doc: "Start a live voice session bound to this session; returns the voice in use.",
+		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 		params: { "voice?": "string", "instructions?": "string" },
-		result: { voice: "string" },
+		result: { "voice?": "string" },
 		unwrap: "voice",
 	},
 	{
 		name: "live_connect",
 		doc: "Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
 		params: { sdpOffer: "string", "voice?": "string", "instructions?": "string" },
-		result: { voice: "string", sdpAnswer: "string" },
+		result: { "voice?": "string", sdpAnswer: "string" },
 	},
 	{ name: "live_stop", doc: "Stop the live voice session, if any." },
 	{
@@ -439,7 +439,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "btw",
 		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
-		params: { question: "string", "recordId?": "string" },
+		params: {
+			question: "string",
+			"recordId?": "string",
+			"inject?": doc(
+				"boolean",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.",
+			),
+		},
 		result: { record: "BtwHistoryRecord" },
 		unwrap: "record",
 	},

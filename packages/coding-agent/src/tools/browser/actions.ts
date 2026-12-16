@@ -3,6 +3,8 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
+import { AgentRegistry } from "../../registry/agent-registry";
+import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
@@ -43,6 +45,7 @@ import {
 	type AcquireTabResult,
 	acquireTab,
 	cancelIdleCloseForOwner,
+	claimTabName,
 	getTab,
 	listTabs,
 	releaseAllTabs,
@@ -50,6 +53,8 @@ import {
 	releaseIdleTabsForOwner,
 	releaseTab,
 	runInTab,
+	sameAllowedDomains,
+	type TabOpener,
 	type TabSession,
 	type TernTabSession,
 	ternBlocksTaken,
@@ -414,6 +419,11 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
+	const opener = tabOpener(session);
+	const held = getTab(name);
+	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
+	// ancestor's that the open would close to reopen.
+	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
@@ -497,7 +507,7 @@ async function openBrowser(
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
-			return await openOnKind(session, name, params, details, kind, remainingMs, notes, signal);
+			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
@@ -514,8 +524,11 @@ async function openBrowser(
 				throw error;
 			}
 			// A Tern, WebKit or cmux tab under this name whose window or host went away still holds the
-			// name: release that one (and only that one) so the next browser's tab can take it.
-			if (getTab(name)?.kindTag === kind.kind) {
+			// name: release that one (and only that one) so the next browser's tab can take it. Another
+			// agent may have opened it meanwhile: that tab is not this open's to release.
+			const stale = getTab(name);
+			if (stale?.kindTag === kind.kind) {
+				claimTabName(stale, opener, "replace");
 				await releaseTab(name, { kill: false, timeoutMs }).catch(() => false);
 			}
 			logger.debug("Browser backend unavailable; falling back", {
@@ -598,18 +611,76 @@ function automaticWslRelay(kind: BrowserKind, session: ToolSession): RelayKind |
 	return getWslNetworkingMode() === "mirrored" ? kind : undefined;
 }
 
-function matchingTab(name: string, kind: BrowserKind): TabSession | undefined {
+/**
+ * The tab an open of `name` on `kind` reuses. Another agent's tab is refused (`claimTabName`), and so is a tab on
+ * another browser, which the caller is told to close only when it is its own.
+ */
+function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSession | undefined {
 	const existing = getTab(name);
-	if (existing && browserKey(existing.browser.kind) !== browserKey(kind)) {
-		throw new ToolError(
-			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
-		);
+	if (!existing) return undefined;
+	if (browserKey(existing.browser.kind) === browserKey(kind)) {
+		claimTabName(existing, opener, "reuse");
+		return existing;
 	}
-	return existing;
+	claimTabName(existing, opener, "replace");
+	throw new ToolError(
+		`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
+	);
+}
+
+/**
+ * Whether an open with `params` closes `tab` to reopen it, as far as the parameters alone tell: another browser for
+ * an explicit `app: "webkit"`, worker-init options, or another dialog policy or domain list.
+ */
+function replacesTab(tab: TabSession, params: BrowserParams): boolean {
+	return (
+		(params.app === "webkit" && tab.kindTag !== "webkit") ||
+		(params.init_scripts?.length ?? 0) > 0 ||
+		params.downloads !== undefined ||
+		params.user_agent !== undefined ||
+		params.insecure === true ||
+		(params.dialogs !== undefined && params.dialogs !== tab.dialogPolicy) ||
+		(params.allowed_domains !== undefined && !sameAllowedDomains(params.allowed_domains, tab.allowedDomains))
+	);
+}
+
+/**
+ * The calling agent as `acquireTab` records and checks it: its owner ids and the live agents it descends from, by
+ * their session keys. Those are the live agents whose current transcript tree holds the caller's, at any depth and
+ * whatever happened to the agents between them (parked, revived, restored, or the ancestor resuming another
+ * conversation), and, for agents without transcripts, the chain of live spawners (`parentSessionKey`). A registry id
+ * alone proves nothing: ids are reused after an agent ends, and separate registries each hold a `Main`.
+ */
+function tabOpener(session: ToolSession): TabOpener {
+	const ownerAgentId = session.getAgentId?.() ?? undefined;
+	const ownerAgentKey = session.getAgentSession?.()?.instanceKey;
+	const registry = session.agentRegistry ?? AgentRegistry.global();
+	const ancestorAgentKeys: string[] = [];
+	let ref = ownerAgentId === undefined ? undefined : registry.get(ownerAgentId);
+	if (ref?.session?.instanceKey !== ownerAgentKey) ref = undefined;
+	while (ref?.parentId !== undefined && ref.parentSessionKey !== undefined) {
+		const key = ref.parentSessionKey;
+		const parent = registry.get(ref.parentId);
+		if (parent?.session?.instanceKey !== key || ancestorAgentKeys.includes(key)) break;
+		ancestorAgentKeys.push(key);
+		ref = parent;
+	}
+	const sessionFile = session.getSessionFile();
+	if (sessionFile) {
+		for (const agent of registry.list()) {
+			const key = agent.session?.instanceKey;
+			const file = agent.session?.sessionFile;
+			if (!key || !file || file === sessionFile || key === ownerAgentKey || ancestorAgentKeys.includes(key))
+				continue;
+			if (sessionFileBelongsToRoot(sessionFile, file)) ancestorAgentKeys.push(key);
+		}
+	}
+	return { ownerSessionId: tabOwnerId(session), ownerAgentId, ownerAgentKey, ancestorAgentKeys };
 }
 
 async function openOnKind(
 	session: ToolSession,
+	opener: TabOpener,
 	name: string,
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
@@ -622,9 +693,12 @@ async function openOnKind(
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
+	const bound = getTab(name);
+	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
+	if (bound) claimTabName(bound, opener, "reuse");
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
-	const boundKind = getTab(name)?.browser.kind;
-	let existing = wslRelay && (!boundKind || boundKind.kind === "relay") ? undefined : matchingTab(name, kind);
+	const boundKind = bound?.browser.kind;
+	if (!wslRelay || (boundKind !== undefined && boundKind.kind !== "relay")) matchingTab(name, kind, opener);
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
 	if (params.insecure && kind.kind === "relay") {
 		throw new ToolError(
@@ -664,7 +738,7 @@ async function openOnKind(
 	try {
 		if (wslRelay) {
 			kind = await resolveWslRelay(wslRelay, openSignal, boundKind?.kind === "relay" ? boundKind : undefined);
-			existing = matchingTab(name, kind);
+			matchingTab(name, kind, opener);
 			stage = `launching or connecting to the browser (${describeKind(kind)})`;
 		}
 		const browser = await untilAborted(openSignal, () =>
@@ -698,14 +772,17 @@ async function openOnKind(
 				resolveInitScriptSources(params.init_scripts, session.cwd),
 			);
 			// Worker-init options cannot be applied to a live tab: recycle it so the
-			// reopened tab starts with them.
-			if (
-				existing &&
-				(initScripts.length > 0 ||
-					params.downloads !== undefined ||
-					params.user_agent !== undefined ||
-					params.insecure === true)
-			) {
+			// reopened tab starts with them. The tab is read again here: the one checked
+			// above may have closed since and another agent's taken the name.
+			const recycled =
+				initScripts.length > 0 ||
+				params.downloads !== undefined ||
+				params.user_agent !== undefined ||
+				params.insecure === true
+					? matchingTab(name, kind, opener)
+					: undefined;
+			if (recycled) {
+				claimTabName(recycled, opener, "replace");
 				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
 				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
 				stage = `opening tab ${JSON.stringify(name)}`;
@@ -727,7 +804,7 @@ async function openOnKind(
 					insecure: params.insecure,
 					visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
 					signal: openSignal,
-					ownerSessionId: tabOwnerId(session),
+					...opener,
 					// Omitted stays undefined: creation defaults it to false
 					// while reuse by the owner leaves a set value alone.
 					persist: params.persist,

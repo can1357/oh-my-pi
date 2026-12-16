@@ -126,7 +126,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 	const textual = type => {
 		const base = String(type || "").split(";")[0].trim().toLowerCase();
 		return base.startsWith("text/") || base.endsWith("+json") || base.endsWith("+xml") ||
-			["application/json", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base);
+			["application/json", "application/x-ndjson", "application/graphql", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base);
 	};
 	const headerRecord = headers => {
 		const out = {};

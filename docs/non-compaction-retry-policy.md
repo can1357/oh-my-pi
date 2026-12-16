@@ -85,7 +85,7 @@ Flow (`#handleRetryableError`):
 3. Calculate whether the current model's retry budget is exhausted.
 4. Classify the error, parse retry timing, and compute capped jittered backoff: `min(retry.baseDelayMs * 2^(attempt-1), 8000ms) * (75–100% jitter)`. Stale OpenAI Responses replay errors reset the provider session and use delay `0`.
 5. For usage limits, apply a successful credential switch or banked Claude/Codex reset immediately when the corresponding reset policy permits it; otherwise wait for the earlier of the provider hint and the next temporarily blocked sibling credential.
-6. A `reasoning_extraction` classifier refusal of a request that replayed other models' reasoning as text (`demotedReasoningBlocks > 0`), on a model whose catalog sets `classifier-cot-extraction`, with retry budget left, is retried once on the same model with delay `0` and that reasoning omitted (`omitDemotedReasoning`), before any fallback chain. The session keeps omitting it on such models for its main and side requests; the decision is not saved, so a reloaded session relearns it from its next such refusal. A refusal that outlives the strip continues with the next step.
+6. A `reasoning_extraction` refusal gets a same-model retry if the request carried demoted reasoning (omit it) or stopped mid-stream with replay-safe output (resample). If the same model refuses that retry, the configured fallback chain gets the next attempt. If no fallback takes over, only a refusal that streamed reasoning alone qualifies for one further request at a lower supported effort, within `retry.maxRetries`. No user instructions or tool results are rewritten or sent to an auxiliary model. The effort change is for one inference, not the rest of the session; an unchanged minimum effort or a further refusal ends recovery.
 7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A switch uses delay `0`; classifier refusals and account-policy denials otherwise only continue when a credential or model switch succeeds. Thinking-loop redirects stay on the same model; a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
 8. If the current model's retry budget is exhausted, stop unless a model switch or confirmed credential reset permits continuation. A fallback model receives a fresh retry budget; credential recovery keeps the cumulative count. Known thinking-only stream-close routes have a one-retry cap rather than the full configured budget.
 9. If the final delay exceeds `retry.maxDelayMs` and no credential/model switch happened, emit final failure without sleeping, except an authoritative usage-reset wait explicitly allowed by `retry.waitForUsageReset`.
@@ -262,6 +262,19 @@ Final failure surfacing:
 - TUI shows: `Retry failed after N attempts: <finalError>`
 - Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream
+
+### ACP notifications
+
+ACP delivers retry progress through JSON-RPC extension notifications.
+
+| Method | Params |
+| --- | --- |
+| `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+
+`sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
+
+Error messages omit local HTTP request diagnostics. The agent buffers these live notifications until the client knows the session. Session replay reads the stored transcript.
 
 ## Permanent stop conditions
 

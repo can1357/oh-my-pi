@@ -153,10 +153,10 @@ export class CredentialHealth implements HealthApi {
 				const credentialType = entry.credential.type;
 				const providerKey = providerTypeKey(provider, credentialType);
 				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
-				// A block under a scope the strategy can vouch for must still fetch
-				// a probe report, or it outlives the recovery that report would
-				// prove: no report means no reconciliation, so the credential idles
-				// until the clock runs out even after quota is restored.
+				// A block under a scope the strategy can vouch for must still read
+				// its report: the refresh that read starts reconciles the block, or
+				// the credential idles until the clock runs out even after quota
+				// is restored.
 				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
 					return {
 						credentialId: entry.id,
@@ -169,11 +169,7 @@ export class CredentialHealth implements HealthApi {
 				let report: UsageReport | null;
 				try {
 					report = await raceSignal(
-						this.#deps.usage.report(provider, entry.credential, {
-							baseUrl: options.baseUrl,
-							timeoutMs: this.#deps.usage.requestTimeoutMs,
-							signal: options.signal,
-						}),
+						this.#deps.usage.known(provider, entry.credential, options),
 						options.signal,
 						"usage fetch aborted",
 					);

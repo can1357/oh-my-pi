@@ -58,7 +58,7 @@ darwin_helper(
 darwin_helper(
     name = "capture_darwin_helper",
     src = "src/desktop/macos/capture/helper.m",
-    frameworks = ["AppKit", "ScreenCaptureKit", "CoreGraphics"],
+    frameworks = ["AppKit", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo"],
     minimum_macos = "14.0",
 )
 
@@ -66,6 +66,25 @@ darwin_helper(
     name = "keymap_darwin_helper",
     src = "src/desktop/macos/keymap-helper.m",
     frameworks = ["Carbon"],
+)
+
+darwin_helper(
+    name = "presenter_darwin_helper",
+    src = "src/desktop/presenter/helper.m",
+    frameworks = ["AppKit", "CoreGraphics"],
+)
+
+darwin_helper(
+    name = "agent_cursor_darwin_helper",
+    src = "src/desktop/cursor/helper.m",
+    frameworks = ["AppKit", "CoreGraphics"],
+)
+
+darwin_helper(
+    name = "system_audio_darwin_helper",
+    src = "src/desktop/system_audio/helper.m",
+    frameworks = ["Foundation", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "AudioToolbox"],
+    minimum_macos = "13.0",
 )
 
 # Apple Foundation Models bridge (src/applefm/build-bridge.sh): a bridge.swift
@@ -173,6 +192,9 @@ rust_shared_library(
             ":capture_darwin_helper",
             ":keymap_darwin_helper",
             ":input_release_helper",
+            ":presenter_darwin_helper",
+            ":agent_cursor_darwin_helper",
+            ":system_audio_darwin_helper",
         ],
         "//conditions:default": [":oauth_callback_relay"],
     }),
@@ -187,6 +209,9 @@ rust_shared_library(
             "OMP_CAPTURE_DARWIN_HELPER": "$(execpath :capture_darwin_helper)",
             "OMP_KEYMAP_DARWIN_HELPER": "$(execpath :keymap_darwin_helper)",
             "OMP_INPUT_RELEASE_HELPER": "$(execpath :input_release_helper)",
+            "OMP_PRESENTER_DARWIN_HELPER": "$(execpath :presenter_darwin_helper)",
+            "OMP_AGENT_CURSOR_DARWIN_HELPER": "$(execpath :agent_cursor_darwin_helper)",
+            "OMP_SYSTEM_AUDIO_HELPER": "$(execpath :system_audio_darwin_helper)",
         },
         "//conditions:default": {
             "OMP_OAUTH_RELAY_BINARY": "$(execpath :oauth_callback_relay)",

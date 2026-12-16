@@ -9,7 +9,8 @@
  * ({@link TspConnection.assume}) instead of waiting for the reply; the real
  * reply, when it comes, replaces what was assumed ({@link TspConnection.onHello}).
  *
- * Blob delivery: on the connection's first frame, blobs are asked about with a
+ * Blob delivery: on the connection's first frame referencing blobs (a resumed
+ * transcript's, built after the surface opened), they are asked about with a
  * `blobs` query (when the terminal lists the `blobs` feature) so ones it kept
  * from an earlier session are not resent; unanswered for
  * {@link BLOB_REPLY_MS}, they are uploaded anyway. Later blobs are uploaded
@@ -21,10 +22,13 @@ import {
 	TSP_DEFAULT_CREDITS,
 	TSP_KINDS,
 	TSP_VERSION,
+	type TspAudioEndpoint,
 	type TspEvent,
+	type TspReply,
 	type TspVerb,
 } from "@oh-my-pi/pi-wire";
 import type { InputEvent, TerminalDriver } from "../driver/contract";
+import { CONPTY_CHUNK_BYTES } from "../driver/output/sink";
 import { type Accessor, batch, type Signal, signal } from "../reactive";
 import {
 	decodeTspEvent,
@@ -32,6 +36,7 @@ import {
 	encodeHelloQuery,
 	encodeTsp,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 	type TspHelloOptions,
 	type TspHelloReply,
@@ -98,6 +103,13 @@ export interface TspConnectOptions extends TspHelloOptions {
 }
 
 type EventListener = (event: TspEvent) => void;
+type ReplyListener = (reply: TspReply) => void;
+
+/** The remote viewers that can host this pane's live audio (the latest `audio-endpoints` event). */
+export interface TspAudioEndpoints {
+	readonly endpoints: readonly TspAudioEndpoint[];
+	readonly active?: string;
+}
 
 /**
  * Where a connection's `hello` stands: `assumed` ({@link TspConnection.assume},
@@ -106,8 +118,15 @@ type EventListener = (event: TspEvent) => void;
  */
 export type HelloConfirmation = "assumed" | "confirmed" | "unsupported";
 
+/**
+ * The largest APC body sent, whatever the terminal allows: with its header and terminator a chunk
+ * fits the smallest write the output sink makes, which then never ends inside one, where another
+ * writer's bytes would make the terminal reject the whole message.
+ */
+const MAX_APC_BODY = CONPTY_CHUNK_BYTES - 1024;
+
 function apcLimitOf(hello: TspHelloReply): number {
-	return hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT;
+	return Math.min(hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT, MAX_APC_BODY);
 }
 
 function creditsOf(hello: TspHelloReply): number {
@@ -126,9 +145,15 @@ export class TspConnection {
 	readonly visible: Signal<boolean>;
 	/** The window reads and shows this pane's checkout itself (the `checkout` event): no git or pull-request read here. */
 	readonly checkout: Signal<boolean>;
+	/**
+	 * The latest `audio-endpoints` event (sent once the program lists `live-audio`), kept so a reader
+	 * that starts after it arrived still sees it; undefined before any.
+	 */
+	readonly audioEndpoints: Signal<TspAudioEndpoints | undefined>;
 	readonly #features: Signal<ReadonlySet<string>>;
 	readonly #reader = new TspChunkReader();
 	readonly #listeners = new Set<EventListener>();
+	readonly #replyListeners = new Set<ReplyListener>();
 	readonly #helloListeners = new Set<(confirmed: boolean) => void>();
 	#hello: TspHelloReply;
 	#apcLimit: number;
@@ -157,6 +182,7 @@ export class TspConnection {
 		this.reduceMotion = signal(hello.reduceMotion === true);
 		this.visible = signal(true);
 		this.checkout = signal(false);
+		this.audioEndpoints = signal<TspAudioEndpoints | undefined>(undefined);
 		this.#features = signal<ReadonlySet<string>>(new Set(hello.features ?? []));
 		this.#kinds = signal<ReadonlySet<string>>(new Set(hello.kinds));
 		this.#unsubscribe = driver.onInput(event => this.#onInput(event));
@@ -270,13 +296,19 @@ export class TspConnection {
 		return () => this.#listeners.delete(listener);
 	}
 
+	/** Subscribe to the terminal's replies to the program's own queries (all but `hello` and `blobs`). */
+	onReply(listener: ReplyListener): () => void {
+		this.#replyListeners.add(listener);
+		return () => this.#replyListeners.delete(listener);
+	}
+
 	/** Send one message, chunked to the APC limit. */
 	send(verb: TspVerb, body: string, params?: Readonly<Record<string, string>>): void {
 		this.driver.writeRaw(encodeTsp(verb, body, params, this.apcLimit));
 	}
 
 	sendJson(verb: TspVerb, value: unknown): void {
-		this.send(verb, JSON.stringify(value));
+		this.send(verb, stringifyTspJson(value));
 	}
 
 	/**
@@ -289,9 +321,9 @@ export class TspConnection {
 			if (this.#held.has(id) || this.#asking.has(id) || !getBlob(id)) continue;
 			if (!fresh.includes(id)) fresh.push(id);
 		}
+		if (fresh.length === 0) return;
 		const first = this.#firstPass;
 		this.#firstPass = false;
-		if (fresh.length === 0) return;
 		if (!first || !this.hasFeature("blobs")) {
 			for (const id of fresh) this.#upload(id);
 			return;
@@ -320,6 +352,7 @@ export class TspConnection {
 		this.#cancelBlobWait = undefined;
 		this.#reader.clear();
 		this.#listeners.clear();
+		this.#replyListeners.clear();
 	}
 
 	/**
@@ -376,7 +409,11 @@ export class TspConnection {
 		if (message.verb === "r") {
 			const reply = decodeTspReply(message.body);
 			if (reply?.r === "blobs") this.#answerBlobs(reply.have);
-			else if (reply?.r === "hello" && this.#confirmation === "assumed") this.#confirm(reply);
+			else if (reply?.r === "hello") {
+				if (this.#confirmation === "assumed") this.#confirm(reply);
+			} else if (reply) {
+				for (const listener of this.#replyListeners) listener(reply);
+			}
 			return;
 		}
 		if (message.verb !== "e") return;
@@ -407,6 +444,12 @@ export class TspConnection {
 				break;
 			case "checkout":
 				this.checkout.set(event.shown);
+				break;
+			case "audio-endpoints":
+				this.audioEndpoints.set({
+					endpoints: event.endpoints,
+					...(event.active === undefined ? {} : { active: event.active }),
+				});
 				break;
 			case "gone":
 				for (const id of event.ids) {

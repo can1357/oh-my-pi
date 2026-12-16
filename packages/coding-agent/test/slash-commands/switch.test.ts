@@ -25,7 +25,7 @@ describe("/model and /switch slash commands", () => {
 		const h = harness();
 		expect(await h.run(input)).toBe(true);
 		expect(h.showModelSelector.mock.calls).toEqual([args]);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it.each([

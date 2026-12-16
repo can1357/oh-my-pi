@@ -339,6 +339,130 @@ describe("agent bridging across subagent workers", () => {
 		);
 	});
 
+	it("routes messages for a session-less agent to a worker's bus receiver, and drops it with the worker", async () => {
+		const { worker, probe } = await startWorker();
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "running",
+			runsElsewhere: true,
+		});
+		await probe.receive("Remote");
+		const bus = IrcBus.global();
+		expect(bus.hasReceiver("Remote")).toBe(true);
+
+		expect((await bus.send({ from: "Main", to: "Remote", body: "ping" })).outcome).toBe("injected");
+		expect(await bus.send({ from: "Main", to: "Remote", body: "refuse" })).toMatchObject({
+			outcome: "failed",
+			error: expect.stringContaining("refused in worker"),
+		});
+		expect(await probe.received("Remote")).toEqual(["ping"]);
+
+		worker.terminate("killed by test");
+		await waitFor(() => !bus.hasReceiver("Remote"));
+		// Nothing drives it any more: it must not stay `running`. With no transcript there is nothing to park.
+		expect(AgentRegistry.global().get("Remote")?.status).toBe("aborted");
+		expect((await bus.send({ from: "Main", to: "Remote", body: "after" })).outcome).toBe("failed");
+	});
+
+	it("holds the home worker after a disposing session's last hold ends, until its dispose answers", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Only", {});
+		await probe.holdDispose("Only");
+		const remote = mirrorOf(liveRef("Only").session);
+		expect(worker.load).toBe(1);
+
+		const disposing = remote.dispose();
+		// `closed` goes out as the home begins disposing and ends the session's own hold.
+		await waitFor(() => remote.closed);
+		expect(worker.load).toBe(1);
+
+		await probe.releaseTeardown();
+		await disposing;
+		expect(worker.load).toBe(0);
+	});
+
+	it("holds the home worker while main awaits a worker agent's release hook after its session closed", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Owned", {});
+		await probe.adopt("Owned", { holdRelease: true });
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Owned"));
+
+		const releasing = lifecycle.release("Owned");
+		// The session's dispose answered and its holds are gone; main now awaits the release hook.
+		await waitFor(async () => (await probe.held()) === 1);
+		expect(worker.load).toBe(1);
+
+		await probe.releaseTeardown();
+		await releasing;
+		expect(worker.load).toBe(0);
+	});
+
+	it.each([
+		{ held: "its dispose", hold: "dispose", before: undefined, signalled: 0 },
+		{ held: "its release hook", hold: "release", before: undefined, signalled: 1 },
+		{ held: "the dispose of a park started before teardown", hold: "dispose", before: "park", signalled: 0 },
+		{ held: "the dispose of a release started before teardown", hold: "dispose", before: "release", signalled: 0 },
+		{ held: "a revive started before teardown", hold: "revive", before: "revive", signalled: 1 },
+	] as const)(
+		"stops holding the home worker at lifecycle teardown's deadline while $held is held",
+		async ({ hold, before, signalled }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck", { holdRelease: hold === "release", holdRevive: hold === "revive" });
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			if (hold === "dispose") await probe.holdDispose("Stuck");
+			if (before === "park") void lifecycle.park("Stuck");
+			if (before === "release") void lifecycle.release("Stuck");
+			if (before === "revive") {
+				await lifecycle.park("Stuck");
+				void lifecycle.ensureLive("Stuck").catch(() => {});
+			}
+			if (before) await waitFor(async () => (await probe.held()) === 1);
+
+			await lifecycle.dispose(Date.now() + 50);
+
+			// The held call never answers before the deadline; past it, it no longer keeps the worker.
+			await waitFor(async () => (await probe.held()) === 1);
+			await waitFor(() => worker.load === 0, 2_000);
+			expect(worker.alive).toBe(true);
+			// A worker-side hook or reviver gets main's deadline signal over the link.
+			await waitFor(async () => (await probe.abortsSeen()) === signalled);
+			await probe.releaseTeardown();
+		},
+	);
+
+	it.each([
+		{ first: "earlier", deadlines: [50, 1_000] },
+		{ first: "later", deadlines: [1_000, 50] },
+	] as const)(
+		"keeps the hold until the latest deadline when two lifecycle teardowns run at once, $first deadline first",
+		async ({ deadlines }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck");
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			await probe.holdDispose("Stuck");
+			const remote = mirrorOf(liveRef("Stuck").session);
+
+			const teardowns = deadlines.map(ms => lifecycle.dispose(Date.now() + ms));
+			// Real time: what is under test is the lifecycle's own deadline timer passing 50 ms.
+			await Bun.sleep(150);
+			await waitFor(() => remote.closed);
+
+			expect(worker.load).toBe(1);
+			await Promise.all(teardowns);
+			await waitFor(() => worker.load === 0, 2_000);
+			await probe.releaseTeardown();
+		},
+	);
+
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
 		await probe.open("Parked", { sessionFile: "/tmp/agents-bridge-parked.jsonl", gated: true });

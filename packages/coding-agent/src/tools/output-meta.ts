@@ -11,7 +11,7 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
@@ -420,10 +420,7 @@ export function outputMeta(): OutputMetaBuilder {
 /**
  * Append output notice to tool result content if meta is present.
  */
-function appendOutputNotice(
-	content: (TextContent | ImageContent)[],
-	meta: OutputMeta | undefined,
-): (TextContent | ImageContent)[] {
+function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
@@ -558,7 +555,9 @@ async function spillLargeResultToArtifact(
 		for (const part of textParts) totalBytes += Buffer.byteLength(part, "utf-8");
 		if (totalBytes <= threshold) return result;
 	}
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const joined = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	// This join can reconstruct a multiline secret split across content blocks.
+	const fullText = context?.toolSecrets?.sanitizeText(joined) ?? joined;
 
 	// Save the full output as an artifact so the elided bytes stay recoverable.
 	// In a persistent session this hits `Bun.write`, which can throw (disk full,
@@ -595,8 +594,8 @@ async function spillLargeResultToArtifact(
 				maxLines: tailLines,
 			});
 
-	// Replace text blocks with single truncated block, keep images
-	const newContent: (TextContent | ImageContent)[] = [];
+	// Replace text blocks with single truncated block, keep non-text media blocks
+	const newContent: UserContentBlock[] = [];
 	for (const block of result.content) {
 		if (block.type !== "text") {
 			newContent.push(block);
@@ -705,7 +704,8 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	const processed = await spillLargeResultToArtifact(safe, toolName, context);
 	const meta: OutputMeta | undefined = processed.details?.meta;
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
@@ -723,7 +723,8 @@ async function wrappedExecute(
 	let own: AgentToolResult;
 	let result: AgentToolResult;
 	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
 		if (context?.programmatic) return own;
@@ -749,7 +750,7 @@ async function wrappedExecute(
 		result = await shape({
 			tool: this.name,
 			toolCallId,
-			args: params,
+			args: context.toolSecrets?.sanitizeArguments(params, this.name) ?? params,
 			own,
 			result,
 			signal,

@@ -2,7 +2,8 @@
  * `bash`: a shell call as one rounded frame.
  *
  * The command (dim `$ cd … && ENV=…` prefix, highlighted command) on top,
- * an `Output` section with the output's tail, and the facts in the bottom
+ * an `Output` section with the cards of the tool commands the run invoked
+ * and then the output's tail, and the facts in the bottom
  * edge: the live clock while running, then wall time / timeout, job and
  * service state, exit code. A call still waiting is tinted and accent-ruled;
  * a settled run is ruled by its outcome.
@@ -99,7 +100,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	let header: string | undefined;
 	if (term.header) {
 		const glyph = !term.result
-			? statusIcon(cx, cx.spinnerInterval === 0 ? "pending" : "running")
+			? statusIcon(cx, props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running")
 			: outcome === "success"
 				? theme.fg("accent", theme.symbols.symbol("tool.bash"))
 				: statusIcon(cx, outcome === "running" ? "pending" : outcome === "warning" ? "warning" : "error");
@@ -133,18 +134,19 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
-	// Tool commands the run invoked lead the output.
-	const cards: string[] = [];
+	// The output section: tool commands the run invoked lead what it printed.
+	const shown: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		shown.push(...toolCommandRows(child, cx, frameInner(width), expanded));
 	}
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
+	if (shown.length > 0 && outputLines.length > 0) shown.push("");
+	shown.push(...(expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width))));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (term.liveClock) {
@@ -162,7 +164,6 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 				head: header,
 				sections: [
 					command,
-					...(cards.length > 0 ? [{ lines: cards }] : []),
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
 						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),

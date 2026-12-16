@@ -2,10 +2,11 @@
  * Shared pieces of the `omp.tool.*` terminal looks: the rounded frame with a
  * head in its top edge, labelled section dividers and a footer in its bottom
  * edge; status glyphs (spinner while running); the expand hints collapsed
- * bodies end with.
+ * bodies end with; the bounds of JSON bodies.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { JsonLimits } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -73,12 +74,11 @@ export function frameRow(theme: Theme, width: number, row: string, border = "dim
 	return `${v} ${padTo(row, frameInner(width))} ${v}`;
 }
 
-/** A row filled with a background that survives the row's own resets. */
-function fillRow(theme: Theme, key: string | undefined, row: string, width: number): string {
-	const padded = padTo(row, width);
-	if (!key) return padded;
+/** A row as wide as its frame, filled with a background that survives the row's own resets. */
+function fillRow(theme: Theme, key: string | undefined, row: string): string {
+	if (!key) return row;
 	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
-	return fill ? fill.call(theme, key, padded) : theme.bg(key, padded);
+	return fill ? fill.call(theme, key, row) : theme.bg(key, row);
 }
 
 /** The rows of a rounded frame: lines wrap at the inner width. */
@@ -89,14 +89,19 @@ export function frameRows(theme: Theme, width: number, spec: FrameSpec, rowTags?
 	const rows = [edgeRow(theme, width, box.topLeft, box.topRight, spec.head, border)];
 	// Each row's section-line tag (filled into `rowTags` when given).
 	const tags: (string | undefined)[] = [undefined];
+	// Rows known to take exactly `width` cells: content rows are padded to the inner width between
+	// one-cell rules, so they need no cutting or padding below.
+	const exact: boolean[] = [false];
+	const contentExact = width >= 4 && visibleWidth(box.vertical) === 1;
 	let tag: string | undefined;
-	const push = (row: string): void => {
+	const push = (row: string, fits = false): void => {
 		rows.push(row);
 		tags.push(tag);
+		exact.push(fits);
 	};
 	const content = (line: string): void => {
 		const wrapped = wrap(line.trimEnd(), Math.max(1, inner));
-		for (const part of wrapped.length > 0 ? wrapped : [""]) push(frameRow(theme, width, part, border));
+		for (const part of wrapped.length > 0 ? wrapped : [""]) push(frameRow(theme, width, part, border), contentExact);
 	};
 	spec.sections.forEach((section, index) => {
 		tag = undefined;
@@ -114,18 +119,19 @@ export function frameRows(theme: Theme, width: number, spec: FrameSpec, rowTags?
 		foot === undefined ||
 		visibleWidth(` ${foot} `) <= width - visibleWidth(`${box.bottomLeft}${box.horizontal.repeat(LEAD)}`) - 1;
 	if (foot !== undefined && !footFits)
-		for (const wrapped of wrap(foot, Math.max(1, inner))) push(frameRow(theme, width, wrapped, border));
+		for (const wrapped of wrap(foot, Math.max(1, inner))) push(frameRow(theme, width, wrapped, border), contentExact);
 	push(edgeRow(theme, width, box.bottomLeft, box.bottomRight, footFits ? foot : undefined, border));
 	if (rowTags) rowTags.push(...tags);
-	return rows.map((row, index) =>
-		fillRow(
-			theme,
-			spec.band !== undefined && tags[index] === spec.band ? "selectedBg" : spec.bg,
-			truncate(row, width, ""),
-			width,
-		),
-	);
+	return rows.map((row, index) => {
+		const key = spec.band !== undefined && tags[index] === spec.band ? "selectedBg" : spec.bg;
+		return fillRow(theme, key, exact[index] ? row : padTo(truncate(row, width, ""), width));
+	});
 }
+
+/** JSON body of a collapsed tool: one level of wide containers open, six rows. */
+export const COLLAPSED_JSON: JsonLimits = { open: 1, rows: 6, scalar: 60 };
+/** JSON body of an expanded tool, and a tool's args. */
+export const EXPANDED_JSON: JsonLimits = { open: 5, rows: 200, scalar: 2000 };
 
 /** The bracketed hint to expand tool output, dim. */
 export function expandHint(theme: Theme): string {
@@ -182,6 +188,7 @@ export function statusGlyph(node: UiNode, cx: PaintContext): string {
 
 /** Ms a running tool has been running at the terminal clock (its `age` when no start time is known). */
 export function runningMs(props: ToolProps, cx: PaintContext): number {
+	if (!isActive(props)) return props.took ?? 0;
 	const startedAt = props.term?.startedAt;
 	return startedAt === undefined ? (props.age ?? 0) : Math.max(0, cx.now() - startedAt);
 }
@@ -211,6 +218,11 @@ export function statusLine(theme: Theme, line: StatusLine): string {
 	const meta = (line.meta ?? []).map(headerText).filter(part => part.trim().length > 0);
 	if (meta.length > 0) out += ` ${theme.fg("dim", meta.join(theme.symbols.symbol("sep.dot")))}`;
 	return out;
+}
+
+/** The glyph of theme icon `name` (e.g. from `opIcon`), the extension tool icon when the preset has none. */
+export function toolIcon(theme: Theme, name: string): string {
+	return theme.symbols.icon(name) || theme.symbols.icon("icon.extensionTool");
 }
 
 /** A status glyph by name, styled as tool headers draw it (`running` is the spinner). */

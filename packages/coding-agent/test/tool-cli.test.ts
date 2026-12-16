@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { z } from "@oh-my-pi/omptype/zod";
 import {
 	ToolCliUsageError,
 	TOOL_CLI_INPUT_LIMIT_BYTES,
@@ -74,6 +75,9 @@ describe("parseToolArgs", () => {
 		[["--no-no-cache"], noCache, { no_cache: false }],
 		[["--no-cache"], cache, { cache: false }],
 		[["--cache=false"], cache, { cache: false }],
+		[["--cache", "true"], cache, { cache: true }],
+		[["--cache", "false"], cache, { cache: false }],
+		[["--no-cache", "true"], obj({ cache: bool, text: str }, ["text"]), { cache: false, text: "true" }],
 		// Root help/json are CLI metadata (JSON-only); nested ones stay flags.
 		[
 			["--json", '{"help":true,"json":false}', "--nested.help", "--nested.json=false"],
@@ -215,12 +219,21 @@ describe("tool command help and runner", () => {
 		}
 	});
 
+	it("lists and accepts a Zod record as a JSON object flag", async () => {
+		const schema = z.object({ tags: z.record(z.string(), z.string()).optional() }).toJsonSchema();
+		expect(renderToolHelp({ name: "fixture", schema })).toContain("--tags <JSON_OBJECT>");
+		expect(await parse(schema, ["--tags", '{"team":"ops"}'])).toEqual({ tags: { team: "ops" } });
+	});
+
 	it("lists the fields of array items, which no flag spells out (#21045)", () => {
 		const item = obj(
 			{
 				name: { type: "string", description: "Item name." },
 				weight: { type: "number" },
-				meta: obj({ tag: { type: "string", enum: ["a", "b"] } }, ["tag"]),
+				meta: obj(
+					{ tag: { type: "string", enum: ["a", "b"] }, labels: { ...obj({}), additionalProperties: str } },
+					["tag", "labels"],
+				),
 				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
 			},
 			["name", "meta"],
@@ -235,6 +248,7 @@ describe("tool command help and runner", () => {
 				"      .name <STRING>  Item name.  (required)",
 				"      .weight <NUMBER>",
 				"      .meta.tag {a|b}  (required)",
+				"      .meta.labels <JSON_OBJECT>  (required)",
 				"      .parts <JSON_OBJECT>[]",
 				"      .parts[].id <INTEGER>  (required)",
 				"",
@@ -249,7 +263,9 @@ describe("tool command help and runner", () => {
 		[["-h"], help, []],
 		[[], usage("missing required argument `text`\nfixture: run `fixture --help`"), []],
 		[["--bogus"], usage("unknown flag `--bogus`\nfixture: run `fixture --help`"), []],
-		[["hello", "--help"], usage("--help cannot be combined with invocation arguments"), []],
+		[["hello", "--help"], help, []],
+		[["--text", "hello", "-h"], help, []],
+		[["--", "--help"], { stdout: "ok\n", stderr: "", exitCode: 0 }, [{ text: "--help", i: "Invoking fixture" }]],
 		// Executes with parsed arguments and the injected protocol intent.
 		[["hello"], { stdout: "ok\n", stderr: "", exitCode: 0 }, [{ text: "hello", i: "Invoking fixture" }]],
 	])("answers %j from the live definition", async (argv, expected, expectedCalls) => {

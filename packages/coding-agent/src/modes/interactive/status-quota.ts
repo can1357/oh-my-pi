@@ -7,7 +7,7 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import { RETRY_AFTER_WINDOW_ID, type UsageReport } from "@oh-my-pi/pi-ai";
+import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -20,6 +20,7 @@ import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status
 const MONTHLY_SUBSCRIPTION_PROVIDERS: Readonly<Record<string, true>> = {
 	"alibaba-token-plan": true,
 	cursor: true,
+	"google-ai-ultra": true,
 	"opencode-go": true,
 };
 
@@ -125,7 +126,7 @@ export function quotaFromReports(
 			const modelId = normalizeScopeValue(limit.scope.modelId);
 			if (modelId && modelId !== activeModelId) continue;
 			const rawTier = limit.scope.tier;
-			const planType = report.metadata?.planType;
+			const planType = usageSubscriptionPlan(report) ?? report.metadata?.planType;
 			// Scoped tiers win; plan-wide tiers label otherwise-untiered windows.
 			const tier =
 				(typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined) ??

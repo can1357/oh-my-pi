@@ -40,7 +40,7 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 	let refreshCount: number;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-auto-scope-");
+		tempDir = TempDir.createSync("pi-auto-scope-");
 		const agentDir = tempDir.path();
 		configPath = path.join(agentDir, "config.yml");
 		authStorage = createInMemoryAuthStorage();
