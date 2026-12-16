@@ -62,22 +62,29 @@ describe("config CLI schema coverage", () => {
 		expect(JSON.parse(output)).toMatchObject({ modelRoles: { type: "record" } });
 	});
 
-	it("reports the value written to config.yml and the layer that still overrides it", async () => {
-		const overlayPath = path.join(agentDir(), "overlay.yml");
-		await Bun.write(overlayPath, "compaction:\n  enabled: false\n");
-		const previousConfigFiles = process.env.PI_CONFIG_FILES;
-		process.env.PI_CONFIG_FILES = overlayPath;
-		try {
-			expect(await runConfigJson({ action: "set", key: "compaction.enabled", value: "true", flags: {} })).toEqual({
-				key: "compaction.enabled",
-				value: true,
-				overriddenBy: "overlay",
-			});
-		} finally {
-			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
-			else process.env.PI_CONFIG_FILES = previousConfigFiles;
-		}
-	});
+	it.each([
+		{ overlay: "false", value: "true" },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the saved value.
+		{ overlay: "null", value: "false" },
+	])(
+		"reports the value written to config.yml and the overlay $overlay that still overrides it",
+		async ({ overlay, value }) => {
+			const overlayPath = path.join(agentDir(), "overlay.yml");
+			await Bun.write(overlayPath, `compaction:\n  enabled: ${overlay}\n`);
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			process.env.PI_CONFIG_FILES = overlayPath;
+			try {
+				expect(await runConfigJson({ action: "set", key: "compaction.enabled", value, flags: {} })).toEqual({
+					key: "compaction.enabled",
+					value: value === "true",
+					overriddenBy: "overlay",
+				});
+			} finally {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			}
+		},
+	);
 
 	it("loads PI_CONFIG_FILES overlays in path-list order", async () => {
 		const overlays = ["high", "max"].map(level => path.join(agentDir(), `${level}-overlay.yml`));

@@ -233,6 +233,29 @@ describe("CfgProtocolHandler", () => {
 		expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
 	});
 
+	it("reports a saved value an overlay's null keeps at the default", async () => {
+		await using dir = TempDir.createSync("omp-cfg-null-overlay-");
+		const overlay = path.join(dir.path(), "overlay.yml");
+		await Bun.write(overlay, YAML.stringify({ advisor: { enabled: null } }));
+		// Ambient overlays would join the layers under test.
+		const previousConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		const settings = await Settings.loadIsolated({
+			cwd: dir.path(),
+			agentDir: path.join(dir.path(), "agent"),
+			configFiles: [overlay],
+		}).finally(() => {
+			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+			else process.env.PI_CONFIG_FILES = previousConfigFiles;
+		});
+		const asked = captureApproval(settings);
+
+		const shadowed = await write("cfg://advisor/enabled/save", "true", settings);
+		expect(asked[0]?.shadowedBy).toContain("--config overlay");
+		expect(shadowed.details?.cfg?.effective).toBe("false");
+		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
+	});
+
 	it("reports a saved bash.patterns list as applied under project rules that prepend to it", async () => {
 		await using dir = TempDir.createSync("omp-cfg-merged-list-");
 		const agentDir = path.join(dir.path(), "agent");
