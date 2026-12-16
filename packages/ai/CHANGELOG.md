@@ -7,6 +7,14 @@
 - Added `auth_credential_pauses` persistence and `AuthStorage.pauses` so accounts can be paused immediately, on a future `startsAtMs` delay, until `untilMs`, or when remaining quota drops to or below `belowRemainingPct` without disabling the credential row or stopping OAuth refresh ([#23106](https://github.com/can1357/oh-my-pi/pull/23106) by [@wtfsayo](https://github.com/wtfsayo)).
 - Added `hardReservePct` and `allowExtraUsage` to `auth.accountPolicies`; both hard-skip matching accounts before strict and last-resort routing and fail closed with the pause reasons when no fallback key remains ([#23106](https://github.com/can1357/oh-my-pi/pull/23106) by [@wtfsayo](https://github.com/wtfsayo)).
 
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
+- Updating the managed `agy` binary deletes downloaded releases older than the previous one
+
+### Fixed
+
+- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
+- OpenAI "your prompt was flagged as potentially violating our usage policy" refusals now end the request instead of being resent, including when a gateway relays them as a 5xx ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
 
