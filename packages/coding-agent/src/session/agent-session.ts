@@ -11509,10 +11509,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// abort() bumps #promptGeneration and can land while waiting or while image
 		// normalization above is still in flight. #promptWithMessage below
 		// captures its own generation fresh at entry, so it cannot see this race and
-		// would dispatch a brand-new turn as if the abort never happened. Drop the
-		// prompt here instead — same contract as #promptWithMessage's own
-		// generation-race checks further down.
-		if (this.#promptGeneration !== preflightGeneration) {
+		// would dispatch a brand-new turn as if the abort never happened. Disposal
+		// leaves the generation unchanged, so recheck closing here too: preprocessing
+		// may have outlived queue recording and disconnected persistence. Drop the
+		// prompt instead — same contract as #promptWithMessage's generation-race checks.
+		if (this.#closing || closingAtSubmission || this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
