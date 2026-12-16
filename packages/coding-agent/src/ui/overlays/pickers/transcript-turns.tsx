@@ -16,8 +16,10 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
+import { isCold } from "../../../session/cold-store";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
 import { imageContent, selectorMessages, textContent } from "../../../session/transcript/transcript-entry";
+import { copyAssistantForDisplay } from "../../../session/transcript/transcript-render-helpers";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
@@ -47,12 +49,14 @@ function TurnBlocks(props: {
 		return <UserMessage model={{ richText, images: imageContent(message.content), promptZones: false }} />;
 	}
 	if (message?.role !== "assistant") return null;
+	// The reply paints after the tool results have displaced its content from the selector's cache.
+	const reply = isCold(message, "content") ? copyAssistantForDisplay(message) : message;
 	const expanded = untrack(props.expanded);
 	const blocks: JSXNode[] = [
-		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
+		<AssistantMessageBlock model={{ message: reply, finalized: true, expandThinking: props.expanded }} />,
 	];
 	let reads: ReadGroup | undefined;
-	for (const part of message.content) {
+	for (const part of reply.content) {
 		if (part.type !== "toolCall") continue;
 		const result = messages.find(
 			(entry): entry is Extract<AgentMessage, { role: "toolResult" }> =>

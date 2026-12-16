@@ -180,16 +180,17 @@ function termTail(entries: readonly TranscriptEntryLike[]): readonly TranscriptE
 }
 
 /** Word patterns of a filter query, matched against lowercased text: whole Latin words, substrings otherwise. */
-function filterPatterns(query: string): RegExp[] {
+function filterPatterns(query: string): { word: string; pattern: RegExp }[] {
 	return query
 		.toLowerCase()
 		.split(/\s+/)
 		.filter(Boolean)
 		.map(word => {
 			const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-			return /^[\p{Script=Latin}\p{N}_]+$/u.test(word)
+			const pattern = /^[\p{Script=Latin}\p{N}_]+$/u.test(word)
 				? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "u")
 				: new RegExp(escaped, "u");
+			return { word, pattern };
 		});
 }
 
@@ -533,10 +534,14 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		return found;
 	});
 	const query = computed(() => filter()?.text ?? "");
+	// Keep one failed query word per turn, not its payload. A missing substring rules out any
+	// extension; a boundary miss only rules out that word ("file" can grow into "files" or "file.txt").
+	const misses = new Map<string, { word: string; partial: boolean }>();
 	/** The turns of the current path the filter shows; every one that shows anything without a query. */
 	const matches = computed((): readonly number[] => {
 		const lane = main();
 		const patterns = filterPatterns(query());
+		if (!patterns.length) misses.clear();
 		const shown: number[] = [];
 		// A reply's page items share one match. Keep the answer, not a search copy of every tool result.
 		let searched: string | undefined;
@@ -545,8 +550,15 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			if (!lane.shows(index)) continue;
 			const turnId = lane.turns[index]!.turnId;
 			if (patterns.length && searched !== turnId) {
-				const text = lane.text(index);
-				matched = patterns.every(pattern => pattern.test(text));
+				const miss = misses.get(turnId);
+				if (miss && patterns.some(({ word }) => (miss.partial ? word === miss.word : word.includes(miss.word)))) {
+					matched = false;
+				} else {
+					const text = lane.text(index);
+					const failed = patterns.find(({ pattern }) => !pattern.test(text));
+					matched = !failed;
+					if (failed) misses.set(turnId, { word: failed.word, partial: text.includes(failed.word) });
+				}
 				searched = turnId;
 			}
 			if (matched) shown.push(index);

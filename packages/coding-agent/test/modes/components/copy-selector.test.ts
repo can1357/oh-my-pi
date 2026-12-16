@@ -24,7 +24,9 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CopySelector } from "../../../src/ui/overlays/pickers/copy-selector";
+import { TurnViews } from "../../../src/ui/overlays/pickers/transcript-turns";
 import { mountOverlay } from "../../helpers/overlay-terminal";
+import { nodeText } from "../../helpers/transcript-text";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
@@ -183,6 +185,32 @@ describe("copy selector", () => {
 		expect(sources[2]!.entry).toBe(entries[2]!);
 		for (const { message } of entries) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
 		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
+	});
+
+	it("loads a stowed eval call once for the tool card and the reply painted after its result", () => {
+		const code = "print(42)\n".repeat(250);
+		const assistant = reply([text("Checking totals."), call("eval", "eval", { language: "py", code })], "toolUse");
+		const output = result("eval", "eval", `${"42\n".repeat(750)}all done`);
+		const store = ColdStore.open(os.tmpdir())!;
+		store.stow(assistant, "content");
+		store.stow(output, "content");
+		const load = Object.getOwnPropertyDescriptor(assistant, "content")!.get!;
+		const read = vi.fn(() => load.call(assistant));
+		Object.defineProperty(assistant, "content", { get: read });
+
+		const painted = createRoot(dispose => {
+			try {
+				const blocks = new TurnViews().blocks("a", [assistant, output]);
+				return blocks.map(block => nodeText(block)).join("\n");
+			} finally {
+				dispose();
+			}
+		});
+		expect(painted).toContain("Checking totals.");
+		expect(painted).toContain("all done");
+		expect(read).toHaveBeenCalledTimes(1);
+		expect(Object.getOwnPropertyDescriptor(assistant, "content")?.get).toBe(read);
+		expect(Object.getOwnPropertyDescriptor(output, "content")?.get).toBeDefined();
 	});
 
 	it("paints the bound expand key in the painter's symbol preset", () => {

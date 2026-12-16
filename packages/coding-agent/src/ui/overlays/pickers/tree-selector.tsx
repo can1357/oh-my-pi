@@ -28,7 +28,11 @@ import {
 	serviceTierLabel,
 	stripSystemWrapperTags,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
-import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import {
+	isUserRequestEntry,
+	selectorMessages,
+	type TranscriptEntryLike,
+} from "../../../session/transcript/transcript-entry";
 import { sessionConversationTree } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
@@ -983,12 +987,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const isHandoff = "customType" in entry && entry.customType === "handoff";
 		if (entry.type === "message" || (entry.type === "custom_message" && (!action || isHandoff))) {
 			// Preview the unchanged clipboard content; marker-only entries below use their structured display label.
+			// Share a single cold read across block extraction, clipboard text and the preview.
+			const source = entry as TranscriptEntryLike;
+			const displayMessage = selectorMessages();
 			const target: Target = {
 				turnId: entry.id,
 				isUserTurn: isUserRequestEntry(entry),
-				entries: [entry as TranscriptEntryLike],
+				entries: [source.type === "message" ? { ...source, message: displayMessage(source.message) } : source],
 			};
-			const copy = readColdTransiently(() => targetCopy(target, collectBlocks(target)));
+			const copy = targetCopy(target, collectBlocks(target));
 			out.push(
 				<text
 					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}
@@ -996,7 +1003,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				/>,
 			);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);
-			out.push(readColdTransiently(() => turnPreview(target, copy.content || parts)));
+			out.push(turnPreview(target, copy.content || parts));
 		} else {
 			out.push(<text text={parts} role="omp.picker.title" />);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);

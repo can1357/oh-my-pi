@@ -208,19 +208,27 @@ describe("native rewind page and session reset", () => {
 		await using ui = await rewind();
 		ui.type("f");
 		const field = find(ui, ui.surface("screen")!.dock, "input")!;
-		const load = Object.getOwnPropertyDescriptor(reply, "content")!.get!;
-		let reads = 0;
-		Object.defineProperty(reply, "content", {
-			get() {
-				reads++;
-				return load.call(reply);
-			},
-		});
-		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, text: "needle", cursor: 6, len: 0 });
-		expect(reads).toBe(1);
+		const reads = [0, 0, 0];
+		for (const [index, message] of messages.entries()) {
+			const load = Object.getOwnPropertyDescriptor(message, "content")!.get!;
+			Object.defineProperty(message, "content", {
+				get() {
+					reads[index]!++;
+					return load.call(message);
+				},
+			});
+		}
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, text: "n", cursor: 1, len: 0 });
+		expect(reads).toEqual([1, 1, 1]);
+		expect(textOf(ui, ui.surface("screen")!.dock.at(-1)!)).toContain("no matches");
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 1, to: 1, text: "ee", cursor: 3, len: 1 });
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 3, to: 3, text: "dle", cursor: 6, len: 3 });
+		expect(reads[0]).toBe(1);
 		const page = ui.surface("screen")!;
 		expect(textOf(ui, page.main[0]!)).toContain("Listing files.");
 		expect(textOf(ui, page.dock.at(-1)!)).toContain("2/2");
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 6, text: "please", cursor: 6, len: 6 });
+		expect(ui.surface("screen")!.main.map(node => node.p.role)).toEqual(["omp.user"]);
 		for (const message of messages) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
 		expect(Object.getOwnPropertyDescriptor(reply, "providerPayload")?.get).toBeDefined();
 		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();

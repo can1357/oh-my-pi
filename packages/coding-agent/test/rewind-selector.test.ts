@@ -251,6 +251,40 @@ describe("RewindSelector", () => {
 		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
+	it("skips unrelated stowed turns while a filter grows and restores candidates on backspace", () => {
+		const entries = [
+			entry("u1", null, userMessage("profile.txt ".repeat(220))),
+			entry("u2", "u1", userMessage("unrelated ".repeat(220))),
+		];
+		const store = ColdStore.open(os.tmpdir())!;
+		for (const { message } of entries) store.stow(message, "content");
+		const { press, screen, selected } = mount({ entries });
+		press("f");
+		const reads = [0, 0];
+		for (const [index, { message }] of entries.entries()) {
+			const load = Object.getOwnPropertyDescriptor(message, "content")!.get!;
+			Object.defineProperty(message, "content", {
+				get() {
+					reads[index]!++;
+					return load.call(message);
+				},
+			});
+		}
+
+		press("f");
+		expect(reads).toEqual([1, 1]);
+		press("ile");
+		expect(screen()).toContain("no matches");
+		// Punctuation changes the whole-word query into a substring of profile.txt.
+		press(".", "txt");
+		expect(screen()).toContain("1/1");
+		press("x");
+		expect(screen()).toContain("no matches");
+		press("\x7f", ENTER);
+		expect(selected).toEqual(["u1"]);
+		expect(reads[1]).toBe(1);
+	});
+
 	it("reuses search text for a resident turn as the filter changes", () => {
 		const entries = makeEntries();
 		const message = entries[0]!.message;

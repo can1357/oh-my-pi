@@ -93,6 +93,7 @@ test("the tree labels, searches and previews stowed turns without restoring them
 	expect(reads).toBe(0);
 	ui.type("\x1b[A");
 	expect(ui.node("code").p.text).toBe(`receipt\n${body}`);
+	expect(reads).toBe(1);
 	ui.type("receipt");
 	expect(ui.node("picker").p.order).toEqual([output.entry.id]);
 	for (const message of [user, assistant, result]) {
