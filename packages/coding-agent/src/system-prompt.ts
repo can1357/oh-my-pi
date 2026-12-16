@@ -181,6 +181,24 @@ function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	];
 }
 
+/**
+ * Absolute prompt file paths named on the CLI, re-read on every prompt rebuild. Unset fields fall
+ * back to the session's literal prompt options, then to discovered SYSTEM.md / SYSTEM_TEMPLATE.md /
+ * APPEND_SYSTEM.md.
+ */
+export interface PromptFiles {
+	systemPromptFile?: string;
+	systemPromptTemplateFile?: string;
+	appendSystemPromptFile?: string;
+}
+
+/** Project, then user `APPEND_SYSTEM.md` with `@path` imports expanded; undefined when neither exists. */
+export async function loadDiscoveredAppendSystemPrompt(): Promise<string | undefined> {
+	const file =
+		findConfigFile("APPEND_SYSTEM.md", { user: false }) ?? findConfigFile("APPEND_SYSTEM.md", { user: true });
+	return await resolvePromptInput(file, "append system prompt", { expandAtImports: true });
+}
+
 /** Discover TITLE_SYSTEM.md file for automatic session-title prompt overrides */
 export function discoverTitleSystemPromptFile(cwd?: string): string | undefined {
 	const projectPath = findConfigFile("TITLE_SYSTEM.md", { user: false, cwd });
