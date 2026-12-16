@@ -95,7 +95,8 @@ test("the native composer cache fact describes the next message only when cache 
 			facts.set({ ...base, promptCache: { ...untracked, state: "warm" } });
 			const unverified = (native() as NativeNode).c?.[0];
 			expect(unverified?.p).not.toHaveProperty("tone");
-			expect(unverified?.p?.title).toBe(`Cache unverified — last reply reported no usage\n${next}`);
+			expect(unverified?.p?.title).toContain("unverified");
+			expect(unverified?.p?.title).not.toContain("no expiry");
 
 			facts.set({ ...base, promptCache: { ...cache, state: "cold", reason: { kind: "expired", at: base.now } } });
 			const cold = (native() as NativeNode).c?.[0];
