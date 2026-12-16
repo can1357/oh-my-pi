@@ -95,7 +95,7 @@ import {
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
-import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
+import { formatModelSelectorLabel, formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
 import {
@@ -3934,7 +3934,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (modelFallbackEnabled) {
 							usageFallbackTriggered = true;
 							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
+								from: formatModelSelectorLabel(
 									formatModelStringWithRouting(primary.model),
 									primary.thinkingLevel,
 								),
@@ -3955,7 +3955,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						) {
 							usageFallbackTriggered = true;
 							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
+								from: formatModelSelectorLabel(
 									formatModelStringWithRouting(primary.model),
 									primary.thinkingLevel,
 								),
@@ -4037,7 +4037,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				adoptThinkingForModel(selectedModel);
 				if (usageFallbackReason) {
-					const target = formatModelSelectorValue(
+					const target = formatModelSelectorLabel(
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
 					);

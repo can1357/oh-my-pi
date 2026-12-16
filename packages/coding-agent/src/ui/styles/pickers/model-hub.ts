@@ -26,6 +26,7 @@ import {
 	type StripState,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { keyLabel } from "../../keys/hints";
 import { bindingGlyph, keyLabels, selectNavGlyphs } from "../panels/common";
 import { caretField } from "./common";
@@ -173,6 +174,20 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 	const cycle = hub.cycleOrder();
 	const listFocused = hub.focus === "list";
 	const window = hub.rolesWindow();
+	/** `◒ high`: an effort as the rows show it. */
+	const effort = (level: ConfiguredThinkingLevel): string => {
+		const glyph = themeThinkingGlyph(theme, level);
+		const label = getConfiguredThinkingLevelMetadata(level).label;
+		return theme.style("dim", glyph ? `${glyph} ${label}` : label);
+	};
+	/** `line` with `right` pinned to the row's end when both fit. */
+	const withRight = (line: string, right: string): string => {
+		const rightWidth = visibleWidth(right);
+		const lineWidth = visibleWidth(line);
+		return rightWidth > 0 && lineWidth + rightWidth + 2 <= width
+			? `${line}${" ".repeat(width - lineWidth - rightWidth - 1)}${right}`
+			: line;
+	};
 	for (let i = window.start; i < window.end; i++) {
 		const row = hub.rolesRows[i]!;
 		const selected = i === hub.roleIndex;
@@ -202,8 +217,9 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 			}
 			case "fallback": {
 				const branch = theme.style("dim", `${"".padEnd(tagWidth + 3)}↳`);
-				const selector = theme.style(selected ? "accent" : "muted", row.selector);
-				lines.push(finishRow(theme, ` ${cursor} ${branch} ${selector}`, width, hovered));
+				const model = theme.style(selected ? "accent" : "muted", row.model);
+				const level = row.thinkingLevel === undefined ? "" : effort(row.thinkingLevel);
+				lines.push(finishRow(theme, withRight(` ${cursor} ${branch} ${model}`, level), width, hovered));
 				continue;
 			}
 			case "role":
@@ -221,11 +237,7 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 			dot = theme.fg(color, symbol("status.enabled"));
 			tagStyled = theme.fg(color, tag);
 			value = `${theme.style("dim", `${assignment.model.provider}/`)}${selected ? theme.style("accent", assignment.model.id) : assignment.model.id}`;
-			if (assignment.thinkingLevel !== ThinkingLevel.Inherit) {
-				const glyph = themeThinkingGlyph(theme, assignment.thinkingLevel);
-				const label = getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label;
-				level = theme.style("dim", glyph ? `${glyph} ${label}` : label);
-			}
+			if (assignment.thinkingLevel !== ThinkingLevel.Inherit) level = effort(assignment.thinkingLevel);
 		} else {
 			dot = theme.style("dim", symbol("status.shadowed"));
 			tagStyled = theme.style("dim", tag);
@@ -236,12 +248,7 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		const right = [level, stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : ""]
 			.filter(part => part.length > 0)
 			.join("  ");
-		let line = ` ${cursor} ${dot} ${tagStyled}  ${value}`;
-		const rightWidth = visibleWidth(right);
-		const lineWidth = visibleWidth(line);
-		if (rightWidth > 0 && lineWidth + rightWidth + 2 <= width)
-			line = `${line}${" ".repeat(width - lineWidth - rightWidth - 1)}${right}`;
-		lines.push(finishRow(theme, line, width, hovered));
+		lines.push(finishRow(theme, withRight(` ${cursor} ${dot} ${tagStyled}  ${value}`, right), width, hovered));
 	}
 	if (window.overflow) {
 		const parts: string[] = [];

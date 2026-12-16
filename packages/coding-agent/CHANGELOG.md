@@ -9,6 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- `/models` fallback chain entries and fallback notices show the model and its effort apart (`openai/gpt-5.5 · high`) instead of the raw `provider/id:high` selector ([#21468](https://github.com/can1357/oh-my-pi/pull/21468) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
