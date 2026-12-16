@@ -234,6 +234,7 @@ export function buildTurnBrief(
 	return buildTurnBriefs(entries, boundaryIndex, [turnIndex], () => turnRegions, maxChars)[0];
 }
 
+/** The forward-only scan requires unique `turnIds` in ascending order. */
 function buildTurnBriefs(
 	entries: readonly SessionEntry[],
 	boundaryIndex: number,

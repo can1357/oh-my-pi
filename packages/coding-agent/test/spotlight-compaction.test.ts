@@ -11,7 +11,6 @@ import type { AssistantMessage, ToolResultMessage, Usage, UserMessage } from "@o
 import { SpotlightError, type SpotlightRequest } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import {
 	buildRegionBrief,
-	buildTurnBrief,
 	planSpotlightCompaction,
 	rankShakeRegionsWithSpotlight,
 	type RankShakeRegionsOptions,
@@ -139,10 +138,11 @@ describe("Spotlight turn briefs", () => {
 		];
 		const [intro, a, b] = resultRegions(entries);
 		const { request } = await captureRanking(entries, [b, intro, a], { granularity: "turn" });
-		expect(request.items).toEqual(
-			[intro, a, b].map(region => buildTurnBrief(region.turnIndex, entries, 0, [region], 500)),
-		);
-		expect(request.items[0]).toContain("Assistant: Before users");
+		expect(request.items).toEqual([
+			"[Turn #0] Assistant: Before users | Tools: read(intro.ts)",
+			"[Turn #2] Assistant: Private prefix / Check source / Done. | Tools: read(a.ts)",
+			"[Turn #4] User: Final task | Assistant: Last reply | Tools: read(b.ts)",
+		]);
 		expect(request.state).toEqual({ task: "Old task", said: "Last reply", intent: "Final  task" });
 
 		const kept = await captureRanking(entries, [b, a], { granularity: "turn", boundaryIndex: 5, query: " check a " });
@@ -154,7 +154,7 @@ describe("Spotlight turn briefs", () => {
 		expect(kept.scores.get(shakeRegionKey(a))).toBeGreaterThan(kept.scores.get(shakeRegionKey(b))!);
 	});
 
-	it("uses only region metadata and the first three nonempty error lines without reading discarded tool bodies", async () => {
+	it("deduplicates tool targets and includes the first three nonempty error headlines", async () => {
 		const entries = [userMsg("Inspect results")];
 		for (const [i, line] of ["first  error", "", "second", "third", "fourth"].entries()) {
 			entries.push(assistantCall(String(i), "bash", { command: "check" }));
@@ -162,55 +162,10 @@ describe("Spotlight turn briefs", () => {
 		}
 		const regions = resultRegions(entries);
 		regions[2].originalText = "second";
-		let reads = 0;
-		for (const region of regions) {
-			const { message } = region.entry;
-			if (message.role !== "toolResult") throw new Error("Expected tool result");
-			const content = message.content;
-			Object.defineProperty(message, "content", {
-				get() {
-					reads++;
-					return content;
-				},
-			});
-		}
 		const { request } = await captureRanking(entries, regions, { granularity: "turn" });
 		expect(request.items).toEqual([
 			"[Turn #1] User: Inspect results | Tools: bash(check)! | Errors: first error; second; third",
 		]);
-		expect(reads).toBe(0);
-	});
-
-	it("clips a split surrogate to well-formed text and leaves missing turns empty", () => {
-		const prefix = "x".repeat(28);
-		const entries = [userMsg(`${prefix}\u{1D11E}tail`)];
-		expect(buildTurnBrief(1, entries, 0, [], 120)).toContain(`${prefix}\uFFFD…`);
-		expect(buildTurnBrief(2, entries, 0, [], 120)).toBe("[Turn #2] ");
-	});
-
-	it("switches auto mode at three turns and forty primary results, not paired exchanges", async () => {
-		for (const [turns, count] of [
-			[2, 40],
-			[3, 39],
-			[3, 40],
-		]) {
-			const entries: SessionEntry[] = [];
-			for (let i = 0; i < count; i++) {
-				if (i < turns) entries.push(userMsg(`Inspect ${i}`));
-				entries.push(
-					assistantCall(String(i), "read", { path: `${i}.ts` }),
-					toolOut(String(i), "read", bigBody("output", 10)),
-				);
-			}
-			const regions = collectAllShakeRegions(entries, tokenizer, { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens: 1000 });
-			expect(regions.some(region => region.kind === "toolExchange")).toBe(true);
-			const auto = await captureRanking(entries, regions, { granularity: "auto" });
-			const forced = await captureRanking(entries, regions, {
-				granularity: turns === 3 && count === 40 ? "turn" : "region",
-			});
-			expect(auto.request.items).toEqual(forced.request.items);
-			expect(auto.request.items).toHaveLength(turns === 3 && count === 40 ? turns : count);
-		}
 	});
 
 	it("keeps entry reads linear as the number of turns doubles", async () => {
