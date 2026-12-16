@@ -1124,4 +1124,107 @@ describe("chart width", () => {
 			expect(rendered).toBeLessThanOrEqual(cell[1] - 3);
 		}
 	});
+
+	it("budgets a stacked chart's label column against its total rail and minimum plot", () => {
+		const table = analyzeTable(
+			["Scenario", "Setup", "Work", "Cleanup", "Total"],
+			[
+				[
+					"A very long category name that fills the label column",
+					"100000 ms",
+					"200000 ms",
+					"300000 ms",
+					"600000.00 ± 100000.00 ms",
+				],
+				[
+					"Another very long category name for the stacked rows",
+					"150000 ms",
+					"250000 ms",
+					"250000 ms",
+					"650000.00 ± 100000.00 ms",
+				],
+				[
+					"A third long category name filling the same column",
+					"200000 ms",
+					"350000 ms",
+					"450000 ms",
+					"1000000.00 ± 100000.00 ms",
+				],
+				[
+					"A fourth long category name in the same chart",
+					"500000 ms",
+					"300000 ms",
+					"200000 ms",
+					"1000000.00 ± 100000.00 ms",
+				],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("stacked");
+		const spec = buildChart(table, plan)!;
+		expect(spec.whole?.name).toBe("Total");
+		const svg = renderChartSvg(spec, { width: 320 });
+		expect(svg).toContain('viewBox="0 0 320 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		const segments = [
+			...svg.matchAll(/<rect x="[\d.-]+" y="[\d.]+" width="([\d.]+)" height="[\d.]+"[^>]*fill="var\(--c[1-6]\)"/g),
+		].map(([, width]) => Number(width));
+		expect(segments).toHaveLength(12);
+		expect(segments.every(width => width > 1.5)).toBe(true);
+		const values = [100000, 200000, 300000, 150000, 250000, 250000, 200000, 350000, 450000, 500000, 300000, 200000];
+		const scales = segments.map((width, at) => (width + 1.5) / values[at]!);
+		expect(Math.max(...scales) / Math.min(...scales)).toBeLessThan(1.05);
+		expect(outside(svg)).toEqual([]);
+
+		const crowded = {
+			...spec,
+			whole: {
+				...spec.whole!,
+				points: spec.whole!.points.map(point => (point ? { ...point, text: `${"1".repeat(120)} ms` } : null)),
+			},
+		};
+		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("reflows small-multiple panels for a narrow viewport so bars stay proportional", () => {
+		const table = analyzeTable(
+			["Metric", "Build A", "Build B", "Build C"],
+			[
+				["Startup latency", "123.45 ± 67.89 ms", "234.56 ± 67.89 ms", "345.67 ± 67.89 ms"],
+				["Memory footprint", "123.45 ± 67.89 MiB", "234.56 ± 67.89 MiB", "345.67 ± 67.89 MiB"],
+				["Peak RSS", "123.45 ± 67.89 MiB", "234.56 ± 67.89 MiB", "345.67 ± 67.89 MiB"],
+				["Disk footprint", "123.45 ± 67.89 MiB", "234.56 ± 67.89 MiB", "345.67 ± 67.89 MiB"],
+				["Compile time", "123.45 ± 67.89 ms", "234.56 ± 67.89 ms", "345.67 ± 67.89 ms"],
+				["Request p95", "123.45 ± 67.89 ms", "234.56 ± 67.89 ms", "345.67 ± 67.89 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: true });
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec, { width: 366 });
+		expect(svg).toContain('viewBox="0 0 366 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		const bars = [
+			...svg.matchAll(/<rect x="([\d.-]+)" y="[\d.]+" width="([\d.]+)" height="10"[^>]*fill="var\(--c\d\)"/g),
+		].map(([, x, width]) => ({ x: Number(x), width: Number(width) }));
+		expect(bars).toHaveLength(18);
+		const values = [123.45, 234.56, 345.67];
+		for (let panel = 0; panel < 6; panel++) {
+			const group = bars.slice(panel * 3, panel * 3 + 3);
+			expect(group.every(bar => bar.width > 2.5)).toBe(true);
+			const ratios = group.map((bar, at) => bar.width / values[at]!);
+			expect(Math.max(...ratios) / Math.min(...ratios)).toBeLessThan(1.01);
+		}
+
+		const crowded = {
+			...spec,
+			series: spec.series.map(entry => ({
+				...entry,
+				points: entry.points.map(point =>
+					point ? { ...point, text: `${"1".repeat(40)} ± ${"2".repeat(40)} ms` } : null,
+				),
+			})),
+		};
+		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
+	});
 });

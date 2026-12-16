@@ -160,6 +160,8 @@ const ESTIMATE_OPACITY = 0.4;
 const RANGE_OPACITY = 0.35;
 /** Most panels across one band of small multiples drawn as panels. */
 const PANELS_ACROSS = 3;
+/** Least plot width a small-multiple panel keeps beside its figures and best tag. */
+const MIN_PANEL_PLOT = 60;
 /** Factors a change axis rounds its ends out to; past the last, whole powers of ten. */
 const FACTOR_STOPS = [1.25, 1.5, 2, 3, 5, 10];
 /** Height of the title line. */
@@ -195,6 +197,8 @@ const MIN_BAR_SHARE = 0.4;
 const MIN_BAR_ROOM = 16;
 /** Room for several readable ticks on a full-width horizontal value axis. */
 const MIN_VALUE_PLOT = 200;
+/** Least plot width a stacked chart keeps beside its label column and total rail. */
+const MIN_STACKED_PLOT = 80;
 /** Most a signed plot's figure column may take on either side of the plot, as a share of the viewport. */
 const SIGNED_FIGURE_SHARE = 1 / 4;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
@@ -1723,8 +1727,16 @@ function drawStacked(spec: RenderSpec): Layer {
 	);
 	const rested = ends.some((end, at) => end > sums[at]!);
 	const strong = strongCategories(spec);
-	const left = PAD + labelColumnWidth(spec) + LABEL_GAP;
-	const right = spec.width - PAD - Math.min(120, Math.max(...totals.map(label => measure(label, TICK_SIZE)))) - 8;
+	const totalRail = Math.max(
+		0,
+		...totals.map((label, at) => measure(label, TICK_SIZE * (whole?.points[at]?.emphasis ? SEMIBOLD_WIDTH : 1))),
+	);
+	const gutters = 2 * PAD + LABEL_GAP + 8 + totalRail;
+	requireChartWidth(spec.width, gutters + MIN_STACKED_PLOT, "this stacked chart's labels, totals and plot");
+	const labelLimit = spec.width - gutters - MIN_STACKED_PLOT;
+	const labelColumn = categoryLayout(spec, strong, labelLimit);
+	const left = PAD + labelColumn.width + LABEL_GAP;
+	const right = spec.width - PAD - totalRail - 8;
 	const { row, bar: barHeight } = barMetrics(categories.length, 1);
 	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
 	const bands = stackBands(spec, normalized ? ends.map(end => (end > 0 ? 100 : 0)) : ends);
@@ -1746,7 +1758,7 @@ function drawStacked(spec: RenderSpec): Layer {
 		const local = (set: Iterable<number>) =>
 			new Set([...set].flatMap(at => (at >= first && at < last ? [at - first] : [])));
 		const bandStrong = local(strong);
-		const column = categoryLayout(view, bandStrong);
+		const column = categoryLayout(view, bandStrong, labelLimit);
 		const rule = valueAxisInk(scale, left, right);
 		const labels = refitValueLabels(view, column, bandStrong, index => {
 			const at = first + index;
@@ -3438,9 +3450,24 @@ function wrapHeader(name: string, width: number, size: number): string[] {
 function drawPanels(spec: RenderSpec): Layer {
 	const { categories, series } = spec;
 	const parts: string[] = [];
-	const bands = Math.ceil(series.length / PANELS_ACROSS);
-	const across = Math.ceil(series.length / bands);
 	const gap = 18;
+	const panelText = series.map(entry =>
+		Math.max(
+			0,
+			...entry.points.map((point, at) =>
+				point ? measure(pointText(entry, at), 10 * (point.emphasis || entry.best === at ? SEMIBOLD_WIDTH : 1)) : 0,
+			),
+		),
+	);
+	const panelNeed = Math.max(
+		...series.map(
+			(entry, index) => panelText[index]! + 6 + (entry.best === undefined ? 0 : BEST_WIDTH) + MIN_PANEL_PLOT,
+		),
+	);
+	requireChartWidth(spec.width, 2 * PAD + panelNeed, "this chart's small-multiple panels");
+	const maxAcross = Math.max(1, Math.floor((spec.width - 2 * PAD + gap) / (panelNeed + gap)));
+	const across = Math.min(PANELS_ACROSS, series.length, maxAcross);
+	const bands = Math.ceil(series.length / across);
 	const panelWidth = (spec.width - 2 * PAD - gap * (across - 1)) / across;
 	const panelHeight = 20 + categories.length * 14 + 14;
 	const top = 0;
@@ -3449,7 +3476,7 @@ function drawPanels(spec: RenderSpec): Layer {
 		const x = PAD + (index % across) * (panelWidth + gap);
 		const y = top + Math.floor(index / across) * panelHeight;
 		parts.push(text(x, y + 6, clip(entry.name, titleChars), { size: TICK_SIZE, fill: "fg", weight: 600 }));
-		const textWidth = Math.max(0, ...entry.points.map((_, at) => measure(pointText(entry, at), 10)));
+		const textWidth = panelText[index]!;
 		const barSpace = Math.max(0, panelWidth - textWidth - 6 - (entry.best === undefined ? 0 : BEST_WIDTH));
 		const scale = panelScale(
 			entry.points.flatMap(point => (point ? [point.value + (point.error ?? 0)] : [])),
