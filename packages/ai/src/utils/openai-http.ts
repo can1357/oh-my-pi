@@ -77,6 +77,10 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
+	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
+	retryRateLimits?: boolean;
+	/** See `StreamOptions.onRateLimitRetrySkipped`. */
+	onRateLimitRetrySkipped?: (delayMs: number) => void;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -123,11 +127,24 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// being slept-and-retried here; session recovery owns its backoff/fallback
 			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
 			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
+			// So does every 429 under `retryRateLimits: false`: the caller has another
+			// model. A caller that asks to hear about a skipped resend gets the 429
+			// from `beforeRetry` instead, once every other check has passed.
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
+				!(
+					response.status === 429 &&
+					init.retryRateLimits === false &&
+					init.onRateLimitRetrySkipped === undefined
+				) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
+			beforeRetry: (response, delayMs) => {
+				if (response.status !== 429 || init.retryRateLimits !== false) return true;
+				init.onRateLimitRetrySkipped?.(delayMs);
+				return false;
+			},
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).
 			// Cold large-context streams legitimately exceed it; the caller's
 			// `firstEventTimeoutMs`/`AbortSignal` already govern stuck requests.

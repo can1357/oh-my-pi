@@ -23,6 +23,7 @@ import type {
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { reportsSkippedRateLimitRetries } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -470,6 +471,27 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/**
+	 * Fallback candidates (`RetryFallbackSelector.raw`) whose key a walk of the
+	 * current saga resolved to nothing: {@link #hasRateLimitFallback} skips them
+	 * while the saga lasts. Cleared when a saga starts.
+	 */
+	#retryWalkKeyless = new Set<string>();
+	/**
+	 * The latest session request whose provider skipped a 429 resend it would
+	 * otherwise have made, because the request asked it to: its model and the
+	 * wait the provider would have made first ({@link takeRateLimitAfterOneRequest},
+	 * {@link noteRateLimitRetrySkipped}). The retry policy reads it once for that
+	 * request's failure.
+	 */
+	#rateLimitRetrySkipped: { model: Model; delayMs: number } | undefined;
+	/**
+	 * Models whose requests keep the provider's rate-limit retries for the rest
+	 * of the saga: the retry policy sent a fast-failed 429 on each one again
+	 * that nothing else would retry, so each model is sent again at most once.
+	 * Cleared when a saga starts.
+	 */
+	#keepRateLimitRetries: Model[] = [];
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -2497,6 +2519,75 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
+	/**
+	 * Whether a rate limit on `model` has another route now: retries and model
+	 * fallback are on, `retry.fallbackOn` walks a 429 of either class (only the
+	 * response tells a usage limit from another rate limit), and a chain
+	 * candidate after `model` passes the walk's synchronous checks
+	 * ({@link #usableRetryFallbackModel}), changes the request, and is not one
+	 * whose key a walk of this saga resolved to nothing. The session then asks
+	 * the provider not to resend a 429 itself, so the refusal reaches the chain
+	 * walk after one request.
+	 */
+	#hasRateLimitFallback(model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (
+			!retryFallbackAdmits(retrySettings.fallbackOn, false) ||
+			!retryFallbackAdmits(retrySettings.fallbackOn, true)
+		) {
+			return false;
+		}
+		const selector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+		return this.retryFallbackChainKeys(selector, model).some(role =>
+			this.findRetryFallbackCandidates(role, selector, model).some(candidate => {
+				if (this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidate.raw)) return false;
+				const candidateModel = this.#usableRetryFallbackModel(candidate, model);
+				return candidateModel !== undefined && !this.#isNoOpRetryFallback(candidateModel, candidate);
+			}),
+		);
+	}
+
+	/**
+	 * Whether the session's next request on `model` asks the provider not to
+	 * resend a rate limit: {@link #hasRateLimitFallback}, on a model whose
+	 * provider reports each resend it skips (`reportsSkippedRateLimitRetries`;
+	 * a provider that honors the option for only some refusals still reports
+	 * those), unless the open saga already sent a fast-failed 429 on `model`
+	 * again with the provider's retries.
+	 */
+	takeRateLimitAfterOneRequest(model: Model): boolean {
+		this.#rateLimitRetrySkipped = undefined;
+		const keep = this.#retryAttempt > 0 && this.#keepRateLimitRetries.some(kept => routedModelsAreEqual(kept, model));
+		return !keep && reportsSkippedRateLimitRetries(model) && this.#hasRateLimitFallback(model);
+	}
+
+	/**
+	 * The provider of a request on `model` that asked it not to resend a rate
+	 * limit skipped a resend it would otherwise have made after `delayMs`
+	 * (`StreamOptions.onRateLimitRetrySkipped`).
+	 */
+	noteRateLimitRetrySkipped(model: Model, delayMs: number): void {
+		this.#rateLimitRetrySkipped = { model, delayMs };
+	}
+
+	/**
+	 * The model a fallback candidate resolves to when the session could switch to
+	 * it from `currentModel` now: not cooling down, auth configured, on the same
+	 * provider when offline, within the effort ceiling, and its window holds the
+	 * live context (issue #8065).
+	 */
+	#usableRetryFallbackModel(candidate: RetryFallbackSelector, currentModel: Model): Model | undefined {
+		if (this.isRetryFallbackSelectorSuppressed(candidate)) return undefined;
+		const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
+		const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
+		if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) return undefined;
+		if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) return undefined;
+		const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
+		if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) return undefined;
+		return this.#host.contextFitsModel(candidateModel) ? candidateModel : undefined;
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2628,16 +2719,8 @@ export class TurnRecovery {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
-				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
-				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
-				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
-				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
-				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the live context so we
-				// never switch onto an oversized request (issue #8065).
-				if (!this.#host.contextFitsModel(candidateModel)) continue;
+				const candidateModel = this.#usableRetryFallbackModel(candidate, currentModel);
+				if (!candidateModel) continue;
 				try {
 					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
 						candidateModel.provider,
@@ -2946,7 +3029,10 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
-				if (!apiKey) continue;
+				if (!apiKey) {
+					this.#retryWalkKeyless.add(selector.raw);
+					continue;
+				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
@@ -3241,6 +3327,8 @@ export class TurnRecovery {
 		}
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
+			this.#retryWalkKeyless.clear();
+			this.#keepRateLimitRetries = [];
 			this.#retryCancelRequested = false;
 			this.#retryContinuation++;
 		}
@@ -3753,13 +3841,36 @@ export class TurnRecovery {
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
+		// The provider skipped a resend of this 429 it would otherwise have made,
+		// because the chain looked able to take the request; yet the walk did not
+		// move the session (a key that resolved to nothing, a cooldown the failure
+		// itself set) and the policy would end the turn here (a spent budget, a
+		// wait past `retry.maxDelayMs`; a billing cap ends it either way). Send it
+		// once more after the wait the provider would have made, with the
+		// provider's retries, as a session without that candidate would have. The
+		// model keeps those retries for the rest of the saga.
+		const skipped = this.#rateLimitRetrySkipped;
+		this.#rateLimitRetrySkipped = undefined;
+		const replayRateLimit =
+			skipped !== undefined &&
+			currentModel !== undefined &&
+			routedModelsAreEqual(skipped.model, currentModel) &&
+			message.errorStatus === 429 &&
+			!switchedModel &&
+			!switchedCredential &&
+			!billingCap &&
+			((retryBudgetExhausted && !staleUsageLimit) || exceedsDelayCap(delayMs));
+		if (replayRateLimit) {
+			this.#keepRateLimitRetries.push(currentModel);
+			delayMs = skipped.delayMs;
+		}
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
 			// provider's fail-fast cap or reset window.
 			this.#retryAttempt = 1;
 			delayMs = 0;
-		} else if (retryBudgetExhausted) {
+		} else if (retryBudgetExhausted && !replayRateLimit) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
 				// A transport-exhausted failure was never retried here; its own message already says what happened.
@@ -3830,7 +3941,7 @@ export class TurnRecovery {
 		}
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
-		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
+		if (!switchedCredential && !switchedModel && !replayRateLimit && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(

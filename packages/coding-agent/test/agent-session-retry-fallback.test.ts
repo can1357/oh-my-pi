@@ -1835,12 +1835,16 @@ describe("AgentSession retry fallback", () => {
 			roles: { advisor: SONNET },
 			respond: { [SONNET]: [{ throw: "service unavailable: 503 overloaded" }] },
 		});
+		// The look-ahead before the advisor's request reads the fallback's key
+		// first; the late lookup this test is about is recovery's, so only that
+		// second lookup waits, until the session transition aborts it.
+		let fallbackLookups = 0;
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
 		const credentialReturned = Promise.withResolvers<void>();
+		const releaseCredential = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
 		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
-			if (sel(model) === GPT4O) {
+			if (sel(model) === GPT4O && ++fallbackLookups >= 2) {
 				credentialSignal = options?.signal;
 				credentialStarted.resolve();
 				await releaseCredential.promise;

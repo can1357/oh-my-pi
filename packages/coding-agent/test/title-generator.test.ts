@@ -396,7 +396,9 @@ describe("title generator", () => {
 
 		expect(title).toBeNull();
 		expect(complete).toHaveBeenCalledTimes(1);
-		expect(apiKeyCalls).toBe(1);
+		// The primary's own key and the fallback's, read to decide whether the
+		// primary may hand a rate limit on; the fallback's own attempt never runs.
+		expect(apiKeyCalls).toBe(2);
 	});
 
 	// #4355: a model catalogued `reasoning: false` that still emits thinking (Qwen3 via llama.cpp) needs the same

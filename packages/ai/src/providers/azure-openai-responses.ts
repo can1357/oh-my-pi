@@ -154,6 +154,8 @@ const streamAzureOpenAIResponsesOnce = (
 						body: params,
 						signal: requestSignal,
 						fetch: options?.fetch,
+						retryRateLimits: options?.retryRateLimits,
+						onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the first-event watchdog aborts `requestSignal`, so retries

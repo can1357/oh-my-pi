@@ -4,6 +4,10 @@
 
 ### Added
 
+- Added the `retryRateLimits` stream option: set it to `false` and the Anthropic Messages, OpenAI Chat Completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses, OpenRouter and GitLab Duo providers return a rate limit (HTTP 429) after one request, with its retry hint in the error, instead of sending the same request again ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+- Added `retryRateLimits` to `retryTransientCompletion` and to the auth gateway's per-request route options, `supportsRateLimitRetryControl` to tell which models honor it, and `reportsSkippedRateLimitRetries` to tell which models report each resend it makes them skip ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+- Added `gatewayChatAdmission` and `gatewayCanServe`: what the auth gateway's chat route decides about a request on a model, and whether it resolves a credential for it, without sending anything ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+- Added the `onRateLimitRetrySkipped` stream option: the providers that honor `retryRateLimits` call it when they end a call at a 429 they would otherwise have sent again ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
 - Updating the managed `agy` binary deletes downloaded releases older than the previous one

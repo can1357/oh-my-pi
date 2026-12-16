@@ -13,6 +13,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -391,7 +392,40 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	for (const model of models) {
+	/** The key `model`'s request sends, seeded from the foreground session's credential when it has one. */
+	const keyFor = (model: Model<Api>): Promise<string | undefined> => {
+		if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+			const foregroundCredential = registry.authStorage.oauth
+				.accounts(model.provider, credentialSourceSessionId)
+				.find(account => account.active);
+			if (foregroundCredential) {
+				registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+			}
+		}
+		return registry.getApiKey(model, sessionId, { signal });
+	};
+	// Whether a model after `from` has a key. A model whose rate limit a later
+	// model can take fails after one request; the last such model keeps the
+	// provider's retries. Each step asks again, and no model's own attempt reuses
+	// the answer: a key can come or go while an earlier model runs.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (let index = from; index < models.length; index++) {
+			try {
+				if (await keyFor(models[index])) return true;
+			} catch (err) {
+				if (signal?.aborted) return false;
+				logger.debug("title-generator: credential lookup failed", {
+					titleSessionId: sessionId,
+					provider: models[index].provider,
+					id: models[index].id,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		return false;
+	};
+
+	for (const [step, model] of models.entries()) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -410,15 +444,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await keyFor(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -434,6 +460,8 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			const retryRateLimits =
+				supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1)) ? false : undefined;
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -467,6 +495,7 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							retryRateLimits,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -474,7 +503,7 @@ async function generateTitleOnlineWithModels(
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);
 					return message;
 				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
+				{ signal, provider: model.provider, baseUrl: model.baseUrl, retryRateLimits },
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {

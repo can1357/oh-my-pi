@@ -2980,8 +2980,6 @@ const streamAnthropicOnce = (
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
 						throw streamFailure;
 					}
-					providerRetryAttempt++;
-					const backoffDelayMs = calculateAnthropicRetryDelayMs(providerRetryAttempt - 1);
 					// Honor the server's retry hint, but bound it: an over-cap hint surfaces
 					// the error at once (a non-positive cap disables the bound).
 					const headerDelayMs = getRetryAfterMsFromHeaders(getHeadersFromError(streamFailure));
@@ -2989,7 +2987,14 @@ const streamAnthropicOnce = (
 					if (headerDelayMs !== undefined && maxRetryDelayMs > 0 && headerDelayMs > maxRetryDelayMs) {
 						throw streamFailure;
 					}
+					const backoffDelayMs = calculateAnthropicRetryDelayMs(providerRetryAttempt);
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
+					// A caller that can send the request to another model takes a rate limit at once.
+					if (options?.retryRateLimits === false && AIError.status(streamFailure) === 429) {
+						options.onRateLimitRetrySkipped?.(delayMs);
+						throw streamFailure;
+					}
+					providerRetryAttempt++;
 					notifyProviderRetry(options, model, {
 						attempt: providerRetryAttempt,
 						maxAttempts: PROVIDER_MAX_RETRIES + 1,

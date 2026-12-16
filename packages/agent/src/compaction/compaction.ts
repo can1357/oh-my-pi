@@ -828,6 +828,13 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+	/**
+	 * Whether the provider may send a summary request again after a rate limit
+	 * (HTTP 429) refused it; see `StreamOptions.retryRateLimits`. A caller that
+	 * answers a refusal by compacting on another model sets `false`, so the
+	 * refusal reaches it after one request.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /**
@@ -870,11 +877,15 @@ function remoteCompactionUsageMessage(
  * Resolve the oneshot retry policy for a summarization call. Enabled by default
  * so a lone transient blip cannot abort compaction; `false` opts out for callers
  * that already retry the whole attempt (see `SummaryOptions.oneshotRetry`).
+ * `retryRateLimits` applies to it too, so a caller that can compact on another
+ * model does not wait out a rate limit here either.
  */
 function summaryOneshotRetry(options: SummaryOptions | undefined): OneshotRetryOptions | undefined {
 	const configured = options?.oneshotRetry;
 	if (configured === false) return undefined;
-	return configured ?? {};
+	return options?.retryRateLimits === undefined
+		? (configured ?? {})
+		: { ...configured, retryRateLimits: options.retryRateLimits };
 }
 
 function localCodexCompaction(options: SummaryOptions | undefined) {
@@ -1099,6 +1110,7 @@ function completeSummaryPrompt(
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
+			retryRateLimits: options?.retryRateLimits,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1394,7 +1406,9 @@ async function generateShortSummary(
 					telemetry: options?.telemetry,
 					oneshotKind: "compaction_short_summary",
 					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
+					// A failed short summary is left out rather than reported, so no
+					// caller moves on from its rate limit: it keeps the provider's retries.
+					retry: options?.oneshotRetry === false ? undefined : (options?.oneshotRetry ?? {}),
 				},
 			);
 			switch (response.stopReason) {
@@ -1939,6 +1953,7 @@ export async function compact(
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
+		retryRateLimits: options?.retryRateLimits,
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -2492,6 +2507,7 @@ export async function compact(
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
+					retryRateLimits: summaryOptions.retryRateLimits,
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					completeImpl: summaryOptions.completeImpl,

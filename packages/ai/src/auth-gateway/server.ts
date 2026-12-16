@@ -42,7 +42,15 @@ import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
 import type { ResolvedApiKey } from "../auth-retry";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Model,
+	ServiceTier,
+	SimpleStreamOptions,
+} from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
@@ -54,6 +62,7 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	gatewayRequestLogFields,
+	type ModelResolver,
 	normalizeClientSessionKey,
 	recordGatewayUsage,
 	resolveGatewayAccount,
@@ -162,6 +171,20 @@ function deriveSessionId(modelId: string, context: Context, toolsJson = serializ
 /** `JSON.stringify(context.tools)`, or `undefined` when the request declares none. */
 function serializeTools(context: Context): string | undefined {
 	return context.tools && context.tools.length > 0 ? JSON.stringify(context.tools) : undefined;
+}
+
+/**
+ * The credential session a chat request resolves under: the client's own key,
+ * else the one {@link deriveSessionId} derives. `toolsJson` is the tools the
+ * derivation serialized, for {@link AuthGatewaySessionStateStore.acquire}.
+ */
+function chatSessionKey(
+	clientKey: string | undefined,
+	modelId: string,
+	context: Context,
+): { sessionId: string; toolsJson: string | undefined } {
+	const toolsJson = clientKey === undefined ? serializeTools(context) : undefined;
+	return { sessionId: clientKey ?? deriveSessionId(modelId, context, toolsJson), toolsJson };
 }
 
 /**
@@ -344,6 +367,138 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 	return route && `Model ${model.provider}/${model.id} is a ${kind} model; use ${route}`;
 }
 
+/** A chat route's answer for a requested model id: the model it dispatches to, or the error it answers with. */
+type ChatModelAdmission = { model: Model<Api> } | { status: 400 | 404; message: string };
+
+/**
+ * The model a chat route dispatches `modelId` to (resolved for the route's
+ * `api`, when it has one), or the error it answers instead: an unknown model
+ * is a 404, a non-chat model a 400 that names its own route.
+ */
+function admitChatModel(resolveModel: ModelResolver, modelId: string, api?: Api): ChatModelAdmission {
+	const model = resolveModel(modelId, api === undefined ? undefined : { api });
+	if (!model) return { status: 404, message: `Unknown model: ${modelId}` };
+	const rejection = chatRouteRejection(model);
+	return rejection ? { status: 400, message: rejection } : { model };
+}
+
+/** A wire-format request as its route parses it for `model`. Throws the parser's error. */
+function parseFormatRequest(
+	route: FormatRoute,
+	body: unknown,
+	headers: Headers,
+	model: Model<Api>,
+): ParsedFormatRequest {
+	const parsed = route.module.parseRequest(body, headers);
+	if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+	return parsed;
+}
+
+/**
+ * What a wire-format route refuses for this parsed request on `model` before
+ * it sends anything: structured output on a model that cannot give it, and
+ * OpenAI image file ids in tool outputs on a model that is not
+ * Responses-compatible.
+ */
+function formatRouteModelRejection(
+	route: FormatRoute,
+	parsed: ParsedFormatRequest,
+	model: Model<Api>,
+): string | undefined {
+	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+		return responseFormatUnsupported(model);
+	}
+	const supportsOpenAIImageFileReferences =
+		model.api === "openai-responses" ||
+		model.api === "azure-openai-responses" ||
+		model.api === "openai-codex-responses";
+	if (
+		route.label === "openai-responses" &&
+		!supportsOpenAIImageFileReferences &&
+		parsed.context.messages.some(
+			message =>
+				message.role === "toolResult" &&
+				message.content.some(
+					block => block.type === "image" && block.providerFile?.provider === "openai" && block.providerFile.id,
+				),
+		)
+	) {
+		return "OpenAI image file IDs in tool outputs require a Responses-compatible upstream model";
+	}
+	return undefined;
+}
+
+/**
+ * What a chat route does with a request before it sends anything: the status
+ * and message it refuses the request with, or the model it dispatches to and
+ * the credential session and service tier it resolves the credential under.
+ */
+export type GatewayChatAdmission =
+	| { status: 400 | 404; message: string }
+	| { model: Model<Api>; sessionId: string; serviceTier: ServiceTier | undefined };
+
+/**
+ * The {@link GatewayChatAdmission} of the chat route for `req` with `body`,
+ * without running the route: the same parse, model admission, request
+ * refusals and credential session as dispatch, so a caller that walks models
+ * judges each one as the gateway will. `undefined` when no chat route takes
+ * the request.
+ */
+export function gatewayChatAdmission(
+	opts: Pick<AuthGatewayRouteOptions, "resolveModel">,
+	req: Request,
+	body: unknown,
+): GatewayChatAdmission | undefined {
+	const pathname = new URL(req.url).pathname;
+	if (pathname === "/v1/pi/stream") {
+		let parsed: piNative.PiNativeParsedRequest;
+		try {
+			parsed = piNative.parseRequest(body, req.headers);
+		} catch (error) {
+			return { status: 400, message: error instanceof Error ? error.message : String(error) };
+		}
+		const admission = admitChatModel(opts.resolveModel, parsed.modelId);
+		if ("status" in admission) return admission;
+		const { sessionId } = chatSessionKey(
+			normalizeClientSessionKey(parsed.options.sessionId),
+			parsed.modelId,
+			parsed.context,
+		);
+		return { model: admission.model, sessionId, serviceTier: parsed.options.serviceTier };
+	}
+	const route = FORMAT_ROUTES[pathname];
+	if (!route) return undefined;
+	const modelId = formatRequestModelId(body);
+	if (!modelId) return { status: 400, message: "Missing top-level `model` field" };
+	const admission = admitChatModel(opts.resolveModel, modelId, route.api);
+	if ("status" in admission) return admission;
+	let parsed: ParsedFormatRequest;
+	try {
+		parsed = parseFormatRequest(route, body, req.headers, admission.model);
+	} catch (error) {
+		return { status: 400, message: error instanceof Error ? error.message : String(error) };
+	}
+	const rejection = formatRouteModelRejection(route, parsed, admission.model);
+	if (rejection) return { status: 400, message: rejection };
+	const { sessionId } = chatSessionKey(
+		normalizeClientSessionKey(parsed.options.promptCacheKey),
+		parsed.modelId,
+		parsed.context,
+	);
+	return { model: admission.model, sessionId, serviceTier: parsed.options.serviceTier };
+}
+
+/**
+ * The model id on a wire-format request's top-level `model` field, which all
+ * three formats carry, read without the full strict schema so a route can
+ * answer a missing id in its own error envelope.
+ */
+function formatRequestModelId(body: unknown): string | undefined {
+	return typeof body === "object" && body !== null && "model" in body && typeof body.model === "string"
+		? body.model
+		: undefined;
+}
+
 // (handlePassthrough removed — see note above.)
 
 /** How a chat route speaks its wire: log label, error envelope, and the non-streaming and SSE encoders. */
@@ -497,23 +652,16 @@ async function handleFormatEndpoint(
 	if (begun instanceof Response) return begun;
 	const { startedAt, requestId, controller, body } = begun;
 
-	// All three supported wire formats put the model id on a top-level `model`
-	// field. Read it without running the full strict schema so the route can
-	// produce a coherent error envelope when the model id is missing.
-	const modelId =
-		typeof body === "object" && body !== null && typeof (body as { model?: unknown }).model === "string"
-			? (body as { model: string }).model
-			: undefined;
+	const modelId = formatRequestModelId(body);
 	if (!modelId) {
 		return route.module.formatError(400, "invalid_request_error", "Missing top-level `model` field");
 	}
 
-	const model = bootOpts.resolveModel(modelId, { api: route.api });
-	if (!model) {
-		return route.module.formatError(404, "invalid_request_error", `Unknown model: ${modelId}`);
+	const admission = admitChatModel(bootOpts.resolveModel, modelId, route.api);
+	if ("status" in admission) {
+		return route.module.formatError(admission.status, "invalid_request_error", admission.message);
 	}
-	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
+	const { model } = admission;
 	const client = resolveClientIdentity(req.headers);
 
 	// Parse the wire-format request BEFORE resolving the credential so we
@@ -524,47 +672,22 @@ async function handleFormatEndpoint(
 	// credential it last handed out to that session).
 	let parsed: ParsedFormatRequest;
 	try {
-		parsed = route.module.parseRequest(body, req.headers);
-		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		parsed = parseFormatRequest(route, body, req.headers, model);
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
-		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
-	}
-
-	const supportsOpenAIImageFileReferences =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses";
-	if (
-		route.label === "openai-responses" &&
-		!supportsOpenAIImageFileReferences &&
-		parsed.context.messages.some(
-			message =>
-				message.role === "toolResult" &&
-				message.content.some(
-					block => block.type === "image" && block.providerFile?.provider === "openai" && block.providerFile.id,
-				),
-		)
-	) {
-		return route.module.formatError(
-			400,
-			"invalid_request_error",
-			"OpenAI image file IDs in tool outputs require a Responses-compatible upstream model",
-		);
-	}
+	const rejection = formatRouteModelRejection(route, parsed, model);
+	if (rejection) return route.module.formatError(400, "invalid_request_error", rejection);
 
 	// Sticky credential id: honour the client's `prompt_cache_key` when
 	// supplied (so external session ids align), otherwise derive from
 	// modelId + system + tools + first message. Mirrored into
 	// streamOpts.sessionId / promptCacheKey by `buildStreamOptions`.
 	const clientKey = normalizeClientSessionKey(parsed.options.promptCacheKey);
-	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
-	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
+	const { sessionId, toolsJson } = chatSessionKey(clientKey, parsed.modelId, parsed.context);
 	parsed.options.promptCacheKey = sessionId;
 
 	// pi-ai's stream() does NOT consult AuthStorage — the caller (us) is
@@ -587,6 +710,8 @@ async function handleFormatEndpoint(
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	// The transport sends a refused request to another model itself.
+	if (bootOpts.retryRateLimits !== undefined) streamOpts.retryRateLimits = bootOpts.retryRateLimits;
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
 	// fallbacks, Codex transport sessions). Owned by this gateway instance: the
 	// map is non-serializable, so no client can supply it and every turn would
@@ -669,12 +794,9 @@ async function handlePiNative(
 		return noStoreErrorResponse(400, "invalid_request_error", message);
 	}
 
-	const model = bootOpts.resolveModel(parsed.modelId);
-	if (!model) {
-		return noStoreErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
-	}
-	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
+	const admission = admitChatModel(bootOpts.resolveModel, parsed.modelId);
+	if ("status" in admission) return noStoreErrorResponse(admission.status, "invalid_request_error", admission.message);
+	const { model } = admission;
 	const client = resolveClientIdentity(req.headers);
 	// Pi-native already parsed `streamOpts.sessionId` (when set by the
 	// client); fall back to the derived key so credential-stickiness lines
@@ -682,8 +804,7 @@ async function handlePiNative(
 	// the next turn of this conversation reuses the same credential until
 	// it hits a usage cap, then markUsageLimitReached can hand off.
 	const clientKey = normalizeClientSessionKey(parsed.options.sessionId);
-	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
-	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
+	const { sessionId, toolsJson } = chatSessionKey(clientKey, parsed.modelId, parsed.context);
 	parsed.options.sessionId = sessionId;
 
 	const apiKey = await resolveGatewayApiKey(
@@ -742,6 +863,7 @@ async function handlePiNative(
 		delete streamOpts.repetitionPenalty;
 	}
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
+	if (bootOpts.retryRateLimits !== undefined) streamOpts.retryRateLimits = bootOpts.retryRateLimits;
 	streamOpts.sessionId = sessionId;
 
 	return runGatewayTurn({
@@ -889,14 +1011,26 @@ function loggablePath(pathname: string): string {
 	return Object.hasOwn(FORMAT_ROUTES, pathname) || Object.hasOwn(LOGGABLE_PATHS, pathname) ? pathname : "<unrouted>";
 }
 
+/** What a transport decides for one request, beyond the request itself and its client. */
+export interface AuthGatewayRequestOptions {
+	/** `false`: a rate limit ends this request after one attempt; see `AuthGatewayRouteOptions.retryRateLimits`. */
+	retryRateLimits?: boolean;
+}
+
 /** The gateway's `/v1/*` routes, for a transport that has already admitted the caller. */
 export interface AuthGatewayRouter {
 	/**
 	 * Answers one request; `peer` names the caller in logs, `client` is the
-	 * scoped client the transport admitted, if any. Never rejects: a crashed
-	 * route answers 500.
+	 * scoped client the transport admitted, if any, and `request` what the
+	 * transport decided for this request alone. Never rejects: a crashed route
+	 * answers 500.
 	 */
-	route(req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response>;
+	route(
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+		request?: AuthGatewayRequestOptions,
+	): Promise<Response>;
 	/**
 	 * Closes the retained provider session state (Codex WebSockets, GitLab Duo
 	 * workflows), whose sockets and timers would otherwise keep the process alive.
@@ -935,9 +1069,16 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
-	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
+	const route = async (
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+		request?: AuthGatewayRequestOptions,
+	): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
-		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
+		const scoped = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
+		const opts =
+			request?.retryRateLimits === undefined ? scoped : { ...scoped, retryRateLimits: request.retryRateLimits };
 		try {
 			// Aggregated usage — backed by AuthStorage's 5-min per-credential cache.
 			// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the

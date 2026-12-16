@@ -5759,6 +5759,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...merged,
 					...request.instrument(merged),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+					// With another route for this model, a rate limit reaches turn recovery
+					// after one request instead of the provider resending it.
+					...(session.takeRateLimitAfterOneRequest(streamModel)
+						? {
+								retryRateLimits: false,
+								onRateLimitRetrySkipped: delayMs => session.noteRateLimitRetrySkipped(streamModel, delayMs),
+							}
+						: {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(requestContext);
 						return onPayload?.(payload, payloadModel, signal);

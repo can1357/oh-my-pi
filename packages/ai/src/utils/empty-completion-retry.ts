@@ -70,6 +70,8 @@ export interface StreamRetryOptions {
 	onProviderRetry?: StreamOptions["onProviderRetry"];
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
+	retryRateLimits?: StreamOptions["retryRateLimits"];
+	onRateLimitRetrySkipped?: StreamOptions["onRateLimitRetrySkipped"];
 	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
 }
 
@@ -130,11 +132,25 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				buffered.length = 0;
 			};
 			let inner: AssistantMessageEventStream;
+			// The attempt's own transport may report the skipped resend first: that
+			// resend would have come before this layer's, so it is the one reported.
+			let attemptReported = false;
+			const onSkipped = options?.onRateLimitRetrySkipped;
+			const attemptOptions =
+				options && onSkipped
+					? {
+							...options,
+							onRateLimitRetrySkipped: (delayMs: number) => {
+								attemptReported = true;
+								onSkipped(delayMs);
+							},
+						}
+					: options;
 			try {
 				// The attempt factory can throw synchronously (e.g. a config error
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
-				inner = attempt(model, context, options);
+				inner = attempt(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
@@ -171,7 +187,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				!hasVisibleAssistantContent(completedMessage) &&
 				emptyRetries < MAX_EMPTY_COMPLETION_RETRIES;
 			const failedMessage = terminal?.type === "error" ? terminal.error : undefined;
-			const retryProviderError =
+			const retryableProviderError =
 				policy.retryProviderErrors === true &&
 				!committed &&
 				failedMessage?.stopReason === "error" &&
@@ -185,6 +201,13 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 						failedMessage.errorId,
 					),
 				);
+			// A caller that can send the request to another model takes a rate limit at once.
+			const rateLimitForCaller =
+				retryableProviderError && options?.retryRateLimits === false && failedMessage?.errorStatus === 429;
+			if (rateLimitForCaller && !attemptReported && !signal?.aborted) {
+				onSkipped?.(EMPTY_COMPLETION_BASE_DELAY_MS * 2 ** providerErrorRetries);
+			}
+			const retryProviderError = retryableProviderError && !rateLimitForCaller;
 
 			let delayMs: number | undefined;
 			if (retryEmpty) {

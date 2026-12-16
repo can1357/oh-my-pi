@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `fetchWithRetry` takes `beforeRetry`, a last gate that sees only a response every other check would retry ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed

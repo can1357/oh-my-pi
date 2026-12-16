@@ -988,6 +988,8 @@ const streamOpenAIResponsesOnce = (
 					activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
 				}
 			}
+			/** The delay of a 429 resend the latest attempt's transport skipped under `retryRateLimits: false`. */
+			let attemptSkippedResendMs: number | undefined;
 			const activeRawRequestDump: RawHttpRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -1049,6 +1051,12 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
+						retryRateLimits: options?.retryRateLimits,
+						onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped
+							? delayMs => {
+									attemptSkippedResendMs = delayMs;
+								}
+							: undefined,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
@@ -1139,6 +1147,9 @@ const streamOpenAIResponsesOnce = (
 				try {
 					while (true) {
 						try {
+							// A recovery attempt below replaces this one: a resend its transport
+							// skipped is reported only if its refusal ends the call.
+							attemptSkippedResendMs = undefined;
 							openaiStream = await openResponsesStream(chained.params);
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
@@ -1253,7 +1264,9 @@ const streamOpenAIResponsesOnce = (
 							// Server rejected the chain baseline: reset, count the failure (or
 							// disable categorically on ZDR), and retry once with the full
 							// transcript. Structurally cannot loop — the retry carries no
-							// previous_response_id.
+							// previous_response_id. The rejected attempt's skipped resend is not
+							// the call's, even if preparing the retry fails.
+							attemptSkippedResendMs = undefined;
 							if (zdrRejection) {
 								markOpenAIResponsesChainZeroDataRetention(chainState, error);
 								// ZDR orgs cannot store responses; the retry uses `store: false`.
@@ -1287,6 +1300,9 @@ const streamOpenAIResponsesOnce = (
 						}
 					}
 				} catch (error) {
+					if (attemptSkippedResendMs !== undefined && !requestSignal.aborted && !abortTracker.wasCallerAbort()) {
+						options?.onRateLimitRetrySkipped?.(attemptSkippedResendMs);
+					}
 					if (error instanceof OpenAIResponsesRequestRejection) {
 						throwOpenAIResponsesEventError(error.event, output, model.provider);
 					}
@@ -1521,7 +1537,18 @@ const streamOpenAIResponsesOnce = (
 						(replaySafe &&
 							transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 							isRetryableOpenAIResponsesStreamFailure(streamFailure));
-					if (!canRetry) {
+					// A caller that can send the request to another model takes a rate limit at once.
+					const rateLimitForCaller =
+						!encryptedReasoningRetry &&
+						canRetry &&
+						options?.retryRateLimits === false &&
+						AIError.status(streamFailure) === 429;
+					// The await above may have outlived a cancellation: a cancelled request
+					// would not be resent either way.
+					if (rateLimitForCaller && !requestSignal.aborted && !abortTracker.wasCallerAbort()) {
+						options.onRateLimitRetrySkipped?.(OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS);
+					}
+					if (!canRetry || rateLimitForCaller) {
 						forwardAttemptEvents();
 						throw streamFailure;
 					}

@@ -225,6 +225,7 @@ describe("auth-gateway scoped clients", () => {
 			initiatorOverride: "agent",
 			serviceTier: "priority",
 			temperature: 0.5,
+			retryRateLimits: false,
 		} satisfies SimpleStreamOptions;
 		for (const token of [CI_TOKEN, GATEWAY_TOKEN]) {
 			const response = await send(token, "/v1/pi/stream", {
@@ -241,9 +242,16 @@ describe("auth-gateway scoped clients", () => {
 				initiatorOverride: options?.initiatorOverride,
 				serviceTier: options?.serviceTier,
 				temperature: options?.temperature,
+				retryRateLimits: options?.retryRateLimits,
 			})),
 		).toEqual([
-			{ userProfileId: undefined, initiatorOverride: undefined, serviceTier: undefined, temperature: 0.5 },
+			{
+				userProfileId: undefined,
+				initiatorOverride: undefined,
+				serviceTier: undefined,
+				temperature: 0.5,
+				retryRateLimits: false,
+			},
 			callerOptions,
 		]);
 	});

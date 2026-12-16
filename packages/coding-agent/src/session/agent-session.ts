@@ -19885,4 +19885,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	omitsDemotedReasoning(model: Model): boolean {
 		return this.#recovery.omitsDemotedReasoning(model);
 	}
+
+	/** Whether the next request on `model` takes a rate limit after one request (see {@link TurnRecovery.takeRateLimitAfterOneRequest}). */
+	takeRateLimitAfterOneRequest(model: Model): boolean {
+		return this.#recovery.takeRateLimitAfterOneRequest(model);
+	}
+
+	/** The provider skipped a 429 resend of a request on `model` (see {@link TurnRecovery.noteRateLimitRetrySkipped}). */
+	noteRateLimitRetrySkipped(model: Model, delayMs: number): void {
+		this.#recovery.noteRateLimitRetrySkipped(model, delayMs);
+	}
 }
