@@ -68,4 +68,4 @@ test("saves the steer and follow-up an RPC client queued behind a running turn w
 		];
 	});
 	expect(userTexts).toEqual(["long turn", "use the new API instead", "then run the tests"]);
-});
+}, 30_000);

@@ -4,11 +4,19 @@
  * instead of acknowledged and then lost with the session.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { hasRestorableTurn, SAVED_QUEUE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	continuingFromLastBatch,
+	hasRestorableTurn,
+	lastBatchStarted,
+	SAVED_QUEUE_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as imageLoading from "../src/utils/image-loading";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 afterEach(async () => {
@@ -17,6 +25,16 @@ afterEach(async () => {
 });
 
 type MockResponseFn = Extract<MockHandler, (...args: never[]) => unknown>;
+const probeSchema = type({});
+const probeTool: AgentTool<typeof probeSchema, Record<string, never>> = {
+	name: "probe",
+	label: "Probe",
+	description: "Probe tool",
+	parameters: probeSchema,
+	async execute() {
+		return { content: [{ type: "text", text: "ok" }], details: {} };
+	},
+};
 const held: MockResponseFn = () => ({ content: ["never streamed"], delayMs: 60_000 });
 
 /** A persisted session whose first turn is parked at the provider (`provider` answers it), so messages queue behind it. */
@@ -177,6 +195,48 @@ describe("AgentSession close with queued messages", () => {
 		expect(hasRestorableTurn(saved.getBranch())).toBe(false);
 	});
 
+	it("keeps a branch cut through saved messages self-consistent", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, sessionManager } = createTestSession({
+			sessionManager: "persisted",
+			agent: { convertToLlm },
+			tools: [probeTool],
+			responses: [
+				{ content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: {} }] },
+				() => {
+					started.resolve();
+					return { content: ["never streamed"], delayMs: 60_000 };
+				},
+			],
+		});
+		const runningPrompt = session.prompt("first task").catch(() => {});
+		await started.promise;
+		await session.sendUserMessage("use the new API instead", { deliverAs: "steer" });
+		await session.followUp("then run the tests");
+		await session.dispose();
+		await runningPrompt;
+		const file = sessionManager.getSessionFile()!;
+		const saved = await SessionManager.open(file);
+		const entries = saved.getEntries();
+		const marker = entries.find(entry => entry.type === "custom" && entry.customType === SAVED_QUEUE_CUSTOM_TYPE);
+		const savedTexts = entries.filter(entry => entry.type === "message" && entry.message.role === "user").slice(1);
+		expect(savedTexts).toHaveLength(2);
+		expect(marker?.type === "custom" ? marker.data : undefined).toEqual({ count: 2 });
+		for (const cut of ["first saved message", "second saved message", "marker"] as const) {
+			const leaf = cut === "marker" ? marker! : savedTexts[cut === "first saved message" ? 0 : 1]!;
+			const branchFile = (await SessionManager.open(file)).createBranchedSession(leaf.id);
+			expect(branchFile).toBeDefined();
+			const branch = await SessionManager.open(branchFile!);
+			branch.appendMessage({ role: "user", content: "a genuine later prompt", timestamp: Date.now() });
+			const branchEntries = branch.getBranch();
+			expect({ cut, continuing: continuingFromLastBatch(branchEntries, { call_1: ["Cut"] }) }).toEqual({
+				cut,
+				continuing: [],
+			});
+			expect({ cut, started: lastBatchStarted(branchEntries) }).toEqual({ cut, started: false });
+		}
+	});
+
 	it("writes the session file when the saved messages are all the session has", async () => {
 		// No turn was ever answered, so there is no file yet; the held queue is all there is to save.
 		const { session, sessionManager } = createTestSession({ sessionManager: "persisted", agent: { convertToLlm } });
@@ -187,6 +247,37 @@ describe("AgentSession close with queued messages", () => {
 
 		expect(sessionManager.isSessionOnDisk()).toBe(true);
 		expect(await savedTranscript(sessionManager)).toEqual(["user: typed while the queue was held"]);
+	});
+
+	it("drops a prompt submitted while closing even when preparation outlives dispose()", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			entered.resolve();
+			await gate.promise;
+			return images;
+		});
+		const reachedClose = Promise.withResolvers<void>();
+		const releaseClose = Promise.withResolvers<void>();
+		const { session, sessionManager } = createTestSession({
+			sessionManager: "persisted",
+			agent: { convertToLlm },
+			responses: [{ content: ["answered"], stopReason: "stop" }],
+		});
+		const close = sessionManager.close.bind(sessionManager);
+		vi.spyOn(sessionManager, "close").mockImplementation(async () => {
+			reachedClose.resolve();
+			await releaseClose.promise;
+			return close();
+		});
+		const closing = session.dispose();
+		await reachedClose.promise;
+		const prompting = session.prompt("late prompt", { followUps: ["a follow-up"], throwOnDrop: true });
+		await entered.promise;
+		releaseClose.resolve();
+		await closing;
+		gate.resolve();
+		await expect(prompting).rejects.toBeInstanceOf(PromptDroppedError);
 	});
 
 	it("stops refusing prompt() once dispose() settles, even when it rejected", async () => {
