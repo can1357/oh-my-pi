@@ -18,6 +18,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Terminals that show no images now draw a table's chart under it in text cells (braille lines, horizontal bars, scatter dots), each series in its own color and marker so it reads without color too ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

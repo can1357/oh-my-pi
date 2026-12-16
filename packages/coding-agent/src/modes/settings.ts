@@ -689,7 +689,7 @@ export const cfgTuiAutoGraph = register({
 		group: "Display",
 		label: "Auto-Graph Tables",
 		description:
-			"Draw a chart under numeric tables in the agent's answers, in your theme's colors, on terminals that show graphics",
+			"Draw a chart under numeric tables in the agent's answers, in your theme's colors; terminals that show no graphics get it in text cells",
 		options: [
 			{
 				value: "auto",

@@ -3,17 +3,135 @@
  * A Markdown table's chart: the table's numbers planned into a chart (the
  * local planner's guess), drawn as SVG and rastered like any figure. Tables
  * without a chart draw nothing; neither does a chart without room for
- * {@link CHART_MIN_ROWS} rows.
+ * {@link CHART_MIN_ROWS} rows. Terminals that show no images get the chart in
+ * text cells instead ({@link TextChart}).
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figure.chart`).
  */
 import { computed, effect, type JSXNode, type Reactive, read, untrack } from "@oh-my-pi/pi-tui";
 import { lexMarkdown, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
-import { buildChart, planChart } from "../../../auto-graph/chart-plan";
-import { analyzeTable } from "../../../auto-graph/table-data";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TspChartProps } from "@oh-my-pi/pi-wire";
+import { buildChart, type ChartSeries, type ChartSpec, planChart, spreadOf } from "../../../auto-graph/chart-plan";
 import { renderChartSvg } from "../../../auto-graph/chart-svg";
+import { analyzeTable } from "../../../auto-graph/table-data";
 import { holdSettle } from "../../shell/transcript";
+import { figurePalette } from "./svg";
 import { type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
+
+/** Most series a text chart tells apart (one color and marker each). */
+const TEXT_SERIES = 6;
+/** Spread (largest over smallest positive value) from which a text line chart reads on a log axis. */
+const TEXT_LOG_SPREAD = 1000;
+
+/** The unit a text chart prints `series`' values in: its currency or rate unit, `%`, `B`, `×`, or seconds. */
+function textUnit(series: Pick<ChartSeries, "dim" | "unit"> | undefined): string | undefined {
+	if (!series) return undefined;
+	if (series.dim === "currency" || series.dim === "rate") return series.unit || undefined;
+	if (series.dim === "percent") return "%";
+	if (series.dim === "bytes") return "B";
+	if (series.dim === "ratio") return "×";
+	return series.dim === "duration" ? "s" : undefined;
+}
+
+/**
+ * Kinds whose encoding survives text cells: lengths from zero (bars, grouped and stacked bars, histograms, parts of a
+ * whole, a heatmap's cells on one scale), lines through ordered steps and tradeoff dots. The rest (positions off
+ * zero, intervals, targets, signed moves, panels or columns on scales of their own, single figures, days, flows)
+ * keep the table alone.
+ */
+const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
+	bar: true,
+	grouped: true,
+	stacked: true,
+	histogram: true,
+	share: true,
+	treemap: true,
+	heatmap: true,
+	line: true,
+	scatter: true,
+};
+
+/**
+ * `spec` as the props of a `chart` node drawn in text cells: a line chart as
+ * braille lines (at its numeric x where it has one; on a log axis where every
+ * value is positive and they span {@link TEXT_LOG_SPREAD}×), a scatter as
+ * dots, a stacked chart as stacked bars and the other kinds as grouped
+ * horizontal bars, each series in its figure color (`theme`'s
+ * {@link figurePalette}); undefined where text would change what the table
+ * measures: kinds outside {@link TEXT_FORM}, shares of each bar's own total,
+ * stacks with a stated whole, heatmap columns or rows shaded on scales of
+ * their own, `a–b` intervals, series of unlike units (one bar scale would
+ * flatten the small ones), negative bars, more than {@link TEXT_SERIES} series.
+ */
+export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
+	const { kind, series, categories, x } = spec;
+	if (!TEXT_FORM[kind] || series.length > TEXT_SERIES) return undefined;
+	// Shares of each bar's own total, a stated whole the parts do not fill, and columns or rows shaded on scales of
+	// their own would turn into raw lengths on one scale.
+	if (
+		spec.normalized ||
+		(kind === "stacked" && spec.whole) ||
+		(kind === "heatmap" && spec.shading !== undefined && spec.shading !== "shared")
+	)
+		return undefined;
+	if (series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
+	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return undefined;
+	const palette = figurePalette(theme);
+	const unit = textUnit(series[0]);
+	if (kind === "scatter" && x) {
+		const points = categories.flatMap((label, at) => {
+			const y = series[0]?.points[at]?.value;
+			return y === undefined ? [] : [{ x: x.values[at]!, y, label }];
+		});
+		return { kind: "scatter", points, xLabel: x.name, yLabel: series[0]?.name, xUnit: textUnit(x), yUnit: unit };
+	}
+	const entries = series.map((entry, at) => ({
+		label: entry.name,
+		fg: palette[`c${(at % TEXT_SERIES) + 1}`],
+		values: entry.points.map(point => point?.value ?? null),
+		texts: entry.points.map(point => point?.text || null),
+	}));
+	if (kind === "line") {
+		const measured = entries.flatMap(entry => entry.values.filter(value => value !== null));
+		return {
+			kind: "line",
+			labels: categories,
+			series: entries,
+			unit,
+			yLog: spreadOf(measured) >= TEXT_LOG_SPREAD,
+			xValues: x?.values,
+			xLog: x !== undefined && spreadOf(x.values) >= TEXT_LOG_SPREAD,
+		};
+	}
+	if (series.some(entry => entry.points.some(point => point && point.value < 0))) return undefined;
+	return { kind: "bars", labels: categories, series: entries, unit, stacked: kind === "stacked" };
+}
+
+/**
+ * A planned chart in text cells, for terminals that show no images. A chart text cannot draw leaves an empty
+ * placeholder, so the prose split around its table stays a paragraph apart, as around a raster chart.
+ * A smart pick still on its way holds the block's settling, as a raster chart does, so the chart is not left
+ * out of scrollback.
+ */
+export function TextChart(props: {
+	readonly spec: Reactive<ChartSpec | Promise<void> | undefined>;
+	readonly nodeKey?: string;
+}): JSXNode {
+	const pending = computed(() => read(props.spec) instanceof Promise);
+	holdSettle(pending);
+	const chart = computed(() => {
+		const spec = read(props.spec);
+		return spec && !(spec instanceof Promise) ? textChartProps(spec, currentTheme()) : undefined;
+	});
+	return () => {
+		if (pending()) return <text key={props.nodeKey} role="omp.figure.chart.pending" />;
+		const shown = chart();
+		if (!shown) return read(props.spec) ? <col key={props.nodeKey} role="omp.figure.chart.text" /> : undefined;
+		return <chart key={props.nodeKey} role="omp.figure.chart.text" {...shown} />;
+	};
+}
 
 /** Fewest rows a chart is drawn in. */
 export const CHART_MIN_ROWS = 3;

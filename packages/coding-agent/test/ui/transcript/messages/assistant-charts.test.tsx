@@ -25,6 +25,9 @@ import { createAssistantMessage } from "../../../helpers/agent-session-setup";
 import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import "../../../../src/ui/styles/messages";
+import { buildChart, type ChartPlan, planChart } from "../../../../src/auto-graph/chart-plan";
+import { analyzeTable } from "../../../../src/auto-graph/table-data";
+import { textChartProps } from "../../../../src/ui/transcript/figures/table-chart";
 
 const TABLE =
 	"| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |\n| beta | 340 |\n| gamma | 95 |\n| delta | 610 |\n| epsilon | 220 |\n";
@@ -230,4 +233,136 @@ test("keeps prose after a waiting smart chart out of terminal scrollback", async
 		judge.resolve();
 		transcript.clear();
 	}
+});
+
+test("a terminal without images draws a table's chart in text cells before following prose", async () => {
+	setTableCharts("always");
+	const { figureCell, paint, transcript } = terminalReply("kitty");
+	try {
+		figureCell.set(undefined);
+		const output = stripEscapes(paint().rows.join("\n"));
+		expect(output).toMatch(/epsilon[\s\S]*alpha +█+ 120[\s\S]*Delta is the slowest/);
+		expect(output).not.toMatch(/<svg/);
+	} finally {
+		transcript.clear();
+	}
+});
+
+test("a text chart leaves out measures of unlike units and signed moves it cannot scale", () => {
+	const theme = loadThemeSync("dark");
+	const textChart = (header: string[], rows: string[][]) => {
+		const table = analyzeTable(header, rows);
+		return textChartProps(buildChart(table, planChart(table)!)!, theme);
+	};
+	expect(
+		textChart(
+			["Model", "Latency (ms)", "Cost ($)", "Accuracy (%)"],
+			[
+				["A", "120", "3.0", "82"],
+				["B", "340", "15.0", "91"],
+				["C", "80", "0.5", "74"],
+			],
+		),
+	).toBeUndefined();
+	expect(
+		textChart(
+			["Service", "Δ p99 (ms)"],
+			[
+				["api", "-40"],
+				["web", "25"],
+				["auth", "-12"],
+				["jobs", "60"],
+				["mail", "-5"],
+			],
+		),
+	).toBeUndefined();
+});
+
+test("a text chart keeps what the table measures: zeros, numeric spacing, intervals and shares", () => {
+	const theme = loadThemeSync("dark");
+	const textChart = (header: string[], rows: string[][], change: Partial<ChartPlan> = {}) => {
+		const table = analyzeTable(header, rows);
+		return textChartProps(buildChart(table, { ...planChart(table)!, ...change })!, theme);
+	};
+	// A measured zero stays on a linear axis instead of turning into a gap on a log one.
+	const requests = textChart(
+		["Month", "Requests"],
+		[
+			["Jan 2026", "0"],
+			["Feb 2026", "1"],
+			["Mar 2026", "1000"],
+			["Apr 2026", "10"],
+			["May 2026", "20"],
+		],
+	);
+	expect(requests).toMatchObject({ kind: "line", yLog: false });
+	// Numeric x keeps its spacing (1, 2, 10, 50 threads), not one step per row.
+	expect(
+		textChart(
+			["Threads", "Throughput (ops/s)"],
+			[
+				["1", "100"],
+				["2", "190"],
+				["10", "800"],
+				["50", "2100"],
+			],
+		),
+	).toMatchObject({ kind: "line", xValues: [1, 2, 10, 50] });
+	// `a–b` intervals and shares of each bar's own total have no text form.
+	const latency = [
+		["alpha", "100–150"],
+		["beta", "80–120"],
+		["gamma", "200–260"],
+	];
+	expect(textChart(["Model", "Latency (ms)"], latency, { kind: "range" })).toBeUndefined();
+	const outcomes = [
+		["api", "40", "8", "2"],
+		["web", "12", "30", "8"],
+		["jobs", "5", "5", "40"],
+	];
+	expect(
+		textChart(["Suite", "Passed", "Failed", "Skipped"], outcomes, { kind: "stacked", normalize: true }),
+	).toBeUndefined();
+});
+
+test("prose after a table whose chart has no text form stays a paragraph apart", async () => {
+	setTableCharts("always");
+	// Two conditions on one metric chart as a `stat`, which text cells do not draw.
+	const stat = "| Mode | Peak RSS |\n| --- | --- |\n| Collect (old) | 4.5 GiB |\n| Stream (new) | 105 MiB |\n";
+	const { figureCell, paint, transcript } = terminalReply("kitty", { text: `Memory:\n\n${stat}\nAfter the table.` });
+	try {
+		figureCell.set(undefined);
+		const output = stripEscapes(paint().rows.join("\n"));
+		expect(output).toMatch(/└[─┴]+┘ *\n *\n *After the table\./);
+	} finally {
+		transcript.clear();
+	}
+});
+
+test("a text chart leaves out a stack whose stated total its parts do not fill", () => {
+	const table = analyzeTable(
+		["Model", "Cached", "Output", "Total"],
+		[
+			["a", "20", "10", "100"],
+			["b", "30", "20", "50"],
+			["c", "40", "30", "70"],
+			["d", "50", "40", "90"],
+		],
+	);
+	const spec = buildChart(table, { ...planChart(table)!, kind: "stacked" })!;
+	expect(spec.whole).toBeDefined();
+	expect(textChartProps(spec, loadThemeSync("dark"))).toBeUndefined();
+});
+
+test("a text chart keeps a byte or factor measure's unit", () => {
+	const unit = (header: string, values: string[]) => {
+		const months = ["Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026"];
+		const table = analyzeTable(
+			["Month", header],
+			months.map((month, at) => [month, values[at]!]),
+		);
+		return textChartProps(buildChart(table, planChart(table)!)!, loadThemeSync("dark"));
+	};
+	expect(unit("Peak RSS", ["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toMatchObject({ kind: "line", unit: "B" });
+	expect(unit("Speedup", ["1×", "2×", "4×", "8×"])).toMatchObject({ kind: "line", unit: "×" });
 });

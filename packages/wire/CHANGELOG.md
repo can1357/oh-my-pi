@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `TspChartProps` describes `line` and `area` charts of several series (`labels`, `unit`, a `values` array per series) as Tern documents them, plus `stacked`, `yLog`, `xValues`, per-series `fg` and per-value `texts`, which omp's terminal painter reads ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

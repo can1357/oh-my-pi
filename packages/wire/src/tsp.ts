@@ -1449,9 +1449,31 @@ export interface TspChartPoint {
 	title?: string;
 }
 
+/** One value of a bars/spark chart. */
+export interface TspChartBar {
+	label?: string;
+	value: number;
+	title?: string;
+	tone?: TspTone;
+}
+
+/** One series of a line or area chart (and of omp's terminal grouped or stacked bars). */
+export interface TspChartSeries {
+	/** Its legend name. */
+	label?: string;
+	/** Its color token; the palette's next color when absent. */
+	token?: string;
+	/** Explicit RGB color (`#ffb366`), as a span's `fg`; wins over `token`. */
+	fg?: string;
+	/** One per x position (`labels`); `null` is a gap. */
+	values: readonly (number | null)[];
+	/** Each value as written (`$1.2M`, `45 ms`), printed beside bars; one per value. */
+	texts?: readonly (string | null)[];
+}
+
 /** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
 export interface TspChartProps {
-	kind: "heatmap" | "bars" | "spark" | "scatter";
+	kind: "heatmap" | "bars" | "spark" | "scatter" | "line" | "area";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
 	cells?: readonly (readonly (number | null)[])[];
 	/** Column labels placed at column indexes (months). */
@@ -1460,8 +1482,25 @@ export interface TspChartProps {
 	rows?: readonly string[];
 	/** Per-cell tooltips, same shape as `cells` (omit for none). */
 	tips?: readonly (readonly (string | null)[])[];
-	/** bars/spark: one series; `tone` fills that one column instead of `token`. */
-	series?: readonly { label?: string; value: number; title?: string; tone?: TspTone }[];
+	/**
+	 * bars/spark: one series; `tone` fills that one column instead of `token`. line/area: one entry per series.
+	 * omp's terminal painter also draws bars of several series (one per {@link labels} entry), grouped or
+	 * {@link stacked}, as horizontal rows; Tern draws bars of one series.
+	 */
+	series?: readonly TspChartBar[] | readonly TspChartSeries[];
+	/** line/area and several-series bars: the x labels (categories), one per value. */
+	labels?: readonly string[];
+	/** line/area and several-series bars: the value unit, printed as `xUnit` is. */
+	unit?: string;
+	/** Several-series bars: each label's values stack into one bar instead of standing side by side. */
+	stacked?: boolean;
+	/** line/area: log₁₀ value axis (values ≤ 0 are gaps). */
+	yLog?: boolean;
+	/**
+	 * line/area: each point's numeric x (`1, 2, 10, 50` input sizes), one per value, so points sit at their
+	 * spacing instead of evenly; read by omp's terminal painter.
+	 */
+	xValues?: readonly number[];
 	/**
 	 * bars/spark: fixed value domain. Without them the low end is 0 and the
 	 * high end the largest series or mark value.
@@ -1482,7 +1521,7 @@ export interface TspChartProps {
 	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
 	 */
 	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
-	/** scatter: log₁₀ x axis. */
+	/** scatter, and line/area with {@link xValues}: log₁₀ x axis. */
 	xLog?: boolean;
 	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
 	xUnit?: string;

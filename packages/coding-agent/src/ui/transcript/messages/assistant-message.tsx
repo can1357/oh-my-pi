@@ -61,7 +61,14 @@ import {
 	type UsageItem,
 } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
-import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
+import {
+	chartFence,
+	hasChartTable,
+	lookupTableChart,
+	lookupTableChartSpec,
+	splitTableCharts,
+} from "../../../session/transcript/table-chart";
+import type { ChartSpec } from "../../../auto-graph/chart-plan";
 import { isSilentAbort } from "../../../session/transcript/messages";
 import { splitReaction } from "../../../session/transcript/reaction";
 import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
@@ -80,7 +87,7 @@ import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
-import { ChartFigure } from "../figures/table-chart";
+import { ChartFigure, TextChart } from "../figures/table-chart";
 import "../../styles/figures/figure";
 import { settledRevision } from "../../shell/transcript";
 import { providerDisplayText, providerTextView } from "../provider-text";
@@ -223,6 +230,8 @@ type Part =
 	  }
 	| { kind: "spoken"; text: string }
 	| { kind: "chart"; source: string | Promise<void> }
+	/** A table's chart in text cells, for terminals that show no images. */
+	| { kind: "textchart"; spec: ChartSpec | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
 	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
@@ -444,6 +453,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
 		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
+		// Terminals that show no images draw a table's chart in text cells instead.
+		const textCharts = !native && !charts && flag(model.tableCharts, false);
 		const tail = finalized ? undefined : thinkingTail(answer);
 		const links = read(model.linkTargets);
 		const proseOnly = model.proseOnlyThinking ?? true;
@@ -530,7 +541,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const source = native && stream ? holdPartialTableRow(text).trim() : original;
 					// Chart or figure generation must not derive an asset or URL from a raw secret token.
 					const segments =
-						!maskTokens && charts && hasChartTable(source) ? splitTableCharts(source, stream) : undefined;
+						!maskTokens && (charts || textCharts) && hasChartTable(source)
+							? splitTableCharts(source, stream)
+							: undefined;
 					if (!segments || segments.length === 1) {
 						const nativeSource = stream ? source : linked(source);
 						const terminalView = providerTextView(original, obfuscator, stream, wireRefs);
@@ -555,6 +568,12 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					for (const [at, segment] of segments.entries()) {
 						if (segment.kind === "chart") {
 							const key = slot();
+							if (textCharts) {
+								const spec = lookupTableChartSpec(segment.table);
+								if (spec instanceof Promise) awaitChart(spec);
+								if (spec) out.set(`textchart:${key}`, { kind: "textchart", spec });
+								continue;
+							}
 							const chart = lookupTableChart(segment.table);
 							if (chart instanceof Promise) awaitChart(chart);
 							if (!native && chart) out.set(`chart:${key}`, { kind: "chart", source: chart });
@@ -924,6 +943,13 @@ function ReplyPart(props: {
 				theme={currentTheme}
 			/>
 		);
+	}
+	if (kind === "textchart") {
+		const spec = computed(() => {
+			const part = props.part();
+			return part?.kind === "textchart" ? part.spec : undefined;
+		});
+		return <TextChart spec={spec} nodeKey={slot} />;
 	}
 	if (kind === "svg") {
 		const source = computed(() => {
