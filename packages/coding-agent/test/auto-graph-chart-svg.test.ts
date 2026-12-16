@@ -1046,6 +1046,71 @@ describe("chart width", () => {
 		expect(outside(svg)).toEqual([]);
 	});
 
+	it("reflows a six-item share legend when two columns would overlap", () => {
+		const statuses = ["Completed", "Pending", "Cancelled", "Failed", "Deferred", "Skipped"];
+		const counts = [123456, 234567, 345678, 456789, 567890, 678901];
+		const table = analyzeTable(
+			["Status", "Count"],
+			statuses.map((status, at) => [status, String(counts[at])]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("share");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 320 });
+		const texts = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)].map(([, attrs, content]) => ({
+			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+			y: Number(/y="([\d.]+)"/.exec(attrs!)![1]),
+			content: content!,
+		}));
+		const name = texts.find(text => text.content === "Pending")!;
+		const figure = texts.find(text => text.content === "234567 · 10%")!;
+		expect(Math.abs(figure.y - name.y)).toBeLessThan(1);
+		const advances: Record<string, number> = { P: 0.61, e: 0.62, i: 0.28, " ": 0.32, "·": 0.7, "%": 0.96 };
+		const nameWidth = [...name.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 13;
+		const figureWidth = [...figure.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(figure.x - figureWidth).toBeGreaterThanOrEqual(name.x + nameWidth);
+		for (const status of statuses) expect(svg).toContain(`>${status}</text>`);
+	});
+
+	it("fits butterfly series headings clear of the net heading", () => {
+		const table = analyzeTable(
+			["Feature", "Successful checks removed", "Successful checks added"],
+			[
+				["Alpha", "1", "9"],
+				["Beta", "5", "3"],
+				["Gamma", "1", "2"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("butterfly");
+		const spec = buildChart(table, plan)!;
+		const full = "Successful checks added";
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const texts = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)].map(([, attrs, content]) => ({
+			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+			content: content!,
+			start: !attrs!.includes("text-anchor") && attrs!.includes('font-size="11"'),
+		}));
+		const heading = texts.find(text => text.start && text.content.startsWith("Successful"))!;
+		const net = texts.find(text => text.content === "net")!;
+		const advances: Record<string, number> = {
+			S: 0.64,
+			e: 0.62,
+			s: 0.4,
+			f: 0.34,
+			l: 0.28,
+			c: 0.62,
+			k: 0.6,
+			t: 0.4,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = (content: string) => [...content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(heading.x + width(heading.content)).toBeLessThanOrEqual(net.x - width(net.content));
+		expect(heading.content).not.toBe(full);
+		expect(heading.content.endsWith("…")).toBe(true);
+	});
+
 	it("budgets a butterfly chart's label column and rejects a viewport too small for its rails", () => {
 		const table = analyzeTable(
 			["Feature", "Removed", "Added"],

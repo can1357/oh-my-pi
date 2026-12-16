@@ -3987,7 +3987,8 @@ function drawButterfly(spec: RenderSpec): Layer {
 			: `${net > 0 ? "+" : "−"}${whole ? Math.abs(net).toLocaleString("en-US") : formatValue(Math.abs(net), gain.dim, gain.unit)}`;
 	const figures = sides.map(entry => categories.map((_, at) => pointText(entry, at)));
 	const widest = (labels: readonly string[]) => Math.max(0, ...labels.map(label => measure(label, TICK_SIZE)));
-	const netWidth = Math.max(measure("net", TICK_SIZE), widest(nets.map(netText)) * SEMIBOLD_WIDTH) + 12;
+	const netHeadingWidth = measure("net", TICK_SIZE);
+	const netWidth = Math.max(netHeadingWidth, widest(nets.map(netText)) * SEMIBOLD_WIDTH) + 12;
 	const leftRail = widest(figures[0]!) + 8;
 	const rightRail = widest(figures[1]!) + 8;
 	const gutters = 2 * PAD + LABEL_GAP + leftRail + rightRail + netWidth;
@@ -4013,8 +4014,20 @@ function drawButterfly(spec: RenderSpec): Layer {
 	const estimates = sides.map(estimatedPoints);
 
 	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
-	parts.push(text(spine - 8, 6, clip(loss.name, 24), { size: TICK_SIZE, fill: "muted", anchor: "end" }));
-	parts.push(text(spine + 8, 6, clip(gain.name, 24), { size: TICK_SIZE, fill: "muted" }));
+	// Each series heading starts 8 units from the spine; the right one stops 8 before `net`.
+	parts.push(
+		text(spine - 8, 6, fitText(clip(loss.name, 24), spine - PAD - 8, TICK_SIZE), {
+			size: TICK_SIZE,
+			fill: "muted",
+			anchor: "end",
+		}),
+	);
+	parts.push(
+		text(spine + 8, 6, fitText(clip(gain.name, 24), spec.width - PAD - netHeadingWidth - spine - 16, TICK_SIZE), {
+			size: TICK_SIZE,
+			fill: "muted",
+		}),
+	);
 	parts.push(text(spec.width - PAD, 6, "net", { size: TICK_SIZE, fill: "muted", anchor: "end" }));
 	const emphasized = sides.some(entry => entry.points.some(point => point?.emphasis));
 	categories.forEach((_, at) => {
@@ -4164,9 +4177,25 @@ function drawShare(spec: RenderSpec): Layer {
 			parts.push((opacity >= INK_LEVEL ? ink : text)(x + (width - 2) / 2, 12, figure, style));
 		x += width;
 	});
-	const columns = spec.categories.length > 5 ? 2 : 1;
+	const legendFigures = entry.points.map((point, at) =>
+		point && counts ? `${point.text} · ${shares[at]}` : (point?.text ?? ""),
+	);
+	const figureWidths = legendFigures.map(
+		(figure, at) => measure(figure, TICK_SIZE) * (entry.points[at]?.emphasis ? SEMIBOLD_WIDTH : 1),
+	);
+	// Each run needs its swatch/name offset, right margin, and an 8-unit gap between name and figure.
+	const columns =
+		spec.categories.length > 5 &&
+		spec.categories.every((name, at) => 36 + measure(name, LABEL_SIZE) + figureWidths[at]! <= barWidth / 2)
+			? 2
+			: 1;
 	const columnWidth = barWidth / columns;
 	const perColumn = Math.ceil(spec.categories.length / columns);
+	requireChartWidth(
+		spec.width,
+		2 * PAD + 36 + measure("…", LABEL_SIZE) + Math.max(0, ...figureWidths),
+		"this share chart's legend",
+	);
 	const names = clipNames(spec.categories, Math.floor((columnWidth - 90) / (LABEL_SIZE * ADVANCE)));
 	names.forEach((name, at) => {
 		const column = Math.floor(at / perColumn);
@@ -4174,9 +4203,9 @@ function drawShare(spec: RenderSpec): Layer {
 		const ly = 42 + (at % perColumn) * 20;
 		const point = entry.points[at];
 		parts.push(dot(lx + 5, ly, 4.5, partColor(spec, at), partOpacity(spec, at)));
-		parts.push(text(lx + 16, ly, name, { fill: "fg" }));
+		parts.push(text(lx + 16, ly, fitText(name, columnWidth - 36 - figureWidths[at]!, LABEL_SIZE), { fill: "fg" }));
 		parts.push(
-			text(lx + columnWidth - 12, ly, point && counts ? `${point.text} · ${shares[at]}` : (point?.text ?? ""), {
+			text(lx + columnWidth - 12, ly, legendFigures[at]!, {
 				size: TICK_SIZE,
 				fill: point?.emphasis ? "fg" : "muted",
 				anchor: "end",
