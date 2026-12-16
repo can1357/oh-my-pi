@@ -324,10 +324,13 @@ fn detect_with_backends(
 		Ok(jj) => jj,
 		Err(Error::InaccessibleWorkspace { path, source }) => {
 			// A confirmed Git checkout at or below the denied boundary is nearer
-			// and remains usable. An enclosing Git repository is not: the
-			// inaccessible workspace between them makes ownership indeterminate.
+			// and remains usable. Operational detection also keeps a resolved Git
+			// root unrelated to the spelled boundary. Only a boundary strictly
+			// inside the Git checkout makes that repository's ownership
+			// indeterminate.
 			if let Some(repo) = discover_git(dir)?
-				&& repo.root().starts_with(&path)
+				&& (repo.root().starts_with(&path)
+					|| (!prefer_jj_tie && !is_strict_descendant(&path, repo.root())))
 			{
 				return Ok(Some(Repo::Git(Arc::new(repo))));
 			}
@@ -403,12 +406,13 @@ mod tests {
 
 	fn detect_with_jj_probe_error(
 		dir: &Path,
+		discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
 		blocked: &Path,
 		operation: &str,
 	) -> Result<Option<Repo>> {
 		detect_with_backends(
 			dir,
-			git::GitRepo::discover_with_git_dirs,
+			discover_git,
 			|current| {
 				jj::JjWorkspace::discover_with(
 					current,
@@ -574,6 +578,17 @@ mod tests {
 				"unrelated spelled jj root displaced resolved Git: {found:?}"
 			);
 		}
+
+		let blocked = jj.join(".jj/repo");
+		for discover_git in [git::GitRepo::discover, git::GitRepo::discover_with_git_dirs] {
+			let found = detect_with_jj_probe_error(&link, discover_git, &blocked, "metadata")
+				.unwrap()
+				.expect("resolved Git repository past an unrelated inaccessible jj boundary");
+			assert!(
+				matches!(&found, Repo::Git(repo) if repo.root() == git),
+				"unrelated inaccessible jj boundary rejected resolved Git: {found:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -590,7 +605,12 @@ mod tests {
 		for operation in ["metadata", "read"] {
 			// A non-root process gets EACCES below a mode-000 `.jj`, or reading a
 			// mode-000 repo file. Inject both failures so this also runs as root.
-			let found = detect_with_jj_probe_error(&project, &blocked, operation);
+			let found = detect_with_jj_probe_error(
+				&project,
+				git::GitRepo::discover_with_git_dirs,
+				&blocked,
+				operation,
+			);
 			assert!(
 				found.is_err(),
 				"inaccessible jj {operation} probe fell through to Git: {found:?}"
@@ -609,9 +629,14 @@ mod tests {
 		fs::write(&blocked, "repo\n").unwrap();
 
 		for operation in ["metadata", "read"] {
-			let found = detect_with_jj_probe_error(&project, &blocked, operation)
-				.unwrap()
-				.expect("nearer Git checkout");
+			let found = detect_with_jj_probe_error(
+				&project,
+				git::GitRepo::discover_with_git_dirs,
+				&blocked,
+				operation,
+			)
+			.unwrap()
+			.expect("nearer Git checkout");
 			assert!(
 				matches!(&found, Repo::Git(repo) if repo.root() == project),
 				"jj {operation} error hid the nearer Git checkout"
