@@ -32,14 +32,15 @@ function literalMarkdown(text: string): string {
 export function reportView(text: string, lead?: string): { readonly markdown: string; readonly previewLines: number } {
 	const structured = structuredReport(text);
 	if (structured) {
-		const summary = literalMarkdown(lead || structuredSummary(structured));
+		const summary = literalMarkdown(lead ? shortenEmbeddedPaths(lead) : structuredSummary(structured));
 		const json = sanitizeText(shortenEmbeddedPaths(JSON.stringify(structured, null, 2)));
 		return { markdown: `${summary}\n\n\`\`\`json\n${json}\n\`\`\``, previewLines: 1 };
 	}
 	const trimmed = shortenEmbeddedPaths(text.trim());
 	if (lead) {
-		const head = literalMarkdown(lead);
-		return { markdown: trimmed && trimmed !== lead ? `${head}\n\n${trimmed}` : head, previewLines: 1 };
+		const shown = shortenEmbeddedPaths(lead);
+		const head = literalMarkdown(shown);
+		return { markdown: trimmed && trimmed !== shown ? `${head}\n\n${trimmed}` : head, previewLines: 1 };
 	}
 	const lines = trimmed.split("\n");
 	if (lines.length === 1) return { markdown: trimmed || "_No report._", previewLines: 1 };

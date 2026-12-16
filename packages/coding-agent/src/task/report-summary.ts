@@ -4,13 +4,11 @@
  * result-card.tsx`) and the fleet threads (`modes/fleet-threads.ts`) lead a report with it.
  */
 import { formatCount } from "@oh-my-pi/pi-utils";
-import { cardLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { cardLine, PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { oneLineLabel } from "./task-details";
 
 /** Longest scalar a structured summary quotes inline. */
 const FACT_MAX = TRUNCATE_LENGTHS.SHORT;
-/** Scalar and count facts a structured summary lists. */
-const FACT_LIMIT = 4;
 /** Keys whose string value reads as the report's prose summary. */
 const PROSE_KEYS = ["summary", "result", "conclusion", "message", "description", "title"];
 
@@ -41,7 +39,7 @@ export function structuredSummary(value: object): string {
 	const record = value as Record<string, unknown>;
 	const facts: string[] = [];
 	for (const [key, field] of Object.entries(record)) {
-		if (facts.length === FACT_LIMIT) break;
+		if (facts.length === PREVIEW_LIMITS.REPORT_FACTS) break;
 		if (PROSE_KEYS.includes(key)) continue;
 		if (typeof field === "number" || typeof field === "boolean") facts.push(`${key}: ${field}`);
 		else if (typeof field === "string") {

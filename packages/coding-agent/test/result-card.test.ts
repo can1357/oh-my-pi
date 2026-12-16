@@ -6,7 +6,7 @@ import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
 import { ResultCard, type ResultCardProps as Props } from "../src/ui/transcript/messages/result-card";
 import { structuredSummary } from "../src/task/report-summary";
-import { TRUNCATE_LENGTHS } from "../src/utils/render-utils";
+import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../src/utils/render-utils";
 
 interface NativeCard {
 	readonly k: string;
@@ -113,6 +113,18 @@ describe("result card", () => {
 		expect(collapsed).not.toContain(`${os.homedir()}/project`);
 	});
 
+	it("shows home paths in a supplied summary as ~, over a structured or text report", () => {
+		const home = os.homedir();
+		const summary = `Output does not match its schema: unexpected property ${home}/project/config.ts`;
+		for (const report of [JSON.stringify({ verdict: "clean" }), "All gates passed."]) {
+			for (const expanded of [false, true]) {
+				const drawn = rows({ ...base, status: "done", report, summary, expanded });
+				expect(drawn).toContain("~/project/config.ts");
+				expect(drawn).not.toContain(`${home}/project`);
+			}
+		}
+	});
+
 	it("shows home paths in the expanded report as ~, structured or text", () => {
 		const home = os.homedir();
 		const structured = JSON.stringify({ verdict: "clean", file: `${home}/project/config.ts` });
@@ -139,5 +151,13 @@ describe("result card", () => {
 		expect(summary).toContain(`quoted: ${quoted}`);
 		expect(summary).not.toContain("dropped");
 		expect(summary.length).toBe(TRUNCATE_LENGTHS.SUMMARY);
+	});
+
+	it("lists as many facts in a structured summary as the shared preview limit allows", () => {
+		const count = PREVIEW_LIMITS.REPORT_FACTS + 2;
+		const report = Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}`, i]));
+		const summary = structuredSummary(report);
+		expect(summary).toContain(`f${PREVIEW_LIMITS.REPORT_FACTS - 1}: ${PREVIEW_LIMITS.REPORT_FACTS - 1}`);
+		expect(summary).not.toContain(`f${PREVIEW_LIMITS.REPORT_FACTS}:`);
 	});
 });
