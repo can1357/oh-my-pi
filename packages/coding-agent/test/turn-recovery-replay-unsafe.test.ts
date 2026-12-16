@@ -191,9 +191,13 @@ const withTail = (message: AssistantMessage, tail: AgentMessage[] = []) => rec({
 function continuationHost(message: AssistantMessage, options: HostOptions = {}, current: Model = model) {
 	const messages: AgentMessage[] = [message];
 	const continues: string[] = [];
+	const beforeContinue: (() => void)[] = [];
 	const host = createHost(current, { ...options, messages });
-	host.scheduleAgentContinue = opts => continues.push(opts.source);
-	return { recovery: new TurnRecovery(host), messages, continues };
+	host.scheduleAgentContinue = opts => {
+		continues.push(opts.source);
+		if (opts.beforeContinue) beforeContinue.push(opts.beforeContinue);
+	};
+	return { recovery: new TurnRecovery(host), messages, continues, beforeContinue };
 }
 
 describe("TurnRecovery replay-unsafe output classification", () => {
@@ -750,37 +754,47 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		errorMessage = "Anthropic stream stalled while waiting for the next event",
 	) => msg(content, { errorMessage, errorId: AIError.create(AIError.Flag.Transient) });
 
-	it.each<[string, () => AssistantMessage, (r: TurnRecovery, m: AssistantMessage) => boolean, string, string]>([
+	it.each<[string, () => AssistantMessage, (r: TurnRecovery, m: AssistantMessage) => boolean, string, string, number]>(
 		[
-			"malformed function call",
-			malformedTextTurn,
-			(r, m) => r.handleMalformedFunctionCallStop(m),
-			"malformed",
-			"malformed-function-call-retry",
+			[
+				"malformed function call",
+				malformedTextTurn,
+				(r, m) => r.handleMalformedFunctionCallStop(m),
+				"malformed",
+				"malformed-function-call-retry",
+				3,
+			],
+			[
+				"committed-text stream stall",
+				stalledTextTurn,
+				(r, m) => r.handleCommittedTextStreamStall(m),
+				"Continue exactly where it stopped",
+				"stream-stall-continue",
+				5,
+			],
 		],
-		[
-			"committed-text stream stall",
-			stalledTextTurn,
-			(r, m) => r.handleCommittedTextStreamStall(m),
-			"Continue exactly where it stopped",
-			"stream-stall-continue",
-		],
-	])("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source) => {
+	)("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source, maxRetries) => {
 		const message = turn();
-		const { recovery, messages, continues } = continuationHost(message);
+		const { recovery, messages, continues, beforeContinue } = continuationHost(message);
 		expect(recovery.isRetryableError(message)).toBe(false);
 		expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
 		expect(handle(recovery, message)).toBe(true);
+		if (beforeContinue.length > 0) {
+			// The reminder lands only when the delayed continuation starts.
+			expect(messages).toEqual([message]);
+			for (const run of beforeContinue) run();
+		}
 		expect(messages[0]).toBe(message);
 		const text = reminderText(messages[1]);
 		expect(text).toContain(phrase);
-		expect(text).toContain("Attempt #1/3");
+		expect(text).toContain(`Attempt #1/${maxRetries}`);
 		expect(continues).toEqual([source]);
 
-		expect(handle(recovery, message)).toBe(true);
-		expect(handle(recovery, message)).toBe(true);
+		for (let i = 1; i < maxRetries; i++) {
+			expect(handle(recovery, message)).toBe(true);
+		}
 		expect(handle(recovery, message)).toBe(false);
-		expect(continues).toHaveLength(3);
+		expect(continues).toHaveLength(maxRetries);
 		recovery.resetForNewPrompt();
 		expect(handle(recovery, message)).toBe(true);
 	});
@@ -859,6 +873,24 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		recovery.setAutoRetryEnabled(false);
 		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 		expect(continues).toEqual([]);
+	});
+
+	it("resets the stall sequence after a successful turn", () => {
+		const message = stalledTextTurn();
+		const { recovery, continues } = continuationHost(message);
+
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		const settled = msg([TEXT], { stopReason: "stop" });
+		expect(recovery.handleCommittedTextStreamStall(settled)).toBe(false);
+
+		// The successful turn restarted the sequence: a full fresh budget of
+		// continuations runs before the cap refuses again.
+		for (let i = 0; i < 5; i++) {
+			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		}
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(continues).toHaveLength(7);
 	});
 
 	// A mid-turn server-side fallback persists a `fallback` boundary before the fallback model emits anything; an
