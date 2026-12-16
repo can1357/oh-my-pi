@@ -283,6 +283,20 @@ export class TranscriptPresenter {
 	}
 
 	/**
+	 * Re-snapshot the prose-only thinking format on every presented reply. The
+	 * snapshot is a plain field the reply component re-reads whenever its
+	 * reactive flags repaint it, so refreshing it while thinking is hidden
+	 * costs no rebuild and the next expansion formats under the new mode.
+	 */
+	refreshThinkingFormat(): void {
+		const proseOnly = this.#host.display.proseOnlyThinking.peek();
+		for (const block of this.#host.shell.transcript.blocks()) {
+			const entry = this.transcriptEntry(block);
+			if (entry?.kind === "assistant") entry.view.model.proseOnlyThinking = proseOnly;
+		}
+	}
+
+	/**
 	 * Ask the presenters again for the blocks `ids` names, every block without `ids`. A changed block
 	 * on screen repaints; one with rows in scrollback replays history (once per frame).
 	 */

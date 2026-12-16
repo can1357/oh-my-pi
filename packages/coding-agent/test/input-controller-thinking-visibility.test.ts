@@ -8,6 +8,7 @@ import {
 	StreamingRevealController,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/streaming-reveal";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { feedback } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 /** The revealed text of the answer block in a rendered assistant message. */
@@ -141,6 +142,6 @@ describe("InputController thinking visibility", () => {
 		expect(replayHistory).toHaveBeenCalledTimes(1);
 		expect(ctx.hideThinkingBlock).toBe(true);
 		expect(cfgHideThinkingBlock.get(settings)).toBe(true);
-		expect(showStatus).toHaveBeenCalledWith("Thinking blocks: hidden");
+		expect(showStatus).toHaveBeenCalledWith("Thinking blocks: hidden", feedback.state);
 	});
 });

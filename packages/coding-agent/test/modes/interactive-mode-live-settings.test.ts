@@ -242,6 +242,29 @@ describe("InteractiveMode live settings", () => {
 		session.setThinkingLevel(ThinkingLevel.Off);
 		await Promise.resolve();
 		expect(mode.effectiveHideThinkingBlock).toBe(true);
+		// A completed reply presented under the old mode carries that mode as a
+		// plain snapshot the block re-reads when it repaints.
+		const view = mode.presentAssistant({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "reasoning", thinkingSignature: "sig" },
+				{ type: "text", text: "the answer" },
+			],
+			api: "openai-completions",
+			provider: "test",
+			model: "test-model",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as unknown as AssistantMessage);
+		expect(view.model.proseOnlyThinking).toBe(true);
 		const rebuildChat = vi.spyOn(mode, "rebuildChatFromMessages");
 		const replayHistory = vi.spyOn(mode.shell.host!, "replayHistory");
 
@@ -251,6 +274,9 @@ describe("InteractiveMode live settings", () => {
 		// The preference lands on the mode...
 		expect(mode.proseOnlyThinking).toBe(false);
 		expect(cfgProseOnlyThinking.get(session.settings)).toBe(false);
+		// ...and the presented reply's snapshot follows the new mode, so showing
+		// the block later formats it the new way instead of the old one.
+		expect(view.model.proseOnlyThinking).toBe(false);
 		// ...but nothing is rebuilt for a change no row can show.
 		expect(rebuildChat).not.toHaveBeenCalled();
 		expect(replayHistory).not.toHaveBeenCalled();

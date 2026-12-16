@@ -3932,7 +3932,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				// nothing on screen: the new mode is already persisted above for when
 				// thinking is shown again, and rebuilding the transcript for a change
 				// no row can show would stall a long transcript on every reload.
-				if (this.effectiveHideThinkingBlock) continue;
+				// The presented replies keep the format they were built under,
+				// though: refresh their snapshots (a field write per reply, no
+				// rebuild) so the later expansion formats under the new mode.
+				if (this.effectiveHideThinkingBlock) {
+					this.#presenter.refreshThinkingFormat();
+					continue;
+				}
 				rebuildChat = true;
 				// The running reveal caches the prose mode; resync it so the in-flight
 				// message reformats instead of drawing newly revealed units stale.
