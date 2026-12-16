@@ -758,6 +758,27 @@ describe("formatUsageBreakdown", () => {
 		expect(actionableDisables(devinDisabled, [{ provider: "devin", type: "oauth" }])).toEqual(devinDisabled);
 	});
 
+	it("suppresses legacy duplicate tombstones by canonical org-scoped identity", () => {
+		for (const provider of ["anthropic", "openai-codex"]) {
+			const duplicate = tombstone(5, "deduplicated duplicate credential", {
+				provider,
+				email: "shared@example.test",
+				accountId: "legacy-account",
+				orgId: "org-team",
+			});
+			const active: UsageAccountIdentity[] = [
+				{
+					provider,
+					type: "oauth",
+					email: "shared@example.test",
+					accountId: "replacement-account",
+					orgId: "org-team",
+				},
+			];
+			expect(actionableDisables([duplicate], active)).toEqual([]);
+		}
+	});
+
 	it("renders a tombstone-only provider section even when no active credential remains", () => {
 		const disabled = [tombstone(50, "oauth refresh failed: token endpoint said no", { email: "last@example.test" })];
 		const text = breakdown([], [], { disabled });

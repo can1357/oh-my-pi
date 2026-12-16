@@ -640,17 +640,34 @@ export function actionableDisables(
 	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
 }
 
+/** Canonical identity without requiring token material; empty tokens make the resolver use the stored fields alone. */
+function storedUsageIdentityKey(identity: DisabledCredentialSummary | UsageAccountIdentity): string | null {
+	return (
+		identity.identityKey ??
+		resolveCredentialIdentityKey(identity.provider, {
+			type: "oauth",
+			access: "",
+			refresh: "",
+			expires: 0,
+			email: identity.email,
+			accountId: identity.accountId,
+			projectId: "projectId" in identity ? identity.projectId : undefined,
+			orgId: identity.orgId,
+		})
+	);
+}
+
 function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
-	// Do not display tombstone if there is an active account for the same provider
-	// matching the same stored identity. Siblings that share an email but differ in
-	// org or account id (two Anthropic workspaces, two Codex workspaces) are not a
-	// re-login that restored the disabled row.
+	// Do not display a tombstone when an active account has the same canonical
+	// stored identity. In particular, org-scoped identity prefers email + org over
+	// legacy account ids, exactly as duplicate pruning does.
 	const summaryEmail = summary.email?.toLowerCase();
 	const summaryAccountId = summary.accountId?.toLowerCase();
 	const summaryOrgId = summary.orgId?.toLowerCase();
+	const summaryIdentityKey = storedUsageIdentityKey(summary);
 	// A managed MCP OAuth provider id names one server login, so an identity-less
 	// tombstone there is restored by any identity-less login of that provider.
 	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
@@ -660,8 +677,9 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 
 	const matchesActive = activeAccounts.some(account => {
 		if (account.provider !== summary.provider || account.type !== "oauth") return false;
-		if (summary.identityKey != null && account.identityKey != null) {
-			return summary.identityKey === account.identityKey;
+		const accountIdentityKey = storedUsageIdentityKey(account);
+		if (summaryIdentityKey !== null && accountIdentityKey !== null) {
+			return summaryIdentityKey === accountIdentityKey;
 		}
 
 		const accountEmail = account.email?.toLowerCase();
