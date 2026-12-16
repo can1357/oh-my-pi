@@ -37,16 +37,22 @@ const gateway: StatusFacts = {
 describe("status line model segment", () => {
 	const bare: StatusFacts = { ...opus, model: { id: "claude-opus-4-8", name: "Claude Opus 4.8", thinking: true } };
 	const unnamed: StatusFacts = { ...opus, model: { id: "glm-5", name: "glm-5", thinking: false } };
+	const custom: StatusFacts = {
+		...opus,
+		model: { id: "glm-5", name: "GLM-5", provider: "my_Custom", thinking: false },
+	};
 	it.each([
 		[opus, {}, "Opus 4.8"],
-		[opus, { showProvider: true }, "anthropic/Opus 4.8"],
+		[opus, { showProvider: true }, "Anthropic/Opus 4.8"],
 		[opus, { display: "id" }, "claude-opus-4-8"],
 		[gateway, { display: "id", showProvider: true }, "openrouter/google/gemini-3.7-flash"],
 		[opus, { display: "full" }, "claude-opus-4-8 (Opus 4.8)"],
+		[opus, { display: "full", showProvider: true }, "anthropic/claude-opus-4-8 (Opus 4.8)"],
 		[unnamed, { display: "full" }, "glm-5"],
 		[gateway, { display: "id", showProvider: true, maxLength: 20 }, "openrouter/google/g…"],
 		[opus, { maxLength: 20 }, "Opus 4.8"],
 		[bare, { showProvider: true }, "Opus 4.8"],
+		[custom, { showProvider: true }, "my_Custom/GLM-5"],
 	] as const)("formats model labels (%#)", (facts, options, expected) => {
 		expect(text(facts, options)).toBe(expected);
 	});
