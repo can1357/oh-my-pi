@@ -4921,6 +4921,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimed.generation === job.generation) return claimed.receipt;
 		}
 		if (this.#isDisposed) return;
+		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
 		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
 		// Job rows list in registration order; this member reads as the row its delivery carries.
 		const members = manager
@@ -4929,7 +4930,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				member =>
 					member.id === job.id ||
 					(member.deliveryGroup === job.deliveryGroup &&
-						!this.#waveClaims.has(member.id) &&
+						this.#waveClaims.get(member.id)?.generation !== member.generation &&
 						this.#waveQueued.get(member.id) !== member.generation &&
 						manager.isDeliveryPending(member.id) &&
 						!manager.isDeliverySuppressed(member.id)),
