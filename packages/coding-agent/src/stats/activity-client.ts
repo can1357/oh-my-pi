@@ -153,7 +153,7 @@ export async function smokeTestStatsActivityWorker({
 			requests = points.reduce((sum, point) => sum + point.requests, 0);
 		},
 		signal,
-		{ HOME: home, USERPROFILE: home, PI_CONFIG_DIR: path.basename(temp.path()) },
+		{ HOME: home, USERPROFILE: home, PI_CONFIG_DIR: temp.path() },
 	);
 	if (signal.aborted) throw new Error(`stats activity worker did not finish within ${timeoutMs}ms`);
 	if (requests !== 1) throw new Error(`stats activity worker reported ${requests} requests for one fixture request`);
