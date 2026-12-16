@@ -1,10 +1,9 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import type { SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
@@ -225,10 +224,19 @@ describe("visitEntriesFromFileStream", () => {
 		// No record is valid JSON on its own line, so each one is found by parsing:
 		// a run of short records, then one that spans two thousand lines.
 		const records = Array.from({ length: 400 }, (_, index) =>
-			JSON.stringify(msg(`m${index}`, index === 0 ? "s1" : `m${index - 1}`, `text ${index}`), null, 2),
+			JSON.stringify(JSON.parse(msg(`m${index}`, index === 0 ? "s1" : `m${index - 1}`, `text ${index}`)), null, 2),
 		);
-		const long = msg("long", "m399", "");
-		long.message.content = Array.from({ length: 500 }, (_, index) => ({ type: "text", text: `part ${index}` }));
+		const long = {
+			type: "message",
+			id: "long",
+			parentId: "m399",
+			timestamp: ISO,
+			message: {
+				role: "user",
+				content: Array.from({ length: 500 }, (_, index) => ({ type: "text", text: `part ${index}` })),
+				timestamp: 0,
+			},
+		};
 		records.push(JSON.stringify(long, null, 2));
 		const content = `${JSON.stringify(HEADER)}\n${records.join("\n")}\n`;
 		const file = writeTemp(content);
@@ -237,7 +245,8 @@ describe("visitEntriesFromFileStream", () => {
 			const loaded = await sessionLoader.loadEntriesFromFileStream(file);
 			let parsedBytes = 0;
 			for (const [chunk, start, end] of parseChunk.mock.calls) {
-				parsedBytes += end !== undefined ? end - (start ?? 0) : chunk.byteLength;
+				const chunkLen = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+				parsedBytes += end !== undefined ? end - (start ?? 0) : chunkLen;
 			}
 			expect(loaded.entries.filter(entry => entry.type === "message")).toHaveLength(401);
 			expect(loaded.malformedRecords).toBe(0);
@@ -251,7 +260,8 @@ describe("visitEntriesFromFileStream", () => {
 			if (resume.sourceFd !== undefined) fs.closeSync(resume.sourceFd);
 			let resumedBytes = 0;
 			for (const [chunk, start, end] of parseChunk.mock.calls) {
-				resumedBytes += end !== undefined ? end - (start ?? 0) : chunk.byteLength;
+				const chunkLen = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+				resumedBytes += end !== undefined ? end - (start ?? 0) : chunkLen;
 			}
 			expect(resumedIds).toHaveLength(401);
 			expect(resume.malformedRecords).toBe(0);
@@ -282,21 +292,21 @@ describe("visitEntriesFromFile", () => {
 		expect(header).toMatchObject({ title: "Visitor", titleSource: "user" });
 	});
 	it("keeps only the first JSON value of a physical line that holds two values, then resumes on the next line", async () => {
-		const first = JSON.stringify(msg("p1", "s1", "first"));
-		const second = JSON.stringify(msg("p2", "p1", "second"));
-		const content = `${JSON.stringify(HEADER)}\n${first} ${second}\n${JSON.stringify(msg("tail", "s1", "after"))}\n`;
+		const first = msg("p1", "s1", "first");
+		const second = msg("p2", "p1", "second");
+		const content = `${JSON.stringify(HEADER)}\n${first} ${second}\n${msg("tail", "s1", "after")}\n`;
 		const file = await writeTemp(content);
 		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
 
-		expect(entryIds(loaded.entries)).toEqual(["s1", "p1", "tail"]);
+		expect(ids(loaded.entries)).toEqual(["s1", "p1", "tail"]);
 		expect(loaded.malformedRecords).toBe(1);
 	});
 
 	it("recovers a valid prefix before trailing junk, honoring maxRecords without a malformed callback", async () => {
-		const content = `${JSON.stringify(msg("pre", "s1", "prefix"))} junk\n${JSON.stringify(msg("tail", "s1", "after"))}\n`;
+		const content = `${msg("pre", "s1", "prefix")} junk\n${msg("tail", "s1", "after")}\n`;
 		const file = await writeTemp(content);
 		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
-		expect(entryIds(loaded.entries)).toEqual(["pre", "tail"]);
+		expect(ids(loaded.entries)).toEqual(["pre", "tail"]);
 		expect(loaded.malformedRecords).toBe(1);
 
 		const capped: string[] = [];
@@ -314,8 +324,8 @@ describe("visitEntriesFromFile", () => {
 	it("demands only the valid JSON prefix of a positioned entry and reads its exact Unicode value", async () => {
 		const text = "café 漢字 🙂";
 		const headerLine = `${JSON.stringify(HEADER)}\n`;
-		const preLine = JSON.stringify(msg("pre", "s1", text));
-		const file = await writeTemp(`${headerLine}${preLine} junk\n${JSON.stringify(msg("tail", "s1", "after"))}\n`);
+		const preLine = msg("pre", "s1", text);
+		const file = await writeTemp(`${headerLine}${preLine} junk\n${msg("tail", "s1", "after")}\n`);
 		const positions = new Map<string, Parameters<typeof sessionLoader.readPositionedSessionEntry>[1]>();
 		const resume = await sessionLoader.visitSessionFileForResume(file, (entry, position) => {
 			positions.set(entry.id, position);

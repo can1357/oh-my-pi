@@ -14,16 +14,16 @@ import {
 	SESSION_EXIT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { MODEL_MENTION_ENTRY_TYPE, ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
-import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import * as snapcompact from "@oh-my-pi/snapcompact";
+import { buildSessionContext, RETAINED_PROMPT_BUDGET_KEY } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
 	CompactionEntry,
-	FileEntry,
 	SessionEntry,
 	SessionMessageEntry,
 	SessionTreeNode,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { loadEntriesFromFile, loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { PositionedSessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
@@ -622,11 +622,14 @@ describe("bounded resume memory", () => {
 				},
 				{ type: "message", timestamp, message: { role: "user", content: "legacy continuation", timestamp: 2 } },
 			];
-			const oracle = structuredClone(raw) as FileEntry[];
+			const rawText = raw.map(entry => JSON.stringify(entry)).join("\n");
+			const oracle = sessionLoader.parseSessionContent(rawText).entries;
 			migrateSessionEntries(oracle);
-			const oracleEntries = oracle.slice(1) as SessionEntry[];
+			const oracleEntries: SessionEntry[] = oracle.filter(
+				(entry): entry is SessionEntry => entry.type !== "session",
+			);
 			const file = path.join(dir.path(), "session.jsonl");
-			await Bun.write(file, raw.map(entry => JSON.stringify(entry)).join("\n"));
+			await Bun.write(file, rawText);
 			const session = await SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
 			try {
 				expect(session.buildSessionContext()).toEqual(buildSessionContext(oracleEntries));
@@ -1004,7 +1007,7 @@ describe("todo state from a metadata-filtered branch", () => {
 		id: string,
 		parentId: string,
 		phases: unknown,
-		extra: Record<string, unknown> = {},
+		extra: Partial<SessionMessageEntry["message"] & { role: "toolResult" }> = {},
 	): SessionEntry {
 		return {
 			type: "message",
@@ -1021,7 +1024,7 @@ describe("todo state from a metadata-filtered branch", () => {
 				timestamp: 3,
 				...extra,
 			},
-		} as SessionEntry;
+		};
 	}
 
 	it("selects only todo snapshots and HUD choices, replaying identically to the full branch", async () => {
@@ -1132,6 +1135,131 @@ describe("lookups by metadata after resume", () => {
 			expect(mentions.mentions).toEqual([mention]);
 		} finally {
 			auth.close();
+			await session.close();
+		}
+	});
+
+	it("preserves snapcompact retainedPrompts and respects configured budget without retaining unkept tool results", async () => {
+		using dir = TempDir.createSync("@resume-snapcompact-retained-");
+		const archive: snapcompact.Archive = {
+			frames: [],
+			totalChars: 16,
+			truncatedChars: 0,
+			text: "archived history",
+			textHead: "archived head",
+			textTail: "archived tail",
+		};
+		const olderPrompt = "older prompt outside default budget ".repeat(480); // ~4320 tokens (> default 4000 budget)
+		const recentRetainedPrompt = "critical retained prompt before cut" + " padding".repeat(75); // ~159 tokens (> 128 cap below)
+		const entries: SessionEntry[] = [
+			user("u-old", null, olderPrompt),
+			tool("big-pre", "u-old", "x".repeat(MiB)),
+			user("u-recent", "big-pre", recentRetainedPrompt),
+			user("u-kept", "u-recent", "kept turn after cut"),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "u-kept",
+				timestamp,
+				summary: "Summary.",
+				firstKeptEntryId: "u-kept",
+				tokensBefore: 10_000,
+				preserveData: { [snapcompact.PRESERVE_KEY]: archive },
+			},
+			user("u-after", "c1", "follow-up"),
+		];
+		const file = await writeJournal(dir.path(), entries);
+		const session = await SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
+		try {
+			Bun.gc(true);
+			expect(session.getContextBranch().some(entry => entry.id === "big-pre")).toBe(false);
+
+			const defaultContext = session.buildSessionContext();
+			const defaultSummary = defaultContext.messages.find(message => message.role === "compactionSummary");
+			if (!defaultSummary || defaultSummary.role !== "compactionSummary") {
+				throw new Error("Expected compaction summary message");
+			}
+			const defaultText = (defaultSummary.retainedPrompts ?? []).map(block => block.text).join("\n");
+			expect(defaultText).toContain(recentRetainedPrompt);
+
+			// Raising retainedMessageTokenBudget above the default loads older user prompts without waking tool payloads.
+			const expandedContext = session.buildSessionContext({ retainedMessageTokenBudget: 12_000 });
+			const expandedSummary = expandedContext.messages.find(message => message.role === "compactionSummary");
+			if (!expandedSummary || expandedSummary.role !== "compactionSummary") {
+				throw new Error("Expected expanded compaction summary message");
+			}
+			const expandedText = (expandedSummary.retainedPrompts ?? []).map(block => block.text).join("\n");
+			expect(expandedText).toContain(recentRetainedPrompt);
+			expect(expandedText).toContain("older prompt outside default budget");
+			expect(expandedContext.messages.some(message => message.role === "toolResult")).toBe(false);
+
+			// Saved RETAINED_PROMPT_BUDGET_KEY caps legacy/oversized requests accurately.
+			const compaction = session.getLatestCompactionEntry()!;
+			compaction.preserveData = { ...compaction.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 128 };
+			session.updateEntry(compaction);
+			const cappedContext = session.buildSessionContext({ retainedMessageTokenBudget: 12_000 });
+			const cappedSummary = cappedContext.messages.find(message => message.role === "compactionSummary");
+			if (!cappedSummary || cappedSummary.role !== "compactionSummary") {
+				throw new Error("Expected capped compaction summary message");
+			}
+			const cappedText = (cappedSummary.retainedPrompts ?? []).map(block => block.text).join("\n");
+			expect(cappedText).toContain("critical retained prompt before cut");
+			expect(cappedText).not.toContain("older prompt outside default budget");
+		} finally {
+			await session.close();
+		}
+	});
+
+	it("never truncates unretained pre-compaction file entries on rewriteEntries and supports pre-compaction branching", async () => {
+		using dir = TempDir.createSync("@resume-rewrite-branch-");
+		const entries: SessionEntry[] = [
+			user("u1", null, "first task"),
+			tool("big-t1", "u1", "z".repeat(MiB)),
+			user("u2", "big-t1", "pre-compaction branch target"),
+			user("u3", "u2", "kept prompt"),
+			compact("c1", "u3", "u3"),
+			user("u4", "c1", "post-compaction tail"),
+		];
+		const file = await writeJournal(dir.path(), entries);
+		const session = await SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
+		try {
+			// Rewrite after editing only an active-tail entry must preserve every unretained line on disk.
+			const tail = session.getEntry("u4");
+			if (tail?.type !== "message" || tail.message.role !== "user") throw new Error("Expected tail user entry");
+			tail.message.content = "edited post-compaction tail";
+			session.updateEntry(tail);
+			await session.rewriteEntries();
+
+			const onDisk = await loadEntriesFromFile(file);
+			expect(onDisk.filter(entry => entry.type !== "session").map(entry => entry.id)).toEqual([
+				"u1",
+				"big-t1",
+				"u2",
+				"u3",
+				"c1",
+				"u4",
+			]);
+
+			// Switching to a pre-compaction entry replays that pre-compaction branch completely.
+			session.branch("u2");
+			const preBranchContext = session.buildSessionContext();
+			expect(
+				preBranchContext.messages.map(message =>
+					message.role === "user" ? message.content : message.role === "toolResult" ? "tool" : message.role,
+				),
+			).toEqual(["first task", "tool", "pre-compaction branch target"]);
+
+			// Returning to the post-compaction leaf still creates a complete pre-compaction branched session file.
+			session.branch("u4");
+			const branchedFile = await session.createBranchedSession("u2");
+			if (!branchedFile) throw new Error("Expected branched session path");
+			const branchedEntries = await loadEntriesFromFile(branchedFile);
+			expect(branchedEntries.filter(entry => entry.type !== "session").map(entry => entry.id)).toEqual([
+				"u1",
+				"big-t1",
+				"u2",
+			]);
+		} finally {
 			await session.close();
 		}
 	});

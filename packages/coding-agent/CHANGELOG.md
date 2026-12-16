@@ -9,6 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Per-turn tool-output pruning now reads only the history kept by the latest compaction and resolves pre-boundary tool calls lazily on demand ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship))
 
 ### Added
 
@@ -19,21 +20,9 @@
 
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
+- Resuming long compacted sessions now keeps only the active context in memory while leaving older history available on disk for navigation, exports, retained prompts, and edits; long-running sessions also avoid retaining discarded history or scanning the whole branch per turn, saving ~1 GB on multi-hundred-megabyte sessions ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship))
 
 ## [19.7.0] - 2026-12-15
-### Changed
-
-- Per-turn tool-output pruning now reads only the history kept by the latest compaction and the earlier tool calls those results require ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa))
-
-### Fixed
-
-- Resuming long compacted sessions now keeps only the active context in memory while leaving older history available for navigation, exports, and edits ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa))
-- Long-running sessions no longer retain discarded history or re-read the whole branch on every turn
-- Transcript replay, manual compaction, and context-overflow recovery no longer load discarded history just to count entries or find a compaction
-- Automatic compaction no longer rewrites the whole session file to correct the compaction's after-count once a rescue or a following eval snapshot changes the context; the corrected count stays in memory, and the journal keeps the committed one
-- Resuming a session no longer reads its whole history to look for a move-away marker, autoresearch controls, or vibe workers; only those entries are read, so resuming a 478 MB session takes about 0.5 GB instead of 1.5 GB
-
-## [18.18.3] - 2026-11-09
 
 ### Breaking Changes
 

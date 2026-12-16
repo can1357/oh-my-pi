@@ -1,3 +1,6 @@
+import type { AgentToolCall } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { readsCompactionBoundary } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 
 interface PruningBranchSource {
@@ -5,18 +8,17 @@ interface PruningBranchSource {
 	getEntry(id: string): SessionEntry | undefined;
 }
 
+export interface PruningBranch {
+	entries: SessionEntry[];
+	resolvePrefixToolCall(id: string): AgentToolCall | undefined;
+}
+
 /**
- * Read the prune region first, and older tool calls only when a kept result needs them.
- *
- * The returned array is intentionally sparse before the compaction boundary: it holds only the
- * assistant entries whose tool calls a kept result refers to, which is exactly what the prune
- * passes' pre-boundary lookup (`SentToolCalls` in `@oh-my-pi/pi-agent`) consumes. Keep the two in
- * step: if pruning starts reading other pre-boundary entries, widen this helper with it.
- *
- * Without a valid boundary the walk covers the whole branch. That costs the same as the prune
- * passes' own scans (and `getLatestCompactionEntry`) over that branch, so it adds no asymptotic work.
+ * Read the kept prune region `[boundary, leaf]`, and expose a lazy pre-boundary
+ * resolver for {@link SentToolCalls} instead of materializing or scanning older
+ * assistant tool calls up front.
  */
-export function getPruningBranch(source: PruningBranchSource): SessionEntry[] {
+export function getPruningBranch(source: PruningBranchSource, model?: Model): PruningBranch {
 	const entries: SessionEntry[] = [];
 	const seen = new Set<string>();
 	let id = source.getLeafId();
@@ -28,33 +30,36 @@ export function getPruningBranch(source: PruningBranchSource): SessionEntry[] {
 		if (!entry) break;
 		entries.push(entry);
 		id = entry.parentId;
-		if (!foundCompaction && entry.type === "compaction") {
+		if (!foundCompaction && entry.type === "compaction" && (!model || readsCompactionBoundary(entry, model))) {
 			foundCompaction = true;
 			boundary = entry.firstKeptEntryId;
 		}
 		if (entry.id === boundary) break;
 	}
-	const calls = new Set<string>();
-	const results = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		if (entry.message.role === "toolResult") results.add(entry.message.toolCallId);
-		if (entry.message.role === "assistant") {
-			for (const block of entry.message.content) if (block.type === "toolCall") calls.add(block.id);
-		}
-	}
-	const missing = new Set([...results].filter(call => !calls.has(call)));
-	while (missing.size > 0 && id && !seen.has(id)) {
-		seen.add(id);
-		const entry = source.getEntry(id);
-		if (!entry) break;
-		id = entry.parentId;
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		let needed = false;
-		for (const block of entry.message.content) {
-			if (block.type === "toolCall" && missing.delete(block.id)) needed = true;
-		}
-		if (needed) entries.push(entry);
-	}
-	return entries.reverse();
+	entries.reverse();
+	let prefixCursor = foundCompaction && entries[0]?.id === boundary ? id : null;
+	const prefixCalls = new Map<string, AgentToolCall>();
+	return {
+		entries,
+		resolvePrefixToolCall(callId: string): AgentToolCall | undefined {
+			const cached = prefixCalls.get(callId);
+			if (cached !== undefined) return cached;
+			while (prefixCursor && !seen.has(prefixCursor)) {
+				seen.add(prefixCursor);
+				const entry = source.getEntry(prefixCursor);
+				if (!entry) {
+					prefixCursor = null;
+					break;
+				}
+				prefixCursor = entry.parentId;
+				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+				for (const block of entry.message.content) {
+					if (block.type === "toolCall") prefixCalls.set(block.id, block);
+				}
+				const resolved = prefixCalls.get(callId);
+				if (resolved !== undefined) return resolved;
+			}
+			return undefined;
+		},
+	};
 }

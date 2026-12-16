@@ -14,6 +14,7 @@ import {
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
+export { V2_RETAINED_MESSAGE_TOKEN_BUDGET };
 import {
 	coerceServiceTierByFamily,
 	type Model,
@@ -484,6 +485,42 @@ export function sessionContextEntryMetadata(entry: SessionEntry): SessionContext
 	};
 }
 
+/** Extract trimmed user-written prompt text from a session entry, if any. */
+function entryUserWrittenText(entry: SessionEntry): string | undefined {
+	const message =
+		entry.type === "message"
+			? entry.message
+			: entry.type === "custom_message"
+				? customMessageEntryMessage(entry)
+				: undefined;
+	return message ? userWrittenText(message)?.trim() || undefined : undefined;
+}
+
+/** Select the retained user prompts before a snapcompact compaction's kept span without reading non-prompt history. */
+function selectRetainedSnapcompactPrompts(
+	path: readonly SessionContextEntryMetadata[],
+	startIdx: number,
+	endIdx: number,
+	read: (id: string) => SessionEntry,
+	compaction: CompactionEntry,
+	options: BuildSessionContextOptions | undefined,
+	selected: Set<string>,
+): void {
+	if (options?.transcript || !snapcompact.getPreservedArchive(compaction.preserveData)) return;
+	const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+	const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+	let remaining = savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget);
+	for (let i = startIdx; i < endIdx; i++) {
+		if (!path[i].userTurn) continue;
+		const entry = read(path[i].id);
+		const text = entryUserWrittenText(entry);
+		if (!text) continue;
+		if (remaining <= 0) break;
+		selected.add(entry.id);
+		remaining -= Math.ceil(text.length / 4);
+	}
+}
+
 /** Select leaf-to-root payloads before reading them; replay uses the canonical builder below. */
 export function selectSessionContextEntriesFromLeafPath(
 	path: readonly SessionContextEntryMetadata[],
@@ -508,6 +545,7 @@ export function selectSessionContextEntriesFromLeafPath(
 	const selectRange = (start: number, end: number) => {
 		for (let i = start; i < end; i++) selected.add(path[i].id);
 	};
+	const resetEnd = resetIdx < 0 ? path.length : resetIdx;
 	if (resetIdx >= 0 && (compactionIdx < 0 || resetIdx < compactionIdx)) {
 		selectRange(0, resetIdx + 1);
 	} else if (compactionIdx >= 0) {
@@ -519,7 +557,8 @@ export function selectSessionContextEntriesFromLeafPath(
 			: -1;
 		const remote = getOpenAiRemoteCompactionPayload(compaction);
 		const anthropic = getAnthropicCompactionPayload(compaction.preserveData);
-		if (!remote || options?.transcript) {
+		const replaced = Boolean(remote && !options?.transcript);
+		if (!replaced) {
 			if (keptIdx >= 0) selectRange(compactionIdx + 1, keptIdx + 1);
 			else if (anthropic && compaction.firstKeptEntryId === "" && snapshotIdx >= 0)
 				selectRange(compactionIdx + 1, snapshotIdx + 1);
@@ -534,15 +573,46 @@ export function selectSessionContextEntriesFromLeafPath(
 				if (entry.type === "model_usage") selected.add(entry.id);
 			}
 		}
-		if (isRecord(compaction.details) && compaction.details.kind === "experimental-context-rollover") {
-			for (let i = compactionIdx + 1; i < (resetIdx < 0 ? path.length : resetIdx); i++) {
-				if (path[i].userRequest) {
-					selected.add(path[i].id);
+		const preKeptStart = (keptIdx >= 0 ? keptIdx : compactionIdx) + 1;
+		selectRetainedSnapcompactPrompts(path, preKeptStart, resetEnd, read, compaction, options, selected);
+		if (
+			!options?.transcript &&
+			!replaced &&
+			isRecord(compaction.details) &&
+			compaction.details.kind === "experimental-context-rollover"
+		) {
+			const retainedBoundary = keptIdx >= 0 ? keptIdx : compactionIdx;
+			for (let i = compactionIdx + 1; i < resetEnd; i++) {
+				if (!path[i].userRequest) continue;
+				const entry = read(path[i].id);
+				if (!isRolloverRequestEntry(entry)) continue;
+				const interjection = isRolloverInterjection(entry);
+				if (i > retainedBoundary) selected.add(entry.id);
+				if (!interjection) break;
+			}
+		}
+		if (!options?.transcript) {
+			const voiceStart =
+				replaced && snapshotIdx >= 0 ? snapshotIdx + 1 : (keptIdx >= 0 ? keptIdx : compactionIdx) + 1;
+			for (let i = voiceStart; i < resetEnd; i++) {
+				if (path[i].type !== "custom_message" && path[i].messageRole !== "custom") continue;
+				const entry = read(path[i].id);
+				const message =
+					entry.type === "message"
+						? entry.message
+						: entry.type === "custom_message"
+							? customMessageEntryMessage(entry)
+							: undefined;
+				if (message && liveVoiceScopeChange(message) !== undefined) {
+					selected.add(entry.id);
 					break;
 				}
 			}
 		}
 	} else selectRange(0, path.length);
+	for (let i = 0; i < resetEnd; i++) {
+		if (path[i].customType === SHAKE_DELTA_TYPE) selected.add(path[i].id);
+	}
 	// Settings precede the emission boundary. Keep one legacy model-inference
 	// assistant, the newest the canonical builder infers from (not a synthetic
 	// error), only when no explicit default model has superseded it.

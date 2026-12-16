@@ -1426,22 +1426,6 @@ export async function createSessionManager(
 		if (manager.getEntryCount() > 0) parsed.continue = true;
 		return manager;
 	}
-	// A named session is new: it never auto-resumes.
-	if (sessionDir || sessionId !== undefined) {
-		return SessionManager.create(
-			cwd,
-			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
-			undefined,
-			{ sessionId },
-		);
-	}
-	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
-	// an explicit startup goal starts fresh.
-	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
-		const manager = await continueRecent();
-		if (manager.getEntries().length > 0) parsed.continue = true;
-		return manager;
-	}
 	return undefined;
 }
 

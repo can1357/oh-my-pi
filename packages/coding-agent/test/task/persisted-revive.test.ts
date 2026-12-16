@@ -1630,11 +1630,13 @@ describe("fail-closed revival", () => {
 		if (!inSnapshotRead) await fs.promises.rm(sessionFile);
 		else {
 			const originalVisit = sessionLoader.visitSessionFileForResume;
-			vi.spyOn(sessionLoader, "visitSessionFileForResume").mockImplementationOnce(async (filePath, visit, options) => {
-				const snapshot = await originalVisit(filePath, visit, options);
-				await fs.promises.rm(filePath);
-				return snapshot;
-			});
+			vi.spyOn(sessionLoader, "visitSessionFileForResume").mockImplementationOnce(
+				async (filePath, visit, options) => {
+					const snapshot = await originalVisit(filePath, visit, options);
+					await fs.promises.rm(filePath);
+					return snapshot;
+				},
+			);
 		}
 
 		await expect(revive()).rejects.toThrow(/ENOENT/);

@@ -246,7 +246,7 @@ function viewKey(session: AgentSession): ViewKey {
 	return {
 		sessionId: manager.getSessionId(),
 		leaf: manager.getLeafId(),
-		entries: manager.getEntriesView().length,
+		entries: typeof manager.getEntryCount === "function" ? manager.getEntryCount() : manager.getEntriesView().length,
 		revision: manager.bodyRevision,
 		navigation: manager.branchNavigationRevision,
 		streaming: session.isStreaming,
@@ -582,9 +582,22 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const replaySessionManager = ctx.viewSession.sessionManager;
+		const collapsed = cfgDisplayCollapseCompacted.get(ctx.settings);
+		const entries =
+			resume?.addedEntries ??
+			(collapsed && typeof replaySessionManager.getContextBranch === "function"
+				? replaySessionManager.getContextBranch()
+				: replaySessionManager.getEntries());
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
-		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
+		const sharedContext =
+			replica || resume
+				? undefined
+				: extractSessionInit(
+						typeof replaySessionManager.iterateEntries === "function"
+							? [...replaySessionManager.iterateEntries("session_init")]
+							: entries,
+					)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
 				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
@@ -1278,7 +1291,11 @@ export class UiHelpers {
 		};
 		ctx.shell.transcript.stage();
 		for (let pass = 1; ; pass++) {
-			const addedEntries = ctx.session.sessionManager.getEntriesView().slice(resume.entriesFrom, key.entries);
+			const manager = ctx.session.sessionManager;
+			const addedEntries =
+				typeof manager.getEntriesSlice === "function"
+					? manager.getEntriesSlice(resume.entriesFrom, key.entries)
+					: manager.getEntriesView().slice(resume.entriesFrom, key.entries);
 			resume.addedEntries = addedEntries;
 			// A late step caption may annotate a usage row in the retained prefix rather than a new reply.
 			const lateCaptions =

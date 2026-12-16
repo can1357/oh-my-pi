@@ -206,6 +206,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Active-branch entries whose metadata matches, read without materializing the rest of the branch. */
 	getBranchMatching(predicate: (metadata: SessionContextEntryMetadata) => boolean): SessionEntry[];
+	/** Active model/collapsed-display dependency closure, when supported without reading older history. */
+	getContextBranch?(): SessionEntry[];
+	/** Stream journal entries lazily, optionally filtered to one entry type. */
+	iterateEntries?(type?: SessionEntry["type"]): IterableIterator<SessionEntry>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */

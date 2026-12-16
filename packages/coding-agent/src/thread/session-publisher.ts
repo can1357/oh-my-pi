@@ -564,22 +564,29 @@ export class SessionPublisher {
 	 */
 	#entriesDelta(): SessionEntriesDelta | undefined {
 		const manager = this.session.sessionManager;
-		const current = manager.getEntriesView();
 		const revision = manager.bodyRevision;
 		const published = this.#entries;
+		const count =
+			typeof manager.getEntryCount === "function" ? manager.getEntryCount() : manager.getEntriesView().length;
 		const last = published.length - 1;
-		const extends_ =
-			revision === this.#entriesRevision &&
-			current.length >= published.length &&
-			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return undefined;
+		let extends_ = revision === this.#entriesRevision && count >= published.length;
+		if (extends_ && published.length > 0) {
+			const hasSlice = typeof manager.getEntriesSlice === "function";
+			const firstEntry = hasSlice ? manager.getEntriesSlice(0, 1)[0] : manager.getEntriesView()[0];
+			const lastEntry = hasSlice ? manager.getEntriesSlice(last, last + 1)[0] : manager.getEntriesView()[last];
+			extends_ = firstEntry?.id === published[0]?.id && lastEntry?.id === published[last]?.id;
+		}
+		if (extends_ && count === published.length) return undefined;
 		this.#entriesRevision = revision;
 		if (extends_) {
-			const added = current.slice(published.length);
+			const added =
+				typeof manager.getEntriesSlice === "function"
+					? manager.getEntriesSlice(published.length, count)
+					: manager.getEntriesView().slice(published.length);
 			for (const entry of added) published.push(entry);
 			return { kind: "append", entries: toWireData(added) };
 		}
-		this.#entries = [...current];
+		this.#entries = typeof manager.getEntries === "function" ? manager.getEntries() : [...manager.getEntriesView()];
 		return { kind: "replace", entries: toWireData(this.#entries) };
 	}
 

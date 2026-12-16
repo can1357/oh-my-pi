@@ -74,6 +74,7 @@ import {
 	sessionContextEntryMetadata,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
+	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 } from "./session-context";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
@@ -610,7 +611,11 @@ function inheritedPrefixEnd(
 	return end;
 }
 
-function isAssistantEntry(entry: { type: SessionEntry["type"]; messageRole?: string; message?: { role: string } }): boolean {
+function isAssistantEntry(entry: {
+	type: SessionEntry["type"];
+	messageRole?: string;
+	message?: { role: string };
+}): boolean {
 	return entry.type === "message" && (entry.messageRole ?? entry.message?.role) === "assistant";
 }
 
@@ -815,9 +820,7 @@ export class SessionEntryIndex {
 	/** Compactions counted on the active branch for the current generation. */
 	#compactionMemo: { generation: number; count: number } | undefined;
 	/** Own assistant prompt-cache counters on the active branch since the latest compaction or reset boundary. */
-	#assistantCacheMemo:
-		| { generation: number; input: number; cacheRead: number; cacheWrite: number }
-		| undefined;
+	#assistantCacheMemo: { generation: number; input: number; cacheRead: number; cacheWrite: number } | undefined;
 
 	clear(closeReader = true): void {
 		this.#metadataCache = undefined;
@@ -960,10 +963,7 @@ export class SessionEntryIndex {
 		if (bucket) bucket.push(entry.id);
 		else this.#children.set(entry.parentId, [entry.id]);
 		// A child indexed before its parent (an out-of-order journal) already holds a user turn.
-		if (
-			isUserRequestEntry(entry) ||
-			this.#children.get(entry.id)?.some(childId => this.#withUserTurn.has(childId))
-		) {
+		if (isUserRequestEntry(entry) || this.#children.get(entry.id)?.some(childId => this.#withUserTurn.has(childId))) {
 			this.#markUserTurn(indexed);
 		}
 
@@ -1247,7 +1247,7 @@ export class SessionEntryIndex {
 			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
 		}
 		if (needsProjection) {
-			projected = projectShakeBranch(projected ?? branch);
+			projected = projectShakeBranch(projected ?? [...branch]);
 			memo.projected = new WeakRef(projected);
 		}
 		memo.scanned = branch.length;
@@ -1399,6 +1399,15 @@ export class SessionEntryIndex {
 			return selectSessionContextEntriesFromLeafPath(leafFirst, id => this.get(id)!, options);
 		}
 		const context = this.#selectedContext();
+		if (
+			!options?.transcript &&
+			options?.retainedMessageTokenBudget !== undefined &&
+			options.retainedMessageTokenBudget > V2_RETAINED_MESSAGE_TOKEN_BUDGET &&
+			context.boundary
+		) {
+			const leafFirst = this.#leafPath(leaf).slice().reverse();
+			return selectSessionContextEntriesFromLeafPath(leafFirst, id => this.get(id)!, options);
+		}
 		return (options?.transcript ? context.display : this.#providerFor(context, options?.model)).slice().reverse();
 	}
 	/**
@@ -1682,7 +1691,7 @@ function verbatimEntryBytes(
 	size: number,
 	prefixLines: number,
 	entryCount: number,
-	lastEntry: SessionEntry | undefined,
+	lastEntry: { id: string } | undefined,
 ): { data: Uint8Array; bytes: number } | undefined {
 	const buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 	if (size <= 0 || buffer.length < size || buffer[size - 1] !== 0x0a) return undefined;
@@ -3833,15 +3842,6 @@ export class SessionManager {
 			const { entries: fileEntries, titleSlot } = loaded;
 			if (fileEntries.length === 0) {
 				if (options?.throwIfMissing) {
-				);
-			}
-
-			this.#sessionFile = resolvedSessionFile;
-			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-
-			const { entries: fileEntries, titleSlot } = loaded;
-			if (fileEntries.length === 0) {
-				if (options?.throwIfMissing) {
 					throw new Error(
 						`Cannot resume session "${resolvedSessionFile}": the session file holds no entries. The file was not modified.`,
 					);
@@ -5584,17 +5584,19 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
-		const branch = this.#index.branchView();
-		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
+		const metadata = this.#index.metadataPath();
 		let contextStart = 0;
-		if (compactionAt >= 0) {
-			const compaction = branch[compactionAt] as CompactionEntry;
-			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+		for (let i = metadata.length - 1; i >= 0; i--) {
+			if (metadata[i]!.type !== "compaction") continue;
+			const compaction = this.#index.get(metadata[i]!.id, false);
+			if (compaction?.type !== "compaction") break;
+			const keptAt = metadata.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 			// A kept point off the branch: leave the branch whole rather than guess the context.
-			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
+			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, i);
+			break;
 		}
 		const context = new Set<string>();
-		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
+		for (let index = contextStart; index < metadata.length; index++) context.add(metadata[index]!.id);
 		for (const entry of this.#entries) {
 			if (entry.type !== "message" || context.has(entry.id)) continue;
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
@@ -6487,6 +6489,9 @@ export class SessionManager {
 		if (options?.repairInterruptedTail) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			manager.#index.rebuild(history);
+			if (manager.#verbatimEntryLines) {
+				manager.#verbatimEntryLines.ordered = manager.#index.recordsView();
+			}
 		}
 		manager.#forceFileCreation = true;
 		try {
@@ -6606,7 +6611,6 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const probed = await SessionManager.#loadForResume(filePath, storage, {
 			throwIfMissing: options?.throwIfMissing,
-			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 		});
 		let loaded = probed;
 		let adopted = false;

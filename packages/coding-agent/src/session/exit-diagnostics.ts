@@ -601,21 +601,24 @@ export function collectPendingToolCalls(
 	entries: Iterable<SessionEntry>,
 	options?: { newestFirst?: boolean },
 ): PendingToolCallDiagnostic[] {
+	let list: readonly SessionEntry[];
 	if (options?.newestFirst) {
 		const tail: SessionEntry[] = [];
 		for (const entry of entries) {
 			tail.push(entry);
 			if (entry.type === "message" && entry.message.role === "assistant") break;
 		}
-		entries = tail.reverse();
+		list = tail.reverse();
+	} else {
+		list = Array.isArray(entries) ? entries : [...entries];
 	}
 	const pending = new Map<string, PendingToolCallRecord>();
 	// Every assistant message replaces the pending set, so the scan starts at the last one
 	// (or after the last /clear boundary): reading an earlier message's content would load
 	// stowed history back from the cold store.
-	let start = entries.length - 1;
+	let start = list.length - 1;
 	while (start >= 0) {
-		const entry = entries[start]!;
+		const entry = list[start]!;
 		if (entry.type === "reset_boundary") {
 			start++;
 			break;
@@ -625,8 +628,8 @@ export function collectPendingToolCalls(
 		}
 		start--;
 	}
-	for (let index = Math.max(start, 0); index < entries.length; index++) {
-		const entry = entries[index];
+	for (let index = Math.max(start, 0); index < list.length; index++) {
+		const entry = list[index]!;
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;

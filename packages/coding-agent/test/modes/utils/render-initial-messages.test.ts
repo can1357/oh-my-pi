@@ -4,7 +4,7 @@
  * never the LLM context, and a cold-launch render commits with a
  * scrollback-clearing repaint (`clearTerminalHistory`).
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -445,8 +445,8 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	])("replay convergence $name", async ({ lengthAt, passes }) => {
 		const harness = makeRenderCtx(transcriptWith());
 		let call = 0;
-		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
-			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
+		spyOn(harness.ctx.viewSession.sessionManager, "getEntryCount").mockImplementation(
+			() => lengthAt(call++) as never,
 		);
 		await harness.helpers.renderInitialMessages();
 		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);

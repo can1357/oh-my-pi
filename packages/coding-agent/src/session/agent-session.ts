@@ -1627,9 +1627,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
 	#replySettled = false;
-	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
+	/** {@link #persistedHeadFor}'s last answer, anchored on graph coordinates so no branch entries are held. */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
+		| {
+				sessionFile: string | undefined;
+				graphRevision: number;
+				updateSequence: number;
+				leafId: string | null;
+				key: string;
+				head: PersistedHead | undefined;
+		  }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -2906,7 +2913,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
-			entries: () => this.sessionManager.getEntriesView(),
+			entries: () =>
+				Array.from(
+					this.sessionManager.iterateEntries("custom", {
+						matching: metadata => metadata.customType === SCHEDULED_PROMPTS_CUSTOM_TYPE,
+					}),
+				),
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
@@ -5186,10 +5198,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
-		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.iterateBranch());
+		const pendingToolCalls = collectPendingToolCalls(
+			this.sessionManager.iterateBranch(undefined, { newestFirst: true }),
+			{
+				newestFirst: true,
+			},
+		);
 		if (pendingToolCalls.length === 0) {
 			let hasAssistant = false;
-			for (const entry of this.sessionManager.iterateBranch("message")) {
+			for (const entry of this.sessionManager.iterateBranch("message", { newestFirst: true })) {
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					hasAssistant = true;
 					break;
@@ -7871,12 +7888,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
-		const branch = this.sessionManager.getBranchView();
+		const sessionManager = this.sessionManager;
+		const sessionFile = sessionManager.getSessionFile();
+		const graphRevision = sessionManager.graphRevision;
+		const updateSequence = sessionManager.updateSequence;
+		const leafId = sessionManager.getLeafId();
 		const memo = this.#persistedHeadMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
+		if (
+			memo &&
+			memo.sessionFile === sessionFile &&
+			memo.graphRevision === graphRevision &&
+			memo.updateSequence === updateSequence &&
+			memo.leafId === leafId &&
+			memo.key === key
+		) {
+			return memo.head;
+		}
 		let head: PersistedHead | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
+		const candidates = sessionManager.iterateBranch(undefined, {
+			newestFirst: true,
+			matching: metadata => metadata.type === "reset_boundary" || metadata.customType === COMMITTED_HEAD_CUSTOM_TYPE,
+		});
+		for (const entry of candidates) {
 			if (entry.type === "reset_boundary") break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
@@ -7885,7 +7918,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				break;
 			}
 		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
+		this.#persistedHeadMemo = { sessionFile, graphRevision, updateSequence, leafId, key, head };
 		return head;
 	}
 

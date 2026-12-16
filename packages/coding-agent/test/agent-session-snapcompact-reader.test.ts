@@ -261,7 +261,7 @@ describe("snapcompact archive read by another model", () => {
 
 	it("reads an archive an announced edit attaches to a summary first found without one", async () => {
 		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
+		const original = await seedArchive(sessionManager, EXTENSION_SUMMARY);
 		const compaction = sessionManager.getLatestCompactionEntry()!;
 		sessionManager.updateEntry({ ...compaction, preserveData: undefined });
 		const { session } = startSession(sessionManager, gpt);
@@ -270,9 +270,14 @@ describe("snapcompact archive read by another model", () => {
 		expect(before.images).toEqual([]);
 
 		// The edit leaves the branch's shape and leaf as they were.
-		sessionManager.updateEntry({ ...sessionManager.getLatestCompactionEntry()!, preserveData: original.preserveData });
+		sessionManager.updateEntry({
+			...sessionManager.getLatestCompactionEntry()!,
+			preserveData: original.original.preserveData,
+		});
 		const after = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		const variant = snapcompact.getPreservedArchive(sessionManager.getLatestCompactionEntry()!.preserveData)!.withoutThinking!;
+		const variant = snapcompact.getPreservedArchive(
+			sessionManager.getLatestCompactionEntry()!.preserveData,
+		)!.withoutThinking!;
 		expect(after.text).toContain(EXTENSION_FACT);
 		expect(after.text).not.toContain(REASONING);
 		expect(after.images).toEqual(variant.archive.frames.map(frame => frame.data));

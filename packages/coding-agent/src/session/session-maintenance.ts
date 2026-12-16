@@ -867,12 +867,13 @@ export class SessionMaintenance {
 	>();
 	/** The compaction entry behind each archive summary message, once found. */
 	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
-	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}), or the
-	 *  graph revision, edit sequence and leaf at which no archive on the branch backed it (no payload is held). */
-	readonly #replaysThinking = new WeakMap<
+	/** Graph coordinates at which no compaction on the branch backed each summary message, so negative lookups are cached once. */
+	readonly #archivelessSummaries = new WeakMap<
 		CompactionSummaryMessage,
-		boolean | { graphRevision: number; updateSequence: number; leafId: string | null }
+		{ graphRevision: number; updateSequence: number; leafId: string | null }
 	>();
+	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}). */
+	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean>();
 	/** Reader copies whose frames are not the original's: a text view, or frames re-shaped for one reader. */
 	readonly #redrawnCopies = new WeakSet<AgentMessage>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
@@ -1086,7 +1087,7 @@ export class SessionMaintenance {
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const model = this.#host.model();
-		const branchEntries = getPruningBranch(this.#host.sessionManager);
+		const { entries: branchEntries, resolvePrefixToolCall } = getPruningBranch(this.#host.sessionManager, model);
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1097,6 +1098,7 @@ export class SessionMaintenance {
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
 				keepBoundaryId,
+				resolvePrefixToolCall,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
@@ -1128,7 +1130,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const model = this.#host.model();
-		const branchEntries = getPruningBranch(this.#host.sessionManager);
+		const { entries: branchEntries, resolvePrefixToolCall } = getPruningBranch(this.#host.sessionManager, model);
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1141,6 +1143,7 @@ export class SessionMaintenance {
 				// Never re-write summarized-away entries; only flush the whole sent
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
+				resolvePrefixToolCall,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
@@ -5818,7 +5821,7 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+				tokenizer.countMessages(this.#messagesAsRead(sentMessages, sessionManager.getContextBranch(model), model), {
 					excludeEncryptedReasoning: true,
 				});
 			return readerTokens <= fitBudget;
@@ -6355,20 +6358,10 @@ export class SessionMaintenance {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
-		if (typeof known === "boolean") return known;
-		const sessionManager = this.#host.sessionManager;
-		const graphRevision = sessionManager.graphRevision;
-		const updateSequence = sessionManager.updateSequence;
-		const leafId = sessionManager.getLeafId();
-		const grewOnly = known?.graphRevision === graphRevision && known.updateSequence === updateSequence;
-		if (grewOnly && known.leafId === leafId) return false;
-		const appended = grewOnly ? sessionManager.iterateBranchAfter(known.leafId, "compaction") : undefined;
-		const entry = this.#archiveEntry(message, appended ?? sessionManager.iterateBranch("compaction"));
+		if (known !== undefined) return known;
+		const entry = this.#findBranchArchiveEntry(message);
 		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
-		if (!archive) {
-			this.#replaysThinking.set(message, { graphRevision, updateSequence, leafId });
-			return false;
-		}
+		if (!archive) return false;
 		const replays = snapcompact.archiveIncludesThinking(message.summary, archive);
 		this.#replaysThinking.set(message, replays);
 		return replays;
@@ -6433,13 +6426,33 @@ export class SessionMaintenance {
 		return found;
 	}
 
+	/** Find the compaction entry on the active branch backing `message`, memoizing negative lookups by graph coordinates. */
+	#findBranchArchiveEntry(message: CompactionSummaryMessage): CompactionEntry | undefined {
+		const cached = this.#summaryEntries.get(message);
+		if (cached) return cached;
+		const sessionManager = this.#host.sessionManager;
+		const graphRevision = sessionManager.graphRevision;
+		const updateSequence = sessionManager.updateSequence;
+		const leafId = sessionManager.getLeafId();
+		const missed = this.#archivelessSummaries.get(message);
+		const grewOnly = missed?.graphRevision === graphRevision && missed.updateSequence === updateSequence;
+		if (grewOnly && missed.leafId === leafId) return undefined;
+		const appended = grewOnly ? sessionManager.iterateBranchAfter(missed.leafId, "compaction") : undefined;
+		const entry = this.#archiveEntry(message, appended ?? sessionManager.iterateBranch("compaction"));
+		if (!entry) {
+			this.#archivelessSummaries.set(message, { graphRevision, updateSequence, leafId });
+			return undefined;
+		}
+		return entry;
+	}
+
 	/** `message` rebuilt from the archive view `reader` reads, or `message` itself when that is the original. */
 	async #readerSummary(
 		message: CompactionSummaryMessage,
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.iterateBranch("compaction"));
+		const entry = this.#findBranchArchiveEntry(message);
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			if (reader.withoutFrames) {
