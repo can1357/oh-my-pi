@@ -19,8 +19,6 @@ const DAYBREAK_MODEL = "gpt-daybreak-blue-latest";
 const ORG_DENIAL_BODY =
 	'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}';
 const CYBER_POLICY_MESSAGE =
-	"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)";
-const CYBER_CONTENT_FLAG_MESSAGE =
 	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 const XAI_CREDITS_MESSAGE =
 	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
@@ -412,28 +410,6 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		}
 	});
 
-	test.each([
-		["cyber content flag", new Error(CYBER_CONTENT_FLAG_MESSAGE)],
-		[
-			"gateway 403 usage-policy flag",
-			statusError(
-				"403 Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
-				403,
-			),
-		],
-	])("rotateSessionCredential(%s) neither blocks nor switches the credential", async (_name, error) => {
-		registerProvider();
-		await seed(["acc-A", "acc-B"]);
-		const first = await auth.keys.get(PROVIDER, "sess");
-		const markReached = vi.spyOn(auth.limits, "markReached");
-
-		const rotated = await auth.limits.rotate(PROVIDER, "sess", { error });
-
-		expect(rotated).toEqual({ switched: false });
-		expect(markReached).not.toHaveBeenCalled();
-		expect(await auth.keys.get(PROVIDER, "sess")).toBe(first);
-	});
-
 	test.each(
 		[false, true].flatMap(usageLimit => [undefined, false].map(waitForSibling => ({ usageLimit, waitForSibling }))),
 	)(
@@ -455,7 +431,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			expect(await auth.keys.get(PROVIDER, sessionId)).toBe("denied-B");
 
 			const rotation = await auth.limits.rotate(PROVIDER, sessionId, {
-				error: usageLimit ? usageLimitError() : "Trusted Access for Cyber is required. (code=cyber_policy)",
+				error: usageLimit ? usageLimitError() : "flagged for possible cybersecurity risk. (code=cyber_policy)",
 				waitForSibling,
 			});
 

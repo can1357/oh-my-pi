@@ -123,12 +123,11 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// being slept-and-retried here; session recovery owns its backoff/fallback
 			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
 			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
-			// Nor does a 5xx (a relaying gateway's 502) carrying an explicit
-			// prompt-policy refusal: the provider refuses the same prompt every time.
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
+				// A relayed 5xx carrying a usage-policy refusal fails identically on replay.
 				!AIError.isPromptPolicyRefusal(bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).

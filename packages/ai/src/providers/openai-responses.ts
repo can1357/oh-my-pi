@@ -1243,12 +1243,11 @@ const streamOpenAIResponsesOnce = (
 								error instanceof Error &&
 								/previous[ _]?response/i.test(error.message) &&
 								/zero[ _-]?data[ _-]?retention/i.test(error.message);
-							// A chain baseline poisoned by replayed control tokens answers a bare
-							// `invalid_prompt` / `Request blocked.`; an explicit prompt-policy refusal
-							// judges the prompt itself, so the full-transcript replay is refused too.
+							// A poisoned chain answers a bare `invalid_prompt`; a usage-policy verdict
+							// judges the prompt, so replaying the full transcript is refused too.
 							const isPromptBlocked =
 								error instanceof Error &&
-								!AIError.isPromptPolicyRefusalError(error) &&
+								!AIError.isPromptPolicyRefusal(error.message) &&
 								((error as { code?: string }).code === "invalid_prompt" ||
 									/invalid_prompt|Request blocked/i.test(error.message));
 							if (!zdrRejection && !isPromptBlocked && !isOpenAIResponsesStalePreviousResponseError(error)) {

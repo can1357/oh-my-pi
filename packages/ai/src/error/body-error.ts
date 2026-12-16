@@ -41,7 +41,7 @@
  * than hoped for.
  */
 import { ProviderHttpError } from "./classes";
-import { attach, create, Flag, isPromptPolicyRefusal } from "./flags";
+import { attach, create, Flag } from "./flags";
 import { isOpaqueStatusBody } from "./rate-limit";
 import { ProviderResponseError } from "./provider";
 
@@ -276,9 +276,6 @@ export function createInBandProviderError(frame: unknown): Error | undefined {
 	const signal = readInBandSignal(frame);
 	if (!signal) return undefined;
 	const { status, code, detail } = signal;
-	// A relaying gateway may wrap an explicit prompt-policy refusal in a 5xx
-	// `response.failed`; its status must not turn the refusal into a replay.
-	if (detail !== undefined && isPromptPolicyRefusal(detail)) return promptPolicyRefusalError(detail, code);
 	if (isRetryableStatus(status)) {
 		return attach(new ProviderHttpError(formatInBandMessage(status, detail, code), status, { code }), IN_BAND_FLAGS);
 	}
@@ -303,7 +300,6 @@ export function createInBandProviderError(frame: unknown): Error | undefined {
 export function createInBandProviderErrorFromText(text: string): Error | undefined {
 	const detail = readInBandDetail(text);
 	if (detail === undefined || !IN_BAND_RETRYABLE_TEXT_PATTERN.test(detail)) return undefined;
-	if (isPromptPolicyRefusal(detail)) return promptPolicyRefusalError(detail, undefined);
 	const status = readLeadingStatus(detail);
 	if (isRetryableStatus(status)) {
 		return attach(new ProviderHttpError(formatInBandMessage(status, detail, undefined), status), IN_BAND_FLAGS);
@@ -311,13 +307,4 @@ export function createInBandProviderErrorFromText(text: string): Error | undefin
 	// A proxy status line with no machine code to preserve: report the upstream
 	// text verbatim rather than padding it with wording of ours.
 	return attach(new ProviderResponseError(detail, { kind: "runtime" }), IN_BAND_FLAGS);
-}
-
-/** The terminal error for an in-band prompt-policy refusal: content-blocked, with no status to replay on. */
-function promptPolicyRefusalError(detail: string, code: string | undefined): Error {
-	const suffix =
-		code !== undefined && !/^\d+$/.test(code) && !detail.toLowerCase().includes(code.toLowerCase())
-			? ` (${code})`
-			: "";
-	return new ProviderResponseError(`${detail}${suffix}`, { kind: "content-blocked" });
 }

@@ -8,7 +8,7 @@ import { classifyGatewayError } from "../../error/gateway";
 import type { Api, Model } from "../../types";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayApiKey } from "../dispatch";
-import { codedErrorResponse, withGatewayRetryVerdict } from "../http";
+import { codedErrorResponse } from "../http";
 
 /** 499 answer for a request whose client went away. */
 export function abortedResponse(): Response {
@@ -69,6 +69,5 @@ export function gatewayFailureResponse(
 	if (signal.aborted) return abortedResponse();
 	const classified = classifyGatewayError(error);
 	logger.warn(`auth-gateway ${failure} failed`, { format, error: classified.message, peer });
-	const response = codedErrorResponse(classified.status, classified.type, classified.message);
-	return withGatewayRetryVerdict(response, classified);
+	return codedErrorResponse(classified.status, classified.type, classified.message);
 }

@@ -211,27 +211,13 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
-	it("classifies a Codex cyber content flag as a terminal prompt-policy refusal despite its account code", () => {
+	it("classifies Codex cyber approval denials as account-scoped policy blocks", () => {
 		const assistant = message({
 			api: "openai-codex-responses",
 			provider: "openai-codex",
 			model: "gpt-5.6-sol",
 			errorMessage:
 				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
-		});
-		const id = AIError.classifyMessage(assistant);
-		expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(false);
-		expect(AIError.retriable(id)).toBe(false);
-	});
-
-	it("classifies a Codex cyber access denial without a content flag as account-scoped", () => {
-		const assistant = message({
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: "gpt-5.6-sol",
-			errorMessage:
-				"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)",
 		});
 		const id = AIError.classifyMessage(assistant);
 		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);

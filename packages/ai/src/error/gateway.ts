@@ -1,24 +1,18 @@
-import { isPromptPolicyRefusalError, isUsageLimit } from "./flags";
+import { isPromptPolicyRefusal, isUsageLimit } from "./flags";
 
 /** A gateway-facing classification of an arbitrary upstream/internal error. */
 export interface GatewayErrorClassification {
 	status: number;
 	type: string;
 	message: string;
-	/**
-	 * `false` when no client or relaying proxy may replay the request (an explicit
-	 * prompt-policy refusal); the gateway answers it with `x-should-retry: false`.
-	 */
-	shouldRetry?: false;
 }
 
 /**
  * Classify an upstream / gateway-internal error into a status code and a
  * format-neutral type. The order is intentional:
  *
- *  0. An explicit provider prompt-policy refusal is the 400 `invalid_request_error`
- *     the provider itself answers with, whatever status carried it: as a 5xx
- *     every client and relaying proxy would replay the refused prompt.
+ *  0. A usage-policy refusal of the prompt is the 400 the provider answers,
+ *     whatever status carried it: as a 5xx, clients would replay it.
  *  1. Honour an explicit numeric `status` property on the thrown error.
  *  2. Parse a status code embedded in the message string. Provider errors
  *     virtually always carry one (`Google API error (400): …`, `HTTP 429`,
@@ -30,10 +24,7 @@ export interface GatewayErrorClassification {
  */
 export function classifyGatewayError(err: unknown): GatewayErrorClassification {
 	const message = err instanceof Error ? err.message : String(err);
-
-	if (isPromptPolicyRefusalError(err)) {
-		return { status: 400, type: "invalid_request_error", message, shouldRetry: false };
-	}
+	if (isPromptPolicyRefusal(message)) return { status: 400, type: "invalid_request_error", message };
 
 	// 1. Custom pi-ai errors may attach a numeric `status` property.
 	const statusProp =

@@ -1,4 +1,4 @@
-import type { Api, StopDetails } from "../types";
+import type { Api } from "../types";
 import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
 import {
@@ -7,16 +7,7 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
-import {
-	addFlag,
-	classify,
-	classifyMessage,
-	Flag,
-	is,
-	isPromptPolicyRefusal,
-	isPromptPolicyRefusalError,
-	status,
-} from "./flags";
+import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -53,12 +44,6 @@ export interface FinalizeResult {
 	message: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
-	/**
-	 * `{ type: "refusal", category: "provider_policy" }` when the provider refused the
-	 * prompt itself ({@link isPromptPolicyRefusal}): a terminal denial that no retry,
-	 * credential rotation or transport fallback may resend.
-	 */
-	stopDetails?: StopDetails;
 }
 
 /**
@@ -131,9 +116,6 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		stopReason: aborted ? "aborted" : "error",
 		message,
 		modelScoped: isModelScopedLimit(error),
-		...(!aborted && (isPromptPolicyRefusal(message) || isPromptPolicyRefusalError(error))
-			? { stopDetails: { type: "refusal", category: "provider_policy" } }
-			: {}),
 	};
 }
 

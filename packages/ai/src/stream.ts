@@ -771,9 +771,6 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
-	// An explicit prompt-policy refusal is refused on every credential: never
-	// refresh, rotate or replay it, whatever status or account marker it carries.
-	if (AIError.isPromptPolicyRefusalError(error)) return false;
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;

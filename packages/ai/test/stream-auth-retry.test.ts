@@ -316,14 +316,13 @@ describe("streamSimple resolver auth retry", () => {
 		});
 	});
 
-	// Account-scoped access recovery: no prompt verdict, only the account's missing cyber access.
-	const CYBER_ACCESS =
-		"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)";
+	const CYBER =
+		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 	it.each([
 		["usage failures", errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429)],
 		[
-			"Codex cyber-access denials",
-			errorMessage(CYBER_ACCESS, undefined, classify(new Error(CYBER_ACCESS), "openai-codex-responses")),
+			"Codex cyber-policy denials",
+			errorMessage(CYBER, undefined, classify(new Error(CYBER), "openai-codex-responses")),
 		],
 	])("rotates through every distinct sibling on replay-safe %s", async (_, failure) => {
 		const pool = ["credential-A", "credential-B", "credential-C", "credential-D"];
@@ -334,41 +333,6 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(pool);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true, true, true]);
 		expect(eventTypes).toEqual(OK_EVENTS);
-	});
-
-	const PROMPT_POLICY_FAILURES = [
-		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
-		"Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt. (code=invalid_prompt)",
-		"Codex error event: Request blocked. (code=invalid_request_error)",
-	];
-	it.each(PROMPT_POLICY_FAILURES.flatMap(text => [502, 403].map((status): [number, string] => [status, text])))(
-		"never refreshes or rotates an explicit prompt-policy refusal (HTTP %p): %s",
-		async (status, text) => {
-			const failure = errorMessage(text, status, classify(httpError(text, status)));
-			const attempts = provider(key => (key === "credential-B" ? "ok" : failure));
-			const { result, contexts } = await run(resolver("credential-A", "credential-B"));
-			expect(keysOf(attempts)).toEqual(["credential-A"]);
-			expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
-			expect(result?.stopReason).toBe("error");
-			expect(result?.errorMessage).toBe(text);
-		},
-	);
-
-	it("never rotates a thrown gateway 403 carrying a prompt-policy refusal", async () => {
-		const text = `403 ${PROMPT_POLICY_FAILURES[1]}`;
-		const attempts = provider(key => (key === "credential-B" ? "ok" : new ProviderHttpError(text, 403)));
-		const { thrown, contexts } = await run(resolver("credential-A", "credential-B"));
-		expect(keysOf(attempts)).toEqual(["credential-A"]);
-		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
-		expect(thrown).toBeInstanceOf(ProviderHttpError);
-	});
-
-	it("still rotates a 403 whose bare `Request blocked.` carries no Codex envelope", async () => {
-		const failure = errorMessage("403 Request blocked.", 403);
-		const attempts = provider(key => (key === "credential-B" ? "ok" : failure));
-		const { result } = await run(resolver("credential-A", "credential-B"));
-		expect(result?.content).toEqual([{ type: "text", text: "ok" }]);
-		expect(keysOf(attempts)).toEqual(["credential-A", "credential-B"]);
 	});
 
 	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {
