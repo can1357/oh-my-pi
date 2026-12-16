@@ -108,12 +108,30 @@ export class AccountPolicies {
 					);
 				}
 			}
+			if (policy.maxUsedPct !== undefined) {
+				const caps: unknown = policy.maxUsedPct;
+				if (caps === null || typeof caps !== "object" || Array.isArray(caps)) {
+					throw new AIError.ConfigurationError(
+						`${path}.maxUsedPct must be an object mapping usage windows to percentages`,
+					);
+				}
+				for (const [window, pct] of Object.entries(caps)) {
+					if (window.length === 0) {
+						throw new AIError.ConfigurationError(`${path}.maxUsedPct keys must be non-empty usage window ids`);
+					}
+					if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
+						throw new AIError.ConfigurationError(
+							`${path}.maxUsedPct.${window} must be a finite number above 0 and at most 100`,
+						);
+					}
+				}
+			}
 		}
 	}
 
 	validateUsageCapability(provider: string, canFetchUsage: boolean): void {
 		if (canFetchUsage) return;
-		for (const field of ["reservePct", "reclaimAbovePct"] as const) {
+		for (const field of ["reservePct", "reclaimAbovePct", "maxUsedPct"] as const) {
 			const policyIndex = this.#accountPolicies.findIndex(
 				policy => policy.provider === provider && policy[field] !== undefined,
 			);
