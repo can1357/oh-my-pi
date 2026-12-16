@@ -374,6 +374,7 @@ interface SessionWriterOptions {
 	flags?: "a" | "w";
 	appendExistingOnly?: boolean;
 	onError?: (err: Error) => void;
+	onAppended?: (bytes: Uint8Array) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
 	managed?: boolean;
 }
@@ -414,6 +415,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	readonly #profile: string;
 	#closed = false;
 	#error: Error | undefined;
+	readonly #onAppended: SessionWriterOptions["onAppended"];
 	#onError: ((err: Error) => void) | undefined;
 
 	constructor(
@@ -429,6 +431,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#lease = lease;
 		this.#leaseGeneration = lease?.bindingGeneration() ?? 0;
 		this.#onError = options?.onError;
+		this.#onAppended = options?.onAppended;
 		const truncate = options?.flags === "w";
 		const appendExisting = !truncate && options?.appendExistingOnly;
 		const dir = path.dirname(fpath);
@@ -584,6 +587,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			}
 			throw writeError;
 		}
+		this.#onAppended?.(buf);
 	}
 
 	appendSync(line: string, expectedGeneration?: number): void {

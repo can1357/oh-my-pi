@@ -109,6 +109,64 @@ describe("queued session titles across lease loss", () => {
 		30_000,
 	);
 
+	it.each(["rewrite", "move", "peer edit"])(
+		"keeps physical journal order when a message overtakes title acknowledgement before %s",
+		async action => {
+			await using daemon = await IsolatedDaemon.running();
+			const storage = new PausedTitleStorage("after append");
+			const manager = SessionManager.create(dirs.cwd, undefined, storage);
+			try {
+				await manager.ensureOnDisk();
+				const file = manager.getSessionFile()!;
+				const id = manager.getSessionId();
+				const title = manager.setSessionName("Correct title", "user");
+				await storage.paused.promise;
+				const messageId = manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+				storage.resume.resolve();
+				expect(await title).toBe(true);
+				await manager.flush();
+				const original = await Bun.file(file).text();
+				const records = parseSessionContent(original).entries;
+				expect(records.slice(1)).toMatchObject([
+					{ type: TITLE_CHANGE_ENTRY_TYPE, title: "Correct title" },
+					{ id: messageId, type: "message" },
+				]);
+				const peer = original.replace('"content":"original"', '"content":"revision"');
+				if (action === "peer edit") expect(peer).not.toBe(original);
+				await daemon.restart(async () => {
+					if (action === "peer edit") await fs.writeFile(file, peer);
+				});
+				if (action === "move") {
+					const destination = path.join(dirs.cwd, "moved");
+					await fs.mkdir(destination);
+					await manager.moveTo(destination, destination);
+					expect(manager.getSessionFile()).toBe(path.join(destination, path.basename(file)));
+				} else {
+					await manager.rewriteEntries();
+					if (action === "rewrite") expect(manager.getSessionFile()).toBe(file);
+				}
+				await manager.flush();
+				const active = manager.getSessionFile()!;
+				const currentId = manager.getSessionId();
+				await manager.close();
+				const saved = parseSessionContent(await Bun.file(active).text());
+				if (action === "peer edit") {
+					expect(active).not.toBe(file);
+					expect(currentId).not.toBe(id);
+					expect(await Bun.file(file).text()).toBe(peer);
+					expect(saved.entries[0]).toMatchObject({ type: "session", id: currentId, continuationOf: id });
+				} else expect(saved.entries[0]).toMatchObject({ type: "session", id });
+				expect(saved.malformedRecords).toBe(0);
+				expect(saved.titleSlot?.title).toBe("Correct title");
+				expect(saved.entries.slice(1)).toEqual(records.slice(1));
+			} finally {
+				storage.resume.resolve();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["clone", "reopen", "restored", "long title"])(
 		"keeps an in-place rename on its journal for a %s writer",
 		async mode => {

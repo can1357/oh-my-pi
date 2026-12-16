@@ -2472,15 +2472,12 @@ export class SessionManager {
 		return stat && { ino: stat.ino, dev: stat.dev, size: Number(stat.size), mtimeNs: stat.mtimeNs };
 	}
 
-	#matchesRetainedJournal(file: string, appended?: string): boolean {
+	#matchesRetainedJournal(file: string): boolean {
 		let snapshot: string | undefined;
 		try {
 			const baseline = this.#publishedIdentity;
-			if (baseline?.bodyHash) {
-				const expected = appended === undefined ? baseline.bodyHash : baseline.bodyHash.copy().update(appended);
-				return journalBodyMatch(file, this.#storage, expected, baseline.slot) !== undefined;
-			}
-			if (appended !== undefined) return false;
+			if (baseline?.bodyHash)
+				return journalBodyMatch(file, this.#storage, baseline.bodyHash, baseline.slot) !== undefined;
 			snapshot = this.#storage.readTextSync?.(file);
 		} catch (error) {
 			logger.debug("Cannot verify retained session history", { error: toError(error).message });
@@ -2555,6 +2552,9 @@ export class SessionManager {
 			flags: "a",
 			appendExistingOnly: true,
 			managed: true,
+			onAppended: bytes => {
+				if (this.#acceptsDiskReceipt(epoch)) this.#publishedIdentity?.bodyHash?.update(bytes);
+			},
 			onError: err => {
 				if (this.#acceptsDiskReceipt(epoch)) this.#noteDiskFailure(err);
 			},
@@ -2568,7 +2568,6 @@ export class SessionManager {
 	#appendHandoff(
 		writer: SessionStorageWriter,
 		generation: number | undefined,
-		line: string,
 	): "lease-lost" | "open-elsewhere" | "replaced" | undefined {
 		if (generation === undefined || writer.bindingGeneration?.() === generation) return;
 		const reason = this.#continuationReason();
@@ -2576,13 +2575,12 @@ export class SessionManager {
 		const file = this.#sessionFile;
 		if (!file) return "replaced";
 		const identity = this.#journalIdentity(file);
-		if (!identity || !this.#matchesRetainedJournal(file, line)) return "replaced";
+		if (!identity || !this.#publishedIdentity?.bodyHash || !this.#matchesRetainedJournal(file)) return "replaced";
 		this.#recordJournalBaseline(identity, this.#publishedIdentity?.entryCount);
 	}
 
 	#recordDurableAppend(line: string, writer: SessionStorageWriter): void {
 		if (this.#publishedIdentity) {
-			this.#publishedIdentity.bodyHash?.update(line);
 			this.#publishedIdentity.entryCount = this.#entries.length;
 			this.#publishedIdentity.verifyBeforeWrite = false;
 			this.#publishedIdentity.mtimeNs = writer.lastAppendMtimeNs;
@@ -3303,7 +3301,7 @@ export class SessionManager {
 					unreconciled = false;
 				}
 				writer.appendSync(text, generation);
-				const handoff = this.#appendHandoff(writer, generation, text);
+				const handoff = this.#appendHandoff(writer, generation);
 				if (handoff && this.#continueOnConflict(handoff)) return;
 				this.#recordDurableAppend(text, writer);
 				return;
@@ -3440,8 +3438,7 @@ export class SessionManager {
 						if (canPublish()) {
 							const generation = writer.bindingGeneration?.();
 							await writer.append(line, generation);
-							if (current())
-								loss = this.#appendHandoff(writer, generation, line) ?? this.#rewriteContinuationReason();
+							if (current()) loss = this.#appendHandoff(writer, generation) ?? this.#rewriteContinuationReason();
 							lineLanded = !loss && current();
 							if (lineLanded) this.#recordDurableAppend(line, writer);
 						}
