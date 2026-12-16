@@ -29,7 +29,15 @@ const paramsSchema = type({ action: "'open'", path: "string > 0", "+": "reject" 
 	.or({ ...handleFields, action: "'view'", "view?": "string", "+": "reject" })
 	.or({ ...handleFields, action: "'exec'", code: "string > 0", "timeout?": "number", "+": "reject" })
 	.or({ ...handleFields, action: "'rename'", target, name: "string > 0", "+": "reject" })
-	.or({ ...handleFields, action: "'comment'", target, text: "string", "repeatable?": "boolean", "+": "reject" })
+	.or({
+		...handleFields,
+		action: "'comment'",
+		target,
+		text: "string",
+		"repeatable?": "boolean",
+		"scope?": "'function' | 'local' | 'global'",
+		"+": "reject",
+	})
 	.or({ ...handleFields, action: "'set_type'", target, decl: "string > 0", "+": "reject" })
 	.or({ ...handleFields, action: "'make_function'", target, "+": "reject" })
 	.or({ ...handleFields, action: "'save'", "+": "reject" })
@@ -260,9 +268,20 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			case "rename":
 				return db.request<unknown>("rename", { target: params.target, name: params.name }, options);
 			case "comment":
+				if (params.scope !== undefined && backend !== "binja")
+					throw new ToolError("Comment scope is only supported by Binary Ninja.");
+				if (backend === "binja" && !db.info.scopedComments)
+					throw new ToolError(
+						"This Binary Ninja worker cannot isolate comment scopes. Save and close all handles to this database (or stop its unit with omp ps stop <id>), then reopen it with the updated daemon.",
+					);
 				return db.request<unknown>(
 					"comment",
-					{ target: params.target, text: params.text, repeatable: params.repeatable ?? false },
+					{
+						target: params.target,
+						text: params.text,
+						repeatable: params.repeatable ?? false,
+						scope: params.scope,
+					},
 					options,
 				);
 			case "set_type":

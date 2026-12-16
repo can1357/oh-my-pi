@@ -42,8 +42,8 @@ def _make_dsm():
         async def rename(self, target, name):
             return await self._run("rename", {"target": target, "name": name})
 
-        async def comment(self, target, text, *, repeatable=False):
-            return await self._run("comment", {"target": target, "text": text, "repeatable": repeatable})
+        async def comment(self, target, text, *, repeatable=False, scope=None):
+            return await self._run("comment", {"target": target, "text": text, "repeatable": repeatable, "scope": scope})
 
         async def set_type(self, target, decl):
             return await self._run("set_type", {"target": target, "decl": decl})
