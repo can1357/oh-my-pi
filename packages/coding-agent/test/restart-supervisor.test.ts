@@ -64,7 +64,8 @@ test("two terminal restarts reopen the journal without retaining either previous
 				env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(cwd, "agent") },
 				cols: 100,
 				rows: 40,
-				timeoutMs: 20_000,
+				// Three cold starts from source take over 30 s on a loaded host.
+				timeoutMs: 90_000,
 			},
 			(error, chunk) => {
 				if (error) changed.reject(error);
@@ -115,4 +116,4 @@ test("two terminal restarts reopen the journal without retaining either previous
 		if (!settled) pty.kill();
 		await done;
 	}
-}, 25_000);
+}, 100_000);
