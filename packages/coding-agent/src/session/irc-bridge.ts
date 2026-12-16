@@ -212,8 +212,8 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
-	async deliver(msg: IrcMessage): Promise<"injected" | "woken"> {
+	/** Delivers without awaiting a wake turn. Before the first assignment, parent notices join its context. */
+	async deliver(msg: IrcMessage, awaitingAssignment = false): Promise<"injected" | "woken"> {
 		if (this.#host.isDisposed()) throw new Error("Recipient session is disposed.");
 		const streaming = this.#host.isStreaming();
 		const planModeIdle = !streaming && this.#host.planModeEnabled();
@@ -305,7 +305,8 @@ export class IrcBridge {
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
-		if (peerMessage) this.#peerMessages.add(record);
+		// A parent's startup notice belongs with the assignment. Only later notices risk replacing its report.
+		if (peerMessage && !(awaitingAssignment && fromParent && msg.notice)) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (parentRequest) {
