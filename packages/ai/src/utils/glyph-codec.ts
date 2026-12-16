@@ -3,10 +3,10 @@ import type {
 	AssistantMessageEvent,
 	Context,
 	CursorExecHandlers,
-	ImageContent,
 	Message,
 	TextContent,
 	ToolCall,
+	UserContentBlock,
 } from "../types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
@@ -226,10 +226,7 @@ function transformTextBlock(block: TextContent, transform: GlyphTextTransform): 
 	return text === block.text ? block : { ...block, text };
 }
 
-function transformTextBlocks(
-	content: Array<TextContent | ImageContent>,
-	transform: GlyphTextTransform,
-): Array<TextContent | ImageContent> {
+function transformTextBlocks(content: UserContentBlock[], transform: GlyphTextTransform): UserContentBlock[] {
 	return mapChangedBlocks(content, block => (block.type === "text" ? transformTextBlock(block, transform) : block));
 }
 

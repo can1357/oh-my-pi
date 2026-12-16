@@ -428,6 +428,10 @@ pub struct Kernel {
 	pub next_cmd:           u64,
 	pub next_job:           u32,
 	pub done:               VecDeque<(RunId, i32)>,
+	/// Per run: 1 until it ends, plus each live non-root vproc descended
+	/// from it. At zero the host releases what it keeps for the run
+	/// ([`Host::run_released`]).
+	pub run_holds:          HashMap<RunId, u32>,
 	pub calls_out:          VecDeque<(CallId, ToolCall)>,
 	pub results:            HashMap<CallId, CallOutcome>,
 	/// Units announced by each vproc to the current observer. A prior
@@ -631,6 +635,26 @@ impl Kernel {
 			.insert(BString::from(path), (stamp, funcs));
 	}
 
+	/// One more hold on run `run` ([`Kernel::run_holds`]).
+	fn hold_run(&mut self, run: RunId) {
+		if run != RunId(0) {
+			*self.run_holds.entry(run).or_insert(0) += 1;
+		}
+	}
+
+	/// Drop a hold on run `run`; the last one releases the run to `host`,
+	/// unless a vproc it started this turn awaits adoption (which holds it).
+	pub fn release_run(&mut self, host: &mut dyn Host, run: RunId) {
+		let Some(holds) = self.run_holds.get_mut(&run) else {
+			return;
+		};
+		*holds = holds.saturating_sub(1);
+		if *holds == 0 && !self.spawned.iter().any(|p| p.lineage.run() == run) {
+			self.run_holds.remove(&run);
+			host.run_released(run);
+		}
+	}
+
 	fn new(engine: &Arc<Engine>, root: Root, argv0: BString, shell_pid: u32) -> Self {
 		let ctl = Ctl::new();
 		Self {
@@ -646,6 +670,7 @@ impl Kernel {
 			next_cmd: 1,
 			next_job: 1,
 			done: VecDeque::new(),
+			run_holds: HashMap::new(),
 			calls_out: VecDeque::new(),
 			results: HashMap::new(),
 			announced: HashSet::new(),
@@ -1845,6 +1870,7 @@ impl Shell {
 	) -> RunId {
 		let id = RunId(self.k.next_run);
 		self.k.next_run += 1;
+		self.k.hold_run(id);
 		let mode = script.mode.unwrap_or(self.procs[parent].mode);
 		let mut run = Run {
 			id,
@@ -2036,6 +2062,13 @@ impl Shell {
 			}
 			let slice = left.min(budget.max_ops - ops).max(1);
 			let before = ops;
+			// The root runs its queued scripts in turn; every other vproc
+			// descends from the run its lineage names.
+			let p = &self.procs[i];
+			cx.host.enter_run(match (p.parent, p.runs.front()) {
+				(None, Some(run)) => run.id,
+				_ => p.lineage.run(),
+			});
 			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
 			let used = ops - before;
 			let p = &self.procs[i];
@@ -2070,6 +2103,9 @@ impl Shell {
 			{
 				cx.host.unit_identified(token, None, None, true);
 			}
+			if p.lineage.run() != RunId(0) {
+				*self.k.run_holds.entry(p.lineage.run()).or_insert(0) += 1;
+			}
 			let rec = Record::Proc { parent: p.parent, status: None };
 			self
 				.k
@@ -2081,8 +2117,14 @@ impl Shell {
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
-			// A subshell vproc exits once its frames and diagnostics are done.
-			if p.transient && !p.has_work() && p.out.is_empty() {
+			// A subshell exits only once its code and queued output are done,
+			// and a job's once the host forwarded what it wrote.
+			if p.transient
+				&& !p.has_work()
+				&& self.k.units.get(&p.vpid).is_none_or(|unit| {
+					let mut tcx = std::task::Context::from_waker(&self.k.waker);
+					cx.host.poll_unit_output(unit.token, &mut tcx).is_ready()
+				}) {
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
@@ -2095,6 +2137,7 @@ impl Shell {
 				self.k.ctl.notify();
 				self.rr = 0;
 				self.reaped(cx, p.parent, p.vpid, p.status);
+				self.k.release_run(cx.host, p.lineage.run());
 			} else {
 				i += 1;
 			}
@@ -2294,13 +2337,14 @@ impl Shell {
 					continue;
 				}
 				let key = crate::bash::store::TrapKey::Signal(sig);
+				// An ended vproc only settles output; it cannot start a trap.
 				let trapped = sig != Signal::Kill
-					&& self.procs[i].has_work()
+					&& self.procs[i].has_code()
 					&& exec::start_trap(&mut self.k, &mut self.procs[i], cx, key);
 				// bash runs the EXIT trap when a signal ends it: an untrapped
 				// TERM/INT/… ends the shell's own vprocs through it too.
 				let unwinds = trapped
-					|| (sig != Signal::Kill && self.procs[i].has_work() && !self.procs[i].transient);
+					|| (sig != Signal::Kill && self.procs[i].has_code() && !self.procs[i].transient);
 				if unwinds {
 					for frame in &mut self.procs[i].frames {
 						if let Some(sc) = frame.scratch.as_mut() {
@@ -2385,12 +2429,13 @@ impl Shell {
 	}
 
 	/// bash runs its `EXIT` trap when a signal ends it: so does vproc `i`
-	/// when it is a nested `bash` or `sh` that set one, which then exits with
+	/// when it is a live nested `bash` or `sh` that set one. It exits with
 	/// `status` (its task or external is signalled as [`Self::kill`] does).
 	/// `false` for any other vproc and for `KILL`: the caller ends it.
 	fn exit_trap_on_signal(&mut self, cx: &mut Cx<'_>, i: usize, sig: Signal, status: i32) -> bool {
 		let p = &mut self.procs[i];
 		if sig == Signal::Kill
+			|| !p.has_code()
 			|| p.mode.dialect() != crate::bash::ids::Dialect::Bash
 			|| !p.own_traps.has(crate::bash::store::TrapKey::Exit)
 			|| !nested::is_nested_root(cx.store, p)
@@ -2474,6 +2519,7 @@ impl Shell {
 					.emit(cx, vpid, Some(run), EventData::RunEnd { status });
 			}
 			self.k.done.push_back((run.id, status));
+			self.k.release_run(cx.host, run.id);
 		}
 		if self.procs[i].transient {
 			let p = self.procs.remove(i);
@@ -2485,6 +2531,7 @@ impl Shell {
 			self.hand_usage(&p);
 			self.rr = 0;
 			self.reaped(cx, p.parent, p.vpid, status);
+			self.k.release_run(cx.host, p.lineage.run());
 		}
 	}
 
@@ -3434,5 +3481,209 @@ pub const fn assign_scope(vp: &Vproc) -> AssignScope {
 		AssignScope::Subshell
 	} else {
 		AssignScope::Global
+	}
+}
+
+// A fatal expansion unwinds the subshell before its diagnostic is written.
+// Fill a real socket so StdFile must register a readiness wake while that
+// diagnostic remains queued after the child's code is gone.
+#[cfg(all(test, unix))]
+mod ended_subshell_output {
+	use std::{
+		io::Read as _,
+		os::{fd::OwnedFd, unix::net::UnixStream},
+		task::{Context, Poll},
+	};
+
+	use super::*;
+	use crate::testkit::{
+		FakeHost, Rig,
+		fault::skeleton_init,
+		run::{Stop, advance_or_blocked, wait_runnable},
+	};
+
+	/// Submit real shell code with fd 2 full. Keep the exact fill length so
+	/// releasing backpressure consumes no byte of the shell's diagnostic.
+	fn run_until_stderr_blocks(script: &[u8]) -> (Rig, UnixStream, usize) {
+		let (ours, peer) = UnixStream::pair().unwrap();
+		let mut file = crate::sys::StdFile::new(std::fs::File::from(OwnedFd::from(ours)));
+		let mut tcx = Context::from_waker(Waker::noop());
+		let mut filled = 0;
+		loop {
+			match file.poll_write(&mut tcx, &[b'z'; 4096]) {
+				Poll::Ready(Ok(0)) => panic!("the socket refused output before filling"),
+				Poll::Ready(Ok(n)) => filled += n,
+				Poll::Ready(Err(e)) => panic!("filling fd 2: {e}"),
+				Poll::Pending => break,
+			}
+			assert!(filled < 64 << 20, "the socket never filled");
+		}
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		rig.shell().procs[0]
+			.fds
+			.set(2, Some(FdRef::open(Box::new(file), FdOrigin::Host)));
+		let run = rig.shell().submit(Script::command(script.to_vec()));
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			match advance_or_blocked(shell, host, store, run, Budget::default()) {
+				Stop::Blocked => {
+					assert!(
+						shell.procs.iter().any(|p| p.transient),
+						"no subshell retained while fd 2 was full"
+					);
+					assert!(host.stdout.bytes().is_empty(), "the parent ran past its blocked child");
+					return (rig, peer, filled);
+				},
+				Stop::Yield => {},
+				other => panic!("the run did not wait for fd 2: {other:?}"),
+			}
+		}
+		panic!("the shell did not block within 1,000 steps");
+	}
+
+	/// Observe the wake state before freeing space: readiness may wake the
+	/// kernel as soon as the first read makes the socket writable.
+	fn release_stderr((mut rig, mut peer, filled): (Rig, UnixStream, usize)) -> (Rig, UnixStream) {
+		let before = rig.shell().k.ctl.wakes();
+		let mut left = filled;
+		let mut buf = [0; 4096];
+		while left > 0 {
+			let n = left.min(buf.len());
+			peer.read_exact(&mut buf[..n]).unwrap();
+			assert!(buf[..n].iter().all(|&b| b == b'z'), "the fill included shell output");
+			left -= n;
+		}
+		wait_runnable(&rig.shell().control());
+		assert_ne!(rig.shell().k.ctl.wakes(), before, "fd 2 did not wake the kernel");
+		(rig, peer)
+	}
+
+	fn ended_child(rig: &mut Rig) -> Vpid {
+		rig.shell()
+			.procs
+			.iter()
+			.find(|p| p.transient && !p.has_code() && !p.out.is_empty())
+			.expect("a subshell ended with its real diagnostic still queued")
+			.vpid
+	}
+
+	/// Do not stop at Done: cancellation reports the root's end before a
+	/// trap wrongly started in an ended child would get another turn.
+	fn finish((mut rig, mut peer): (Rig, UnixStream)) -> (i32, String, String) {
+		let mut status = None;
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			match shell.step(&mut Cx { host, store }, Budget::default()) {
+				Step::Done { status: code, .. } => status = Some(code),
+				Step::Yield => {},
+				Step::Idle => {
+					let status = status.expect("the run ended before the scheduler idled");
+					assert!(!rig.shell().procs.iter().any(|p| p.transient), "an unreaped child remains");
+					let out = String::from_utf8(rig.host.stdout.bytes()).unwrap();
+					drop(rig);
+					let mut err = String::new();
+					peer.read_to_string(&mut err).unwrap();
+					return (status, out, err);
+				},
+				other => panic!("fd 2 is writable, but the shell cannot finish: {other:?}"),
+			}
+		}
+		panic!("the run did not end and idle within 1,000 steps");
+	}
+
+	fn assert_fatal_message_settles(script: &[u8], out: &str) {
+		let mut held = run_until_stderr_blocks(script);
+		ended_child(&mut held.0);
+		assert_eq!(
+			finish(release_stderr(held)),
+			(0, out.to_owned(), "bash: line 1: x: u\n".to_owned()),
+			"{}",
+			String::from_utf8_lossy(script)
+		);
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_subshell_once_out() {
+		assert_fatal_message_settles(b"( : ${x:?u} ); echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_command_substitution_once_out() {
+		assert_fatal_message_settles(b"v=$(: ${x:?u}); echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_subshell_once_out() {
+		assert_fatal_message_settles(b"( : ${x:?u} ) & wait $!; echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_pipeline_stage_once_out() {
+		assert_fatal_message_settles(b": ${x:?u} | :; echo \"st=$?\"", "st=0\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_once_out() {
+		assert_fatal_message_settles(b"f() { echo ${x:?u}; }; f & wait $!; echo \"s=$?\"", "s=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_eval_once_out() {
+		assert_fatal_message_settles(
+			b"f() { eval 'echo ${x:?u}'; }; f & wait $!; echo \"s=$?\"",
+			"s=1\n",
+		);
+	}
+
+	/// The unchanged control: an ordinary write settles while its
+	/// subshell still has code, then the parent sees its successful exit.
+	#[test]
+	fn a_subshells_ordinary_output_still_settles_before_its_parent_continues() {
+		let mut held = run_until_stderr_blocks(b"( echo e >&2 ); echo \"st=$?\"");
+		assert!(
+			held
+				.0
+				.shell()
+				.procs
+				.iter()
+				.any(|p| p.transient && p.has_code())
+		);
+		assert_eq!(finish(release_stderr(held)), (0, "st=0\n".to_owned(), "e\n".to_owned()));
+	}
+
+	#[test]
+	fn an_ended_subshells_pending_trap_does_not_run() {
+		let mut held =
+			run_until_stderr_blocks(b"( trap 'echo trapped' USR1; : ${x:?u} ); echo \"st=$?\"");
+		let child = ended_child(&mut held.0);
+		let (mut rig, peer) = release_stderr(held);
+		rig.shell()
+			.control()
+			.signal(SigTarget::Vpid(child), Signal::Usr1);
+		assert_eq!(finish((rig, peer)), (0, "st=1\n".to_owned(), "bash: line 1: x: u\n".to_owned()));
+	}
+
+	#[test]
+	fn a_cancel_runs_no_trap_in_an_ended_subshell() {
+		let mut held =
+			run_until_stderr_blocks(b"( trap 'echo trapped' TERM; : ${x:?u} ); echo \"st=$?\"");
+		ended_child(&mut held.0);
+		let (mut rig, peer) = release_stderr(held);
+		rig.shell().control().cancel(Signal::Term);
+		let (status, out, _) = finish((rig, peer));
+		assert_eq!((status, out.as_str()), (143, ""), "a trap ran after the child ended");
+	}
+
+	/// Cancellation discards an ended child's output. A nested shell must
+	/// not re-enter its EXIT path just because it still owns an EXIT trap.
+	#[test]
+	fn a_cancel_does_not_reenter_an_ended_nested_shells_exit_path() {
+		let mut held = run_until_stderr_blocks(
+			br#"bash -c 'trap ": \${x:?u}; echo trapped" EXIT; exit 4'; echo "st=$?""#,
+		);
+		ended_child(&mut held.0);
+		let (mut rig, peer) = release_stderr(held);
+		rig.shell().control().cancel(Signal::Term);
+		assert_eq!(finish((rig, peer)), (143, String::new(), String::new()));
 	}
 }

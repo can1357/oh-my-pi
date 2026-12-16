@@ -3,6 +3,7 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -12,6 +13,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -27,6 +29,13 @@ export const SESSION_TITLE_SLOT_BYTES = 256;
 export const SESSION_TITLE_SLOT_ENTRY_TYPE = "title";
 
 export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
+
+/**
+ * Custom entry holding a folded request head (system prompt and pinned tool specs), written ahead
+ * of the model call that first sends it, so a resumed transcript keeps sending its bytes. Replay
+ * state only: exports leave its data out.
+ */
+export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
@@ -240,12 +249,12 @@ export type JudgmentRecordAnswer =
 
 /**
  * A native judgment as journaled on its {@link ModelUsageEntry}. No prompt text is written: the
- * judgment answer cache (`judgment-cache.db`) keeps the state once under `states.id` and each
- * question's rendered instructions under `oracle(state, name)`, so `state` plus a question id
- * recovers the whole query.
+ * judgment answer cache (`judgment-cache.db`) keeps the compressed state under `judgment_state.hash`.
+ * Each answer links its state and model to the rendered question's instructions and criteria.
+ * Once all those answers age out of their questions' sample windows, the hash may no longer resolve.
  */
 export interface JudgmentRecord {
-	/** `sha256` of the canonical state (and image digests): the cache's `states.id`. */
+	/** Hex `sha256` of the canonical state (and image digests): the cache's `judgment_state.hash`. */
 	state: string;
 	/** Answers the request produced, by question id; empty when it failed. */
 	answers: Record<string, JudgmentRecordAnswer>;
@@ -354,12 +363,24 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
+/**
+ * The session's model preset from here on, with its own edits not yet saved back; `preset: null`
+ * when the session left its preset (`/modelpreset clear`). Read through `SessionManager.getModelPreset`,
+ * which drops malformed fields.
+ */
+export interface ModelPresetEntry extends SessionEntryBase, Partial<Omit<SessionModelPreset, "preset">> {
+	type: "model_preset";
+	preset: string | null;
+}
+
 export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
 	/** Estimated context tokens after the rewrite (display metadata). */
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
+	/** Idle cause belongs to the summary, not a second display message. */
+	idle?: IdleCompactionInfo;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {
@@ -416,6 +437,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
+		modelPreset: ModelPresetEntry;
 	}
 }
 
@@ -453,6 +475,11 @@ export interface PersistedSessionInit {
 	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
+	/**
+	 * Shared `context` of the `task` call that spawned it. Only the system prompt carries it, so the
+	 * agent's view shows it above the transcript. Absent when the spawn had none, or on older files.
+	 */
+	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
@@ -554,6 +581,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
+	promptPrelude?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -563,6 +592,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| ModelPresetEntry
 	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
@@ -633,4 +663,11 @@ export interface UsageStatistics {
 	aiuNano: number;
 	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
 	aiuUnknownCalls: number;
+}
+
+/** Prompt-cache token counters for a session's own assistant turns in the active transcript window. */
+export interface AssistantCacheStatistics {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
 }

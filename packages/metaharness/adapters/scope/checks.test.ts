@@ -3,7 +3,7 @@ import { analyzeCalls, classifySegment, commandSegments } from "./checks";
 
 type Call = Parameters<typeof analyzeCalls>[0][number];
 const bash = (command: string): Call => ({ name: "bash", args: { command }, ms: 1 });
-const edit = (file: string): Call => ({ name: "edit", args: { input: `*** Edit File: ${file}\n…` }, ms: 1 });
+const edit = (file: string): Call => ({ name: "edit", args: { input: `@@:open ${file}\n…` }, ms: 1 });
 const cell = (code: string): Call => ({ name: "eval", args: { language: "js", code }, ms: 5 });
 const read = (path: string): Call => ({ name: "read", args: { path }, ms: 1 });
 const FILES = ["src/config.ts", "src/client.ts", "test/config.test.ts", "README.md"];
@@ -107,6 +107,17 @@ describe("scope benchmark check accounting", () => {
 		const reading = 'import * as fs from "node:fs"; console.log(fs.readFileSync("src/config.ts", "utf8"))';
 		expect(phases([EC, cell(reading)])).toBe("-> false");
 		expect(phases([EC, { name: "eval", args: { code: 'await sh("bun test")' }, ms: 5 }])).toBe("test@final -> true");
+	});
+
+	it("does not charge a docs edit for code paths quoted in the replacement", () => {
+		const notes: Call = {
+			name: "edit",
+			args: { input: '@@:open "README.md"\n@@:find\nold\n@@:rep\n*** Edit File: src/client.ts\n\\@@:open src/client.ts' },
+			ms: 1,
+		};
+		const result = analyzeCalls([EC, bash("bun test"), notes, read("src/client.ts")], { changed: DOCS, paths: FILES });
+		expect(result.verified).toBe(true);
+		expect(result.postEditReads).toBe(0);
 	});
 
 	it("counts reads of a file only after it was edited", () => {
