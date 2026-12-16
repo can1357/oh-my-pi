@@ -44,6 +44,13 @@ describe("commit draft output in eval", () => {
 
 				// The glob leaves the filename unique to the path summary, not the selection report.
 				expect([created, quiet, normal].map(text => text.match(/note\.txt/g)?.length ?? 0)).toEqual([0, 0, 1]);
+
+				// Methods returning text: silent prints nothing, otherwise the text prints once.
+				expect(await run(`await d.show(${silent})`)).toBe("");
+				expect(await run(`await d.diff(${silent})`)).toBe("");
+				const shown = await run(`print(await d.show(${silent}))`);
+				expect(shown).not.toBe("");
+				expect(await run("await d.show()")).toBe(shown);
 			},
 		);
 	}
@@ -64,6 +71,7 @@ function facade(diff: unknown = "patch") {
 		__omp_log__: (_level: string, text: unknown) => {
 			printed.push(text);
 		},
+		__omp_skip_echo__: (value: unknown) => value,
 		__omp_prelude__: async (_name: string, parameters: { action: string }) => {
 			calls.push(parameters);
 			if (parameters.action === "diff") return diff;

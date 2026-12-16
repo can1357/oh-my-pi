@@ -27,8 +27,8 @@ import type { JsStatusEvent } from "./types";
 
 /** The run's print sites (see {@link admitView}), kept on its hooks. */
 const kViewSites: unique symbol = Symbol("eval.viewSites");
-/** Prelude handles that manage their own output can opt out of the final-expression echo. */
-const kSkipEcho = Symbol.for("omp.eval.skipEcho");
+/** Values prelude helpers printed themselves, or were told to keep quiet, this run (see `__omp_skip_echo__`). */
+const kEchoSkips: unique symbol = Symbol("eval.echoSkips");
 
 /**
  * Per-run callbacks. Runtime globals resolve these from AsyncLocalStorage so
@@ -37,6 +37,8 @@ const kSkipEcho = Symbol.for("omp.eval.skipEcho");
 export interface RuntimeHooks {
 	/** The small views each print site sent this run, or -1 once it sent a full-size one. */
 	[kViewSites]?: Map<string, number>;
+	/** Values the final-expression echo leaves out: a prelude helper already printed them or was told not to. */
+	[kEchoSkips]?: Set<unknown>;
 	onText(chunk: string): void;
 	onDisplay(output: EvalDisplayOutput): void;
 	callTool(name: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
@@ -480,9 +482,9 @@ export class JsRuntime {
 		};
 	}
 
-	/** Echoes a cell's final value as `console.log(value)` would, except for `undefined` and opted-out handles. */
+	/** Echoes a cell's final value as `console.log(value)` would, except for `undefined` and values a helper kept out. */
 	echo(value: unknown, hooks: RuntimeHooks): void {
-		if (value === undefined || (isRecord(value) && kSkipEcho in value && value[kSkipEcho] === true)) return;
+		if (value === undefined || hooks[kEchoSkips]?.has(value)) return;
 		logConsoleArgs("log", [value], hooks);
 	}
 
@@ -584,6 +586,11 @@ export class JsRuntime {
 			__omp_log__: (level: string, ...args: unknown[]) => {
 				const hooks = this.#activeHooks("log");
 				if (hooks) logConsoleArgs(level, args, hooks, callSite);
+			},
+			__omp_skip_echo__: <T>(value: T): T => {
+				const hooks = this.#activeHooks("skipEcho");
+				if (hooks) (hooks[kEchoSkips] ??= new Set()).add(value);
+				return value;
 			},
 			__omp_table__: (...args: unknown[]) => {
 				const hooks = this.#activeHooks("table");
