@@ -859,8 +859,9 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	/**
-	 * The daemon declined `upgrade` while touch routes were open: ask again with backoff for as long as
-	 * `link` lives. A new connection runs its own upgrade check, so the retry ends with this link.
+	 * The daemon declined `upgrade` as busy (open touch routes, a project move; its log names which):
+	 * ask again with backoff for as long as `link` lives. A new connection runs its own upgrade check,
+	 * so the retry ends with this link.
 	 */
 	#deferUpgrade(link: Link): void {
 		if (this.#closed || this.#link !== link || link.conn.closed) return;
@@ -870,7 +871,7 @@ class DaemonConnection implements DaemonClient {
 		if (this.#upgradeRetryLink !== link) {
 			this.#upgradeRetryLink = link;
 			this.#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
-			logger.warn("The omp daemon deferred its upgrade while tool steps track file changes; retrying", {
+			logger.warn("The omp daemon deferred its upgrade while busy; retrying", {
 				build: link.welcome.daemon.build,
 				client: daemonBuildId(),
 			});

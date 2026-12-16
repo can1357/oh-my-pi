@@ -11,16 +11,19 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_RESUME_LEASE_GRACE_ENV,
 	type DaemonClient,
 	type DaemonHello,
 	GLOBAL_SCOPE,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
+import { tryAcquireSessionLease } from "../../src/session/lease-client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
@@ -64,8 +67,8 @@ async function openUnit(
 
 type WireResponse = { id?: string; ok?: boolean; result?: unknown; error?: string };
 
-/** A control connection that presents `build` in its hello. */
-async function wireClient(build: string) {
+/** A control connection that presents `build` (and `pid`, standing for another process) in its hello. */
+async function wireClient(build: string, pid = process.pid) {
 	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
 	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
 	const responses = new Map<string, WireResponse>();
@@ -91,7 +94,7 @@ async function wireClient(build: string) {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid: process.pid, build, exe: resolveCliEntryCmd() },
+		client: { pid, build, exe: resolveCliEntryCmd() },
 	};
 	conn.send(JSON.stringify(hello));
 	await welcome.promise;
@@ -200,6 +203,48 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 });
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	it("upgrades with a session open, and keeps its claim for this process alone", async () => {
+		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = "4000";
+		try {
+			harness.track((await daemonClient()).welcome.daemon.pid);
+			const id = Bun.randomUUIDv7();
+			const lease = tryAcquireSessionLease(id);
+			expect(lease).not.toBeNull();
+			let released = false;
+			try {
+				// An open claim used to answer every upgrade as busy.
+				(await upgradeToNewer()).close();
+				// Pid 1 stands for another process: a live one that is not this test.
+				const foreign = await wireClient("0.0.1+1", 1);
+				try {
+					const claim = {
+						op: "call",
+						module: SESSION_LEASES_KIND,
+						method: "claim",
+						params: { profile: getSessionsDir(), key: `session:${id}` },
+					};
+					expect(await foreign.request(claim)).toEqual({ result: false });
+					// Real time: the grace runs in the daemon's process. Past it, only this process's
+					// own claim through a new connection keeps the key.
+					await Bun.sleep(4_500);
+					expect(await foreign.request(claim)).toEqual({ result: false });
+					lease!.release();
+					released = true;
+					await waitFor(
+						async () => Bun.deepEquals(await foreign.request(claim), { result: true }),
+						"the released claim to reach the new image",
+					);
+				} finally {
+					foreign.close();
+				}
+			} finally {
+				if (!released) lease!.release();
+			}
+		} finally {
+			delete process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
+		}
+	}, 30_000);
+
 	// The re-exec used to wait for every connection to drain, refusing all requests as restarting meanwhile.
 	it("re-execs while a client has stopped reading its replies", async () => {
 		const client = await daemonClient();

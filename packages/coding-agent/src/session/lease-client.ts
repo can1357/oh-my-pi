@@ -76,6 +76,12 @@ class LeaseBridge {
 		}
 	}
 
+	/**
+	 * Shut the worker and its connection. The daemon keeps this process's claims for it a while
+	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
+	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
+	 * next bridge.
+	 */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
@@ -83,32 +89,45 @@ class LeaseBridge {
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
 		this.#worker.terminate();
+		for (const lease of heldKeys.values()) {
+			if (lease.client !== this) continue;
+			lease.client = undefined;
+			watchOffline(lease, this.endpoint);
+		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
 	}
 
-	/** The daemon connection is gone; the daemon dropped every claim made through it. */
+	/** The daemon connection is gone; its claims wait in the daemon for this process to take them back. */
 	get lost(): boolean {
 		return Atomics.load(this.#state, 1) !== 0;
 	}
 
-	assertConnected(): void {
-		if (this.lost) throw new Error("Session lease daemon connection was lost");
-	}
-
+	/**
+	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
+	 * {@link stalled}): the bridge closes, a probe throws, and anything else gets the offline answer.
+	 */
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		this.assertConnected();
+		if (this.lost) throw new Error("Session lease daemon connection was lost");
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
 		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
-				// The daemon could still have acquired a lease. Closing its connection reclaims it.
+				// A claim the daemon still grants on this connection stays this process's to take back.
 				this.close();
-				throw new Error(`Session lease ${request.method} timed out`);
+				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
+				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
+				if (request.method === "probe") throw new Error("Session lease probe timed out");
+				logger.warn("Session lease request timed out; continuing without the daemon", {
+					method: request.method,
+					retryInMs: delayMs,
+				});
+				return null;
 			}
 		}
+		stalls.delete(this.endpoint);
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
 		if (!reply) throw new Error("Session lease daemon connection was lost");
 		if ("error" in reply) throw new Error(reply.error);
@@ -117,6 +136,16 @@ class LeaseBridge {
 }
 
 const bridges = new Map<string, LeaseBridge>();
+const STALL_MIN_MS = 1_000;
+const STALL_MAX_MS = 60_000;
+/** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
+const stalls = new Map<string, { retryAt: number; delayMs: number }>();
+
+/** Whether `endpoint`'s daemon recently left a request unanswered; until it may be asked again, claims stay offline. */
+function stalled(endpoint: string): boolean {
+	return Date.now() < (stalls.get(endpoint)?.retryAt ?? 0);
+}
+
 function daemonTarget() {
 	const tcp = process.env[DAEMON_TCP_ENV];
 	const socket = daemonEndpoint();
@@ -124,6 +153,7 @@ function daemonTarget() {
 }
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
+	if (stalled(endpoint)) return undefined;
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
 	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
@@ -186,6 +216,8 @@ function enrollOffline(client: LeaseBridge): void {
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 		} catch (error) {
+			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
+			if (client.lost) return;
 			failEnrollment(lease, error);
 		}
 		offline.delete(lease);
@@ -224,6 +256,11 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 		}, 500).unref();
 }
 
+/** Hand `lease` to the offline queue when its bridge lost the connection, before the host sees the worker's event. */
+function recoverLost(lease: HeldLease): void {
+	if (lease.client?.lost) lease.client.close();
+}
+
 function assertProfile(profile: string): void {
 	const failed = failedProfiles.get(profile);
 	if (failed) throw failed.values().next().value!.error;
@@ -239,7 +276,7 @@ export function claimLease(
 	let held = heldKeys.get(key);
 	if (held) {
 		if (!share || !held.share || held.profile !== profile) return null;
-		held.client?.assertConnected();
+		recoverLost(held);
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
@@ -259,8 +296,8 @@ export function claimLease(
 	let released = false;
 	return {
 		assertHeld: () => {
+			recoverLost(claim);
 			assertProfile(profile);
-			claim.client?.assertConnected();
 		},
 		release: () => {
 			if (released) return;
@@ -274,7 +311,7 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			// A lost connection already released the claim daemon-side.
+			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
 	};
@@ -286,6 +323,7 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	const key = `session:${session.id}`;
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
+	recoverLost(held);
 	if (!held.client) {
 		enrolledBridge();
 		assertProfile(profile);
@@ -315,7 +353,9 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
-	if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	// A daemon that just left a request unanswered may hold any of them.
+	if (stalled(daemonTarget().endpoint)) failed = true;
+	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });

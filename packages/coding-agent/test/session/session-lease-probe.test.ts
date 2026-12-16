@@ -9,7 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
-import { daemonClient } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
@@ -230,22 +230,26 @@ describe("session lease bridge", () => {
 		next!.release();
 	}, 30_000);
 
-	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
-		await using _daemon = await IsolatedDaemon.running();
+	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
+		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);
 		expect(lease).not.toBeNull();
-		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-		await waitFor(() => {
-			try {
-				lease!.assertHeld();
-				return false;
-			} catch (error) {
-				return error instanceof Error && error.message.includes("connection was lost");
-			}
-		}, "lease connection loss");
-		// The daemon dropped the claim with the connection; a session close must not fail on it (#22618).
-		lease!.release();
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"the claim on the next daemon",
+			);
+			lease!.assertHeld();
+		} finally {
+			// A session close must not fail on a claim its daemon lost (#22618).
+			lease!.release();
+		}
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();

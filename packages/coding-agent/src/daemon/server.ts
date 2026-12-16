@@ -38,6 +38,7 @@ import {
 	type DaemonRequest,
 	type DaemonResults,
 	type DaemonWelcome,
+	graceMsFromEnv,
 } from "./protocol";
 import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
@@ -433,7 +434,16 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
-		if (this.#units.blocksUpgrade()) return { reexec: false, reason: "busy" };
+		const blocker = this.#units.upgradeBlocker();
+		if (blocker) {
+			logger.warn("Daemon upgrade deferred: a module cannot hand its state to the next image", {
+				...blocker,
+				build: daemonBuildId(),
+				client: hello.client.build,
+				clientPid: hello.client.pid,
+			});
+			return { reexec: false, reason: "busy" };
+		}
 		if (this.#touch && !this.#touch.stopIfIdle()) {
 			// Open routes belong to running tool steps; the client asks again once they may have closed.
 			logger.warn("Daemon upgrade deferred: touch routes are open", {
@@ -552,12 +562,6 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 		if (Date.now() >= deadline) return undefined;
 		await Bun.sleep(25);
 	}
-}
-
-/** Milliseconds from env var `name` when positive, else `fallback`. */
-function graceMsFromEnv(name: string, fallback: number): number {
-	const graceMs = Number(process.env[name]);
-	return graceMs > 0 ? graceMs : fallback;
 }
 
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */

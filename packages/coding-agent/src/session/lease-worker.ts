@@ -18,8 +18,9 @@ let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
 
-// A dead control channel invalidates *all* claims from this connection. The
-// host tests the shared flag before each managed append, even mid-event-loop.
+// A dead control channel ends *all* claims from this connection; the daemon keeps
+// them for this process a while. The host tests the shared flag before each managed
+// append, even mid-event-loop, and claims them again through a new bridge.
 function disconnect(error: unknown): void {
 	if (lost) return;
 	lost = true;
