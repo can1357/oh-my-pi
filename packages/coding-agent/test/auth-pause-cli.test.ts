@@ -224,4 +224,56 @@ describe("omp usage paused display and hard policy diagnostics", () => {
 		expect(rendered).toContain("hard-paused");
 		expect(rendered).not.toContain("· eligible ·");
 	});
+
+	it("projects Kiro combined plan and bonus credits via kiroRankingStrategy in policy diagnostics", () => {
+		const now = Date.now();
+		const kiroReport: UsageReport = {
+			provider: "kiro",
+			fetchedAt: now,
+			limits: [
+				{
+					id: "kiro:credits",
+					label: "Kiro Pro credits",
+					scope: { provider: "kiro", windowId: "monthly", shared: true },
+					window: { id: "monthly", label: "Monthly", durationMs: 30 * 86_400_000, resetsAt: now + 86_400_000 },
+					amount: { used: 100, limit: 100, remaining: 0, usedFraction: 1, unit: "credits" },
+					status: "warning",
+				},
+				{
+					id: "kiro:bonus:0",
+					label: "Bonus credits",
+					scope: { provider: "kiro", windowId: "bonus-0", shared: true },
+					window: { id: "bonus-0", label: "Bonus", resetLabel: "expires", resetsAt: now + 30 * 86_400_000 },
+					amount: { used: 0, limit: 100, remaining: 100, usedFraction: 0, unit: "credits" },
+					status: "ok",
+				},
+			],
+			metadata: { accountId: "kiro-acct-1" },
+		};
+		const accounts: UsageAccountIdentity[] = [{ provider: "kiro", type: "oauth", accountId: "kiro-acct-1" }];
+		const policyOptions: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: (_provider, identity) =>
+				identity.accountId === "kiro-acct-1"
+					? {
+							provider: "kiro",
+							account: { accountId: "kiro-acct-1" },
+							allowExtraUsage: false,
+						}
+					: undefined,
+		};
+
+		const annotated = annotateUsagePolicy([kiroReport], [], accounts, policyOptions);
+		expect(annotated.reports[0]?.policy).toMatchObject({
+			allowExtraUsage: false,
+			state: "eligible",
+			remainingPct: 50,
+		});
+
+		const rendered = stripVTControlCharacters(
+			formatUsageBreakdown([kiroReport], accounts, now, undefined, [], policyOptions),
+		);
+		expect(rendered).toContain("eligible · 50.0% left");
+		expect(rendered).not.toContain("hard-paused");
+	});
 });

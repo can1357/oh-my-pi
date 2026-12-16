@@ -616,6 +616,47 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 		});
 		expect(creditVerdict?.kind).toBe("no-extra-usage");
 		expect(creditVerdict?.untilMs).toBe(sevenDayReset);
+
+		// Non-renewing grant expirations (resetLabel: "expires", e.g. Kiro bonus/add-on grants)
+		// must be excluded so --until reset targets the replenishing monthly reset, not a 30d grant expiry.
+		const monthlyReset = nowMs + 86_400_000;
+		const grantExpiry = nowMs + 30 * 86_400_000;
+		const kiroWithSpentGrant = [
+			{
+				id: "kiro:credits",
+				label: "Kiro Pro credits",
+				scope: { provider: "kiro", shared: true, windowId: "monthly" },
+				window: { id: "monthly", label: "Monthly", durationMs: 30 * 86_400_000, resetsAt: monthlyReset },
+				amount: { used: 100, limit: 100, remaining: 0, usedFraction: 1, unit: "credits" as const },
+				status: "exhausted" as const,
+			},
+			{
+				id: "kiro:bonus:0",
+				label: "Bonus credits",
+				scope: { provider: "kiro", shared: true, windowId: "bonus-0" },
+				window: { id: "bonus-0", label: "Bonus", resetLabel: "expires", resetsAt: grantExpiry },
+				amount: { used: 50, limit: 50, remaining: 0, usedFraction: 1, unit: "credits" as const },
+				status: "exhausted" as const,
+			},
+		];
+		expect(nextUsageResetAtMs(kiroWithSpentGrant, nowMs)).toBe(monthlyReset);
+
+		// Even when unspent, an earlier grant expiration must not win over the replenishing monthly reset.
+		const earlierGrantExpiry = nowMs + 3_600_000;
+		const kiroUnspentWithExpiringGrant = [
+			{
+				...kiroWithSpentGrant[0]!,
+				amount: { used: 20, limit: 100, remaining: 80, usedFraction: 0.2, unit: "credits" as const },
+				status: "ok" as const,
+			},
+			{
+				...kiroWithSpentGrant[1]!,
+				window: { id: "bonus-0", label: "Bonus", resetLabel: "expires", resetsAt: earlierGrantExpiry },
+				amount: { used: 10, limit: 50, remaining: 40, usedFraction: 0.2, unit: "credits" as const },
+				status: "ok" as const,
+			},
+		];
+		expect(nextUsageResetAtMs(kiroUnspentWithExpiringGrant, nowMs)).toBe(monthlyReset);
 	});
 
 	it("excludes paused accounts from CredentialHealth.model() so usageAwareFallback sees reserve/depleted state", async () => {

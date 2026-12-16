@@ -56,11 +56,12 @@ function isUsageLimitSpent(limit: UsageLimit): boolean {
 	return false;
 }
 
-/** Latest future reset among currently exhausted or fully-spent allowance windows. */
+/** Latest future replenishment reset among currently exhausted or fully-spent allowance windows. */
 function spentUsageResetAtMs(limits: readonly UsageLimit[], nowMs: number): number | undefined {
 	const candidates: number[] = [];
 	for (const limit of limits) {
 		if (!isUsageLimitSpent(limit)) continue;
+		if (limit.window?.resetLabel === "expires") continue;
 		const resetsAt = limit.window?.resetsAt;
 		if (typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > nowMs) {
 			candidates.push(resetsAt);
@@ -70,7 +71,7 @@ function spentUsageResetAtMs(limits: readonly UsageLimit[], nowMs: number): numb
 	return Math.max(...candidates);
 }
 
-/** Earliest future reset time across a report's current limits, for `--until reset` and hard-stop messages. */
+/** Earliest future replenishment reset time across a report's current limits, for `--until reset` and hard-stop messages. */
 export function nextUsageResetAtMs(
 	limits: readonly UsageLimit[],
 	nowMs: number,
@@ -82,6 +83,7 @@ export function nextUsageResetAtMs(
 	}
 	const futureResets: number[] = [];
 	for (const limit of limits) {
+		if (limit.window?.resetLabel === "expires") continue;
 		const resetsAt = limit.window?.resetsAt;
 		if (typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > nowMs) {
 			futureResets.push(resetsAt);

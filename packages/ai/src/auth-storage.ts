@@ -71,6 +71,7 @@ export {
 	nextUsageResetAtMs,
 } from "./auth/pauses";
 export { matchesUsageAccount } from "./auth/usage-report";
+export { defaultRankingStrategy } from "./usage/registry";
 export {
 	CredentialRekeyError,
 	isSameOAuthAccount,

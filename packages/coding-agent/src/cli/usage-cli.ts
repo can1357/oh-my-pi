@@ -30,7 +30,11 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
-import { evaluateAccountPause, OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
+import {
+	defaultRankingStrategy,
+	evaluateAccountPause,
+	OAUTH_ORG_POLICY_BLOCK_SCOPE,
+} from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
@@ -803,10 +807,17 @@ function computePolicyDiagnostics(
 		limit =>
 			limit.scope.shared === true && limit.scope.sharedGroup === undefined && limit.scope.modelId === undefined,
 	);
-	const pool = accountWide.length > 0 ? accountWide : reported;
+	const fallbackPool = accountWide.length > 0 ? accountWide : reported;
 	const scopedExhausted = reported
-		.filter(limit => !pool.includes(limit) && resolveStatus(limit) === "exhausted")
+		.filter(limit => !fallbackPool.includes(limit) && resolveStatus(limit) === "exhausted")
 		.map(limit => limit.id);
+	const strategy = defaultRankingStrategy(provider);
+	const strategyLimits =
+		report && strategy
+			? (strategy.scopeLimitsForReserve?.(report, {}) ?? strategy.scopeLimits?.(report, {}))
+			: undefined;
+	const useStrategy = strategyLimits !== undefined && strategyLimits.length > 0;
+	const pool = useStrategy ? strategyLimits : fallbackPool;
 	// Exhaustion follows the same status-first rule as the limit rows and routing's
 	// `isUsageLimitReached`: a provider-reported "exhausted" wins over the fraction.
 	const exhausted = pool.some(limit => resolveStatus(limit) === "exhausted");
@@ -816,7 +827,8 @@ function computePolicyDiagnostics(
 	const hardPauseVerdict = report
 		? evaluateAccountPause({
 				policy,
-				usage: { ...report, limits: pool },
+				usage: useStrategy ? report : { ...report, limits: pool },
+				strategy: useStrategy ? strategy : undefined,
 				rankingContext: {},
 				nowMs: report.fetchedAt,
 			})
