@@ -111,6 +111,8 @@ describe("auth-broker refresh", () => {
 		await seed("extension-oauth", { "dave@example.com": "r-dave" });
 		// A built-in login whose provider never refreshes: reporting it refreshed would be a no-op claim.
 		await seed("devin", { "erin@example.com": "devin-token" });
+		// Copilot's refresher only re-stamps the stored GitHub token: a revoked one would still "refresh".
+		await seed("github-copilot", { "frank@example.com": "gho-token" });
 		const anthropic = stubRefresh("anthropic", rotate);
 		stubRefresh("openai-codex", () => {
 			throw new Error("a remote broker owns this refresh");

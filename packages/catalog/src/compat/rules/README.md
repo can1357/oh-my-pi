@@ -413,7 +413,7 @@ auth "anthropic" {
         after-exchange hook="anthropic-identity"
         paste-key prefix="sk-or-" validate-url="https://…"   // manual input starting with prefix is an API key
     }
-    refresh {                                   // or `refresh "none"` / `refresh hook="name"` (optionally `{ window-ms … }`)
+    refresh {                                   // or `refresh "none"` / `refresh hook="name"` (optionally `{ window-ms … }`); `local=#true` on a hook that exchanges nothing
         token url="…" body="json" { headers { User-Agent "…" } }   // defaults to the login token request
         require "projectId"
         scopes "user:profile" "user:inference"   // sent space-joined as `scope`; a 400 `invalid_scope` retries once without it

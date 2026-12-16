@@ -773,19 +773,21 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		await storage.credentials.reload();
 		// The rows the broker sweep would refresh: renewable (a long-lived login stores no refresh token),
 		// owned here rather than by a remote broker, of a provider that is not paused, and one this process
-		// can actually re-mint: a managed MCP row or a built-in login with a token refresher (extension
-		// providers are not loaded here; logins like Devin's never refresh and would report a no-op).
-		const targets = store
-			.listAuthCredentials(flags.provider)
-			.filter(
-				entry =>
-					entry.credential.type === "oauth" &&
-					entry.credential.refresh !== "" &&
-					entry.credential.refresh !== REMOTE_REFRESH_SENTINEL &&
-					providerPauseReason(entry.provider) === undefined &&
-					(isManagedMCPOAuthCredentialId(entry.provider) ||
-						getProviderDefinition(entry.provider)?.refreshToken !== undefined),
-			);
+		// can actually re-mint: a managed MCP row or a built-in login whose refresher asks the provider
+		// (extension providers are not loaded here; Devin never refreshes and Copilot only re-stamps its
+		// stored token, so either would report a success that proves nothing).
+		const targets = store.listAuthCredentials(flags.provider).filter(entry => {
+			if (
+				entry.credential.type !== "oauth" ||
+				entry.credential.refresh === "" ||
+				entry.credential.refresh === REMOTE_REFRESH_SENTINEL ||
+				providerPauseReason(entry.provider) !== undefined
+			)
+				return false;
+			if (isManagedMCPOAuthCredentialId(entry.provider)) return true;
+			const definition = getProviderDefinition(entry.provider);
+			return definition?.refreshToken !== undefined && !definition.refreshIsLocal;
+		});
 		if (targets.length === 0) {
 			const message = flags.provider
 				? `No refreshable OAuth credentials for ${flags.provider}.`
