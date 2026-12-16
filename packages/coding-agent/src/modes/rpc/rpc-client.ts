@@ -991,7 +991,8 @@ export class RpcClient {
 	/**
 	 * Start draft-only dictation; resolves once recording, with frames delivered to onDictation.
 	 * The deadline defaults to 10 minutes for cold model initialization. A timeout does not
-	 * cancel the server operation; call dictationStop() to stop a pending or active capture.
+	 * cancel the server operation; call dictationStop() (keeping the draft) or dictationCancel()
+	 * (dropping it) to end a pending or active capture.
 	 */
 	async dictationStart(captureId: string, timeoutMs = 600_000): Promise<void> {
 		const response = await this.#send({ type: "dictation_start", captureId }, timeoutMs);
@@ -1006,6 +1007,16 @@ export class RpcClient {
 	async dictationStop(timeoutMs = 600_000): Promise<{ text: string }> {
 		const response = await this.#send({ type: "dictation_stop" }, timeoutMs);
 		return this.#getData(response);
+	}
+
+	/**
+	 * End the dictation capture without transcribing it: the audio and the draft so far are dropped and
+	 * onDictation() receives an empty terminal frame. Cancels a pending dictationStart(), which then rejects;
+	 * resolves with no capture active. Like dictationStop() it runs in command order.
+	 */
+	async dictationCancel(): Promise<void> {
+		const response = await this.#send({ type: "dictation_cancel" });
+		this.#getData(response);
 	}
 
 	/**

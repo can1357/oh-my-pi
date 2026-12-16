@@ -7448,6 +7448,21 @@ impl Command for DictationStopCommand {
 	}
 }
 
+/// Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DictationCancelCommand {}
+
+impl Command for DictationCancelCommand {
+	const NAME: &'static str = "dictation_cancel";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
 /// Select a model by provider and id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetModelCommand {

@@ -220,6 +220,55 @@ describe("RpcDictationBridge", () => {
 		expect(bridge.active).toBe(false);
 	});
 
+	/** A bridge that gives each capture its own controller, in the order given. */
+	function captureHarness(...controllers: FakeController[]) {
+		const frames: RpcDictationFrame[] = [];
+		const bridge = new RpcDictationBridge(
+			{} as AgentSession,
+			frame => frames.push(frame),
+			() => {
+				const next = controllers.shift();
+				if (!next) throw new Error("No controller left for this capture");
+				return next;
+			},
+		);
+		return { bridge, frames };
+	}
+
+	test("cancel ends a capture without transcribing it, drops its text and frees the slot", async () => {
+		const dropped = new FakeController();
+		const next = new FakeController();
+		const { bridge, frames } = captureHarness(dropped, next);
+		await bridge.start("dropped");
+		dropped.target.commitVolatileText("said");
+		dropped.callbacks.showWarning("warning before cancel");
+		bridge.cancel();
+		// Closed without a flush, and the terminal frame holds none of what was said and no error.
+		expect(dropped).toMatchObject({ disposed: true, stopped: false });
+		expect(frames.at(-1)).toEqual(end("dropped", ""));
+		expect(bridge.active).toBe(false);
+		// Nothing is left to cancel or stop, and a late callback of the dropped capture is ignored.
+		bridge.cancel();
+		expect(await bridge.stop()).toEqual({ text: "" });
+		dropped.target.commitVolatileText("late");
+		expect(frames.filter(frame => frame.type === "dictation_end")).toHaveLength(1);
+		await bridge.start("next");
+		expect(bridge.active).toBe(true);
+		expect(next.state).toBe("recording");
+	});
+
+	test("cancel overtakes a pending start: the start fails and the slot is released", async () => {
+		const controller = new FakeController();
+		controller.pendingStart = true;
+		const { bridge, frames } = harness(controller);
+		const rejected = bridge.start("pending").catch((error: unknown) => error);
+		bridge.cancel();
+		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
+		expect(controller.disposed).toBe(true);
+		expect(bridge.active).toBe(false);
+		expect(frames).toEqual([state("pending", "starting"), end("pending", "")]);
+	});
+
 	test("rejects malformed or oversized capture IDs without opening a capture", async () => {
 		const { bridge, frames } = harness(new FakeController());
 		for (const id of ["", "   ", "x".repeat(129), undefined]) {
@@ -433,6 +482,7 @@ const ok = (data?: unknown) => ({ success: true, ...(data === undefined ? {} : {
 const failed = (error?: string) => ({ success: false, ...(error ? { error } : {}) });
 const start = (captureId: string) => ({ type: "dictation_start", captureId });
 const STOP = { type: "dictation_stop" };
+const CANCEL = { type: "dictation_cancel" };
 const BLOCKED = "Session is changing or shutting down";
 
 describe("dictation over RPC", () => {
@@ -556,6 +606,23 @@ describe("dictation over RPC", () => {
 		expect(await h.command("restart", start("next"))).toMatchObject(ok());
 	}, 60_000);
 
+	test("dictation_cancel drops the capture without a transcript, and the next start works", async () => {
+		await using h = await rpcHarness();
+		const cancelled = (id: string) => ({ id, type: "response", command: "dictation_cancel", success: true });
+		// Nothing active: a no-op that succeeds.
+		expect(await h.command("idle", CANCEL)).toEqual(cancelled("idle"));
+		expect(h.frames.some(frame => String(frame.type).startsWith("dictation_"))).toBe(false);
+		await h.command("start", start("dropped"));
+		// Success and no data: there is no text.
+		expect(await h.command("cancel", CANCEL)).toEqual(cancelled("cancel"));
+		expect(h.ends("dropped")).toEqual([end("dropped", "")]);
+		// The fake controller was closed while still recording: it was never asked to flush.
+		expect(await h.stoppedState()).toEqual({ state: "recording" });
+		expect(await h.command("stop", STOP)).toMatchObject(ok({ text: "" }));
+		expect(await h.command("restart", start("next"))).toMatchObject(ok());
+		expect(await h.command("stop-next", STOP)).toMatchObject(ok({ text: "hello world" }));
+	}, 60_000);
+
 	test("a failed microphone cleanup still vetoes a session change", async () => {
 		await using h = await rpcHarness({ fail: true, failDispose: true });
 		const before = await h.sessionId();
@@ -595,6 +662,11 @@ describe("dictation over RPC", () => {
 			expect(frames).toContainEqual(transcript("client", "hello"));
 			expect(frames).toContainEqual(level("client", 0.25));
 			expect(frames).toContainEqual(end("client", "hello world"));
+			await client.dictationStart("dropped");
+			await client.dictationCancel();
+			expect(frames).toContainEqual(end("dropped", ""));
+			// Nothing left to cancel: resolves all the same.
+			await client.dictationCancel();
 			unsubscribe();
 			const count = frames.length;
 			await client.dictationStart("unsubscribed");
@@ -618,6 +690,22 @@ describe("dictation over RPC", () => {
 		}
 		expect(replies.get("start")).toMatchObject({ success: false, error: expect.stringContaining("cancelled") });
 		expect(replies.get("stop")).toMatchObject(ok({ text: "" }));
+		expect(h.ends("slow")).toEqual([end("slow", "")]);
+		expect(await h.stoppedState()).toEqual({ state: "idle" });
+	}, 60_000);
+
+	test("cancel overtakes a pending start: the start fails and the capture is released", async () => {
+		await using h = await rpcHarness({ slow: true });
+		await h.send({ id: "start", ...start("slow") });
+		await h.until(frame => frame.type === "dictation_state");
+		await h.send({ id: "cancel", ...CANCEL });
+		const replies = new Map<unknown, Frame>();
+		while (replies.size < 2) {
+			const frame = await h.receive();
+			if (frame.type === "response") replies.set(frame.id, frame);
+		}
+		expect(replies.get("start")).toMatchObject({ success: false, error: expect.stringContaining("cancelled") });
+		expect(replies.get("cancel")).toMatchObject(ok());
 		expect(h.ends("slow")).toEqual([end("slow", "")]);
 		expect(await h.stoppedState()).toEqual({ state: "idle" });
 	}, 60_000);

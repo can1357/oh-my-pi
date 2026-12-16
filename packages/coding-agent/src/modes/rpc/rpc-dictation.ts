@@ -54,7 +54,7 @@ export class RpcDictationBridge {
 		return this.#capture !== undefined;
 	}
 
-	/** Resolves only when the microphone is recording; stopping a pending start cancels it. */
+	/** Resolves only when the microphone is recording; a stop or cancel that arrives first cancels the start. */
 	async start(id: string): Promise<void> {
 		if (typeof id !== "string" || id.length > 128 || !id.trim()) {
 			throw new Error("captureId must be a non-blank string of at most 128 characters");
@@ -174,6 +174,20 @@ export class RpcDictationBridge {
 			return { text };
 		})();
 		return capture.stopPromise;
+	}
+
+	/**
+	 * Ends the capture without transcribing it: the microphone closes, the audio and the text so far are dropped,
+	 * and the terminal frame is empty. Cancels a pending start, which then fails; with no capture it does nothing.
+	 */
+	cancel(): void {
+		const capture = this.#capture;
+		if (!capture) return;
+		capture.stopping = true;
+		capture.committed = "";
+		capture.volatile = "";
+		capture.error = undefined;
+		this.#finish(capture);
 	}
 
 	/** Cancel pending work and close the microphone immediately when the RPC process is going away. */

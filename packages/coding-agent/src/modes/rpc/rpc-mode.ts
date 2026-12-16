@@ -521,7 +521,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
- * connected or recording, so they are backgrounded and their stop commands can cancel them.
+ * connected or recording, so they are backgrounded and their stop commands (`live_stop`, and `dictation_stop`
+ * or `dictation_cancel`) can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
@@ -3023,6 +3024,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "dictation_stop": {
 				return success(id, "dictation_stop", await dictationBridge.stop());
+			}
+
+			case "dictation_cancel": {
+				dictationBridge.cancel();
+				return success(id, "dictation_cancel");
 			}
 
 			case "set_host_uri_schemes": {
