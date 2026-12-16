@@ -711,11 +711,7 @@ export function resultRows(
 	if (!custom)
 		lines.push(...outputSection(cx, outcome.output, cp, OUTPUT_COLLAPSED, OUTPUT_EXPANDED, outcome.missingYield));
 	lines.push(...deferred);
-	if (result.workerResult) {
-		// The worker's claim, labeled apart from the run's own completed/failed status.
-		const workerStatus = result.workerResult.report.status;
-		lines.push([...cp, seg(`Worker report: ${workerStatus}`, workerStatus === "completed" ? "success" : "warning")]);
-	}
+	if (result.workerResult) lines.push([...cp, workerReportSeg(result.workerResult.report.status)]);
 	const settledOk = !aborted && result.exitCode === 0;
 	if (result.patchPath && result.hasRootChanges !== false && settledOk) {
 		lines.push([...cp, seg(truncate(`Patch: ${replaceTabs(shortenPath(result.patchPath))}`, ARTIFACT_WIDTH), "dim")]);
@@ -745,6 +741,11 @@ export function toolCallDetail(
 	argsKey: string | undefined,
 ): string {
 	return intent ? shortenEmbeddedPaths(toolIntentLabel(intent)) : shortenToolArgumentPaths(args ?? "", argsKey);
+}
+
+/** The worker's own report status, labeled apart from the run's completed/failed status. */
+function workerReportSeg(status: string): Seg {
+	return seg(`Worker report: ${status}`, status === "completed" ? "success" : "warning");
 }
 
 /** The agent's recent output, oldest first; notice-like assistant lines are kept. */
@@ -843,6 +844,8 @@ export function progressRows(
 		const summary = `auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${previewLine(sanitizeText(failure.errorMessage), 80)}`;
 		lines.push([...cp, hook, seg(" "), seg(summary, "error")]);
 	}
+	if (progress.workerResultStatus && !live)
+		lines.push([...cp, hook, seg(" "), workerReportSeg(progress.workerResultStatus)]);
 	const extracted = progress.extractedToolData;
 	if (extracted) {
 		if (status === "completed") {

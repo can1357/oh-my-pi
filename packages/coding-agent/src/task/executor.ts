@@ -152,7 +152,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { validateWorkerResult, workerResultContractOfSchema } from "../worker-result";
+import { validateWorkerResult, type WorkerResultRequest, workerResultContractOfSpawn } from "../worker-result";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -579,6 +579,8 @@ export interface ExecutorOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Origin of the selected schema, preserved in {@link SingleResult.structuredOutput}. */
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultRequest;
 	/**
 	 * Caller supplied a schema that supersedes the agent's native output prompt.
 	 * Eval `agent(..., schema=...)` sets this so built-in agents ignore stale yield labels.
@@ -830,6 +832,8 @@ export interface FinalizeSubprocessOutputArgs {
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultRequest;
 	/**
 	 * Nothing drove the turn to a result: it is an undriven turn of a kept-alive subagent (an IRC wake or a
 	 * focused-session prompt; see {@link attachIrcWakeTurnMonitor}), and no yield reminders ran. When it does not
@@ -892,7 +896,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	let { rawOutput, exitCode, stderr } = args;
 	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
 	// A worker report is only ever a strictly validated yield: never a permissive override, never parsed prose.
-	const workerReport = workerResultContractOfSchema(outputSchema) !== undefined;
+	const workerReport = args.workerResult !== undefined;
 	const mode = workerReport ? "strict" : (args.outputSchemaMode ?? "permissive");
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
@@ -935,9 +939,14 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			} else {
 				const { validator, error: schemaError, normalized } = buildOutputValidator(outputSchema);
-				const submittedData = recoverSubmittedData(assembled.data ?? null, validator);
+				// A worker report is judged exactly as submitted: no JSON-string decoding, no null stripping.
+				const submittedData = workerReport
+					? (assembled.data ?? null)
+					: recoverSubmittedData(assembled.data ?? null, validator);
 				const completeData =
-					mode === "strict" ? (validator?.normalize(submittedData) ?? submittedData) : submittedData;
+					mode === "strict" && !workerReport
+						? (validator?.normalize(submittedData) ?? submittedData)
+						: submittedData;
 				const validation = validator?.validate(completeData);
 				const failure =
 					validation && !validation.success
@@ -1624,6 +1633,8 @@ interface SubagentRunMonitor {
 	/** Epoch ms when the run's terminal `yield` was recorded; undefined while none is latched. */
 	yieldAcceptedAt(): number | undefined;
 	runtimeLimitExceeded(): boolean;
+	/** Epoch ms at which `maxRuntimeMs` expires; undefined without a cap. Still valid after {@link finish} cleared the timer. */
+	runtimeDeadline(): number | undefined;
 	/** True once the soft-budget stop fired: the free-running turn was aborted and the run is being driven to a forced final yield. */
 	budgetStopRequested(): boolean;
 	/** Resolves when the budget-stop session abort has settled (immediately when no stop fired). */
@@ -2911,6 +2922,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldCalled: () => yieldCalled,
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
+		runtimeDeadline: () => (maxRuntimeMs > 0 ? startTime + maxRuntimeMs : undefined),
 		terminalError: () => terminalError,
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -3565,6 +3577,8 @@ interface FinalizeRunArgs {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultRequest;
 	signal?: AbortSignal;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -3619,6 +3633,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			outputSchema: args.outputSchema,
 			outputSchemaMode: args.outputSchemaMode,
 			outputSchemaSource: args.outputSchemaSource,
+			workerResult: args.workerResult,
 			undriven: args.undriven,
 		});
 	} finally {
@@ -3629,10 +3644,22 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	stderr = finalized.stderr;
 	// An opted-in worker report counts only from a run that itself succeeded through a valid yield;
 	// a transport failure, abort, or timeout never becomes a report. Rejection fails the run.
-	const workerResultContract = workerResultContractOfSchema(args.outputSchema);
+	// A damaged saved contract (a revived transcript whose request or schema was altered) fails the run
+	// instead of settling it as an ordinary run that skipped the report check.
+	const workerResultContract = workerResultContractOfSpawn(args.workerResult, args.outputSchema);
 	let workerResult: SingleResult["workerResult"];
 	const reportOutput = finalized.structuredOutput;
-	if (
+	const rejectReport = (message: string) => {
+		finalized = {
+			...finalized,
+			structuredOutput: reportOutput && { ...reportOutput, status: "invalid", error: message },
+		};
+		exitCode = 1;
+		stderr = message;
+	};
+	if (typeof workerResultContract === "string") {
+		rejectReport(`Worker result rejected: ${workerResultContract}`);
+	} else if (
 		workerResultContract !== undefined &&
 		reportOutput?.status === "valid" &&
 		exitCode === 0 &&
@@ -3642,14 +3669,20 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded()
 	) {
+		// The run's wall-clock cap still bounds the check (a proof check may provision its toolchain first):
+		// the monitor already cleared its timer, so the remaining time becomes the check's deadline.
+		const deadline = monitor.runtimeDeadline();
+		const timeout = deadline === undefined ? undefined : AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+		const checkSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
 		try {
-			const report = await validateWorkerResult(reportOutput.data, workerResultContract, signal);
+			const report = await validateWorkerResult(reportOutput.data, workerResultContract, checkSignal);
 			workerResult = { mode: workerResultContract.mode, report };
 		} catch (error) {
-			const message = `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`;
-			finalized = { ...finalized, structuredOutput: { ...reportOutput, status: "invalid", error: message } };
-			exitCode = 1;
-			stderr = message;
+			rejectReport(
+				timeout?.aborted
+					? `Worker result rejected: its check outlived the subagent runtime limit (task.maxRuntimeMs)`
+					: `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	}
 	// Salvage for cancelled/aborted children that produced no completed output:
@@ -3873,6 +3906,8 @@ export interface IrcWakeTurnMonitorOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultRequest;
 	artifactsDir?: string;
 	/** See {@link ExecutorOptions.onWakeJob}. */
 	onWakeJob?: (update: WakeJobUpdate) => void;
@@ -4419,6 +4454,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					outputSchema: options.outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
+					workerResult: options.workerResult,
 					artifactsDir: options.artifactsDir,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
@@ -4691,6 +4727,8 @@ export interface FollowUpTurnOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultRequest;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	eventBus?: EventBus;
@@ -4943,6 +4981,7 @@ async function driveFollowUpTurn(
 			outputSchema: options.outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
+			workerResult: options.workerResult,
 			signal,
 			artifactsDir: options.artifactsDir,
 			eventBus: options.eventBus,
@@ -4979,6 +5018,8 @@ interface SubagentPromptInputs {
 	structured: boolean;
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
+	/** Opted-in worker report; selects the blocked-report wording of the Completion protocol. */
+	workerResult: boolean;
 	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
 	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
@@ -5073,6 +5114,7 @@ function buildSubagentSessionOptions(
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				workerResult: inputs.workerResult,
 				pendingJobs: inputs.pendingJobs,
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
@@ -5703,6 +5745,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,
+		workerResult: options.workerResult,
 		artifactsDir: options.artifactsDir,
 	};
 
@@ -6163,6 +6206,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
+					workerResult: options.workerResult !== undefined,
 					pendingJobs: pendingJobs?.mode,
 					ircEnabled,
 					ircRoot: {},
@@ -6372,6 +6416,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				cacheRetention: options.cacheRetentionOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
+				workerResult: options.workerResult,
 				// Marks a workpool worker for its whole life, so a revival keeps its `yield` shape.
 				workPoolYieldItems: options.workPoolYieldItems && [...options.workPoolYieldItems],
 				restrictToolNames: restrictToolNames || undefined,
@@ -6666,6 +6711,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
+			workerResult: options.workerResult,
 			signal,
 			artifactsDir: options.artifactsDir,
 			eventBus: options.eventBus,

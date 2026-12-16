@@ -279,6 +279,8 @@ export interface AgentProgress extends WireAgentProgress {
 		attempt: number;
 		errorMessage: string;
 	};
+	/** Status of the validated worker report on a settled run (see {@link SingleResult.workerResult}); never the run status. */
+	workerResultStatus?: WorkerResult["status"];
 	/**
 	 * Snapshot of the most recent `task` tool call's in-flight `TaskToolDetails`,
 	 * captured from `tool_execution_update`. Lets the parent UI surface live

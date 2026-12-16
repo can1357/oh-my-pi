@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as leanProof from "../src/lean-proof";
+import { buildOutputValidator } from "../src/tools/output-schema-validator";
 import {
 	resolveWorkerResultRequest,
 	validateWorkerResult,
 	type WorkerResultContract,
-	workerResultContractOfSchema,
+	workerResultContractOfSpawn,
 	workerResultInstructions,
 	workerResultSchema,
 } from "../src/worker-result";
@@ -25,17 +26,30 @@ afterEach(() => {
 });
 
 describe("explicit worker results", () => {
-	test("only the intact declared contract survives a session round trip", () => {
-		const status = JSON.parse(JSON.stringify(workerResultSchema(STATUS)));
-		expect(workerResultContractOfSchema(status)).toEqual(STATUS);
-		expect(workerResultContractOfSchema({ title: status.title })).toBeUndefined();
-		expect(workerResultContractOfSchema({ ...status, additionalProperties: true })).toBeUndefined();
-		expect(workerResultContractOfSchema({ type: "object", "x-omp-worker-result": "status" })).toBeUndefined();
-
-		const lean = JSON.parse(JSON.stringify(workerResultSchema(LEAN)));
-		expect(workerResultContractOfSchema(lean)).toEqual(LEAN);
-		// Editing the persisted statement does not yield a contract for the edited statement.
-		expect(workerResultContractOfSchema({ ...lean, "x-omp-lean4-statement": "True" })).toBeUndefined();
+	test.each([
+		["status", STATUS],
+		["lean4", LEAN],
+	] as const)("the %s schema the child sees enforces the same contract as the report parser", async (_l, contract) => {
+		vi.spyOn(leanProof, "checkLeanProof").mockResolvedValue(undefined);
+		const { validator } = buildOutputValidator(workerResultSchema(contract));
+		const done = { ...report, status: "completed" as const };
+		for (const payload of [
+			report,
+			{ ...report, summary: " " },
+			{ ...report, approved: true },
+			{ status: "blocked" },
+			done,
+			{ ...done, leanProof: { proof: "by intro n; rfl" } },
+			{ ...done, leanProof: { proof: " " } },
+			{ ...report, leanProof: { proof: "trivial" } },
+			{ ...done, leanProof: { statement: "True", proof: "trivial" } },
+		]) {
+			const accepted = await validateWorkerResult(payload, contract).then(
+				() => true,
+				() => false,
+			);
+			expect(validator?.validate(payload).success).toBe(accepted);
+		}
 	});
 
 	test.each(["completed", "blocked", "retryable", "needs_parent"])(
@@ -61,6 +75,25 @@ describe("explicit worker results", () => {
 	});
 });
 
+describe("saved worker report contracts", () => {
+	test("a revived spawn settles under its intact opt-in, and an ordinary spawn under none", () => {
+		const lean = JSON.parse(JSON.stringify(workerResultSchema(LEAN)));
+		expect(workerResultContractOfSpawn({ lean4: STATEMENT }, lean)).toEqual(LEAN);
+		expect(workerResultContractOfSpawn("status", workerResultSchema(STATUS))).toEqual(STATUS);
+		expect(workerResultContractOfSpawn(undefined, { type: "object" })).toBeUndefined();
+		expect(workerResultContractOfSpawn(undefined, undefined)).toBeUndefined();
+	});
+
+	test.each([
+		["an edited saved statement", { lean4: "True" }, workerResultSchema(LEAN), /does not match/],
+		["an edited saved schema", { lean4: STATEMENT }, { ...workerResultSchema(LEAN), title: "x" }, /does not match/],
+		["a statement the screen refuses", { lean4: "True # x" }, workerResultSchema(LEAN), /invalid saved request/],
+		["a report schema without its opt-in", undefined, workerResultSchema(LEAN), /without its opt-in/],
+	] as const)("reports %s as damaged rather than as no contract", (_label, request, schema, message) => {
+		expect(workerResultContractOfSpawn(request as never, schema)).toMatch(message);
+	});
+});
+
 describe("lean4 worker results", () => {
 	test("accepts only a parent statement that passes the Lean screen", () => {
 		expect(resolveWorkerResultRequest({ lean4: STATEMENT })).toEqual(LEAN);
@@ -69,8 +102,9 @@ describe("lean4 worker results", () => {
 		expect(resolveWorkerResultRequest("lean4")).toMatch(/use "status"/);
 	});
 
-	test("tells the worker the exact statement it must prove", () => {
+	test("tells the worker the exact statement it must prove, and a status worker nothing about proofs", () => {
 		expect(workerResultInstructions(LEAN)).toContain(`\n\n${STATEMENT}\n\n`);
+		expect(workerResultInstructions(STATUS)).not.toContain("leanProof");
 	});
 
 	test("checks the worker's proof against the parent's statement, never one the worker supplies", async () => {

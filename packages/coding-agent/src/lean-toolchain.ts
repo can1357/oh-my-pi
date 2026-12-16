@@ -10,6 +10,7 @@ import { getLeanToolchainDir, withFileLock } from "@oh-my-pi/pi-utils";
 import { type ByteSource, fileByteSource, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { withDownload } from "./downloads/activity";
 import { downloadFile } from "./downloads/file";
+import { sha256File } from "./utils/file-hash";
 
 export const LEAN_VERSION = "4.37.0";
 
@@ -60,13 +61,7 @@ const KEEP =
 	/^(?:bin\/lean|lib\/lean\/lib(?!Lake)[^/]+\.(?:so|dylib)|lib\/lean\/Init(?:\/.+)?\.olean(?:\.private|\.server)?)$/;
 
 async function verifyChecksum(file: string, expected: string, signal: AbortSignal | undefined): Promise<void> {
-	const hasher = new Bun.CryptoHasher("sha256");
-	for await (const chunk of Bun.file(file).stream()) {
-		signal?.throwIfAborted();
-		hasher.update(chunk);
-	}
-	signal?.throwIfAborted();
-	const actual = hasher.digest("hex");
+	const actual = await sha256File(file, signal);
 	if (actual !== expected.toLowerCase()) {
 		throw new Error(`Lean toolchain download checksum mismatch: expected ${expected}, got ${actual}.`);
 	}

@@ -44,6 +44,7 @@ import { owningSessionId } from "../tools/session-id";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { isWorkerResultSchema, type WorkerResultRequest } from "../worker-result";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
@@ -151,6 +152,8 @@ export interface StructuredSubagentRequest {
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
 	schemaMode?: StructuredSubagentSchemaMode;
+	/** Opted-in worker report for this spawn only; it owns the result contract and is never inherited. */
+	workerResult?: WorkerResultRequest;
 	/**
 	 * `false` = ignore caller, agent, and session output schemas (`task.structured`
 	 * off); an agent declaring `structured: true` keeps them. Default `true`.
@@ -307,7 +310,9 @@ function resolveSchema(
 	agent: AgentDefinition,
 	schemasAllowed: boolean,
 ): StructuredSubagentSchemaResolution {
-	const mode = request.schemaMode ?? request.session.outputSchemaMode ?? "permissive";
+	const inheritsSessionSchema = !isWorkerResultSchema(request.session.outputSchema);
+	const mode =
+		request.schemaMode ?? (inheritsSessionSchema ? request.session.outputSchemaMode : undefined) ?? "permissive";
 	if (!schemasAllowed) {
 		return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
 	}
@@ -317,7 +322,8 @@ function resolveSchema(
 	if (agent.output !== undefined) {
 		return { schema: agent.output, source: "agent", mode, outputSchemaOverridesAgent: false };
 	}
-	if (request.session.outputSchema !== undefined) {
+	// A worker report is the spawning call's per-item contract, never inherited by its own children.
+	if (request.session.outputSchema !== undefined && inheritsSessionSchema) {
 		return { schema: request.session.outputSchema, source: "session", mode, outputSchemaOverridesAgent: false };
 	}
 	return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
@@ -801,6 +807,7 @@ function buildExecutorOptions(
 					outputSchema: policy.schema.schema,
 					outputSchemaOverridesAgent: policy.schema.outputSchemaOverridesAgent,
 					outputSchemaMode: policy.schema.mode,
+					...(request.workerResult !== undefined ? { workerResult: request.workerResult } : {}),
 				}),
 		sessionFile: lease.sessionFile,
 		sessionStorage: lease.sessionFile ? session.sessionManager?.getStorage?.() : undefined,

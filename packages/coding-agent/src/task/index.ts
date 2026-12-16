@@ -350,6 +350,16 @@ function validateTaskInput(item: TaskItem | undefined, label: string, stepsEnabl
 /** Key `workerResultSchema` marks its built-in schema with; reserved, so a caller schema never opts in by accident. */
 const WORKER_RESULT_SCHEMA_MARKER = "x-omp-worker-result";
 
+/** A JSON-string `outputSchema` as its value; a string that is not JSON stays as is. */
+function parseSchemaString(schema: unknown): unknown {
+	if (typeof schema !== "string") return schema;
+	try {
+		return JSON.parse(schema);
+	} catch {
+		return schema;
+	}
+}
+
 /**
  * Check a spawn's opt-in worker report: a known mode that owns the result contract alone. Without the
  * opt-in, a caller `outputSchema` may not carry the reserved marker: only `workerResult` selects the report.
@@ -357,11 +367,8 @@ const WORKER_RESULT_SCHEMA_MARKER = "x-omp-worker-result";
 function validateWorkerResultRequest(item: TaskItem | TaskParams, label: string): string | undefined {
 	const mode = item.workerResult;
 	if (mode === undefined) {
-		const schema = item.outputSchema;
-		const marked =
-			typeof schema === "string"
-				? schema.includes(WORKER_RESULT_SCHEMA_MARKER)
-				: schema !== null && typeof schema === "object" && Object.hasOwn(schema, WORKER_RESULT_SCHEMA_MARKER);
+		const schema = parseSchemaString(item.outputSchema);
+		const marked = isRecord(schema) && Object.hasOwn(schema, WORKER_RESULT_SCHEMA_MARKER);
 		return marked
 			? `${label} \`outputSchema\` uses the reserved \`${WORKER_RESULT_SCHEMA_MARKER}\` key. Request a worker report with \`workerResult\` instead.`
 			: undefined;
@@ -1026,9 +1033,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * schema or `yield` tool and returns its final message, unless its agent
 	 * declares `structured: true` (resolved in the shared subagent policy).
 	 */
-	#resultParams(params: TaskParams): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured"> {
+	#resultParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured" | "workerResult"> {
 		const contract = workerResultContractOf(params);
-		if (contract) return { outputSchema: workerResultSchema(contract), schemaMode: "strict" };
+		if (contract) {
+			return {
+				outputSchema: workerResultSchema(contract),
+				schemaMode: "strict",
+				workerResult: params.workerResult,
+			};
+		}
 		if (!this.#isStructured()) return { structured: false };
 		return {
 			...(Object.hasOwn(params, "outputSchema") ? { outputSchema: params.outputSchema } : {}),
@@ -1822,6 +1837,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.cost = singleResult?.usage?.cost.total ?? 0;
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
+					progress.workerResultStatus = singleResult?.workerResult?.report.status;
 					progress.retryState = undefined;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;

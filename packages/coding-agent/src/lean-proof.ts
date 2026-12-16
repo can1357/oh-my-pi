@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $which, isRecord, ptree } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, ptree, readBoundedBody, truncate } from "@oh-my-pi/pi-utils";
 import { ensureLeanToolchain } from "./lean-toolchain";
 
 export interface LeanProofArtifact {
@@ -262,8 +262,7 @@ function dockerEnv(): Record<string, string> {
 }
 
 function clip(text: string): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > MAX_DIAGNOSTIC_CHARS ? `${flat.slice(0, MAX_DIAGNOSTIC_CHARS)}...` : flat;
+	return truncate(text.replace(/\s+/g, " ").trim(), MAX_DIAGNOSTIC_CHARS);
 }
 
 interface LeanSource {
@@ -341,16 +340,13 @@ function verifyReport(stdout: string, source: LeanSource): void {
 }
 
 // Bound host memory too: a small invalid term can produce very large diagnostics.
+const MAX_REPORT_BYTES = 1_048_576;
+
 async function readReport(stream: ReadableStream<Uint8Array>): Promise<string> {
-	let bytes = 0;
-	const decoder = new TextDecoder();
-	let text = "";
-	for await (const chunk of stream) {
-		bytes += chunk.byteLength;
-		if (bytes > 1_048_576) throw new RangeError("Lean output exceeded 1 MiB");
-		text += decoder.decode(chunk, { stream: true });
-	}
-	return text + decoder.decode();
+	// The child owns cancellation: killing it on abort or timeout ends this stream.
+	const body = await readBoundedBody(new Response(stream), MAX_REPORT_BYTES);
+	if (body?.truncated) throw new RangeError("Lean output exceeded 1 MiB");
+	return body ? new TextDecoder().decode(body.bytes) : "";
 }
 
 async function removeContainer(docker: string, name: string, env: Record<string, string>): Promise<void> {

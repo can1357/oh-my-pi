@@ -25,6 +25,16 @@ export const INLINE_OUTPUT_CHARS = ASYNC_INLINE_RESULT_MAX_CHARS - 500;
 /** Head shown for an output over {@link INLINE_OUTPUT_CHARS}, with a pointer to `agent://<id>`. */
 const PREVIEW_CHARS = 5000;
 
+const WORKER_RESULT_TAG_START_RE = /<(?=\s*\/?\s*worker-result(?![\w-]))/gi;
+
+/**
+ * Child-authored text in the summary: harness tags plus the `<worker-result>` envelope, which only the
+ * harness emits for a validated report, so ordinary output cannot forge or close one.
+ */
+function escapeChildText(text: string): string {
+	return escapeHarnessTags(text).replace(WORKER_RESULT_TAG_START_RE, "&lt;");
+}
+
 /**
  * Preview text for a child result. Falls back to "(no output)" — annotated
  * with the request count when the child actually did work, so the parent can
@@ -79,10 +89,10 @@ export function formatTaskResultSummary(
 			model: result.resolvedModel,
 			fallback: result.resolvedModelIsFallback === true,
 			duration: formatDuration(options.totalDurationMs),
-			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
-			error: error === undefined ? undefined : escapeHarnessTags(error),
+			abortReason: result.aborted ? escapeChildText(result.abortReason ?? "") || undefined : undefined,
+			error: error === undefined ? undefined : escapeChildText(error),
 			resumable,
-			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
+			preview: escapeChildText(truncated ? previewHead(output) : output),
 			truncated,
 			meta: result.outputMeta
 				? {
@@ -90,13 +100,13 @@ export function formatTaskResultSummary(
 						charSize: formatBytes(result.outputMeta.charCount),
 					}
 				: undefined,
-			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			mergeSummary: options.mergeSummary === undefined ? "" : escapeChildText(options.mergeSummary),
 			workerResult: result.workerResult
 				? { mode: result.workerResult.mode, status: result.workerResult.report.status }
 				: undefined,
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
-				label: escapeHarnessTags(job.label),
+				label: escapeChildText(job.label),
 				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
 			})),
 		});
