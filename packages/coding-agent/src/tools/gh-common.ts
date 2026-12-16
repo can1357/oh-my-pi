@@ -7,7 +7,7 @@ import { github } from "../utils/github";
 import type { ToolSession } from ".";
 import type { GhToolDetails } from "./details/github";
 import type { GhLabel, GhUser } from "./gh-types";
-import { writeOutputArtifact } from "./streaming-output";
+import { saveOutputArtifact } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -242,7 +242,7 @@ export function tryResolveCurrentRepoFresh(cwd: string, signal: AbortSignal | un
 }
 
 export async function saveArtifactText(session: ToolSession, text: string): Promise<string | undefined> {
-	return (await writeOutputArtifact(session, text))?.id;
+	return saveOutputArtifact(session, text);
 }
 
 export function appendArtifactReference(text: string, artifactId: string | undefined, label: string): string {

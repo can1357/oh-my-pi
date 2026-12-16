@@ -22,7 +22,13 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
-import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes, writeOutputArtifact } from "./streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	saveOutputArtifact,
+	truncateHead,
+	truncateHeadBytes,
+	writeOutputArtifact,
+} from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
@@ -528,7 +534,9 @@ export async function fetchReadUrl(
 		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
 			? result.content
 			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
-	const artifact = options?.ensureArtifact ? await writeOutputArtifact(session, output) : undefined;
+	const artifact = options?.ensureArtifact
+		? await writeOutputArtifact(session, output).catch(() => undefined)
+		: undefined;
 
 	return {
 		artifactId: artifact?.id,
@@ -682,7 +690,7 @@ export async function readUrlEntryResult(
 		};
 	}
 	const needsArtifact = truncation.truncated;
-	const artifactId = needsArtifact ? (await writeOutputArtifact(session, entry.output))?.id : undefined;
+	const artifactId = needsArtifact ? await saveOutputArtifact(session, entry.output) : undefined;
 	const details: ReadUrlToolDetails = {
 		...entry.details,
 		truncated: Boolean(entry.details.truncated || needsArtifact),

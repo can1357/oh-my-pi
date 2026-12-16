@@ -8,6 +8,7 @@ import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { saveOutputArtifact, writeOutputArtifact } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { saveArtifactText } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
+import { readUrlEntryResult, type ReadUrlEntry } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import type { ForgeCliResult } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { type BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
@@ -160,6 +161,44 @@ it("a failed spill receipt releases the project move writer", async () => {
 	}
 	const saved = await artifacts.save("usable again");
 	expect(await Bun.file((await artifacts.getPath(saved))!).text()).toBe("usable again");
+});
+
+it("id-only wrappers keep their inline result when spill publication fails", async () => {
+	const session = await createSession();
+	const artifacts = new ArtifactManager(path.join(session.cwd, "local"), session.cwd);
+	const failed = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => ({
+			...(await artifacts.allocatePath()),
+			finishSpill: async () => {
+				throw new Error("receipt lost");
+			},
+		}),
+	};
+	expect(await saveArtifactText(failed, "complete")).toBeUndefined();
+	const output = Array.from({ length: 400 }, (_, i) => "line " + i + " " + "x".repeat(20)).join("\n");
+	const entry: ReadUrlEntry = {
+		details: {
+			kind: "url",
+			url: "https://example.com/page",
+			finalUrl: "https://example.com/page",
+			contentType: "text/plain",
+			method: "native",
+			truncated: false,
+			notes: [],
+		},
+		output,
+		content: output,
+	};
+	const result = await readUrlEntryResult(failed, entry);
+	expect(result.details?.truncated).toBe(true);
+	const first = result.content[0];
+	expect(first?.type).toBe("text");
+	if (first?.type === "text") {
+		expect(first.text).toContain("line 0");
+		expect(first.text).not.toContain("line 399");
+	}
 });
 
 it("returns the allocator path for a partial allocation without finishSpill and releases the writer", async () => {
