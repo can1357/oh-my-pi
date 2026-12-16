@@ -47,7 +47,8 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
-import { continuesConversation } from "../utils/conversation-position";
+import { richTextToLlmText } from "../../atoms";
+import { continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
@@ -236,6 +237,8 @@ export class CommandController {
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
+	/** The watcher applying held queue-list steps, while one runs. */
+	#queuedStepsWatcher: Promise<void> | undefined;
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -2296,6 +2299,84 @@ export class CommandController {
 		return this.#yieldCompactionWatcher;
 	}
 
+	/**
+	 * Apply the steps of a `=>` list held in `compactionQueuedMessages` (from its first slash command on)
+	 * once the run yields: each pass flushes the leading commands plus the first prompt, then waits for
+	 * the turn that prompt starts to yield before the next pass. Later calls join the running watcher.
+	 */
+	runQueuedStepsAtYield(): Promise<void> {
+		this.#queuedStepsWatcher ??= this.#watchQueuedSteps().finally(() => {
+			this.#queuedStepsWatcher = undefined;
+		});
+		return this.#queuedStepsWatcher;
+	}
+
+	async #watchQueuedSteps(): Promise<void> {
+		const session = this.ctx.session;
+		while (this.ctx.queuedStepsOrigin) {
+			await session.waitForIdle();
+			await this.ctx.waitForSubmissionDispatches();
+			await session.waitForAdmittedSubmissions();
+			if (session.isSessionTransitioning) await session.waitForSessionTransition();
+			await session.waitForRunEnd();
+			const origin = this.ctx.queuedStepsOrigin;
+			if (this.ctx.session !== session || !origin) return;
+			// A queued `/compact` owns the queue until it ran; its watcher flushes what follows it.
+			if (this.ctx.yieldCompaction || session.isCompacting || !this.#yielded(session)) {
+				await Bun.sleep(10);
+				continue;
+			}
+			const held = this.ctx.compactionQueuedMessages;
+			if (held.length === 0) {
+				this.ctx.queuedStepsOrigin = undefined;
+				return;
+			}
+			if (!continuesConversation(this.ctx.sessionManager, origin)) {
+				this.ctx.restoreCompactionQueueToEditor();
+				return;
+			}
+			const firstPrompt = held.findIndex(
+				message =>
+					!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text),
+			);
+			const step = firstPrompt === -1 ? held : held.slice(0, firstPrompt + 1);
+			const later = held.slice(step.length);
+			this.ctx.compactionQueuedMessages = step;
+			// The flush holds off while steps wait for a yield; this is that yield.
+			this.ctx.queuedStepsOrigin = undefined;
+			await this.ctx.flushCompactionQueue({ willRetry: false });
+			// A failed flush puts its step back; input queued while it ran goes behind the held steps.
+			const current = this.ctx.compactionQueuedMessages;
+			const failed = current.filter(message => step.includes(message));
+			this.ctx.compactionQueuedMessages = [
+				...failed,
+				...later,
+				...current.filter(message => !step.includes(message)),
+			];
+			if (failed.length > 0) {
+				this.ctx.restoreCompactionQueueToEditor("Queued steps returned to the editor");
+				return;
+			}
+			if (this.ctx.compactionQueuedMessages.length === 0) return;
+			// The commands may have moved the conversation on (`/new`, `/resume`): the rest follows it.
+			this.ctx.queuedStepsOrigin = conversationPosition(this.ctx.sessionManager);
+			this.ctx.updatePendingMessagesDisplay();
+		}
+	}
+
+	/** No open run, retry, queued input, pending submission, or transition can continue the run. */
+	#yielded(session: AgentSession): boolean {
+		return (
+			!session.isStreaming &&
+			!session.isRetrying &&
+			!session.isSessionTransitioning &&
+			!session.hasAdmittedSubmission &&
+			!session.isRunActive &&
+			session.queuedMessageCount === 0 &&
+			!this.ctx.hasPendingSubmission()
+		);
+	}
+
 	async #watchYieldCompaction(): Promise<void> {
 		let request = this.ctx.yieldCompaction;
 		if (!request) return;
@@ -2317,17 +2398,7 @@ export class CommandController {
 			}
 			// The run yielded only once nothing can continue it: no open run, retry, queued input, pending
 			// submission, or transition. Otherwise something is mid-flight; look again.
-			if (
-				!session.isStreaming &&
-				!session.isRetrying &&
-				!session.isSessionTransitioning &&
-				!session.hasAdmittedSubmission &&
-				!session.isRunActive &&
-				session.queuedMessageCount === 0 &&
-				!this.ctx.hasPendingSubmission()
-			) {
-				break;
-			}
+			if (this.#yielded(session)) break;
 			await Bun.sleep(10);
 		}
 		if (!continuesConversation(this.ctx.sessionManager, request)) {

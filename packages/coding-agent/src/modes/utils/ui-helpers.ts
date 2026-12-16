@@ -1712,8 +1712,9 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
-		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
-		if (this.ctx.yieldCompaction) return;
+		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first; held
+		// `=>` list steps wait for the yield (`runQueuedStepsAtYield`).
+		if (this.ctx.yieldCompaction || this.ctx.queuedStepsOrigin) return;
 		const origin = this.ctx.compactionQueueOrigin;
 		this.ctx.compactionQueueOrigin = undefined;
 		if (this.ctx.compactionQueuedMessages.length === 0) return;

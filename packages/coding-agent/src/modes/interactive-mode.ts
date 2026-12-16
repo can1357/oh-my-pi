@@ -958,6 +958,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	compactionQueuedMessages: CompactionQueuedMessage[] = [];
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
+	queuedStepsOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
 	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
 	bashRun: ExecRun | undefined = undefined;
@@ -7528,6 +7529,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#commandController
 			.runYieldCompaction()
 			.catch(error => logger.warn("Queued compaction failed", { error: String(error) }));
+	}
+
+	runQueuedStepsAtYield(): void {
+		if (!this.queuedStepsOrigin) return;
+		// Not awaited: the steps outlive the submission that holds them.
+		void this.#commandController
+			.runQueuedStepsAtYield()
+			.catch(error => logger.warn("Queued steps failed", { error: String(error) }));
 	}
 
 	flushPendingExecRuns(): void {

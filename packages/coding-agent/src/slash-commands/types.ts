@@ -133,6 +133,8 @@ type SlashCommandHandler<Runtime> =
 export interface SlashCommandSpec extends BuiltinSlashCommand {
 	/** Bare invocation is useful within a draft and neither consumes nor replaces it. */
 	inline?: true;
+	/** Only reads state: a bare invocation in a `=>` list sent mid-turn runs at once instead of at the yield. */
+	readOnly?: true;
 	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
 	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
 	/** ACP-specific override for `description` in `available_commands_update`. */

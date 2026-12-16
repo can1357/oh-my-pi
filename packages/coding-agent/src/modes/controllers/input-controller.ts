@@ -2659,7 +2659,8 @@ export class InputController {
 			return;
 		}
 
-		const startImmediately = !this.ctx.session.isStreaming && this.ctx.session.queuedMessageCount === 0;
+		const startImmediately =
+			!this.ctx.session.isStreaming && this.ctx.session.queuedMessageCount === 0 && !this.ctx.queuedStepsOrigin;
 		let queuedCount = 0;
 		try {
 			if (startImmediately) {
@@ -2704,8 +2705,22 @@ export class InputController {
 				}
 				queuedCount = messages.length;
 			}
+			let held = 0;
 			while (queuedCount < messages.length) {
 				const item = messages[queuedCount]!;
+				if (await this.#runReadOnlyQueuedCommand(item.text)) {
+					queuedCount++;
+					continue;
+				}
+				if (this.ctx.queuedStepsOrigin || this.ctx.isKnownSlashCommand(item.text)) {
+					// A command applies when the run yields, never as prose: it and every later step wait
+					// in list order, each prompt among them running as its own turn.
+					this.ctx.queuedStepsOrigin ??= conversationPosition(this.ctx.sessionManager);
+					this.ctx.compactionQueuedMessages.push({ ...item, mode: "followUp" });
+					held++;
+					queuedCount++;
+					continue;
+				}
 				await this.ctx.withLocalSubmission(
 					item.text,
 					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
@@ -2716,6 +2731,7 @@ export class InputController {
 				);
 				queuedCount++;
 			}
+			if (held > 0) this.ctx.runQueuedStepsAtYield();
 		} catch (error) {
 			if (queuedCount === 0) {
 				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
@@ -2738,6 +2754,14 @@ export class InputController {
 				feedback.state,
 			);
 		}
+	}
+
+	/** Run a bare read-only builtin from a `=>` list right away; true when it ran. */
+	async #runReadOnlyQueuedCommand(text: string): Promise<boolean> {
+		const parsed = parseSlashCommand(text);
+		if (!parsed || parsed.args || !lookupBuiltinSlashCommand(parsed.name)?.readOnly) return false;
+		this.#recordSlashCommandUsage(text);
+		return (await executeBuiltinSlashCommand(text, { ctx: this.ctx, draftDetached: true })) === true;
 	}
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
@@ -2825,7 +2849,7 @@ export class InputController {
 		// way, so they run after it.
 		this.releaseStaleYieldCompaction();
 		if (
-			(this.ctx.session.isCompacting || this.ctx.yieldCompaction) &&
+			(this.ctx.session.isCompacting || this.ctx.yieldCompaction || this.ctx.queuedStepsOrigin) &&
 			!shouldSkipHistory(text) &&
 			parseSlashCommand(text)?.name !== "secrets"
 		) {
@@ -2948,6 +2972,7 @@ export class InputController {
 		// advertises; otherwise a skill/text queued during compaction is stranded.
 		const compactionQueued = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueuedMessages = [];
+		this.ctx.queuedStepsOrigin = undefined;
 		const yieldCompaction = this.ctx.yieldCompaction;
 		this.ctx.yieldCompaction = undefined;
 		const allQueued = [
@@ -2970,6 +2995,7 @@ export class InputController {
 		const request = this.ctx.yieldCompaction;
 		const held = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueueOrigin = undefined;
+		this.ctx.queuedStepsOrigin = undefined;
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
@@ -2984,10 +3010,12 @@ export class InputController {
 		if (!continuesConversation(this.ctx.sessionManager, request)) this.restoreCompactionQueueToEditor();
 	}
 
-	/** Esc stopped the run: a queued `/compact` and the follow-ups behind it go back to the editor. */
+	/** Esc stopped the run: a queued `/compact` or `=>` list steps, and what waits behind them, go back to the editor. */
 	#restoreYieldCompactionOnStop(): void {
 		if (this.ctx.yieldCompaction) {
 			this.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
+		} else if (this.ctx.queuedStepsOrigin) {
+			this.restoreCompactionQueueToEditor("Run stopped: queued steps returned to the editor");
 		}
 	}
 

@@ -557,6 +557,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "jobs",
 		inline: true,
+		readOnly: true,
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
@@ -587,6 +588,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "usage",
 		inline: true,
+		readOnly: true,
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
@@ -686,6 +688,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "changelog",
 		inline: true,
+		readOnly: true,
 		icon: "news",
 		description: "Show changelog entries",
 		acpDescription: "Show changelog",
@@ -708,6 +711,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "hotkeys",
 		inline: true,
+		readOnly: true,
 		icon: "keyboard",
 		description: "Show all keyboard shortcuts",
 		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
@@ -715,6 +719,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "tools",
 		inline: true,
+		readOnly: true,
 		icon: "tools",
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
@@ -741,6 +746,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "context",
 		inline: true,
+		readOnly: true,
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",

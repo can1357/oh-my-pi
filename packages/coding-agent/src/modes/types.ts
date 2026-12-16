@@ -712,6 +712,9 @@ export interface InteractiveModeContext {
 	/** While a queued compaction runs, the conversation the input it held in `compactionQueuedMessages`
 	 *  belongs to; checked when that input is flushed. */
 	compactionQueueOrigin: ConversationPosition | undefined;
+	/** Set while `compactionQueuedMessages` holds the steps of a `=>` list sent mid-turn: the conversation
+	 *  they continue. {@link runQueuedStepsAtYield} applies them once the run yields. */
+	queuedStepsOrigin: ConversationPosition | undefined;
 	/** The block showing each rendered message (user, assistant, custom, summaries). Replaces `transcriptMessageComponents`. */
 	transcriptBlocks: WeakMap<AgentMessage, TranscriptBlock>;
 	/** Live tool calls by tool call id (several read ids share one group handle). */
@@ -879,6 +882,8 @@ export interface InteractiveModeContext {
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
+	/** Apply the `=>` list steps held in `compactionQueuedMessages` once the run yields, one turn at a time. */
+	runQueuedStepsAtYield(): void;
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
 	restoreCompactionQueueToEditor(status?: string): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
