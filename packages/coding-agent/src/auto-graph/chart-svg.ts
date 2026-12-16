@@ -317,7 +317,11 @@ function drawDocument(spec: RenderSpec): string {
 		const shown = (["good", "warn", "bad", "pending"] as const).filter(state => spec.status!.includes(state));
 		const y = height + 14;
 		key = shown.map((state, at) => dot(PAD + 4 + at * 12, y, 4, STATUS_COLORS[state])).join("");
-		key += text(PAD + shown.length * 12 + 4, y, clip(spec.statusName, 60), { size: TICK_SIZE, fill: "muted" });
+		const keyX = PAD + shown.length * 12 + 4;
+		key += text(keyX, y, fitText(clip(spec.statusName, 60), spec.width - PAD - keyX, TICK_SIZE), {
+			size: TICK_SIZE,
+			fill: "muted",
+		});
 		height += 20;
 	}
 	let caption = "";

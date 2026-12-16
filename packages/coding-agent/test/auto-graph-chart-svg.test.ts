@@ -1002,6 +1002,56 @@ describe("chart width", () => {
 		expect(shown!.content.endsWith("…")).toBe(true);
 	});
 
+	it("fits the status-badge key to the remaining viewport width", () => {
+		const statusName = "Final validation result after retrying every step in the workflow";
+		const table = analyzeTable(
+			["Service", statusName, "Count"],
+			[
+				["Alpha", "ok", "10"],
+				["Bravo", "FAIL", "20"],
+				["Charlie", "ok", "30"],
+				["Delta", "FAIL", "40"],
+			],
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		expect(spec.statusName).toBe(statusName);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const key = [...svg.matchAll(/<text ([^>]*)>(Final validation[^<]*)<\/text>/g)]
+			.filter(([, attrs]) => attrs!.includes('fill="var(--muted)"'))
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(key).toBeDefined();
+		const advances: Record<string, number> = {
+			F: 0.58,
+			i: 0.28,
+			n: 0.64,
+			a: 0.62,
+			l: 0.28,
+			v: 0.6,
+			d: 0.64,
+			o: 0.62,
+			r: 0.42,
+			e: 0.62,
+			s: 0.53,
+			u: 0.64,
+			t: 0.4,
+			f: 0.36,
+			y: 0.6,
+			g: 0.64,
+			p: 0.64,
+			h: 0.64,
+			w: 0.82,
+			k: 0.58,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = [...key!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(key!.x + width).toBeLessThanOrEqual(320);
+		expect(key!.content).not.toBe(statusName);
+		expect(key!.content.endsWith("…")).toBe(true);
+	});
+
 	it.each([0, -5, Number.NaN, Number.POSITIVE_INFINITY])("rejects a width of %p instead of drawing", width => {
 		const first = charts["grouped bars"]!();
 		expect(() => charts["grouped bars"]!({ width })).toThrow(RangeError);
