@@ -1022,16 +1022,20 @@ export class TtsrManager {
 	/**
 	 * Judged rules to ask about one completed output: in scope, inside the rule's
 	 * path globs, past the repeat gate, and — when the rule also declares
-	 * `condition`/`astCondition` — passing that cheap prefilter first.
+	 * `condition`/`astCondition` — passing that cheap prefilter first. The rules
+	 * {@link holdUntilStreamEnd} holds when it is called stay out for the whole
+	 * collection, though the stream ends while a prefilter awaits.
 	 */
 	async judgedCandidates(content: string, context: TtsrMatchContext): Promise<JudgedCandidate[]> {
 		if (!this.hasJudgedRules()) {
 			return [];
 		}
+		const held = new Set(this.#heldUntilStreamEnd);
 		const candidates: JudgedCandidate[] = [];
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.question ||
+				held.has(entry.rule.name) ||
 				!this.#canTrigger(entry.rule) ||
 				!this.#matchesScope(entry, context) ||
 				!this.#matchesGlobalPaths(entry, context) ||

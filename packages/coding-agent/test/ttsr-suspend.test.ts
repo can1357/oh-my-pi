@@ -348,6 +348,20 @@ describe("/ttsr suspensions", () => {
 		expect(await stream("probe again")).toBe(true);
 	});
 
+	it("keeps a newer message's resume hold when an older message's end settles late", async () => {
+		const { coordinator, startMessage, streamDelta } = interruptHarness();
+		const older = startMessage();
+		const olderStream = coordinator.streamGeneration;
+		coordinator.suspendSession(["probe-check"]);
+		// The older reply's message_end is still in its extension hooks when the next reply starts.
+		const newer = startMessage();
+		expect(await streamDelta(newer, "probe the branch ")).toBe(false);
+		expect(coordinator.resumeRules()).toBe(true);
+		coordinator.onAssistantMessageEnd({ ...older, stopReason: "stop" } as AssistantMessage, olderStream);
+		// The newer reply's buffered "probe" was written while suspended and must still not fire.
+		expect(await streamDelta(newer, "and carry on")).toBe(false);
+	});
+
 	it("keeps an open run's once-suspension when a second /ttsr once is claimed in it", () => {
 		const { coordinator, fires } = setup();
 		coordinator.suspendNextRun(["probe-check"]);

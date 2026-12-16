@@ -160,6 +160,8 @@ export class TtsrCoordinator {
 	#sessionSuspension: TtsrSuspension | undefined;
 	/** An assistant message is streaming: between its `message_start` and `message_end`. */
 	#messageOpen = false;
+	/** Assistant messages started so far; see {@link streamGeneration}. */
+	#streamGeneration = 0;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
@@ -309,6 +311,7 @@ export class TtsrCoordinator {
 	 */
 	onAssistantMessageStart(): void {
 		this.#messageOpen = true;
+		this.#streamGeneration++;
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
 		this.#toolStreams.clear();
@@ -444,13 +447,23 @@ export class TtsrCoordinator {
 		return { block: true, reason: this.#formatAbortReason(matches) + "\n" + reminder };
 	}
 
-	/** Settles the previous resume gate, queues any deferred injection, and starts judged-rule checks. */
-	onAssistantMessageEnd(message: AssistantMessage): void {
+	/** The assistant message streaming now, counted by its `message_start`: what {@link onAssistantMessageEnd} fences on. */
+	get streamGeneration(): number {
+		return this.#streamGeneration;
+	}
+
+	/**
+	 * Settles the previous resume gate, queues any deferred injection, and starts judged-rule checks.
+	 * `stream` is the {@link streamGeneration} the message ended in, read when its `message_end`
+	 * arrived: an end settled after the next message started leaves that message open and its holds kept.
+	 */
+	onAssistantMessageEnd(message: AssistantMessage, stream = this.#streamGeneration): void {
 		// Gate on abortPending, not stopReason: unrelated aborts have no TTSR continuation.
 		if (!this.#abortPending) this.resolveResume();
 		this.#settleUnendedStreams(message);
 		this.#queueDeferredInjectionIfNeeded(message);
 		this.#judgeCompletedMessage(message);
+		if (stream !== this.#streamGeneration) return;
 		// The checks above were the held message's last: calls issued after it see resumed rules.
 		this.#messageOpen = false;
 		this.#manager?.releaseHeldRules();

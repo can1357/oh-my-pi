@@ -6099,6 +6099,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		// The assistant stream this event belongs to, read before the awaits a later message_start can overtake.
+		const ttsrStream = this.#ttsr.streamGeneration;
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
@@ -6203,7 +6205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 				}
 				await this.#settleServiceTier(assistantMsg);
-				this.#ttsr.onAssistantMessageEnd(assistantMsg);
+				this.#ttsr.onAssistantMessageEnd(assistantMsg, ttsrStream);
 				const speculativeHandoff = this.#maintenance.speculationCompletion("handoff");
 				// Empty and thinking-only stops still need recovery while the handoff runs.
 				// Preserve the existing settle path for completed server-tool output.
