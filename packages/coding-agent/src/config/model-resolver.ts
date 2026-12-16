@@ -2399,14 +2399,17 @@ export function enabledModelScope(
 /**
  * Membership test over a resolved scope pool: the {@link findScopedModelIndex} slot rule, extended to
  * the identities the scoped resolver synthesizes from a pool model: an OpenRouter route variant
- * (`:nitro`, `:free`) of an admitted base on the same upstream pin, and a Bedrock inference profile.
+ * (`:nitro`) or dated id of an admitted base on the same upstream pin, and a Bedrock inference profile.
  */
 export function scopedModelMembership(scoped: readonly Model<Api>[]): (model: Model<Api>) => boolean {
 	const slots = scoped.map(model => ({ model }));
 	return model => {
+		if (model.provider === "openrouter") {
+			return getOpenRouterFallbackModelIds(model.id).some(
+				id => findScopedModelIndex(slots, { ...model, id }) !== -1,
+			);
+		}
 		if (findScopedModelIndex(slots, model) !== -1) return true;
-		const route = model.provider === "openrouter" ? getOpenRouterRouteSuffix(model.id) : undefined;
-		if (route) return findScopedModelIndex(slots, { ...model, id: route.baseId }) !== -1;
 		return resolveBedrockInferenceProfileReference(model.provider, model.id, scoped) !== undefined;
 	};
 }

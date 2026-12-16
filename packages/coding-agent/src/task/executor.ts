@@ -42,7 +42,7 @@ import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/ed
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
 	enabledModelPool,
-	enabledModelScope,
+	scopedModelMembership,
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
@@ -5981,7 +5981,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const prewalkPattern = unconditionalPattern ?? autoPattern;
 			if (prewalkPattern) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
-				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
+				// Inside the enabledModels pool first, so an unpinned selector adopts the route a pinned entry allows.
+				const prewalkPool = enabledModelPool(settings, modelRegistry.getAvailable());
+				const scopedPrewalk = prewalkPool
+					? resolveModelOverride([prewalkPattern], { getAvailable: () => prewalkPool }, settings)
+					: undefined;
+				const resolvedPrewalk = scopedPrewalk?.model
+					? scopedPrewalk
+					: resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
@@ -5989,7 +5996,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (enabledModelScope(settings, modelRegistry.getAvailable())?.(target) === false) {
+				} else if (prewalkPool && !scopedModelMembership(prewalkPool)(target)) {
 					// The hand-off would switch the child onto a model the enabledModels scope excludes.
 					logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
 						agent: agent.name,

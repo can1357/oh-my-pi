@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel, getBundledModels, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +7,7 @@ import * as path from "node:path";
 import { ModelRegistry } from "../src/config/model-registry";
 import {
 	enabledModelScope,
+	formatModelStringWithRouting,
 	normalizeModelPatternList,
 	parseModelPattern,
 	resolveModelOverrideWithAuthFallback,
@@ -17,6 +19,7 @@ import type { AgentSession } from "../src/session/agent-session";
 import type { AuthStorage } from "../src/session/auth-storage";
 import { installRetryFallbackRole } from "../src/session/retry-fallback-chains";
 import { cfgRetryFallbackChains } from "../src/session/settings";
+import { SessionMaintenance, type SessionMaintenanceHost } from "../src/session/session-maintenance";
 import { TurnRecovery, type TurnRecoveryHost } from "../src/session/turn-recovery";
 import * as discovery from "../src/task/discovery";
 import { runSubprocess } from "../src/task/executor";
@@ -311,6 +314,60 @@ test.each([
 	expect(prewalkTarget).toBe(expected);
 });
 
+test("arms an unpinned subagent prewalk selector on the upstream a pinned enabledModels entry allows", async () => {
+	registerModels("openrouter", ["z-ai/glm-4.7", "z-ai/glm-5"]);
+	let prewalkTarget: string | undefined;
+	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+		prewalkTarget = options?.prewalk && formatModelStringWithRouting(options.prewalk.target);
+		return { session: yieldingChild(), extensionsResult: {}, setToolUIContext: () => {} } as never;
+	});
+	cfgEnabledModels.override(settings, ["openrouter/z-ai/glm-4.7@cerebras", "openrouter/z-ai/glm-5@cerebras"]);
+	cfgTaskAgentPrewalk.override(settings, { worker: "openrouter/z-ai/glm-5" });
+	await runSubprocess({
+		cwd: tempDir,
+		agent: { name: "worker", description: "Test worker", systemPrompt: "Inspect the target.", source: "bundled" },
+		task: "Inspect the target.",
+		index: 0,
+		id: "pinned-prewalk",
+		modelOverride: ["openrouter/z-ai/glm-4.7"],
+		settings,
+		modelRegistry: registry,
+		enableLsp: false,
+	});
+	expect(prewalkTarget).toBe("openrouter/z-ai/glm-5@cerebras");
+});
+
+test.each([
+	[
+		"the upstream a pinned entry allows",
+		["openrouter/z-ai/glm-4.7@cerebras", "openrouter/z-ai/glm-5@cerebras"],
+		"openrouter/z-ai/glm-5@cerebras",
+	],
+	["no target outside the scope", ["openrouter/z-ai/glm-4.7@cerebras"], undefined],
+] as const)("promotes a scoped subagent's context onto %s", async (_label, enabledModels, expected) => {
+	const glm = getBundledModel("openrouter", "z-ai/glm-4.7");
+	const target = getBundledModel("openrouter", "z-ai/glm-5");
+	if (!glm || !target) throw new Error("Expected bundled OpenRouter GLM models");
+	const current = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", [glm]).model!;
+	const source = { ...current, contextWindow: 4000, contextPromotionTarget: "openrouter/z-ai/glm-5" };
+	const wide = { ...target, contextWindow: 1_000_000 };
+	const maintenance = new SessionMaintenance({
+		settings: Settings.isolated({ enabledModels: [...enabledModels] }),
+		model: () => source,
+		messages: () => [],
+		sessionManager: { getBranch: () => [] },
+		modelRegistry: {
+			getAvailable: () => [glm, wide],
+			fitContextWindow: (model: Model<Api>) => model,
+			getApiKey: async () => "openrouter-key",
+		},
+		sessionId: () => "promotion",
+		modelFallbackScopedToEnabledModels: () => true,
+	} as unknown as SessionMaintenanceHost);
+	const promoted = await maintenance.resolveContextPromotionTarget(source, 4000);
+	expect(promoted && formatModelStringWithRouting(promoted)).toBe(expected);
+});
+
 function yieldingChild(): AgentSession {
 	const listeners: Array<(event: { type: string; [key: string]: unknown }) => void> = [];
 	return {
@@ -389,6 +446,27 @@ test.each<[string, string[], Record<string, string[]>]>([
 		enableLsp: false,
 	});
 	expect(childChain).toEqual(["openrouter/z-ai/glm-5@cerebras"]);
+});
+
+test("keeps a dated OpenRouter route variant of an admitted model in a scoped retry chain", () => {
+	registerModels("openrouter", ["z-ai/glm-4.7", "z-ai/glm-5"]);
+	cfgEnabledModels.override(settings, ["openrouter/z-ai/*"]);
+	installRetryFallbackRole(settings, "subagent:dated-switch", {
+		primary: "openrouter/z-ai/glm-4.7",
+		chain: ["openrouter/z-ai/glm-5-20251222:nitro"],
+	});
+	const current = registry.find("openrouter", "z-ai/glm-4.7");
+	const recovery = new TurnRecovery({
+		model: () => current,
+		thinkingLevel: () => undefined,
+		sessionManager: { getSessionId: () => "dated-switch" },
+		settings,
+		modelRegistry: registry,
+		configWarnings: [],
+		modelFallbackScopedToEnabledModels: () => true,
+	} as unknown as TurnRecoveryHost);
+	const candidates = recovery.findRetryFallbackCandidates("subagent:dated-switch", "openrouter/z-ai/glm-4.7", current);
+	expect(candidates.map(candidate => candidate.raw)).toEqual(["openrouter/z-ai/glm-5-20251222:nitro"]);
 });
 
 test("switches a scoped session onto the allowed upstream of an unpinned retry selector", () => {
