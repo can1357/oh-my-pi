@@ -1030,7 +1030,7 @@ async function gitObjectStore(dir: string): Promise<string | undefined> {
 	const objects = path.join(commonDir, "objects");
 	let alternates = "";
 	try {
-		alternates = await Bun.file(path.join(objects, "info", "alternates")).text();
+		alternates = await readFileText(path.join(objects, "info", "alternates"));
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}

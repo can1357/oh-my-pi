@@ -220,3 +220,72 @@ describe.skipIf(!SANDBOX_BACKEND_PRESENT || !CONTAINED_SOURCE_RUNS)("workspace e
 		);
 	});
 });
+
+/** A language server that answers `initialize` with no capabilities and every other request with null. */
+const STUB_SERVER = String.raw`
+let buffer = Buffer.alloc(0);
+process.stdin.on("data", chunk => {
+	buffer = Buffer.concat([buffer, chunk]);
+	for (;;) {
+		const end = buffer.indexOf("\r\n\r\n");
+		if (end < 0) return;
+		const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, end).toString())[1]);
+		if (buffer.length < end + 4 + length) return;
+		const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString());
+		buffer = buffer.subarray(end + 4 + length);
+		if (message.method === "exit") process.exit(0);
+		if (message.id === undefined || message.method === undefined) continue;
+		const json = JSON.stringify({ jsonrpc: "2.0", id: message.id, result: message.method === "initialize" ? { capabilities: {} } : null });
+		process.stdout.write("Content-Length: " + Buffer.byteLength(json) + "\r\n\r\n" + json);
+	}
+});
+`;
+
+describe.skipIf(!SANDBOX_BACKEND_PRESENT || !CONTAINED_SOURCE_RUNS || process.platform === "win32")(
+	"another checkout's object store in the sandbox",
+	() => {
+		afterEach(() => lspClient.shutdownAll());
+
+		/** A git checkout at `dir` (a directory `.git`, no commits) holding `src/a.rs`. */
+		function checkout(dir: string): string {
+			for (const sub of ["objects/info", "refs/heads"])
+				fs.mkdirSync(path.join(dir, ".git", sub), { recursive: true });
+			fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+			fs.mkdirSync(path.join(dir, "src"));
+			fs.writeFileSync(path.join(dir, "src", "a.rs"), "fn a() {}\n");
+			return path.join(dir, ".git", "objects", "info", "alternates");
+		}
+
+		it("settles when the checkout's alternates file is a FIFO, never blocking on it", async () => {
+			const script = path.join(workspace, "stub-server.cjs");
+			fs.writeFileSync(script, STUB_SERVER);
+			const config: ServerConfig = {
+				command: process.execPath,
+				args: [script],
+				fileTypes: [".rs"],
+				rootMarkers: [],
+				watchFiles: false,
+			};
+			checkout(workspace);
+			const other = path.join(outside, "other");
+			fs.mkdirSync(other);
+			const alternates = checkout(other);
+			expect(Bun.spawnSync(["mkfifo", alternates]).exitCode).toBe(0);
+
+			// Contained, the host opens the FIFO without blocking and refuses it as no regular file.
+			const timer = Promise.withResolvers<string>();
+			const hung = setTimeout(() => timer.resolve("hung"), 10_000);
+			const run = contained(() =>
+				lspClient.getClientForFile(config, workspace, path.join(other, "src", "a.rs")),
+			).then(
+				() => "served",
+				(error: NodeJS.ErrnoException) => `refused: ${error.code}`,
+			);
+			const result = await Promise.race([run, timer.promise]);
+			clearTimeout(hung);
+			// A reader blocked on the FIFO (a read outside containment) is released by a writer.
+			if (result === "hung") fs.closeSync(fs.openSync(alternates, fs.constants.O_RDWR));
+			expect(result).toBe("refused: EINVAL");
+		}, 20_000);
+	},
+);
