@@ -632,6 +632,11 @@ the divider. Pending calls and calls matching visible results are kept there
 too. A background job that is still running keeps its card across a focus
 change. Turn totals include earlier steps hidden by the limit. Earlier
 compactions and intermediate work stay hidden, even in a single long turn.
+The interactive view replays saved voice turns inside the window in journal
+order. These display rows do not start a coding turn or add to its usage.
+A coding request delegated by the voice model can anchor a turn above the
+divider. A delegation made while the agent is busy stays with the request it steered.
+
 If the history ends at a compaction, the last request and final
 answer remain visible until a new turn starts. Any positive limit stops at
 the last `/clear`, even when fewer than N compactions have occurred since.

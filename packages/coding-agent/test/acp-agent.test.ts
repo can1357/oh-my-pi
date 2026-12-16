@@ -41,6 +41,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
+	type HookMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -158,7 +159,7 @@ const textDelta = (message: object, delta: string) => messageUpdate(message, { t
 
 type QueuedText = { text: string; images: unknown[] };
 type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
-type StoredMessage = Message | CustomMessage;
+type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
@@ -1677,6 +1678,23 @@ describe("ACP agent", () => {
 		expect(getChunkMessageId(chunks[0]!)).toBeDefined();
 		expect(chunkTexts(harness)).toEqual(["Stored reply."]);
 		expectAcpNotifications(harness.updates);
+	});
+
+	it("omits internal reminders from ACP history without filtering identical user text", async () => {
+		const text = "<system-reminder>Update the todo list.</system-reminder>";
+		const timestamp = Date.now();
+		const { harness } = await replay([
+			userMessage("Check the build"),
+			{ role: "developer", content: [{ type: "text", text }], timestamp },
+			{ role: "custom", customType: "ttsr-injection", content: "Style reminder", display: false, timestamp },
+			{ role: "hookMessage", customType: "legacy", content: "\n", display: false, timestamp },
+			userMessage(text),
+		]);
+
+		expect(updatesOf(harness, "user_message_chunk").map(update => update.content)).toEqual([
+			{ type: "text", text: "Check the build" },
+			{ type: "text", text },
+		]);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {

@@ -169,6 +169,7 @@ export class SessionProviderBoundary {
 		return this.#host.sessionManager.buildSessionContext({
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeLiveTranscript: options?.includeLiveTranscript,
 			compactionHistoryLimit: options?.compactionHistoryLimit,
 			keepBackgroundResult: options?.keepBackgroundResult,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,

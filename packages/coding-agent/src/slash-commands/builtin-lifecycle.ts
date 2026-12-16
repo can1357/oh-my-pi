@@ -789,15 +789,16 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		allowArgs: true,
 		handle: handleRename,
 		handleTui: clearThen(async (ctx, command) => {
-			const { session, sessionManager } = ctx;
+			const session = ctx.commandSession();
+			if (!session) return;
+			const { sessionManager } = session;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.
 			const generation = session.renameTitle(command.args.trim());
 			const titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (
-				ctx.session !== session ||
-				ctx.sessionManager !== sessionManager ||
+				ctx.viewSession !== session ||
 				sessionManager.getSessionId() !== sessionId ||
 				sessionManager.titleRevision !== titleRevision ||
 				title === undefined

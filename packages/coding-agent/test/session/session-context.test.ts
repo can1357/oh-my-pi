@@ -5,6 +5,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	type CompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	LIVE_DELEGATION_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "../../src/session/messages";
@@ -237,6 +238,25 @@ describe("live compaction history window", () => {
 			"toolResult",
 			"assistant:stop",
 		]);
+	});
+
+	it("keeps a busy voice delegation together with the typed request it steered", () => {
+		const entries = chain(
+			user("original"),
+			{
+				entry: {
+					type: "custom_message",
+					customType: LIVE_DELEGATION_MESSAGE_TYPE,
+					content: "also check Linux",
+					display: true,
+					attribution: "agent",
+					details: { whileBusy: true },
+				},
+			},
+			compact("e0"),
+			done(),
+		);
+		expect(run(entries, limited(1))).toEqual(["user:original", "custom", "compactionSummary", "assistant:stop"]);
 	});
 
 	it("does not mistake an agent assignment for an interjection", () => {

@@ -2,11 +2,13 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	customMessageEntryMessage,
 	isUserRequestEntry,
+	liveTranscriptEntryMessage,
 	textContent,
 	transcriptEntryMessage,
 } from "./transcript/transcript-entry";
 import { TurnUsageTally, type TurnUsageState } from "../modes/view-model/overlays/usage-row";
 import { jobResultOf } from "./transcript/tool-execution";
+import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -94,6 +96,11 @@ function isInterjection(message: AgentMessage | CustomMessageEntry): boolean {
 
 /** The first conversational row after a cut decides whether the previous request still belongs. */
 export function transcriptTurn(message: AgentMessage): "request" | "continuation" | undefined {
+	// Speech is display-only. A delegation, however, starts coding work or
+	// steers the current request when the voice controller found the agent busy.
+	if (message.role === "custom" && message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
+		return isRecord(message.details) && message.details.whileBusy === true ? "continuation" : "request";
+	}
 	if (
 		isUserAuthoredMessage(message) ||
 		(message.role === "custom" &&
@@ -274,6 +281,8 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** In the interactive replay only, project finished voice turns from journal metadata. */
+	includeLiveTranscript?: boolean;
 	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
 	compactionHistoryLimit?: number;
 	/** True when a returned call still owns a live background card in this view. */
@@ -319,7 +328,7 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "compactionHistoryLimit" | "keepBackgroundResult"
+	"collapseCompactedHistory" | "compactionHistoryLimit" | "keepBackgroundResult" | "includeLiveTranscript"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -538,8 +547,9 @@ function transcriptWindow(
 	let first: "request" | "continuation" | undefined;
 	for (let i = path.length - 1; i >= start; i--) {
 		const entry = path[i];
-		if (entry.type === "custom_message" && isRolloverRequestEntry(entry)) {
-			first = isRolloverInterjection(entry) ? "continuation" : "request";
+		if (entry.type === "custom_message") {
+			const message = customMessageEntryMessage(entry);
+			if (message) first = transcriptTurn(message) ?? first;
 		} else if (entry.type === "message") {
 			const message = entry.message;
 			first = transcriptTurn(message) ?? first;
@@ -559,11 +569,16 @@ function transcriptWindow(
 	const background = activeBackgroundResults(path, floor, start, options.keepBackgroundResult);
 	for (let i = start - 1; i >= floor && (needRequest || needed.size || background.size); i--) {
 		const entry = path[i];
-		if (isRolloverRequestEntry(entry)) {
-			if (needRequest) {
-				pinned.set(i, entry);
-				needRequest = isRolloverInterjection(entry);
-			}
+		if (
+			entry.type === "custom_message" ||
+			(entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom"))
+		) {
+			if (!needRequest) continue;
+			const message = transcriptEntryMessage(entry);
+			const request = message && transcriptTurn(message);
+			if (!request) continue;
+			pinned.set(i, entry);
+			needRequest = request === "continuation";
 			keepLastAnswer = false;
 		} else if (entry.type === "message" && entry.message.role === "toolResult") {
 			// Run IDs include completed calls. Walk backwards so an old result cannot
@@ -852,14 +867,17 @@ export function buildBranchContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
-		} else if (
-			options?.transcript &&
-			entry.type === "custom" &&
-			entry.customType === SHAKE_DELTA_TYPE &&
-			isRecord(entry.data) &&
-			isIdleCompactionMarkerInfo(entry.data.marker)
-		) {
-			pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+		} else if (options?.transcript && entry.type === "custom") {
+			if (
+				entry.customType === SHAKE_DELTA_TYPE &&
+				isRecord(entry.data) &&
+				isIdleCompactionMarkerInfo(entry.data.marker)
+			) {
+				pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+			} else if (options.includeLiveTranscript && entry.customType === LIVE_TRANSCRIPT_ENTRY_TYPE) {
+				const message = liveTranscriptEntryMessage(entry.data, entry.timestamp);
+				if (message) pushMessage(message);
+			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}

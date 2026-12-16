@@ -352,7 +352,10 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	threads: AnthropicThreadChains;
 	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
 	rejectedBetas: Set<string>;
-	/** Whether the many-image cap re-encoded images in the last request (each flip is reported as the `image-cap` latch). */
+	/**
+	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
+	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
+	 */
 	manyImageCapEngaged: boolean;
 };
 
@@ -1828,15 +1831,17 @@ const streamAnthropicOnce = (
 				url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
 				body,
 			});
-			let manyImageCapEngaged = false;
-			const preparedContext = await prepareAnthropicImageContext(context, model, () => {
-				manyImageCapEngaged = true;
-			});
-			// The re-encode holds only while the request carries more images than the cap: images change
-			// size each time it engages or lets go, so every flip is a latch.
-			if (providerSessionState && providerSessionState.manyImageCapEngaged !== manyImageCapEngaged) {
-				providerSessionState.manyImageCapEngaged = manyImageCapEngaged;
-				reportProviderLatch(options, model, "image-cap");
+			const preparedImages = await prepareAnthropicImageContext(
+				context,
+				model,
+				providerSessionState?.manyImageCapEngaged ?? false,
+			);
+			const preparedContext = preparedImages.context;
+			// Once engaged the cap is sticky, so images change size at most once per session: a latch
+			// only when that first engagement re-encoded images already sent at full size.
+			if (providerSessionState && preparedImages.manyImageCap && !providerSessionState.manyImageCapEngaged) {
+				providerSessionState.manyImageCapEngaged = true;
+				if (preparedImages.tightCapResized) reportProviderLatch(options, model, "image-cap");
 			}
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
@@ -4597,17 +4602,10 @@ function encodeAnthropicMessages(
 		targetCredentialId: opts?.credentialId,
 	});
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
-	const padsThinkingWindow =
+	// Every thinking-less turn is padded, not just that window: older turns accept the pad, and a
+	// position-dependent pad would vanish from already-sent bytes once a new user prompt arrives.
+	const padsThinkingPresence =
 		opts?.thinkingEnabled === true && !opts.dropAllThinking && model.compat.requiresThinkingPresence === true;
-	const thinkingWindowStart = padsThinkingWindow
-		? transformedMessages.findLastIndex(
-				message =>
-					(message.role === "user" || message.role === "developer") &&
-					(typeof message.content === "string"
-						? message.content.trim().length > 0
-						: message.content.some(block => block.type === "text" && block.text.trim().length > 0)),
-			)
-		: -1;
 	// The unanswered turn: only there does unsupported media fail the request.
 	let unansweredUserIndex = -1;
 	if (!opts?.compactionRequest) {
@@ -4782,9 +4780,9 @@ function encodeAnthropicMessages(
 				blocks.push(...nonToolUse, ...toolUse);
 			}
 			if (blocks.length === 0) continue;
-			// Inside the strict window a turn without a `thinking` block (only that
-			// type counts) gets a non-blank pad: litellm drops blank ones.
-			if (padsThinkingWindow && i > thinkingWindowStart && !blocks.some(block => block.type === "thinking")) {
+			// A turn without a `thinking` block (only that type counts) gets a
+			// non-blank pad: litellm drops blank ones.
+			if (padsThinkingPresence && !blocks.some(block => block.type === "thinking")) {
 				blocks.unshift({ type: "thinking", thinking: "(no reasoning was returned for this turn)", signature: "" });
 			}
 			const assistantParam: AnthropicMessageParam = { role: "assistant", content: blocks };

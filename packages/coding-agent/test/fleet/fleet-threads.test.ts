@@ -333,19 +333,12 @@ describe("wait cards", () => {
 		});
 	});
 
-	it("puts a settled task's result, not its envelope, in a single-job disclosure", () => {
-		const card = waitCall(
-			[
-				snapshot("Scout", "task", "completed", {
-					resultText: '<task-result name="Scout">\n<output>\nFound the regression.\n</output>\n</task-result>',
-				}),
-			],
-			[],
-		);
-		expect(card.view()?.label).toBe("Scout");
-		expect(byRole(card.view()?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
-			"Found the regression.",
-		]);
+	it("keeps a lone subagent's tile, which opens its chat, instead of a single-job disclosure", () => {
+		const card = waitCall([snapshot("GeminiRootCause", "task", "running", { agentUrlId: "Gemini" })], []);
+		const view = card.view();
+		expect(view?.preview).not.toBe("none");
+		expect(byRole(view?.body, "omp.job.tile").map(act)).toEqual(["fleet.open=Gemini"]);
+		expect(byRole(view?.body, "omp.wait.output")).toEqual([]);
 	});
 
 	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
