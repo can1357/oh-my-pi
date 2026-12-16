@@ -29,7 +29,7 @@ function tokenColor(tokens: readonly string[]): string {
 	if (tokens.includes("var") || tokens.includes("secret")) return "syntaxVariable";
 	if (tokens.includes("str") || tokens.includes("path")) return "syntaxString";
 	if (tokens.includes("num")) return "syntaxNumber";
-	if (tokens.includes("op")) return "syntaxOperator";
+	if (tokens.includes("op") || tokens.includes("flag")) return "syntaxOperator";
 	if (tokens.includes("cmd") || tokens.includes("fn")) return "syntaxFunction";
 	if (tokens.includes("chip") || tokens.includes("badge")) return "accent";
 	return "text";

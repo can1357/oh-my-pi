@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The live transcript blocks the interactive mode presents: assistant
- * replies, tool calls (cards, read groups, reply writes) and user `!`/`$`
+ * replies, tool calls (cards, read groups) and user `!`/`$`
  * runs, each wired to the view's reactive display flags and to the extension
  * transcript presenters, plus a registry of what each block shows.
  *
@@ -45,12 +45,11 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
-import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
-import { isWaitingPollDetails } from "../../tools/details/wait";
+import { isOpenWaitDetails } from "../../tools/details/wait";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -102,6 +101,7 @@ import type {
 	ToolCallSpec,
 	TranscriptEntry,
 } from "../types";
+import type { UsageItem } from "../view-model/overlays/usage-row";
 
 /** The view's display flags, as signals every block reads. */
 export interface DisplayFlags {
@@ -130,6 +130,8 @@ export interface DisplayFlags {
 	readonly mcpMarkdown: Signal<boolean>;
 	/** `read.toolResultPreview`. */
 	readonly readPreview: Signal<boolean>;
+	/** The usage facts replies show (`display.usage.*`). */
+	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -151,7 +153,7 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
-	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
@@ -183,8 +185,8 @@ function messageKey(message: AgentMessage): string {
 	return `message:${message.role}:${message.timestamp}`;
 }
 
-function assistantKey(message: AssistantMessage, resultReply: string | undefined, offset: number | undefined): string {
-	return resultReply === undefined ? `assistant:${message.timestamp}:${offset ?? 0}` : `result-reply:${resultReply}`;
+function assistantKey(message: AssistantMessage, offset: number | undefined): string {
+	return `assistant:${message.timestamp}:${offset ?? 0}`;
 }
 
 /** A prompt keeps its last reaction until a complete staged replay establishes its new one. */
@@ -398,14 +400,13 @@ export class TranscriptPresenter {
 
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		const { display } = this.#host;
-		// A reply reacts on the prompt right above it; a later reply has another before it.
-		const reactionTarget = this.#reactionTarget;
+		// Spoken replies never take the coding agent's pending prompt reaction.
+		const reactionTarget = options?.spoken ? undefined : this.#reactionTarget;
 		const transcript = this.#host.shell.transcript;
 		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
-		const resultReply = options?.resultReplyKey;
 		const offset = options?.contentOffset;
 		if (transcript.repairing && !options?.before && message) {
-			const block = transcript.reuse(assistantKey(message, resultReply, offset), candidate => {
+			const block = transcript.reuse(assistantKey(message, offset), candidate => {
 				const entry = this.transcriptEntry(candidate);
 				if (entry?.kind !== "assistant") return false;
 				const { view } = entry;
@@ -413,7 +414,7 @@ export class TranscriptPresenter {
 					view.finalized.peek() &&
 					!view.transient.peek() &&
 					view.model.contentOffset === options?.contentOffset &&
-					view.model.tone === options?.tone &&
+					view.model.spoken === options?.spoken &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
@@ -423,7 +424,7 @@ export class TranscriptPresenter {
 			if (block) {
 				const entry = this.transcriptEntry(block) as Extract<TranscriptEntry, { kind: "assistant" }>;
 				const { view } = entry;
-				this.#reuseAssistantReaction(block);
+				if (!options?.spoken) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
 				view.request.set(undefined);
@@ -444,7 +445,7 @@ export class TranscriptPresenter {
 				};
 			}
 		}
-		this.#pendingReaction = undefined;
+		if (!options?.spoken) this.#pendingReaction = undefined;
 		if (reactionTarget) reactionTarget.consumed = true;
 		const reaction: EntryTagged[typeof kAssistantReaction] = reactionTarget
 			? { target: reactionTarget, emoji: undefined }
@@ -484,12 +485,13 @@ export class TranscriptPresenter {
 			tableCharts: display.tableCharts,
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
-			...(options?.tone ? { tone: options.tone } : {}),
+			spoken: options?.spoken,
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
+			usageItems: display.usageItems,
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
@@ -577,7 +579,7 @@ export class TranscriptPresenter {
 			if (!final || !view.finalized.peek() || view.transient.peek()) return undefined;
 			if (!Bun.deepEquals(finalRecovery, final.retryRecovery) || this.transcriptEntry(block)?.kind !== "assistant")
 				return undefined;
-			return assistantKey(final, resultReply, offset);
+			return assistantKey(final, offset);
 		});
 		return view;
 	}
@@ -706,21 +708,10 @@ export class TranscriptPresenter {
 			shell: { transcript },
 			display,
 		} = this.#host;
-		const reply = kind === "tool" && builtIn && isReplyWrite(spec.name, spec.args) === true;
 		if (!before && transcript.repairing && spec.replayResult && (kind === "tool" || spec.timestamp !== undefined)) {
 			const block = transcript.reuse(`${kind}:${spec.id}`, candidate => {
 				const match = (candidate as EntryTagged)[kToolMatch];
-				if (!match || match.kind !== kind || !!match.pending.reply !== reply || !match.matches(spec, builtIn))
-					return false;
-				if (reply) {
-					const view = match.pending.reply!;
-					return (
-						view.finalized.peek() &&
-						!view.transient.peek() &&
-						!!this.#reactionTarget === !!(candidate as EntryTagged)[kAssistantReaction] &&
-						Bun.deepEquals(view.linkTargets.peek(), this.#host.linkTargets(), true)
-					);
-				}
+				if (!match || match.kind !== kind || !match.matches(spec, builtIn)) return false;
 				const call = match.pending.call!;
 				if ((candidate as EntryTagged)[kToolStrike]?.()) return false;
 				// A sealed live poll/snapshot cannot be displaced, unlike one replayed from its result.
@@ -728,13 +719,12 @@ export class TranscriptPresenter {
 				return !(
 					call.facts.sealed() &&
 					!result.isError &&
-					((call.name === "wait" && isWaitingPollDetails(result.details)) ||
+					((call.name === "wait" && isOpenWaitDetails(result.details)) ||
 						(call.name === "todo" && isRecord(result.details) && Array.isArray(result.details.phases)))
 				);
 			});
 			if (block) {
 				const pending = (block as EntryTagged)[kToolMatch]!.pending;
-				if (reply) this.#reuseAssistantReaction(block);
 				// Only the promised replay delivery is redundant. Later frames, including a real live
 				// update to this handle, go through its original presenter.
 				let expected: ToolCallResult | undefined = spec.replayResult;
@@ -762,10 +752,8 @@ export class TranscriptPresenter {
 			}
 		}
 
-		const mounted = reply ? this.#presentReplyWrite(spec, before) : this.#presentCard(spec, builtIn, before);
-		let replyId = spec.id;
-		let replyArgs = spec.args;
-		let replyResult: ToolCallResult | undefined;
+		const mounted = this.#presentCard(spec, builtIn, before);
+		const call = mounted.call;
 		const label = spec.tool?.label;
 		const hooks = spec.tool as Partial<LegacyToolRenderer> | undefined;
 		const renderCall = hooks?.renderCall;
@@ -776,31 +764,15 @@ export class TranscriptPresenter {
 		const shellViz = display.shellVisualization.peek();
 		const markdown = display.mcpMarkdown.peek();
 		const projectionKey = this.#obfuscator()?.projectionKey;
-		const pending: PendingTool = mounted.reply
-			? {
-					...mounted,
-					updateArgs: (value, callId, timestamp) => {
-						replyArgs = value;
-						mounted.updateArgs(value, callId, timestamp);
-					},
-					updateResult: (result, partial, callId, at) => {
-						replyResult = partial ? undefined : result;
-						mounted.updateResult(result, partial, callId, at);
-					},
-					rename: newId => {
-						replyId = newId;
-					},
-				}
-			: mounted;
 		const { name, cwd, timestamp, tool } = spec;
 		(mounted.block as EntryTagged)[kToolMatch] = {
 			kind,
-			pending,
+			pending: mounted,
 			matches: (desired, builtin) => {
 				const desiredHooks = desired.tool as Partial<LegacyToolRenderer> | undefined;
 				return (
 					builtIn === builtin &&
-					(mounted.call?.id ?? replyId) === desired.id &&
+					call.id === desired.id &&
 					name === desired.name &&
 					cwd === desired.cwd &&
 					(timestamp === undefined || desired.timestamp === undefined || timestamp === desired.timestamp) &&
@@ -813,30 +785,27 @@ export class TranscriptPresenter {
 					editMode === toolEditMode(desired.name, desired.tool) &&
 					(name !== "bash" || shellViz === display.shellVisualization.peek()) &&
 					(!name.startsWith("mcp__") || markdown === display.mcpMarkdown.peek()) &&
-					Bun.deepEquals(mounted.call ? mounted.call.args : replyArgs, desired.args, true) &&
-					(mounted.call
-						? mounted.call.matchesCompletion(desired.replayResult)
-						: replyResult !== undefined && sameToolResult(replyResult, desired.replayResult)) &&
+					Bun.deepEquals(call.args, desired.args, true) &&
+					call.matchesCompletion(desired.replayResult) &&
 					(projectionKey === this.#obfuscator()?.projectionKey ||
-						(mounted.call !== undefined &&
-							Bun.deepEquals(
-								mounted.call.facts.args(),
-								providerDisplayData(desired.args, this.#obfuscator()),
-								true,
-							) &&
+						(Bun.deepEquals(call.facts.args(), providerDisplayData(desired.args, this.#obfuscator()), true) &&
 							sameToolResult(
-								mounted.call.facts.result(),
+								call.facts.result(),
 								providerDisplayData(desired.replayResult, this.#obfuscator()),
 							)))
 				);
 			},
 		};
-		this.register(mounted.block, { kind: "tool", tool: pending });
-		transcript.remember(mounted.block, () => `${kind}:${mounted.call?.id ?? replyId}`);
-		return pending;
+		this.register(mounted.block, { kind: "tool", tool: mounted });
+		transcript.remember(mounted.block, () => `${kind}:${call.id}`);
+		return mounted;
 	}
 
-	#presentCard(spec: ToolCallSpec, builtIn: boolean, before: TranscriptBlock | undefined): PendingTool {
+	#presentCard(
+		spec: ToolCallSpec,
+		builtIn: boolean,
+		before: TranscriptBlock | undefined,
+	): PendingTool & { readonly call: ToolCall } {
 		const { display } = this.#host;
 		const renderer = builtIn ? undefined : legacyRenderer(spec.tool);
 		// A same-named tool that is not the built-in (an extension's) without hooks draws the
@@ -919,7 +888,7 @@ export class TranscriptPresenter {
 		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
-			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
+			if (spec.name === "wait" && result.isError !== true && isOpenWaitDetails(result.details)) return;
 			this.#settle(block);
 		};
 		return {
@@ -990,46 +959,6 @@ export class TranscriptPresenter {
 			pending.updateResult(change.result, false, change.id, at);
 			pending.seal();
 		}
-	}
-
-	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */
-	#presentReplyWrite(spec: ToolCallSpec, before: TranscriptBlock | undefined): PendingTool {
-		const view = this.presentAssistant(undefined, before ? { before } : {});
-		let content: string | undefined;
-		let error: string | undefined;
-		const show = (args: unknown) => {
-			const next = isRecord(args) && typeof args.content === "string" ? args.content : "";
-			if (next === content) return;
-			content = next;
-			view.message.set(replyDisplayMessage(next, error));
-		};
-		show(spec.args);
-		view.transient.set(true);
-		return {
-			block: view.block,
-			reply: view,
-			updateArgs: show,
-			updateStreamPreview: () => {},
-			updateResult: (result, partial) => {
-				if (partial) return;
-				view.transient.set(false);
-				const nextError = result.isError
-					? result.content.map(part => part.text ?? "").join("") || "Write failed"
-					: undefined;
-				if (nextError !== error) {
-					error = nextError;
-					view.message.set(replyDisplayMessage(content ?? "", error));
-				}
-				view.finalized.set(true);
-			},
-			setArgsComplete: () => view.transient.set(false),
-			setExecutionStarted: () => {},
-			parkAsBackground: () => {},
-			seal: () => {
-				view.transient.set(false);
-				view.finalized.set(true);
-			},
-		};
 	}
 
 	/** The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. */

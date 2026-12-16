@@ -2,7 +2,6 @@ import { afterEach, describe, expect, onTestFinished, setSystemTime, spyOn, test
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -251,13 +250,11 @@ describe("ModelBrowser search ranking", () => {
 		expect(row).not.toContain(model.id);
 	});
 
-	test("searching a connected account name finds its model rather than the same ID on another provider", () => {
-		const name = "Example Cloud subscription";
-		spyOn(authRules, "providerConnectedName").mockImplementation(key => (key === "example-cloud" ? name : undefined));
-		const browser = makeBrowser([makeModel("example-key/example-v4"), makeModel("example-cloud/example-v4")]);
-		browser.setQuery(name);
+	test("searching a provider display name finds its model rather than the same ID on another provider", () => {
+		const browser = makeBrowser([makeModel("google/example-v4"), makeModel("google-ai-ultra/example-v4")]);
+		browser.setQuery("Google AI Ultra");
 		expect(browser.visible.flatMap(row => (isSeparator(row) ? [] : [row.selector]))).toEqual([
-			"example-cloud/example-v4",
+			"google-ai-ultra/example-v4",
 		]);
 	});
 
@@ -619,19 +616,19 @@ describe("Factory Droid credits", () => {
 		try {
 			at(startsAt - 1000);
 			const both = search([charged(), freed()]);
-			expect(both()).toContain("factory-droid/kilo");
-			expect(both()).not.toContain("factory-droid/mango");
+			expect(both()).toContain("Factory Droid/kilo");
+			expect(both()).not.toContain("Factory Droid/mango");
 			at(startsAt);
-			expect(both()).not.toContain("factory-droid/kilo");
+			expect(both()).not.toContain("Factory Droid/kilo");
 			at(endsAt);
-			expect(both()).toContain("factory-droid/mango");
+			expect(both()).toContain("Factory Droid/mango");
 
 			// The only dated card belongs to a row the query never showed.
 			at(endsAt - 1000);
 			const hidden = search([freed()]);
-			expect(hidden()).not.toContain("factory-droid/mango");
+			expect(hidden()).not.toContain("Factory Droid/mango");
 			at(endsAt);
-			expect(hidden()).toContain("factory-droid/mango");
+			expect(hidden()).toContain("Factory Droid/mango");
 		} finally {
 			setSystemTime();
 		}
@@ -685,8 +682,9 @@ describe("serviceTierFor", () => {
 			makeModel("openai-codex/gpt-6-astra", { api: "openai-codex-responses", reasoning: true, serviceTiers });
 
 		expect(tierFor(openai, firstParty)).toBe("ultrafast");
-		// Codex realizes it only when discovery advertises it, so the browser must not label a dropped tier.
-		expect(tierFor(openai, codex())).toBeUndefined();
+		// Codex sends Ultrafast only when discovery advertises it; the selection degrades to Fast otherwise.
+		expect(tierFor(openai, codex())).toBe("priority");
+		expect(tierFor(openai, codex(["priority"]))).toBe("priority");
 		expect(tierFor(openai, codex(["ultrafast"]))).toBe("ultrafast");
 		expect(tierFor(openai, anthropic)).toBeUndefined();
 		// Anthropic realizes priority through fast mode, so no served tier is ever recorded for it.

@@ -73,8 +73,7 @@ describe("advisor auto thinking level", () => {
 			expect(advisor.state.thinkingLevel).toBe(initialEffort);
 			if (initial === AUTO_THINKING) expect(initialEffort).not.toBe(Effort.Medium);
 			const setModel = vi.spyOn(advisor, "setModel");
-			const invalidate =
-				advisor.appendOnlyContext && vi.spyOn(advisor.appendOnlyContext, "invalidateForModelChange");
+			const recommit = vi.spyOn(advisor, "commitWireTools");
 			const previousMessages = advisor.state.messages.length;
 			s.setThinkingLevel(target === "off" ? ThinkingLevel.Off : target === "auto" ? AUTO_THINKING : Effort.Low);
 			const expected = target === "off" ? Effort.Medium : toReasoningEffort(s.thinkingLevel);
@@ -84,7 +83,7 @@ describe("advisor auto thinking level", () => {
 			expect(s.getAdvisorAgent()).toBe(advisor);
 			expect(advisor.state.thinkingLevel).toBe(expected);
 			expect(setModel).not.toHaveBeenCalled();
-			expect(invalidate?.mock.calls.length ?? 0).toBe(0);
+			expect(recommit).not.toHaveBeenCalled();
 			expect(advisor.state.messages.length).toBeGreaterThanOrEqual(previousMessages);
 			expect(s.formatAdvisorHistoryAsText()).toContain(`Thinking Level: ${expected}`);
 			if (target === "off") {

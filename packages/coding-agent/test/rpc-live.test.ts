@@ -212,7 +212,8 @@ describe("live commands over RPC", () => {
 				type: "response",
 				command: "live_connect",
 				success: true,
-				data: { voice: "sol", sdpAnswer: "answer to v=0 offer" },
+				// No `live.voice`: the account's selected voice, so no voice is named.
+				data: { sdpAnswer: "answer to v=0 offer" },
 			});
 			expect(await command({ type: "live_stop" })).toMatchObject({ success: true });
 			seen.length = 0;
@@ -221,7 +222,7 @@ describe("live commands over RPC", () => {
 				type: "response",
 				command: "live_start",
 				success: true,
-				data: { voice: "sol" },
+				data: {},
 			});
 			expect(seen.filter(frame => String(frame.type).startsWith("live_"))).toEqual([
 				{ type: "live_phase", phase: "connecting" },
@@ -241,7 +242,6 @@ describe("live commands over RPC", () => {
 			expect(await child.exited).toBe(0);
 			expect(seen.at(-1)).toEqual({ type: "live_end" });
 			expect(await Bun.file(path.join(dir, "live-stopped.json")).json()).toEqual({
-				voice: "sol",
 				instructions: "Hey {{firstName}}",
 			});
 		} finally {

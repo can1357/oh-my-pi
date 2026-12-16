@@ -1,5 +1,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import {
+	customMessageEntryMessage,
+	isUserRequestEntry,
+	liveTranscriptEntryMessage,
+	textContent,
+} from "./transcript/transcript-entry";
+import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -33,8 +39,9 @@ import {
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
-import { isIdleCompactionMarkerInfo } from "./compaction/labels";
-import { createCompactionMarker } from "./transcript/idle-compaction-marker";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
+import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -237,6 +244,8 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** In the interactive replay only, project finished voice turns from journal metadata. */
+	includeLiveTranscript?: boolean;
 	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
@@ -276,7 +285,10 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "includeLiveTranscript"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -665,16 +677,31 @@ export function buildBranchContext(
 			) {
 				return;
 			}
+			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {
+				// The compaction commit can append a hidden eval snapshot before the old marker.
+				const index = messages.length - (isEvalStateContext(messages.at(-1)) ? 2 : 1);
+				const summary = messages[index];
+				if (summary?.role === "compactionSummary") {
+					const idle = pairedIdleCompaction(summary, entry.details);
+					if (idle) {
+						messages[index] = { ...summary, idle };
+						return;
+					}
+				}
+			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
-		} else if (
-			options?.transcript &&
-			entry.type === "custom" &&
-			entry.customType === SHAKE_DELTA_TYPE &&
-			isRecord(entry.data) &&
-			isIdleCompactionMarkerInfo(entry.data.marker)
-		) {
-			pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+		} else if (options?.transcript && entry.type === "custom") {
+			if (
+				entry.customType === SHAKE_DELTA_TYPE &&
+				isRecord(entry.data) &&
+				isIdleCompactionMarkerInfo(entry.data.marker)
+			) {
+				pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+			} else if (options.includeLiveTranscript && entry.customType === LIVE_TRANSCRIPT_ENTRY_TYPE) {
+				const message = liveTranscriptEntryMessage(entry.data, entry.timestamp);
+				if (message) pushMessage(message);
+			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
@@ -714,6 +741,7 @@ export function buildBranchContext(
 							warning: entry.warning,
 							method: entry.method,
 							tokensAfter: entry.tokensAfter,
+							idle: entry.idle,
 						},
 					),
 				);
@@ -818,6 +846,7 @@ export function buildBranchContext(
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
+				idle: compaction.idle,
 				historyRewriteAt,
 			},
 		);
