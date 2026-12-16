@@ -1419,7 +1419,7 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
 	});
 
-	it("rejects a bar-grid viewport that cannot fit its bars and figure columns", () => {
+	it("rejects a bar-grid viewport that cannot fit its bars, figures and row labels", () => {
 		const table = analyzeTable(
 			["Implementation", "Startup", "Memory", "Compile", "Peak", "Requests", "Disk"],
 			Array.from({ length: 14 }, (_, at) => [
@@ -1438,10 +1438,14 @@ describe("chart width", () => {
 		expect(spec.series).toHaveLength(6);
 		expect(spec.categories).toHaveLength(14);
 		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
-		const svg = renderChartSvg(spec, { width: 382 });
-		expect(svg).toContain('viewBox="0 0 382 ');
+		expect(() => renderChartSvg(spec, { width: 382 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 411 });
+		expect(svg).toContain('viewBox="0 0 411 ');
 		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
 		expect(outside(svg)).toEqual([]);
+		const rowLabels = labels(svg).filter(label => label.size === 13 && !label.bold);
+		expect(rowLabels).toHaveLength(14);
+		expect(rowLabels.every(label => label.content.length > 0)).toBe(true);
 	});
 
 	it("thins histogram bin labels to fit narrow bin spacing", () => {

@@ -3035,8 +3035,8 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		: spec.width - 2 * PAD - 10 - series.length * (MIN_BAR_ROOM + FIGURE_GAP + MIN_GRID_FIGURE_ROOM);
 	requireChartWidth(
 		spec.width,
-		spec.width - labelLimit + (heat ? MIN_LABEL_COLUMN : 0),
-		heat ? "this heatmap's row labels and series columns" : "this small-multiples chart's bars and figures",
+		spec.width - labelLimit + MIN_LABEL_COLUMN,
+		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
 	const left = PAD + layout.width + 10;
