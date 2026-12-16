@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKeyResolver, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
@@ -50,7 +50,11 @@ const claudeOnVertex = buildModel({
 });
 const geminiOnOpenRouter = gemini("openrouter", "openai-completions", "https://openrouter.ai/api/v1");
 
-function session(models: Model<Api>[], roles: Record<string, string> = {}): ToolSession {
+function session(
+	models: Model<Api>[],
+	roles: Record<string, string> = {},
+	resolver: ApiKeyResolver = async () => "test-key",
+): ToolSession {
 	const settings = Settings.isolated({});
 	for (const [role, selector] of Object.entries(roles)) settings.setModelRole(role, selector);
 	const active = claudeOnVertex;
@@ -65,7 +69,7 @@ function session(models: Model<Api>[], roles: Record<string, string> = {}): Tool
 		modelRegistry: {
 			getAvailable: () => models,
 			getAvailableForProviders: (providers: Set<string>) => models.filter(model => providers.has(model.provider)),
-			resolver: () => async () => "test-key",
+			resolver: () => resolver,
 		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
 	} as ToolSession;
 }
@@ -332,6 +336,59 @@ describe("askVideoQuestion", () => {
 		// A file-backed Blob streams from disk; a materialized buffer would hold the whole clip in memory.
 		expect(uploaded).toBeInstanceOf(Blob);
 		expect(uploadedBytes).toEqual(reencoded);
+	});
+
+	it("keeps a Files API question on the credential that uploaded the video", async () => {
+		const clip = path.join(testDir, "clip.mp4");
+		await Bun.write(clip, new Uint8Array([1, 2, 3, 4]));
+		const uploadKeys: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/upload/v1beta/files")) {
+				uploadKeys.push(new Headers(init.headers).get("x-goog-api-key") ?? "");
+				return new Response(null, { headers: { "X-Goog-Upload-URL": "https://upload.example.test/u" } });
+			}
+			if (url === "https://upload.example.test/u") {
+				return Response.json({
+					file: {
+						name: "files/clip-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+						mimeType: "video/mp4",
+						expirationTime: "2026-12-03T00:00:00Z",
+						state: "ACTIVE",
+					},
+				});
+			}
+			return new Response(null, { status: 200 });
+		};
+		// The first resolve picks project A; any retry after a failure rotates to project B.
+		const rotating = session([aiStudio], {}, ({ error }) =>
+			error === undefined ? "key-project-a" : "key-project-b",
+		);
+		const servedKeys: unknown[] = [];
+		const stub = completion(geminiPayload);
+		const completeImpl = (async (model: Model<Api>, context: unknown, options: Record<string, unknown>) => {
+			const apiKey = options.apiKey as ApiKeyResolver;
+			servedKeys.push(await apiKey({ lastChance: false, error: undefined }));
+			servedKeys.push(await apiKey({ lastChance: true, error: new Error("429 quota exhausted") }));
+			return stub.fn(model, context as never, options);
+		}) as unknown as typeof completeSimple;
+		await askVideoQuestion(
+			rotating,
+			{ model: aiStudio, selectedPattern: undefined },
+			{ kind: "file", absolutePath: clip, sizeBytes: 4, range: { kind: "range", start: 0, end: 30, raw: "" } },
+			"What happens?",
+			undefined,
+			{
+				completeImpl,
+				fetchImpl,
+				transcodeVideo: async (_input, _range, _maxBytes, out) => {
+					await Bun.write(out, new Uint8Array([9, 8, 7]));
+				},
+			},
+		);
+		expect(uploadKeys).toEqual(["key-project-a"]);
+		expect(servedKeys).toEqual(["key-project-a", "key-project-a"]);
 	});
 
 	it("fails instead of answering when the video never reaches the request", async () => {

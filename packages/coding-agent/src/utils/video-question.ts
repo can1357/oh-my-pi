@@ -507,6 +507,9 @@ export async function askVideoQuestion(
 
 		const { apiKey, initialKey, bearer } = await resolveApiKey(session, model, signal);
 		const videoPart = await staticVideoPart(model, source, bearer, deps, cleanup, signal);
+		// A Files API upload lives in the uploading key's project, so the request stays on that credential;
+		// a YouTube URI and inline bytes travel with any key and keep the resolver's rotation.
+		const uploaded = source.kind !== "youtube" && "fileData" in videoPart;
 		let attached = false;
 		session.costGate?.admit();
 		const journal = journalCompletion(session.sessionManager, { purpose: "video-question" });
@@ -517,7 +520,11 @@ export async function askVideoQuestion(
 				messages: [{ role: "user", content: withClipOffsetNote(source, question), timestamp: Date.now() }],
 			},
 			{
-				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
+				apiKey: uploaded
+					? () => initialKey
+					: typeof apiKey === "function"
+						? seedApiKeyResolver(initialKey, apiKey)
+						: apiKey,
 				signal,
 				reasoning,
 				// The context has no video block; the part goes ahead of the question in the only user turn.

@@ -59,8 +59,9 @@ export function readNeedsModelRegistry(readPath: string, fetchEnabled: boolean):
 	return entries.some(entry => {
 		if (splitImageQuestionTarget(expandFileUrlTarget(entry)).question) return true;
 		if (!fetchEnabled) return false;
-		const urlTarget = parseReadUrlTarget(entry);
+		// A video question owns its whole `?q=` text, so `1:23:45` in it is not a read selector.
 		if (splitVideoUrlQuestionTarget(entry) !== null) return true;
+		const urlTarget = parseReadUrlTarget(entry);
 		return urlTarget !== null && parseXUrl(urlTarget.path) !== null;
 	});
 }
