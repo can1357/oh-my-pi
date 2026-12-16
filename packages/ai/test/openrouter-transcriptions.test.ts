@@ -3,34 +3,9 @@ import { ValidationError } from "@oh-my-pi/pi-ai/error";
 import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { captureFetch } from "./helpers/uai9";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 8, 7]);
-
-interface Captured {
-	url: string;
-	proxy: unknown;
-	authorization: string | null;
-	contentType: string | null;
-	body: { input_audio?: { data: string; format: string }; [key: string]: unknown };
-}
-
-function upstream(respond: () => Response): { fetch: FetchImpl; calls: Captured[] } {
-	const calls: Captured[] = [];
-	const fetch: FetchImpl = async (input, init) => {
-		if (typeof init?.body !== "string") throw new Error("expected a JSON body");
-		const headers = new Headers(init.headers);
-		calls.push({
-			url: String(input),
-			proxy: init && "proxy" in init ? init.proxy : undefined,
-			authorization: headers.get("authorization"),
-			contentType: headers.get("content-type"),
-			body: JSON.parse(init.body),
-		});
-		return respond();
-	};
-	return { fetch, calls };
-}
 
 describe("openrouter-transcriptions runner", () => {
 	it("is dispatchable and backs the Kilo stt rows", () => {
@@ -46,7 +21,7 @@ describe("openrouter-transcriptions runner", () => {
 	});
 
 	it("posts JSON input_audio with the wav format and decodes text and billed usage", async () => {
-		const { fetch, calls } = upstream(() =>
+		const { fetch, requests: calls } = captureFetch(() =>
 			Response.json({ text: "Hello brave world.", usage: { seconds: 2, cost: 0.0004 } }),
 		);
 		const model = getBundledModel("kilo", "nvidia/parakeet-tdt-0.6b-v3");
@@ -67,8 +42,8 @@ describe("openrouter-transcriptions runner", () => {
 		expect(result.usage.cost.total).toBe(0.0004);
 		expect(calls).toHaveLength(1);
 		expect(calls[0].url).toBe("https://api.kilo.ai/api/gateway/audio/transcriptions");
-		expect(calls[0].authorization).toBe("Bearer kilo-key");
-		expect(calls[0].contentType).toBe("application/json");
+		expect(calls[0].headers.get("authorization")).toBe("Bearer kilo-key");
+		expect(calls[0].headers.get("content-type")).toBe("application/json");
 		expect(calls[0].body).toEqual({
 			model: "nvidia/parakeet-tdt-0.6b-v3",
 			input_audio: { data: AUDIO.toBase64(), format: "wav" },
@@ -79,7 +54,7 @@ describe("openrouter-transcriptions runner", () => {
 	});
 
 	it("maps MIME types to input_audio formats and rejects unknown ones before sending", async () => {
-		const { fetch, calls } = upstream(() => Response.json({ text: "ok" }));
+		const { fetch, requests: calls } = captureFetch(() => Response.json({ text: "ok" }));
 		const model = getBundledModel("kilo", "openai/whisper-large-v3-turbo");
 		for (const [mimeType, format] of [
 			["audio/mpeg", "mp3"],
@@ -87,7 +62,9 @@ describe("openrouter-transcriptions runner", () => {
 			["audio/x-m4a", "m4a"],
 		] as const) {
 			await transcribeAudio(model, { audio: AUDIO, mimeType, responseFormat: "json" }, { apiKey: "k", fetch });
-			expect(calls.at(-1)?.body.input_audio?.format).toBe(format);
+			expect((calls.at(-1)?.body as { input_audio?: { format: string } } | undefined)?.input_audio?.format).toBe(
+				format,
+			);
 		}
 		expect(calls[0].url).toBe("https://api.kilo.ai/api/gateway/audio/transcriptions");
 		const count = calls.length;
@@ -100,7 +77,7 @@ describe("openrouter-transcriptions runner", () => {
 	});
 
 	it("rejects verbose_json before sending instead of returning a plain transcript", async () => {
-		const { fetch, calls } = upstream(() => Response.json({ text: "ok" }));
+		const { fetch, requests: calls } = captureFetch(() => Response.json({ text: "ok" }));
 		await expect(
 			transcribeAudio(
 				getBundledModel("kilo", "openai/whisper-large-v3-turbo"),
@@ -112,7 +89,7 @@ describe("openrouter-transcriptions runner", () => {
 	});
 
 	it("surfaces a 402 credit refusal with its message and code", async () => {
-		const { fetch } = upstream(() =>
+		const { fetch } = captureFetch(() =>
 			Response.json({ error: { message: "Low Credit Warning", code: "insufficient_credits" } }, { status: 402 }),
 		);
 		const error = await transcribeAudio(
@@ -137,7 +114,7 @@ describe("openrouter-transcriptions runner", () => {
 		it("routes the request through the provider's PI_PROXY_KILO proxy", async () => {
 			Bun.env.PI_PROXY_KILO = "http://127.0.0.1:7890";
 			__resetProxyCache();
-			const { fetch, calls } = upstream(() => Response.json({ text: "hi" }));
+			const { fetch, requests: calls } = captureFetch(() => Response.json({ text: "hi" }));
 			await transcribeAudio(
 				getBundledModel("kilo", "nvidia/parakeet-tdt-0.6b-v3"),
 				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },

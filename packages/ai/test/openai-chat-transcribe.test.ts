@@ -3,6 +3,7 @@ import { ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { captureFetch } from "./helpers/uai9";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 5, 6, 7, 8]);
 
@@ -33,17 +34,6 @@ function sse(text: string, finishReason = "stop", completionTokens = 14): Respon
 	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-function upstream(respond: () => Response): { fetch: FetchImpl; bodies: CapturedBody[]; urls: string[] } {
-	const bodies: CapturedBody[] = [];
-	const urls: string[] = [];
-	const fetch: FetchImpl = async (input, init) => {
-		urls.push(String(input));
-		if (typeof init?.body === "string") bodies.push(JSON.parse(init.body));
-		return respond();
-	};
-	return { fetch, bodies, urls };
-}
-
 describe("openai-chat-transcribe runner", () => {
 	it("is dispatchable and backs Kilo's free Nemotron Omni dictation row", () => {
 		expect(isTranscriptionApi("openai-chat-transcribe")).toBe(true);
@@ -56,7 +46,7 @@ describe("openai-chat-transcribe runner", () => {
 	});
 
 	it("sends an input_audio part ahead of the instruction to the chat model and unwraps the reply", async () => {
-		const { fetch, bodies, urls } = upstream(() => sse('"The quick brown fox."'));
+		const { fetch, requests } = captureFetch(() => sse('"The quick brown fox."'));
 		const result = await transcribeAudio(
 			getBundledModel("kilo", "nemotron-omni-transcribe"),
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json", language: "pt-BR", prompt: "omp-kilo-hint" },
@@ -66,8 +56,8 @@ describe("openai-chat-transcribe runner", () => {
 		expect(result.usage.input).toBe(81);
 		expect(result.usage.output).toBe(14);
 
-		expect(urls).toEqual(["https://api.kilo.ai/api/gateway/chat/completions"]);
-		const [body] = bodies;
+		expect(requests.map(request => request.url)).toEqual(["https://api.kilo.ai/api/gateway/chat/completions"]);
+		const body = requests[0]!.body as CapturedBody;
 		expect(body.model).toBe("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free");
 		expect(body.tools).toBeUndefined();
 		expect(body.temperature).toBe(0);
@@ -78,7 +68,9 @@ describe("openai-chat-transcribe runner", () => {
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
 			{ apiKey: "kilo-key", fetch },
 		);
-		const unhinted = bodies[1].messages.find(message => message.role === "system" || message.role === "developer");
+		const unhinted = (requests[1]!.body as CapturedBody).messages.find(
+			message => message.role === "system" || message.role === "developer",
+		);
 		expect(system?.content).toEqual(unhinted?.content);
 		const user = body.messages.filter(message => message.role === "user");
 		expect(user).toHaveLength(1);
@@ -114,7 +106,7 @@ describe("openai-chat-transcribe runner", () => {
 	});
 
 	it("surfaces an HTTP failure as a TranscriptionApiError with its status", async () => {
-		const { fetch } = upstream(() =>
+		const { fetch } = captureFetch(() =>
 			Response.json({ error: { message: "Add credits to continue", code: 402 } }, { status: 402 }),
 		);
 		const error = await transcribeAudio(
@@ -127,31 +119,31 @@ describe("openai-chat-transcribe runner", () => {
 	});
 
 	it("leaves hint lines out of the prompt when no language or context is given", async () => {
-		const { fetch, bodies } = upstream(() => sse("hi"));
+		const { fetch, requests } = captureFetch(() => sse("hi"));
 		await transcribeAudio(
 			getBundledModel("kilo", "nemotron-omni-transcribe"),
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
 			{ apiKey: "k", fetch },
 		);
-		const user = bodies[0].messages.find(message => message.role === "user");
+		const user = (requests[0]!.body as CapturedBody).messages.find(message => message.role === "user");
 		const [, instruction] = (user?.content ?? []) as { text?: string }[];
 		// Only the base instruction remains: no language or spelling-context line follows it.
 		expect(instruction.text?.split("\n").filter(line => line.trim())).toHaveLength(1);
 	});
 
 	it("returns an empty transcript for a silent recording without re-sending it", async () => {
-		const { fetch, urls } = upstream(() => sse("", "stop", 0));
+		const { fetch, requests } = captureFetch(() => sse("", "stop", 0));
 		const result = await transcribeAudio(
 			getBundledModel("kilo", "nemotron-omni-transcribe"),
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
 			{ apiKey: "k", fetch },
 		);
 		expect(result.text).toBe("");
-		expect(urls).toHaveLength(1);
+		expect(requests).toHaveLength(1);
 	});
 
 	it("fails a token-limited reply instead of returning a partial transcript", async () => {
-		const { fetch } = upstream(() => sse("The quick brown", "length"));
+		const { fetch } = captureFetch(() => sse("The quick brown", "length"));
 		await expect(
 			transcribeAudio(
 				getBundledModel("kilo", "nemotron-omni-transcribe"),
@@ -162,7 +154,7 @@ describe("openai-chat-transcribe runner", () => {
 	});
 
 	it("rejects verbose_json before sending", async () => {
-		const { fetch, urls } = upstream(() => sse("x"));
+		const { fetch, requests } = captureFetch(() => sse("x"));
 		await expect(
 			transcribeAudio(
 				getBundledModel("kilo", "nemotron-omni-transcribe"),
@@ -170,11 +162,11 @@ describe("openai-chat-transcribe runner", () => {
 				{ apiKey: "k", fetch },
 			),
 		).rejects.toBeInstanceOf(ValidationError);
-		expect(urls).toHaveLength(0);
+		expect(requests).toHaveLength(0);
 	});
 
 	it("rejects audio without an input_audio format before sending", async () => {
-		const { fetch, urls } = upstream(() => sse("x"));
+		const { fetch, requests } = captureFetch(() => sse("x"));
 		await expect(
 			transcribeAudio(
 				getBundledModel("kilo", "nemotron-omni-transcribe"),
@@ -182,11 +174,11 @@ describe("openai-chat-transcribe runner", () => {
 				{ apiKey: "k", fetch },
 			),
 		).rejects.toBeInstanceOf(ValidationError);
-		expect(urls).toHaveLength(0);
+		expect(requests).toHaveLength(0);
 	});
 
 	it("rejects audio the chat input_audio part cannot carry before sending", async () => {
-		const { fetch, urls } = upstream(() => sse("x"));
+		const { fetch, requests } = captureFetch(() => sse("x"));
 		for (const mimeType of ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg"]) {
 			await expect(
 				transcribeAudio(
@@ -196,6 +188,6 @@ describe("openai-chat-transcribe runner", () => {
 				),
 			).rejects.toBeInstanceOf(ValidationError);
 		}
-		expect(urls).toHaveLength(0);
+		expect(requests).toHaveLength(0);
 	});
 });
