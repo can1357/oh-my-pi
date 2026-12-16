@@ -63,6 +63,7 @@ describe("RPC plan mode", () => {
 			awaitUserBeforePlanDecision: () => {
 				awaitsUser = true;
 			},
+			setSessionSwitchReconciler: () => {},
 		};
 
 		// The plan the agent proposes: more lines than the approval previews.

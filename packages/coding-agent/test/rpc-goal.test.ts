@@ -516,6 +516,13 @@ describe("RPC goal command", () => {
 		await rpc.goal("create", { objective: "ship it" });
 		await rpc.prompt("/plan on");
 		expect((await rpc.getState()).planModeEnabled).toBe(false);
+
+		// Plan mode stays with its session: a new session starts outside it.
+		await rpc.goal("drop");
+		await rpc.prompt("/plan on");
+		expect((await rpc.getState()).planModeEnabled).toBe(true);
+		await rpc.newSession();
+		expect((await rpc.getState()).planModeEnabled).toBe(false);
 	}, 30_000);
 });
 

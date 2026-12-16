@@ -43,6 +43,7 @@ export type RpcPlanSession = Pick<
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "awaitUserBeforePlanDecision"
+	| "setSessionSwitchReconciler"
 >;
 
 export class RpcPlanController {
@@ -60,6 +61,12 @@ export class RpcPlanController {
 	constructor(session: RpcPlanSession, requestApproval: RpcPlanApprovalPrompt) {
 		this.#session = session;
 		this.#requestApproval = requestApproval;
+		// A new, switched or forked session starts outside plan mode: planning and an open review never carry over.
+		session.setSessionSwitchReconciler(async () => {
+			this.#review?.abort();
+			session.setPlanProposalHandler(null);
+			session.setPlanModeState(undefined);
+		});
 	}
 
 	/**
