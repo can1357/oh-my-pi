@@ -157,20 +157,22 @@ class Engine implements Matcher {
 	/** Whether a match starts at or after `from`. */
 	test(text: string, from: number): boolean {
 		if (this.regular) {
-			return (!this.#required || this.#required(text, from)) && this.#firstMatchEnd(text, from) >= 0;
+			const start = this.#required?.(text, from) ?? from;
+			return start >= 0 && this.#firstMatchEnd(text, start) >= 0;
 		}
 		return this.match(text, from) !== undefined;
 	}
 
 	/** The match JavaScript finds when searching from `from`. */
 	match(text: string, from: number): BacktrackMatch | undefined {
-		if (this.#required && !this.#required(text, from)) {
+		const start = this.#required?.(text, from) ?? from;
+		if (start < 0) {
 			this.#backtracker.release();
 			return undefined;
 		}
-		const probed = this.#anchored ? from : this.#backtracker.probe(text, from);
+		const probed = this.#anchored ? start : this.#backtracker.probe(text, start);
 		let match: BacktrackMatch | undefined;
-		if (typeof probed === "number") match = this.#anchored ? this.#matchAt(text, from) : this.#search(text, probed);
+		if (typeof probed === "number") match = this.#anchored ? this.#matchAt(text, start) : this.#search(text, probed);
 		else if (probed) return probed;
 		// Finding nothing ends a scan of `text`: let go of it and of its memo.
 		if (!match) this.#backtracker.release();

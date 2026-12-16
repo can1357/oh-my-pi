@@ -49,14 +49,27 @@ const WINDOW_ROLES: ActRoles = {
 	wrapper: node => AX_WRAPPER_ROLES[node.role] === true,
 };
 
-/** A quoted AX string at the start of `rest` (`"…"` with `\"` and `\\` escapes) and what follows it. */
+/** Letters `ax()` writes after a backslash for a control character; any other escaped character stands for itself. */
+const AX_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+
+/**
+ * A quoted AX string at the start of `rest` and what follows it: `"…"` with the escapes the native writer emits
+ * (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX` for other control characters).
+ */
 function readQuoted(rest: string): [string, string] | undefined {
 	if (!rest.startsWith('"')) return undefined;
 	let text = "";
 	for (let at = 1; at < rest.length; at++) {
 		const char = rest[at]!;
 		if (char === "\\" && at + 1 < rest.length) {
-			text += rest[++at];
+			const escaped = rest[++at]!;
+			const code = escaped === "u" ? /^[\da-f]{4}/i.exec(rest.slice(at + 1))?.[0] : undefined;
+			if (code) {
+				text += String.fromCharCode(Number.parseInt(code, 16));
+				at += code.length;
+			} else {
+				text += AX_ESCAPES[escaped] ?? escaped;
+			}
 		} else if (char === '"') {
 			// A long string goes on past the quote: `…`, then on macOS `(+N chars; (await computer.ref("eN")).value())`.
 			const after = rest
@@ -110,8 +123,8 @@ export function axCandidates(tree: string): ActCandidate[] {
 	return actCandidates(nestIndentedLines(tree, parseAxLine), WINDOW_ROLES);
 }
 
-/** Runs one direct computer call (a window or element handle hop at most) and returns its value. */
-export type ComputerCaller = (chain: ComputerCallStep[]) => Promise<unknown>;
+/** Runs a direct computer call, or reads an act target's AX tree and metadata together. */
+export type ComputerCaller = (request: ComputerCallStep[] | { readActTarget: string | number }) => Promise<unknown>;
 
 /** What `win.act` does with the element it picks. */
 export interface WindowActOptions {
@@ -148,12 +161,8 @@ function desktopRect(value: unknown): DesktopRect | undefined {
 	return width > 0 && height > 0 ? { x, y, width, height } : undefined;
 }
 
-/** Window `id` as the judge reads it (`{app, title}`), and where it is on the desktop. */
-async function windowInfo(
-	call: ComputerCaller,
-	id: string | number,
-): Promise<{ page: Record<string, string>; bounds?: DesktopRect }> {
-	const snapshot = await call([{ method: "window", args: [id] }]);
+/** A window as the judge reads it (`{app, title}`), and where it is on the desktop. */
+function windowInfo(snapshot: unknown): { page: Record<string, string>; bounds?: DesktopRect } {
 	if (!snapshot || typeof snapshot !== "object") return { page: { app: "", title: "" } };
 	const app = "app" in snapshot ? String(snapshot.app ?? "") : "";
 	const title = "title" in snapshot ? String(snapshot.title ?? "") : "";
@@ -211,12 +220,10 @@ export async function actInWindow(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	for (let attempt = 0; ; attempt++) {
-		const tree = await call([
-			{ method: "window", args: [id] },
-			{ method: "ax", args: [] },
-		]);
-		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
-		const { page, bounds } = await windowInfo(call, id);
+		const snapshot = await call({ readActTarget: id });
+		if (!snapshot || typeof snapshot !== "object" || !("tree" in snapshot) || typeof snapshot.tree !== "string")
+			throw new ToolError("win.act() needs the window's AX tree");
+		const { page, bounds } = windowInfo(snapshot);
 		const screen = bounds && seesScreens(session) ? () => windowScreen(session, call, id, bounds) : undefined;
 		try {
 			const decision = await pickTarget(
@@ -224,7 +231,7 @@ export async function actInWindow(
 				{
 					intent,
 					page,
-					candidates: axCandidates(tree),
+					candidates: axCandidates(snapshot.tree),
 					handle: "win",
 					verb: "press",
 					...(options.threshold === undefined ? {} : { threshold: options.threshold }),
@@ -255,6 +262,7 @@ export async function actInWindow(
 
 /**
  * Judge whether window `id` satisfies `condition`, from its app, title and a screenshot.
+ * Conditions can name values without matching their locale-specific formatting.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInWindow(
@@ -277,7 +285,7 @@ export async function expectInWindow(
 		session,
 		{
 			condition,
-			page: (await windowInfo(call, id)).page,
+			page: windowInfo(await call([{ method: "window", args: [id] }])).page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},

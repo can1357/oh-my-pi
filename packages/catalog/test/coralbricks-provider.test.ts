@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	CORALBRICKS_BASE_URL,
 	coralbricksModelManagerOptions,
@@ -176,6 +179,60 @@ describe("CoralBricks built-in provider", () => {
 
 	test("gates discovery on credentials because /v1/models is key-protected", () => {
 		expect(coralbricksModelManagerOptions({}).fetchDynamicModels).toBeUndefined();
+	});
+
+	test("declares the subscription roster with a required single slot", () => {
+		const entry = providerEntry("coralbricks-subscription");
+		expect(entry?.defaultModel).toBe("deepseek-v4.1-flash-value");
+		expect(entry?.envVars).toEqual(["CORAL_SUBSCRIPTION_KEY", "CORALBRICKS_SUBSCRIPTION_KEY"]);
+		expect(entry?.dynamicModelsAuthoritative).toBe(true);
+		expect(entry?.discovery).toBeUndefined();
+
+		const bundled = getBundledModels("coralbricks-subscription");
+		expect(bundled.map(model => model.id).sort()).toEqual([
+			"amazon-ergo-1.0-value",
+			"deepseek-v4.1-flash-abliterated",
+			"deepseek-v4.1-flash-value",
+		]);
+
+		expect(authPolicyFor("coralbricks-subscription")).toMatchObject({
+			maxInFlight: 1,
+			loginSubscription: true,
+		});
+	});
+
+	test("falls back to the bundled subscription roster when discovery fails", async () => {
+		await withTempDir(async tempDir => {
+			const fetch: FetchImpl = async () => new Response(null, { status: 503 });
+			const options = coralbricksModelManagerOptions({ apiKey, fetch }, "coralbricks-subscription");
+			const { models } = await resolveProviderModels(
+				{ ...options, cacheDbPath: path.join(tempDir, "models.db") },
+				"online",
+			);
+			expect(models.map(model => model.id).sort()).toEqual([
+				"amazon-ergo-1.0-value",
+				"deepseek-v4.1-flash-abliterated",
+				"deepseek-v4.1-flash-value",
+			]);
+			expect(models.find(model => model.id === "amazon-ergo-1.0-value")?.reasoning).toBe(false);
+			expect(models.find(model => model.id === "deepseek-v4.1-flash-abliterated")?.reasoning).toBe(true);
+		});
+	});
+
+	test("discovers the subscription roster under its own provider id", async () => {
+		const calls: [string, string | null][] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			calls.push([String(input), new Headers(init?.headers).get("authorization")]);
+			return Response.json({ data: [coralRow({ id: "deepseek-v4.1-flash-value" })] });
+		};
+		const options = coralbricksModelManagerOptions({ apiKey, fetch }, "coralbricks-subscription");
+		expect(options.providerId).toBe("coralbricks-subscription");
+
+		const models = await options.fetchDynamicModels?.();
+
+		expect(calls).toEqual([[DISCOVERY_URL, `Bearer ${apiKey}`]]);
+		expect(models?.map(model => model.provider)).toEqual(["coralbricks-subscription"]);
+		expect(models?.map(model => model.id)).toEqual(["deepseek-v4.1-flash-value"]);
 	});
 
 	test("keeps live modality removal and zero prices authoritative through the production manager merge", async () => {

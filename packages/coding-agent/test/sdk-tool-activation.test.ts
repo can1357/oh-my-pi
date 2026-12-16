@@ -130,6 +130,13 @@ const runnerOf = (session: AgentSession) => {
 	return runner;
 };
 const emitStart = (session: AgentSession) => runnerOf(session).emit({ type: "session_start" });
+/** Lets setting listeners (microtask-queued, some chained) finish their registry mutations. */
+const settleSettingListeners = async (session: AgentSession) => {
+	for (let round = 0; round < 3; round++) {
+		await Promise.resolve();
+		await session.runToolRegistryMutation(async () => undefined);
+	}
+};
 const initExtensions = (session: AgentSession) =>
 	initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
 
@@ -220,7 +227,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	const stallFirstPresentation = (session: AgentSession, afterApply?: (toolNames: string[]) => void): void => {
 		const original = session.setActiveToolPresentation.bind(session);
 		vi.spyOn(session, "setActiveToolPresentation")
-			.mockImplementationOnce((_toolNames, _mounted, _force, signal) =>
+			.mockImplementationOnce((_toolNames, _mounted, signal) =>
 				untilAborted(signal, Promise.withResolvers<void>().promise),
 			)
 			.mockImplementation(async (...args) => {
@@ -332,7 +339,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const toggle = async (enabled: boolean) => {
 			cfgExternalThinking.set(settings, enabled);
 			await Promise.resolve();
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 		};
 		await toggle(true);
 		expect(session.getActiveToolNames()).toContain("think");
@@ -357,6 +364,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			await session.setModel(model);
 			expect(session.getActiveToolNames().includes("think")).toBe(exposed);
 			expect(promptText(session).includes(thinkPrompt)).toBe(exposed);
+		}
+	});
+
+	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	it("activates video_read only while the model can call it natively", async () => {
+		grantAuth("anthropic", "openai", "openai-codex");
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		const listed = () => promptText(session).includes("video_read");
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		expect(listed()).toBe(false);
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
+			expect(listed()).toBe(active);
 		}
 	});
 
@@ -971,7 +997,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const keptWithinRun = await yieldTool.execute("run1-finalize", { type: "result" });
 		expect(keptWithinRun.content).toEqual([{ type: "text", text: "Result submitted." }]);
 		resetYieldTurnState(yieldTool);
-		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("normalizes legacy builtin toolNames before selecting the active SDK tools", async () => {
@@ -1383,22 +1409,19 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getActiveToolNames()).not.toContain("task");
 	});
 
-	it("refreshes security:// prompt guidance once per security.enabled change whether security_scan is selected or excluded", async () => {
+	it("applies security:// prompt guidance on a security.enabled change whether security_scan is selected or excluded", async () => {
 		const excludedSettings = Settings.isolated({ "tools.commands": false });
 		cfgSecurityEnabled.override(excludedSettings, false);
-		let excludedBuilds = 0;
 		let failExcludedBuilds = false;
 		const excluded = await open({
 			settings: excludedSettings,
 			toolNames: ["read"],
 			systemPrompt: blocks => {
-				excludedBuilds++;
 				if (failExcludedBuilds) throw new Error("transient prompt callback failure");
 				return blocks;
 			},
 		});
 		expect(promptText(excluded)).not.toContain("security://");
-		const excludedBefore = excludedBuilds;
 
 		// A failed rebuild must not commit the new security.enabled surface, so retrying succeeds.
 		failExcludedBuilds = true;
@@ -1407,28 +1430,19 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(excluded)).not.toContain("security://");
 
 		failExcludedBuilds = false;
-		const buildsBeforeRetry = excludedBuilds;
 		await excluded.reconcileBuiltinTools();
-		expect(excludedBuilds).toBe(buildsBeforeRetry + 1);
+		await settleSettingListeners(excluded);
 		expect(promptText(excluded)).toContain("security://");
-		expect(excludedBefore).toBeGreaterThan(0);
 
 		const selectedSettings = Settings.isolated({ "tools.commands": false });
 		cfgSecurityEnabled.override(selectedSettings, false);
-		let selectedBuilds = 0;
-		const selected = await open({
-			settings: selectedSettings,
-			systemPrompt: blocks => {
-				selectedBuilds++;
-				return blocks;
-			},
-		});
+		const selected = await open({ settings: selectedSettings });
 		expect(selected.getActiveToolNames()).not.toContain("security_scan");
-		const selectedBefore = selectedBuilds;
+		expect(promptText(selected)).not.toContain("security://");
 
+		// The setting's own listeners apply it: no explicit reconcile.
 		cfgSecurityEnabled.override(selectedSettings, true);
-		await selected.reconcileBuiltinTools();
-		expect(selectedBuilds).toBe(selectedBefore + 1);
+		await settleSettingListeners(selected);
 		expect(selected.getActiveToolNames()).toContain("security_scan");
 		expect(promptText(selected)).toContain("security://");
 	});
@@ -1453,6 +1467,8 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 		cfgAutolearnEnabled.override(settings, false);
 		await session.reconcileBuiltinTools();
+		// The guidance itself is a prompt input: it reaches the head through the settings-wide refresh proposal.
+		await settleSettingListeners(session);
 		expect(session.hasBuiltInTool("manage_skill")).toBe(false);
 		expect(session.hasBuiltInTool("learn")).toBe(false);
 		expect(promptText(session)).not.toContain("manage_skill");

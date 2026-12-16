@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	attribute,
 	buildContent,
+	changedRegions,
 	classify,
 	fromLines,
 	historySteps,
@@ -48,6 +49,36 @@ const CHANGELOG = "# Changelog\n## [Unreleased]\n### Fixed\n- old entry\n";
 const CODE = "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef c():\n    return 3\n";
 
 describe("selective commit attribution", () => {
+	it("keeps exact duplicate-line ties at a shared suffix boundary", () => {
+		const before = ["header", "old", "repeat", "footer"];
+		const after = ["header", "repeat", "repeat", "footer"];
+		expect(changedRegions(before, after)).toEqual([
+			{ i1: 1, i2: 2, j1: 1, j2: 1 },
+			{ i1: 3, i2: 3, j1: 2, j2: 3 },
+		]);
+		expect(changedRegions(after, before)).toEqual([
+			{ i1: 1, i2: 1, j1: 1, j2: 2 },
+			{ i1: 2, i2: 3, j1: 3, j2: 3 },
+		]);
+	});
+
+	it("keeps a large rewrite and a small later edit assigned to their own actors", () => {
+		const original = Array.from({ length: 400 }, (_, i) => `old line ${i}`);
+		const rewritten = Array.from({ length: 400 }, (_, i) => `new line ${i}`);
+		const footer = Array.from({ length: 1_000 }, (_, i) => `kept line ${i}`);
+		const head = ["header", ...original, ...footer].join("\n");
+		const after = ["header", ...rewritten, ...footer].join("\n");
+		const work = ["header", ...rewritten, "other edit", ...footer.slice(1)].join("\n");
+		const edits = [
+			{ actor: "Main", before: head, after },
+			{ actor: "Other", before: after, after: work },
+		];
+		expect(commitFor(head, edits, work, ["Main"]).content).toBe(after);
+		expect(commitFor(head, edits, work, ["Other"]).content).toBe(
+			["header", ...original, "other edit", ...footer.slice(1)].join("\n"),
+		);
+	});
+
 	it("keeps only the agent's changelog bullet when other agents added bullets next to it", () => {
 		const foreignFirst = CHANGELOG.replace("### Fixed\n", "### Fixed\n- Fixed theme flicker\n");
 		const own = foreignFirst.replace("### Fixed\n", "### Fixed\n- Fixed /commit picking foreign hunks\n");
