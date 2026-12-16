@@ -52,17 +52,30 @@ interface LiveBlock {
 /**
  * Mask a raw provider frame for diagnostics. Each line is masked on its own,
  * so a secret split across frames or JSON-escaped in one can survive.
+ *
+ * With `payload: false`, for consumers that keep only `event` and the `raw`
+ * lines, `data` comes back blanked (not masked) and `comment` is omitted: the
+ * payload is already in `raw` as its `data:` line, so masking it separately
+ * would scan every payload twice.
  */
-export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSseEvent): RawSseEvent {
-	return obfuscator.withOutputRedaction(() => {
-		const masked: RawSseEvent = {
-			event: event.event === null ? null : obfuscator.obfuscate(event.event),
-			data: obfuscator.obfuscate(event.data),
-			raw: event.raw.map(line => obfuscator.obfuscate(line)),
-		};
-		if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
-		return masked;
-	});
+export function obfuscateRawSseEvent(
+	obfuscator: SecretObfuscator,
+	event: RawSseEvent,
+	options?: { payload?: boolean },
+): RawSseEvent {
+	const payload = options?.payload ?? true;
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const masked: RawSseEvent = {
+				event: event.event === null ? null : obfuscator.obfuscate(event.event),
+				data: payload ? obfuscator.obfuscate(event.data) : "",
+				raw: event.raw.map(line => obfuscator.obfuscate(line)),
+			};
+			if (event.requestId !== undefined) masked.requestId = event.requestId;
+			if (payload && event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
+			return masked;
+		}),
+	);
 }
 
 /** Mask a transport rejection without forwarding its potentially raw stack, body or cause. */
@@ -506,7 +519,7 @@ export function maskAssistantMessage(
 				}
 				case "toolCall": {
 					let { providerMetadata } = block;
-					if (providerMetadata !== undefined) {
+					if (providerMetadata?.type === "computer") {
 						const actions = mapChanged(providerMetadata.actions, action =>
 							action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
 						);

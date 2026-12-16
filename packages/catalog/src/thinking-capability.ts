@@ -1,6 +1,6 @@
 import { buildModel } from "./build";
 import { resolveReasoningDisableMode } from "./compat/resolve";
-import { type Effort, THINKING_EFFORTS } from "./effort";
+import { type Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
 import {
 	readCachedThinkingCapability,
 	type ThinkingCapabilityCacheKey,
@@ -119,8 +119,8 @@ function isFormat(value: unknown): value is ThinkingProbeFormat {
 	}
 }
 
-function isEffort(value: unknown): value is Effort {
-	return THINKING_EFFORTS.some(effort => effort === value);
+function isEffort(value: unknown): value is StandardEffort {
+	return STANDARD_EFFORTS.some(effort => effort === value);
 }
 
 function isDisableMode(value: unknown): value is OpenAIReasoningDisableMode {
@@ -165,7 +165,7 @@ function isEnableCapability(value: unknown): value is ThinkingEnableCapability {
 	if (!("efforts" in value) || !Array.isArray(value.efforts) || !value.efforts.every(isEffort)) return false;
 	let previous = -1;
 	for (const effort of value.efforts) {
-		const index = THINKING_EFFORTS.indexOf(effort);
+		const index = STANDARD_EFFORTS.indexOf(effort);
 		if (index <= previous) return false;
 		previous = index;
 	}
