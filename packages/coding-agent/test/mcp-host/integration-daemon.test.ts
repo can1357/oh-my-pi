@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import { MCP_DEFAULT_IDLE_MS } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -24,7 +25,11 @@ const MODERN = "modern";
 const LEGACY = "legacy";
 const DAEMON_TEST_TIMEOUT_MS = 60_000;
 const WAIT_MS = 15_000;
-/** Linger of the unleased modern unit: long enough to observe it running, short enough to wait out. */
+/**
+ * Linger of the unleased modern unit in the test that waits it out. The modern server also stops after this
+ * long without a request, leases or not, so every other test keeps the default: a loaded machine can take
+ * longer than this between two calls (a peer session's process start alone can).
+ */
 const IDLE_MS = 1_500;
 
 const noop = () => {};
@@ -48,6 +53,8 @@ const [cwd, idleMs, configs] = JSON.parse(process.argv[2]);
 const shared = holdSharedMcp(true);
 const manager = new MCPManager(cwd, undefined, idleMs);
 await manager.connectServers(configs, {});
+// connectServers returns after the startup window even while a slow connect is still in flight.
+await manager.waitForStartup(0);
 const tool = manager.getTools().find(tool => tool.mcpToolName === "whoami");
 if (!tool) throw new Error("whoami is not registered");
 const result = await tool.execute("peer-call", {}, () => {}, {});
@@ -71,7 +78,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	beforeEach(async () => {
 		harness = await IsolatedDaemon.create();
 		shared = holdSharedMcp(true);
-		manager = new MCPManager(harness.dir, undefined, IDLE_MS);
+		manager = new MCPManager(harness.dir);
 	});
 
 	afterEach(async () => {
@@ -160,7 +167,11 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			await Bun.write(script, PEER_SCRIPT);
 
 			const child = Bun.spawn(
-				[process.execPath, script, JSON.stringify([harness.dir, IDLE_MS, { [MODERN]: CONFIGS[MODERN] }])],
+				[
+					process.execPath,
+					script,
+					JSON.stringify([harness.dir, MCP_DEFAULT_IDLE_MS, { [MODERN]: CONFIGS[MODERN] }]),
+				],
 				// Explicit: the harness repointed the daemon dir after this process started.
 				{ cwd: path.join(SRC, ".."), env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
 			);
@@ -191,19 +202,21 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	it(
 		"after the manager disconnects the handshake-era process dies at once and the modern one after the idle window",
 		async () => {
+			manager = new MCPManager(harness.dir, undefined, IDLE_MS);
 			await connect();
+			// The modern server's idle window counts from its last request, not from the disconnect.
+			const lastModernCallAt = Date.now();
 			const modernPid = await whoami();
 			const oldPid = await legacyPid();
 			expect(isAlive(modernPid)).toBe(true);
 			expect(isAlive(oldPid)).toBe(true);
 
 			await manager.disconnectAll();
-			const disconnectedAt = Date.now();
 
 			await waitFor(() => !isAlive(oldPid), "handshake-era server exit", IDLE_MS / 2);
 			expect(isAlive(modernPid)).toBe(true);
 			await waitFor(() => !isAlive(modernPid), "modern server exit after the idle window", WAIT_MS);
-			expect(Date.now() - disconnectedAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
+			expect(Date.now() - lastModernCallAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);

@@ -4,7 +4,7 @@
  * the call shows the form as it streams in, unanswerable; once it runs, the ask
  * panel over the composer owns the questions (the transcript shows nothing);
  * the result lists each question over its answer (passwords masked), the
- * notes on chosen options and cards, and a notice when the deadline answered.
+ * notes on options and cards, and a notice when the deadline answered.
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */

@@ -66,6 +66,12 @@ describe("subagent warning injection", () => {
 			`${SUBAGENT_WARNING_MISSING_YIELD}\n\nagent stopped after writing analysis`,
 		],
 		["recovers a fallback completion without warning", '{"data":{"ok":true}}', requiredOk, '{\n  "ok": true\n}'],
+		[
+			"keeps a final message whose JSON string fits a string schema as the string, not a decoded array",
+			'"[]"',
+			{ type: "string" },
+			'"[]"',
+		],
 		["keeps plain text without a schema", "plain text notes", undefined, "plain text notes"],
 	])("missing yield: %s", (_name, rawOutput, outputSchema, expected) => {
 		const result = finalize({ rawOutput, outputSchema });

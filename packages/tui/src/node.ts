@@ -281,20 +281,25 @@ type DerivedSource<K extends UiKind> = Pick<UiNode<K>, "props" | "children" | "k
 
 /**
  * A view of `node` with its props mapped by `map` (a transient mark laid on a block built
- * elsewhere): a node of its own with `node`'s kind, key and children, and `handlers` (default:
- * `node`'s) on the event path. Describe one or the other, never both under one surface.
+ * elsewhere): its kind and key stay the same; the view may supply its own children, reveal
+ * placement and event handlers. Describe one or the other, never
+ * both under one surface.
  */
 export function derivedNode<K extends UiKind>(
 	node: UiNode<K>,
 	map: (props: Readonly<UiProps<K>>) => Readonly<UiProps<K>>,
-	handlers: UiHandlers = node.handlers,
+	{
+		handlers = node.handlers,
+		children = node.children,
+		reveal = node.reveal,
+	}: Partial<Pick<UiNode<K>, "handlers" | "children" | "reveal">> = {},
 ): UiNode<K> {
 	const props = computed(() => map(node.props()), { equals: shallowEqual });
 	return new UiNode(node.kind, handlers as Props, undefined, {
 		props,
-		children: node.children,
+		children,
 		key: node.key,
-		reveal: node.reveal,
+		reveal,
 		scroll: node.scroll,
 		...(node.fieldSelection ? { fieldSelection: node.fieldSelection } : {}),
 	});
