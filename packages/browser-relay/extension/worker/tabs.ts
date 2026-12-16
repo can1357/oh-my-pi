@@ -122,8 +122,10 @@ export async function navigateTab(
 }
 
 /** Bring `tabId` to the front: focus its window and select it. */
-export async function focusTab(tabId: number): Promise<void> {
+export async function focusTab(tabId: number, { loadedOnly = false } = {}): Promise<void> {
 	const tab = await chrome.tabs.get(tabId);
-	await chrome.windows.update(tab.windowId, { focused: true });
+	if (loadedOnly && tab.discarded) throw new Error("The selected tab was discarded by Chrome; click it to reload, then retry.");
+	if (!loadedOnly) await chrome.windows.update(tab.windowId, { focused: true });
 	await chrome.tabs.update(tabId, { active: true });
+	if (loadedOnly) await chrome.windows.update(tab.windowId, { focused: true });
 }

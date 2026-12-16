@@ -8,7 +8,7 @@ import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
 import { ToolError } from "../tool-errors";
-import { isPuppeteerTimeout, privateTargetId } from "./launch";
+import { browserConnection, isPuppeteerTimeout, privateTargetId, targetIdForPage } from "./launch";
 
 const ATTACH_TARGET_SKIP_PATTERN =
 	/request[\s_-]?handler|devtools|background[\s_-]?(?:page|host)|service[\s_-]?worker/i;
@@ -514,6 +514,7 @@ const RELAY_JSON_TIMEOUT_MS = 3_000;
 // A tab opened outside omp reaches the relay's /json, and gets its URL, a few ms after Chrome reports it created.
 const RELAY_MATCH_SETTLE_MS = 2_000;
 const RELAY_MATCH_POLL_MS = 100;
+const recoveredRelayTargets = new WeakSet<Target>();
 
 async function abortable<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
 	try {
@@ -751,7 +752,7 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 }
 
 /** Select relay pages from /json metadata before probing pages; enumerate targets when metadata offers no selection. */
-export async function pickElectronTarget(browser: Browser, options: PickTargetOptions = {}): Promise<Page> {
+export async function pickElectronTargetId(browser: Browser, options: PickTargetOptions = {}): Promise<string> {
 	throwIfAborted(options.signal);
 	let relayHasNoEligibleTabs = false;
 	if (options.relayJson) {
@@ -769,7 +770,7 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 			if (!entries.some(e => e.type === "page")) {
 				if (browser.targets().some(target => String(target.type()) === "page")) break;
 				const pages = await abortable(options.signal, () => browser.pages());
-				if (pages.length > 0) return pickPageFromList(pages, options);
+				if (pages.length > 0) return await targetIdForPage(await pickPageFromList(pages, options));
 			}
 			await abortable(options.signal, () => Bun.sleep(Math.min(RELAY_MATCH_POLL_MS, settleDeadline - Date.now())));
 			const polled = await fetchRelayEntries(
@@ -784,11 +785,11 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 			const pageEntries = entries.filter(e => e.type === "page");
 			relayHasNoEligibleTabs = !pageEntries.some(isAdoptableRelayEntry);
 			const selected = pageEntries.length > 0 ? selectRelayEntry(pageEntries, options) : null;
-			const targets = browser.targets();
 			if (selected) {
+				const explicitlySelected = !!matcher && isAdoptableRelayEntry(selected);
 				const isSelected = (t: Target) => (t as Target & { _targetId?: string })._targetId === selected.id;
 				const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
-				let target = targets.find(isSelected);
+				let target = browser.targets().find(isSelected);
 				if (!target) {
 					// Puppeteer learns of a tab from the relay's targetCreated event, which can trail /json.
 					try {
@@ -805,10 +806,29 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 						throw error;
 					}
 				}
-				const page = await attachPageWithTimeout(target, attachDeadline - Date.now(), options.signal);
-				if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal)))
-					throw new ToolError("Selected tab is not ready; retry after it loads");
-				return page;
+				if (explicitlySelected && recoveredRelayTargets.has(target)) return selected.id;
+				const canActivate = explicitlySelected && selected.active === "false";
+				const remainingAttachMs = attachDeadline - Date.now();
+				const page = await attachPageWithTimeout(
+					target,
+					canActivate ? Math.min(remainingAttachMs, PAGE_ATTACH_TIMEOUT_MS / 2) : remainingAttachMs,
+					options.signal,
+				);
+				const frameTimeoutMs = canActivate ? FRAME_READY_TIMEOUT_MS / 2 : FRAME_READY_TIMEOUT_MS;
+				if (page && (await waitForMainFrame(page, frameTimeoutMs, options.signal))) return selected.id;
+				if (canActivate) {
+					await abortable(options.signal, () =>
+						browserConnection(browser).send(
+							"OMP.activateLoadedTab",
+							{ targetId: selected.id },
+							{ timeout: RELAY_JSON_TIMEOUT_MS },
+						),
+					);
+					// This Target can keep its stalled Page promise even after all workers on it have closed.
+					recoveredRelayTargets.add(target);
+					return selected.id;
+				}
+				throw new ToolError("Selected tab is not ready; retry after it loads");
 			}
 		}
 	}
@@ -816,7 +836,7 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 	let targets = browser.targets();
 	if (!targets.some(target => String(target.type()) === "page")) {
 		const pages = await abortable(options.signal, () => browser.pages());
-		if (pages.length > 0) return pickPageFromList(pages, options);
+		if (pages.length > 0) return await targetIdForPage(await pickPageFromList(pages, options));
 		// An explicit matcher has had its discovery grace; an untargeted open need not wait at all.
 		if (relayHasNoEligibleTabs) {
 			throw new ToolError(
@@ -866,13 +886,13 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 			`A browser tab is not ready; retry after it loads to avoid selecting a different tab: ${unreadableUrls.join(", ")}`,
 		);
 	}
-	if (usablePages.length > 0) return pickPageFromList(usablePages, options);
+	if (usablePages.length > 0) return await targetIdForPage(await pickPageFromList(usablePages, options));
 
 	const fallbackPages = await abortable(options.signal, () => browser.pages());
 	if (!fallbackPages.length) {
 		throw new ToolError("No page targets available on the attached browser");
 	}
-	return pickPageFromList(fallbackPages, options);
+	return await targetIdForPage(await pickPageFromList(fallbackPages, options));
 }
 
 /** Whether `matcher` names a page by the id, URL or title Chromium reports for its target, without attaching to the page. */

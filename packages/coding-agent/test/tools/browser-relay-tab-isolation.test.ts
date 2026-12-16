@@ -114,6 +114,23 @@ chrome.debugger.onDetach.addListener = listener => {
 	globalThis.testDebuggerDetach = listener;
 	testRegisterDetach(listener);
 };
+const testSendCommand = chrome.debugger.sendCommand.bind(chrome.debugger);
+const testGetTab = chrome.tabs.get.bind(chrome.tabs);
+let stalledProbe;
+chrome.debugger.sendCommand = (target, method, params) => {
+	if (target.tabId === stalledProbe?.tabId && method === "Page.getFrameTree" && !stalledProbe.stalled) {
+		stalledProbe.stalled = true;
+		return Promise.withResolvers().promise;
+	}
+	return testSendCommand(target, method, params);
+};
+chrome.tabs.get = async tabId => {
+	const tab = await testGetTab(tabId);
+	if (tabId === stalledProbe?.tabId && stalledProbe.stalled && stalledProbe.discarded) {
+		return { ...tab, discarded: true };
+	}
+	return tab;
+};
 const testRemoveTab = chrome.tabs.remove.bind(chrome.tabs);
 chrome.tabs.remove = tabId => {
 	if (globalThis.testRefuseRemoves > 0) {
@@ -123,7 +140,10 @@ chrome.tabs.remove = tabId => {
 	return testRemoveTab(tabId);
 };
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
-	if (message.op === "refuseRemoves") {
+	if (message.op === "stallFirstFrameTree") {
+		stalledProbe = { tabId: message.tabId, discarded: message.discarded, stalled: false };
+		respond({});
+	} else if (message.op === "refuseRemoves") {
 		globalThis.testRefuseRemoves = message.count;
 		respond({});
 	} else if (message.op === "dismissDebugger") {
@@ -504,6 +524,68 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(await human.title()).toBe("Human sentinel");
 		});
 	}, 60_000);
+
+	it.each([
+		{ discarded: false, outcome: "reads the same document under different names and after policy changes" },
+		{ discarded: true, outcome: "leaves a tab discarded during the first probe unselected" },
+	])(
+		"after a stalled Relay page probe, $outcome",
+		async ({ discarded }) => {
+			await withRelay(async ({ fixture, open, chromeTab }) => {
+				const target = await fixture.browser.newPage();
+				const url = `${fixture.origin}/first`;
+				await target.goto(url);
+				await target.evaluate("document.title = 'Original document'");
+				const other = await fixture.browser.newPage();
+				await other.goto(`${fixture.origin}/human`);
+				await other.bringToFront();
+
+				const tabId = await fixture.inExtension(
+					`chrome.tabs.query({}).then(tabs => tabs.find(tab => tab.url === ${JSON.stringify(url)})?.id)`,
+				);
+				if (typeof tabId !== "number") throw new Error("Missing Chrome tab for Relay recovery");
+				expect(await chromeTab(tabId)).toEqual({ active: false });
+				const count = (await fixture.browser.pages()).length;
+				await fixture.inExtension(
+					`chrome.runtime.sendMessage({ op: "stallFirstFrameTree", tabId: ${tabId}, discarded: ${discarded} })`,
+				);
+
+				const borrowed = open("stalled-probe", { target: url });
+				if (discarded) {
+					await expect(borrowed).rejects.toThrow(/discarded by Chrome/i);
+					expect(await chromeTab(tabId)).toEqual({ active: false });
+				} else {
+					const opened = await borrowed;
+					expect(chromeTabId(opened.tab.targetId)).toBe(tabId);
+					expect(await chromeTab(tabId)).toEqual({ active: true });
+					expect((await run(opened.name, "return await tab.title();")).returnValue).toBe("Original document");
+					const alias = await open("stalled-probe-alias", { target: url });
+					expect(alias.tab.targetId).toBe(opened.tab.targetId);
+					expect((await run(alias.name, "return await tab.title();")).returnValue).toBe("Original document");
+					await releaseTab(alias.name);
+
+					const dialogs = await open("stalled-probe", { target: url, dialogs: "accept" });
+					expect(dialogs.tab.targetId).toBe(opened.tab.targetId);
+					const confirmed = await run(
+						dialogs.name,
+						"return await page.evaluate(() => confirm('Still connected?'));",
+					);
+					expect(confirmed.returnValue).toBeTrue();
+
+					const domains = await open("stalled-probe", {
+						target: url,
+						dialogs: "accept",
+						allowedDomains: ["127.0.0.1"],
+					});
+					expect(domains.tab.targetId).toBe(opened.tab.targetId);
+					expect((await run(domains.name, "return await tab.title();")).returnValue).toBe("Original document");
+				}
+				expect(target.url()).toBe(url);
+				expect((await fixture.browser.pages()).length).toBe(count);
+			});
+		},
+		30_000,
+	);
 
 	it("opens a default tab in the browser of the tab omp used last, not the first selected one", async () => {
 		const secondHello = Promise.withResolvers<void>();

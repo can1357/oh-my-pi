@@ -1427,6 +1427,20 @@ describe("RelayBridge page-session target lifecycle", () => {
 		expect(cdp.reply(closeId)?.result).toEqual({ success: true });
 	});
 
+	it("does not fall back to ordinary activation when the extension lacks guarded activation", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })]);
+		const [cdp, connId] = client(bridge);
+		const id = await request(bridge, connId, {
+			method: "OMP.activateLoadedTab",
+			params: { targetId: pageId(1) },
+		});
+		await ack(bridge, ext, "activateLoadedTab", {});
+		expect(cdp.reply(id)).toMatchObject({
+			error: { message: expect.stringContaining("does not support safe tab activation") },
+		});
+		expect(ext.rpcs("activateTab")).toHaveLength(0);
+	});
+
 	it("fails a page session's activate or close of a target the relay does not know", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 })]);
 		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);

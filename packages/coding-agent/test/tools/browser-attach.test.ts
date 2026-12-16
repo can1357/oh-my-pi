@@ -1,5 +1,5 @@
 /**
- * Tests for relay-safe target adoption in `pickElectronTarget`
+ * Tests for relay-safe target adoption in `pickElectronTargetId`
  * (discarded-tab hangs, "Requesting main frame too early!" race):
  * - relay /json metadata chooses a page before probing its frame,
  * - discarded matches fail with actionable guidance,
@@ -22,7 +22,7 @@ import {
 	gracefulKillTreeOnce,
 	normalizeAppArgs,
 	ownedChromiumProfile,
-	pickElectronTarget,
+	pickElectronTargetId,
 	probeCdpStatus,
 	waitForCdp,
 	waitForMainFrame,
@@ -426,7 +426,7 @@ function startCdpProxy(
 	return { url: `http://127.0.0.1:${server.port}`, [Symbol.dispose]: () => void server.stop(true) };
 }
 
-describe("pickElectronTarget", () => {
+describe("pickElectronTargetId", () => {
 	beforeAll(async () => {
 		if (!CHROMIUM_AVAILABLE) return;
 		sharedHeadless = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
@@ -440,14 +440,15 @@ describe("pickElectronTarget", () => {
 		const page = fakePage("https://www.google.com/", "Google");
 		const targets = [makeTarget("B", null, "browser").target, makeTarget("P", page).target];
 		const browser = makeBrowser(targets, async () => []);
-		await expect(pickElectronTarget(browser, { matcher: "google" })).resolves.toBe(page);
+		await expect(pickElectronTargetId(browser, { matcher: "google" })).resolves.toBe("P");
 		expect(browser.pages).not.toHaveBeenCalled();
 	});
 
 	test("falls back to browser.pages when discovered targets have no usable page", async () => {
 		const page = fakePage("https://example.com/", "Example");
+		makeTarget("FALLBACK", page);
 		const targets = [makeTarget("B", null, "browser").target, makeTarget("W", null, "service_worker").target];
-		await expect(pickElectronTarget(makeBrowser(targets, async () => [page]))).resolves.toBe(page);
+		await expect(pickElectronTargetId(makeBrowser(targets, async () => [page]))).resolves.toBe("FALLBACK");
 	});
 
 	test("rejects websocket cdp_url values with an actionable diagnostic", () => {
@@ -1085,7 +1086,7 @@ describe("spawned app arguments", () => {
 	});
 });
 
-describe("pickElectronTarget relay path", () => {
+describe("pickElectronTargetId relay path", () => {
 	let served = 0;
 	let respond: (served: number) => Response;
 	const relay = serve(request =>
@@ -1117,12 +1118,12 @@ describe("pickElectronTarget relay path", () => {
 		respond = () => (entries ? Response.json(entries) : new Response("unavailable", { status: 503 }));
 		const tabs = fakeTabs(row.targets ?? entries ?? [], row.unreadable, row.hung);
 		const relayOptions = row.direct ? {} : { relayJson };
-		const picked = pickElectronTarget(makeBrowser(tabs.map(t => t.target)), {
+		const picked = pickElectronTargetId(makeBrowser(tabs.map(t => t.target)), {
 			...relayOptions,
 			matcher: row.matcher,
 		});
 		const result = await picked.then(
-			page => ({ id: tabs.find(t => t.page === page)?.id }),
+			id => ({ id }),
 			(error: Error) => ({ error }),
 		);
 		for (const id of row.untouched ?? []) expect(tabs.find(t => t.id === id)?.pageSpy).not.toHaveBeenCalled();
@@ -1273,15 +1274,48 @@ describe("pickElectronTarget relay path", () => {
 		expect(await pick(row)).toMatchObject({ error: { message } });
 	});
 
+	it.each([
+		{ active: false, stalled: true },
+		{ active: false, stalled: false },
+		{ active: true, stalled: true },
+	])(
+		"activates only a stalled, explicitly selected background tab ($active/$stalled)",
+		async ({ active, stalled }) => {
+			const other = relayTab("PAGE_OTHER", "Other page", DOCS.url, { active: !active });
+			const selected = relayTab("PAGE_SELECTED", "Selected page", DOCS.url, { active });
+			respond = () => Response.json([other, selected]);
+			const page = fakePage(() => {
+				if (stalled) throw new Error("Page frame unavailable");
+				return selected.url;
+			});
+			const send = vi.fn(async (_method: string, _params: { targetId: string }) => ({}));
+			const browser = Object.assign(
+				makeBrowser([makeTarget(other.id).target, makeTarget(selected.id, page).target]),
+				{
+					_connection: { send, createSession() {} },
+				},
+			);
+			const result = pickElectronTargetId(browser, { relayJson, matcher: selected.id });
+			if (active && stalled) {
+				await expect(result).rejects.toThrow(/selected tab.*not ready/i);
+			} else {
+				await expect(result).resolves.toBe(selected.id);
+			}
+			expect(send.mock.calls.map(([method, params]) => [method, params])).toEqual(
+				!active && stalled ? [["OMP.activateLoadedTab", { targetId: selected.id }]] : [],
+			);
+		},
+	);
+
 	it("waits for a just-opened tab to reach /json before failing the matcher", async () => {
 		const opened = relayTab("PAGE_NEW", "", "https://example.com/?omp-probe=new");
 		respond = n => Response.json(n === 1 ? RELAY_ENTRIES : [...RELAY_ENTRIES, opened]);
 		const tabs = fakeTabs([opened]);
-		const picked = await pickElectronTarget(makeBrowser(tabs.map(t => t.target)), {
+		const picked = await pickElectronTargetId(makeBrowser(tabs.map(t => t.target)), {
 			relayJson,
 			matcher: "omp-probe",
 		});
-		expect(picked).toBe(tabs[0]?.page);
+		expect(picked).toBe(opened.id);
 		expect(served).toBe(2);
 	});
 
@@ -1293,12 +1327,12 @@ describe("pickElectronTarget relay path", () => {
 			targets.push(makeTarget("PAGE11", page).target);
 			return Response.json(RELAY_ENTRIES);
 		};
-		expect(await pickElectronTarget(makeBrowser(targets), { relayJson, matcher: "cart" })).toBe(page);
+		expect(await pickElectronTargetId(makeBrowser(targets), { relayJson, matcher: "cart" })).toBe(CART.id);
 		expect(served).toBe(2);
 	});
 
 	it("lists relay page ids with their URLs when a target id is missing", async () => {
-		const error = await rejectionOf(pickElectronTarget(makeBrowser([]), { relayJson, matcher: "PAGE_MISSING" }));
+		const error = await rejectionOf(pickElectronTargetId(makeBrowser([]), { relayJson, matcher: "PAGE_MISSING" }));
 		expect(error).toBeInstanceOf(Error);
 		const message = (error as Error).message;
 		expect(message).toContain('No page target matched "PAGE_MISSING"');
@@ -1315,7 +1349,7 @@ describe("pickElectronTarget relay path", () => {
 				return targets.find(predicate);
 			},
 		});
-		expect(await pickElectronTarget(browser, { relayJson, matcher: "whole foods" })).toBe(late?.page);
+		expect(await pickElectronTargetId(browser, { relayJson, matcher: "whole foods" })).toBe(CART.id);
 	});
 
 	it("tells the model to retry when Puppeteer never sees the selected tab, with release-build class names", async () => {
@@ -1339,7 +1373,7 @@ describe("pickElectronTarget relay path", () => {
 				waitForTarget: (predicate: (target: Target) => boolean) =>
 					puppeteerBrowser.waitForTarget(predicate, { timeout: 50 }),
 			});
-			const error = await rejectionOf(pickElectronTarget(browser, { relayJson, matcher: "whole foods" }));
+			const error = await rejectionOf(pickElectronTargetId(browser, { relayJson, matcher: "whole foods" }));
 			expect((error as Error).message).toMatch(/^Selected tab did not become available.*retry, or reopen it/);
 		} finally {
 			Object.defineProperty(TimeoutError, "name", nameDescriptor);
@@ -1352,7 +1386,7 @@ describe("pickElectronTarget relay path", () => {
 		const page = Promise.withResolvers<Page | null>();
 		const { target } = makeTarget("PAGE_CANCEL");
 		Object.assign(target, { page: () => page.promise });
-		const selection = pickElectronTarget(makeBrowser([target]), { signal: controller.signal });
+		const selection = pickElectronTargetId(makeBrowser([target]), { signal: controller.signal });
 		controller.abort(new Error("user cancelled"));
 		page.resolve(null);
 		await expect(selection).rejects.toThrow("Operation aborted");
@@ -1364,9 +1398,9 @@ describe("pickElectronTarget relay path", () => {
 		const [first, chosen] = fakeTabs(entries);
 		const browser = makeBrowser([first, chosen].flatMap(tab => (tab ? [tab.target] : [])));
 		const { value, proxyHits } = await withBadGatewayProxy(() =>
-			pickElectronTarget(browser, { relayJson, matcher: "Café" }),
+			pickElectronTargetId(browser, { relayJson, matcher: "Café" }),
 		);
-		expect(value).toBe(chosen?.page);
+		expect(value).toBe(chosen?.id);
 		expect(first?.pageSpy).not.toHaveBeenCalled();
 		expect(served).toBe(1);
 		expect(proxyHits).toBe(0);

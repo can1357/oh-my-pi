@@ -22,10 +22,10 @@ import { expandPath } from "../path-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
-import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
+import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTargetId } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
+import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForTarget } from "./launch";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -2666,12 +2666,11 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		page = { kind: "create" };
 	} else {
 		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
-		const picked = await pickElectronTarget(browser.browser, {
+		const targetId = await pickElectronTargetId(browser.browser, {
 			matcher: opts.target,
 			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
 			signal: opts.signal,
 		});
-		const targetId = await targetIdForPage(picked);
 		// A `target` naming a page another tab drives shares it on purpose; an app window picked for a name
 		// that asked for none would silently alias the other tab.
 		if (!opts.target) assertTargetUnbound(browser, targetId);
