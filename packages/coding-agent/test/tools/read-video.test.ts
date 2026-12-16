@@ -302,6 +302,20 @@ describe("read video target routing", () => {
 		});
 	});
 
+	it("answers a YouTube question whose text has a semicolon and an h:mm:ss timestamp", async () => {
+		const stub = recordingCompletion("He compares the intro with the ending.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "https://youtu.be/jNQXAC9IVRw?q=Compare the intro; what happens at 1:23:45",
+		});
+		expect(textOf(result)).toBe("He compares the intro with the ending.");
+		expect(stub.calls[0]!.parts[0]).toEqual({
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
+		});
+		expect(JSON.stringify(stub.calls[0]!.context.messages[0]!.content)).toContain(
+			"Compare the intro; what happens at 1:23:45",
+		);
+	});
+
 	it("refuses a YouTube question when URL reads are disabled", async () => {
 		const stub = recordingCompletion("He talks about elephants' trunks.");
 		const session = { ...makeQuestionSession(testDir), settings: Settings.isolated({ "fetch.enabled": false }) };

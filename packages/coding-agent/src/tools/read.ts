@@ -1536,15 +1536,21 @@ function acceptsLineSelector(path: string): boolean {
 	return scheme !== undefined && router.spec(scheme)?.selectors === "lines";
 }
 
-/** Whether `readPath` is one web URL, whose fetch reads nothing an earlier call could have changed. */
-function isSingleWebUrl(readPath: string): boolean {
-	if (readPath.includes(";")) return false;
+/**
+ * Whether `readPath` parses as a web URL target. A malformed URL selector counts as no URL, so probing `;` list
+ * boundaries never throws on text that is not a selector (a video question naming `1:23:45`); the read reports it.
+ */
+function isWebUrlTarget(readPath: string): boolean {
 	try {
 		return parseReadUrlTarget(readPath) !== null;
 	} catch {
-		// A malformed URL selector: the read reports it.
 		return false;
 	}
+}
+
+/** Whether `readPath` is one web URL, whose fetch reads nothing an earlier call could have changed. */
+function isSingleWebUrl(readPath: string): boolean {
+	return !readPath.includes(";") && isWebUrlTarget(readPath);
 }
 
 /**
@@ -2542,7 +2548,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const mixedParts = await splitMixedUrlPathList(
 			readPath,
 			this.session.cwd,
-			part => parseReadUrlTarget(part) !== null || InternalUrlRouter.instance().canResolve(part),
+			part => isWebUrlTarget(part) || InternalUrlRouter.instance().canResolve(part),
 		);
 		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
 		const queryParts = await splitQueryPathList(readPath, this.session.cwd);
