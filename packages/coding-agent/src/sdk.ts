@@ -326,10 +326,14 @@ import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
+	loadDiscoveredAppendSystemPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
+	loadSystemPromptTemplateFile,
+	type PromptFiles,
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
+import { expandAtImports } from "./discovery/at-imports";
 import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
@@ -855,6 +859,12 @@ export interface CreateAgentSessionOptions {
 	customSystemPrompt?: string;
 	/** Already-loaded text appended through the bundled system prompt templates. */
 	appendSystemPrompt?: string;
+	/**
+	 * Prompt files re-read on every prompt rebuild, so edits apply mid-session; each set field takes the
+	 * place of its literal counterpart above. A file that later fails to read keeps its last loaded text.
+	 * Setting this also enables `APPEND_SYSTEM.md` discovery when neither append input is set.
+	 */
+	promptFiles?: PromptFiles;
 	/**
 	 * Already-loaded title-generation system prompt override (typically
 	 * {@link discoverTitleSystemPromptFile} → {@link resolvePromptInput}). When
@@ -2126,7 +2136,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
-	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
+	if (
+		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
+		(options.customSystemPrompt !== undefined || options.promptFiles?.systemPromptFile !== undefined)
+	) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
@@ -2505,6 +2518,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.systemPromptTemplate !== undefined ||
 		options.customSystemPrompt !== undefined ||
 		options.appendSystemPrompt !== undefined ||
+		options.promptFiles?.systemPromptFile !== undefined ||
+		options.promptFiles?.systemPromptTemplateFile !== undefined ||
+		options.promptFiles?.appendSystemPromptFile !== undefined ||
 		options.toolNames !== undefined ||
 		options.customTools !== undefined ||
 		options.mcpTools !== undefined ||
@@ -4841,6 +4857,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		// Last text each CLI prompt file yielded: the first build fails on an unreadable file, a later
+		// rebuild (a mid-save truncation, a moved file) keeps what the model already has.
+		const loadedPromptFiles = new Map<string, string>();
+		const readPromptFile = async (file: string, read: (file: string) => Promise<string>): Promise<string> => {
+			try {
+				const text = await read(file);
+				loadedPromptFiles.set(file, text);
+				return text;
+			} catch (error) {
+				const last = loadedPromptFiles.get(file);
+				if (last === undefined) throw error;
+				logger.warn("Prompt file unreadable; keeping its last loaded text", { path: file, error: String(error) });
+				return last;
+			}
+		};
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -5004,7 +5035,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					appendParts.push(`### ${srvName}\n${truncated}`);
 				}
 			}
-			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
+			const files = options.promptFiles;
+			const [filePrompt, fileTemplate, fileAppend] = files
+				? await Promise.all([
+						files.systemPromptFile && readPromptFile(files.systemPromptFile, file => Bun.file(file).text()),
+						files.systemPromptTemplateFile &&
+							readPromptFile(files.systemPromptTemplateFile, loadSystemPromptTemplateFile),
+						files.appendSystemPromptFile
+							? readPromptFile(files.appendSystemPromptFile, async file =>
+									expandAtImports(await Bun.file(file).text(), file),
+								)
+							: options.appendSystemPrompt === undefined
+								? loadDiscoveredAppendSystemPrompt()
+								: undefined,
+					])
+				: [];
+			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
@@ -5060,8 +5106,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolCommandDocs: toolCommandPromptDocs
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
-				resolvedCustomPrompt: options.customSystemPrompt,
-				systemPromptTemplate: options.systemPromptTemplate,
+				resolvedCustomPrompt: filePrompt ?? options.customSystemPrompt,
+				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
@@ -6312,7 +6358,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (!alreadyHeld && session.headChangeHeld) {
 							session.emitNotice(
 								"info",
-								"Settings change applies to the model's context at the next refresh (cold cache or compaction); /refresh applies it now (one prompt-cache break).",
+								"Settings change applies to the model's context at the next refresh (cold cache or compaction); /reload applies it now (one prompt-cache break).",
 							);
 						}
 					} catch (error) {
