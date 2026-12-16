@@ -12,6 +12,7 @@
 
 ### Added
 
+- `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Added the keyless `web/gdelt` search engine for worldwide news through the GDELT DOC 2.0 API (`omp q --model web/gdelt`, or name it in `modelRoles.web`) ([#22077](https://github.com/can1357/oh-my-pi/pull/22077) by [@Xytronix](https://github.com/Xytronix))
