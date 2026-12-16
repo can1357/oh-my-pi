@@ -199,7 +199,7 @@ export interface DaemonResults {
  * Why a daemon stayed on its build after `upgrade`:
  * - `no-exe`: the hello carried no command to re-exec.
  * - `not-newer`: the client's build is not newer than the daemon's.
- * - `busy`: open touch routes pin the current image; ask again later.
+ * - `busy`: open touch routes, session claims or project moves pin the current image; ask again later.
  */
 export type DaemonUpgradeRefusal = "no-exe" | "not-newer" | "busy";
 

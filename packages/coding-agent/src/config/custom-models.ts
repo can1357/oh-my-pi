@@ -2,6 +2,7 @@ import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "@oh-my-pi/pi
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import {
+	costReference,
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
 	resolveModelReference,
@@ -140,7 +141,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		: undefined;
 	const cost =
 		resolvedModel.cost ??
-		reference?.cost ??
+		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
@@ -158,7 +159,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image")[],
+		input: input as ("text" | "image" | "audio")[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,

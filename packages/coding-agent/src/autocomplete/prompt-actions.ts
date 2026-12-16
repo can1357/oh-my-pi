@@ -437,6 +437,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	getInlineHint(lines: string[], cursorLine: number, cursorCol: number): string | null {
 		return this.#baseProvider.getInlineHint?.(lines, cursorLine, cursorCol) ?? null;
 	}
+	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
+		return this.#baseProvider.trySyncMidPromptSlashCompletion(lines, cursorLine, cursorCol);
+	}
 	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
 		return this.#baseProvider.trySyncSlashCompletion?.(textBeforeCursor) ?? null;
 	}
