@@ -527,6 +527,14 @@ describe("RPC goal command", () => {
 		expect((await rpc.getState()).planModeEnabled).toBe(false);
 	}, 30_000);
 
+	test("forking the whole session starts the fork outside plan mode", async () => {
+		const rpc = await start({ continuation: false, persist: true });
+		await rpc.prompt("/plan on");
+		expect((await rpc.getState()).planModeEnabled).toBe(true);
+		expect((await rpc.fork()).cancelled).toBe(false);
+		expect((await rpc.getState()).planModeEnabled).toBe(false);
+	}, 30_000);
+
 	test("/plan is refused for a --no-ui host, which cannot show a plan approval", async () => {
 		const rpc = await start({ continuation: false, headless: true });
 		await rpc.prompt("/plan on");

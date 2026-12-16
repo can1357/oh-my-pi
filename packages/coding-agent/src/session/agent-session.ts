@@ -15337,6 +15337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#reconcileModeAfterTransition();
 
 			this.#recordActivation();
 			// Emit session_switch event with reason "fork" to hooks

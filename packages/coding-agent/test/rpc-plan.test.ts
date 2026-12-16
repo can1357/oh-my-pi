@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +11,7 @@ import {
 	type RpcPlanApprovalRequest,
 	type RpcPlanSession,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
+import * as planFiles from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -33,7 +34,7 @@ describe("RPC plan mode", () => {
 	});
 
 	/** A session double over a real in-memory session manager, with a real plan file on disk. */
-	async function setup(options: { extensionWrite?: boolean; journaledPlan?: boolean } = {}) {
+	async function setup(options: { extensionWrite?: boolean; journaledPlan?: boolean; failRestore?: boolean } = {}) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-plan-"));
 		const sessionManager = SessionManager.inMemory(directory);
 		if (options.journaledPlan) sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
@@ -43,6 +44,7 @@ describe("RPC plan mode", () => {
 		let referenceSent = false;
 		let awaitsUser = false;
 		let tools = ["read", "write", "bash"];
+		let failRestore = options.failRestore === true;
 		const session: RpcPlanSession = {
 			settings: Settings.isolated(),
 			sessionManager,
@@ -55,6 +57,10 @@ describe("RPC plan mode", () => {
 				tools = next;
 			},
 			restoreNonMCPToolPresentation: async enabled => {
+				if (failRestore) {
+					failRestore = false;
+					throw new Error("system prompt rebuild failed");
+				}
 				tools = enabled;
 			},
 			sendPlanModeContext: async () => {},
@@ -125,6 +131,7 @@ describe("RPC plan mode", () => {
 			referenceSent: () => referenceSent,
 			awaitsUser: () => awaitsUser,
 			approvalsShown: () => approvalsShown,
+			handler: () => handler,
 		};
 	}
 
@@ -223,5 +230,48 @@ describe("RPC plan mode", () => {
 		expect(planning()).toBe(true);
 		expect(reference()).toBeUndefined();
 		expect(awaitsUser()).toBe(false);
+	});
+
+	test("leaving and re-entering plan mode while the approved plan is reread does not approve or leave the new plan mode", async () => {
+		const { controller, propose, planning, reference, journal } = await setup();
+		await controller.setEnabled(true);
+		const { result, approval } = await propose();
+
+		// Hold the reread that follows the approval until plan mode was left and entered again.
+		const reread = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const read = planFiles.readPlanFile;
+		const spy = spyOn(planFiles, "readPlanFile").mockImplementation(async (...args) => {
+			reread.resolve();
+			await release.promise;
+			return read(...args);
+		});
+		try {
+			approval.answer(RPC_PLAN_APPROVE_OPTION);
+			await reread.promise;
+			await controller.setEnabled(false);
+			await controller.setEnabled(true);
+			release.resolve();
+			expect(text(await result)).not.toContain("Plan approved");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(planning()).toBe(true);
+		expect(reference()).toBeUndefined();
+		expect(journal()).toEqual(["plan", "none", "plan"]);
+	});
+
+	test("a failed tool restore keeps plan mode and its saved tools, so leaving can be retried", async () => {
+		const { controller, planning, tools, handler } = await setup({ extensionWrite: true, failRestore: true });
+		await controller.setEnabled(true);
+		expect(tools()).toEqual(["read", "bash"]);
+
+		await expect(controller.setEnabled(false)).rejects.toThrow("system prompt rebuild failed");
+		expect(planning()).toBe(true);
+		expect(handler()).toBeDefined();
+
+		await controller.setEnabled(false);
+		expect(planning()).toBe(false);
+		expect(tools()).toEqual(["read", "write", "bash"]);
 	});
 });

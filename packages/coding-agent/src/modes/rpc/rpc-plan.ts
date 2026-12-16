@@ -16,6 +16,7 @@ import rpcPlanNotApprovedPrompt from "../../prompts/system/rpc-plan-not-approved
 import type { AgentSession } from "../../session/agent-session";
 import type { SessionManager } from "../../session/session-manager";
 import { isMCPToolName } from "../../tools/builtin-names";
+import type { PlanProposalHandler } from "../../tools/resolve";
 import { ToolError } from "../../tools/tool-errors";
 
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
@@ -79,6 +80,9 @@ export class RpcPlanController {
 	/** The tool selection plan mode replaced; set while plan mode is on. */
 	#previousTools: ToolPresentation | undefined;
 
+	/** The `propose` handler installed while plan mode is on. */
+	readonly #onProposal: PlanProposalHandler = (title, signal) => this.#handleProposal(title, signal);
+
 	/**
 	 * Creates the plan mode controller of one RPC session.
 	 *
@@ -141,7 +145,7 @@ export class RpcPlanController {
 			throw error;
 		}
 		this.#previousTools = presentation;
-		session.setPlanProposalHandler((title, signal) => this.#handleProposal(title, signal));
+		session.setPlanProposalHandler(this.#onProposal);
 		if (session.isStreaming) await session.sendPlanModeContext({ deliverAs: "steer" });
 		session.sessionManager.appendModeChange("plan", { planFilePath });
 	}
@@ -165,13 +169,22 @@ export class RpcPlanController {
 	/** Leaves plan mode without journaling: closes an open approval and restores the prior tool set. */
 	async #reset(): Promise<void> {
 		const session = this.#session;
+		const state = session.getPlanModeState();
+		const previous = this.#previousTools;
 		this.#review?.abort();
 		session.setPlanProposalHandler(null);
 		session.setPlanModeState(undefined);
-		const previous = this.#previousTools;
-		this.#previousTools = undefined;
-		if (previous)
+		if (!previous) return;
+
+		// A failed restore keeps plan mode, its guard and the saved tool set, so leaving can be retried.
+		try {
 			await session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
+		} catch (error) {
+			session.setPlanModeState(state);
+			session.setPlanProposalHandler(this.#onProposal);
+			throw error;
+		}
+		this.#previousTools = undefined;
 	}
 
 	/** Records the exit of a transcript whose journal ends in plan mode, which this controller does not restore. */
@@ -253,6 +266,9 @@ export class RpcPlanController {
 		if (choice === RPC_PLAN_APPROVE_OPTION) {
 			// The host may have edited the plan before approving: the agent executes the file as it is now.
 			const approvedContent = (await readPlanFile(planFilePath, planFileOptions)) ?? planContent;
+			// Plan mode may have ended or the call stopped during the read: the approval no longer applies.
+			const afterRead = session.getPlanModeState();
+			if (afterRead !== state || signal?.aborted) return notApproved(afterRead?.enabled === true);
 			session.setPlanReferencePath(planFilePath);
 			await this.#exit(planFilePath);
 			session.markPlanReferenceSent();
