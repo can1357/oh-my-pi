@@ -125,9 +125,14 @@ The writer (`FrameWriter`):
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
-append stream; viewport rows are replaceable. A replay is one write: the clear
-(for `rebuild`/display resets) fused with the replayed ledger and the viewport.
-No block-at-a-time replay frames are observable.
+append stream; viewport rows are replaceable. A replay that fits one fill
+chunk is one write: the clear (for `rebuild`/display resets) fused with the
+replayed ledger and the viewport. A longer one is a fill: the first write
+draws the screen it ends with (the newest history above the viewport), then
+the older history goes into scrollback oldest first, one drain-paced chunk per
+synchronized update, each followed by the same screen, so the screen never
+changes while scrollback grows. Scrollback is partial until the fill ends; a
+resize drops the fill and replays again.
 
 Without synchronized output (Terminal.app ignores DEC 2026) the terminal may
 present any prefix of a frame's write, so those frames never repaint through
@@ -188,7 +193,10 @@ popup) draw over the transcript instead of taking room from it: the room for
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and
-allocation never count them. The dock stays on the bottom row when the backend
+allocation never count them. A surface whose `holdDock` reads false (the coding
+agent's, while no work runs) keeps no padding, replays included: the dock rises
+under the content, the viewport keeps its top, and the vacated rows go blank
+below the dock. Otherwise the dock stays on the bottom row when the backend
 replays history because previously emitted rows changed or retired blocks were
 replaced. A caller rebuilding the same transcript can request the same behavior
 with `replayHistory({ preserveDock: true })`, as the coding agent does during
@@ -474,6 +482,19 @@ the graceful transcript flush recreates eligible images on the normal screen.
 Never retransmit full base64 image data on every frame. Kitty Unicode
 placeholders remain capability-gated and can be overridden with the existing
 image environment settings.
+
+A Kitty transmit carries either the PNG as chunked base64 (`t=d`) or the
+canonical path of a file holding it (`t=f`, one command of a few hundred
+bytes). File transfer needs two things: the host installed blob files
+(`setBlobFiles` in `@oh-my-pi/pi-tui/native/blobs`; the coding agent backs
+them with its content-addressed blob store, converted non-PNG images
+included), and the terminal answered OK to a startup `a=q` query naming a
+1×1 PNG from them, fenced by DA1 alongside the cursor probe (after Ghostty's
+startup graphics hold). The query is never sent over SSH, inside a terminal
+multiplexer, without Kitty graphics, or with `PI_NO_KITTY_FILES=1`. An
+image's rows stay reserved until its file is found or written; an upload
+whose file went missing, changed size, or whose path exceeds one command
+sends the data instead.
 
 ## 7. Core invariants
 

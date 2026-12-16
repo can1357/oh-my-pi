@@ -454,6 +454,38 @@ describe("BtwController", () => {
 		expect(note.text()).toContain("More?");
 	});
 
+	it("in Tern steers the main chat with a note's whole conversation, once per answer", async () => {
+		const prompt = vi.fn(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+		const session = fakeSession(answering("Because."), { prompt });
+		const { ctx, controller } = await ask({ native: true, session, question: "Why?" });
+		const note = noteIn(ctx.shell);
+		expect(note.clicks("btw-steer")).toEqual(["omp.btw.note.tool"]);
+		expect(note.menu).toContain("btw-steer");
+		note.press("btw-steer");
+		note.press("btw-steer");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(prompt.mock.calls[0]?.[0]).toContain("Q: Why?\n\nA: Because.");
+		// Sent as the user's steer, never expanded as a command or template.
+		expect(prompt.mock.calls[0]?.[1]).toMatchObject({ expandPromptTemplates: false, streamingBehavior: "steer" });
+		expect(note.menu).not.toContain("btw-steer");
+		expect(note.clicks("btw-steer")).toEqual([]);
+
+		// Following up in the same note brings new context, which may steer again with every turn.
+		note.press("btw-reply");
+		expect(controller.isFocused()).toBe(true);
+		expect(await controller.submitFollowUp("And then?")).toBe(true);
+		await drain();
+		expect(notesIn(ctx.shell)).toHaveLength(1);
+		note.press("btw-steer");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
+	});
+
 	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {
 		const { ctx, controller } = await ask({ native: true });
 		const branch = vi.spyOn(controller, "handleBranch");

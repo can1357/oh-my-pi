@@ -30,7 +30,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Success returns one text block and `details = { bytes, voiceId, codec, backend }`.
    - Cloud: `Saved <bytes> bytes to <path> (model=<provider>/<model>, voice=<voice>, codec=<codec>).`
    - Local: names the actual WAV path, `<model>/<voice>`, sample rate, and any container substitution.
-   - `backend` is `"local-inference"`, `"xai-tts"`, or `"openai-speech"`.
+   - `backend` is `"local-inference"`, `"xai-tts"`, `"openai-speech"`, or `"xiaomi-tts"`.
 - No matching speech model, exhaustion of missing-key/HTTP failures, or a `null` local-worker response returns `isError: true` with one text block and no `details`.
 - Other exceptions, caller cancellation, and transport timeouts propagate.
 
@@ -43,6 +43,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
    - `local-inference` calls the local worker with the selected model id, `tts.localVoice`, and `tts.localSpeed`, encodes PCM16 WAV, and writes it. Per-call voice, language, sample rate, and bit rate are ignored.
    - `xai-tts` calls the selected model's `<baseUrl>/tts` through the model-registry credential resolver. It sends text, voice, and `language` (`auto` when the caller gives none), and an explicit `output_format` only when WAV or non-default sample/MP3 bit rates require it.
    - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is `voice_id`, else the model's configured `voice`, else omitted. This includes compatible providers such as DeepInfra, not just OpenAI.
+   - `xiaomi-tts` posts Xiaomi MiMo's TTS request to `<baseUrl>/chat/completions`: the text as an `assistant` message, `instructions` as a leading `user` message when given, and `{ format, voice? }` under `audio`; the reply carries base64 audio at `choices[0].message.audio.data`.
    - A cloud model whose `speechFormats` lacks the requested codec is asked for the other one (MP3 ↔ WAV) and the result goes to the sibling path with that extension; a model that returns neither is recorded as a failure and skipped.
 5. Missing API keys and provider HTTP errors advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
 
@@ -51,6 +52,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) may need downloading before local inference can run.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
+- Xiaomi (`xiaomi-tts`): MiMo TTS preset voices; MP3 or WAV.
 - Legacy `providers.tts` values (`local`, `xai`, `deepinfra`) migrate to speech-role selectors on settings load. `providers.tts` and `tts.localModel` are removed; local model selection now comes from the speech role.
 
 ## Side Effects
