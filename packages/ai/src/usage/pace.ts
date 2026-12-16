@@ -82,15 +82,15 @@ export function dualBarFractions(limit: UsageLimit, atMs: number): { used?: numb
 }
 
 /**
- * Copy of `report` with each limit's `pace` computed as of `report.fetchedAt`, when the
- * sample was taken; limits that are no longer eligible lose a previously attached `pace`.
- * The input is not mutated.
+ * Copy of `report` with each limit's `pace` computed as of when that limit was sampled
+ * (`limit.sampledAt`, else `report.fetchedAt`); limits that are no longer eligible lose a
+ * previously attached `pace`. The input is not mutated.
  */
 export function enrichReportWithPace<T extends { fetchedAt: number; limits: UsageLimit[] }>(report: T): T {
 	return {
 		...report,
 		limits: report.limits.map(limit => {
-			const pace = computeUsagePace(limit, report.fetchedAt);
+			const pace = computeUsagePace(limit, limit.sampledAt ?? report.fetchedAt);
 			if (pace) return { ...limit, pace };
 			if (limit.pace === undefined) return limit;
 			const { pace: _expired, ...rest } = limit;

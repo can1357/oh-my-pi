@@ -802,9 +802,16 @@ describe("formatUsageBreakdown", () => {
 		expect(limitRows(fresh, true)[0]).toContain(`${"█".repeat(11)}┃${"█".repeat(5)}${"░".repeat(11)}`);
 		const paceLine = (text: string) => text.split("\n").find(line => line.trim().startsWith("pace:"));
 		for (const part of ["20% ahead", "expected 40%", "1h20m"]) expect(paceLine(fresh)).toContain(part);
-		// A cached sample keeps the projection it was measured with until its window resets.
-		expect(paceLine(breakdown(reports, [], { now: NOW + HOUR }))).toContain("expected 40%");
+		// A cached sample keeps the projection it was measured with until its window resets,
+		// while its ETA keeps counting down from now.
+		const hourLater = paceLine(breakdown(reports, [], { now: NOW + HOUR }));
+		for (const part of ["expected 40%", "20m"]) expect(hourLater).toContain(part);
+		expect(hourLater).not.toContain("1h20m");
+		expect(paceLine(breakdown(reports, [], { now: NOW + 2 * HOUR }))).toContain("out by now");
 		expect(paceLine(breakdown(reports, [], { now: NOW + 3 * HOUR + 1 }))).toBeUndefined();
+		// A row a header merge retained projects from its own sample, not the newer report time.
+		const merged = [{ ...reports[0]!, fetchedAt: NOW + HOUR, limits: [{ ...fiveHour, sampledAt: NOW }] }];
+		expect(paceLine(breakdown(merged, [], { now: NOW + HOUR }))).toContain("expected 40%");
 	});
 
 	it("renders saved reset expiry state for future and expired credits", () => {

@@ -781,7 +781,8 @@ export class UsageService implements UsageApi {
 					limits.push(replacement);
 					headerLimitsById.delete(limit.id);
 				} else {
-					limits.push(limit);
+					// Retained rows were not re-sampled by these headers; keep their own sample time.
+					limits.push({ ...limit, sampledAt: limit.sampledAt ?? prior.fetchedAt });
 				}
 			}
 			for (const limit of headerLimitsById.values()) {

@@ -25,7 +25,7 @@ import {
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
-import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
+import type { ClientUsageIdentity, ObservedUsageEntry, UsageLimit, UsageReport } from "../usage";
 import { raceSignal } from "../auth/abort";
 import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
@@ -255,22 +255,26 @@ function usageOverlayKey(
 }
 
 function mergeUsageReports(base: UsageReport, overlay: UsageReport): UsageReport {
+	const fetchedAt = Math.max(base.fetchedAt, overlay.fetchedAt);
+	// Rows taken from the older of the two reports keep their own sample time.
+	const sampled = (limit: UsageLimit, from: UsageReport): UsageLimit =>
+		from.fetchedAt < fetchedAt ? { ...limit, sampledAt: limit.sampledAt ?? from.fetchedAt } : limit;
 	const overlayLimitsById = new Map(overlay.limits.map(limit => [limit.id, limit]));
 	const limits = [];
 	for (const limit of base.limits) {
 		const replacement = overlayLimitsById.get(limit.id);
 		if (replacement) {
-			limits.push(replacement);
+			limits.push(sampled(replacement, overlay));
 			overlayLimitsById.delete(limit.id);
 		} else {
-			limits.push(limit);
+			limits.push(sampled(limit, base));
 		}
 	}
-	for (const limit of overlayLimitsById.values()) limits.push(limit);
+	for (const limit of overlayLimitsById.values()) limits.push(sampled(limit, overlay));
 	const overlayMetadata = (overlay.metadata ?? {}) as Record<string, unknown>;
 	return {
 		...base,
-		fetchedAt: Math.max(base.fetchedAt, overlay.fetchedAt),
+		fetchedAt,
 		limits,
 		metadata: {
 			...overlayMetadata,

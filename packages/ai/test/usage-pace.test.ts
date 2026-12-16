@@ -121,4 +121,12 @@ describe("enrichReportWithPace", () => {
 		expect(after.limits[0]).not.toHaveProperty("pace");
 		expect(dualBarFractions(after.limits[0]!, NOW + WINDOW).expected).toBeUndefined();
 	});
+
+	it("projects a row a merge retained at its own sample time, not the report's", () => {
+		// 50% two hours in runs out early; replaying that at hour 6 would read as behind.
+		const retained = { ...limit(0.5, 2 * HOUR), sampledAt: NOW };
+		const enriched = enrichReportWithPace({ fetchedAt: NOW + 4 * HOUR, limits: [retained] });
+		expect(enriched.limits[0]?.pace).toEqual(computeUsagePace(retained, NOW));
+		expect(enriched.limits[0]?.pace?.stage).toBe("ahead");
+	});
 });

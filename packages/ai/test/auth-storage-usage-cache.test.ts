@@ -837,6 +837,9 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		expect(used(merged, "anthropic:5h")).toBe(5);
 		expect(used(merged, "anthropic:7d")).toBe(90);
 		expect(used(merged, "anthropic:7d:opus")).toBe(12);
+		// Rows the headers did not carry keep the time they were measured, not the merge time.
+		expect(requireLimit(merged, "anthropic:7d:opus").sampledAt).toBe(realReport.fetchedAt);
+		expect(requireLimit(merged, "anthropic:5h").sampledAt).toBeUndefined();
 
 		expect(merged.limits.filter(limit => limit.id === "anthropic:7d:fable")).toHaveLength(1);
 		const fable = requireLimit(merged, "anthropic:7d:fable");

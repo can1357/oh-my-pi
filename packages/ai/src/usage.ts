@@ -85,6 +85,8 @@ export interface UsageLimit {
 	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
 	modelUsages?: UsageModelShare[];
 	notes?: string[];
+	/** When this row was last measured, if older than the report's `fetchedAt` (rows a header merge kept). */
+	sampledAt?: number;
 	/** Linear pace projection; providers leave it unset, display layers attach it via `enrichReportWithPace`. */
 	pace?: UsagePace;
 }
@@ -362,6 +364,7 @@ export const usageLimitSchema = type({
 	"status?": usageStatusSchema,
 	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
+	"sampledAt?": "number",
 });
 
 export const usageResetCreditDetailSchema = type({

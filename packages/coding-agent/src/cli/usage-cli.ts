@@ -329,11 +329,18 @@ function renderBar(limit: UsageLimit, color: (text: string) => string, pace: Usa
 	return segment(0, marker) + chalk.bold("┃") + segment(marker + 1, BAR_WIDTH);
 }
 
-function formatPaceLine(pace: UsagePace): string {
+/** `sampleAgeMs` turns the sample's ETA into a countdown from now. */
+function formatPaceLine(pace: UsagePace, sampleAgeMs: number): string {
 	if (pace.etaMs === 0) return chalk.red("pace: exhausted");
 	const delta = Math.abs(pace.deltaPercent).toFixed(0);
 	const stage = pace.stage === "on_track" ? "on track" : `${delta}% ${pace.stage}`;
-	const outlook = pace.etaMs === undefined ? "lasts to reset" : `runs out in ${formatDuration(pace.etaMs)}`;
+	const leftMs = pace.etaMs === undefined ? undefined : pace.etaMs - sampleAgeMs;
+	const outlook =
+		leftMs === undefined
+			? "lasts to reset"
+			: leftMs > 0
+				? `runs out in ${formatDuration(leftMs)}`
+				: "likely out by now";
 	const text = `pace: ${stage} (expected ${pace.expectedUsedPercent.toFixed(0)}%) · ${outlook}`;
 	return pace.willLastToReset ? chalk.dim(text) : chalk.yellow(text);
 }
@@ -433,7 +440,7 @@ function formatAccountHeader(
 	return header;
 }
 
-function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number, sampledAt: number): string[] {
+function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number, fetchedAt: number): string[] {
 	const color = isCriticalAllowance(limit) ? chalk.red : STATUS_COLOR[resolveStatus(limit)];
 	const title = limitTitle(limit);
 	const padded = title.padEnd(labelWidth);
@@ -442,11 +449,12 @@ function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number, s
 	if (resetsAt !== undefined && resetsAt > nowMs) {
 		details.push(`${limit.window?.resetLabel ?? "resets"} in ${formatDuration(resetsAt - nowMs)}`);
 	}
-	// Pace is a projection of the sample, so it is computed at fetch time, and dropped once
-	// the window it was measured in has reset.
+	// Pace is a projection of the sample, so it is computed at the row's sample time, and
+	// dropped once the window it was measured in has reset.
+	const sampledAt = limit.sampledAt ?? fetchedAt;
 	const pace = resetsAt !== undefined && resetsAt > nowMs ? computeUsagePace(limit, sampledAt) : undefined;
 	const lines = [`      ${color("●")} ${padded}  ${renderBar(limit, color, pace)}  ${chalk.dim(details.join(" · "))}`];
-	if (pace) lines.push(`        ${formatPaceLine(pace)}`);
+	if (pace) lines.push(`        ${formatPaceLine(pace, nowMs - sampledAt)}`);
 	for (const line of formatModelShares(limit)) lines.push(`        ${chalk.dim(line)}`);
 	if (limit.notes && limit.notes.length > 0) {
 		lines.push(`        ${chalk.dim(limit.notes.join(" · "))}`);
