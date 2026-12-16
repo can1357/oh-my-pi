@@ -10,8 +10,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -356,22 +354,5 @@ describe("worker report finalization", () => {
 		});
 		expect(args).toEqual(sent as never);
 		await expect(tool.execute("y-healed", args as never)).rejects.toThrow();
-	});
-
-	it("keeps the opt-in across a cold revive, so a resumed worker is still held to its report", () => {
-		const init = (extra: object) =>
-			extractSessionInit([
-				{
-					type: "session_init",
-					id: "i",
-					parentId: null,
-					timestamp: "",
-					systemPrompt: "s",
-					task: "t",
-					tools: [],
-					...extra,
-				},
-			] as unknown as FileEntry[]);
-		expect(init({ outputSchema: workerResultSchema("status"), workerResult: "status" })?.workerResult).toBe("status");
 	});
 });

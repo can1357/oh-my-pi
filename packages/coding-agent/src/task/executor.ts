@@ -4465,7 +4465,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
-						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
+						session.asyncJobManager.publishCompleted(
+							"task",
+							id,
+							{ text, taskSummary: true },
+							{ id, agentId: id, ownerId },
+						);
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -4491,6 +4496,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						wakeJob.outcome.resolve({
 							text,
 							agentOutputPublished: outputPublished,
+							taskSummary: true,
 							...(structured ? { structured } : {}),
 						});
 					}
@@ -4510,7 +4516,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
-						else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
+						// A relay is the task summary only when the turn yielded an artifact; otherwise it is the turn's raw text.
+						else
+							wakeJob.outcome.resolve({
+								text,
+								agentOutputPublished: outputPublished,
+								taskSummary: yielded && result?.outputPath !== undefined,
+							});
 					} else if (ownerId && session.asyncJobManager) {
 						// No execution slot is needed to report a turn that already stopped.
 						try {

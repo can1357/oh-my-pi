@@ -92,6 +92,8 @@ export interface AsyncJobRunResult {
 	structured?: StructuredSubagentOutput;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
+	/** See {@link AsyncJob.taskSummary}. */
+	taskSummary?: boolean;
 }
 
 /**
@@ -226,6 +228,12 @@ export interface AsyncJob {
 	 * that answer for this turn. Undefined where the body does not report it.
 	 */
 	agentOutputPublished?: boolean;
+	/**
+	 * The result text is a harness-built `<task-result>` summary, whose child text is already
+	 * escaped and whose `<worker-result>` envelope is the harness's own. Deliveries keep that
+	 * envelope only for such text; any other job text has it escaped.
+	 */
+	taskSummary?: boolean;
 	/** The process the job runs, when it spawns one. */
 	process?: AsyncJobProcess;
 	/** What the job's live widget reads; set by bash and task jobs. */
@@ -354,6 +362,7 @@ interface AsyncJobDelivery {
 		| "structured"
 		| "agentId"
 		| "agentOutputPublished"
+		| "taskSummary"
 		| "latestDetails"
 		| "request"
 	>;
@@ -865,6 +874,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (typeof outcome !== "string" && outcome.agentOutputPublished !== undefined) {
 					job.agentOutputPublished = outcome.agentOutputPublished;
 				}
+				if (typeof outcome !== "string" && outcome.taskSummary) job.taskSummary = true;
 				if (job.status === "cancelled") {
 					job.resultText = text;
 				} else {
@@ -928,6 +938,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				resultText: result.text,
 				structured: result.structured,
 				agentOutputPublished: result.agentOutputPublished,
+				taskSummary: result.taskSummary,
 			},
 			result.text,
 		);
@@ -951,7 +962,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		options: { id?: string; ownerId?: string; agentId?: string },
-		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
+		settled: Pick<
+			AsyncJob,
+			"status" | "resultText" | "errorText" | "structured" | "agentOutputPublished" | "taskSummary"
+		>,
 		deliveryText: string,
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
@@ -1840,6 +1854,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						structured: job.structured,
 						agentId: job.agentId,
 						agentOutputPublished: job.agentOutputPublished,
+						taskSummary: job.taskSummary,
 						latestDetails: job.latestDetails,
 						request: job.request,
 					}

@@ -205,10 +205,9 @@ export function buildAsyncResultBatchMessage(
 		// subagent's output), a subagent's payload and its validation error are
 		// text the job controls: it must not close the `<system-notice>` it renders
 		// into or open a forged harness block. Neither may the label naming it, and
-		// none of them may forge or close a `<worker-result>`; only a task's result
-		// keeps that tag, as the harness built it (the child's text inside is
-		// already escaped by the task summary).
-		const escapeResult = entry.job?.type === "task" ? escapeHarnessTags : escapeChildTags;
+		// none of them may forge or close a `<worker-result>`; only a harness-built
+		// task summary keeps that tag (the child's text inside is already escaped).
+		const escapeResult = entry.job?.taskSummary ? escapeHarnessTags : escapeChildTags;
 		// A bash job is named by its whole command: its label truncates the tail, so parallel jobs
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
