@@ -19,7 +19,6 @@ const REPORT = [
 	kv("Assistant", "14"),
 	kv("Tool Calls", "40"),
 	kv("Total", "66"),
-	kv("Append-Only", "on"),
 	"",
 	bold("Tokens"),
 	kv("Input", "182,440"),

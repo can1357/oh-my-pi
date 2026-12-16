@@ -3,7 +3,7 @@ import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplet
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import type { AgentSession } from "../session/agent-session";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
@@ -15,6 +15,7 @@ import {
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
+	buildReloadArgumentCompletions,
 	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
@@ -26,7 +27,7 @@ import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { parseSlashCommand } from "./helpers/parse";
-import { resolveSubagentCommand } from "./subagent-commands";
+import { isSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
@@ -105,6 +106,9 @@ function materializeTuiBuiltinSlashCommand(
 	} else if (subcommands && runtime && cmd.name === "compact") {
 		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
+	} else if (subcommands && runtime && cmd.name === "reload") {
+		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
@@ -159,7 +163,7 @@ export function buildTuiBuiltinSlashCommands(
 					const rows: AutocompleteItem[] = [];
 					for (const choice of choices) {
 						const argument = choice.value.trimEnd();
-						if (focused && !resolveSubagentCommand(cmd.name, argument)) continue;
+						if (focused && !isSubagentCommand(cmd.name, argument)) continue;
 						rows.push({
 							value: argument,
 							label: choice.label,
@@ -227,8 +231,8 @@ async function dispatchBuiltinSlashCommand(
 			if (!choices?.some(choice => choice.value.trimEnd() === parsed.args)) return false;
 		}
 	}
-	const focused = target === "focused" ? resolveSubagentCommand(command.name, parsed.args) : undefined;
-	if (target === "focused" && !focused) return false;
+	const focused = target === "focused";
+	if (focused && !isSubagentCommand(command.name, parsed.args)) return false;
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
@@ -246,32 +250,14 @@ async function dispatchBuiltinSlashCommand(
 		}
 		return true;
 	}
-	if (focused && !focused.tui) {
-		const { ctx } = runtime;
-		const session = ctx.viewSession;
-		if (!command.handle || !isLocalAgentSession(session)) return false;
-		const { sessionManager, settings } = session;
-		const facts = { session, sessionManager, settings, cwd: sessionManager.getCwd() };
-		return promptOrConsumed(await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, facts, command, true)));
-	}
+	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;
-		const result = await command.handle(
-			parsed,
-			buildTuiSlashCommandRuntime(
-				ctx,
-				{
-					session: ctx.session,
-					sessionManager: ctx.sessionManager,
-					settings: ctx.settings,
-					cwd: ctx.sessionManager.getCwd(),
-				},
-				command,
-			),
-		);
+		const session = focused ? ctx.commandSession() : ctx.session;
+		const result = session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session)));
 		clearSubmittedText(runtime);
 		return promptOrConsumed(result);
 	}
@@ -280,26 +266,19 @@ async function dispatchBuiltinSlashCommand(
 
 /**
  * Adapt a builtin's text-mode `handle` to the interactive TUI: output goes to a
- * status line (a titled report panel for multi-line text when `multilineReport`
- * is set, or via `runtime.report`) and the runtime resolves the session facts
- * from `facts`. `command` titles the report panel.
+ * status line (or a titled report panel via `runtime.report`) and the runtime
+ * resolves the session facts from `session`.
  */
-function buildTuiSlashCommandRuntime(
-	ctx: InteractiveModeContext,
-	facts: Pick<SlashCommandRuntime, "session" | "sessionManager" | "settings" | "cwd">,
-	command: SlashCommandSpec,
-	multilineReport = false,
-): SlashCommandRuntime {
-	const showReport = (title: string, text: string) => {
-		ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
-	};
+function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: AgentSession): SlashCommandRuntime {
+	const { sessionManager, settings } = session;
 	return {
-		...facts,
-		output: (text: string) => {
-			if (multilineReport && text.includes("\n")) showReport(command.description, text);
-			else ctx.showStatus(text);
-		},
-		report: (title: string, text: string) => showReport(title, text),
+		session,
+		sessionManager,
+		settings,
+		cwd: sessionManager.getCwd(),
+		output: (text, ...status) => ctx.showStatus(text, ...status),
+		warn: text => ctx.showWarning(text),
+		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 		reloadPlugins: () => reloadTuiPluginState(ctx),
 		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),

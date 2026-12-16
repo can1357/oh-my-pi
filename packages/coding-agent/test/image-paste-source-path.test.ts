@@ -189,6 +189,55 @@ describe("path-pasted image source path (#12244)", () => {
 		},
 	);
 
+	it.each([true, false])(
+		"keeps original clipboard bytes on retry of the first prompt (persistent: %s)",
+		async persistent => {
+			const manager = persistent
+				? SessionManager.create(tmpDir, path.join(tmpDir, "sessions"))
+				: SessionManager.inMemory(tmpDir);
+			const original = createSession(manager);
+			try {
+				const editor = await pasteClipboardBitmap(manager);
+				await original.prompt(QUESTION, { images: [...editor.pendingImages] });
+				const source = imageAttachmentSource(editor.pendingImages[0]!)!.path;
+				const oldPath = resolveLocalUrlToPath(source, localOptions(manager));
+				const [turn] = original.getUserMessagesForBranching();
+				// /fresh rotates the provider's ID, not the local:// namespace for this draft.
+				original.freshSession();
+
+				const { selectedImages } = await original.branch(turn!.entryId);
+				const newPath = resolveLocalUrlToPath(source, localOptions(manager));
+				expect(newPath).not.toBe(oldPath);
+				expect(imageAttachmentSource(selectedImages[0]!)?.path).toBe(source);
+				expect(Buffer.from(await Bun.file(newPath).arrayBuffer()).toBase64()).toBe(TINY_PNG);
+				expect(modelVisibleText(original)).not.toContain(source);
+			} finally {
+				await original.dispose();
+			}
+		},
+	);
+
+	it("returns the draft image without a source notice if the original cannot be copied", async () => {
+		const manager = SessionManager.create(tmpDir, path.join(tmpDir, "sessions"));
+		const original = createSession(manager);
+		try {
+			const editor = await pasteClipboardBitmap(manager);
+			const image = editor.pendingImages[0]!;
+			await original.prompt(QUESTION, { images: [image] });
+			const source = resolveLocalUrlToPath(imageAttachmentSource(image)!.path, localOptions(manager));
+			await fs.unlink(source);
+			await fs.mkdir(source);
+
+			const [turn] = original.getUserMessagesForBranching();
+			const draft = await original.branch(turn!.entryId);
+			expect(draft.selectedText).toBe(QUESTION);
+			expect(draft.selectedImages[0]!.data).toBe(image.data);
+			expect(imageAttachmentSource(draft.selectedImages[0]!)).toBeUndefined();
+		} finally {
+			await original.dispose();
+		}
+	});
+
 	it("keeps a pasted image and chip readable after /move (#14927)", async () => {
 		const cwdA = path.join(tmpDir, "a");
 		const cwdB = path.join(tmpDir, "b");

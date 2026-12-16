@@ -2,7 +2,9 @@
  * Tangents (`/tan`) in Main's transcript (Tern). While a tangent runs, its card rides the
  * transcript's end (the dock's `tangents` slot, {@link TangentsModel}) with the call in flight or
  * the last lines it thinks or writes; once its job ends, its `tan-result` breadcrumb draws the card
- * with the report in full (`ui/transcript/messages/notices`).
+ * with the report in full (`ui/transcript/messages/notices`). A `/tan` dispatch draws its card the
+ * moment the user sends it ({@link TangentFeed.dispatch}): named by pulsing dots until the small
+ * model names its agent, then the agent's own, under the same key so it does not arrive twice.
  *
  * A click on a card's head points the composer at the tangent, as a `/btw` note's does: plain
  * drafts go to it as the user's messages (it revives when parked) until Esc, a press outside the
@@ -32,6 +34,8 @@ const STREAM_TAIL_CHARS = 320;
 const OPEN_CARDS = 2;
 /** How long stream deltas coalesce before the cards rebuild (ms). */
 const STREAM_COALESCE_MS = 120;
+/** A dispatch's card body while its agent is named. */
+const STARTING: TanBody = { kind: "idle", text: "Starting…" };
 
 /** What the tangents need from the interactive mode. */
 export interface TangentHost {
@@ -52,6 +56,12 @@ export interface TangentHost {
 	record(details: TanResultDetails): void;
 	/** Copy a report to the clipboard. */
 	copy(text: string): void;
+}
+
+/** A `/tan` dispatch's card while its agent is named ({@link TangentFeed.dispatch}). */
+export interface TanDispatch extends Disposable {
+	/** Hand the card to agent `id`, whose `/tan` job now runs. Disposed without it, the card goes. */
+	start(id: string): void;
 }
 
 /** A watched tangent session: what it streams and its run. */
@@ -99,6 +109,11 @@ export class TangentFeed {
 	/** Running cards the user folded, and auto-folded ones the user opened. */
 	readonly #folded = new Set<string>();
 	readonly #opened = new Set<string>();
+	/** `/tan` dispatches naming their agent, by card key. */
+	readonly #dispatches = new Map<string, { readonly work: string; readonly start: number }>();
+	/** The card key of each agent a dispatch's card went to. */
+	readonly #keys = new Map<string, string>();
+	#dispatched = 0;
 	#timer: NodeJS.Timeout | undefined;
 
 	constructor(host: TangentHost, model: TangentsModel) {
@@ -132,30 +147,64 @@ export class TangentFeed {
 		this.#timer.unref?.();
 	}
 
+	/**
+	 * Draw the card of a `/tan` dispatch of `work` started at `start` (epoch ms) before its agent
+	 * has a name; {@link TanDispatch.start} hands it to the agent.
+	 */
+	dispatch(work: string, start: number): TanDispatch {
+		// No agent id holds a colon.
+		const key = `tan:${++this.#dispatched}`;
+		this.#dispatches.set(key, { work, start });
+		this.refresh();
+		const settle = (id?: string): void => {
+			if (!this.#dispatches.delete(key)) return;
+			if (id !== undefined) this.#keys.set(id, key);
+			this.refresh();
+		};
+		return { start: settle, [Symbol.dispose]: () => settle() };
+	}
+
 	/** Rebuild the cards from the jobs, the observers and the watched sessions. */
 	refresh(): void {
 		const now = Date.now();
 		const jobs = this.#jobs();
 		this.#watchSessions();
-		const runs: { id: string; start: number; work: string }[] = [];
+		const runs: { key: string; id?: string; start: number; work: string }[] = [];
 		for (const id of this.#known) {
 			const job = jobs.get(id);
 			const live = this.#live.get(id);
-			if (job) runs.push({ id, start: job.startTime, work: job.request ?? "" });
-			else if (live?.running) runs.push({ id, start: live.start, work: this.#asked.get(id)?.text ?? "" });
+			const key = this.#keys.get(id) ?? id;
+			if (job) runs.push({ key, id, start: job.startTime, work: job.request ?? "" });
+			else if (live?.running) runs.push({ key, id, start: live.start, work: this.#asked.get(id)?.text ?? "" });
 		}
+		for (const [key, { work, start }] of this.#dispatches) runs.push({ key, start, work });
 		runs.sort((a, b) => a.start - b.start);
 		const focus = this.#focus.peek();
 		this.#model.cards.set(
-			runs.map((run, index): TanCard => ({
-				id: run.id,
-				status: "running",
-				work: oneLine(run.work),
-				age: Math.max(0, now - run.start),
-				body: this.#body(run.id, now),
-				folded: this.#folded.has(run.id) || (index < runs.length - OPEN_CARDS && !this.#opened.has(run.id)),
-				focused: focus === run.id,
-			})),
+			runs.map(({ key, id, start, work }, index): TanCard => {
+				const age = Math.max(0, now - start);
+				if (id === undefined) {
+					return {
+						key,
+						status: "running",
+						work: oneLine(work),
+						age,
+						body: STARTING,
+						folded: false,
+						focused: false,
+					};
+				}
+				return {
+					key,
+					id,
+					status: "running",
+					work: oneLine(work),
+					age,
+					body: this.#body(id, now),
+					folded: this.#folded.has(id) || (index < runs.length - OPEN_CARDS && !this.#opened.has(id)),
+					focused: focus === id,
+				};
+			}),
 		);
 	}
 

@@ -8,10 +8,11 @@ import type {
 	DeveloperMessage,
 	ImageContent,
 	Message,
-	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -241,7 +242,7 @@ export function toolResultDelivery(result: ToolResultMessage): ToolResultDeliver
 	const texts: McpContent[] = [];
 	const images: ImageContent[] = [];
 	let textBytes = 0;
-	for (const part of result.content) {
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
 		if (part.type === "image") {
 			images.push(part);
 		} else {
@@ -276,9 +277,9 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly (TextContent | ImageContent)[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return content.map(part =>
+	return flattenFallbackMediaBlocks(content).map(part =>
 		part.type === "text"
 			? { type: "text", text: part.text }
 			: { type: "image", data: part.data, mimeType: part.mimeType },
