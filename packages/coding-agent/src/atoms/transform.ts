@@ -51,7 +51,7 @@ export function stripAtomRefs(rich: RichText): readonly RichTextPart[] {
 			const { ref: _ref, ...rest } = part;
 			return { ...rest, content };
 		}
-		if ((part.type === "image" || part.type === "video") && part.ref !== undefined) {
+		if ((part.type === "image" || part.type === "video" || part.type === "audio") && part.ref !== undefined) {
 			changed = true;
 			const { ref: _ref, ...rest } = part;
 			return rest;
@@ -68,6 +68,55 @@ export function shiftImageAtoms(rich: RichText, offset: number, imageCount?: num
 		: mapImageAtoms(parts, atom =>
 				imageCount !== undefined && atom.n > imageCount ? atom : { ...atom, n: atom.n + offset },
 			);
+}
+
+type AudioAtom = Extract<RichTextAtom, { type: "audio" }>;
+
+function mapAudioAtoms(parts: readonly RichTextPart[], map: (atom: AudioAtom) => AudioAtom): readonly RichTextPart[] {
+	return parts.map(part => {
+		if (typeof part === "string") return part;
+		if (part.type === "paste") return { ...part, content: mapAudioAtoms(flattenRichText(part.content), map) };
+		return part.type === "audio" ? map(part) : part;
+	});
+}
+
+export function shiftAudioAtoms(rich: RichText, offset: number, audioCount?: number): readonly RichTextPart[] {
+	const parts = flattenRichText(rich);
+	return offset === 0 || audioCount === 0
+		? parts
+		: mapAudioAtoms(parts, atom =>
+				audioCount !== undefined && atom.n > audioCount ? atom : { ...atom, n: atom.n + offset },
+			);
+}
+
+export function compactAudioAtoms(
+	rich: RichText,
+	audios: readonly unknown[] | number,
+	options?: { byAppearance?: boolean },
+): { richText: readonly RichTextPart[]; keep: number[] } | null {
+	const count = typeof audios === "number" ? audios : audios.length;
+	if (!count) return null;
+	const parts = flattenRichText(rich);
+	const referenced = new Set<number>();
+	function collect(list: readonly RichTextPart[]) {
+		for (const atom of list) {
+			if (typeof atom === "string") continue;
+			if (atom.type === "paste") collect(flattenRichText(atom.content));
+			else if (atom.type === "audio" && atom.n >= 1 && atom.n <= count) referenced.add(atom.n);
+		}
+	}
+	collect(parts);
+	const keep = [...referenced];
+	if (!options?.byAppearance) keep.sort((a, b) => a - b);
+	if (keep.length === count && keep.every((n, i) => n === i + 1)) return null;
+	const indices = new Map(keep.map((n, i) => [n, i + 1]));
+	return {
+		richText: mapAudioAtoms(parts, atom => {
+			const n = indices.get(atom.n);
+			return n === undefined || n === atom.n ? atom : { ...atom, n };
+		}),
+		keep: keep.map(n => n - 1),
+	};
 }
 
 export function compactImageAtoms(
@@ -136,6 +185,11 @@ export function obfuscateRichText(rich: RichText, obfuscator?: SecretObfuscator)
 					const link = safe(part.link) ? part.link : undefined;
 					const blob = safe(part.blob) ? part.blob : undefined;
 					out.push(link === part.link && blob === part.blob ? part : { ...part, link, blob });
+					break;
+				}
+				case "audio": {
+					const link = safe(part.link) ? part.link : undefined;
+					out.push(link === part.link ? part : { ...part, link });
 					break;
 				}
 				case "model": {

@@ -125,6 +125,7 @@ pub(super) const PW_VERSION_STREAM_EVENTS: u32 = 2;
 /// `enum pw_stream_state` values the stream thread acts on.
 pub(super) const PW_STREAM_STATE_ERROR: c_int = -1;
 pub(super) const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
+pub(super) const PW_STREAM_STATE_STREAMING: c_int = 3;
 
 /// `struct spa_dict`.
 #[repr(C)]
