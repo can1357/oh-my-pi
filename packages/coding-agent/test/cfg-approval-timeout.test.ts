@@ -19,7 +19,6 @@ import { initTheme } from "../src/ui/theme/service";
 import { getProjectDir, setProjectDir, Snowflake } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
 import { createModeTerminal } from "./helpers/mode-terminal";
-import { restoreEnvValue } from "./helpers/settings-test-state";
 import { createTestSession, type TestSessionContext } from "./utilities";
 
 describe("cfg:// approval prompt wiring", () => {
@@ -29,12 +28,8 @@ describe("cfg:// approval prompt wiring", () => {
 	let mode: InteractiveMode | undefined;
 	/** When true the stubbed selector waits for the abort signal instead of answering. */
 	let hangSelector = false;
-	let configFiles: string | undefined;
 
 	beforeEach(async () => {
-		// A shell's `PI_CONFIG_FILES` overlay (such as `dev.autoqaConsent`) would answer prompts these tests wait for.
-		configFiles = process.env.PI_CONFIG_FILES;
-		restoreEnvValue("PI_CONFIG_FILES", undefined);
 		tmp = path.join(os.tmpdir(), `omp-cfg-timeout-${Snowflake.next()}`);
 		await fs.mkdir(tmp, { recursive: true });
 		originalProject = getProjectDir();
@@ -57,7 +52,6 @@ describe("cfg:// approval prompt wiring", () => {
 		vi.restoreAllMocks();
 		resetSettingsForTest();
 		setProjectDir(originalProject);
-		restoreEnvValue("PI_CONFIG_FILES", configFiles);
 		AgentStorage.close();
 		HistoryStorage.close();
 		closeSessionIndex();
