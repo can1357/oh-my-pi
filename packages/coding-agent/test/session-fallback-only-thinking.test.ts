@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { type } from "@oh-my-pi/omptype";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,7 +14,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { resolveSessionThinking } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	PREWALK_MODEL_CHANGE_ROLE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -452,6 +456,95 @@ describe("fallback-only thinking entries", () => {
 		);
 		try {
 			expect(reopened.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	test.each([
+		{ handoff: "without a suffix", thinkingLevel: undefined },
+		{ handoff: "with a matching suffix", thinkingLevel: Effort.High },
+	])("persists a restored selector's effort across an automatic prewalk handoff $handoff", async row => {
+		freshDir();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(`${PRIMARY}:${Effort.High}`);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const settings = Settings.isolated({
+			defaultThinkingLevel: Effort.Low,
+			modelRoles: { default: PRIMARY },
+			"compaction.enabled": false,
+		});
+		const options = sessionOptions(sessionManager, settings);
+		const primary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const target = options.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+		if (!primary || !target) throw new Error("Expected bundled Anthropic Sonnet models");
+		const writeTool: AgentTool = {
+			name: "write",
+			label: "write",
+			description: "write",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "wrote" }], details: undefined };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "write-1", name: "write", arguments: {} }], stopReason: "toolUse" },
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: primary,
+				systemPrompt: ["Test"],
+				tools: [writeTool],
+				messages: [],
+				thinkingLevel: Effort.High,
+			},
+			streamFn: (model, context, streamOptions) => mock.stream(model, context, streamOptions),
+		});
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: options.modelRegistry,
+			thinkingLevel: Effort.High,
+			thinkingLevelFromRestoredSelector: true,
+			prewalk: { target, thinkingLevel: row.thinkingLevel },
+		});
+		let transcript: string;
+		try {
+			expect(live.configuredThinkingLevel()).toBe(Effort.High);
+			await live.prompt("task");
+			await live.waitForIdle();
+			// The handoff keeps high live; its restorable entry must carry the effort
+			// the restored selector supplied into the log.
+			expect(live.model?.id).toBe(target.id);
+			expect(live.configuredThinkingLevel()).toBe(Effort.High);
+			expect(sessionManager.getSessionLocalModelChange()).toMatchObject({
+				model: `${target.provider}/${target.id}`,
+				role: PREWALK_MODEL_CHANGE_ROLE,
+			});
+			expect(resolveSessionThinking(sessionManager.getBranch())).toMatchObject({
+				configuredThinkingLevel: Effort.High,
+				hasSavedThinkingEntry: true,
+			});
+			transcript = await writeTranscript(sessionManager);
+		} finally {
+			await live.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(transcript, path.join(tempDir, "reopen-prewalk"));
+		const { session: reopened } = await createAgentSession(
+			sessionOptions(
+				reopenedManager,
+				Settings.isolated({ defaultThinkingLevel: Effort.Low, modelRoles: { default: PRIMARY } }),
+			),
+		);
+		try {
+			expect(reopened.model?.id).toBe(target.id);
+			expect(reopened.configuredThinkingLevel()).toBe(Effort.High);
 		} finally {
 			await reopened.dispose();
 		}

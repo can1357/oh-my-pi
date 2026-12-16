@@ -405,12 +405,16 @@ export class ModelControls {
 		} else if (thinkingLevel !== undefined) {
 			// An explicit selector is a saved choice even when the new model resolves it
 			// to the effort already in effect (notably while adopting a fallback's effort).
-			this.setThinkingLevel(thinkingLevel, false, { recordUnchanged: selection === "explicit" });
+			// A restorable automatic switch (a prewalk suffix) must keep the level too:
+			// its model entry carries no suffix, so only a receipt preserves the effort.
+			const recordUnchanged = selection === "explicit" || (this.#restoredSelectorPending && !options?.ephemeral);
+			this.setThinkingLevel(thinkingLevel, false, { recordUnchanged });
 		} else {
-			// A durable model-only switch replaces the restored selector in the log.
-			// Save the effort that selector supplied, not an unsaved default or a fallback's effort.
-			const recordUnchanged =
-				this.#restoredSelectorPending && selection === "explicit" && !options?.prewalk && !options?.ephemeral;
+			// A restorable model-only switch (`temporary` or `prewalk`) replaces the
+			// restored selector in the log even when it was not a user pick; an
+			// ephemeral hop does not. Save the effort that selector supplied, not an
+			// unsaved default or a fallback's effort.
+			const recordUnchanged = this.#restoredSelectorPending && !options?.ephemeral;
 			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, recordUnchanged);
 		}
 		await this.#host.reconcileHead();
