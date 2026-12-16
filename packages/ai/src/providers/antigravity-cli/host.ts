@@ -176,6 +176,8 @@ interface PendingCall {
 	settle(output: McpToolOutput): void;
 	/** Armed when agy issued the call, since agy's MCP deadline runs from then. */
 	expiry: AgyTimer;
+	/** A replacement prompt was sent while this call is still waiting for its result. */
+	steering?: boolean;
 	/** The hold limit passed while the call waited behind a parked sibling. */
 	expired?: boolean;
 	drain?: Promise<void>;
@@ -380,22 +382,15 @@ export class AgyHost implements ProviderSessionState {
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
-					pending?.expiry.cancel();
 					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
 					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
 					if (steer.length > 0) {
 						const previous = this.#turn;
+						if (previous && pending) pending.steering = true;
 						this.#prompt(model.id, steer);
-						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
-									this.#options.cancelTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
-								),
-							);
+						// The MCP hold deadline still bounds the wait. Only the old prompt settling
+						// proves agy accepted the steer before the held tool resumes.
+						if (previous) await Promise.race([previous.response.promise, step.interrupted.promise]);
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (delivery) {
@@ -857,8 +852,10 @@ export class AgyHost implements ProviderSessionState {
 			state: "parked",
 			settle: result.resolve,
 			expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
-				if (this.#pending === pending) this.#detach(pending);
-				else pending.expired = true;
+				if (this.#pending !== pending) pending.expired = true;
+				else if (pending.steering)
+					this.#fail(new Error("Antigravity CLI did not accept steering before the tool call expired"));
+				else this.#detach(pending);
 			}),
 		};
 		if (live && !this.#pending) this.#park(pending, live);

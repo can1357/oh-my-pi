@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Antigravity CLI no longer drops the live conversation when steering with a large tool result takes more than five seconds but finishes before the tool call's deadline ([#23217](https://github.com/can1357/oh-my-pi/issues/23217)).
 - Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
 - OpenAI "your prompt was flagged as potentially violating our usage policy" refusals now end the request instead of being resent, including when a gateway relays them as a 5xx ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
 

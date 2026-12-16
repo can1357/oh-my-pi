@@ -356,6 +356,81 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		});
 	}
 
+	it.each(["accepted", "expired"])("continues an oversized tool result with a slow steer (%s)", async outcome => {
+		const harness = new Harness();
+		const holdLimitMs = 20_000;
+		const steerSent = Promise.withResolvers<void>();
+		const previousSettled = Promise.withResolvers<void>();
+		const toolText = "x".repeat(28_949);
+		let toolResult: Promise<McpToolOutput> | undefined;
+		let acknowledged = false;
+		const host = new AgyHost({
+			holdLimitMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						toolResult = options.onCall("read", { path: "large" }, sessionId);
+						await previousSettled.promise;
+						acknowledged = true;
+						return { stopReason: "end_turn" };
+					},
+					async sessionId => {
+						const result = await toolResult;
+						if (result?.isError) return { stopReason: "cancelled" };
+						expect(acknowledged).toBe(true);
+						harness.emitText(options, sessionId, "read complete");
+						return { stopReason: "end_turn" };
+					},
+					async sessionId => {
+						harness.emitText(options, sessionId, "follow-up complete");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const prompt = connection.prompt;
+				connection.prompt = params => {
+					if (params.prompt.some(block => block.type === "text" && block.text === toolText)) steerSent.resolve();
+					return prompt(params);
+				};
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read the file\n".padEnd(130_000, "a"))];
+			const parked = await step(harness, host, messages);
+			messages.push(parked.output, readResult(parked, toolText));
+
+			const continuation = step(harness, host, messages);
+			await steerSent.promise;
+			for (const timer of harness.timers) {
+				if (!timer.cancelled && timer.delayMs <= 6_000) timer.callback();
+			}
+			if (outcome === "expired") {
+				const expiry = harness.timers.find(timer => !timer.cancelled && timer.delayMs === holdLimitMs);
+				expiry!.callback();
+				await expect(continuation).rejects.toThrow(/steering.*tool call expired/);
+				expect((await toolResult)?.isError).toBe(true);
+				expect(harness.transports[0].closed).toBe(true);
+				return;
+			}
+
+			previousSettled.resolve();
+			const continued = await continuation;
+			expect(continued.output.content).toEqual([{ type: "text", text: "read complete" }]);
+			messages.push(continued.output, user("follow up"));
+			const followUp = await step(harness, host, messages);
+			expect(followUp.output.content).toEqual([{ type: "text", text: "follow-up complete" }]);
+			expect(harness.sessions).toHaveLength(1);
+		} finally {
+			previousSettled.resolve();
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
 	async function step(harness: Harness, host: AgyHost, messages: Message[], stepModel = model): Promise<StepWriter> {
 		const writer = new StepWriter(stepModel, new AssistantMessageEventStream());
 		await host.step(stepModel, { messages, tools: [READ_TOOL] }, { geminiDir: harness.geminiDir }, writer);
