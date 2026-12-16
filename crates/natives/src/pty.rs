@@ -1099,11 +1099,13 @@ fn run_pty_sync(
 		},
 		PtyCommand::Argv { application, args } => (application, args),
 	};
-	// Drop repo-location overrides before the explicit env below is applied:
-	// the terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
+	// Drop repo-location overrides and host IPC channel pointers before the
+	// explicit env below is applied: the terminal's `git` rediscovers the
+	// repository from `cwd`, tool children must not inherit the host's worker
+	// control channel, and a caller-supplied value still wins.
 	let mut env = env::Env::inherited();
 	env.remove(&omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS);
+	env.remove(&omp_shell::shell::NODE_IPC_CHANNEL_ENV_VARS);
 	for (key, value) in config.env.iter().flatten() {
 		env.set(key, value);
 	}
