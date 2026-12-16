@@ -63,6 +63,7 @@ See [Session tree](/docs/session-tree).
 | `/shake [elide\|images\|thinking]` | Drop heavy content without summarizing: tool results and large blocks (default), images, or thinking blocks. |
 | `/clear` | Clear the conversation context and keep the session. |
 | `/fresh` | Reset the connection state with the provider. The transcript does not change. |
+| `/refresh` | Reload everything that reaches the model and apply it now: prompt files (`SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`), context files, rules, skills, task agents, custom commands, plugins, and MCP server connections, plus held tool and setting changes. The next request rebuilds the cached prompt once. Reports when the model's context is already current. Extension hooks and tools still need a restart. |
 | `/extended-context [on\|off\|status]` | Turn larger context windows on or off. |
 | `/memory view` | Show the memory text currently added to the session. `/memory` alone does the same. |
 | `/memory stats`, `/memory diagnose` | Show memory statistics or run diagnostics. |

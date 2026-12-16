@@ -7943,14 +7943,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * `/refresh`: applies what the head would render now (held settings, skills, tools, and disk edits
-	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
+	 * no event reported: prompt files, context files, rules, skills) as a forced fold, after `reload`
+	 * (the runtime's plugin/agent/command/MCP reload). False when the head the model gets is unchanged.
+	 * `reload` owns skill rediscovery, which also drops the discovery read cache that hides disk edits;
+	 * the default does only that.
 	 */
-	async foldHead(): Promise<boolean> {
-		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
-		resetCapabilities();
-		if (!(await this.#tools.liveHeadDiffers())) return false;
-		await this.forceHeadFold();
-		return true;
+	async foldHead(reload: () => Promise<void> = () => this.#tools.rediscoverSkills()): Promise<boolean> {
+		const before = this.#tools.committedHead;
+		// A reload may itself fold the head when a fold is free; the hash comparison below reports that.
+		await reload();
+		if (await this.#tools.liveHeadDiffers()) {
+			await this.forceHeadFold();
+			return true;
+		}
+		const after = this.#tools.committedHead;
+		return before?.promptHash !== after?.promptHash || before?.toolsHash !== after?.toolsHash;
 	}
 
 	/**
@@ -12192,7 +12199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: () => this.refreshSkillsAndCommands(),
 		});
 		return true;
 	}
