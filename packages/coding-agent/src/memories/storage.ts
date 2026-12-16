@@ -675,7 +675,9 @@ WHERE kind = ? AND job_key = ? AND ownership_token = ?
 }
 
 function currentThreadScope(db: Database, threadId: string, claimedScope: string): string {
-	return db.prepare<{ cwd: string }, [string]>("SELECT cwd FROM threads WHERE id = ?").get(threadId)?.cwd ?? claimedScope;
+	return (
+		db.prepare<{ cwd: string }, [string]>("SELECT cwd FROM threads WHERE id = ?").get(threadId)?.cwd ?? claimedScope
+	);
 }
 
 export function markStage1SucceededWithOutput(
