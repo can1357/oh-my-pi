@@ -2929,6 +2929,7 @@ export class Settings {
 	 * {@link setProjectModelRole}, a runtime override is captured and replaced.
 	 */
 	setProjectModelRoleFast(role: string, fast: boolean): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRoleFast", role, fast });
 		if (this.#divertSessionModelRoleFast(role, fast)) return;
 		this.#setProjectModelRoleFastValue(role, fast);
@@ -2938,6 +2939,7 @@ export class Settings {
 
 	/** Clear `role`'s fast-mode preference from the current project's layer (it falls back to global). */
 	clearProjectModelRoleFast(role: string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRoleFast", role });
 		this.#setProjectModelRoleFastValue(role, null);
 		this.#captureRuntimeModelRoleFastOverride(role);
@@ -2950,6 +2952,7 @@ export class Settings {
 	 * {@link clearProjectModelRoleFast} falls back to global.
 	 */
 	unsetProjectModelRoleFast(role: string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetProjectModelRoleFast", role });
 		this.#setProjectModelRoleFastValue(role, MODEL_ROLE_FAST_UNSET);
 		this.#captureRuntimeModelRoleFastOverride(role);

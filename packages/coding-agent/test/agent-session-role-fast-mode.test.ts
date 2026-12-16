@@ -204,6 +204,22 @@ describe("role model fast mode", () => {
 		}
 	});
 
+	it("rejects project preference edits while project writes are frozen for a move", async () => {
+		const settings = Settings.isolated({});
+		settings.setProjectModelRoleFast("smol", true);
+		await settings.freezeProjectWrites();
+		try {
+			expect(() => settings.setProjectModelRoleFast("smol", false)).toThrow("frozen");
+			expect(() => settings.clearProjectModelRoleFast("smol")).toThrow("frozen");
+			expect(() => settings.unsetProjectModelRoleFast("smol")).toThrow("frozen");
+			expect(settings.getProjectModelRoleFast("smol")).toBe(true);
+		} finally {
+			settings.thawProjectWrites();
+		}
+		settings.setProjectModelRoleFast("smol", false);
+		expect(settings.getProjectModelRoleFast("smol")).toBe(false);
+	});
+
 	async function startSession(
 		extra: Partial<CreateAgentSessionOptions>,
 		check: (started: AgentSession) => void | Promise<void>,
