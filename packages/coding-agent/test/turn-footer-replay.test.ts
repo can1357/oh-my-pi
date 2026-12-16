@@ -344,6 +344,22 @@ describe("rebuilt transcript turn footers", () => {
 			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
 		});
 
+		it("keeps the turn open when the rebuild runs before the rewind's reminder is saved", async () => {
+			const ctx = createInteractiveModeContext({ session: { isStreaming: true, isTtsrAbortPending: true } });
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			controller.resetTranscriptAnchors();
+			// The aborted reply is saved; its reminder lands only when the delayed rerun starts.
+			helpers.renderSessionContext({ messages: runningTurn.messages.slice(0, -1) } as unknown as SessionContext);
+			expect(footers()).toEqual([]);
+
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		});
+
 		it("keeps the controller's own count on an in-place rebuild and closes on the redrawn reply", async () => {
 			const { ctx, helpers, controller, footers } = setup();
 			controller.resetTranscriptAnchors();

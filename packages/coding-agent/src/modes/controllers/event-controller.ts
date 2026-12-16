@@ -88,7 +88,7 @@ import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../ut
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock, turnUsageTarget } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
@@ -2804,7 +2804,7 @@ export class EventController {
 			// rerun's tally instead of closing the turn on the rewound fragment.
 			const turnUsage = this.#turnUsage.add(
 				event.message,
-				streaming.rewound.peek() ? { target: lastAssistant } : undefined,
+				streaming.rewound.peek() ? { target: turnUsageTarget(this.ctx, lastAssistant) } : undefined,
 			);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			const request = assistantUsageIsBilled(event.message.usage)

@@ -61,7 +61,7 @@ import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock, turnUsageTarget } from "../controllers/event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
@@ -343,9 +343,10 @@ export function imageLinksForMessage(
 /**
  * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
  * reminder follows it. Only the rewind's reminder carries `matched` alongside `rules`; a judged rule warning
- * (`rules` only) can follow a reply the user aborted, and that turn did end.
+ * (`rules` only) can follow a reply the user aborted, and that turn did end. The reminder is saved only when
+ * the rerun starts, so a trailing aborted reply is rewound while the session's rewind is still `pending`.
  */
-function rewoundByStreamRule(messages: readonly AgentMessage[], index: number): boolean {
+function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, pending: boolean): boolean {
 	const reply = messages[index];
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
@@ -358,7 +359,7 @@ function rewoundByStreamRule(messages: readonly AgentMessage[], index: number): 
 			"matched" in message.details
 		);
 	}
-	return false;
+	return pending;
 }
 export class UiHelpers {
 	/**
@@ -896,10 +897,16 @@ export class UiHelpers {
 				}
 				// A rewound reply's run goes on in its rerun, as on the live path; if none follows, the turn
 				// closes on it (a clipped replay that missed the run's start shows no totals there either).
-				const rewound = rewoundByStreamRule(messages, i);
+				const rewound = rewoundByStreamRule(
+					messages,
+					i,
+					ctx.viewSession.isStreaming && ctx.viewSession.isTtsrAbortPending,
+				);
 				const turnSummary = turnUsage.add(
 					message,
-					rewound ? { target: runStartUnseen ? undefined : (lastSegment ?? assistant) } : undefined,
+					rewound
+						? { target: runStartUnseen ? undefined : turnUsageTarget(ctx, lastSegment ?? assistant) }
+						: undefined,
 				);
 				if (lastSegment) assistant.turnUsage.set(undefined);
 				(lastSegment ?? assistant).turnUsage.set(runStartUnseen ? undefined : turnSummary);

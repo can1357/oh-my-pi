@@ -119,6 +119,35 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
 	});
 
+	it("replays scrollback when the cancelled rewind's footer lands on a reply already in history", async () => {
+		await send({ type: "agent_start" });
+		ttsrRewind(true);
+		const draft = answer("draft", "aborted", 200);
+		await send(
+			{ type: "message_start", message: reply([], "stop") },
+			{ type: "message_end", message: draft },
+			{ type: "agent_end", messages: [draft] },
+		);
+		// Later output pushed the settled reply wholly into terminal scrollback, which cannot be repainted.
+		const transcript = fixture.mode.shell.transcript;
+		let replays = 0;
+		transcript.attach({
+			retired: () => true,
+			contentInHistory: () => true,
+			replayHistory: () => replays++,
+			redescribe: () => {},
+			renew: () => {},
+		});
+		try {
+			ttsrRewind(false);
+			await send({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+			expect(replays).toBe(1);
+		} finally {
+			transcript.attach(undefined);
+		}
+	});
+
 	it("retracts a TTSR-rewound turn's tool card so the re-run renders it once", async () => {
 		await send({ type: "agent_start" });
 		ttsrRewind(true);
