@@ -225,8 +225,10 @@ function stopEmptyRetry(): void {
 	if (!offline.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
+		// Only a drained queue or a successful enrollment clears the budget;
+		// releasing one lease must not renew it for the leases still pending.
+		lostEnrollments = 0;
 	}
-	lostEnrollments = 0;
 }
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
@@ -238,6 +240,8 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 }
 
 function enrollOffline(client: LeaseBridge): void {
+	// A bridge already lost never sent this claim. It charges no budget.
+	if (client.lost) return;
 	for (const [lease, endpoint] of offline) {
 		if (endpoint !== client.endpoint) continue;
 		try {
@@ -263,6 +267,9 @@ function enrollOffline(client: LeaseBridge): void {
 					);
 					failEnrollment(lease, error);
 					offline.delete(lease);
+					// The fenced lease left the queue; drain it fully so a later
+					// offline session does not inherit the exhausted budget.
+					stopEmptyRetry();
 				}
 				return;
 			}

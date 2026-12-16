@@ -8,9 +8,9 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { daemonBuildId } from "../../src/daemon/build";
+4: import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
-import { daemonEndpoint } from "../../src/daemon/paths";
+import { daemonDir, daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
@@ -196,7 +196,9 @@ describe("session lease bridge", () => {
 		const release = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
 		expect(release).not.toBeNull();
 		const socket = daemonEndpoint();
-		const notice = `${socket}.attempts`;
+		// The daemon dir is cross-platform scratch space; a marker appended to
+		// the endpoint itself would name a Windows pipe instead of a file.
+		const notice = path.join(daemonDir(), "barrier-connected");
 		// The barrier runs out of process so it can drop the handshake immediately:
 		// the main thread is inside Atomics.wait while the worker connects.
 		const barrier = Bun.spawn(
