@@ -5,6 +5,10 @@ import { resolveUsedFraction } from "../usage";
 /** Float slack so a fraction derived as `used / limit` still reaches a cap it sits exactly on. */
 const CAP_BOUNDARY_EPSILON = 1e-9;
 
+function isCapPct(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100;
+}
+
 /**
  * Validate `maxUsedPct` at `path` (e.g. `auth.accountPolicies[0].maxUsedPct`): an object of
  * non-empty usage window ids to percentages in (0, 100]. Returns a copy of the map, or
@@ -20,7 +24,7 @@ export function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<s
 		if (window.length === 0) {
 			throw new AIError.ConfigurationError(`${path} keys must be non-empty usage window ids`);
 		}
-		if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
+		if (!isCapPct(pct)) {
 			throw new AIError.ConfigurationError(`${path}.${window} must be a finite number above 0 and at most 100`);
 		}
 		caps[window] = pct;
@@ -35,12 +39,8 @@ export interface UsageCapBreach {
 	limitId: string;
 	usedFraction: number;
 	capPct: number;
-	/** Window reset (epoch ms) when the provider reports it. */
+	/** Full-window reset (epoch ms) when the provider reports one; omitted for incremental regen ticks. */
 	resetsAt?: number;
-}
-
-function isCapPct(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100;
 }
 
 /**
@@ -85,7 +85,11 @@ export function evaluateUsageCaps(
 		if (!cap) continue;
 		const usedFraction = resolveUsedFraction(limit);
 		if (usedFraction === undefined || !Number.isFinite(usedFraction)) continue;
-		const reported = limit.window?.resetsAt;
+		// Incremental quota windows (`resetLabel` "regen"/"tick") report their next tick in `resetsAt`:
+		// it neither lifts the cap nor bounds the breach, which lasts until usage drops below the cap.
+		const resetLabel = limit.window?.resetLabel;
+		const incremental = resetLabel === "regen" || resetLabel === "tick";
+		const reported = incremental ? undefined : limit.window?.resetsAt;
 		const resetsAt = typeof reported === "number" && Number.isFinite(reported) ? reported : undefined;
 		if (resetsAt !== undefined && resetsAt <= nowMs) continue;
 		if (usedFraction < cap.capPct / 100 - CAP_BOUNDARY_EPSILON) continue;

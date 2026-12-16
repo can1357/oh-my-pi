@@ -36,6 +36,7 @@ import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { format } from "@oh-my-pi/pi-utils/dates";
 import { ModelRegistry } from "../config/model-registry";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
@@ -84,7 +85,6 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
-import { formatLocalCalendarDate } from "../utils/local-date";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -388,10 +388,7 @@ function describeCaps(breaches: readonly UsageCapBreach[], nowMs: number): strin
 	const liftsAt = usageCapLiftsAt(breaches);
 	let until = "";
 	if (liftsAt !== undefined) {
-		const date = new Date(liftsAt);
-		const hours = String(date.getHours()).padStart(2, "0");
-		const minutes = String(date.getMinutes()).padStart(2, "0");
-		until = ` until ${formatLocalCalendarDate(date)} ${hours}:${minutes} (${liftsAt > nowMs ? `in ${formatDuration(liftsAt - nowMs)}` : "now"})`;
+		until = ` until ${format(liftsAt, "yyyy-MM-dd HH:mm")} (${liftsAt > nowMs ? `in ${formatDuration(liftsAt - nowMs)}` : "now"})`;
 	}
 	return `capped ${parts.join(", ")}${until}`;
 }
@@ -770,6 +767,7 @@ function computePolicyDiagnostics(
 	report: UsageReport | undefined,
 	options: UsagePolicyDiagnosticsOptions,
 	nowMs: number,
+	capReport = report,
 ): UsagePolicyDiagnostics {
 	const limits = report?.limits;
 	const policy = options.getAccountPolicy(provider, identity);
@@ -797,8 +795,10 @@ function computePolicyDiagnostics(
 	const usedFractions = pool
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined && Number.isFinite(fraction));
-	// Caps the account's latest report has reached right now.
-	const capped = report && policy?.maxUsedPct ? evaluateUsageCaps(provider, policy.maxUsedPct, report, nowMs) : [];
+	// Caps the account's latest report has reached right now, evaluated on the uncollapsed report
+	// when shared quota copies were collapsed for display.
+	const capped =
+		capReport && policy?.maxUsedPct ? evaluateUsageCaps(provider, policy.maxUsedPct, capReport, nowMs) : [];
 	const base = {
 		priority: policy?.priority ?? 0,
 		reservePct,
@@ -964,6 +964,16 @@ export function formatUsageBreakdown(
 	resetOptions?: UsageResetExpiryOptions,
 ): string {
 	const displayReports = collapseSharedUsageReports(reports);
+	// Collapsing keeps one display report per input report in order; caps are evaluated on the
+	// uncollapsed report so a cap naming a dropped shared-quota copy still matches.
+	let capReports: Map<UsageReport, UsageReport> | undefined;
+	if (displayReports !== reports) {
+		capReports = new Map();
+		for (const [index, report] of displayReports.entries()) {
+			const source = reports[index];
+			if (source) capReports.set(report, source);
+		}
+	}
 	const reportsByProvider = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
 		const list = reportsByProvider.get(report.provider) ?? [];
@@ -1026,7 +1036,14 @@ export function formatUsageBreakdown(
 		providerReports.forEach((report, index) => {
 			const diagnostics =
 				policyOptions && policyProviders.has(provider)
-					? computePolicyDiagnostics(provider, usageReportIdentity(report), report, policyOptions, nowMs)
+					? computePolicyDiagnostics(
+							provider,
+							usageReportIdentity(report),
+							report,
+							policyOptions,
+							nowMs,
+							capReports?.get(report) ?? report,
+						)
 					: undefined;
 			const badges = diagnostics?.capped?.length
 				? chalk.red(` · ⛔ ${describeCaps(diagnostics.capped, nowMs)}`)
