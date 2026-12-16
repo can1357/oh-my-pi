@@ -45,8 +45,23 @@ export const OTHER_ROW = -1;
 /** Action id prefix of an {@link HtmlFormAction} button: `action:<id>`. */
 export const ACTION_ACT = "action:";
 
+const WHEEL_ROWS = 3;
+
 /** Where the dialog's keys go: a field (by index) or the Submit row. */
 export type Active = number | "submit";
+
+/** Where the terminal card last painted the highlight, in rows: see {@link HtmlFormModel.painted}. */
+interface Painted {
+	active: Active;
+	row: number;
+	rows: number;
+	above: number;
+	below: number;
+	questionAbove: number;
+	questionBelow: number;
+	upReveal: number;
+	downReveal: number;
+}
 
 /** One field's answer. */
 export interface FieldAnswer {
@@ -194,9 +209,7 @@ export class HtmlFormModel {
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
-	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
-		| undefined;
+	painted: Painted | undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
 	/**
@@ -442,7 +455,7 @@ export class HtmlFormModel {
 
 	/**
 	 * What choice field `index` shows folded: its options as pills (a disabled one only while it is
-	 * checked), its chosen Other answer, and the note on its answer (the first checked option's).
+	 * checked), its chosen Other answer, and one note: the first checked option's, else the first one written.
 	 */
 	foldChoice(index: number): { pills: AskPill[]; note: string | undefined; noteDocument?: AtomDocument } {
 		const field = this.field(index);
@@ -462,7 +475,7 @@ export class HtmlFormModel {
 		const typed = flattenLine(answer.other.text);
 		if (field.other && answer.otherChosen && typed !== "")
 			pills.push({ label: `Other: ${typed}`, chosen: true, act: `open:${index}` });
-		for (const option of answer.checked) {
+		for (const option of [...answer.checked, ...answer.notes.keys()]) {
 			const note = answer.notes.get(option)?.trim();
 			if (note) return { pills, note: flattenLine(note), noteDocument: answer.noteDocuments.get(option) };
 		}
@@ -612,6 +625,42 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
+	/** Page through the open question, then open the neighbouring one. */
+	#page(delta: 1 | -1): void {
+		const painted = this.painted;
+		if (painted !== undefined) {
+			const here = this.#paintedHere();
+			const step = Math.max(1, painted.rows - 1);
+			if (!here) {
+				this.scroll.set(untrack(this.scroll) - delta * step);
+				this.#keepScroll = true;
+				return;
+			}
+			if (this.#scrollQuestion(here, delta, step)) {
+				this.#keepScroll = true;
+				return;
+			}
+		}
+		const active = untrack(this.active);
+		this.jumpQuestion(delta);
+		if (untrack(this.active) === active) this.#keepScroll = true;
+	}
+
+	/** A mouse-wheel tick over the terminal card; false once nothing more of the open question is hidden that way. */
+	wheel(delta: 1 | -1): boolean {
+		const here = this.#paintedHere();
+		return here !== undefined && this.#scrollQuestion(here, delta, WHEEL_ROWS);
+	}
+
+	/** Scroll `rows` toward `delta` within the open question's painted bounds; false when already at its edge. */
+	#scrollQuestion(here: Painted, delta: 1 | -1, rows: number): boolean {
+		const shown = Math.max(-here.questionBelow, Math.min(untrack(this.scroll), here.questionAbove));
+		const next = Math.max(-here.questionBelow, Math.min(shown - delta * rows, here.questionAbove));
+		if (next === shown) return false;
+		this.scroll.set(next);
+		return true;
+	}
+
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
@@ -668,20 +717,21 @@ export class HtmlFormModel {
 		return data;
 	}
 
-	/** Notes on checked options. */
+	/** Notes on options, checked or not, in option order. */
 	notes(): OptionNote[] {
 		const out: OptionNote[] = [];
 		this.fields.forEach((field, index) => {
 			if (field.kind !== "choice") return;
 			const answer = untrack(() => this.answer(index));
-			for (const [option, text] of answer.notes) {
-				if (!answer.checked.has(option)) continue;
+			for (const option of [...answer.notes.keys()].sort((a, b) => a - b)) {
+				const text = answer.notes.get(option)!;
+				const chosen = answer.checked.has(option);
 				const document = answer.noteDocuments.get(option);
 				out.push({
 					name: field.name,
 					question: untrack(() => this.question(index)),
 					option: spansText(field.options[option]!.label),
-					value: field.options[option]!.value,
+					...(chosen ? { value: field.options[option]!.value } : { unchosen: true }),
 					text: submissionText(text, document),
 					...(document?.atoms.length ? { images: document.atoms.map(atom => atom.image!) } : {}),
 				});
@@ -759,6 +809,9 @@ export class HtmlFormModel {
 		const field = this.field(active);
 		const option = target ?? untrack(this.dropdown) ?? untrack(this.row);
 		if (field.kind !== "choice" || field.options[option]?.disabled !== false) return;
+		const draft = untrack(this.note);
+		if (draft?.field === active && draft.option === option) return;
+		if (draft) this.saveNote();
 		if (target !== undefined) {
 			this.row.set(target);
 			if (untrack(this.dropdown) !== undefined) this.dropdown.set(target);
@@ -849,7 +902,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -932,7 +985,7 @@ export class HtmlFormModel {
 		}
 		const active = untrack(this.active);
 		if (id === "pageUp" || id === "pageDown") {
-			this.jumpQuestion(id === "pageDown" ? 1 : -1);
+			this.#page(id === "pageDown" ? 1 : -1);
 			return true;
 		}
 		if (active === "submit") return this.#submitKey(key);
@@ -1137,7 +1190,29 @@ export class HtmlFormModel {
 	}
 
 	#noteKey(key: KeyEvent): boolean {
-		if (getKeybindings().matches(key, "tui.input.submit")) {
+		const box: TextBox = { kind: "note" };
+		const id = listKeyId(key);
+		if (id === "up" || id === "down") {
+			// The caret moves between the note's lines; past its first or last it stays.
+			const { text, cursor } = this.#line(box);
+			const rows = layoutText(text, Number.MAX_SAFE_INTEGER);
+			const row = rowOf(rows, cursor);
+			const target = row + (id === "up" ? -1 : 1);
+			if (target >= 0 && target < rows.length) {
+				const at = offsetAt(text, rows, target, columnOf(text, rows[row]!, cursor));
+				const document = this.#document(box);
+				this.#editBox(box, document ? { document, cursor: at } : { text, cursor: at });
+			}
+			return true;
+		}
+		const keybindings = getKeybindings();
+		// A note takes line breaks, as a textarea does.
+		if (keybindings.matches(key, "tui.input.newLine")) {
+			const { cursor } = this.#line(box);
+			if (!this.vim(box)?.handle(key)) this.#splice(box, cursor, cursor, "\n", cursor + 1);
+			return true;
+		}
+		if (keybindings.matches(key, "tui.input.submit")) {
 			this.saveNote();
 			return true;
 		}
@@ -1145,7 +1220,7 @@ export class HtmlFormModel {
 			this.keepNote();
 			return true;
 		}
-		return this.#typeKey({ kind: "note" }, key);
+		return this.#typeKey(box, key);
 	}
 
 	/** A paste into the focused editor (text field, Other answer, note). */
@@ -1209,9 +1284,13 @@ export class HtmlFormModel {
 	#pasteInto(target: TextBox, text: string): void {
 		if (target.kind === "note" && !untrack(this.note)) return;
 		const field = target.kind === "note" ? undefined : this.field(target.field);
-		// Only a textarea keeps line breaks.
+		// Only a textarea and a note keep line breaks; a note keeps a lone carriage return as pasted.
 		const flat =
-			field?.kind === "text" && field.multiline ? text.replace(/\r\n?/g, "\n") : text.replace(/\r?\n/g, " ");
+			target.kind === "note"
+				? text.replace(/\r\n/g, "\n")
+				: field?.kind === "text" && field.multiline
+					? text.replace(/\r\n?/g, "\n")
+					: text.replace(/\r?\n/g, " ");
 		const { cursor } = this.#line(target);
 		this.#splice(target, cursor, cursor, flat, cursor + flat.length);
 		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
@@ -1254,10 +1333,21 @@ export class HtmlFormModel {
 
 	/** A UI action (`open:<field>`, `pick:<field>:<option>`, `note`, `save-note`, `submit`, `cancel`). */
 	action(act: string, key: string): void {
+		const note = untrack(this.note);
+		if (act === "save-note") {
+			// An outside click belongs to its editor, not to the note or focus that the click opened next.
+			const editor = /(?:^|\/)f(\d+)\/note(\d+)\/input$/.exec(key);
+			if (editor && note && note.field === Number(editor[1]) && note.option === Number(editor[2])) this.saveNote();
+			return;
+		}
 		this.#callbacks.claimKeys?.();
-		if (untrack(this.note)) {
-			if (act === "save-note") this.saveNote();
-			else if (act === "cancel") this.keepNote();
+		if (act === "note") {
+			const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
+			if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
+			return;
+		}
+		if (note) {
+			if (act === "cancel") this.keepNote();
 			return;
 		}
 		const open = /^open:(\d+)$/.exec(act);
@@ -1266,12 +1356,6 @@ export class HtmlFormModel {
 		if (pick) return this.pick(Number(pick[1]), Number(pick[2]));
 		if (act.startsWith(ACTION_ACT)) return this.act(act.slice(ACTION_ACT.length));
 		switch (act) {
-			case "note": {
-				const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
-				if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
-				else if (key.split("/").at(-1) === "note") this.startNote();
-				return;
-			}
 			case "submit":
 				return this.submit();
 			case "cancel":

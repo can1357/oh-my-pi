@@ -905,11 +905,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
 				}
 			}
+			// A cancelled job released its wave when it was cancelled.
+			if (job.deliveryGroup && job.status !== "cancelled") this.#releaseWave(job);
 			if (job.origin === "shellChild" && job.status === "cancelled") {
 				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
 			}
-			// A cancelled job released its wave when it was cancelled.
-			if (job.deliveryGroup && job.status !== "cancelled") this.#releaseWave(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {

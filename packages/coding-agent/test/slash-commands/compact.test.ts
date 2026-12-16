@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -111,7 +111,7 @@ describe("/compact dispatch (ACP)", () => {
 
 		compactFinished.resolve();
 		await Promise.all(h.backgroundTasks);
-		expect(h.output).toHaveBeenCalledWith("Compaction complete.");
+		expect(h.output).toHaveBeenCalledWith("Compacted.");
 	});
 
 	it.each([
@@ -120,7 +120,8 @@ describe("/compact dispatch (ACP)", () => {
 			new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL }),
 			undefined,
 		],
-		["an extension cancellation surfaces", new CompactionCancelledError(), "Compaction failed: Compaction cancelled"],
+		["an extension cancellation surfaces", new CompactionCancelledError(), "Compaction cancelled"],
+		["a no-op is not a failure", new ManualCompactionNoOpError("Nothing to shake"), "Nothing to shake"],
 		["another failure surfaces", new Error("no model selected"), "Compaction failed: no model selected"],
 	])("%s", async (_case, error, message) => {
 		const h = acp();

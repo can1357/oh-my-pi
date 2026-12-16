@@ -16,6 +16,7 @@ import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text"
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
+import { collectElapsedTails, type ElapsedTails, tailCursors } from "../async/wait-output";
 import {
 	buildJobResult,
 	describeEvictedJob,
@@ -25,7 +26,6 @@ import {
 	snapshotJobs,
 	undeliveredJobs,
 } from "../async/job-control";
-import { collectElapsedTails, type ElapsedTails, tailCursors } from "../async/wait-output";
 import {
 	hasLiveOwnedService,
 	listServicesTolerant,
@@ -312,10 +312,10 @@ export function hasWaitTool(session: ToolSession): boolean {
 }
 
 /**
- * Whether a wait blocks on `job`: it runs, or it is a shell child whose cancellation requested TERM and whose actual
- * exit and final output arrive later.
+ * Whether `job` still holds a wait: it runs, or it is a shell child whose cancellation has not finished.
+ * Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
  */
-function pendingJob(job: AsyncJob): boolean {
+function stillRunning(job: AsyncJob): boolean {
 	return (
 		job.status === "running" ||
 		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined)
@@ -323,13 +323,12 @@ function pendingJob(job: AsyncJob): boolean {
 }
 
 /**
- * The pending jobs among `jobs` (see {@link pendingJob}) plus every other member of their open `wake: "all"` waves
- * (see {@link openWaves}): settled ones held for the rest of their wave, and cancelled ones. A wait watches, awaits
- * and reports a wave whole.
+ * The running jobs among `jobs` plus every other member of their open `wake: "all"` waves (see {@link openWaves}):
+ * settled ones held for the rest of their wave, and cancelled ones. A wait watches, awaits and reports a wave whole.
  */
 function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 	const open = openWaves(jobs);
-	return jobs.filter(job => pendingJob(job) || (job.deliveryGroup !== undefined && open.has(job.deliveryGroup)));
+	return jobs.filter(job => stillRunning(job) || (job.deliveryGroup !== undefined && open.has(job.deliveryGroup)));
 }
 
 /**
@@ -493,9 +492,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			}
 		}
 		const waited = manager ? waitedJobs(manager.getAllJobs({ ownerId: senderId })) : [];
-		const jobs = waited.filter(pendingJob);
+		const jobs = waited.filter(stillRunning);
 		// Taken now: in-process rows are live objects, so a job settling mid-wait would read as held by the end.
-		const heldAtEntry = new Set(waited.filter(job => !pendingJob(job)).map(job => job.id));
+		const heldAtEntry = new Set(waited.filter(job => !stillRunning(job)).map(job => job.id));
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
@@ -558,6 +557,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		return this.#blockUntilWake({
 			jobs,
 			waited,
+			ownerId: senderId,
 			manager,
 			messaging,
 			serviceRunning,
@@ -576,8 +576,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 */
 	async #blockUntilWake(args: {
 		jobs: AsyncJob[];
-		/** See {@link waitedJobs}; `jobs` are its pending ones (see {@link pendingJob}). */
+		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
+		ownerId: string | undefined;
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
@@ -594,6 +595,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const {
 			jobs,
 			waited,
+			ownerId,
 			manager,
 			messaging,
 			serviceRunning,
@@ -608,16 +610,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
 		const watchedIds = waited.map(job => job.id);
 		const reader = this.session.getAgentId?.() ?? undefined;
-		// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read.
-		const liveRows = (watched: readonly AsyncJob[]) =>
-			watched.flatMap(row => {
-				const current = manager?.getJob(row.id);
-				return current && current.generation === row.generation && current.ownerId === reader ? [current] : [];
+		const watchedJobs = () =>
+			waited.flatMap(watched => {
+				const current = manager?.getJob(watched.id);
+				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
-		const watchedJobs = () => liveRows(jobs);
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs);
+		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -743,7 +743,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					clearTimeout(settleTimer);
 				}
 			}
-			const candidates = wake === "timeout" && manager ? watchedJobs() : [];
+			const watched = wake === "timeout" && manager ? watchedJobs() : [];
+			// A member settled inside a still-open wave is held, not news: the elapsed report reads the rest.
+			const openAtTimeout = openWaves(watched);
+			const candidates = watched.filter(
+				job => job.deliveryGroup === undefined || job.status === "running" || !openAtTimeout.has(job.deliveryGroup),
+			);
 			if (manager && candidates.length && candidates.every(job => job.status === "running")) {
 				const tailAbort = new AbortController();
 				const reading = collectElapsedTails(tailCursors(manager), reader ?? "", candidates, Date.now(), {
@@ -803,9 +808,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				throwIfAborted(signal);
 			}
 			if (manager && waited.length > 0) {
+				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read.
+				const current = watchedJobs();
 				// A member that settled while its wave is still open stays held for the rest of it.
-				const open = openWaves(manager.getAllJobs({ ownerId: reader }));
-				const liveJobs = liveRows(waited).filter(
+				const open = openWaves(manager.getAllJobs({ ownerId }));
+				const liveJobs = current.filter(
 					job => job.status === "running" || job.deliveryGroup === undefined || !open.has(job.deliveryGroup),
 				);
 				const result = buildJobResult(this.session, manager, "wait", liveJobs, [], [], {
@@ -858,7 +865,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [] },
+					details: { op: "wait", jobs: [], expired: true },
 					useless: true,
 				};
 				return this.#elapsed(result, span, elapsedMs, streak);

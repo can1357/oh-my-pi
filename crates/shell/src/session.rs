@@ -153,11 +153,14 @@ pub struct RunOptions {
 	/// The application's speech synthesizer, which `say` speaks through;
 	/// `None` leaves `say` to the system's.
 	pub speech:         Option<Arc<dyn SpeechHost>>,
-	/// Commands the host provides for this command only
-	/// ([`crate::commands`]): resolved after the shell's builtins, pi's tools
-	/// and extras, and before shell functions, aliases and `PATH` while it
-	/// runs; unknown afterwards.
+	/// Commands the host provides for this command ([`crate::commands`]):
+	/// resolved after the shell's builtins, pi's tools and extras, and before
+	/// shell functions, aliases and `PATH` while it or a background job it
+	/// left runs; unknown to other commands.
 	pub commands:       Option<SessionCommands>,
+	/// The filesystem of this command and the background jobs it leaves;
+	/// `None`: the session's own.
+	pub filesystem:     Option<omp_vfs::Fs>,
 	/// The command's stdout and stderr are one pipe whose reader takes its
 	/// bytes as shell text: what externals write there is decoded per
 	/// program by the host's output decoding
@@ -193,6 +196,7 @@ impl RunOptions {
 			reported_error: None,
 			speech:         None,
 			commands:       None,
+			filesystem:     None,
 			text_capture:   false,
 			events:         None,
 			reset_errexit:  false,
@@ -212,6 +216,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("reported_error", &self.reported_error)
 			.field("speech", &self.speech)
 			.field("commands", &self.commands)
+			.field("filesystem", &self.filesystem.is_some())
 			.field("events", &self.events.is_some())
 			.field("reset_errexit", &self.reset_errexit)
 			.field("observe_units", &self.observe_units)
@@ -1097,6 +1102,7 @@ impl Driver {
 			reported_error,
 			speech,
 			commands,
+			filesystem,
 			text_capture,
 			events,
 			reset_errexit,
@@ -1110,7 +1116,6 @@ impl Driver {
 		}
 		self.host.set_speech(speech);
 		self.host.set_pipe_tap(pipe_tap);
-		self.host.set_commands(commands);
 		// A command owns its observer generation, even when successive
 		// observers request identical event masks.
 		self
@@ -1133,6 +1138,7 @@ impl Driver {
 		if let Some(sink) = &events {
 			sink.run_submitted(run);
 		}
+		self.host.bind_run(run, filesystem, commands);
 		let origin = group.as_ref().map_or(run, |g| *g.get_or_init(|| run));
 		self.host.observing = observe_units.then_some(Admission {
 			run,
@@ -1199,6 +1205,14 @@ impl Driver {
 		let exited = self.shell.ended_by_exit(run);
 		self.settle().await;
 		self.host.finish_unit_capture().await;
+		// A job that ended awaiting its output's flush to the run is reaped
+		// now, not published as a job this run left running: a step without
+		// budget runs nothing, but reaps.
+		match self.step(Budget { max_ops: 0, max_ns: u64::MAX }) {
+			Step::Done { run, status } => self.on_done(run, status),
+			Step::Call { id, call } => self.on_call(id, call),
+			_ => {},
+		}
 		let cancelled = applied > 0 || cancel.get() > 0;
 		let units = if cancelled {
 			self.discard_units(origin);
@@ -1215,7 +1229,6 @@ impl Driver {
 		self.host.set_event_sink(None);
 		self.shell.set_event_mask(EventMask::NONE);
 		self.host.set_reported_error(None);
-		self.host.set_commands(None);
 		self.host.close_touch_routes();
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
@@ -2469,6 +2482,21 @@ mod tests {
 		let mut s = session();
 		let c = sh(&mut s, "(sleep 0.1; echo job; echo error >&2) & wait").await;
 		assert_eq!((c.outcome.status, c.stdout.as_str(), c.stderr.as_str()), (0, "job\n", "error\n"));
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn observed_job_output_precedes_what_follows_its_wait() {
+		let mut s = session();
+		for (command, expected) in [
+			("( echo n1 ) & wait; echo done", "n1\ndone\n"),
+			("( echo n1 ) & wait $!; echo done", "n1\ndone\n"),
+			("{ ( echo n1 ) & wait; }; echo done", "n1\ndone\n"),
+			("/bin/echo n1 & wait; echo done", "n1\ndone\n"),
+			("( sleep 0.1; echo a ) & ( echo b ) & wait; echo all", "b\na\nall\n"),
+		] {
+			let c = capture(&mut s, observed(command)).await;
+			assert_eq!((c.outcome.status, c.stdout.as_str()), (0, expected), "{command}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

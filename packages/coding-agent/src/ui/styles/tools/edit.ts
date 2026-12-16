@@ -367,11 +367,10 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 	}
 }
 
-/** A row filled with a background that survives the row's own resets. */
-function fillRow(theme: Theme, key: string, row: string, width: number): string {
-	const padded = padTo(row, width);
+/** A row as wide as its card, filled with a background that survives the row's own resets. */
+function fillRow(theme: Theme, key: string, row: string): string {
 	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
-	return fill ? fill.call(theme, key, padded) : theme.bg(key, padded);
+	return fill ? fill.call(theme, key, row) : theme.bg(key, row);
 }
 
 const PHASE_BG: Record<EditCard["phase"], string> = {
@@ -393,21 +392,30 @@ function cardRows(state: PaintState, card: EditCard, width: number): string[] {
 	const border = card.phase === "error" ? "error" : "borderMuted";
 	const box = theme.symbols.box;
 	const v = theme.fg(border, box.vertical);
-	const rows = [edgeRow(theme, width, box.topLeft, box.topRight, head, border)];
-	for (const line of lines)
-		for (const row of line === "" ? [""] : wrapDiffRow(line, inner))
-			rows.push(`${v}${padTo(truncate(row, inner), inner)}${v}`);
+	const bg = PHASE_BG[card.phase];
+	// Body rows are the inner width between one-cell rules: exactly `width`, nothing to cut or pad.
+	const bodyExact = width >= 3 && visibleWidth(box.vertical) === 1;
+	const edge = (row: string): string => fillRow(theme, bg, padTo(truncate(row, width, ""), width));
+	const rows = [edge(edgeRow(theme, width, box.topLeft, box.topRight, head, border))];
+	for (const line of lines) {
+		for (const row of line === "" ? [""] : wrapDiffRow(line, inner)) {
+			const body = `${v}${padTo(truncate(row, inner), inner)}${v}`;
+			rows.push(bodyExact ? fillRow(theme, bg, body) : edge(body));
+		}
+	}
 	rows.push(
-		edgeRow(
-			theme,
-			width,
-			box.bottomLeft,
-			box.bottomRight,
-			card.footer ? theme.fg("dim", card.footer) : undefined,
-			border,
+		edge(
+			edgeRow(
+				theme,
+				width,
+				box.bottomLeft,
+				box.bottomRight,
+				card.footer ? theme.fg("dim", card.footer) : undefined,
+				border,
+			),
 		),
 	);
-	return rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width));
+	return rows;
 }
 
 function paintEdit(node: UiNode, cx: PaintContext): Block {

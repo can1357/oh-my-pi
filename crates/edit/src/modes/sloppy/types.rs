@@ -152,11 +152,20 @@ pub struct Candidate {
 	/// Located through the literal fallback: the pattern's `…` matched file
 	/// text verbatim, so `@@:rep` ellipses are literal too.
 	pub literal_gaps: bool,
+	/// Located by the fuzzy tier: the file text differs from the Find's.
+	pub fuzzy:        bool,
 }
 
 impl Candidate {
-	pub fn literal(start: usize, end: usize) -> Self {
-		Self { start, end, captures: Vec::new(), tuple: Vec::new(), literal_gaps: false }
+	pub const fn literal(start: usize, end: usize) -> Self {
+		Self {
+			start,
+			end,
+			captures: Vec::new(),
+			tuple: Vec::new(),
+			literal_gaps: false,
+			fuzzy: false,
+		}
 	}
 }
 

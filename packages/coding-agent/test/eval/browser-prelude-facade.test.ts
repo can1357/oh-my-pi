@@ -342,7 +342,7 @@ describe("browser facade in real Eval runtimes", () => {
 			"scroll: { x: 0, y: 40, width: 800, height: 600, scrollWidth: 800, scrollHeight: 4000 }",
 			"elements (150; tab.id(n) acts on [n]):",
 			'[1] button "Item 1"',
-			'[2] textbox "Two\\nlines \\"quoted\\"" value="Ada" description="Full name" keyshortcuts="Alt+N" focused required',
+			'[2] textbox focused required "Two\\nlines \\"quoted\\"" value="Ada" description="Full name" keyshortcuts="Alt+N"',
 			'[3] button "Item 3" value=0',
 			'[4] "menu item" "Item 4"',
 			...elements.slice(4).map(element => `[${element.id}] button "${element.name}"`),
