@@ -2322,8 +2322,9 @@ export class CommandController {
 			await session.waitForRunEnd();
 			const origin = this.ctx.queuedStepsOrigin;
 			if (this.ctx.session !== session || !origin) return;
-			// A queued `/compact` owns the queue until it ran; its watcher flushes what follows it.
-			if (this.ctx.yieldCompaction || session.isCompacting || !this.#yielded(session)) {
+			// A queued `/compact` owns the queue until it ran; its watcher flushes what follows it. Builtins act
+			// on the viewed session, so the steps also wait while a subagent is focused instead of applying there.
+			if (this.ctx.yieldCompaction || session.isCompacting || !this.#yielded(session) || this.ctx.focusedAgentId) {
 				await Bun.sleep(10);
 				continue;
 			}

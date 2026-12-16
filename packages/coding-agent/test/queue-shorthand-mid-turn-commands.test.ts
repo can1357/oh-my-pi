@@ -1,5 +1,5 @@
 // Slash commands in a `=>` list sent while a turn streams run as commands, never as prose (#6884, #13095).
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
@@ -51,6 +51,8 @@ describe("queue shorthand sent while a turn streams", () => {
 		let gate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 		let failNextCall = false;
 		let onHotkeys: (() => Promise<unknown>) | undefined;
+		let focusedAgentId: string | undefined;
+		const heldWhileFocused = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			handler: async () => {
 				// Hold the first turn open so the list arrives mid-turn.
@@ -141,7 +143,11 @@ describe("queue shorthand sent while a turn streams", () => {
 			viewSession: live,
 			sessionManager: live.sessionManager,
 			collabGuest: undefined,
-			focusedAgentId: undefined,
+			/** The step watcher reads this only once the run yielded: a read then while focused means it held the steps. */
+			get focusedAgentId() {
+				if (focusedAgentId !== undefined && !live.isStreaming) heldWhileFocused.resolve();
+				return focusedAgentId;
+			},
 			yieldCompaction: undefined,
 			compactionQueueOrigin: undefined,
 			compactionQueuedMessages: [],
@@ -200,6 +206,10 @@ describe("queue shorthand sent while a turn streams", () => {
 			await live.waitForAdmittedSubmissions();
 			await live.waitForIdle();
 		};
+		/** Focus a subagent (`id`) or main (`undefined`), as the session focus controller does. */
+		const focus = (id: string | undefined) => {
+			focusedAgentId = id;
+		};
 		const setApiKey = (key: () => Promise<string | undefined>) => {
 			apiKey = key;
 		};
@@ -231,6 +241,8 @@ describe("queue shorthand sent while a turn streams", () => {
 			holdNextCall,
 			failNextModelCall,
 			duringHotkeys,
+			focus,
+			heldWhileFocused: heldWhileFocused.promise,
 		};
 	}
 
@@ -267,6 +279,22 @@ describe("queue shorthand sent while a turn streams", () => {
 		await finishTurn();
 		expect(events).toEqual(["goal ship it streaming=false", "hotkeys streaming=false"]);
 		expect(requestedPrompts(mock)).toEqual(["ITEM THREE"]);
+	});
+
+	it("holds the steps while a subagent is focused and applies them to main once it is back", async () => {
+		const { mock, events, queueMidTurn, finishTurn, focus, heldWhileFocused } = await setup();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO");
+		focus("sub-1");
+		const finished = finishTurn();
+		await heldWhileFocused;
+		expect(events).toEqual([]);
+		expect(requestedPrompts(mock)).toEqual([]);
+
+		focus(undefined);
+		await finished;
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
 	});
 
 	it("returns the rest of the list when the conversation changes while a read-only builtin runs", async () => {
@@ -414,7 +442,7 @@ describe("queue shorthand sent while a turn streams", () => {
 
 	it("stops the list at a skill step dropped before it reached the model", async () => {
 		const { mock, events, composer, skillCommands, live, queueMidTurn, finishTurn, setApiKey } = await setup();
-		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "queue-skill-"));
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "queue-skill-"));
 		try {
 			const filePath = path.join(dir, "SKILL.md");
 			await Bun.write(filePath, "---\nname: setup\ndescription: Setup\n---\nSet things up.\n");
@@ -438,7 +466,7 @@ describe("queue shorthand sent while a turn streams", () => {
 			expect(events).toEqual(["goal ship it streaming=false"]);
 			expect(composer.text()).toContain("/note dependent");
 		} finally {
-			await fs.promises.rm(dir, { recursive: true, force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 
