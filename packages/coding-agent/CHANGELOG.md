@@ -14,6 +14,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Moved persisted subagent usage-history parsing off the UI thread so restoring historical costs does not monopolize input handling ([#16534](https://github.com/can1357/oh-my-pi/pull/16534) by [@Komzpa](https://github.com/Komzpa))
 
 ### Added
 

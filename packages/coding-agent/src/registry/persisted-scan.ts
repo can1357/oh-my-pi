@@ -28,6 +28,7 @@ import {
 	MAIN_AGENT_ID,
 } from "./agent-registry";
 import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import { readHistoryOffThread } from "./persisted-history-client";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -51,7 +52,7 @@ interface PersistedAgentMetadata {
 	ranElsewhere?: boolean;
 }
 
-interface PersistedTranscript {
+export interface PersistedTranscript {
 	id: string;
 	sessionFile: string;
 	createdAt?: number;
@@ -212,6 +213,15 @@ function isFilesystemError(error: unknown): boolean {
 }
 
 async function readPersistedAgentHistory(
+	transcript: PersistedTranscript,
+	shouldContinue: () => boolean,
+	storage?: SessionStorage,
+): Promise<AgentHistorySummary> {
+	if (storage) return readPersistedAgentHistoryInline(transcript, shouldContinue, storage);
+	return readHistoryOffThread(transcript, shouldContinue);
+}
+
+export async function readPersistedAgentHistoryInline(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
 	storage?: SessionStorage,
