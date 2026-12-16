@@ -40,6 +40,7 @@ import {
 	resultOutcome,
 	type ReviewVerdict,
 	reviewVerdict,
+	standingYields,
 	type RunTally,
 	taskFirstLine,
 	yieldLabels,
@@ -533,7 +534,7 @@ function findingRows(cx: RowContext, findings: readonly FindingDetails[], cp: Li
 
 /** `yield[label]: preview` rows of a structured agent's typed yields (the last three while collapsed). */
 function typedYieldRows(cx: RowContext, value: unknown, cp: Line): Line[] {
-	const typed = yieldRecords(value)
+	const typed = standingYields(yieldRecords(value))
 		.map(item => ({ item, labels: yieldLabels(item.type) }))
 		.filter(entry => entry.labels.length > 0);
 	const shown = cx.expanded ? typed.length : 3;

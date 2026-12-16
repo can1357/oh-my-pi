@@ -1,4 +1,4 @@
-import { directoryExists } from "@oh-my-pi/pi-utils";
+import { directoryExists, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import type * as AgyStore from "./agy-session-store";
 import type * as ClaudeStore from "./claude-session-store";
 import type * as CodexStore from "./codex-session-store";
@@ -31,21 +31,44 @@ export function foreignSessionSourceName(source: ForeignSessionSource): string {
 	return FOREIGN_SOURCE_NAMES[source];
 }
 
-/** Convert lightweight foreign metadata for the existing session picker. */
-export function foreignSessionInfoToSessionInfo(info: ForeignSessionInfo): SessionInfo {
-	const firstMessage = info.firstMessage ?? "(no messages)";
-	return {
-		path: info.path,
-		id: info.id,
-		cwd: info.cwd,
-		title: info.title,
-		created: info.created,
-		modified: info.modified,
-		messageCount: info.messageCount ?? 0,
-		size: 0,
-		firstMessage,
-		allMessagesText: firstMessage,
-	};
+/** The session picker's two scopes over foreign sessions, as `omp --resume` has them over its own. */
+export interface ForeignSessionListings {
+	/** Sessions recorded in the launch directory: the picker opens on these. */
+	readonly folder: SessionInfo[];
+	/** Every session, behind Tab. */
+	readonly all: SessionInfo[];
+}
+
+/** Foreign sessions as picker rows, split by whether each was recorded in `cwd`. */
+export function foreignSessionListings(sessions: readonly ForeignSessionInfo[], cwd: string): ForeignSessionListings {
+	const here = normalizePathForComparison(cwd);
+	// Sessions share a handful of directories; resolve each once.
+	const inFolder = new Map<string, boolean>();
+	const folder: SessionInfo[] = [];
+	const all: SessionInfo[] = [];
+	for (const info of sessions) {
+		const firstMessage = info.firstMessage ?? "(no messages)";
+		const row: SessionInfo = {
+			path: info.path,
+			id: info.id,
+			cwd: info.cwd,
+			title: info.title,
+			created: info.created,
+			modified: info.modified,
+			messageCount: info.messageCount ?? 0,
+			size: 0,
+			firstMessage,
+			allMessagesText: firstMessage,
+		};
+		all.push(row);
+		let local = inFolder.get(info.cwd);
+		if (local === undefined) {
+			local = normalizePathForComparison(info.cwd) === here;
+			inFolder.set(info.cwd, local);
+		}
+		if (local) folder.push(row);
+	}
+	return { folder, all };
 }
 
 /** Record where a conversation came from before saving the copy. */

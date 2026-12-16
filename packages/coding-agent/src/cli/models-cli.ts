@@ -5,6 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -164,7 +165,8 @@ export function renderProviderModels(
 			: available.filter(
 					model =>
 						`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
-						model.name.toLowerCase().includes(needle),
+						model.name.toLowerCase().includes(needle) ||
+						providerDisplayName(model.provider).toLowerCase().includes(needle),
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
@@ -196,7 +198,7 @@ export function renderProviderModels(
 	for (const [provider, models] of Map.groupBy(sorted, model => model.provider)) {
 		if (!firstProvider) writeLine();
 		firstProvider = false;
-		writeLine(`${chalk.bold.cyan(provider)} ${chalk.dim(`(${models.length})`)}`);
+		writeLine(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`(${models.length})`)}`);
 		const rows = models.map(model => [
 			model.id,
 			formatLimit(model.contextWindow),

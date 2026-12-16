@@ -141,6 +141,8 @@ export class Shell {
 			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
 			dock: () => (this.#native() ? nativeDock : terminalDock),
 			layer: this.overlays.nodes,
+			coverInline: this.transcript.parked,
+			holdDock: () => this.dock.held(),
 		}));
 	}
 
@@ -223,6 +225,8 @@ export class Shell {
 			surfaceTitle: "omp",
 			...(options.role ? { role: options.role } : {}),
 			...(options.version ? { version: options.version } : {}),
+			// `/live` can hand its microphone and speaker to a remote Tern viewer (`src/live/remote-audio.ts`).
+			features: ["live-audio"],
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
 			...(options.native === undefined ? {} : { native: options.native }),
