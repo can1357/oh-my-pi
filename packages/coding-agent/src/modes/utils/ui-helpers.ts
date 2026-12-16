@@ -25,7 +25,11 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { isLiveTranscriptMessage, TTSR_REWIND_CANCELLED_MESSAGE_TYPE } from "../../session/transcript/messages";
+import {
+	isLiveTranscriptMessage,
+	isUserTurnInitiator,
+	TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+} from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -344,8 +348,9 @@ export function imageLinksForMessage(
  * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
  * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
  * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
- * turn did end. A row outside the model's context saved while the rerun waits (a voice turn, a background
- * dispatch breadcrumb) is looked past; a saved rewind cancellation is not. The reminder is
+ * turn did end. A row outside the model's context or a hidden record saved while the rerun waits (a voice
+ * turn, a background dispatch breadcrumb, a background job's result) is looked past; a saved rewind
+ * cancellation is not. The reminder is
  * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
  * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
  * The empty aborted tail the loop appends after a tool-use response the rewind interrupted counts as that response.
@@ -360,10 +365,15 @@ function rewoundByStreamRule(
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
 		if (message.role === "toolResult" || message.role === "developer") continue;
+		// Records saved while the rerun waits that start no turn are looked past: rows outside the model's
+		// context and hidden records (a finished background job's result). The rewind's reminder and a saved
+		// cancellation decide here.
 		if (
 			message.role === "custom" &&
-			message.excludeFromContext === true &&
-			message.customType !== TTSR_REWIND_CANCELLED_MESSAGE_TYPE
+			(message.excludeFromContext === true || !message.display) &&
+			message.customType !== TTSR_REWIND_CANCELLED_MESSAGE_TYPE &&
+			message.customType !== "ttsr-injection" &&
+			!isUserTurnInitiator(message)
 		) {
 			continue;
 		}

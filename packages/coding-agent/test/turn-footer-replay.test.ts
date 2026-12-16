@@ -337,6 +337,40 @@ describe("rebuilt transcript turn footers", () => {
 		await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
 		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
 	});
+	it("looks past a hidden agent record saved between a TTSR-rewound reply and its reminder", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				// A background tan finished while the rerun was delayed: its model-facing record is hidden, in context.
+				{
+					role: "custom",
+					customType: "tan-result",
+					content: "The background tan finished.",
+					display: false,
+					attribution: "agent",
+					details: { jobId: "job-1", agentId: "tan-1", work: "Audit the docs.", failed: false, durationMs: 1 },
+					timestamp: AT + 1_200,
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("final", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+	});
 	it("closes the turn on a TTSR-rewound reply whose rerun never came", () => {
 		const render = (after: AgentMessage[]) => {
 			const ctx = createInteractiveModeContext();

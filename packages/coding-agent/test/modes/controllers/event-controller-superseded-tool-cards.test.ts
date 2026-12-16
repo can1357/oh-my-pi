@@ -125,6 +125,25 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
 	});
 
+	it("keeps a user-aborted reply its own turn when a newer response's rewind is pending before its links resolve", async () => {
+		const links = Promise.withResolvers<ReadonlyMap<string, string>>();
+		vi.spyOn(fixture.mode, "resolveAssistantMessageLinkHrefs").mockImplementation(() => links.promise);
+		const controller = fixture.mode.eventController;
+		await send({ type: "agent_start" });
+		await send({ type: "message_start", message: reply([], "stop") });
+		ttsrRewind(false);
+		// The user aborted this reply; a resumed response is interrupted by a rule while its link check is pending.
+		const abortedEnd = controller.dispatchSessionEvent({
+			type: "message_end",
+			message: answer("see [notes](docs/notes.md)", "aborted", 200),
+		});
+		ttsrRewind(true);
+		links.resolve(new Map());
+		await abortedEnd;
+
+		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+	});
+
 	it("shows a TTSR-rewound request's usage on its own reply when the rerun never comes", async () => {
 		await send({ type: "agent_start" });
 		ttsrRewind(true);

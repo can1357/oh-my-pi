@@ -558,9 +558,10 @@ export class EventController {
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
-	// Replies a pending TTSR rewind interrupted, noted as the session emits them: the session does not await
-	// the view, so the rerun can clear its pending rewind before the serialized handler reads it.
-	readonly #rewoundReplies = new WeakSet<AgentMessage>();
+	// Whether a pending TTSR rewind interrupted each aborted reply, decided as the session emits it: the session
+	// does not await the view, so by the time the serialized handler runs, a rerun may have cleared the pending
+	// rewind or a newer response may have set it.
+	readonly #rewoundAtEmit = new WeakMap<AgentMessage, boolean>();
 	/**
 	 * The newest standalone usage row's step and the signal that captions it (`display.stepSummaries`), set
 	 * where the row is presented and taken at `turn_end`.
@@ -1583,10 +1584,9 @@ export class EventController {
 		if (
 			event.type === "message_end" &&
 			event.message.role === "assistant" &&
-			event.message.stopReason === "aborted" &&
-			session.isTtsrAbortPending
+			event.message.stopReason === "aborted"
 		) {
-			this.#rewoundReplies.add(event.message);
+			this.#rewoundAtEmit.set(event.message, session.isTtsrAbortPending);
 		}
 	}
 
@@ -2778,7 +2778,7 @@ export class EventController {
 				//     if a retry actually supersedes them (Codex review on #6881).
 				const supersededByRewind =
 					this.ctx.streamingMessage.stopReason === "aborted" &&
-					(this.#rewoundReplies.has(event.message) || this.ctx.viewSession.isTtsrAbortPending);
+					(this.#rewoundAtEmit.get(event.message) ?? this.ctx.viewSession.isTtsrAbortPending);
 				if (supersededByRewind) {
 					streaming.rewound.set(true);
 					for (const [toolCallId, tool] of Array.from(this.ctx.pendingTools.entries())) {
