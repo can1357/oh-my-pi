@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -59,8 +59,8 @@ const userRun = [
 describe.skipIf(process.platform === "win32")("bash.deniedEnvVars", () => {
 	const tempDirs: string[] = [];
 
-	afterAll(() => {
-		for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	afterAll(async () => {
+		for (const dir of tempDirs) await fs.rm(dir, { recursive: true, force: true });
 	});
 
 	/**
@@ -69,18 +69,18 @@ describe.skipIf(process.platform === "win32")("bash.deniedEnvVars", () => {
 	 * without the setting still reaches every reading.
 	 */
 	async function launch(body: string[]): Promise<Record<string, string>> {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-denied-env-"));
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-denied-env-"));
 		tempDirs.push(dir);
-		fs.writeFileSync(
+		await Bun.write(
 			path.join(dir, "probe.sh"),
 			`printf '%s|%s|%s\\n' "\${OPENAI_API_KEY-unset}" "\${OMP_DENY_PROBE_EXTRA-unset}" "\${OMP_DENY_PROBE_KEPT-unset}"\n`,
 		);
 		// A zsh stand-in, so the `!` PTY path runs without zsh installed: it runs its `-c` script with /bin/sh.
-		fs.writeFileSync(
+		await Bun.write(
 			path.join(dir, "zsh"),
 			'#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n\tif [ "$1" = "-c" ]; then shift; exec /bin/sh -c "$1"; fi\n\tshift\ndone\nexit 64\n',
 		);
-		fs.chmodSync(path.join(dir, "zsh"), 0o755);
+		await fs.chmod(path.join(dir, "zsh"), 0o755);
 		const script = [
 			`import { Settings } from ${modules.settings};`,
 			`import { lookup } from ${modules.registry};`,

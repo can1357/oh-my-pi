@@ -150,7 +150,7 @@ describe("refreshShellConfigCache", () => {
 	it("rebuilds a cached custom shell config when the list changes", async () => {
 		const project = tempProject("");
 		const customShell = path.join(project, "sh");
-		fs.writeFileSync(customShell, "");
+		await Bun.write(customShell, "");
 		const result = await probe(project, { OPENAI_API_KEY: "fake-key", OMP_DENY_PROBE_EXTRA: "fake-extra" }, [
 			"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
 			`const byDefault = pick(getShellConfig(${JSON.stringify(customShell)}).env);`,
