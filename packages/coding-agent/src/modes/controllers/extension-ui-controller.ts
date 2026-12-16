@@ -1115,8 +1115,8 @@ export class ExtensionUiController {
 		signal: AbortSignal,
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
 		// Guests answer the form one field per request and would never see its prose context:
-		// mirror the source HTML with every request, dropped when it is over 64 KiB.
-		const formHtml = html.length <= 64 * 1024 ? html : undefined;
+		// mirror the source HTML with every request, dropped when its UTF-8 source is over 64 KiB.
+		const formHtml = Buffer.byteLength(html, "utf8") <= 64 * 1024 ? html : undefined;
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
 		for (const field of form.fields) {

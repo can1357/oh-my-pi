@@ -648,7 +648,7 @@ describe("guest HTML form race", () => {
 	it("mirrors the form's HTML source with each request a guest answers", async () => {
 		const { controller, guest } = await openAsk();
 		const form = `<form>
-			<p>Deployed and checked the staging box.</p>
+			<p>Deployed 已检查 and checked the staging box.</p>
 			<fieldset><legend>Database</legend>
 				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
 				<label><input type="radio" name="db" value="postgres"> Postgres</label>
@@ -685,6 +685,22 @@ describe("guest HTML form race", () => {
 				<label><input type="radio" name="db" value="postgres"> Postgres</label>
 			</fieldset>
 		</form>`;
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
+
+	it("measures the 64 KiB formHtml cutoff in UTF-8 bytes", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"界".repeat(30_000)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		expect(form.length).toBeLessThan(64 * 1024);
+		expect(Buffer.byteLength(form, "utf8")).toBeGreaterThan(64 * 1024);
 		const result = controller.showFormDialog(form);
 		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
 		expect(await result).toEqual({ data: { db: "sqlite" } });
