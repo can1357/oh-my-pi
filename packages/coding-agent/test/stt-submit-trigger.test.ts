@@ -58,7 +58,7 @@ describe("STTController submit trigger integration", () => {
 		});
 		const editor = dictationEditor();
 		const options = { ...dictationOptions(), manualSubmit };
-		controller = new STTController(() => ({ stop: vi.fn() }), { settings, registry });
+		controller = new STTController(async () => ({ stop: vi.fn() }), { settings, registry });
 
 		await controller.toggle(editor, options);
 		expect(controller.state).toBe("recording");

@@ -162,6 +162,7 @@ describe("createSettingsAwareStreamFn", () => {
 			"providers.streamIdleTimeoutSeconds": 300,
 			"retry.maxDelayMs": 300_000,
 			"providers.cacheRetention": "long",
+			"providers.geminiStreamToolArguments": true,
 			omitThinking: true,
 		});
 		expect(send({ apiKey: "k" })).toMatchObject({
@@ -173,6 +174,7 @@ describe("createSettingsAwareStreamFn", () => {
 			streamIdleTimeoutMs: 300_000,
 			maxRetryDelayMs: 300_000,
 			cacheRetention: "long",
+			streamFunctionCallArguments: true,
 			hideThinkingSummary: true,
 		});
 		const overrides: SimpleStreamOptions = {
@@ -183,6 +185,7 @@ describe("createSettingsAwareStreamFn", () => {
 			streamIdleTimeoutMs: 10_000,
 			maxRetryDelayMs: 5_000,
 			cacheRetention: "none",
+			streamFunctionCallArguments: false,
 			hideThinkingSummary: false,
 		};
 		expect(send(overrides)).toMatchObject({

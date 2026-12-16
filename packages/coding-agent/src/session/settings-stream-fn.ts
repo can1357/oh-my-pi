@@ -37,6 +37,7 @@ import {
 	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersCacheRetention,
+	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersKimiApiFormat,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersMuseCodeStoreResponses,
@@ -233,6 +234,8 @@ export function createSettingsAwareStreamFn(
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
 			thinkingBudgets: streamOptions?.thinkingBudgets ?? configuredThinkingBudgets(settings),
 			kimiApiFormat: streamOptions?.kimiApiFormat ?? kimiApiFormat,
+			streamFunctionCallArguments:
+				streamOptions?.streamFunctionCallArguments ?? cfgProvidersGeminiStreamToolArguments.get(settings),
 			dumpRefusals: streamOptions?.dumpRefusals ?? cfgProvidersAnthropicDumpRefusals.get(settings),
 			anthropicCacheKeepalive:
 				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),

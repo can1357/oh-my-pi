@@ -241,7 +241,9 @@ export function prepareNativeVersionDir(versionedDir) {
 export function nativeCacheHolders(dir) {
 	const holders = [];
 	if (process.platform === "darwin") {
-		const result = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-Fp", "+D", dir], { timeout: 1_000 });
+		// lsof walks every process's descriptors: about 1 s per 1,000 processes.
+		// `-b` would skip the stat calls `+D` needs to match the tree.
+		const result = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-Fp", "+D", dir], { timeout: 5_000 });
 		for (const line of result.stdout.toString().split("\n")) {
 			if (line.startsWith("p")) holders.push(Number(line.slice(1)));
 		}

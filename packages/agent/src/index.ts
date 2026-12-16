@@ -2,10 +2,8 @@
 export * from "./agent";
 // Loop functions
 export * from "./agent-loop";
-// Owner-worded tool descriptions a fork sends to share its owner's cached prefix
-export * from "./inherited-tool-descriptions";
-// Append-only context mode
-export * from "./append-only-context";
+// Committed tool head requests send
+export * from "./wire-tools";
 // Compaction
 export * from "./compaction";
 // Output cap sized to the remaining context window
