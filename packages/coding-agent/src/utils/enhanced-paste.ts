@@ -115,6 +115,8 @@ function choosePasteMime(
 export class EnhancedPasteController {
 	#state: PasteState | undefined;
 	#handlers: EnhancedPasteHandlers;
+	/** The earliest completed paste still being placed (see {@link #deliver}). */
+	#pending: Promise<void> | undefined;
 
 	constructor(handlers: EnhancedPasteHandlers) {
 		this.#handlers = handlers;
@@ -228,18 +230,41 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (state.kind === "text") {
-			this.#handlers.pasteText(bytes.toString("utf8"));
+			const text = bytes.toString("utf8");
+			await this.#deliver(() => this.#handlers.pasteText(text));
 			return;
 		}
 		if (state.kind === "html") {
-			await this.#handlers.pasteHtml(bytes.toString("utf8"));
+			const html = bytes.toString("utf8");
+			await this.#deliver(() => this.#handlers.pasteHtml(html));
 			return;
 		}
 		if (state.kind === "richText") {
-			await this.#handlers.pasteRichText?.(bytes.toString("utf8"));
+			const json = bytes.toString("utf8");
+			await this.#deliver(() => this.#handlers.pasteRichText?.(json));
 			return;
 		}
 		state.image?.resolve({ type: "image", data: bytes.toString("base64"), mimeType: state.mimeType });
+	}
+
+	/**
+	 * Hand one completed paste over once every earlier one has been placed: an HTML paste awaits
+	 * its image checks before it reserves any text or chips, and a later paste must not overtake it.
+	 * With nothing pending the handover runs at once.
+	 */
+	#deliver(paste: () => void | Promise<void>): void | Promise<void> {
+		const previous = this.#pending;
+		const run = previous ? previous.then(paste) : paste();
+		if (!(run instanceof Promise)) return;
+		const settled = run.then(
+			() => {},
+			() => {},
+		);
+		this.#pending = settled;
+		void settled.then(() => {
+			if (this.#pending === settled) this.#pending = undefined;
+		});
+		return run;
 	}
 
 	#finishListing(state: PasteListingState): void {
@@ -266,7 +291,10 @@ export class EnhancedPasteController {
 		this.#state = reading;
 		if (selected.kind === "image") {
 			reading.image = Promise.withResolvers<ImageContent | null>();
-			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);
+			const image = reading.image.promise;
+			void this.#deliver(() => {
+				void this.#handlers.pasteImage(image, selected.mimeType);
+			});
 		}
 
 		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");

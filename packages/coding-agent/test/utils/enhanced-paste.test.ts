@@ -138,4 +138,39 @@ describe("EnhancedPasteController", () => {
 		exchange("", [[b64(mime), b64(body)]]);
 		expect(pasted).toEqual([acceptsHtml ? "html:<b>hi</b>" : "text:hi"]);
 	});
+
+	it("holds a later paste until an HTML paste still placing its images has landed", async () => {
+		const order: string[] = [];
+		const html = Promise.withResolvers<void>();
+		const textLanded = Promise.withResolvers<void>();
+		const controller = new EnhancedPasteController({
+			write: () => {},
+			pasteText: text => {
+				order.push(`text:${text}`);
+				textLanded.resolve();
+			},
+			pasteImage: () => {},
+			acceptsHtml: () => true,
+			pasteHtml: async body => {
+				await html.promise;
+				order.push(`html:${body}`);
+			},
+			showStatus: () => {},
+			pasteNative: () => false,
+		});
+		const exchange = (mime: string, body: string) => {
+			controller.handleInput(packet("type=read:status=OK"));
+			controller.handleInput(packet(`type=read:status=DATA:mime=${DOT}`, b64(mime)));
+			controller.handleInput(packet("type=read:status=DONE"));
+			controller.handleInput(packet("type=read:status=OK"));
+			controller.handleInput(packet(`type=read:status=DATA:mime=${b64(mime)}`, b64(body)));
+			controller.handleInput(packet("type=read:status=DONE"));
+		};
+		exchange("text/html", "<b>first</b>");
+		exchange("text/plain", "second");
+		expect(order).toEqual([]);
+		html.resolve();
+		await textLanded.promise;
+		expect(order).toEqual(["html:<b>first</b>", "text:second"]);
+	});
 });

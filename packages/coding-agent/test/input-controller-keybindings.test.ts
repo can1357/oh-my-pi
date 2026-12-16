@@ -814,6 +814,22 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
+	it("places an HTML paste where it started when a dialog takes focus while its images are checked", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = ownedDialog(node => ({ node, owns: () => true }));
+		new InputController(t.ctx).setupKeyHandlers();
+		const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${picture}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		// A selector without an image prompt opens before the image check settles.
+		t.setFocused(fakeNode());
+		await settled;
+		expect(t.fn.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toContain("see");
+		expect(t.attachImage).toHaveBeenCalledTimes(1);
+	});
+
 	it("attaches a clipboard image to the main editor only when the composer owns the focused dialog", async () => {
 		const owned = ownedDialog(node => ({ node, owns: () => true }));
 		expect(await new InputController(owned.ctx, PNG_CLIPBOARD).handleImagePaste()).toBe(true);

@@ -3364,6 +3364,8 @@ export class InputController {
 			this.#pasteTextIntoFocus(parsed.join(""));
 			return;
 		}
+		// The paste lands where it started, even if a dialog takes focus while its images are checked.
+		const destination = this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget();
 		// Later input waits while the images are checked, as it does for their loading chips.
 		await this.#trackImagePaste(async hold => {
 			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
@@ -3378,10 +3380,12 @@ export class InputController {
 			const images = parts.filter((part): part is ImageContent => typeof part !== "string");
 			if (images.length === 0) {
 				const text = parts.join("");
-				if (text.trim()) this.#pasteTextIntoFocus(text);
+				if (!text.trim()) return;
+				if (destination === "composer" && !this.#composerTakesPaste()) this.#pasteIntoComposer(text);
+				else this.#pasteTextIntoFocus(text);
 				return;
 			}
-			if (this.#composerTakesPaste()) {
+			if (destination === "composer") {
 				let n = 0;
 				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
 				const lineCount = text.split("\n").length;
@@ -3390,15 +3394,19 @@ export class InputController {
 					return;
 				}
 			}
-			await this.#routeImagePaste(sink => {
-				// Every part takes its place at once (an image as its loading chip), in order.
-				const attached: Promise<boolean>[] = [];
-				for (const part of parts) {
-					if (typeof part === "string") sink.pasteText(part);
-					else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
-				}
-				return Promise.all(attached);
-			}, hold);
+			await this.#routeImagePaste(
+				sink => {
+					// Every part takes its place at once (an image as its loading chip), in order.
+					const attached: Promise<boolean>[] = [];
+					for (const part of parts) {
+						if (typeof part === "string") sink.pasteText(part);
+						else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+					}
+					return Promise.all(attached);
+				},
+				hold,
+				destination,
+			);
 		});
 	}
 
@@ -3451,20 +3459,30 @@ export class InputController {
 		paste: (sink: ImagePasteSink) => Promise<unknown>,
 		{ holdUntilSettled: untilSettled = false } = {},
 	): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, untilSettled ? holdUntilSettled(hold) : hold));
+		return this.#trackImagePaste(hold =>
+			this.#routeImagePaste(
+				paste,
+				untilSettled ? holdUntilSettled(hold) : hold,
+				this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget(),
+			),
+		);
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
-		if (this.#composerTakesPaste()) {
+	/** Paste into `destination`, chosen when the paste began: the composer or an image-accepting prompt. */
+	async #routeImagePaste(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		hold: PasteHold,
+		destination: "composer" | PromptPasteTarget | undefined,
+	): Promise<void> {
+		if (destination === "composer") {
 			await paste(this.#editorImageSink(hold));
 			return;
 		}
-		const target = this.#focusedPromptPasteTarget();
-		if (!target) {
+		if (!destination) {
 			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(target);
+		const promptPaste = this.#beginPromptImagePaste(destination);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
