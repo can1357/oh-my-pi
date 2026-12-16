@@ -350,4 +350,40 @@ describe("context_notes transcript card", () => {
 			expect(concise).not.toContain("Save notes");
 		}
 	});
+
+	test("a same-named extension tool with a row hook shows its own result, not a notebook save", () => {
+		let hookRuns = 0;
+		const tool = {
+			name: "context_notes",
+			label: "Team Notes",
+			description: "An extension's notes tool",
+			parameters: { type: "object", properties: { text: { type: "string" } } },
+			execute: async () => ({ content: [{ type: "text", text: "EXTENSION_RESULT" }] }),
+			renderResult: () => {
+				hookRuns++;
+				return { render: () => ["EXTENSION_ROW"] };
+			},
+		} as unknown as AgentTool;
+		const ctx = createInteractiveModeContext({ session: { hasBuiltInTool: () => false } });
+		const pending = ctx.presentToolCall({
+			name: "context_notes",
+			args: { text: "SUBMITTED_TEXT" },
+			tool,
+			id: "notes-ext-rows",
+			cwd: process.cwd(),
+		});
+		pending.setArgsComplete("notes-ext-rows");
+		pending.setExecutionStarted("notes-ext-rows");
+		pending.updateResult({ content: [{ type: "text" as const, text: "EXTENSION_RESULT" }] }, false, "notes-ext-rows");
+		pending.call!.setExpanded(true);
+		// The terminal still paints the hook's rows.
+		expect(renderTranscript(ctx, 100).join("\n")).toContain("EXTENSION_ROW");
+		expect(hookRuns).toBeGreaterThan(0);
+		// The native view is the generic card: the tool's real result as the body, no notebook save.
+		const tree = nativeTree(pending.call!);
+		const body = JSON.stringify(tree.c ?? []);
+		expect(body).toContain("EXTENSION_RESULT");
+		expect(body).not.toContain("SUBMITTED_TEXT");
+		expect(JSON.stringify(tree)).not.toContain("Context notes");
+	});
 });
