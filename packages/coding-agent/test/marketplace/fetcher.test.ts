@@ -19,9 +19,6 @@ describe("classifySource", () => {
 		["./my-marketplace", "local"],
 		["/abs/path", "local"],
 		["~/my-marketplace", "local"],
-		// Reachable: fetchMarketplace resolves it via expandTildeSlash's
-		// sibling-home rule. A bare '~name' (no slash) still throws below.
-		["~bob/my-marketplace", "local"],
 		// path.isAbsolute is false on POSIX; the Windows-absolute fallback must catch it.
 		["C:\\Users\\me\\marketplace", "local"],
 		["https://example.com/marketplace.json", "url"],
@@ -40,6 +37,8 @@ describe("classifySource", () => {
 		expect(() => classifySource("just-a-name")).toThrow(
 			"Unrecognized source format. Did you mean './just-a-name' (local) or 'owner/repo' (GitHub)?",
 		);
+		// Another user's home is never guessed: ~user/ stays unrecognized.
+		expect(() => classifySource("~bob/my-marketplace")).toThrow("Unrecognized source format");
 	});
 });
 

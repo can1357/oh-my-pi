@@ -78,12 +78,12 @@ export interface ExpandTildeSlashOptions {
 	bare?: boolean;
 }
 
-/** Strict subset of {@link expandTilde} for inputs where a bare `~name` must
+/** Strict subset of {@link expandTilde} for inputs where a `~name` must
  * stay literal (shell arguments, config file references, move destinations,
- * interpreter paths, completion prefixes): expands `~/…`, a lone `~` when
- * `bare` is set, and `~user/…` (same sibling-home rule as {@link expandTilde}).
- * Backslashes stay literal: a `~\…` prefix never counts as a username.
- * Results are normalized via `path.join`.
+ * interpreter paths, completion prefixes): expands `~/…` and a lone `~` when
+ * `bare` is set. Bare `~name` and `~user/…` stay literal — another user's
+ * home is never guessed — and backslashes stay literal: a `~\…` prefix never
+ * counts as a home prefix. Results are normalized via `path.join`.
  */
 export function expandTildeSlash(
 	filePath: string,
@@ -92,9 +92,5 @@ export function expandTildeSlash(
 ): string {
 	if (filePath === "~") return options.bare ? home : filePath;
 	if (filePath.startsWith("~/")) return path.join(home, filePath.slice(2));
-	const userMatch = /^~([^/\\]+)([/].*)$/.exec(filePath);
-	if (userMatch) {
-		return path.join(path.dirname(home), userMatch[1]!, userMatch[2]!);
-	}
 	return filePath;
 }
