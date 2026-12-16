@@ -40,6 +40,9 @@ function createModelRegistry(model: Model) {
 	return {
 		find: vi.fn(() => model),
 		getAll: vi.fn(() => [model]),
+		getAvailable(): Model[] {
+			return this.getAll();
+		},
 		getApiKey: vi.fn(async () => "test-api-key"),
 		resolver: vi.fn(() => async () => "test-api-key"),
 	};
@@ -218,6 +221,20 @@ describe("memories runtime", () => {
 			);
 		});
 	}
+
+	test("does not extract memories with an unavailable configured or restored session model", async () => {
+		const fx = await createFixture();
+		fx.session.settings.setModelRole("default", "openai/test-model");
+		vi.spyOn(fx.modelRegistry, "getAvailable").mockReturnValue([]);
+		await fx.rollout("thread-exhausted");
+		const completeSpy = vi.spyOn(ai, "completeSimple");
+
+		fx.start();
+		await settle(fx.whenSettled, "unavailable memory model");
+
+		expect(completeSpy).not.toHaveBeenCalled();
+		expect(fx.modelRegistry.getApiKey).not.toHaveBeenCalled();
+	});
 
 	test("logs each failed stage1 claim with the underlying reason", async () => {
 		const fx = await createFixture({ "memories.maxRolloutsPerStartup": 4 });

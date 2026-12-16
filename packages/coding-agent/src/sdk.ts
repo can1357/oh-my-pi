@@ -285,6 +285,7 @@ import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
+import { providerExhaustionRecord } from "./session/provider-exhaustion";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -2588,6 +2589,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
 	const defaultSelector =
 		!hasExplicitModel && !hasModelScope ? getStartupModelRoleSelector(defaultRoleValue, settings) : undefined;
+	const explicitDefaultProviders = (() => {
+		if (hasModelScope) return undefined;
+		const patterns = resolveConfiguredModelPatterns(defaultRoleValue, settings);
+		if (!patterns || patterns.length === 0) return undefined;
+		const providers = new Set<string>();
+		for (const pattern of patterns) {
+			const slash = pattern.indexOf("/");
+			const provider = slash > 0 ? pattern.slice(0, slash).trim() : "";
+			if (!provider || /[*?[\]{}]/.test(provider)) return undefined;
+			providers.add(provider);
+		}
+		return providers.size > 0 ? providers : undefined;
+	})();
 	if (options.model) {
 		if (startupProviderHydration) await startupProviderHydration;
 	} else if (hasModelScope || hasExplicitModel || fullStartupModelCaches) {
@@ -4216,7 +4230,42 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 
-				if (!model && !tryResolveDefaultRoleFallback(fallbackCandidates) && pick) {
+				if (!model) tryResolveDefaultRoleFallback(fallbackCandidates);
+				if (!model && defaultRoleConfigured) {
+					// Keep a known configured identity while its whole group is blocked.
+					// The session's dispatch gate waits; unrelated defaults cannot replace
+					// preference just because the provider is temporarily unavailable.
+					const disabled = new Set(cfgDisabledProviders.get(settings));
+					const blockedCandidates = await resolveAllowedModels(
+						{
+							getAvailable: () =>
+								modelRegistry
+									.getAll()
+									.filter(
+										candidate =>
+											!disabled.has(candidate.provider) &&
+											(providerExhaustionRecord(candidate.provider) !== undefined ||
+												!hasModelAuth(candidate)),
+									),
+						},
+						settings,
+						modelMatchPreferences,
+					);
+					const blockedDefault = resolveModelRoleValue(settings.getModelRole("default"), blockedCandidates, {
+						settings,
+						matchPreferences: modelMatchPreferences,
+					});
+					if (blockedDefault.model) {
+						model = blockedDefault.model;
+						defaultRoleSpec = blockedDefault;
+						modelFallbackMessage = undefined;
+						adoptThinkingForModel(model);
+					}
+				}
+				const pendingDefault =
+					explicitDefaultProviders &&
+					[...explicitDefaultProviders].some(provider => providerExhaustionRecord(provider) !== undefined);
+				if (!model && pick && !pendingDefault) {
 					model = pick;
 					adoptThinkingForModel(pick);
 					// A configured default that no longer resolves (a renamed or retired
@@ -4243,6 +4292,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (modelFallbackMessage) {
 					modelFallbackMessage += `. Using ${model.provider}/${model.id}`;
 				}
+			} else if (
+				explicitDefaultProviders &&
+				[...explicitDefaultProviders].some(provider => providerExhaustionRecord(provider) !== undefined)
+			) {
+				modelFallbackMessage = undefined;
 			} else {
 				const patterns = cfgEnabledModels.get(settings);
 				modelFallbackMessage =

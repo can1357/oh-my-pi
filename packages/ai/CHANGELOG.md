@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Provider errors retain machine-readable type, code, and reset time for availability routing ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

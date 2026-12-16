@@ -29,6 +29,7 @@ import { Settings } from "../config/settings";
 import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { isProviderExhausted } from "../session/provider-exhaustion";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 
 /** Process output hooks a benchmark command writes through; tests override them to capture output. */
@@ -252,6 +253,7 @@ function resolveAuthenticatedAlternative(
 	const seen = new Set<string>();
 	const authenticated: Model<Api>[] = [];
 	const consider = (candidate: Model<Api>): void => {
+		if (isProviderExhausted(candidate.provider)) return;
 		const key = `${candidate.provider}/${candidate.id}`;
 		if (seen.has(key)) return;
 		seen.add(key);

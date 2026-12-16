@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -25,6 +25,7 @@ import {
 	resolveBenchTargets,
 } from "@oh-my-pi/pi-coding-agent/cli/bench-runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as availability from "@oh-my-pi/pi-coding-agent/session/provider-exhaustion";
 import { getModelDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { endpoint as responsesEndpoint } from "../../ai/test/fixtures/openai-responses-server";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -247,6 +248,31 @@ describe("bench OAuth account selection", () => {
 });
 
 describe("bench selector precedence", () => {
+	it("does not send a benchmark to an exhausted credential fallback and uses it after recovery", async () => {
+		const registry = credentialRegistry();
+		const blocked = spyOn(availability, "isProviderExhausted").mockImplementation(
+			provider => provider === "openrouter",
+		);
+		let calls = 0;
+		const stream = () => {
+			calls += 1;
+			return fakeStream();
+		};
+		try {
+			const excluded = await runBench(sharedId, registry, { stream });
+			expect(excluded.summary.models[0].model).toBe(`groq/${sharedId}`);
+			expect(excluded.summary.failures).toBe(1);
+			expect(calls).toBe(0);
+			blocked.mockReturnValue(false);
+			const recovered = await runBench(sharedId, registry, { stream });
+			expect(recovered.summary.models[0].model).toBe(`openrouter/${sharedId}`);
+			expect(recovered.summary.failures).toBe(0);
+			expect(calls).toBe(1);
+		} finally {
+			blocked.mockRestore();
+		}
+	});
+
 	it("redirects an ambiguous shared ID to an authenticated provider", async () => {
 		const { summary, stderr } = await runBench(sharedId, credentialRegistry());
 		expect(summary.models[0].model).toBe(`openrouter/${sharedId}`);
