@@ -86,14 +86,11 @@ export function primaryOutputSource(
 ): JobOutputSource | undefined {
 	let best: JobOutputSource | undefined;
 	for (const source of sources) {
+		// Redirected files are read only via explicit stream reads, never surfaced as job output.
+		if (source.kind === "file") continue;
 		if (source.binary || source.lines <= after(source.id) || source.firstKeptLine > source.lines) continue;
 		if (source.id === 0) return source;
-		if (
-			!best ||
-			(source.kind === "file" && best.kind !== "file") ||
-			(source.kind === best.kind && source.id < best.id)
-		)
-			best = source;
+		if (!best || (source.kind === best.kind && source.id < best.id)) best = source;
 	}
 	return best;
 }

@@ -318,10 +318,10 @@ export class ShellJobController {
 						// Read on the originating thread, not through the manager's worker proxy.
 						const sources = await jobOutputSources({ id: jobId, generation: row.generation, outputs });
 						const primary =
-							primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0) ?? sources[0];
+							primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0 && source.kind !== "file");
 						if (primary) {
 							const tail = await primary.readLines(1, RESULT_TAIL_LINES, { newest: true });
-							if (tail)
+							if (tail?.lines.length)
 								row.resultTail = { streamId: primary.id, uri: primary.uri, from: tail.from, lines: tail.lines };
 						}
 					} catch (error) {
