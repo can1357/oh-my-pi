@@ -122,7 +122,7 @@ describe("RPC /btw", () => {
 		// Started frame has none; the completed frame carries the block as the TUI sends it.
 		expect(injects).toEqual([undefined, "Fix the build first."]);
 
-		// The flag is per turn: a follow-up without it neither asks for nor reports a block.
+		// The flag is per turn: with btw.inject off, a follow-up without it neither asks for nor reports a block.
 		await rpc.btw("and then?", asked.id);
 		expect((await settled(asked.id)).followUps).toMatchObject([
 			{ question: "and then?", status: "complete", answer: "Answer with 2 context messages." },
@@ -137,13 +137,6 @@ describe("RPC /btw", () => {
 		const second = await rpc.btw("and explicitly not?", undefined, false);
 		await settled(second.id);
 		expect(injects).toEqual([undefined, "Fix the build first.", undefined, undefined]);
-	}, 30_000);
-
-	test("an omitted inject asks for no block while btw.inject is off", async () => {
-		const { rpc, settled, injects } = await start();
-		const record = await rpc.btw("what should I tell it?");
-		await settled(record.id);
-		expect(injects).toEqual([undefined, undefined]);
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {

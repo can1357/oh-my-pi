@@ -1210,15 +1210,7 @@ transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
 
-With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
-setting, to draft a steering prompt for the main session in one
-`<inject>…</inject>` block when the question calls for one. The flag applies
-to that `btw` call only; set it on each follow-up that should keep asking.
-Omitting `inject` uses the user's `btw.inject` setting; `true` or `false`
-overrides it for that call.
-When such a turn completes with a closed, non-blank block, its `btw_record`
-frame carries the block's text in `inject`, formatted exactly as the TUI sends
-it; send it to the main session with `prompt` or `steer`.
+An inject turn asks the model, like the TUI, to draft a steering prompt for the main session in one `<inject>…</inject>` block when the question calls for one. Omitting `inject` follows the user's `btw.inject` setting, read on each call; `true` or `false` overrides it for that `btw` call only, so a follow-up that omits it falls back to the setting again. When such a turn completes with a closed, non-blank block, its `btw_record` frame carries the block's text in `inject`, formatted exactly as the TUI sends it; send it to the main session with `prompt` or `steer`.
 
 ```json
 { "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
