@@ -105,7 +105,12 @@ const event = (name: string) => ({
 	addListener(callback: Listener): void {
 		(probe.listeners[name] ??= []).push(callback);
 	},
-	removeListener(): void {},
+	removeListener(callback: Listener): void {
+		probe.listeners[name] = (probe.listeners[name] ?? []).filter(listener => listener !== callback);
+	},
+	hasListener(callback: Listener): boolean {
+		return probe.listeners[name]?.includes(callback) ?? false;
+	},
 });
 
 /** `chrome.storage` area over a map, honoring the key shapes `get` accepts. */

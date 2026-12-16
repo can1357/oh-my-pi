@@ -23,7 +23,10 @@ const NAMING_WAIT_MS = 2_000;
 /** Item changes the relay hears; byte progress and the file's later removal are not news to it. */
 const FORWARDED_CHANGES = ["state", "filename", "error", "danger", "mime", "totalBytes", "fileSize", "finalUrl", "endTime"];
 
-/** Whether the relay names downloads now (`nameDownloads`); while off, Chrome's filename choice is never held. */
+/**
+ * Whether the relay names downloads now (`nameDownloads`); while off, Chrome's filename choice is never held, and
+ * unless the extension names a download of its own no filename listener is registered at all.
+ */
 let naming = false;
 /** Chrome's filename choices waiting for the relay's answer, by download id. */
 const heldNames = new Map<number, { suggest: (suggestion?: chrome.downloads.FilenameSuggestion) => void; timer: NodeJS.Timeout }>();
@@ -63,12 +66,29 @@ function suggestion(filename: string | undefined): chrome.downloads.FilenameSugg
 	return filename === undefined ? undefined : { filename, conflictAction: "overwrite" };
 }
 
+/**
+ * Register the filename listener only while this extension has a name to give: its own download's, or the relay's.
+ * Chrome counts every registered listener as naming each download, an empty `suggest()` included, so an idle one
+ * would contest every download with other extensions that name them (download managers), and Chrome would flag them
+ * with a filename conflict.
+ */
+function syncFilenameListener(): void {
+	const event = chrome.downloads?.onDeterminingFilename;
+	if (event === undefined) return;
+	const wanted = naming || ownNames.size > 0;
+	if (wanted === event.hasListener(determineFilename)) return;
+	if (wanted) event.addListener(determineFilename);
+	else event.removeListener(determineFilename);
+}
+
 /** Turn the relay's download naming on or off; off hands every held download Chrome's own name. */
 export function setDownloadNaming(active: boolean): void {
 	naming = active;
-	if (active) return;
-	for (const id of [...heldNames.keys()]) nameDownload(id, undefined);
-	decidedNames.clear();
+	if (!active) {
+		for (const id of [...heldNames.keys()]) nameDownload(id, undefined);
+		decidedNames.clear();
+	}
+	syncFilenameListener();
 }
 
 /** Give download `id` the relay's `filename` (relative to Chrome's download folder), or Chrome's own when absent. */
@@ -85,9 +105,47 @@ export function nameDownload(id: number, filename: string | undefined): void {
 	setTimeout(() => decidedNames.delete(id), NAMING_WAIT_MS * 5);
 }
 
-/** Name the download this extension starts for `url`: with a filename listener registered, Chrome ignores the name it was given. */
-export function nameOwnDownload(url: string, filename: string): void {
+/**
+ * Download `url` as `filename`, this extension's own download: with any filename listener registered (another
+ * extension's too), Chrome ignores the name `chrome.downloads.download` was given, so this extension suggests it.
+ */
+export async function downloadOwn(url: string, filename: string): Promise<number> {
 	ownNames.set(url, filename);
+	syncFilenameListener();
+	try {
+		return await chrome.downloads.download({ url, filename });
+	} catch (err) {
+		ownNames.delete(url);
+		syncFilenameListener();
+		throw err;
+	}
+}
+
+/** Chrome's filename choice for download `item`, while {@link syncFilenameListener} keeps this registered. */
+function determineFilename(
+	item: chrome.downloads.DownloadItem,
+	suggest: (suggestion?: chrome.downloads.FilenameSuggestion) => void,
+): boolean | undefined {
+	if (!forwarded(item)) {
+		const own = ownNames.get(item.url);
+		ownNames.delete(item.url);
+		syncFilenameListener();
+		suggest(own === undefined ? undefined : { filename: own });
+		return;
+	}
+	// Chrome's tentative name, before the relay's rename or a " (1)" suffix.
+	suggestedNames.set(item.id, basename(item.filename));
+	if (decidedNames.has(item.id)) {
+		const filename = decidedNames.get(item.id);
+		decidedNames.delete(item.id);
+		suggest(suggestion(filename));
+		return;
+	}
+	if (!naming) return;
+	const timer = setTimeout(() => nameDownload(item.id, undefined), NAMING_WAIT_MS);
+	heldNames.set(item.id, { suggest, timer });
+	// The answer comes later.
+	return true;
 }
 
 /** Chrome's item as the relay hears it. */
@@ -169,28 +227,6 @@ export function installRelayEvents(): void {
 				// The item was erased before Chrome answered.
 			},
 		);
-	});
-	// Registered once at start, as Chrome requires; a download nobody names gets Chrome's own name at once.
-	chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
-		if (!forwarded(item)) {
-			const own = ownNames.get(item.url);
-			ownNames.delete(item.url);
-			suggest(own === undefined ? undefined : { filename: own });
-			return;
-		}
-		// Chrome's tentative name, before the relay's rename or a " (1)" suffix.
-		suggestedNames.set(item.id, basename(item.filename));
-		if (decidedNames.has(item.id)) {
-			const filename = decidedNames.get(item.id);
-			decidedNames.delete(item.id);
-			suggest(suggestion(filename));
-			return;
-		}
-		if (!naming) return;
-		const timer = setTimeout(() => nameDownload(item.id, undefined), NAMING_WAIT_MS);
-		heldNames.set(item.id, { suggest, timer });
-		// The answer comes later.
-		return true;
 	});
 
 	chrome.debugger.onEvent.addListener((source, method, params) => {
