@@ -575,6 +575,33 @@ describe("continuation artifacts", () => {
 		}
 	});
 
+	it("makes completed spills readable at synchronous exit while a change record waits", async () => {
+		using dir = TempDir.createSync("omp-sync-history-");
+		const { manager, id } = await openContested(dir);
+		const source = ChangeJournal.at(dir.join("source"));
+		const input = { agent: "Main", tool: "write", path: dir.join("file.ts"), before: null, after: "first" };
+		source.recordChange(input);
+		await source.flush();
+		const hold = Promise.withResolvers<void>();
+		source.recordChange({ ...input, before: "first", after: "latest" }, () => hold.promise);
+		try {
+			manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, { kind: "process_exit" });
+			const root = continuationRoot(manager, id);
+			manager.flushSync();
+			expect(fs.readFileSync(path.join(root, spill), "utf8")).toBe("original output");
+			hold.resolve();
+			await manager.flush();
+			const target = ChangeJournal.at(root);
+			expect((await target.snapshots(await target.read()))?.map(change => change.after)).toEqual([
+				"first",
+				"latest",
+			]);
+		} finally {
+			hold.resolve();
+			await manager.close();
+		}
+	});
+
 	it("drains spills at flushSync even when the exit append already published the continuation", async () => {
 		using dir = TempDir.createSync("omp-artifacts-exit-");
 		const { manager, id } = await openContested(dir);
@@ -587,6 +614,30 @@ describe("continuation artifacts", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+
+	it("keeps the queued handoff when its synchronous copy fails", async () => {
+		using dir = TempDir.createSync("omp-sync-copy-retry-");
+		await withBlockedContinuation(dir, async (manager, middle, release, storage) => {
+			const priorId = manager.getSessionId();
+			storage.contested = priorId;
+			manager.appendMessage({ role: "user", content: "move again", timestamp: 1 });
+			const final = continuationRoot(manager, priorId);
+			const copy = fs.cpSync.bind(fs);
+			const failed = spyOn(fs, "cpSync").mockImplementation((from, to, options) => {
+				if (String(from) === middle) throw Object.assign(new Error("copy interrupted"), { code: "EIO" });
+				copy(from, to, options);
+			});
+			try {
+				manager.flushSync();
+				expect(fs.existsSync(path.join(final, spill))).toBe(false);
+			} finally {
+				failed.mockRestore();
+				release();
+			}
+			await manager.flush();
+			expect(await Bun.file(path.join(final, spill)).text()).toBe("original output");
+		});
 	});
 
 	it("carries both generations of artifacts through a second move while the first copy is blocked", async () => {

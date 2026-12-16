@@ -1,4 +1,5 @@
 import { ChangeJournal } from "../commit/selective/journal";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "./artifacts-dir-entries";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
@@ -265,7 +266,11 @@ function publishStagedArtifactsSync(stagingDir: string, destinationArtifactsDir:
 	}
 }
 
-function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionFile: string): boolean {
+function copySessionArtifactsSync(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	scope: "complete" | "without-journal",
+): boolean {
 	let realSource = sourceSessionFile;
 	try {
 		realSource = fs.realpathSync(sourceSessionFile);
@@ -279,7 +284,14 @@ function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionF
 		if (!fs.statSync(sourceArtifactsDir, { throwIfNoEntry: false })?.isDirectory()) return false;
 		fs.mkdirSync(destinationArtifactsDir, { recursive: true });
 		stagingDir = `${destinationArtifactsDir}.copy-${crypto.randomUUID()}`;
-		fs.cpSync(sourceArtifactsDir, stagingDir, { recursive: true, force: false, errorOnExist: false });
+		const journal = path.join(sourceArtifactsDir, CHANGE_JOURNAL_FILE);
+		const blobs = path.join(sourceArtifactsDir, CHANGE_BLOBS_DIR);
+		fs.cpSync(sourceArtifactsDir, stagingDir, {
+			recursive: true,
+			force: false,
+			errorOnExist: false,
+			filter: scope === "without-journal" ? file => file !== journal && file !== blobs : undefined,
+		});
 		publishStagedArtifactsSync(stagingDir, destinationArtifactsDir);
 		return true;
 	} catch (error) {
@@ -2043,16 +2055,19 @@ export class SessionManager {
 		const queue = this.#pendingArtifactCopy;
 		if (!queue || queue.inherited) return;
 		// Removing a published hop cancels its async publisher. A pending hop keeps its successors ordered.
+		let waiting = false;
 		for (const [to, entry] of queue.hops) {
-			if (entry.waitingForChanges) return;
+			waiting ||= !!entry.waitingForChanges;
+			if (waiting) {
+				copySessionArtifactsSync(entry.from, to, "without-journal");
+				continue;
+			}
 			if (entry.staged && entry.staged !== "copying") {
 				publishStagedArtifactsSync(entry.staged.directory, entry.staged.destination);
-			} else if (!copySessionArtifactsSync(entry.from, to) && entry.staged === "copying") {
-				return;
-			}
+			} else if (!copySessionArtifactsSync(entry.from, to, "complete")) return;
 			queue.hops.delete(to);
 		}
-		this.#pendingArtifactCopy = undefined;
+		if (!queue.hops.size) this.#pendingArtifactCopy = undefined;
 	}
 
 	/**
