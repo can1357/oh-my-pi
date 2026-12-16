@@ -3,7 +3,9 @@ import {
 	applyStealthPatches,
 	buildStealthInjectionScriptForTest,
 	closeLaunchedBrowser,
+	connectPuppeteer,
 	launchHeadlessBrowser,
+	loadPuppeteer,
 	STEALTH_SCRIPTS,
 	type StealthState,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -16,7 +18,8 @@ const CONTROL = buildStealthInjectionScriptForTest([]);
 /**
  * The launcher claims `en-US,en`. Launching with a different accept language gives the patch
  * something to correct: natively the page, the header and a worker all say `fr-FR,fr`.
- * The launcher independently pins Chromium's ICU locale to `en-US`.
+ * The launcher passes `--lang=en-US`. Where Chromium ignores that switch, including on macOS,
+ * applyStealthPatches aligns Intl with the claimed locale using Emulation.setLocaleOverride.
  */
 const HOST_ARGS = ["--accept-lang=fr-FR,fr"] as const;
 const HOST_LANGUAGES = ["fr-FR", "fr"];
@@ -174,6 +177,8 @@ const NATIVE_SHAPE = {
 
 const fixture = browserFixture({
 	args: [...HOST_ARGS],
+	hostname: "localhost",
+	otherHtml: "<!doctype html><title>cross-site frame</title>",
 	route(request) {
 		const url = new URL(request.url);
 		switch (url.pathname) {
@@ -210,7 +215,6 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			headerLanguages: HOST_LANGUAGES,
 			worker: native.worker,
 		});
-		expect(native.intl.dateTimeLocale).toBe("en-US");
 		expect(native.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
 		expect(patched.header).toStartWith("fr-FR,fr");
 		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
@@ -246,6 +250,7 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 	it("is redundant under the launcher override, which keeps the header and navigator in step", async () => {
 		const browser = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
 		try {
+			expect((await browser.browser.pages()).map(page => page.url())).toEqual(["about:blank"]);
 			const state: StealthState = { browserSession: null, override: null };
 			const page = await browser.browser.newPage();
 			await applyStealthPatches(browser.browser, page, state);
@@ -254,9 +259,9 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			await page.reload();
 			const reloaded = (await page.evaluate(PROBE)) as LocaleReport;
 			const other = await browser.browser.newPage();
+			await applyStealthPatches(browser.browser, other, state);
 			await other.goto(fixture.url);
 			const secondTab = (await other.evaluate(PROBE)) as LocaleReport;
-			await other.close();
 
 			// `Network.setUserAgentOverride` already moved `navigator.language` before the selection
 			// probe ran, so modern Chromium never selects the locale patch for this browser.
@@ -270,30 +275,59 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 				expect(report.headerLanguages).toEqual(report.languages);
 				expect(report.intl.dateTimeLocale).toBe("en-US");
 			}
+			await other.emulateLocale("de-DE");
+			expect(await other.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale)).toBe("de-DE");
 		} finally {
 			await closeLaunchedBrowser(browser);
 		}
 	}, 60_000);
 
-	it("corrects a mismatched Intl locale across reload and lets the page emulate another locale", async () => {
-		const browser = await launchHeadlessBrowser({ headless: true, args: ["--lang=fr-FR"] });
+	it("corrects a mismatched Intl locale across reload, cross-site frames, and separate browser connections", async () => {
+		const browser = await launchHeadlessBrowser({ headless: true, args: ["--lang=fr-FR", "--site-per-process"] });
+		const secondBrowser = await connectPuppeteer(await loadPuppeteer(), { browserWSEndpoint: browser.wsEndpoint });
 		try {
 			const page = await browser.browser.newPage();
 			await page.goto(fixture.url);
-			const readLocale = () => page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale);
+			const readLocale = () => Intl.DateTimeFormat().resolvedOptions().locale;
 			// Chromium canonicalizes fr-FR to its packaged "fr" bundle on some platforms; fall back to
 			// emulateLocale only if a minimal build lacks the fr pack and starts in en-US.
-			if ((await readLocale()) === "en-US") await page.emulateLocale("fr-FR");
-			expect(await readLocale()).not.toBe("en-US");
+			if ((await page.evaluate(readLocale)) === "en-US") await page.emulateLocale("fr-FR");
+			expect(await page.evaluate(readLocale)).not.toBe("en-US");
 
 			await applyStealthPatches(browser.browser, page, { browserSession: null, override: null });
-			expect(await readLocale()).toBe("en-US");
+			expect(await page.evaluate(readLocale)).toBe("en-US");
 			await page.reload();
-			expect(await readLocale()).toBe("en-US");
+			expect(await page.evaluate(readLocale)).toBe("en-US");
+
+			const pendingFrame = page.waitForFrame(frame => frame.url() === fixture.otherUrl);
+			await page.evaluate(`(() => {
+				const iframe = document.createElement("iframe");
+				iframe.src = ${JSON.stringify(fixture.otherUrl)};
+				document.body.append(iframe);
+			})()`);
+			const frame = await pendingFrame;
+			expect(frame.client).not.toBe(page.mainFrame().client);
+			expect(await frame.evaluate(readLocale)).toBe("en-US");
+
+			// Mirror production multi-tab workers: a second Puppeteer connection shares Chromium
+			// and must own its own locale session so emulateLocale() does not hit a renderer lock.
+			const secondTab = await secondBrowser.newPage();
+			await secondTab.goto(fixture.url);
+			if ((await secondTab.evaluate(readLocale)) === "en-US") await secondTab.emulateLocale("fr-FR");
+			expect(await secondTab.evaluate(readLocale)).not.toBe("en-US");
+			await applyStealthPatches(secondBrowser, secondTab, { browserSession: null, override: null });
+			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
 
 			await page.emulateLocale("de-DE");
-			expect(await readLocale()).toBe("de-DE");
+			expect(await page.evaluate(readLocale)).toBe("de-DE");
+			await secondTab.emulateLocale("de-DE");
+			expect(await secondTab.evaluate(readLocale)).toBe("de-DE");
+			await secondTab.emulateLocale("en-US");
+			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
+			await page.close();
+			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
 		} finally {
+			await secondBrowser.disconnect();
 			await closeLaunchedBrowser(browser);
 		}
 	}, 60_000);
