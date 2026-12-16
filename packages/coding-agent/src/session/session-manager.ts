@@ -4307,10 +4307,10 @@ export class SessionManager {
 	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist || !this.#sessionFile) return undefined;
-
+		await this.#drainAndCloseWriter();
+		if (this.#unpublishedRefusedRewrite) this.#persistUnpublishedRefusedRewrite();
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
-		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// The source file holds every entry already: copy its lines rather than serialize the history.

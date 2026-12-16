@@ -2121,37 +2121,48 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
-	it("persists a refused rewrite before flush succeeds", async () => {
-		await using _daemon = await IsolatedDaemon.running();
-		using dir = TempDir.createSync("omp-flush-refused-");
-		const storage = new PeerGuardStorage();
-		const manager = SessionManager.create(dir.path(), dir.path(), storage);
-		try {
-			const { file, id, entryId } = await openJournal(manager);
-			const entry = manager.getEntry(entryId);
-			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
-			entry.message.content = "zzzzzz";
-			const original = await Bun.file(file).text();
-			const peerBody = original.replace("before", "befoxe");
-			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
-			storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
-			storage.peerId = id;
-			storage.peerBody = peerBody;
-			storage.readyPath = path.join(dir.path(), "peer-ready");
-			storage.armed = true;
+	it.each(["flush", "fork"])(
+		"persists a refused rewrite before %s succeeds",
+		async action => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-flush-refused-");
+			const storage = new PeerGuardStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, entryId } = await openJournal(manager);
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = "zzzzzz";
+				const original = await Bun.file(file).text();
+				const peerBody = original.replace("before", "befoxe");
+				if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+				storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
+				storage.peerId = id;
+				storage.peerBody = peerBody;
+				storage.readyPath = path.join(dir.path(), "peer-ready");
+				storage.armed = true;
 
-			await manager.rewriteEntries();
-			await manager.flush();
-			expect(await Bun.file(file).text()).toBe(peerBody);
-			const sibling = manager.getSessionFile();
-			expect(sibling).not.toBe(file);
-			if (!sibling) throw new Error("Expected a continuation journal");
-			expect(await Bun.file(sibling).text()).toContain("zzzzzz");
-		} finally {
-			storage.child?.kill();
-			await manager.close().catch(() => undefined);
-		}
-	}, 30_000);
+				await manager.rewriteEntries();
+				let sibling: string | undefined;
+				if (action === "fork") {
+					const fork = await manager.fork();
+					if (!fork) throw new Error("Missing fork");
+					sibling = fork.oldSessionFile;
+					expect(manager.getSessionFile()).toBe(fork.newSessionFile);
+					expect(journal(await Bun.file(fork.newSessionFile).text()).turns).toEqual(["zzzzzz"]);
+				} else {
+					await manager.flush();
+					sibling = manager.getSessionFile();
+				}
+				expect(await Bun.file(file).text()).toBe(peerBody);
+				if (!sibling) throw new Error("Expected a continuation journal");
+				expect(journal(await Bun.file(sibling).text())).toMatchObject({ continuationOf: id, turns: ["zzzzzz"] });
+			} finally {
+				await closePeerSession(storage.child, manager);
+			}
+		},
+		30_000,
+	);
 
 	it("carries a refused rewrite through a state snapshot into the restored close", async () => {
 		await using _daemon = await IsolatedDaemon.running();
