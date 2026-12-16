@@ -234,6 +234,14 @@ pub(super) fn is_chromium(pid: libc::pid_t) -> bool {
 			.is_some_and(|bundle| is_chromium_bundle(&bundle.to_string()))
 }
 
+/// The Dock (`com.apple.dock`), which also owns a transparent backdrop window
+/// spanning each display.
+pub(super) fn is_dock(pid: libc::pid_t) -> bool {
+	NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+		.and_then(|app| app.bundleIdentifier())
+		.is_some_and(|bundle| bundle.to_string() == "com.apple.dock")
+}
+
 fn is_chromium_bundle(bundle: &str) -> bool {
 	[
 		"com.google.Chrome",
