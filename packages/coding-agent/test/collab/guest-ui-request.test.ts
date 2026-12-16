@@ -644,4 +644,49 @@ describe("guest HTML form race", () => {
 		await answer(guest, "editor");
 		expect(await result).toBeUndefined();
 	});
+
+	it("mirrors the form's HTML source with each request a guest answers", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>Deployed and checked the staging box.</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+			<label>Workers <input type="number" name="workers" value="3"></label>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBe(form);
+		expect((await answer(guest, "editor", "3")).formHtml).toBe(form);
+		expect(await result).toEqual({ data: { db: "sqlite", workers: 3 } });
+	});
+
+	it("mirrors the form's HTML source with a deck card's request", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form><booldeck><card name="ship"><p>Ship the fix?</p><pre>+ fixed()</pre></card></booldeck></form>`;
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "Yes")).formHtml).toBe(form);
+		expect(await result).toEqual({ data: { ship: true } });
+	});
+
+	it("sends no formHtml for a plain ask dialog", async () => {
+		const { controller, guest } = await openAsk();
+		const result = controller.showAskDialog([{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }]);
+		expect(await answerSelect(guest, "Yes")).not.toHaveProperty("formHtml");
+		expect(await result).toMatchObject({ kind: "submit", results: [{ id: "q1", selectedOptions: ["Yes"] }] });
+	});
+
+	it("sends no formHtml once the form source is over 64 KiB", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"x".repeat(64 * 1024)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
 });

@@ -25,6 +25,53 @@ it("offers host choices and their descriptions to mobile guests", () => {
 		options: ["Yes", { label: "No", description: "Stop here" }],
 	});
 	for (const label of ["Continue?", "Yes", "Stop here"]) expect(html).toContain(label);
+	expect(html).not.toContain("sh-ask-context");
+});
+
+it("draws the ask form's context above the question when the host mirrors its HTML", () => {
+	const html = render({
+		reqId: 6,
+		kind: "select",
+		title: "Which database?",
+		options: ["SQLite", "Postgres"],
+		formHtml: `<form>
+			<p>Deployed and checked the <strong>staging</strong> box.</p>
+			<pre>SELECT 1</pre>
+			<table><tr><th>Plan</th><th>Cost</th></tr><tr><td>basic</td><td>1 day</td></tr></table>
+			<img src="https://example.com/shot.png" alt="Staging shot">
+			<img src="file:///etc/passwd" alt="Local secret">
+			<p>Which database?</p>
+			<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+			<label><input type="radio" name="db" value="postgres"> Postgres</label>
+		</form>`,
+	});
+	const contextAt = html.indexOf('class="sh-ask-context"');
+	const titleAt = html.indexOf('class="sh-ask-title"');
+	expect(contextAt).toBeGreaterThan(-1);
+	expect(contextAt).toBeLessThan(titleAt);
+	expect(html).toContain("Deployed and checked the <strong>staging</strong> box.");
+	expect(html).toContain('<pre class="sh-ask-context-pre"><code>SELECT 1</code></pre>');
+	expect(html).toContain("<th>Plan</th>");
+	expect(html).toContain("<td>1 day</td>");
+	expect(html).toContain('src="https://example.com/shot.png"');
+	expect(html).not.toContain("passwd");
+	expect(html.match(/>Which database\?</g) ?? []).toHaveLength(1);
+	expect(html).not.toContain("<input");
+});
+
+it("draws the ask form's context above an editor question too", () => {
+	const html = render({
+		reqId: 7,
+		kind: "editor",
+		title: "Workers",
+		prefill: "3",
+		formHtml: `<form>
+			<p>Each worker needs one core.</p>
+			<label>Workers <input type="number" name="workers" value="3"></label>
+		</form>`,
+	});
+	expect(html.indexOf("Each worker needs one core.")).toBeGreaterThan(-1);
+	expect(html.indexOf("Each worker needs one core.")).toBeLessThan(html.indexOf('class="sh-ask-title"'));
 });
 
 /** Each option row's marker, in order ("" for a row without one). */

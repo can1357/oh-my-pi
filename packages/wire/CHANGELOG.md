@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The `select` and `editor` forms of collab `ui-request` gain an optional `formHtml` ([#23174](https://github.com/can1357/oh-my-pi/pull/23174) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

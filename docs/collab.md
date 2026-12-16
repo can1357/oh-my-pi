@@ -198,7 +198,7 @@ Hub topology — the host is authoritative, guests never peer:
 4. `state` frames — debounced footer snapshots: streaming flag, the host's full model object and thinking level (applied to the guest's replica agent state, so model display and context-window math are native), host context numbers, and participants.
 5. `bus` frames — mirrored task-subagent lifecycle/progress EventBus traffic, republished on the guest's local bus so the subagent HUD and status-line count work natively.
 6. `agents` frames — agent-registry snapshots feeding a guest-local registry, so the Agent Hub table renders host subagents.
-7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`.
+7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`. A request that is one step of an `ask` form also carries `formHtml`, the whole form as the agent wrote it (up to 64 KiB, omitted above that), so a guest can show its prose, tables and code around the question.
 
 An open plan review is one such prompt. Writers see the plan text and the host's enabled choices, including Refine when there is feedback. Approving uses the tier selected on the host; edits in the review and tier changes replace the pending request. Save writes the plan under its default file name on the host and leaves the review open. The first decision from a writer, the terminal or an extension wins. View-only guests do not receive the prompt.
 

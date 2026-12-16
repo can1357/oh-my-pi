@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Web guests show the form's text, tables, code and safe pictures above an `ask` form question when the host sends `formHtml` ([#23174](https://github.com/can1357/oh-my-pi/pull/23174) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
