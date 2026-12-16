@@ -1,3 +1,4 @@
+mod pinned;
 pub(super) mod share;
 
 use std::{
@@ -46,13 +47,15 @@ struct ScreenCast {
 	fd:       OwnedFd,
 	position: Option<(i32, i32)>,
 	size:     Option<(i32, i32)>,
-	session:  Session<Screencast>,
+	session:  std::sync::Arc<Session<Screencast>>,
+	pin:      Option<pinned::Pin>,
 }
 
 struct CapturedFrame {
-	image:  Option<RgbaImage>,
-	width:  u32,
-	height: u32,
+	received: Option<Instant>,
+	image:    Option<RgbaImage>,
+	width:    u32,
+	height:   u32,
 }
 
 async fn portal_request<T>(request: impl Future<Output = Result<T, String>>) -> CoreResult<T> {
@@ -80,7 +83,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast() -> CoreResult<ScreenCast> {
+async fn open_screencast(retained: bool) -> CoreResult<ScreenCast> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -94,7 +97,11 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
 	.await?;
+	let session = std::sync::Arc::new(session);
 	let opened = async {
+		let mut pin = retained
+			.then(|| pinned::Pin::watch(std::sync::Arc::clone(&session)))
+			.flatten();
 		let restore_token = read_token(SCREENCAST_TOKEN);
 		picker_request(async {
 			portal
@@ -111,6 +118,12 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
 		})
 		.await?;
+		// Only a listener registered before Start can attest that this source
+		// was not revoked. Do not postpone the ordinary snapshot/picker to
+		// obtain optional strict continuity metadata.
+		if pin.as_ref().is_some_and(|p| p.generation().is_none()) {
+			pin = None;
+		}
 		let response = picker_request(async {
 			portal
 				.start(&session, None, StartCastOptions::default())
@@ -128,6 +141,15 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 		let node = stream.pipe_wire_node_id();
 		let position = stream.position();
 		let size = stream.size();
+		if !pinned::identified_monitor(
+			response.streams().len(),
+			stream.source_type(),
+			node,
+			position,
+			size,
+		) {
+			pin = None;
+		}
 		let fd = portal_request(async {
 			portal
 				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -135,11 +157,13 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
 		})
 		.await?;
-		Ok::<_, DesktopError>((node, fd, position, size))
+		Ok::<_, DesktopError>((node, fd, position, size, pin))
 	}
 	.await;
 	match opened {
-		Ok((node, fd, position, size)) => Ok(ScreenCast { node, fd, position, size, session }),
+		Ok((node, fd, position, size, pin)) => {
+			Ok(ScreenCast { node, fd, position, size, session, pin })
+		},
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -265,6 +289,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	if buffer.is_null() {
 		return;
 	}
+	let received = Instant::now();
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
 		let format = listener
@@ -279,15 +304,21 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
 				})
 				.map(|image| CapturedFrame {
-					image:  Some(image),
-					width:  format.width,
-					height: format.height,
+					received: Some(received),
+					image:    Some(image),
+					width:    format.width,
+					height:   format.height,
 				})
 				.map_err(DesktopError::capture_failed)
 		} else {
 			// Validation needs the negotiated pixel extent, not a copy or
 			// conversion of the compositor's image buffer.
-			Ok(CapturedFrame { image: None, width: format.width, height: format.height })
+			Ok(CapturedFrame {
+				received: None,
+				image:    None,
+				width:    format.width,
+				height:   format.height,
+			})
 		});
 	}
 	// SAFETY: `buffer` was dequeued from this stream and is no longer read.
@@ -485,7 +516,8 @@ fn capture_stream(
 	control::check()?;
 	let pw = loaded(pw)?;
 	let runtime = super::portal::portal_runtime()?;
-	let ScreenCast { node, fd, position, size, session } = runtime.block_on(open_screencast())?;
+	let ScreenCast { node, fd, position, size, session, .. } =
+		runtime.block_on(open_screencast(false))?;
 	let captured = grab_pipewire_frame(pw, node, fd, pixels);
 	let _ = runtime.block_on(async {
 		tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
@@ -496,12 +528,14 @@ fn capture_stream(
 	Ok((captured, geometry))
 }
 
-pub(super) fn capture(pw: pipewire::Loaded) -> CoreResult<(RgbaImage, super::PortalGeometry)> {
+pub(super) fn capture(
+	pw: pipewire::Loaded,
+) -> CoreResult<(RgbaImage, super::PortalGeometry, Option<Instant>)> {
 	let (frame, geometry) = capture_stream(pw, true)?;
 	let image = frame
 		.image
 		.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
-	Ok((image, geometry))
+	Ok((image, geometry, frame.received))
 }
 
 pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<super::PortalGeometry> {

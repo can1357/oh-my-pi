@@ -183,6 +183,7 @@ export async function compressFilesInPlace(
 	candidates: CompressCandidate[],
 	method: CompressMethod,
 	transcripts: ReadonlySet<string>,
+	profile?: string,
 ): Promise<CompressBatchResult> {
 	const result: CompressBatchResult = { compressed: 0, allocatedAfter: 0, errors: [] };
 	if (method === "ntfs") {
@@ -190,7 +191,7 @@ export async function compressFilesInPlace(
 		return result;
 	}
 	for (const [dir, group] of Map.groupBy(candidates, candidate => path.dirname(candidate.path))) {
-		for (const batch of chunks(group, DITTO_BATCH)) await compressBatch(dir, batch, transcripts, result);
+		for (const batch of chunks(group, DITTO_BATCH)) await compressBatch(dir, batch, transcripts, result, profile);
 	}
 	return result;
 }
@@ -260,6 +261,7 @@ async function compressBatch(
 	batch: CompressCandidate[],
 	transcripts: ReadonlySet<string>,
 	result: CompressBatchResult,
+	profile?: string,
 ): Promise<void> {
 	// Every candidate counts at its current allocation until its compressed copy replaces it.
 	for (const candidate of batch) result.allocatedAfter += candidate.allocated;
@@ -276,7 +278,7 @@ async function compressBatch(
 			result.errors.push(`${dir}: ditto exited ${copy.exitCode}: ${copy.stderr.toString().trim()}`);
 			return;
 		}
-		const storage = new FileSessionStorage();
+		const storage = new FileSessionStorage(profile);
 		for (const [index, candidate] of batch.entries()) {
 			const copyPath = path.join(scratch, path.basename(candidate.path));
 			try {

@@ -8,6 +8,8 @@ provider "cursor" {
 	}
 
 	thinking-mode "effort"
+	// The roster omits token rates; only reviewed rate cards below establish a price.
+	pricing-status "unknown"
 	// Cursor relays its upstream's image count (Claude 600, GPT 1,500) and took
 	// a 64 MB body; 60 images at the 500 KiB resize target stay near 31 MB.
 	image-count-budget 60

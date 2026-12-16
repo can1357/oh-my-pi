@@ -66,8 +66,10 @@ describe("terminal identity and capabilities", () => {
 describe("ordered terminal handoff", () => {
 	const ack = '\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":3}\x1b\\';
 	const da1 = "\x1b[?62c";
+	// A real Tern answers the hello ahead of the batch's DA1; without the reply the pane is an inherited TERM_PROGRAM.
+	const helloReply = '\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\';
 	const startTern = (clock: FakeClock) =>
-		startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock });
+		startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock }, helloReply);
 
 	it("consumes pending Tern acks in raw mode behind the last probe, without dispatching them", async () => {
 		const clock = new FakeClock();
