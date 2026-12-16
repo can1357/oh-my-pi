@@ -22,6 +22,7 @@
 - `commit.draft()` now selects files that `lsp.formatOnWrite` formatted when several `edit`/`write` calls in one message were batched, instead of holding them for review as rewritten by an unrecorded change ([#23250](https://github.com/can1357/oh-my-pi/issues/23250)).
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
+- Added `memories.stage1Input`: `dialogue` makes per-session extraction read only what the user and the assistant said (no tool calls, tool output, reasoning or system messages), so the conversation of a long session fits `memories.phase1InputTokenLimit` instead of its command output; `full`, the default, keeps the previous input ([#23162](https://github.com/can1357/oh-my-pi/pull/23162) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.0] - 2026-12-17
 

@@ -75,7 +75,7 @@ With the local backend active, `learn` saves explicit durable lessons to the pro
 
 Local summary memories are built by a background pipeline that runs at startup; `/memory enqueue` marks consolidation work that the next startup picks up. The pipeline is skipped for subagents and for sessions that are not persisted to a session file.
 
-**Phase 1 — per-session extraction:** For each past session that has changed since it was last processed, a model reads the session history and extracts durable signal: technical decisions, constraints, resolved failures, recurring workflows. Sessions that are too recent, too old, currently active, or beyond the configured scan/age limits are skipped. Each extraction produces a raw memory block and a short synopsis for that session.
+**Phase 1 — per-session extraction:** For each past session that has changed since it was last processed, a model reads the session history and extracts durable signal: technical decisions, constraints, resolved failures, recurring workflows. Sessions that are too recent, too old, currently active, or beyond the configured scan/age limits are skipped. Each extraction produces a raw memory block and a short synopsis for that session. With `memories.stage1Input: full` (the default) the model reads the messages together with short tool results; `dialogue` gives it only what the user and the assistant said, so the conversation of a long session fits the extraction budget instead of its command output.
 
 **Phase 2 — consolidation:** After extraction, a second model pass reads all per-session extractions and produces three generated outputs written to disk:
 
@@ -93,13 +93,13 @@ Consolidated output is redacted for common secret/token patterns before `MEMORY.
 
 Memory extraction and consolidation behavior is driven by static prompt files in `packages/coding-agent/src/prompts/memories/`.
 
-| File                      | Purpose                                          | Variables                                   |
-| ------------------------- | ------------------------------------------------ | ------------------------------------------- |
-| `stage_one_system.md`     | System prompt for per-session extraction         | —                                           |
-| `stage_one_input.md`      | User-turn template wrapping session content      | `{{thread_id}}`, `{{response_items_json}}`  |
-| `consolidation_system.md` | System prompt for cross-session consolidation    | —                                           |
-| `consolidation.md`        | User-turn prompt for cross-session consolidation | `{{raw_memories}}`, `{{rollout_summaries}}` |
-| `read-path.md`            | Memory guidance injected into live sessions      | `{{memory_summary}}`, `{{learned}}`         |
+| File                      | Purpose                                          | Variables                                                  |
+| ------------------------- | ------------------------------------------------ | ---------------------------------------------------------- |
+| `stage_one_system.md`     | System prompt for per-session extraction         | —                                                          |
+| `stage_one_input.md`      | User-turn template wrapping session content      | `{{thread_id}}`, `{{dialogue}}`, `{{response_items_json}}` |
+| `consolidation_system.md` | System prompt for cross-session consolidation    | —                                                          |
+| `consolidation.md`        | User-turn prompt for cross-session consolidation | `{{raw_memories}}`, `{{rollout_summaries}}`                |
+| `read-path.md`            | Memory guidance injected into live sessions      | `{{memory_summary}}`, `{{learned}}`                        |
 
 ### Model selection
 
@@ -130,6 +130,7 @@ If the requested memory role is not configured, memory model resolution falls ba
 | `memories.phase2HeartbeatSeconds`     | `30`    | Consolidation lease heartbeat interval                                                                                                   |
 | `memories.rolloutPayloadPercent`      | `0.7`   | Fraction of the selected model's context budget available to rollout payloads                                                            |
 | `memories.phase1InputTokenLimit`      | `4000`  | Per-session extraction input cap                                                                                                         |
+| `memories.stage1Input`                | `full`  | What per-session extraction reads: `full` (messages and short tool results) or `dialogue` (only the user and assistant text)             |
 | `memories.fallbackTokenLimit`         | `16000` | Model token budget used when the model has no finite declared context window                                                             |
 | `memories.summaryInjectionTokenLimit` | `5000`  | Shared approximate token cap for the summary and captured lessons injected into the system prompt                                        |
 
