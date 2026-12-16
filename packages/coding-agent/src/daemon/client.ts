@@ -58,11 +58,12 @@ import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from
 export { canonicalProjectDir };
 
 /**
- * Per-attempt dial timeout. A local dial completes at once or fails at once (ENOENT,
- * ECONNREFUSED). Only a starved host makes it wait. This budget covers every dial
- * the client makes on its own behalf, from a `probe`-mode connect and an `attach`
- * tunnel to the startup spawn loop and a handoff to a re-exec'ing successor.
- * Immediate connection errors are unaffected.
+ * Per-attempt dial timeout. A local dial normally completes at once or fails at once
+ * (ENOENT, ECONNREFUSED), so this budget matters only when a dial waits: on a starved
+ * host, on a busy Windows pipe, or over `OMP_DAEMON_TCP`. A `probe`-mode connect and an
+ * `attach` tunnel dial once, so a budget the wait can exceed reports a live daemon as
+ * lost. The startup spawn loop and a handoff to a re-exec'ing successor use the same
+ * budget for each of their retried dials. Immediate connection errors are unaffected.
  */
 const DIAL_TIMEOUT_MS = 2_000;
 /** How long a freshly spawned (or re-exec'ing, or exiting) daemon gets to start answering. */
