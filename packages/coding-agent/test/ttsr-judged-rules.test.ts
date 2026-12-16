@@ -163,4 +163,50 @@ describe("TTSR judged rules", () => {
 		expect(tokens).toBeGreaterThan(JUDGED_CONTENT_MAX_TOKENS - 50);
 		expect(sent[1]).toBe(english);
 	});
+
+	it("keeps a rule resumed mid-message out of that message's judged checks while earlier rules await", async () => {
+		const { judge, requests } = fakeJudge({ [PROMISES_TESTS]: 0.9, [HAS_TODO]: 0.9 });
+		const { coordinator, warnings } = setup(
+			[
+				judgedRule("honest-tests", { question: PROMISES_TESTS, scope: ["text"] }),
+				judgedRule("no-todo", { question: HAS_TODO, scope: ["text"] }),
+			],
+			judge,
+		);
+		coordinator.suspendSession(["no-todo"]);
+		coordinator.onAssistantMessageStart();
+		// Resumed while the reply streams: its text was written while the rule was suspended.
+		expect(coordinator.resumeRules()).toBe(true);
+		coordinator.onAssistantMessageEnd(assistant([{ type: "text", text: "All tests pass. TODO: docs" }]));
+		await coordinator.settleJudgments();
+
+		expect(requests.map(request => Object.values(request.questions).map(q => q.instructions))).toEqual([
+			[PROMISES_TESTS],
+		]);
+		expect(warnings.map(warning => warning.rules)).toEqual([["honest-tests"]]);
+	});
+
+	it("keeps a rule resumed mid-message out of its judged checks when its end settles after the next message started", async () => {
+		const { judge, requests } = fakeJudge({ [PROMISES_TESTS]: 0.9, [HAS_TODO]: 0.9 });
+		const { coordinator, warnings } = setup(
+			[
+				judgedRule("honest-tests", { question: PROMISES_TESTS, scope: ["text"] }),
+				judgedRule("no-todo", { question: HAS_TODO, scope: ["text"] }),
+			],
+			judge,
+		);
+		coordinator.suspendSession(["no-todo"]);
+		coordinator.onAssistantMessageStart();
+		const older = coordinator.streamGeneration;
+		expect(coordinator.resumeRules()).toBe(true);
+		// The older reply's message_end waits in a hook until the next reply starts.
+		coordinator.onAssistantMessageStart();
+		coordinator.onAssistantMessageEnd(assistant([{ type: "text", text: "All tests pass. TODO: docs" }]), older);
+		await coordinator.settleJudgments();
+
+		expect(requests.map(request => Object.values(request.questions).map(q => q.instructions))).toEqual([
+			[PROMISES_TESTS],
+		]);
+		expect(warnings.map(warning => warning.rules)).toEqual([["honest-tests"]]);
+	});
 });

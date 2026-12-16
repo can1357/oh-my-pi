@@ -22,6 +22,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added `/ttsr` to list stream rules (TTSR) and suspend them in a session: `once` for the reply to your next prompt, `suspend` for the rest of the session (every rule, or the named ones), `resume` to end it ([#21690](https://github.com/can1357/oh-my-pi/pull/21690) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

@@ -105,6 +105,20 @@ describe("substituteArgs", () => {
 // ============================================================================
 
 describe("parseCommandArgs", () => {
+	test("splits on extra separators and decodes JSON escapes when asked", () => {
+		const options = { strict: true, separators: ",", jsonEscapes: true } as const;
+		expect(parseCommandArgs('a,b "c, d" line\\nbreak bell\\u0007 back\\\\slash', options)).toEqual([
+			"a",
+			"b",
+			"c, d",
+			"line\nbreak",
+			"bell\u0007",
+			"back\\slash",
+		]);
+		expect(() => parseCommandArgs("bad\\u12", options)).toThrow();
+		expect(parseCommandArgs("a,b")).toEqual(["a,b"]);
+	});
+
 	test("should parse simple space-separated arguments", () => {
 		expect(parseCommandArgs("a b c")).toEqual(["a", "b", "c"]);
 	});
