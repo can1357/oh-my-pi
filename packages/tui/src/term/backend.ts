@@ -1132,7 +1132,15 @@ export class TermBackend {
 				});
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore = this.#options.images
-				? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
+				? maskOverlayImages(
+						rows,
+						top,
+						block.rows.length,
+						left,
+						overlayCols,
+						this.#options.images.rasterCell().w,
+						screen === "inline",
+					)
 				: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();

@@ -33,6 +33,17 @@ export function holdsImage(row: string): boolean {
 	return row.trim() === RESERVED_ROW || hasGraphics(row);
 }
 
+// A thumbnail saves the cursor just after its cells, rises to the first row, then moves left by its width.
+const THUMBNAIL_START = /\x1b7(?:\x1b\[(\d+)A)?\x1b\[(\d+)D/;
+
+/** Match the entire drawing, capturing an optional column restored by a previous overlay, rise and width. */
+export const THUMBNAIL = new RegExp(String.raw`(?:\x1b\[(\d+)G)?${THUMBNAIL_START.source}[\s\S]*?\x1b8`, "g");
+
+/** Detect a framed image without scanning its payload for the closing cursor restore. */
+export function hasThumbnail(row: string): boolean {
+	return row.includes("\x1b7\x1b[") && THUMBNAIL_START.test(row);
+}
+
 /** With `columns`, paint real cells before drawing back over them so adjacent text keeps its column. */
 export function anchoredRows(sequence: string, rows: number, columns = 0): string[] {
 	const height = Math.max(1, rows);

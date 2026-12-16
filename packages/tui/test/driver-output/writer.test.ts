@@ -91,6 +91,28 @@ describe("viewport", () => {
 });
 
 describe("images", () => {
+	it.each(["iterm", "sixel"] as const)("resends a %s thumbnail only when the editor scrolls it", protocol => {
+		const vt = new Vt({ columns: 16, rows: 6, shell: ["first", "second", "third", "fourth"] });
+		const data = protocol === "iterm" ? itermImage("AAAA", 4, 2) : '\x1bP9;1;0q"1;1;36;36#0~\x1b\\';
+		const card = anchoredRows(data, 2, 4);
+		const edit = (...lines: string[]) => {
+			const mark = vt.writes.length;
+			vt.present({ viewport: [...card, "caption", ...lines], cursor: null });
+			return vt.since(mark);
+		};
+		try {
+			expect(edit("edit")).toContain(data);
+			expect(edit("edits")).not.toContain(data);
+			const wrapped = edit("edits", "wrap");
+			expect(wrapped.indexOf("\n")).toBeGreaterThanOrEqual(0);
+			expect(wrapped.indexOf(data)).toBeGreaterThan(wrapped.lastIndexOf("\n"));
+			expect(edit("edits", "wrapped")).not.toContain(data);
+			expect(vt.screen().slice(-3)).toEqual(["caption", "edits", "wrapped"]);
+		} finally {
+			vt.term.dispose();
+		}
+	});
+
 	it("keeps each thumbnail at its own column through stacked sheets and removes both when clipped", () => {
 		const vt = new Vt({ columns: 10, rows: 4 });
 		const data = itermImage("AAAA", 3, 3);

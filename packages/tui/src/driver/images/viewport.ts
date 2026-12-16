@@ -4,7 +4,7 @@ import { stripEscapes } from "../../text/ansi";
 import { padTo, visibleWidth } from "../../text/width";
 import { wrapTmuxPassthrough } from "../mux/tmux";
 import { column } from "../output/ansi";
-import { anchoredRise } from "./anchor";
+import { anchoredRise, hasThumbnail, THUMBNAIL } from "./anchor";
 import { kittyDeletePlacement } from "./kitty";
 import { type SixelBands, sixelBands, sliceSixel } from "./sixel-window";
 
@@ -13,13 +13,6 @@ const TMUX = "\x1bPtmux;";
 const ST = "\x1b\\";
 const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/;
 const DRAW = /\x1b(?:_Ga=[pT],|\]1337;File=|P(?:[\d;]*q|tmux;|\x1b(?:_G|\]1337;)))/;
-// A thumbnail saves the cursor just past its blank cells, then steps back over them to draw.
-const THUMBNAIL = /(?:\x1b\[(\d+)G)?\x1b7(?:\x1b\[(\d+)A)?\x1b\[(\d+)D[\s\S]*?\x1b8/g;
-const THUMBNAIL_START = /\x1b7(?:\x1b\[\d+A)?\x1b\[\d+D/;
-
-export function hasThumbnail(row: string): boolean {
-	return row.includes("\x1b7\x1b[") && THUMBNAIL_START.test(row);
-}
 
 interface Anchored {
 	readonly row: number;
@@ -102,6 +95,10 @@ export function clipViewportImages(
 	}
 }
 
+function imageMultiplexer(row: string) {
+	return row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+}
+
 /** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
 export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
 	if (!row.includes("\x1b_Ga=p,")) return undefined;
@@ -113,7 +110,7 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 	const id = Number(match[1]);
 	const placement = 0x100_0000 + y;
 	const at = match.index + match[0].length - match[2]!.length - 1;
-	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+	const multiplexer = imageMultiplexer(row);
 	return {
 		row: row.slice(0, at) + placement + row.slice(at + match[2]!.length),
 		deletion: kittyDeletePlacement(id, placement, multiplexer),
@@ -188,6 +185,7 @@ export function maskOverlayImages(
 	left: number,
 	width: number,
 	cellWidth: number,
+	inline = false,
 ): (() => void) | undefined {
 	let kept: { row: number; bytes: string }[] | undefined;
 	for (let y = top; y < rows.length; ++y) {
@@ -214,7 +212,17 @@ export function maskOverlayImages(
 		const covered = left < image.x + w && image.x < left + width;
 		if (!covered && y >= top + height) continue;
 		rows[y] = image.without;
-		if (!covered) (kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
+		if (!covered) {
+			(kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
+		} else if (inline) {
+			// The alternate screen retires placements in the writer. On the main screen,
+			// overwriting text leaves direct Kitty bands visible until explicitly removed.
+			const band = DIRECT_KITTY.exec(image.bytes);
+			if (band) {
+				const bytes = kittyDeletePlacement(Number(band[1]), Number(band[2]), imageMultiplexer(image.bytes));
+				(kept ??= []).push({ row: y, bytes });
+			}
+		}
 	}
 	if (!kept) return undefined;
 	const drawings = kept;

@@ -6,6 +6,10 @@
 
 - Bordered image thumbnails can now share rows with text on iTerm2 and SIXEL terminals, including under overlays ([#23167](https://github.com/can1357/oh-my-pi/pull/23167) by [@moonrailgun](https://github.com/moonrailgun))
 
+### Fixed
+
+- Overlays now hide and restore transcript images in inline mode ([#23167](https://github.com/can1357/oh-my-pi/pull/23167) by [@moonrailgun](https://github.com/moonrailgun))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
