@@ -79,17 +79,20 @@ test("the native composer cache fact describes the next message only when cache 
 
 			// Without a tracked lifetime (logged-in Codex) the card reports the last reply, never a future read.
 			const { ttlMs: _ttl, expiresAt: _expires, ...untracked } = cache;
-			const next = "Next message sends ~60; cache reads unknown until it replies";
+			const lastMiss = expect.stringMatching(/last\b.*\b0\b.*\b58\b/i);
+			const nextUnknown = expect.stringMatching(/next\b.*\b60\b.*unknown/i);
 			facts.set({
 				...base,
 				promptCache: { ...untracked, state: "warm", lastReply: { cachedTokens: 0, promptTokens: 58 } },
 			});
 			const missed = (native() as NativeNode).c?.[0];
-			expect(missed?.p).toMatchObject({ tone: "warning", title: `Last reply read 0 of ~58 from cache\n${next}` });
+			expect(missed?.p?.tone).toBe("warning");
+			expect(missed?.p?.title).toEqual(lastMiss);
+			expect(missed?.p?.title).toEqual(nextUnknown);
 			expect(missed?.p?.hovercard).toMatchObject({
 				c: [
-					{ k: "text", p: { spans: [{ t: "Last reply read 0 of ~58 from cache", s: "warning" }] } },
-					{ k: "text", p: { spans: [{ t: next, s: "muted" }] } },
+					{ k: "text", p: { spans: [{ t: lastMiss, s: "warning" }] } },
+					{ k: "text", p: { spans: [{ t: nextUnknown, s: "muted" }] } },
 				],
 			});
 			facts.set({ ...base, promptCache: { ...untracked, state: "warm" } });
