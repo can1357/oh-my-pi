@@ -53,6 +53,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 		expect(state.fastModeEnabled).toBe(false);
 		expect(state.fastModeActive).toBe(false);
 		expect(state.tokensPerSecond).toBeNull();
+		expect(state.modelPresets).toEqual({ names: [], active: null });
 	}, 20_000);
 
 	test("preserves getMessages snapshot behavior while a v2 page walk is unavailable", async () => {
