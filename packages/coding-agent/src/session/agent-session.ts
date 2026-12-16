@@ -1528,8 +1528,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
-	/** Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. */
-	readonly #waveClaims = new Map<string, Promise<void>>();
+	/**
+	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
+	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
+	 */
+	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
 	/** Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again. */
 	readonly #waveQueued = new Set<string>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
@@ -4881,7 +4884,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const claimed = this.#waveClaims.get(job.id);
 		if (claimed) {
 			this.#waveClaims.delete(job.id);
-			return claimed;
+			if (claimed.generation === job.generation) return claimed.receipt;
 		}
 		if (this.#isDisposed || manager.isDeliverySuppressed(job.id)) return;
 		// Job rows list in registration order; this member reads as the row its delivery carries.
@@ -4902,7 +4905,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const receipt = Promise.withResolvers<void>();
 			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
 			receipt.promise.catch(() => {});
-			if (member !== job) this.#waveClaims.set(member.id, receipt.promise);
+			if (member !== job)
+				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
 			return receipt;
 		});
 		const entries = await Promise.allSettled(
@@ -4927,6 +4931,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
 				.finally(() => this.#waveQueued.delete(entry.jobId))
 				.then(resolve, reject);
+		}
+		// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
+		for (const member of members) {
+			const claim = this.#waveClaims.get(member.id);
+			if (claim?.generation !== member.generation) continue;
+			if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+				this.#waveClaims.delete(member.id);
 		}
 		return receipts[members.indexOf(job)]!.promise;
 	}

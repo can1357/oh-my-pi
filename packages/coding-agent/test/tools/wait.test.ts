@@ -803,7 +803,7 @@ describe("wait", () => {
 	});
 
 	test("a job that settles while the daemon is still being reached ends the wait", async () => {
-		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
 		const manager = quietManager();
 		const job = runningJob(manager);
 		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-during-discovery", {});
@@ -813,7 +813,7 @@ describe("wait", () => {
 	});
 
 	test("a wave settling while the daemon is still being reached ends the wait once its last job settles", async () => {
-		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
 		const manager = quietManager();
 		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
 		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-wave-discovery", {});
@@ -825,7 +825,7 @@ describe("wait", () => {
 	});
 
 	test("an abort during the first daemon connect ends the wait at once", async () => {
-		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
 		const manager = quietManager();
 		runningJob(manager);
 		const abort = new AbortController();

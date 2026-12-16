@@ -2057,10 +2057,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		);
 	}
 
-	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. */
+	/**
+	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. A row whose run has
+	 * not settled (a cancelled job still unwinding) is skipped: its settle path arms its own eviction.
+	 */
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
-		if (row?.deliveryGroup === undefined || this.#evictionTimers.has(jobId)) return;
+		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
 		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 
