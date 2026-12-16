@@ -121,7 +121,16 @@ Choose **Plan** from the mode control to start in plan mode. omp shows you the f
 
 ### Use slash commands
 
-The editor's command menu lists the omp slash commands that work without the terminal UI, such as `/compact` and `/mcp`, along with your skills and custom commands. Commands that open a terminal screen, such as `/login` and `/quit`, are not listed. Sign in from a terminal instead.
+The editor's command menu lists the omp slash commands that work without the terminal UI, such as `/compact`, `/goal`, and `/mcp`, along with your skills and custom commands. Commands that open a terminal screen, such as `/login` and `/quit`, are not listed. Sign in from a terminal instead.
+
+`/goal` manages a durable objective for the thread with the same subcommands as the terminal: `/goal <objective>`, `/goal set <objective>`, `/goal show`, `/goal pause`, `/goal resume`, `/goal budget <N|off>`, and `/goal drop` (or `/goal clear`). By default a goal records state but does not continue on its own in ACP. To let an active goal run continuation turns inside the editor's prompt request, opt in with [settings](/docs/settings):
+
+```yaml
+goal:
+  continuationModes: [interactive, acp]
+```
+
+See [Goals & loops](/docs/goal).
 
 ## Approve what omp does
 
@@ -179,6 +188,8 @@ MCP servers are the exception. In an ACP thread the editor decides which MCP ser
 `omp acp` speaks ACP over stdio: JSON-RPC, one message per line. Keep stdout for the protocol and read diagnostics from stderr. `omp --mode acp` is the same thing.
 
 omp supports creating, listing, loading, resuming, forking, and closing sessions. It accepts images and embedded context in prompts, and MCP servers over stdio, HTTP, and SSE. It uses the client's file system and terminal capabilities when the client advertises them, and it requests permission through the standard permission request. Message schemas are in the [ACP specification](https://agentclientprotocol.com).
+
+Goal changes are also pushed in `session_info_update._meta["omp/goal"]`: a snapshot with `id`, `objective`, `status`, `tokenBudget` (`null` when unlimited), `tokensUsed`, and `timeUsedSeconds`, or `null` when no goal is set (never started, dropped, completed, or cleared by a session change).
 
 ## Related
 

@@ -31,6 +31,7 @@ import {
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { cfgGoalContinuationModes } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
@@ -398,6 +399,14 @@ class FakeAgentSession {
 	registerSessionChangeCallback(callback: () => void): () => void {
 		this.#sessionChangeCallbacks.add(callback);
 		return () => this.#sessionChangeCallbacks.delete(callback);
+	}
+
+	get sessionFile(): string | undefined {
+		return this.sessionManager.getSessionFile();
+	}
+
+	subscribeRunState(_listener: (state: "running" | "idle") => void): () => void {
+		return () => {};
 	}
 
 	#adoptDurableSession(): void {
@@ -2275,6 +2284,54 @@ describe("ACP agent", () => {
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
 		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+	});
+
+	it("settles skill command turns under host-driven goal continuation", async () => {
+		const { harness, sessionId, session } = await openSession();
+		cfgGoalContinuationModes.set(Settings.instance, ["interactive", "acp"]);
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		session.goalModeState = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "g1",
+				objective: "Ship the release",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		};
+		const result = await promptText(harness, sessionId, "/skill:sample");
+		expect(result.stopReason).toBe("end_turn");
+		expect(session.customMessages.map(message => message.customType)).toEqual(["skill-prompt", "goal-continuation"]);
+	});
+
+	it("reconciles goal state and clears omp/goal when an extension changes the session", async () => {
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
+		await promptText(harness, sessionId, "ping");
+		session.goalModeState = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "g1",
+				objective: "Ship the release",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		};
+		const before = harness.updates.length;
+		const result = await session.extensionRunner?.createCommandContext().newSession();
+		expect(result).toEqual({ cancelled: false });
+		expect(session.goalModeState).toBeUndefined();
+		expect(updatesOf(harness, "session_info_update", sessionId, before)).toContainEqual({
+			sessionUpdate: "session_info_update",
+			_meta: { "omp/goal": null },
+		});
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {

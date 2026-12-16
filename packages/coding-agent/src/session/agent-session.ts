@@ -4791,6 +4791,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Hold the client-ownership reservation across `work`: claimed synchronously
+	 * before the first await so a steer landing anywhere in dispatch preprocessing
+	 * parks instead of being declined, and released when the dispatched turn settles
+	 * (or on every path that never starts a turn). The epoch guard keeps an aborted
+	 * prompt's release from eating a later prompt's claim after #resetInFlight zeroed
+	 * the count.
+	 */
+	async #withClientClaim<T>(work: () => Promise<T>): Promise<T> {
+		const claimEpoch = this.#inFlightEpoch;
+		this.#clientPromptInFlightCount++;
+		try {
+			return await work();
+		} finally {
+			if (claimEpoch === this.#inFlightEpoch) {
+				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+				// Dropped after the settle wake inside #endInFlight (this frame settles
+				// after #promptWithMessage returns): wake the parked steers again so they
+				// re-check against zero and refuse (keeping their content) instead of
+				// admitting after settle, mirroring #resetInFlight's wake.
+				if (this.#clientPromptInFlightCount === 0) {
+					this.#wakeDispatchLiveWaiters();
+				}
+			}
+		}
+	}
+
+	/**
 	 * Delivery sink for async jobs owned by this agent: format the result
 	 * (spilling oversized output to an artifact), enqueue it as an async-result
 	 * follow-up, and settle only after the yield queue injects or discards it.
@@ -10936,51 +10963,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
 		const submittedAt = options?.submittedAt ?? Date.now();
-		// Client-ownership reservation: claimed before the first await so a
-		// steer landing anywhere in dispatch preprocessing (maintenance wait,
-		// command expansion, image normalization) parks instead of being
-		// declined — before this, the claim first appeared in
-		// #promptWithMessage, past those awaits. Released when the dispatched
-		// turn settles (this bracket spans dispatch + run, matching
-		// #promptWithMessage's awaited lifetime) or on every path that never
-		// starts a turn. The epoch guard keeps an aborted prompt's finally
-		// from eating a later prompt's claim after #resetInFlight zeroed the
-		// count.
-		const claimEpoch = this.#inFlightEpoch;
-		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
-		try {
-			this.#rejectQueuedExtensionCommands(options?.followUps);
-			if (followUps) await this.#preparePromptFollowUps(followUps);
-			// Blocking compaction rewrites history before the next prompt. A prompt
-			// parked by a manual pass supersedes its interrupted-turn resume only if
-			// it claims the session.
-			// Locally handled commands and failed dispatches release that claim.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+		// Claim before the first await so a steer landing anywhere in dispatch
+		// preprocessing (maintenance wait, command expansion, image normalization)
+		// parks instead of being declined. The bracket spans dispatch + run, matching
+		// #promptWithMessage's awaited lifetime.
+		return await this.#withClientClaim(async () => {
+			const followUps = this.#createPromptFollowUps(options?.followUps);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
-			} finally {
-				release(outcome.sessionClaimed);
-			}
-		} catch (error) {
-			// Setup threw before the prompt went live: its follow-ups go back with it.
-			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
-			throw error;
-		} finally {
-			if (claimEpoch === this.#inFlightEpoch) {
-				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
-				// Dropped after the settle wake inside #endInFlight (this
-				// frame settles after #promptWithMessage returns): wake the
-				// parked steers again so they re-check against zero and
-				// refuse (keeping their content) instead of admitting after
-				// settle, mirroring #resetInFlight's wake.
-				if (this.#clientPromptInFlightCount === 0) {
-					this.#wakeDispatchLiveWaiters();
+				this.#rejectQueuedExtensionCommands(options?.followUps);
+				if (followUps) await this.#preparePromptFollowUps(followUps);
+				// Blocking compaction rewrites history before the next prompt. A prompt
+				// parked by a manual pass supersedes its interrupted-turn resume only if
+				// it claims the session.
+				// Locally handled commands and failed dispatches release that claim.
+				const release = await this.#maintenance.waitForMaintenanceCleanup();
+				const outcome: PromptDispatchOutcome = { sessionClaimed: false };
+				if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				try {
+					return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				} finally {
+					release(outcome.sessionClaimed);
 				}
+			} catch (error) {
+				// Setup threw before the prompt went live: its follow-ups go back with it.
+				if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
+				throw error;
 			}
-		}
+		});
 	}
 
 	/** Recognize explicit user shortcuts without granting permissions to strings inside a collapsed paste. */
@@ -11418,18 +11427,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!options?.clientOwned) {
 			return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 		}
-		const claimEpoch = this.#inFlightEpoch;
-		this.#clientPromptInFlightCount++;
-		try {
-			return await this.#admitSubmission(() => this.#promptCustomMessage(message, options));
-		} finally {
-			if (claimEpoch === this.#inFlightEpoch) {
-				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
-				if (this.#clientPromptInFlightCount === 0) {
-					this.#wakeDispatchLiveWaiters();
-				}
-			}
-		}
+		return await this.#withClientClaim(() =>
+			this.#admitSubmission(() => this.#promptCustomMessage(message, options)),
+		);
 	}
 
 	async #promptCustomMessage<T = unknown>(

@@ -12,7 +12,7 @@
 
 ### Added
 
-- ACP sessions support `/goal` to set, pause, resume, and clear an objective, report goal state through `session_info_update` metadata, and run continuation turns within the open prompt turn ([#23114](https://github.com/can1357/oh-my-pi/pull/23114) by [@liquanfeng](https://github.com/liquanfeng)).
+- ACP sessions support `/goal` to set, replace, pause, resume, budget, and clear an objective, report goal state through `session_info_update` metadata, and (when `goal.continuationModes` opts in to `"acp"`) run continuation turns within the open prompt turn ([#23114](https://github.com/can1357/oh-my-pi/pull/23114) by [@liquanfeng](https://github.com/liquanfeng)).
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 

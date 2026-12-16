@@ -397,6 +397,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			pause: "Pause the current goal",
 			resume: "Resume a paused goal",
 			drop: "Drop the current goal",
+			clear: "Clear the current goal (alias for drop)",
 			budget: ["Adjust the token budget", "<N|off>"],
 		}),
 		inlineHint: "[objective]",

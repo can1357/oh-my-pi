@@ -684,6 +684,45 @@ describe("GoalController continuation gate", () => {
 		};
 	}
 
+	test("host-driven continuation propagates dispatch failure", async () => {
+		const state = goalState("o");
+		const session = {
+			settings: Settings.isolated({ "goal.continuationModes": ["acp"] }),
+			sessionManager: {
+				getSessionId: () => "t1",
+				buildSessionContext: () => ({ mode: "goal", modeData: { goal: state.goal } }),
+				appendModeChange: () => {},
+				appendCustomEntry: () => {},
+			},
+			isDisposed: false,
+			isSessionTransitioning: false,
+			isStreaming: false,
+			isRunActive: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			getPlanModeState: () => undefined,
+			getGoalModeState: () => state,
+			setGoalModeState: () => {},
+			getEnabledToolNames: () => ["goal"],
+			setActiveToolsByName: async () => {},
+			getTodoPhases: () => [],
+			goalRuntime: {
+				buildContinuationPrompt: () => "continue",
+				clearAccounting: () => {},
+				onThreadResumed: async () => state,
+			},
+			promptCustomMessage: async () => {
+				throw new Error("No API key found for anthropic.");
+			},
+			waitForIdle: async () => {},
+		};
+		const controller = new GoalController(session as unknown as GoalSession, undefined, "acp", {
+			hostDrivenContinuation: true,
+		});
+		await expect(controller.runHostContinuation()).rejects.toThrow("No API key found for anthropic.");
+		expect(await controller.waitForContinuationTurn()).toBe(false);
+	});
+
 	test("waitForContinuationTurn waits for the scheduled continuation to run and end", async () => {
 		const { controller, admitted, yields } = fakeSession();
 		await controller.handle({ op: "pause" });

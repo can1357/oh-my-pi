@@ -207,6 +207,11 @@ export class GoalController {
 		}
 	}
 
+	/** Whether a queued or running reconcile still has to settle. */
+	get reconciling(): boolean {
+		return this.#reconcilesPending > 0;
+	}
+
 	/**
 	 * Call before any session change or tree navigation (RPC command or extension
 	 * action). Waits for a pending goal exit so it cannot land in the next session,
@@ -309,6 +314,66 @@ export class GoalController {
 		}
 	}
 
+	/**
+	 * `/goal budget` for headless hosts, with the same guards as the TUI: only an
+	 * active, non-complete, non-paused goal can change its budget, and `undefined`
+	 * removes the cap. Waits for queued exits/reconciles first, as {@link handle} does.
+	 */
+	async setBudget(tokenBudget: number | undefined): Promise<GoalResult> {
+		await this.settled();
+		const current = this.#session.getGoalModeState();
+		if (current?.goal.status === "paused") {
+			throw new Error("Resume the goal before adjusting the budget.");
+		}
+		if (!current?.enabled) throw new Error("No active goal.");
+		if (current.goal.status === "complete") throw new Error("Goal is already complete.");
+		if (tokenBudget !== undefined && (!Number.isInteger(tokenBudget) || tokenBudget <= 0)) {
+			throw new Error("Goal budget must be a positive integer or `off`.");
+		}
+		const state = await this.#session.goalRuntime.onBudgetMutated(tokenBudget);
+		if (!state?.goal) throw new Error("No goal set.");
+		this.#session.setGoalModeState(state);
+		this.continueIfActive();
+		return this.#state;
+	}
+
+	/**
+	 * `/goal set <objective>` for headless hosts: creates a goal when none is active,
+	 * replaces an active goal in place with fresh counters and no budget (as the TUI
+	 * does), and refuses while a goal is paused.
+	 */
+	async setObjective(objective: string, options?: { scheduleContinuation?: boolean }): Promise<GoalResult> {
+		await this.settled();
+		this.#assertCanEnter();
+		const trimmed = objective.trim();
+		if (!trimmed) throw new Error("objective is required");
+		const current = this.#session.getGoalModeState();
+		if (current?.goal.status === "paused") {
+			throw new Error("Resume the current goal first, or drop it before setting a new objective.");
+		}
+		if (!current?.enabled) {
+			return await this.#create({ op: "create", objective: trimmed }, options?.scheduleContinuation !== false);
+		}
+		await this.#replaceObjective(trimmed, options?.scheduleContinuation !== false);
+		return this.#state;
+	}
+
+	async #replaceObjective(objective: string, scheduleContinuation: boolean): Promise<void> {
+		const enabledTools = this.#session.getEnabledToolNames();
+		const state = await this.#session.goalRuntime.replaceGoal({ objective });
+		this.#session.setGoalModeState(state);
+		if (!enabledTools.includes("goal")) {
+			this.#goalToolAddedByMode = true;
+			await this.#session.setActiveToolsByName([...enabledTools, "goal"]);
+		}
+		this.#resetContinuation();
+		if (this.#session.isStreaming) {
+			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+			return;
+		}
+		if (scheduleContinuation) this.#scheduleContinuation();
+	}
+
 	async #create(command: GoalCommand, scheduleContinuation: boolean): Promise<GoalResult> {
 		this.#assertCanEnter();
 		const objective = command.objective?.trim();
@@ -387,7 +452,15 @@ export class GoalController {
 				{ clientOwned: true },
 			);
 		} catch (error) {
+			// This turn runs under an open client request: surface dispatch failures
+			// (for example a preflight failure before any agent_end) to that caller
+			// instead of reporting a successful end_turn with no explanation.
+			if (!dispatched) {
+				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
+				if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
+			}
 			reportControllerError(error);
+			throw error;
 		}
 		if (!dispatched) {
 			this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);

@@ -88,6 +88,15 @@ export interface SlashCommandRuntime {
 	/** Start a command operation without holding the host's prompt response (RPC: its prompt API returns immediately). */
 	runCommandInBackground?: (task: () => Promise<void>) => void;
 	/**
+	 * Host wrapper around a builtin command that replaces the session (`/session delete`),
+	 * matching the extension session-change wrapper: quiesce per-session host state, run
+	 * `change`, then reconcile it against the transcript now open.
+	 */
+	wrapSessionChange?: <T extends { cancelled: boolean }>(
+		change: () => Promise<T>,
+		options: { detachesRun: boolean },
+	) => Promise<T>;
+	/**
 	 * Reconnect one live-manager MCP server after its credentials changed (`/mcp reauth`) and report
 	 * its state; `undefined` when the host keeps no live manager for it. `selected` is the refreshed
 	 * definition, matched against the manager entry so a name collision never reconnects another server.

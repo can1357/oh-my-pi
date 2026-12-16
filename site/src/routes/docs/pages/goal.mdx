@@ -68,9 +68,11 @@ When omp verifies every deliverable and finishes, you see **Goal mode completed*
 | --- | --- | --- |
 | `goal.enabled` | `true` | Allows `/goal` and `/guided-goal`. |
 | `goal.statusInFooter` | `true` | Displays goal token usage next to the goal indicator in the status line. |
-| `goal.continuationModes` | `["interactive"]` | Run modes allowed to auto-continue between turns (`interactive`, `rpc`). |
+| `goal.continuationModes` | `["interactive"]` | Run modes allowed to auto-continue between turns (`interactive`, `rpc`, `acp`). `rpc` and `acp` are opt-in. |
 
 Goal mode cannot run at the same time as [Plan mode](/docs/plan) or [Vibe mode](/docs/vibe).
+
+Headless hosts never continue a goal automatically unless you opt them in. Add `rpc` to let [RPC](/docs/rpc) masters continue active goals, or `acp` to let [ACP](/docs/acp) sessions run continuation turns inside the open editor prompt.
 
 ## Repeat prompts with `/loop`
 

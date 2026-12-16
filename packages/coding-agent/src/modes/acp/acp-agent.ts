@@ -129,7 +129,7 @@ import {
 	cfgMcpStartupTimeoutMs,
 } from "../../mcp/settings";
 import { ACP_GOAL_CONTINUATION_MODE, GoalController } from "../../goals/controller";
-import type { Goal } from "../../tools/details/goal";
+import type { Goal, GoalStatus } from "../../tools/details/goal";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -222,6 +222,12 @@ type PromptTurnState = {
 	settlementHandler: Promise<void> | undefined;
 	/** The host-driven goal continuation loop owns settlement until it exits. */
 	goalContinuationDriving: boolean;
+	/** `agent_end` has reached this prompt turn at least once. */
+	agentEndSeen: boolean;
+	/** Latched at the first `agent_end`: the goal driver owns settlement instead of the handler. */
+	goalDriverSettles: boolean;
+	/** Resolvers to wake when `agent_end` arrives or the prompt settles. */
+	agentEndWaiters: Set<() => void>;
 	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	/**
@@ -383,8 +389,26 @@ const STEERING_BLOCK_STRING_FIELDS: Record<string, string[]> = {
 	resource: [],
 };
 
-/** Goal snapshot sent to ACP clients under `session_info_update._meta["omp/goal"]`. */
-function goalSnapshot(goal: Goal | null) {
+/**
+ * Goal snapshot sent to ACP clients under `session_info_update._meta["omp/goal"]`.
+ * A wire value of `null` means no goal is set: never started, dropped or completed,
+ * or cleared because the session changed to one without a goal.
+ */
+export interface AcpGoalSnapshot {
+	id: string;
+	objective: string;
+	/** Lifecycle status; a dropped goal is reported as `null`, never as a snapshot. */
+	status: Exclude<GoalStatus, "dropped">;
+	/** Total token cap, or `null` when the goal has no budget. */
+	tokenBudget: number | null;
+	tokensUsed: number;
+	timeUsedSeconds: number;
+}
+
+/** Wire value of `session_info_update._meta["omp/goal"]`; `null` means no goal is set. */
+export type AcpGoalUpdate = AcpGoalSnapshot | null;
+
+function goalSnapshot(goal: Goal | null): AcpGoalUpdate {
 	if (!goal || goal.status === "dropped") return null;
 	return {
 		id: goal.id,
@@ -393,6 +417,23 @@ function goalSnapshot(goal: Goal | null) {
 		tokenBudget: goal.tokenBudget ?? null,
 		tokensUsed: goal.tokensUsed,
 		timeUsedSeconds: goal.timeUsedSeconds,
+	};
+}
+
+/** Tracks whether a live run reaches idle during a session change (for detached-run detection). */
+function watchRunEnd(session: { subscribeRunState?: AgentSession["subscribeRunState"] }): {
+	readonly ended: boolean;
+} & Disposable {
+	let ended = false;
+	const unsubscribe =
+		session.subscribeRunState?.(state => {
+			if (state === "idle") ended = true;
+		}) ?? (() => {});
+	return {
+		get ended() {
+			return ended;
+		},
+		[Symbol.dispose]: unsubscribe,
 	};
 }
 
@@ -1354,6 +1395,9 @@ export class AcpAgent implements Agent {
 					settled: false,
 					settlementHandler: undefined,
 					goalContinuationDriving: false,
+					agentEndSeen: false,
+					goalDriverSettles: false,
+					agentEndWaiters: new Set(),
 					latestTerminalOutcome: undefined,
 					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
@@ -1451,8 +1495,19 @@ export class AcpAgent implements Agent {
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const turn = record.promptTurn;
 		if (!turn) return;
-		if (event.type === "agent_end")
+		if (event.type === "agent_end") {
 			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
+			turn.agentEndSeen = true;
+			// Latch settlement ownership synchronously, before the async handler or the
+			// dispatch path can observe a changed continuation predicate.
+			if (turn.settlementHandler === undefined) {
+				turn.goalDriverSettles =
+					record.goalController.hostDrivenContinuation &&
+					(turn.goalContinuationDriving || record.goalController.continuationWanted);
+			}
+			for (const resolve of turn.agentEndWaiters) resolve();
+			turn.agentEndWaiters.clear();
+		}
 		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
 		const owner = event.type === "agent_end" && turn.settlementHandler === undefined;
 		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
@@ -1508,7 +1563,11 @@ export class AcpAgent implements Agent {
 	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
 		const promptTurn = record.promptTurn;
 		const skillResult = await this.#tryRunSkillCommand(record, text, images);
-		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
+		if (!this.#ownsSettlement(record, promptTurn)) return;
+		if (skillResult) {
+			if (record.goalController.hostDrivenContinuation) {
+				await this.#settleHostDrivenTurn(record, promptTurn);
+			}
 			return;
 		}
 
@@ -1522,6 +1581,8 @@ export class AcpAgent implements Agent {
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
 			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			// `/session delete` replaces the session; keep goal state in sync with the transcript now open.
+			wrapSessionChange: (change, options) => this.#withGoalSessionChange(record, change, options),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -1588,16 +1649,12 @@ export class AcpAgent implements Agent {
 					await this.#waitForPromptEventHandlers(promptTurn);
 					if (!this.#ownsSettlement(record, promptTurn)) return;
 					this.#finishPrompt(record, { stopReason: "end_turn" });
-				} else if (record.goalController.hostDrivenContinuation && record.goalController.continuationWanted) {
-					await this.#driveGoalContinuations(record, promptTurn);
+				} else if (record.goalController.hostDrivenContinuation) {
+					await this.#settleHostDrivenTurn(record, promptTurn);
 				}
 				return;
 			}
-			if (
-				builtinResult.agentInvoked === true &&
-				record.goalController.hostDrivenContinuation &&
-				record.goalController.continuationWanted
-			) {
+			if (builtinResult.agentInvoked === true && record.goalController.hostDrivenContinuation) {
 				await this.#driveGoalContinuations(record, promptTurn);
 				return;
 			}
@@ -1620,9 +1677,23 @@ export class AcpAgent implements Agent {
 			await this.#waitForPromptEventHandlers(promptTurn);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, { stopReason: "end_turn" });
-		} else if (record.goalController.hostDrivenContinuation && record.goalController.continuationWanted) {
-			await this.#driveGoalContinuations(record, promptTurn);
+		} else if (record.goalController.hostDrivenContinuation) {
+			await this.#settleHostDrivenTurn(record, promptTurn);
 		}
+	}
+
+	/**
+	 * Wait for the dispatched agent turn's `agent_end`, then hand settlement to the
+	 * goal driver when the answer latched driver ownership. Otherwise the agent_end
+	 * handler settles normally once its async deliveries finish.
+	 */
+	async #settleHostDrivenTurn(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		if (!this.#ownsSettlement(record, promptTurn)) return;
+		while (this.#ownsSettlement(record, promptTurn) && !promptTurn.agentEndSeen) {
+			await new Promise<void>(resolve => promptTurn.agentEndWaiters.add(resolve));
+		}
+		if (!this.#ownsSettlement(record, promptTurn) || !promptTurn.goalDriverSettles) return;
+		await this.#driveGoalContinuations(record, promptTurn);
 	}
 
 	async #tryRunSkillCommand(
@@ -2388,10 +2459,7 @@ export class AcpAgent implements Agent {
 			await this.#flushUnreportedTurnError(record, promptTurn, event);
 			await this.#emitEndOfTurnUpdates(record, promptTurn);
 			if (!settlementOwner) return;
-			if (
-				record.goalController.hostDrivenContinuation &&
-				(promptTurn.goalContinuationDriving || record.goalController.continuationWanted)
-			) {
+			if (promptTurn.goalDriverSettles) {
 				// The goal driver settles the prompt after its continuation turns.
 				return;
 			}
@@ -2604,6 +2672,8 @@ export class AcpAgent implements Agent {
 		}
 		promptTurn.settled = true;
 		promptTurn.unsubscribe?.();
+		for (const resolve of promptTurn.agentEndWaiters) resolve();
+		promptTurn.agentEndWaiters.clear();
 		record.openToolCallIds.clear();
 		record.toolArgsById.clear();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
@@ -3668,6 +3738,53 @@ export class AcpAgent implements Agent {
 		return replay;
 	}
 
+	/**
+	 * Bracket an extension or builtin session change with the goal controller, as
+	 * RPC mode does: wait for pending goal exits, void a waiting continuation, then
+	 * reconcile the goal against the transcript now open and publish its snapshot.
+	 */
+	async #withGoalSessionChange<T extends { cancelled: boolean }>(
+		record: ManagedSessionRecord,
+		change: () => Promise<T>,
+		options: { detachesRun: boolean },
+	): Promise<T> {
+		await record.goalController.beginSessionChange();
+		// A reconcile already in flight may be waiting on the extension hook that
+		// started this change, so only await it when no reconcile overlapped us.
+		const overlappedReconcile = record.goalController.reconciling;
+		using runEnd = watchRunEnd(record.session);
+		let result: T | undefined;
+		try {
+			result = await change();
+			return result;
+		} finally {
+			await record.goalController.endSessionChange({
+				detachedRun:
+					options.detachesRun && (result ? !result.cancelled : runEnd.ended || !record.session.isStreaming),
+			});
+			if (overlappedReconcile) {
+				// This change started from an extension hook inside a running reconcile,
+				// which cannot finish until the hook returns; publish once it settles.
+				const published = record.goalController.settled().then(() => this.#publishGoalState(record));
+				if (record.promptTurn) record.promptTurn.promptEventHandlers.add(published);
+				void published.catch(error => {
+					logger.warn("Failed to publish ACP goal state after session change", { error });
+				});
+			} else {
+				await record.goalController.settled();
+				// Reconcile updates its goal state without emitting goal_updated when the
+				// target transcript has none, so push the snapshot (including null) here.
+				this.#publishGoalState(record);
+			}
+		}
+	}
+
+	#publishGoalState(record: ManagedSessionRecord): void {
+		if (!record.lifetimeUpdatesReady) return;
+		const goal = record.session.getGoalModeState()?.goal ?? null;
+		this.#trackLifetimeDelivery(record, "goal_updated", this.#emitGoalState(record, goal));
+	}
+
 	async #configureExtensions(record: ManagedSessionRecord): Promise<void> {
 		if (record.extensionsConfigured) {
 			return;
@@ -3757,27 +3874,56 @@ export class AcpAgent implements Agent {
 			{
 				getContextUsage: () => record.session.getContextUsage(),
 				waitForIdle: () => record.session.agent.waitForIdle(),
-				newSession: async options => {
-					const success = await record.session.newSession({ parentSession: options?.parentSession });
-					if (success && options?.setup) {
-						await options.setup(record.session.sessionManager);
-					}
-					return { cancelled: !success };
-				},
-				branch: async entryId => {
-					const result = await record.session.branch(entryId);
-					return { cancelled: result.cancelled };
-				},
-				navigateTree: async (targetId, options) => {
-					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
-					return { cancelled: result.cancelled };
-				},
-				switchSession: async sessionPath => {
-					const success = await record.session.switchSession(sessionPath);
-					return { cancelled: !success };
-				},
+				newSession: options =>
+					this.#withGoalSessionChange(
+						record,
+						async () => {
+							const success = await record.session.newSession({ parentSession: options?.parentSession });
+							if (success && options?.setup) {
+								await options.setup(record.session.sessionManager);
+							}
+							return { cancelled: !success };
+						},
+						{ detachesRun: true },
+					),
+				branch: entryId =>
+					this.#withGoalSessionChange(
+						record,
+						async () => {
+							const result = await record.session.branch(entryId);
+							return { cancelled: result.cancelled };
+						},
+						{ detachesRun: false },
+					),
+				navigateTree: (targetId, options) =>
+					this.#withGoalSessionChange(
+						record,
+						async () => {
+							const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
+							return { cancelled: result.cancelled };
+						},
+						{ detachesRun: false },
+					),
+				switchSession: sessionPath =>
+					this.#withGoalSessionChange(
+						record,
+						async () => {
+							const success = await record.session.switchSession(sessionPath);
+							return { cancelled: !success };
+						},
+						{ detachesRun: true },
+					),
 				reload: async () => {
-					await record.session.reload();
+					const result = await this.#withGoalSessionChange(
+						record,
+						async () => {
+							const sessionFile = record.session.sessionFile;
+							if (!sessionFile) return { cancelled: true };
+							return { cancelled: !(await record.session.switchSession(sessionFile)) };
+						},
+						{ detachesRun: true },
+					);
+					if (result.cancelled && record.session.sessionFile) throw new Error("Session reload cancelled");
 				},
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
