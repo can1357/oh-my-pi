@@ -22,7 +22,7 @@ import {
 	type PromptScheduler,
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthCredentialProvider, getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
@@ -574,7 +574,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const [provider, selector] = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/)?.slice(1) ?? [];
 			if ((verb !== "disable" && verb !== "enable") || !provider) return usage(AUTH_USAGE, runtime);
 			const credentials = runtime.session.modelRegistry.authStorage;
-			const dir = localAuthStoreDir(credentials);
+			const dir = await localAuthStoreDir(credentials, getOAuthCredentialProvider(provider));
 			if (!dir) return usage("Run omp auth on the host that stores the provider credentials.", runtime);
 			try {
 				const store = await openLocalAuthCredentialStore(dir);

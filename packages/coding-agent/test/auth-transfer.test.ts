@@ -13,7 +13,8 @@ import {
 	parseAuthExport,
 } from "@oh-my-pi/pi-coding-agent/commands/auth";
 import { toggleAuthAccount } from "@oh-my-pi/pi-coding-agent/session/auth-account-toggle";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { providerStoredOnThisMachine } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
 
 const apiKey: AuthCredential = { type: "api_key", key: "test-laptop-key" };
 const login: OAuthCredential = {
@@ -213,4 +214,31 @@ it("matches a #<row id> selector exactly, so #1 never enables row #10", async ()
 
 	expect((await toggleAuthAccount(store, "enable", "anthropic", "#10")).changed).toBe(true);
 	expect(enabled).toEqual([10]);
+});
+
+it("toggles a login stored under its alias target when given the login alias", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-alias-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		await store.upsertAuthCredential("openai-codex", login);
+		expect((await toggleAuthAccount(store, "disable", "openai-codex-device", "dev")).changed).toBe(true);
+		expect(store.listAuthCredentials("openai-codex")).toEqual([]);
+		expect((await toggleAuthAccount(store, "enable", "openai-codex-device", "dev")).changed).toBe(true);
+		expect(store.listAuthCredentials("openai-codex").map(row => row.credential)).toEqual([login]);
+	} finally {
+		store.close();
+	}
+});
+
+it("finds device-bound and broker-local providers in this machine's store", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-local-");
+	const store = await SqliteAuthCredentialStore.open(getAgentDbPath(dir.path()));
+	try {
+		expect(await providerStoredOnThisMachine("google-ai-ultra", dir.path())).toBe(true);
+		expect(await providerStoredOnThisMachine("anthropic", dir.path())).toBe(false);
+		store.markBrokerLocalProvider("anthropic");
+		expect(await providerStoredOnThisMachine("anthropic", dir.path())).toBe(true);
+	} finally {
+		store.close();
+	}
 });

@@ -23,13 +23,14 @@ import {
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
 import { authHelp as commandHelp } from "../cli/command-help";
 import { toggleAuthAccount } from "../session/auth-account-toggle";
-import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
+import { providerStoredOnThisMachine, resolveAuthBrokerConfig } from "../session/auth-broker-config";
 
 /** Format version of the `omp auth export` document. */
 export const AUTH_EXPORT_VERSION = 1;
@@ -277,7 +278,10 @@ export default class Auth extends Command {
 		}
 
 		const broker = await resolveAuthBrokerConfig();
-		if (broker) {
+		// A device-bound or broker-local provider keeps its logins here even with a broker.
+		const localToggle =
+			toggle !== undefined && (await providerStoredOnThisMachine(getOAuthCredentialProvider(args.file ?? "")));
+		if (broker && !localToggle) {
 			process.stderr.write(
 				`${chalk.red(`error: omp uses the auth broker at ${broker.url}; credentials live there, not in this machine's agent.db.`)}\n` +
 					"Run this on the broker host, or disable the broker (`omp config reset auth.broker.url`) first.\n",

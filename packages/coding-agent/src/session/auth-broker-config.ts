@@ -71,10 +71,16 @@ interface DiscoveredAuthStorage extends AuthStorage {
 	[AUTH_OPEN_CONFIG]?: OpenedAuthConfig;
 }
 
-/** Directory of the session's local credential database, when opened by session discovery. */
-export function localAuthStoreDir(storage: AuthStorage): string | undefined {
+/**
+ * Directory of the local credential database that stores `provider`'s (credential-store id) logins
+ * for a session opened by session discovery: always without a broker, and with one only for a
+ * provider the broker does not serve (see {@link providerStoredOnThisMachine}).
+ */
+export async function localAuthStoreDir(storage: AuthStorage, provider: string): Promise<string | undefined> {
 	const opened = (storage as DiscoveredAuthStorage)[AUTH_OPEN_CONFIG];
-	return opened?.brokerConfig === null ? opened.agentDir : undefined;
+	if (!opened) return undefined;
+	if (opened.brokerConfig === null) return opened.agentDir;
+	return (await providerStoredOnThisMachine(provider, opened.agentDir)) ? opened.agentDir : undefined;
 }
 
 /** Never let an injected scope or a child overlay redirect a different agent directory's credentials. */
@@ -180,10 +186,20 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
  */
 export async function credentialStoreLabel(provider: string): Promise<string> {
 	const broker = await resolveAuthBrokerConfig();
-	if (!broker || providerDeviceBound(provider)) return getAgentDbPath();
-	const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	if (!broker || (await providerStoredOnThisMachine(provider))) return getAgentDbPath();
+	return `auth broker ${broker.url}`;
+}
+
+/**
+ * Whether `provider`'s (credential-store id) logins stay in this machine's agent.db although an
+ * auth broker is configured: a `device-bound` provider, or one recorded as broker-local (the same
+ * routing as `HybridAuthCredentialStore`).
+ */
+export async function providerStoredOnThisMachine(provider: string, agentDir?: string): Promise<boolean> {
+	if (providerDeviceBound(provider)) return true;
+	const local = await SqliteAuthCredentialStore.open(getAgentDbPath(agentDir));
 	try {
-		return local.listBrokerLocalProviders().includes(provider) ? getAgentDbPath() : `auth broker ${broker.url}`;
+		return local.listBrokerLocalProviders().includes(provider);
 	} finally {
 		local.close();
 	}

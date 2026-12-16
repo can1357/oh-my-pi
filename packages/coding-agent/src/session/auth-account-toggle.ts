@@ -1,4 +1,5 @@
 import { type DisabledCredentialSummary, MANUAL_DISABLED_CAUSE, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 
 /** Whether a disabled row is an OAuth login the user parked with `omp auth disable`. */
@@ -74,15 +75,17 @@ function listAccounts(choices: readonly AuthAccountChoice[]): string {
  * picking it but keeps its login; enable clears that mark. Accounts disabled
  * for another cause (a revoked or invalid token) cannot be enabled: they need a
  * new login. Without a selector, or when it matches no single account, nothing
- * changes and the message lists the accounts to pick from.
+ * changes and the message lists the accounts to pick from. A login alias
+ * (`openai-codex-device`) addresses the provider that stores its logins.
  */
 export async function toggleAuthAccount(
 	store: AuthAccountToggleStore,
 	action: "disable" | "enable",
-	provider: string,
+	loginProvider: string,
 	selector?: string,
 	command = "omp auth",
 ): Promise<AuthAccountToggleResult> {
+	const provider = getOAuthCredentialProvider(loginProvider);
 	const providerLabel = sanitizeDisplayLine(provider);
 	const choices =
 		action === "disable"
