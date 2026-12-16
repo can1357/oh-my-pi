@@ -472,30 +472,50 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
-	it("moves the journal and artifacts after reclaiming an uncontested source", async () => {
-		await using daemon = await IsolatedDaemon.running();
-		using dir = TempDir.createSync("omp-lease-move-");
-		const root = await fs.promises.realpath(dir.path());
-		const manager = SessionManager.create(root, root, new FileSessionStorage());
-		try {
+	it.each(["no peer", "unchanged bytes", "released publication"])(
+		"moves the journal and artifacts after reclaiming an uncontested source (%s)",
+		async handoff => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-move-");
+			const root = await fs.promises.realpath(dir.path());
+			const manager = SessionManager.create(root, root, new FileSessionStorage());
 			const { file, id, artifacts, target } = await prepareMove(manager, root);
-			await manager.setSessionName("Renamed before restart", "user");
-			await daemon.restart();
-			await manager.moveTo(target, target);
-
 			const moved = path.join(target, path.basename(file));
-			expect(manager.getCwd()).toBe(target);
-			expect(manager.getSessionFile()).toBe(moved);
+			try {
+				await manager.setSessionName("Renamed before restart", "user");
+				const peer = await daemon.restart();
+				if (handoff === "unchanged bytes") {
+					await expectPeerCanClaim(peer, `session:${id}`, async () => {
+						await fs.promises.writeFile(file, await fs.promises.readFile(file));
+					});
+				} else if (handoff === "released publication") {
+					await expectPeerCanClaim(peer, `publish:${file}`, async () => {
+						await expect(manager.moveTo(target, target)).rejects.toBeInstanceOf(SessionMoveRefusedError);
+					});
+				}
+				await manager.moveTo(target, target);
+				expect(manager.getCwd()).toBe(target);
+				expect(manager.getSessionFile()).toBe(moved);
+				expect(await Bun.file(file).exists()).toBe(false);
+				expect(journal(await Bun.file(moved).text())).toEqual({ id, continuationOf: undefined, turns: ["before"] });
+				expect(manager.getSessionName()).toBe("Renamed before restart");
+				const movedArtifact = path.join(target, path.basename(artifacts), "1.bash.log");
+				expect(await Bun.file(movedArtifact).text()).toBe("tool output");
+				expect(await Bun.file(path.join(artifacts, "1.bash.log")).exists()).toBe(false);
+				manager.appendMessage({ role: "user", content: "after move", timestamp: 2 });
+				await manager.flush();
+			} finally {
+				await manager.close();
+			}
 			expect(await Bun.file(file).exists()).toBe(false);
-			expect(journal(await Bun.file(moved).text())).toEqual({ id, continuationOf: undefined, turns: ["before"] });
-			expect(manager.getSessionName()).toBe("Renamed before restart");
-			const movedArtifact = path.join(target, path.basename(artifacts), "1.bash.log");
-			expect(await Bun.file(movedArtifact).text()).toBe("tool output");
-			expect(await Bun.file(path.join(artifacts, "1.bash.log")).exists()).toBe(false);
-		} finally {
-			await manager.close();
-		}
-	}, 30_000);
+			expect(journal(await Bun.file(moved).text())).toEqual({
+				id,
+				continuationOf: undefined,
+				turns: ["before", "after move"],
+			});
+		},
+		30_000,
+	);
 
 	it("does not reclaim a lost session lease when inspecting journal ownership", async () => {
 		await using daemon = await IsolatedDaemon.running();
