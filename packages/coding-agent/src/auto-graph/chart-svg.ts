@@ -3039,9 +3039,10 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	const labelLimit = heat
 		? spec.width - 2 * PAD - 10 - series.length * MIN_HEAT_CELL_WIDTH
 		: spec.width - 2 * PAD - 10 - series.length * (MIN_BAR_ROOM + FIGURE_GAP + MIN_GRID_FIGURE_ROOM);
+	const fixed = categoryFixedParts(spec);
 	requireChartWidth(
 		spec.width,
-		spec.width - labelLimit + MIN_LABEL_COLUMN,
+		spec.width - labelLimit + fixed.badges + fixed.matrix + MIN_LABEL_COLUMN,
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
@@ -5496,13 +5497,17 @@ function matrixHead(spec: RenderSpec, fittedWidth?: number): { height: number; b
 			}),
 		),
 	);
-	if (spec.series.length === 1)
+	if (spec.series.length === 1) {
+		const headingX = PAD + labelWidth + LABEL_GAP;
 		body.push(
-			text(PAD + labelWidth + LABEL_GAP, (lines - 1) * MATRIX_LINE + 6, clip(spec.series[0]!.name, 40), {
-				size: TICK_SIZE,
-				fill: "muted",
-			}),
+			text(
+				headingX,
+				(lines - 1) * MATRIX_LINE + 6,
+				fitText(clip(spec.series[0]!.name, 40), spec.width - PAD - headingX, TICK_SIZE),
+				{ size: TICK_SIZE, fill: "muted" },
+			),
 		);
+	}
 	return { height: lines * MATRIX_LINE + 4, body: body.join("") };
 }
 
@@ -5574,11 +5579,18 @@ interface CategoryLayout {
 	readonly compact?: ReadonlySet<number>;
 }
 
+/** Fixed badge and status-matrix width taken from a category column before row names. */
+function categoryFixedParts(spec: RenderSpec): { badges: number; matrix: number } {
+	return {
+		badges: spec.status?.some(Boolean) ? STATUS_WIDTH : 0,
+		matrix: matrixColumns(spec).reduce((sum, column) => sum + column.width, 0),
+	};
+}
+
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
 function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth = Infinity): CategoryLayout {
-	const { groups, status } = spec;
-	const badges = status?.some(Boolean) ? STATUS_WIDTH : 0;
-	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
+	const { groups } = spec;
+	const { badges, matrix } = categoryFixedParts(spec);
 	const fixed = badges + matrix;
 	requireChartWidth(spec.width, spec.width + fixed - maxWidth, "this chart's badges and status matrix");
 	const budget = Math.max(0, Math.min(spec.width * LABEL_COLUMN_SHARE, maxWidth) - fixed);

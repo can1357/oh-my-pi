@@ -1103,6 +1103,52 @@ describe("chart width", () => {
 		expect(outside(svg)).toEqual([]);
 	});
 
+	it("fits a single-series status matrix heading inside a narrow viewport", () => {
+		const valueName = "MAXIMUM NUMBER OF REQUESTS PER WORKER";
+		const table = analyzeTable(
+			["Service", "Layout", "ABI", valueName],
+			[
+				["Alpha", "ok", "FAIL", "10"],
+				["Bravo", "FAIL", "ok", "20"],
+				["Charlie", "ok", "ok", "30"],
+				["Delta", "FAIL", "FAIL", "40"],
+			],
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		expect(spec.matrix).toHaveLength(2);
+		expect(spec.series).toHaveLength(1);
+		const svg = renderChartSvg(spec, { width: 400 });
+		const heading = [...svg.matchAll(/<text ([^>]*)>(MAXIMUM NUMBER[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(heading).toBeDefined();
+		const advances: Record<string, number> = {
+			M: 0.87,
+			A: 0.69,
+			X: 0.69,
+			I: 0.3,
+			U: 0.74,
+			N: 0.75,
+			B: 0.69,
+			E: 0.64,
+			R: 0.7,
+			O: 0.79,
+			F: 0.58,
+			Q: 0.79,
+			S: 0.64,
+			T: 0.62,
+			P: 0.61,
+			W: 0.99,
+			K: 0.66,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = [...heading!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(heading!.x + width).toBeLessThanOrEqual(400);
+		expect(heading!.content.endsWith("…")).toBe(true);
+	});
+
 	it("rejects a narrow viewport for a diverging chart's callout and figure rail", () => {
 		const base = buildChart(signed, planChart(signed)!)!;
 		const spec = {
@@ -1271,6 +1317,25 @@ describe("chart width", () => {
 		const svg = renderChartSvg(spec);
 		for (const service of services) expect(svg).toContain(`>${service}</text>`);
 		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+	});
+
+	it("rejects a badged heatmap viewport that leaves no usable row-name space", () => {
+		const services = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
+		const table = analyzeTable(
+			["Service", "Status", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			services.map((service, row) => [
+				service,
+				row % 2 === 0 ? "ok" : "FAIL",
+				...Array.from({ length: 8 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("heatmap");
+		const spec = buildChart(table, plan)!;
+		expect(spec.status?.some(Boolean)).toBe(true);
+		const svg = renderChartSvg(spec, { width: 366 });
+		for (const service of services) expect(svg).toContain(`>${service}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
 	});
 
 	it("fits heatmap figures inside their columns at a narrow viewport", () => {
