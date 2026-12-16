@@ -208,16 +208,25 @@ describe("task workerResult dispatch", () => {
 });
 
 describe("worker report finalization", () => {
-	it("delivers a valid blocked report labeled apart from the completed run", async () => {
-		const result = await runSubprocess(workerRun("Blocked", blocked));
+	it.each(["completed", "blocked", "retryable", "needs_parent"] as const)(
+		"delivers a valid %s report labeled apart from the completed run, whatever its language or advice",
+		async status => {
+			const report = {
+				...blocked,
+				status,
+				summary: "Prüfung abgeschlossen.",
+				requestedActions: ["retry", "deploy"],
+			};
+			const result = await runSubprocess(workerRun(`Report-${status}`, report));
 
-		expect(result.exitCode).toBe(0);
-		expect(result.workerResult).toEqual({ mode: "status", report: blocked });
-		expect(result.structuredOutput).toMatchObject({ status: "valid", data: blocked });
-		const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
-		expect(summary).toContain('status="completed"');
-		expect(summary).toContain('<worker-result mode="status" status="blocked">');
-	});
+			expect(result.exitCode).toBe(0);
+			expect(result.workerResult).toEqual({ mode: "status", report });
+			expect(result.retryFailure).toBeUndefined();
+			const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
+			expect(summary).toContain('status="completed"');
+			expect(summary).toContain(`<worker-result mode="status" status="${status}">`);
+		},
+	);
 
 	it.each([
 		["a blank summary", { ...blocked, summary: "   " }],
@@ -325,10 +334,11 @@ describe("worker report finalization", () => {
 	});
 
 	it.each([
-		["an undeclared field", { ...blocked, approved: true }],
-		["a number summary", { ...blocked, summary: 123 }],
-		["stringified evidence", { ...blocked, evidence: JSON.stringify(blocked.evidence) }],
-	])("rejects a report with %s on the agent loop's argument path instead of healing it", async (_label, data) => {
+		["an undeclared field", { data: { ...blocked, approved: true } }],
+		["a number summary", { data: { ...blocked, summary: 123 } }],
+		["stringified evidence", { data: { ...blocked, evidence: JSON.stringify(blocked.evidence) } }],
+		["double-encoded arguments", JSON.stringify({ data: { ...blocked, summary: 123, approved: true } })],
+	])("rejects a report with %s on the agent loop's argument path instead of healing it", async (_label, sent) => {
 		const tool = new YieldTool({
 			cwd: "/tmp",
 			hasUI: false,
@@ -342,9 +352,9 @@ describe("worker report finalization", () => {
 			type: "toolCall",
 			id: "y-healed",
 			name: "yield",
-			arguments: { data },
+			arguments: sent as never,
 		});
-		expect(args).toEqual({ data });
+		expect(args).toEqual(sent as never);
 		await expect(tool.execute("y-healed", args as never)).rejects.toThrow();
 	});
 

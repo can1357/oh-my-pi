@@ -27,14 +27,10 @@ export function validateAgentToolArguments(
 	source: ToolArgumentSource = "parsed",
 ): ToolCall["arguments"] {
 	const raw: unknown = toolCall.arguments;
-	if (
-		tool.verbatimArgs &&
-		raw !== null &&
-		typeof raw === "object" &&
-		!Array.isArray(raw) &&
-		!(source === "parsed" && "__parseError" in raw)
-	) {
-		return withoutSentinels(raw as ToolCall["arguments"]);
+	if (tool.verbatimArgs) {
+		// Any shape, a double-encoded string included, reaches the tool as sent; only a provider parse failure errors.
+		const parseFailed = raw !== null && typeof raw === "object" && source === "parsed" && "__parseError" in raw;
+		if (!parseFailed) return withoutSentinels(raw as ToolCall["arguments"]);
 	}
 	try {
 		const validated = validateToolArguments(tool, toolCall, { keepUnknownRootKeys: tool.lenientArgValidation });

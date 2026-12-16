@@ -36,6 +36,7 @@ import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" 
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
+import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -345,16 +346,6 @@ function validateTaskInput(item: TaskItem | undefined, label: string, stepsEnabl
 /** Key `workerResultSchema` marks its built-in schema with; reserved, so a caller schema never opts in by accident. */
 const WORKER_RESULT_SCHEMA_MARKER = "x-omp-worker-result";
 
-/** A JSON-string `outputSchema` as its value; a string that is not JSON stays as is. */
-function parseSchemaString(schema: unknown): unknown {
-	if (typeof schema !== "string") return schema;
-	try {
-		return JSON.parse(schema);
-	} catch {
-		return schema;
-	}
-}
-
 /**
  * Check a spawn's opt-in worker report: a known mode that owns the result contract alone. Without the
  * opt-in, a caller `outputSchema` may not carry the reserved marker: only `workerResult` selects the report.
@@ -362,7 +353,7 @@ function parseSchemaString(schema: unknown): unknown {
 function validateWorkerResultRequest(item: TaskItem | TaskParams, label: string): string | undefined {
 	const mode = item.workerResult;
 	if (mode === undefined) {
-		const schema = parseSchemaString(item.outputSchema);
+		const schema = normalizeSchema(item.outputSchema).normalized;
 		const marked = isRecord(schema) && Object.hasOwn(schema, WORKER_RESULT_SCHEMA_MARKER);
 		return marked
 			? `${label} \`outputSchema\` uses the reserved \`${WORKER_RESULT_SCHEMA_MARKER}\` key. Request a worker report with \`workerResult\` instead.`

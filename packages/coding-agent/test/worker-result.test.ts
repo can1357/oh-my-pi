@@ -26,14 +26,6 @@ describe("explicit worker results", () => {
 		}
 	});
 
-	test.each(["completed", "blocked", "retryable", "needs_parent"])(
-		"keeps %s independent of the language or advice in the report",
-		async status => {
-			const payload = { ...report, status, requestedActions: ["retry", "deploy"] };
-			expect(await validateWorkerResult(payload, "status")).toEqual(payload);
-		},
-	);
-
 	test.each([
 		["ordinary prose", "completed"],
 		["stringified data", JSON.stringify(report)],
