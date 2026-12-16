@@ -436,6 +436,7 @@ describe("wait", () => {
 		const childRun = registerChildJob(manager);
 		const result = await childWait(manager);
 		expect(result.useless).toBe(true);
+		expect(result.noop).toBe(true);
 		expect(report(result)).toContain("Nothing to wait for");
 		childRun.resolve("done");
 	});
@@ -719,6 +720,7 @@ describe("wait", () => {
 			const result = await interruptedWait(new AsyncJobManager({}));
 			// The interrupt is news for the model, so the loop guard must not skip this poll.
 			expect(result.useless).toBeUndefined();
+			expect(result.noop).toBeUndefined();
 			expect(report(result)).toContain("Nothing to wait for");
 		});
 	});
