@@ -29,15 +29,23 @@ provider "llama.cpp" {
 		revision ">=3.8" {
 			supports-reasoning-effort #true
 			template-reasoning-effort #true
-			thinking-requires-effort #true
 		}
 		// Template effort vocabulary: Qwen 3.8 takes low/medium/xhigh; Qwen4
 		// takes low/high/xhigh and raises on `medium`.
 		revision ">=3.8 <4" {
 			thinking-efforts "low" "medium" "xhigh"
+			// The stock Qwen 3.8 template rejects thinking-off.
+			thinking-requires-effort #true
 		}
 		revision ">=4" {
 			thinking-efforts "low" "high" "xhigh"
+			thinking-requires-effort #false
+			// llama-server reads enable_thinking from template kwargs, not the
+			// top-level field. Keep both effort spellings on enabled turns.
+			reasoning-disable-mode "qwen-template-false"
+			when-thinking {
+				thinking-format "qwen"
+			}
 		}
 	}
 }

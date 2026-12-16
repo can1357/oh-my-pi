@@ -6,6 +6,10 @@
 
 - Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
+### Fixed
+
+- `--thinking off` now disables thinking for Qwen4 models served by llama.cpp ([#23180](https://github.com/can1357/oh-my-pi/issues/23180)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

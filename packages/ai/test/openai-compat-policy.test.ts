@@ -244,6 +244,23 @@ describe("Qwen chat-template wire shape", () => {
 	it.each<QwenCase>([
 		...effortCases,
 		[
+			"llama.cpp Qwen4 disables thinking through the chat template without sending an effort",
+			{ id: "qwen4-35b-a3b", reasoning: false },
+			{ disableReasoning: true },
+			{ preserve_thinking: true, chat_template_kwargs: { preserve_thinking: true, enable_thinking: false } },
+		],
+		[
+			"llama.cpp Qwen4 still sends high in both effort fields",
+			{ id: "qwen4-35b-a3b" },
+			{ reasoning: Effort.High },
+			{
+				enable_thinking: true,
+				reasoning_effort: Effort.High,
+				preserve_thinking: true,
+				chat_template_kwargs: { preserve_thinking: true, reasoning_effort: Effort.High },
+			},
+		],
+		[
 			// vLLM's renderer reads chat_template_kwargs; NIM-style schemas reject
 			// unknown top-level fields, so nothing may ride top-level here.
 			"vLLM Qwen3.8 effort via kwargs only",
