@@ -887,7 +887,7 @@ describe("formatUsageBreakdown", () => {
 		const base = claudeResetReport({ "anthropic:5h": 0.6 }, [cedarGrant("cedar", 6 * HOUR)]);
 		const notice = (email: string) => claimResetExpiryNotice([{ ...base, metadata: { email } }], NOW, () => true)!;
 		expect(notice("evil\u001b[2J\n\tname@example.test")).toBe(
-			"Saved Claude reset on evil name@example.test expires in 6h · /usage",
+			"Saved Anthropic reset on evil name@example.test expires in 6h · /usage",
 		);
 		const long = notice(`${"a".repeat(78)}😀😀@example.test`);
 		expect(long.isWellFormed()).toBe(true);
@@ -1430,9 +1430,9 @@ describe("omp usage reset", () => {
 		const { team, spare, claude } = credentialIds();
 		await reset();
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`[Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
-		expect(text).toContain(`spare@example.test [Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
-		expect(text).toContain(`dev@example.test · Acme Corp [Claude · anthropic/${claude}]: 1 saved, 1 usable now`);
+		expect(text).toContain(`[OpenAI Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
+		expect(text).toContain(`spare@example.test [OpenAI Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
+		expect(text).toContain(`dev@example.test · Acme Corp [Anthropic · anthropic/${claude}]: 1 saved, 1 usable now`);
 		expect(text).toContain("omp usage reset <provider>/<credential id>");
 		expect(consumes()).toEqual([]);
 		expect(process.exitCode).toBe(0);
@@ -1485,8 +1485,8 @@ describe("omp usage reset", () => {
 	}
 
 	it.each([
-		["", false, "Reset applied for de* (Codex)"],
-		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (Codex)"],
+		["", false, "Reset applied for de* (OpenAI Codex)"],
+		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (OpenAI Codex)"],
 	])("spends on the stored account, not the masked label, under --redact%s", async (_case, matching, message) => {
 		if (matching) await storeIdentitiesMatchingIds();
 		await reset({ target: `codex/${credentialIds().team}`, redact: true });
@@ -1503,8 +1503,8 @@ describe("omp usage reset", () => {
 		const { team, claude } = credentialIds();
 		await reset({ redact: true });
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`de* · co* [Codex · openai-codex/${team}]`);
-		expect(text).toContain(`de* · sa* [Claude · anthropic/${claude}]`);
+		expect(text).toContain(`de* · co* [OpenAI Codex · openai-codex/${team}]`);
+		expect(text).toContain(`de* · sa* [Anthropic · anthropic/${claude}]`);
 	});
 
 	it("keeps provider, credit and grant ids canonical in a --redact JSON listing when identities match them", async () => {
@@ -1605,13 +1605,13 @@ describe("omp usage reset", () => {
 		[
 			"the named Codex account's soonest-expiring credit",
 			"codex/team",
-			"Reset applied for dev@example.test (Codex)",
+			"Reset applied for dev@example.test (OpenAI Codex)",
 			["/backend-api/wham/rate-limit-reset-credits/consume", "Bearer codex-team", "credit-soon"],
 		],
 		[
 			"the listed Claude grant through the claude alias",
 			"claude/claude",
-			"Reset applied for dev@example.test · Acme Corp (Claude)",
+			"Reset applied for dev@example.test · Acme Corp (Anthropic)",
 			["/api/organizations/org-claude/reset_rate_limits", "Bearer claude-max", "saved-reset"],
 		],
 	])("spends %s", async (_name, target, message, request) => {
@@ -1637,12 +1637,12 @@ describe("omp usage reset", () => {
 	});
 
 	it.each<[string, Record<string, "unavailable" | "stall">, "team" | "spare", string]>([
-		["no usable reset", {}, "spare", "spare@example.test [Codex]: no saved resets usable right now"],
+		["no usable reset", {}, "spare", "spare@example.test [OpenAI Codex]: no saved resets usable right now"],
 		[
 			"a failed listing",
 			{ "Bearer codex-spare": "unavailable" },
 			"spare",
-			"spare@example.test [Codex]: saved resets unavailable (Failed to load saved resets)",
+			"spare@example.test [OpenAI Codex]: saved resets unavailable (Failed to load saved resets)",
 		],
 		[
 			"a listing that never answers",
@@ -1712,7 +1712,7 @@ describe("omp usage reset", () => {
 			useUsageEnv(clientStorage);
 			const [account] = clientStorage.oauth.accounts("openai-codex");
 			await reset({ target: `codex/${account?.credentialId}` });
-			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (Codex)");
+			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (OpenAI Codex)");
 			expect(consumes().map(request => [request.bearer, request.body?.credit_id])).toEqual([
 				["Bearer broker-codex", "credit-soon"],
 			]);

@@ -25,6 +25,7 @@ import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
 import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
+import type { Semaphore } from "../../task/parallel";
 import { throwIfAborted } from "../tool-errors";
 import { fileScore, grepIndex, idf } from "./lexical";
 import { keywords as deriveKeywords } from "./keywords";
@@ -44,8 +45,8 @@ import {
 import { lines, readText, ReadTextError, takeChars } from "./text";
 import { type FileEntry, listFiles, type SearchRoot } from "./tree";
 
-/** Requests in flight per dispatched phase. */
-const PARALLEL = 16;
+/** Requests in flight per dispatched phase, and per session across its concurrent searches. */
+export const PARALLEL = 16;
 /** Files per filename-ranking request. */
 const NAME_BATCH = 64;
 /** Lexically ranked files that receive a filename judgment. */
@@ -118,6 +119,11 @@ export interface CascadeOptions {
 	verifyJudge?: Judge;
 	/** Rank filenames with Spotlight; the judge ranks them when absent or when Spotlight fails. */
 	spotlight?: CascadeSpotlight;
+	/**
+	 * Judge request slots shared with the session's other concurrent searches, so parallel `find`
+	 * calls cannot multiply the load on the judge (and its rate limit). Waiting for one spends the wave's time.
+	 */
+	slots?: Semaphore;
 	includeHidden: boolean;
 	signal?: AbortSignal;
 	/**
@@ -228,6 +234,7 @@ class Cascade {
 		listed: 0,
 		requests: 0,
 		failed: 0,
+		expired: 0,
 		unanswered: 0,
 		judged: 0,
 		filesRead: 0,
@@ -262,6 +269,16 @@ class Cascade {
 	}
 
 	async #ask(judge: Judge, request: Request, signal: AbortSignal | undefined): Promise<Outcome> {
+		const { slots } = this.#options;
+		if (slots) {
+			try {
+				await slots.acquire(signal);
+			} catch {
+				throwIfAborted(this.#signal);
+				// The wave's time ran out before a slot freed: never sent, so not counted as a request.
+				return { ok: false, error: "ranking budget expired" };
+			}
+		}
 		const started = performance.now();
 		try {
 			// A judge that settles after the abort is not waited for, so nothing reaches the stats once the call ended.
@@ -275,9 +292,16 @@ class Cascade {
 		} catch (error) {
 			throwIfAborted(this.#signal);
 			this.stats.requests++;
-			this.stats.failed++;
 			this.stats.apiMs += performance.now() - started;
-			return { ok: false, error: signal?.aborted ? "ranking budget expired" : error };
+			// A wave's time share running out says the judge is slow, not that it failed.
+			if (signal?.aborted) {
+				this.stats.expired++;
+				return { ok: false, error: "ranking budget expired" };
+			}
+			this.stats.failed++;
+			return { ok: false, error };
+		} finally {
+			slots?.release();
 		}
 	}
 
@@ -360,6 +384,7 @@ class Cascade {
 		}
 		// If even 20 names couldn't fit, fill the read budget from the lexical leaders as usual.
 		ranked.length = Math.max(ranking.candidates, Math.min(FILES, ranked.length));
+		let namesStalled = false;
 		if (!deadlineHit && !singleFile && ranking.ranker === "judge") {
 			const project = path.basename(root.path);
 			const nameJobs = chunks(ranked, NAME_BATCH).map(batch => ({
@@ -371,11 +396,13 @@ class Cascade {
 				),
 			}));
 			let named = 0;
+			let answered = 0;
 			onProgress?.(`filename ranking 0/${ranked.length}`);
 			const nameSignal = ptree.combineSignals(signal, this.#budgetMs(3));
 			const naming = this.#dispatch(this.#options.judge, nameJobs, nameSignal, (job, outcome) => {
 				named += job.batch.length;
-				if (!outcome.ok) this.#fail("filenames", outcome.error);
+				if (outcome.ok) answered++;
+				else this.#fail("filenames", outcome.error);
 				job.batch.forEach(({ node }, k) => {
 					const p = noul(outcome, entryKey(k));
 					nameScore[node] = p;
@@ -388,6 +415,9 @@ class Cascade {
 				onProgress?.(`filename ranking ${named}/${ranked.length}`);
 			});
 			deadlineHit = await this.#untilDeadline(naming);
+			// A judge that answered no filename batch within its share would spend the sketch share
+			// the same way: route on lexical rank alone and hand verification the rest of the budget.
+			namesStalled = !deadlineHit && nameSignal?.aborted === true && answered === 0;
 		}
 
 		// The two strongest lexical candidates are read regardless of the name
@@ -446,6 +476,10 @@ class Cascade {
 		if (!deadlineHit) {
 			if (singleFile) {
 				cards.forEach(card => candidates.push({ ...card, score: 1 }));
+			} else if (namesStalled) {
+				// Unrouted passages qualify at the cutoff and order by lexical passage score below.
+				cards.forEach(card => candidates.push({ ...card, score: CUTOFF }));
+				this.#fail("sketches", "skipped: the judge answered no filename batch in time");
 			} else {
 				const sketchJobs = chunks(
 					cards,
@@ -559,10 +593,10 @@ class Cascade {
 		}
 		this.stats.fileBytes += sketchSentBytes;
 		hits.sort((a, b) => b.contentScore - a.contentScore);
-		const { requests, failed } = this.stats;
-		const partial = failed > 0 || timeout || index?.partial;
+		const { requests, failed, expired } = this.stats;
+		const partial = failed > 0 || expired > 0 || timeout || index?.partial;
 		const coverage: FindCoverage =
-			failed > 0 && failed === requests ? "unavailable" : partial ? "partial" : "complete";
+			failed > 0 && failed + expired === requests ? "unavailable" : partial ? "partial" : "complete";
 		// Every judge request failed, or the deadline fired before any hit was
 		// verified, but the lexical pass already read the strongest files and
 		// cut keyword windows: surface those literal matches so the caller need

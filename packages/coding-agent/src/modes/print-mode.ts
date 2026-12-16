@@ -310,7 +310,7 @@ async function runPrintModeCore(
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadPlugins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
@@ -348,7 +348,7 @@ async function runPrintModeCore(
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
 	// `session.retry`). Commands whose hooks would be stubs
-	// (`/reload-plugins` and friends) stay undispatched, and so does
+	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
 	// the process and report a success the run cannot deliver. Keeping the

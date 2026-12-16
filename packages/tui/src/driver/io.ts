@@ -80,6 +80,11 @@ export interface TerminalInput extends Pick<
 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null>;
 	/** `sequence` wrapped so it reaches the outer terminal through the multiplexer. */
 	passthrough(sequence: string): string;
+	/**
+	 * Ask whether the terminal loads kitty images from our files, naming the PNG at `path`; false
+	 * when it refuses, does not answer, or is not asked (see `kittyFilesProbeable`).
+	 */
+	queryKittyFile?(path: string): Promise<boolean>;
 	/** Show or clear the terminal's progress indicator (OSC 9;4). */
 	setProgress(active: boolean): void;
 	/** Set the hardware cursor's shape; a stop hands the user's own back. */

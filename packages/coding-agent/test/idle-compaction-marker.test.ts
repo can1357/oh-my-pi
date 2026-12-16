@@ -139,7 +139,7 @@ describe("idle compaction marker", () => {
 					role: "omp.compaction",
 					head: [
 						{
-							t: `${symbols.symbol("icon.compact.spotlight")} Spotlighted · on model switch · 626K → 57K tokens`.trimStart(),
+							t: `${symbols.symbol("icon.compact.spotlight")} Spotlit · on model switch · 626K → 57K tokens`.trimStart(),
 						},
 					],
 				},

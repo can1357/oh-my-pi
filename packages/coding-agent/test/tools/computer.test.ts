@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inspect } from "node:util";
@@ -9,6 +10,7 @@ import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as actJudge from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
 import {
@@ -143,10 +145,64 @@ const axNode: AxNode = {
 
 const PNG_BLOCK = { type: "image", data: "iVBORw==", mimeType: "image/png", detail: "original" } as const;
 
+/** Add the optional metadata operation without supplying any observation or control grant. */
+function withCanvasBasis<T extends FakeNativeSession>(native: T) {
+	let next = 0;
+	const canvasBasis = vi.fn<NonNullable<NativeDesktopSession["canvasBasis"]>>(async () => ({
+		basisId: `geometry-${++next}`,
+		width: 40,
+		height: 20,
+	}));
+	return Object.assign(native, { canvasBasis });
+}
+
 /** Escape-stop counts for supervisor tests that exercise no Escape stop, so they never read the native addon. */
 const NO_ESCAPE_STOPS: ComputerEscapeStops = { read: () => 0, forget: () => {} };
 
 class FakeNativeSession implements NativeDesktopSession {
+	features = {
+		canvas: false,
+		overlay: false,
+		rawWindowFeed: false,
+		rawDisplayFeed: false,
+		gestures: false,
+		axDelta: false,
+		richPaste: false,
+		pasteFormats: ["text"],
+		viewer: false,
+		systemAudio: false,
+		agentCursor: false,
+	};
+	async featureCapabilities() {
+		return this.features;
+	}
+	readonly unavailable = (): never => {
+		throw new Error("Unexpected native feature invocation");
+	};
+	captureScoped: NativeDesktopSession["captureScoped"] = async target => ({
+		...(await this.capture(target)),
+		observationId: "f1",
+		windowIsolated: true,
+		observationOwner: {
+			windowId: windowFixture.id,
+			pid: windowFixture.pid!,
+			app: windowFixture.app,
+			title: windowFixture.title,
+		},
+	});
+	openFrameFeed: NativeDesktopSession["openFrameFeed"] = this.unavailable;
+	axSnapshotDelta: NativeDesktopSession["axSnapshotDelta"] = this.unavailable;
+	gesture: NativeDesktopSession["gesture"] = this.unavailable;
+	paste: NativeDesktopSession["paste"] = this.unavailable;
+	canvasScene: NativeDesktopSession["canvasScene"] = this.unavailable;
+	presentCanvas: NativeDesktopSession["presentCanvas"] = this.unavailable;
+	dismissCanvas: NativeDesktopSession["dismissCanvas"] = this.unavailable;
+	bindViewer: NativeDesktopSession["bindViewer"] = this.unavailable;
+	captureViewer: NativeDesktopSession["captureViewer"] = this.unavailable;
+	revokeViewer: NativeDesktopSession["revokeViewer"] = this.unavailable;
+	systemAudioBackend: NativeDesktopSession["systemAudioBackend"] = this.unavailable;
+	systemAudioRecord: NativeDesktopSession["systemAudioRecord"] = this.unavailable;
+	systemAudioStop: NativeDesktopSession["systemAudioStop"] = this.unavailable;
 	/** Lock and sleep state reported by captures, capabilities and screenState, as the native session reads it live. */
 	screenLocked = false;
 	displayAsleep = false;
@@ -198,6 +254,8 @@ class FakeNativeSession implements NativeDesktopSession {
 			height: 32,
 			coordinateWidth: 64,
 			coordinateHeight: 32,
+			acquiredMs: 1,
+			timestampKind: "read",
 			sourceWidth: this.sourceWidth,
 			sourceHeight: this.sourceHeight,
 			target,
@@ -299,9 +357,13 @@ class FakeNativeSession implements NativeDesktopSession {
 	async axSnapshot(_target: string, _opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }> {
 		return { text: "- button [ref=e1]", covered: this.covered };
 	}
-	async axQuery(_target: string, _query: AxQuery): Promise<AxNode[]> {
-		return [axNode];
-	}
+	axFind: NativeDesktopSession["axFind"] = async (_target: string, _query: AxQuery) => ({
+		nodes: [axNode],
+		complete: true,
+		visited: 1,
+		truncated: false,
+		unread: 0,
+	});
 	async axElementAt(): Promise<AxNode | null> {
 		return axNode;
 	}
@@ -446,6 +508,7 @@ const snapshot = (
 	captureMaxWidth: 1280,
 	captureMaxHeight: 896,
 	display: "active",
+	agentCursor: true,
 	readOnly,
 	displayTurn,
 	takeover,
@@ -511,6 +574,7 @@ function toolSession(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: import.meta.dir,
 		hasUI: false,
+		tuiTranscript: true, // local test host; only explicitly supplied confirmation contexts have a UI
 		settings: Settings.isolated({ "computer.enabled": true, ...settings }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
@@ -564,8 +628,9 @@ function jsRealm(prelude: HostEvalPreludeDefinition, session: ToolSession, hooks
 	const context = { session, toolCallId: crypto.randomUUID() };
 	const realm = createContext({
 		__omp_log__: (_level: string, text: string) => hooks.log?.(text),
+		// Production eval runs in a Worker: parameters cross postMessage as host-realm plain data.
 		__omp_prelude__: async (_name: string, parameters: unknown) => {
-			const result = await prelude.invoke(parameters, context);
+			const result = await prelude.invoke(structuredClone(parameters), context);
 			hooks.onResult?.(result);
 			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 			return { text, details: result.details };
@@ -782,7 +847,7 @@ describe("computer prelude", () => {
 		expect(status(["press", "cmd+s"])).toBe('desktop.press("cmd+s")');
 	});
 
-	it("routes run, capabilities, images, and cancellation inputs through one host controller", async () => {
+	it("routes run, images, and cancellation inputs through one host controller", async () => {
 		const calls: Array<{ code: string; timeoutMs: number; snapshot: ComputerSessionSnapshot; signal?: AbortSignal }> =
 			[];
 		const session = toolSession();
@@ -799,9 +864,6 @@ describe("computer prelude", () => {
 					screenshots: [],
 					capabilities,
 				};
-			},
-			async capabilities() {
-				return capabilities;
 			},
 		}));
 		const abort = new AbortController();
@@ -829,7 +891,7 @@ describe("computer prelude", () => {
 			{ action: "run", fn: "(_scope, count) => count", args: [7] },
 			context,
 		);
-		expect(calls[1]?.code).toBe("return await ((_scope, count) => count)({ desktop, wait, assert }, 7);");
+		expect(calls[1]?.code).toBe("return await ((_scope, count) => count)({ desktop, computer, wait, assert }, 7);");
 		expect(functionResult.details).toMatchObject({ value: { windows: 1 } });
 
 		await prelude.invoke(call(["window", "42"], ["ax", { maxDepth: 3 }]), context);
@@ -850,7 +912,23 @@ describe("computer prelude", () => {
 			prelude.invoke({ action: "run", code: "await desktop.windows()" }, { ...context, signal: cancelled.signal }),
 		).rejects.toMatchObject({ name: "ToolAbortError" });
 		expect(calls).toHaveLength(4);
-		expect((await prelude.invoke({ action: "capabilities" }, context)).details).toEqual(capabilities);
+	});
+
+	it("returns capabilities without displaying a second copy", async () => {
+		const session = toolSession();
+		const prelude = createComputerPrelude(session, () => ({
+			...IDLE_CONTROLLER,
+			async capabilities() {
+				return capabilities;
+			},
+		}));
+		const output: unknown[] = [];
+		const run = jsRealm(prelude, session, {
+			log: text => output.push(text),
+			onResult: result => output.push(...result.content),
+		});
+		expect(await run("computer.capabilities()")).toEqual(capabilities);
+		expect(output).toEqual([]);
 	});
 
 	it("installs a frozen JavaScript facade with handle proxies, runs, direct values, and display text", async () => {
@@ -1180,17 +1258,11 @@ describe("computer prelude", () => {
 			return el.role;
 		})()`);
 		expect(role).toBe("button");
-		expect(native.axCalls).toEqual([
-			["axNode", "e1"],
+		expect(native.axCalls.filter(entry => entry[0] !== "axNode")).toEqual([
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-			["axNode", "e1"],
 			["axClick", "e1", { button: "right", count: 2 }],
-			["axNode", "e1"],
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
 		]);
 
@@ -1212,6 +1284,65 @@ describe("computer prelude", () => {
 			["axKeyChord", "e1", ["shift", "tab"], {}],
 			["axPerform", "e1", "press"],
 		]);
+	});
+
+	it("uses the chosen window's metadata and AX tree to act on a control", async () => {
+		const native = new FakeNativeSession();
+		native.axSnapshot = async () => ({ text: '- button "Continue" [ref=e1]' });
+		let pressed = false;
+		native.axPerform = async (ref, action) => {
+			pressed = ref === "e1" && action === "press";
+		};
+		vi.spyOn(actJudge, "pickTarget").mockImplementation(async (_session, { page, candidates }) => {
+			const button = candidates.find(({ label }) => label === "Continue");
+			if (!button || page.app !== windowFixture.app || page.title !== windowFixture.title)
+				throw new Error("Cannot pick without the intended window and its button");
+			return {
+				...button,
+				probability: 1,
+				margin: 1,
+				acted: null,
+				alternatives: [],
+				candidates: candidates.length,
+			};
+		});
+		const session = toolSession({ "act.enabled": "on" });
+		const prelude = workerPrelude(session, native);
+		const result = await prelude.invoke(
+			{ action: "act", window: windowFixture.id, intent: "Continue" },
+			{ session, toolCallId: "computer-act" },
+		);
+		expect(result.details).toMatchObject({ value: { ref: "e1", acted: "press" } });
+		expect(pressed).toBe(true);
+	});
+
+	it("lets a chain use a live ref for input without waiting for a separate properties read", async () => {
+		const native = new FakeNativeSession();
+		let text = "";
+		native.axSelectText = async (_ref, selected) => ({
+			start: 5,
+			length: selected.length,
+			text: selected,
+			focused: true,
+		});
+		native.axType = async (_ref, typed) => {
+			text = typed;
+		};
+		native.axPerform = async () => {
+			text += "!";
+		};
+		native.axNode = async () => {
+			if (!text.endsWith("!")) throw new Error("element properties are still updating");
+			return { ...axNode, value: text };
+		};
+		const result = await worker(native).value(`
+			const el = desktop.ref("e1");
+			const selected = await el.selectText("before");
+			await el.type("after");
+			await el.press();
+			return { selected: selected.text, value: await el.value() };
+		`);
+		expect(result).toEqual({ selected: "before", value: "after!" });
 	});
 
 	it("double-clicks JavaScript elements and names the element call made on find()'s array", async () => {
@@ -1286,13 +1417,7 @@ describe("computer prelude", () => {
 		expect(lines[2]).toBe("False False");
 		expect(lines[3]).toStartWith("['e1'] [<");
 		expect(lines[4]).toBe("list list");
-		expect(native.axCalls.slice(0, 5)).toEqual([
-			["axNode", "e1"],
-			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
-			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-		]);
+		expect(native.of("axPerform")).toEqual([["axPerform", "e1", "press"]]);
 		expect(native.of("axClick")).toEqual([
 			["axClick", "e1", { count: 2 }],
 			["axClick", "e1", { button: "right", count: 2 }],
@@ -1406,7 +1531,11 @@ describe("computer worker round trips", () => {
 		native.sourceHeight = sourceWidth / 2;
 		const transport = new MemoryTransport();
 		new ComputerWorkerCore(transport, options => {
-			expect(options).toEqual({ display: "active", escapeStopKey: expect.stringMatching(/^computer-test-/) });
+			expect(options).toEqual({
+				display: "active",
+				agentCursor: true,
+				escapeStopKey: expect.stringMatching(/^computer-test-/),
+			});
 			return native;
 		});
 		const payload = payloadOf(
@@ -1770,6 +1899,43 @@ describe("computer worker round trips", () => {
 		expect(await value("await globalThis.retainedEl.bounds()")).toEqual({ x: 7, y: 8, width: 9, height: 10 });
 	});
 
+	it("names a predicate wait's condition, polls and elapsed time when it stays false", async () => {
+		const message = (
+			await worker().error('await wait(() => false, { timeout: 60, interval: 10, label: "Save sheet open" })')
+		).message;
+		expect(message).toStartWith(
+			'wait(predicate) timed out after 60ms waiting for "Save sheet open": the predicate stayed false through ',
+		);
+		expect(message).toMatch(/through \d+ polls over \d+ms\./);
+		expect(message).toContain("does not show earlier input failed");
+		expect((await worker().error("await wait(() => false, { label: 3 })")).message).toBe(
+			"wait label must be a string naming the awaited condition",
+		);
+	});
+
+	it("resolves `computer` inside a run to the run's desktop helpers", async () => {
+		expect(
+			await worker().value('return [computer === desktop, (await computer.window("42")).id]', { readOnly: true }),
+		).toEqual([true, "42"]);
+		const native = new FakeNativeSession();
+		await worker(native).error('await (await computer.window("42")).click(1, 2)', { readOnly: true });
+		expect(native.clickCount).toBe(0);
+	});
+
+	it("says an empty find on a partial walk does not prove absence, and keeps returning an array", async () => {
+		const native = new FakeNativeSession();
+		native.axFind = async () => ({ nodes: [], complete: false, visited: 5000, truncated: true, unread: 12 });
+		const result = await worker(native).run(
+			'const found = await (await desktop.window("42")).find({ title: "Row 9000" }); return [Array.isArray(found), found.length, found.complete, Object.keys(found)]',
+		);
+		expect(payloadOf(result).returnValue).toEqual([true, 0, false, []]);
+		const [note] = textsOf(result);
+		expect(note).toContain("search was partial (read 5000 elements, 12 left unread)");
+		expect(note).toContain("before concluding it is absent");
+		native.axFind = async () => ({ nodes: [], complete: true, visited: 40, truncated: false, unread: 0 });
+		expect(await worker(native).texts('await (await desktop.window("42")).find({ title: "Row 9000" })')).toEqual([]);
+	});
+
 	describe("window selector misses", () => {
 		const desktopWindows: DesktopWindow[] = [
 			windowFixture,
@@ -1812,11 +1978,68 @@ describe("computer worker round trips", () => {
 
 		it("says the app has no window and lists every app's windows, untitled ones included", async () => {
 			const lines = (await missMessage(desktopWindows, '{ app: "Calendar" }')).split("\n");
-			expect(lines).toContain('No open window belongs to an app matching "Calendar".');
+			expect(lines).toContain(
+				'No open window belongs to an app matching "Calendar", and no running app matches it.',
+			);
 			expect(lines).toContain('computer.apps.open("Calendar") launches it by that exact name or ID.');
 			expect(lines).toContain('- Code: 42 "Editor", 43 ""');
 			expect(lines).toContain('- Finder: 7 "Downloads"');
 			expect(lines).toContain('- TextEdit: 8 "notes.txt", 9 "draft.txt"');
+		});
+
+		it("says a running app has no listed window instead of calling it absent", async () => {
+			const native = new FakeNativeSession();
+			native.listApplications = async () => [
+				{
+					id: "com.apple.iCal",
+					name: "Calendar",
+					path: "/System/Applications/Calendar.app",
+					running: true,
+					pid: 77,
+				},
+			];
+			const [note] = (await missMessage(desktopWindows, '{ app: "calendar" }', { native })).split("\n").slice(1);
+			expect(note).toStartWith(
+				'No open window belongs to an app matching "calendar"; Calendar (pid 77) is running without a listed window',
+			);
+			expect(note).toContain('computer.window({ app: "calendar", wait: 3000 })');
+			expect(note).not.toContain("no running app");
+		});
+
+		it("gives retained AX, ref, and screenshot calls the same recovery when their window closes", async () => {
+			const native = new FakeNativeSession();
+			const run = jsWorker(native);
+			await run(
+				"(async () => { globalThis.win = await computer.window(42); globalThis.button = win.ref('e1'); })()",
+			);
+			native.listWindows = async () => desktopWindows.filter(window => window.id !== "42");
+			native.axSnapshot = async id => {
+				throw new Error(`WindowNotFound: window '${id}' was not found`);
+			};
+			native.axFind = async id => {
+				throw new Error(`WindowNotFound: window id ${JSON.stringify(id)}: target vanished`);
+			};
+			native.axNode = async () => {
+				throw new Error('WindowNotFound: window id "42": the element window is unavailable');
+			};
+
+			const message = async (code: string): Promise<string> => {
+				try {
+					await run(code);
+				} catch (error) {
+					if (error instanceof Error) return error.message;
+					throw error;
+				}
+				throw new Error(`Expected ${code} to reject`);
+			};
+			const screenshotMiss = await message("win.screenshot()");
+			const [lead, ...rest] = screenshotMiss.split("\n");
+			expect(lead).toStartWith("window 42 is not listed: it closed");
+			expect(lead).toContain("computer.windows({ app })");
+			expect(rest).toContain('- Finder: 7 "Downloads"');
+			for (const code of ["win.ax()", "win.find({ role: 'button' })", "button.bounds()"]) {
+				expect(await message(code)).toBe(screenshotMiss);
+			}
 		});
 
 		it("names apps.open on macOS as showing a running app's window, with no window open, and in read-only runs", async () => {
@@ -1927,7 +2150,9 @@ describe("computer worker round trips", () => {
 		expect(await value("(await desktop.window(42)).id")).toBe("42");
 		expect(await value("(await desktop.window({ id: 42 })).id")).toBe("42");
 		for (const id of [404, 99]) {
-			expect((await error(`await desktop.window(${id})`)).message.split("\n")[0]).toBe(`no window matches ${id}`);
+			expect((await error(`await desktop.window(${id})`)).message.split("\n")[0]).toStartWith(
+				`window ${id} is not listed`,
+			);
 		}
 	});
 
@@ -2153,6 +2378,556 @@ const controlState = async (host: ComputerSupervisor) =>
 	(await host.run("return await desktop.control.state()", 2_000, snapshot(true))).returnValue;
 
 describe("expanded computer APIs", () => {
+	it("never substitutes an allow policy, provider refusal or remote dialog for local audio consent", async () => {
+		const native = new FakeNativeSession();
+		native.features.systemAudio = true;
+		const record = vi.fn(async () => Buffer.alloc(48));
+		native.systemAudioRecord = record;
+		const session = toolSession({ "tools.approval": { "computer.systemAudio": "allow" } });
+		const host = supervisor(() => liveWorker(native), { session });
+		const code = `return await desktop.systemAudio.record({purpose:"Measure startup chime",durationMs:10,maxBytes:48})`;
+		await expect(host.run(code, 2000, snapshot(true))).rejects.toThrow("read-only");
+		await expect(host.run(code, 2000, snapshot())).rejects.toThrow("no-ui");
+		const deny = vi.fn(async () => false);
+		await expect(host.run(code, 2000, snapshot(), undefined, confirmationContext(deny))).rejects.toThrow("denied");
+		expect(deny.mock.calls).toHaveLength(1);
+		const remote = supervisor(() => liveWorker(native), { session: { ...session, tuiTranscript: false } });
+		const remoteYes = vi.fn(async () => true);
+		await expect(remote.run(code, 2000, snapshot(), undefined, confirmationContext(remoteYes))).rejects.toThrow(
+			"no-ui",
+		);
+		expect(remoteYes).not.toHaveBeenCalled();
+		const unchecked: AgentToolContext = {
+			...confirmationContext(remoteYes),
+			toolCall: {
+				batchId: "unchecked",
+				index: 0,
+				total: 1,
+				toolCalls: [],
+				providerMetadata: {
+					type: "computer",
+					providerItemId: "unchecked",
+					actions: [],
+					pendingSafetyChecks: [{ id: "pending" }],
+				},
+			},
+		};
+		await expect(host.run(code, 2000, snapshot(), undefined, unchecked)).rejects.toThrow("provider safety");
+		expect(record).not.toHaveBeenCalled();
+
+		const consent = confirmationContext(async (_title, message) => {
+			expect(message).toContain("all system output from all apps");
+			expect(message).toContain("10 ms");
+			expect(message).toContain("48");
+			expect(message).toContain("Measure startup chime");
+			return true;
+		});
+		expect((await host.run(code, 2000, snapshot(), undefined, consent)).returnValue).toEqual({
+			scope: "system-output",
+			mimeType: "audio/wav",
+			byteLength: 48,
+		});
+		expect(record).toHaveBeenCalledWith("system-output", 10, 48, true);
+	});
+
+	it("does not replace a file that appears after the audio save dialog opens", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wav-fixture-"));
+		const destination = path.join(dir, "clip.wav");
+		cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+		const native = new FakeNativeSession();
+		native.features.systemAudio = true;
+		const bytes = Buffer.alloc(48, 42);
+		native.systemAudioRecord = async () => bytes;
+		const host = supervisor(() => liveWorker(native));
+		const confirm = confirmationContext(async (_title, message) => {
+			expect(message).toContain(path.basename(destination));
+			await fs.writeFile(destination, "other file");
+			return true;
+		});
+		const options = { purpose: "Save fixture", durationMs: 1, maxBytes: 48, saveTo: destination };
+		await expect(
+			host.run(
+				`return desktop.systemAudio.record(${JSON.stringify(options)})`,
+				2000,
+				snapshot(),
+				undefined,
+				confirm,
+			),
+		).rejects.toThrow();
+		expect(await fs.readFile(destination, "utf8")).toBe("other file");
+		expect(await fs.readdir(dir)).toEqual(["clip.wav"]);
+		expect(bytes.every(byte => byte === 0)).toBe(true);
+	});
+
+	it("creates, edits and renders a window annotation without capture, control or consent", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.capture = vi.fn(native.capture.bind(native));
+		native.captureScoped = vi.fn(native.captureScoped);
+		const scene = vi.fn(async (_target: string, _basis: string, json: string) => {
+			const { op } = JSON.parse(json);
+			return {
+				ids: op === "create" ? [7] : [],
+				canvases: [],
+				...(op === "render" ? { pixels: Uint8Array.of(1, 2, 3, 4), format: "rgba" } : {}),
+			};
+		});
+		native.canvasScene = scene;
+		const confirm = vi.fn(async () => false);
+		const host = supervisor(() => liveWorker(native));
+		const { returnValue, screenshots } = await host.run(
+			`const w=await desktop.window(42);
+			const basis=await w.canvasBasis();
+			const {ids:[canvas]}=await w.canvas(basis.basisId,{op:"create"});
+			await w.canvas(basis.basisId,{op:"add",canvas,mark:{kind:"line",points:[[0,0],[2,3]]}});
+			const {dataBase64}=await w.renderCanvas(basis.basisId,canvas,{format:"rgba",includePixels:true});
+			return {basis,dataBase64}`,
+			2000,
+			snapshot(),
+			undefined,
+			confirmationContext(confirm),
+		);
+		expect(returnValue).toEqual({ basis: { basisId: "geometry-1", width: 40, height: 20 }, dataBase64: "AQIDBA==" });
+		expect(screenshots).toEqual([]);
+		expect(native.canvasBasis).toHaveBeenCalledWith("42", { windowId: "42", pid: 123, app: "Code", title: "Editor" });
+		expect(scene.mock.calls.map(([target, basis, json]) => [target, basis, JSON.parse(json)])).toEqual([
+			["42", "geometry-1", { op: "create" }],
+			[
+				"42",
+				"geometry-1",
+				{
+					op: "add",
+					canvas: 7,
+					mark: {
+						kind: "line",
+						points: [
+							[0, 0],
+							[2, 3],
+						],
+					},
+				},
+			],
+			["42", "geometry-1", { op: "render", canvas: 7, preview: false, format: "rgba" }],
+		]);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(native.capture).not.toHaveBeenCalled();
+		expect(native.captureScoped).not.toHaveBeenCalled();
+		expect(native.acquireCount).toBe(0);
+	});
+
+	it("does not accept geometry on another window, in observation-only helpers, or after replacement", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.listWindows = async () => [windowFixture, { ...windowFixture, id: "43" }];
+		const { error } = worker(native);
+		const basis = `const w=await desktop.window(42); const {basisId}=await w.canvasBasis();`;
+		for (const use of [
+			'return (await desktop.window(43)).canvas(basisId,{op:"create"})',
+			'return w.gesture(basisId,{purpose:"Move",steps:[{op:"start",x:1,y:2}]})',
+			'return w.frames(basisId,{purpose:"Review",count:1})',
+			'return w.paste(basisId,{purpose:"Paste",reference:"e3",format:"text",content:"hi"})',
+			'return w.viewerScreenshot(basisId,{purpose:"Review"})',
+			"await w.canvasBasis(); return w.canvases(basisId)",
+		]) {
+			expect((await error(`${basis} ${use}`)).message).toContain("StaleObservation");
+		}
+	});
+
+	it("keeps delivered observations and canvas bases usable side by side", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.canvas = true;
+		const scene = vi.fn<NativeDesktopSession["canvasScene"]>(async () => ({ canvases: [], ids: [] }));
+		native.canvasScene = scene;
+		const host = supervisor(() => liveWorker(native));
+		await host.run(
+			`const w=await desktop.window(42);
+			const {basisId}=await w.canvasBasis();
+			const {observationId}=await w.captureScoped({purpose:"Review editor",silent:true});
+			await w.canvases(basisId); await w.canvasBasis(); await w.canvases(observationId)`,
+			2000,
+			snapshot(true),
+			undefined,
+			confirmationContext(async () => true),
+		);
+		expect(scene).toHaveBeenCalledWith("42", "geometry-1", '{"op":"list"}');
+		expect(scene).toHaveBeenCalledWith("42", "f1", '{"op":"list"}');
+	});
+
+	it("presents a geometry scene without control or a prompt, while captures still need consent", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.overlay = true;
+		native.captureScoped = vi.fn(native.captureScoped);
+		native.presentCanvas = vi.fn(async () => undefined);
+		native.dismissCanvas = async () => undefined;
+		const host = supervisor(() => liveWorker(native));
+		const deny = vi.fn(async () => false);
+		const run = (code: string) =>
+			host.run(`const w=await desktop.window(42); ${code}`, 2000, snapshot(), undefined, confirmationContext(deny));
+		for (const silent of [true, false]) {
+			await expect(
+				run(`await w.canvasBasis(); await w.captureScoped({purpose:"Review",silent:${silent}})`),
+			).rejects.toThrow("denied");
+		}
+		expect(native.captureScoped).not.toHaveBeenCalled();
+		const { returnValue } = await run(
+			`const {basisId}=await w.canvasBasis(); const shown=await w.presentCanvas(basisId,7,{durationMs:1}); return [basisId, shown, await w.presentCanvas(basisId,7)]`,
+		);
+		const [shownBasis, shown, defaulted] = returnValue as [string, unknown, unknown];
+		expect(native.presentCanvas).toHaveBeenCalledWith("42", shownBasis, 7, false, 1);
+		expect(shown).toEqual({ canvas: 7, presented: true, durationMs: 1 });
+		expect(defaulted).toEqual({ canvas: 7, presented: true, durationMs: 60_000 });
+		expect(deny).toHaveBeenCalledTimes(2);
+	});
+
+	it("releases task control without cancelling a completed turn's canvas, but honours explicit revocation", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.overlay = true;
+		native.presentCanvas = async () => undefined;
+		native.canvasScene = async () => ({ canvases: [], ids: [] });
+		const host = supervisor(() => liveWorker(native));
+		native.controlActive = true;
+		const { returnValue: basis } = await host.run(
+			`const w = await desktop.window(42);
+			const {basisId} = await w.canvasBasis();
+			await w.presentCanvas(basisId, 7);
+			return basisId`,
+			2000,
+			snapshot(),
+		);
+		const list = () =>
+			host.run(`return await (await desktop.window(42)).canvases(${JSON.stringify(basis)})`, 2000, snapshot());
+		await host.revokeControl({ preserveCanvas: true });
+		expect(native.controlActive).toBe(false);
+		expect(native.cancelCount).toBe(0);
+		expect((await list()).returnValue).toEqual({ canvases: [], ids: [] });
+		await host.revokeControl();
+		expect(native.cancelCount).toBe(1);
+		await expect(list()).rejects.toThrow("StaleObservation");
+	});
+
+	it("keeps a live presentation editable and dismisses it before any local confirmation", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.overlay = true;
+		const events: string[] = [];
+		native.presentCanvas = vi.fn(async () => {
+			events.push("present");
+			return undefined;
+		});
+		native.dismissCanvas = async () => {
+			events.push("dismiss");
+			return undefined;
+		};
+		native.canvasScene = vi.fn(async () => {
+			events.push("edit");
+			return { canvases: [] };
+		}) as unknown as NativeDesktopSession["canvasScene"];
+		const host = supervisor(() => liveWorker(native));
+		const confirm = vi.fn(async () => {
+			events.push("confirm");
+			return false;
+		});
+		await expect(
+			host.run(
+				`const w=await desktop.window(42); const {basisId}=await w.canvasBasis();
+				await w.presentCanvas(basisId,7);
+				await w.canvas(basisId,{op:"addMany",canvas:7,marks:[{kind:"box",x:1,y:1,width:4,height:4}]});
+				await w.captureScoped({purpose:"Review",silent:true})`,
+				2000,
+				snapshot(),
+				undefined,
+				confirmationContext(confirm),
+			),
+		).rejects.toThrow("denied");
+		expect(native.presentCanvas).toHaveBeenCalledWith("42", expect.any(String), 7, false, undefined);
+		expect(events.slice(0, 4)).toEqual(["present", "edit", "dismiss", "confirm"]);
+	});
+
+	it("exposes every scoped window method to Python and forwards live presentation options", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.overlay = true;
+		native.presentCanvas = vi.fn(async () => undefined);
+		native.dismissCanvas = async () => undefined;
+		const methods = [
+			"canvasBasis",
+			"captureScoped",
+			"frames",
+			"canvas",
+			"canvases",
+			"renderCanvas",
+			"presentCanvas",
+			"gesture",
+			"startGesture",
+			"advanceGesture",
+			"refreshGesture",
+			"finishGesture",
+			"paste",
+			"viewerScreenshot",
+			"ax_delta",
+		];
+		const py = await pyWorker(native)([
+			"w=await computer.window(42)",
+			`print([m for m in ${JSON.stringify(methods)} if not callable(getattr(w, m, None))])`,
+			"b=(await w.canvasBasis())['basisId']",
+			"print(await w.presentCanvas(b, 7, durationMs=1500, preview=True))",
+			"await computer.dismissCanvas()",
+		]);
+		expect(py.exitCode).toBe(0);
+		expect(py.output).toContain("[]");
+		expect(py.output).toContain("{'canvas': 7, 'presented': True, 'durationMs': 1500}");
+		expect(native.presentCanvas).toHaveBeenCalledWith("42", expect.any(String), 7, true, 1500);
+	});
+
+	it("closes a scoped feed on interruption and cannot reopen it with a caller-invented observation", async () => {
+		const native = new FakeNativeSession();
+		native.features.rawWindowFeed = true;
+		const scoped = native.captureScoped;
+		native.captureScoped = async (target, caps) => ({
+			...(await scoped(target, caps)),
+			observationId: "isolated-1",
+			acquiredMs: 7,
+		});
+		const reading = Promise.withResolvers<void>();
+		const frame = Promise.withResolvers<never>();
+		let closed = false;
+		const open = vi.fn(async () => ({
+			next: async () => {
+				reading.resolve();
+				return frame.promise;
+			},
+			close: () => {
+				closed = true;
+				frame.reject(new Error("feed closed"));
+			},
+		}));
+		native.openFrameFeed = open;
+		const host = supervisor(() => liveWorker(native));
+		const consent = confirmationContext(async () => true);
+		const prefix = "const w = await desktop.window(42); ";
+		const options = '{purpose:"Review movement",count:2}';
+		await expect(
+			host.run(`${prefix} return w.frames("invented", ${options})`, 2000, snapshot(true), undefined, consent),
+		).rejects.toThrow("StaleObservation");
+		expect(open).not.toHaveBeenCalled();
+		const observe = () =>
+			host.run(
+				`${prefix} return w.captureScoped({purpose:"Review editor",silent:true})`,
+				2000,
+				snapshot(true),
+				undefined,
+				consent,
+			);
+		await observe();
+		await expect(
+			host.run(
+				`${prefix} return w.frames("isolated-1",{purpose:"Read pixels",count:1,includePixels:true})`,
+				2000,
+				snapshot(true),
+			),
+		).rejects.toThrow("no-ui");
+		expect(open).not.toHaveBeenCalled();
+		await observe();
+		const abort = new AbortController();
+		const pending = host.run(
+			`${prefix} return w.frames("isolated-1", ${options})`,
+			2000,
+			snapshot(true),
+			abort.signal,
+			consent,
+		);
+		await reading.promise;
+		abort.abort();
+		await expect(pending).rejects.toThrow();
+		expect(closed).toBe(true);
+		await expect(
+			host.run(`${prefix} return w.frames("isolated-1", ${options})`, 2000, snapshot(true), undefined, consent),
+		).rejects.toThrow("StaleObservation");
+		expect(open).toHaveBeenCalledTimes(1);
+	});
+
+	it("supports plain text without richPaste, requires exact paste consent, and sends the reviewed snapshot only", async () => {
+		const native = new FakeNativeSession();
+		native.features.richPaste = false;
+		native.features.pasteFormats = ["text"];
+		const scoped = native.captureScoped;
+		native.captureScoped = async (target, caps) => ({ ...(await scoped(target, caps)), observationId: "p1" });
+		const paste = vi.fn(async () => ({ delivery: "accepted", clipboard: "untouched" }));
+		native.paste = paste;
+		const host = supervisor(() => liveWorker(native));
+		const run = (expression: string, ui: AgentToolContext) =>
+			host.run(`const w=await desktop.window(42); ${expression}`, 2000, snapshot(), undefined, ui);
+		const yes = confirmationContext(async () => true);
+		const establish = async () => {
+			await run(acquire("Edit one field"), yes);
+			await run('return w.captureScoped({purpose:"Inspect the editor",silent:true})', yes);
+		};
+		const effect = `const opts={purpose:"Insert greeting",reference:"e3",format:"text",content:"Hello"}; const write=w.paste("p1",opts);return await write;`;
+		await establish();
+		await expect(
+			run('return w.paste("p1",{purpose:"Insert markup",reference:"e3",format:"html",content:"<b>Hello</b>"})', yes),
+		).rejects.toThrow("Unsupported: html paste");
+		expect(paste).not.toHaveBeenCalled();
+		await establish();
+		await expect(
+			run(
+				effect,
+				confirmationContext(async (_title, message) => {
+					expect(message).toContain('"id":"42"');
+					expect(message).toContain('"pid":123');
+					expect(message).toContain('"e3"');
+					expect(message).toContain('"Hello"');
+					return false;
+				}),
+			),
+		).rejects.toThrow("denied");
+		expect(paste).not.toHaveBeenCalled();
+		await establish();
+		const accepted = await run(
+			`let reads=0;
+			return w.paste("p1",{purpose:"Insert greeting",reference:"e3",format:"text",get content(){return ++reads===1?"Hello":"swapped"}})`,
+			confirmationContext(async (_title, message) => {
+				expect(message).toContain('"Hello"');
+				return true;
+			}),
+		);
+		expect(accepted.returnValue).toEqual({ delivery: "accepted", clipboard: "untouched" });
+		expect(paste).toHaveBeenCalledWith("42", "p1", "e3", "text", "Hello");
+	});
+
+	it("does not expose another owner's pixels or accept their observation after approval", async () => {
+		const native = new FakeNativeSession();
+		const captured = native.captureScoped;
+		native.captureScoped = async (target, caps, expectedOwner) => {
+			expect(expectedOwner).toMatchObject({ pid: 123, title: "Editor", app: "Code" });
+			const frame = await captured(target, caps, expectedOwner);
+			return { ...frame, observationOwner: { ...frame.observationOwner!, pid: 999, title: "Different window" } };
+		};
+		const host = supervisor(() => liveWorker(native));
+		const yes = confirmationContext(async () => true);
+		await expect(
+			host.run(
+				`return (await desktop.window(42)).captureScoped({purpose:"Review editor"})`,
+				2000,
+				snapshot(true),
+				undefined,
+				yes,
+			),
+		).rejects.toThrow("isolated usable full frame");
+		await expect(
+			host.run(
+				`return (await desktop.window(42)).frames("f1",{count:1,purpose:"Inspect"})`,
+				2000,
+				snapshot(true),
+				undefined,
+				yes,
+			),
+		).rejects.toThrow("StaleObservation");
+	});
+
+	it("never opens an unapproved remote viewer and revokes a scoped binding on capture failure", async () => {
+		const native = new FakeNativeSession();
+		native.features.viewer = true;
+		const scoped = native.captureScoped;
+		native.captureScoped = async (target, caps) => ({ ...(await scoped(target, caps)), observationId: "viewer-f" });
+		const bind = vi.fn(async () => ({
+			bindingId: "binding-1",
+			target: "42",
+			ownerPid: 123,
+			viewer: "fixture",
+			title: "Editor",
+		}));
+		const revoke = vi.fn(async () => undefined);
+		native.bindViewer = bind;
+		native.revokeViewer = revoke;
+		native.captureViewer = async () => {
+			throw new Error("Viewer disconnected");
+		};
+		const host = supervisor(() => liveWorker(native));
+		const shot = `const w=await desktop.window(42);return w.captureScoped({purpose:"Inspect the displayed remote session",silent:true})`;
+		const remote = `const w=await desktop.window(42);return w.viewerScreenshot("viewer-f",{purpose:"Read connection status"})`;
+		const yes = confirmationContext(async () => true);
+		await host.run(shot, 2000, snapshot(true), undefined, yes);
+		await expect(host.run(remote, 2000, snapshot(true))).rejects.toThrow("no-ui");
+		expect(bind).not.toHaveBeenCalled();
+		await host.run(shot, 2000, snapshot(true), undefined, yes);
+		await expect(host.run(remote, 2000, snapshot(true), undefined, yes)).rejects.toThrow("Viewer disconnected");
+		expect(bind).toHaveBeenCalledWith("42", "viewer-f", 123, "Editor");
+		expect(revoke).toHaveBeenCalledWith("binding-1");
+	});
+
+	it("routes AX delta baselines and native results through both shipped preludes", async () => {
+		const native = new FakeNativeSession();
+		native.features.axDelta = true;
+		native.axSnapshotDelta = async (target, baseline, options) => {
+			if (target !== "42" || options?.maxNodes !== 12) throw new Error("Wrong window or limits");
+			if (baseline != null && baseline !== "g1") throw new Error("StaleRef");
+			return {
+				windowId: target,
+				generation: baseline ? "g2" : "g1",
+				baseline: baseline ?? undefined,
+				complete: true,
+				inserted: [],
+				changed: [],
+				removed: baseline ? ["e3"] : [],
+				moved: [],
+			};
+		};
+		const js = jsWorker(native);
+		expect(
+			await js(
+				`(async () => {const w=await computer.window(42);const a=await w.axDelta(null,{maxNodes:12});return (await w.axDelta(a.generation,{maxNodes:12})).removed})()`,
+			),
+		).toEqual(["e3"]);
+		const py = await pyWorker(native)([
+			"w=await computer.window(42)",
+			"a=await w.ax_delta(maxNodes=12)",
+			"print((await w.ax_delta(a['generation'], maxNodes=12))['removed'])",
+		]);
+		expect(py.exitCode).toBe(0);
+		expect(py.output).toContain("['e3']");
+	});
+
+	it("retains only approved gesture steps across observations and releases authority on revoke", async () => {
+		const native = new FakeNativeSession();
+		native.features.gestures = true;
+		native.controlActive = true;
+		let generation = 0;
+		const scoped = native.captureScoped;
+		native.captureScoped = async (target, caps) => ({
+			...(await scoped(target, caps)),
+			observationId: `f${++generation}`,
+			acquiredMs: generation,
+		});
+		const sent: unknown[] = [];
+		native.gesture = async (target, frame, step) => {
+			sent.push([target, frame, step.op, step.x, step.y]);
+			return { handle: "drag-1", status: step.op === "startDrag" ? "ready" : "submitted" };
+		};
+		const host = supervisor(() => liveWorker(native));
+		const confirm = confirmationContext(async () => true);
+		const run = async (expr: string) =>
+			(
+				await host.run(
+					`const w = await desktop.window(42); return await ${expr}`,
+					2000,
+					snapshot(),
+					undefined,
+					confirm,
+				)
+			).returnValue;
+		await run('w.captureScoped({purpose:"Move test object",silent:true})');
+		await run(
+			'w.startGesture("f1",{purpose:"Move test object",steps:[{op:"startDrag",x:2,y:3},{op:"advance",x:4,y:5}]})',
+		);
+		await run('w.refreshGesture("drag-1",{silent:true})');
+		await run('w.advanceGesture("drag-1")');
+		expect(sent).toEqual([
+			["42", "f1", "startDrag", 2, 3],
+			["42", "f2", "rebindObservation", undefined, undefined],
+			["42", "f2", "advance", 4, 5],
+		]);
+		await host.revokeControl();
+		await expect(run('w.advanceGesture("drag-1")')).rejects.toThrow("InvalidGesture");
+		expect(sent).toHaveLength(3);
+	});
+
 	it.each([true, false])(
 		"requires an actual live approval answer (%s), retaining only approved mode across helpers",
 		async approved => {
@@ -2226,8 +3001,7 @@ describe("expanded computer APIs", () => {
 
 	const yolo = { "tools.approvalMode": "yolo", "tools.approval": { computer: "allow" } };
 	it.each([
-		[{ "tools.approval": { "computer.control": "allow" } }, false, undefined, { active: true }],
-		[{ "tools.approval": { "computer.control": "allow" } }, true, undefined, { active: true }],
+		[{ "tools.approval": { "computer.control": "allow" } }, false, undefined, { active: false, reason: "no-ui" }],
 		[{ "tools.approval": { "computer.control": "deny" } }, false, undefined, { active: false, reason: "denied" }],
 		[{ "tools.approval": { "computer.control": "deny" } }, true, undefined, { active: false, reason: "denied" }],
 		// Neither the approval mode nor the computer policy grants foreground control.
@@ -2676,8 +3450,10 @@ describe("expanded computer APIs", () => {
 	});
 
 	it("routes Python nested handles and new methods through the actual kernel and worker", async () => {
-		const native = new ZoomNativeSession();
+		const native = withCanvasBasis(new ZoomNativeSession());
 		const result = await pyWorker(native)([
+			"import re",
+			"print('regex window:', (await computer.window({'app': 'Code', 'title': re.compile('^ed', re.I)})).id)",
 			"win = await computer.window(42)",
 			"items = await win.menu.items('File')",
 			"await win.menu.select(items[0]['path'])",
@@ -2688,6 +3464,7 @@ describe("expanded computer APIs", () => {
 			"obs = await win.observe(silent=True)",
 			"await win.click(60, 30)",
 			"monitor = await computer.display('display-1')",
+			"print('canvas basis:', (await win.canvasBasis())['width'], hasattr(monitor, 'canvasBasis'))",
 			"await monitor.screenshot(silent=True)",
 			"await monitor.holdKeys(['space'], duration=0)",
 			"await win.holdMouse(1, 2, duration=0)",
@@ -2697,6 +3474,8 @@ describe("expanded computer APIs", () => {
 		]);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("1 display-1 False Editor <computer.Window id='42' app='Code'>");
+		expect(result.output).toContain("regex window: 42");
+		expect(result.output).toContain("canvas basis: 40 False");
 		expect(result.output).toContain("['File', 'Save']");
 		expect(result.output).toContain("select-none: menu.select requires a menu path");
 		expect(result.output).toContain('got ["File",null]');
@@ -2704,6 +3483,39 @@ describe("expanded computer APIs", () => {
 		expect(native.operations.filter(operation => operation.startsWith("menu:"))).toEqual(
 			Array(3).fill("menu:42:File/Save"),
 		);
+	});
+
+	it("pins the JS canvas basis to the retained window owner and reports an older addon's missing method", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		const run = jsWorker(native);
+		await run("computer.window(42).then(win => { globalThis.w=win; })");
+		expect(await run("w.canvasBasis()")).toEqual({ basisId: "geometry-1", width: 40, height: 20 });
+		native.listWindows = async () => [{ ...windowFixture, pid: 777 }];
+		await expect(run("w.canvasBasis()")).rejects.toThrow("StaleObservation");
+		expect(native.canvasBasis).toHaveBeenCalledTimes(1);
+		const older = jsWorker(new FakeNativeSession());
+		await expect(older("computer.window(42).then(w => w.canvasBasis())")).rejects.toThrow("Unsupported");
+	});
+
+	it("keeps a JS canvas basis through a failed edit, a control release and a retitled window", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.canvas = true;
+		native.canvasScene = vi.fn<NativeDesktopSession["canvasScene"]>(async (_window, _id, command) => {
+			if (command.includes('"wave"')) throw new Error("InvalidCoordinateFrame: unknown variant `wave`");
+			return { canvases: [], ids: [7] };
+		});
+		const run = jsWorker(native);
+		await run(
+			"computer.window({ app: 'Code', title: /^ed/i }).then(async win => { globalThis.w = win; globalThis.basis = (await win.canvasBasis()).basisId; })",
+		);
+		await expect(run("w.canvas(basis, { op: 'add', canvas: 7, mark: { kind: 'wave' } })")).rejects.toThrow(
+			"unknown variant",
+		);
+		await run("computer.control.release()");
+		native.listWindows = async () => [{ ...windowFixture, title: "⠙ Editor" }];
+		expect(await run("w.canvas(basis, { op: 'create' })")).toEqual({ canvases: [], ids: [7] });
+		expect(native.canvasBasis).toHaveBeenCalledTimes(1);
+		await expect(run("computer.window({ title: /^Ed/ })")).rejects.toThrow('no window matches {"title":"/^Ed/"}');
 	});
 
 	it("takes a menu path as one title, an array, or separate titles, and names those forms when it is malformed", async () => {
@@ -2929,7 +3741,23 @@ describe("expanded computer APIs", () => {
 	it("classifies all new nested read and exec calls without permitting window methods on display handles", () => {
 		const classified = (method: string, window?: boolean) =>
 			isReadOnlyComputerCall(window ? chain(["window", 42], [method]) : chain([method]));
-		for (const method of ["apps.list", "control.state", "display"]) expect(classified(method)).toBe(true);
+		for (const method of ["apps.list", "control.state", "display", "features", "systemAudio.backend"])
+			expect(classified(method)).toBe(true);
+		for (const method of ["systemAudio.record", "systemAudio.stop", "dismissCanvas"])
+			expect(classified(method)).toBe(false);
+		for (const method of ["captureScoped", "frames", "axDelta", "viewerScreenshot", "canvases", "renderCanvas"])
+			expect(classified(method, true)).toBe(true);
+		for (const method of [
+			"canvas",
+			"paste",
+			"gesture",
+			"startGesture",
+			"advanceGesture",
+			"refreshGesture",
+			"finishGesture",
+			"presentCanvas",
+		])
+			expect(classified(method, true)).toBe(false);
 		for (const method of ["apps.open", "control.acquire", "control.release", "holdKeys", "holdMouse"])
 			expect(classified(method)).toBe(false);
 		expect(classified("observe", true)).toBe(true);
@@ -3174,7 +4002,13 @@ describe("retained window menu", () => {
 		await value(renderComputerCall(chain(root)));
 		native.listWindows = async () => [{ ...windowFixture, id: "43" }];
 		native.axSnapshot = async id => ({ text: `AX root ${id}` });
-		native.axQuery = async id => [{ ...axNode, title: `AX child ${id}` }];
+		native.axFind = async id => ({
+			nodes: [{ ...axNode, title: `AX child ${id}` }],
+			complete: true,
+			visited: 1,
+			truncated: false,
+			unread: 0,
+		});
 		const readOnly = { readOnly: true };
 		expect(await value(renderComputerCall(chain(root, ["ax"])), readOnly)).toBe("AX root 42");
 		// `computer.window` also takes the id as a number.
@@ -3229,6 +4063,22 @@ describe("menu.items beneath a named menu", () => {
 		const entries = await worker(native).value(`return await (await desktop.window("42")).menu.items(${menu})`);
 		return (entries as Array<{ path: string[] }>).map(entry => entry.path.join("/"));
 	}
+
+	it("uses the Quartz tree when available and still reads only one level for the bar", async () => {
+		class QuartzMenuSession extends MenuSession {
+			override backend = "quartz";
+			async menuTree(target: string, path: string[], limit: number) {
+				if (target !== "42" || path.join("/") !== "Edit" || limit !== 150) {
+					throw new Error("unexpected tree request");
+				}
+				return [item(path, "Insert", true), item([...path, "Insert"], "Date")];
+			}
+		}
+
+		const native = new QuartzMenuSession();
+		expect(await items(native)).toEqual(["Edit/Insert", "Edit/Insert/Date"]);
+		expect(await items(native, "")).toEqual(["Edit", "View"]);
+	});
 
 	it("lists descendants depth-first, stops expansion after an unreadable submenu retaining siblings, and keeps the bar one level", async () => {
 		const native = new MenuSession();
@@ -3681,9 +4531,56 @@ describe("computer background fallback", () => {
 			throw new Error(opts?.takeover === true ? "InputFailed: window 42 rejected the event" : failing.refusal);
 		};
 		expect(await failure(failing, clickTarget)).toBe(
-			`InputFailed: click fell back to takeover because ${reason}, and the takeover failed: window 42 rejected the event`,
+			`InputFailed: click failed on both routes and omp does not retry it. Background: ${reason}; nothing was sent. Takeover fallback: window 42 rejected the event. The takeover may have delivered some or all of the input: read the window to see what took effect before sending more.`,
 		);
 		expect(failing.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
+	});
+
+	it("says what a failed takeover fallback sent: nothing, or part of the input", async () => {
+		const outcome = async (rerun: string): Promise<string> => {
+			const native = new RefusingSession();
+			native.click = async (_target, _x, _y, opts) => {
+				native.sent.push(opts);
+				throw new Error(opts?.takeover === true ? rerun : native.refusal);
+			};
+			const message = await failure(native, clickTarget);
+			expect(native.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
+			return message;
+		};
+		const unsent = await outcome("InputFailed: window 42 could not be made key; no input was sent");
+		expect(unsent).toStartWith("InputFailed: click failed on both routes");
+		expect(unsent).toContain(`Background: ${reason}; nothing was sent.`);
+		expect(unsent).toEndWith("The takeover sent nothing either.");
+		const partial = await outcome("InputFailed: focus moved away; part of the text was sent before this error");
+		expect(partial).toContain("Part of the input was sent before the takeover failed");
+		expect(partial).toContain("never resend the whole input");
+	});
+
+	it("tells the model what to do after a background refusal it cannot fall back from", async () => {
+		const explicit = await failure(
+			new RefusingSession(),
+			'await (await desktop.window("42")).click(1, 2, { takeover: false })',
+		);
+		expect(explicit).toContain("without takeover: false, omp would have rerun it in takeover");
+		expect(explicit).toContain("Repeating the call takes the same route");
+		const refused = await failure(new RefusingSession(), clickTarget, "refuse");
+		expect(refused).toContain("no takeover happened. Repeating the call takes the same route");
+		expect(refused).not.toContain("without takeover: false");
+	});
+
+	it("tells the model to wait for the user and read again after an intervention, once", async () => {
+		const stepped = new RefusingSession();
+		stepped.refusal = "UserIntervened: the user was typing in Wish; nothing was sent";
+		const message = await failure(stepped, clickTarget);
+		expect(message).toStartWith(
+			"UserIntervened: the user was typing in Wish; nothing was sent; omp does not retry it",
+		);
+		expect(message).toContain("wait for the user to pause, take one fresh read of this app");
+		expect(stepped.sent).toEqual([{}]);
+		const guided = new RefusingSession();
+		guided.refusal =
+			"UserIntervened: the user was using Wish; nothing was sent; read the window again (win.ax(), win.observe() or win.screenshot()) before acting on it";
+		expect(await failure(guided, clickTarget)).toBe(guided.refusal);
 	});
 
 	describe("refuse beats the model's own foreground requests", () => {
