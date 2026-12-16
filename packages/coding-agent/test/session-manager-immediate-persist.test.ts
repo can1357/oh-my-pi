@@ -248,6 +248,51 @@ describe("SessionManager JSONL software-crash durability", () => {
 		},
 	);
 
+	it("cannot resurrect an explicitly dropped assistant transcript during the successor switch", async () => {
+		const { manager, sessionFile } = createFileSession();
+		manager.appendMessage(assistant("old reply"));
+		await manager.flush();
+		expect(fs.existsSync(sessionFile)).toBe(true);
+		await manager.dropSession(sessionFile);
+		const switching = manager.newSession({ drop: true });
+		manager.appendCustomEntry("session_exit", { pendingToolCalls: [] });
+		manager.flushSync();
+		const next = await switching;
+		if (!next) throw new Error("Missing allocated successor");
+		expect(fs.existsSync(sessionFile)).toBe(false);
+		manager.appendMessage(assistant("new reply"));
+		await manager.close();
+		expect(fs.readFileSync(next, "utf8")).toContain("new reply");
+		expect(fs.readFileSync(next, "utf8")).not.toContain("old reply");
+	});
+
+	it.each(["before unlink", "after unlink"])(
+		"retires a failed drop only when the journal is gone: %s",
+		async where => {
+			const storage = new FileSessionStorage();
+			const { manager, sessionFile } = createFileSession(storage);
+			manager.appendMessage(assistant("saved"));
+			await manager.flush();
+			const failed = new Error("delete interrupted");
+			storage.deleteSessionWithArtifacts = async file => {
+				if (where === "after unlink") await storage.unlink(file);
+				throw failed;
+			};
+			try {
+				await expect(manager.dropSession(sessionFile)).rejects.toBe(failed);
+				manager.appendCustomEntry("session_exit", { pendingToolCalls: [] });
+				await manager.flush();
+				if (where === "after unlink") expect(fs.existsSync(sessionFile)).toBe(false);
+				else {
+					expect(manager.getSessionFile()).toBe(sessionFile);
+					expect(fs.readFileSync(sessionFile, "utf8")).toContain("session_exit");
+				}
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
 	it("clears a failed journal only after an explicit drop", async () => {
 		const { manager, cwd, sessionDir, sessionFile } = createFileSession();
 		fs.rmSync(sessionDir, { recursive: true });

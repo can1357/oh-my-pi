@@ -110,6 +110,82 @@ async function setup(materialize: boolean) {
 }
 
 describe("SessionManager + indexed backend durability", () => {
+	it.each([false, true])("checks the transcript after interrupted indexed deletion (removed: %s)", async removed => {
+		const { backend, storage, manager, sessionFile, user } = await setup(true);
+		const other = manager.cloneCurrentSession();
+		backend.remove = async () => {
+			if (removed) backend.files.delete(sessionFile);
+			throw new Error("removal interrupted");
+		};
+		await expect(manager.dropSession(sessionFile)).rejects.toThrow("removal interrupted");
+		if (removed) {
+			other.appendMessage({ role: "user", content: "second writer", timestamp: 1 });
+			await expect(other.flush()).rejects.toBeInstanceOf(SessionWriteConflictError);
+			expect(backend.files.has(sessionFile)).toBe(false);
+			user("late entry");
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionWriteConflictError);
+			expect(backend.files.has(sessionFile)).toBe(false);
+			backend.remove = async () => {
+				backend.files.delete(sessionFile);
+			};
+			await manager.dropSession(sessionFile);
+			await other.dropSession(sessionFile);
+			expect(storage.existsSync(sessionFile)).toBe(false);
+		} else {
+			user("late entry");
+			await manager.flush();
+			expect(backend.files.get(sessionFile)).toContain("late entry");
+		}
+		await other.close();
+		await manager.close();
+	});
+
+	it.each(["current", "unrelated"])("scopes a pending writer failure to the %s drop", async target => {
+		const { backend, storage, manager, sessionFile, user } = await setup(true);
+		const other = "/sessions/proj/saved.jsonl";
+		storage.writeTextSync(other, "preserved");
+		await storage.drain();
+		const gate = Promise.withResolvers<void>();
+		backend.append = async () => {
+			await gate.promise;
+			throw new Error("pending write failed");
+		};
+		backend.remove = async paths => {
+			for (const file of paths) backend.files.delete(file);
+		};
+		user("discard me");
+		const dropping = manager.dropSession(target === "current" ? sessionFile : other);
+		gate.resolve();
+		if (target === "unrelated") {
+			await expect(dropping).rejects.toThrow("pending write failed");
+			expect(backend.files.has(sessionFile)).toBe(true);
+			await expect(storage.drain()).rejects.toThrow("pending write failed");
+			await manager.dropSession(sessionFile);
+		} else {
+			await dropping;
+		}
+		expect(backend.files.has(sessionFile)).toBe(false);
+		expect(backend.files.get(other)).toBe("preserved");
+		await manager.close();
+	});
+
+	it("can explicitly discard the current journal after an indexed append fails", async () => {
+		const { backend, storage, manager, sessionFile, user } = await setup(true);
+		backend.failAppends = 1;
+		backend.remove = async () => {
+			backend.files.delete(sessionFile);
+		};
+		user("discarded");
+		await expect(manager.flush()).rejects.toThrow("transient backend append failure");
+		await manager.dropSession(sessionFile);
+		expect(storage.existsSync(sessionFile)).toBe(false);
+		expect(backend.files.has(sessionFile)).toBe(false);
+		await manager.newSession();
+		await manager.ensureOnDisk();
+		await manager.close();
+		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+	});
+
 	it("repairs an indexed title superseded by sealing without reporting a false failure", async () => {
 		const { backend, manager, sessionFile } = await setup(true);
 		const errors: Error[] = [];

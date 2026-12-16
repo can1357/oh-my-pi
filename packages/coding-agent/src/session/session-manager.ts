@@ -2218,11 +2218,14 @@ export class SessionManager {
 		}
 	}
 
-	async #drainAndCloseWriter(): Promise<void> {
+	async #drainAndCloseWriter(discardPath?: string): Promise<void> {
 		let tail: Promise<void>;
 		do {
 			const closing = this.#writer
-				? this.#scheduleDiskWork(() => this.#closeWriterHandle(), { ignorePriorError: true, ignoreEpoch: true })
+				? this.#scheduleDiskWork(() => this.#closeWriterHandle(discardPath), {
+						ignorePriorError: true,
+						ignoreEpoch: true,
+					})
 				: this.#diskTail;
 			tail = this.#diskTail;
 			await closing;
@@ -2239,11 +2242,18 @@ export class SessionManager {
 		}
 	}
 
-	async #closeWriterHandle(): Promise<void> {
+	async #closeWriterHandle(discardPath?: string): Promise<void> {
 		const writer = this.#writer;
 		if (!writer) return;
 		this.#writer = undefined;
-		await writer.close();
+		try {
+			await writer.close();
+		} catch (error) {
+			if (!discardPath || discardPath !== this.#sessionFile || writer.getError() !== error) throw error;
+			await this.#storage.drain().catch(failure => {
+				if (failure !== error) throw failure;
+			});
+		}
 	}
 
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
@@ -3103,7 +3113,11 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
 		// file, or another live process owns it → rewrite the whole file
 		// synchronously (to a sibling in the last case) and keep going.
-		if (!this.#fileIsCurrent || this.#rewriteRequired) {
+		if (
+			!this.#fileIsCurrent ||
+			this.#rewriteRequired ||
+			(this.#sessionFile && this.#storage.existsConfirmedSync?.(this.#sessionFile) === false)
+		) {
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -4087,22 +4101,31 @@ export class SessionManager {
 	 */
 	async dropSession(sessionPath: string): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		await this.#drainAndCloseWriter();
+		await this.#drainAndCloseWriter(sessionPath);
 		await this.#drainArtifactCopies();
 		try {
 			await this.#storage.deleteSessionWithArtifacts(sessionPath, { recapJournalPath: this.#recapJournalPath });
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!isEnoent(err)) {
+				if (sessionPath === this.#sessionFile && !this.#storage.existsSync(sessionPath))
+					this.#retireDroppedJournal();
+				throw err;
+			}
 		}
-		if (sessionPath === this.#sessionFile) {
-			this.#expectedDiskSize = null;
-			this.#publishedIdentity = undefined;
-			this.#forceFileCreation = false;
-			this.#fileIsCurrent = false;
-			this.#rewriteRequired = false;
-			this.#unpublishedRefusedRewrite = false;
-			this.#clearDiskError();
-		}
+		if (sessionPath === this.#sessionFile) this.#retireDroppedJournal();
+	}
+
+	#retireDroppedJournal(): void {
+		this.#diskEpoch++;
+		this.#sessionFile = undefined;
+		this.#artifactManager = null;
+		this.#expectedDiskSize = null;
+		this.#publishedIdentity = undefined;
+		this.#forceFileCreation = false;
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = false;
+		this.#unpublishedRefusedRewrite = false;
+		this.#clearDiskError();
 	}
 
 	/**
@@ -4740,15 +4763,13 @@ export class SessionManager {
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#persistUnpublishedRefusedRewrite();
-		await this.#scheduleDiskWork(async () => {
-			if (this.#writer?.isOpen()) await this.#writer.flush();
-		});
-		// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
-		// on IndexedSessionStorage during `flushSync`) so callers relying on
-		// flush() see the write durably visible to readers.
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain();
-		});
+		try {
+			await this.#scheduleDiskWork(async () => {
+				if (this.#writer?.isOpen()) await this.#writer.flush();
+			});
+		} finally {
+			await this.#scheduleDiskWork(() => this.#storage.drain(), { ignorePriorError: true });
+		}
 		do {
 			this.#persistUnpublishedRefusedRewrite();
 			await this.#drainArtifactCopies();
