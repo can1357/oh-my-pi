@@ -11411,9 +11411,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			/** Claim the turn as client-owned (an ACP goal continuation under its open prompt turn). */
+			clientOwned?: boolean;
 		},
 	): Promise<boolean> {
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		if (!options?.clientOwned) {
+			return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		}
+		const claimEpoch = this.#inFlightEpoch;
+		this.#clientPromptInFlightCount++;
+		try {
+			return await this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		} finally {
+			if (claimEpoch === this.#inFlightEpoch) {
+				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+				if (this.#clientPromptInFlightCount === 0) {
+					this.#wakeDispatchLiveWaiters();
+				}
+			}
+		}
 	}
 
 	async #promptCustomMessage<T = unknown>(

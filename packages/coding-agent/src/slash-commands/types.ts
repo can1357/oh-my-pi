@@ -1,5 +1,6 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
+import type { GoalController } from "../goals/controller";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
@@ -97,6 +98,8 @@ export interface SlashCommandRuntime {
 	) => Promise<"connected" | "connecting" | "disconnected" | undefined>;
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
+	/** Goal lifecycle controller for hosts that expose `/goal` over text/ACP. */
+	goalController?: GoalController;
 	notifyTitleChanged?: () => Promise<void> | void;
 	notifySessionPinChanged?: (sessionId: string, pinned: boolean) => Promise<void> | void;
 	/**

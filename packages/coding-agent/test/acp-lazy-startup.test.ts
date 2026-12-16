@@ -8,6 +8,7 @@ import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { type RunRootCommandDependencies, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
@@ -122,6 +123,23 @@ class LazyFakeSession {
 	registerSessionChangeCallback = () => () => {};
 	getContextUsage = () => undefined;
 	getPlanModeState = () => undefined;
+	goalModeState: GoalModeState | undefined;
+	goalRuntime = {
+		clearAccounting: () => {},
+		onThreadResumed: async () => undefined,
+		buildContinuationPrompt: () => undefined,
+	} as unknown as AgentSession["goalRuntime"];
+	restrictToolNames = false;
+	isRunActive = false;
+	isSessionTransitioning = false;
+	hasAdmittedSubmission = false;
+	getGoalModeState = () => this.goalModeState;
+	setGoalModeState = (state: GoalModeState | undefined) => {
+		this.goalModeState = state;
+	};
+	getEnabledToolNames = (): string[] => [];
+	sendGoalModeContext = noop;
+	getTodoPhases = () => [];
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
 	switchSession = async () => false;

@@ -35,7 +35,7 @@ import type { LogoutAccount } from "../view-model/overlays/logout-account-select
 import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
-import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
+import type { GoalOp, GoalResult } from "../../goals/controller";
 import type { BtwHistoryRecord } from "../../session/btw-history";
 
 // ============================================================================
@@ -81,7 +81,7 @@ export type RpcCommand =
 	| {
 			id?: string;
 			type: "goal";
-			op: RpcGoalOp;
+			op: GoalOp;
 			objective?: string;
 			token_budget?: number;
 	  }
@@ -510,7 +510,7 @@ export type RpcResponse =
 			data: { enabled: boolean; active: boolean };
 	  }
 	| { id?: string; type: "response"; command: "set_slow_mode"; success: true; data: { enabled: boolean } }
-	| { id?: string; type: "response"; command: "goal"; success: true; data: RpcGoalResult }
+	| { id?: string; type: "response"; command: "goal"; success: true; data: GoalResult }
 	| { id?: string; type: "response"; command: "set_ask_dialog"; success: true; data: { enabled: boolean } }
 	| {
 			id?: string;
