@@ -6358,7 +6358,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (!alreadyHeld && session.headChangeHeld) {
 							session.emitNotice(
 								"info",
-								"Settings change applies to the model's context at the next refresh (cold cache or compaction); /refresh applies it now (one prompt-cache break).",
+								"Settings change applies to the model's context at the next refresh (cold cache or compaction); /reload applies it now (one prompt-cache break).",
 							);
 						}
 					} catch (error) {

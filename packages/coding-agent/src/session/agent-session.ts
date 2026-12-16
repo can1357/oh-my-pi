@@ -7948,19 +7948,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#prefixEpoch++;
 	}
 
-	/** `/refresh` on this session alone: reload its skills and commands, then {@link foldHead}. */
-	refreshContext(): Promise<boolean> {
-		return this.foldHead(() => this.refreshSkillsAndCommands());
+	/**
+	 * `/reload` on this session alone: reload its skills and commands, then {@link foldHead}. With
+	 * `keepCache` the reload only proposes the new head (held while the cache is warm) and returns false.
+	 */
+	async reloadContext(keepCache = false): Promise<boolean> {
+		if (!keepCache) return await this.foldHead(() => this.refreshSkillsAndCommands());
+		await this.refreshSkillsAndCommands();
+		return false;
 	}
 
 	/**
-	 * `/refresh tree`: {@link AgentSessionHandle.refreshContext} on every live descendant subagent,
+	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
 	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
 	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
 	 */
-	async refreshSubagents(): Promise<{ refreshed: number; changed: number; failed: string[] }> {
+	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
 		const registry = this.#agentRegistry;
-		const result = { refreshed: 0, changed: 0, failed: [] as string[] };
+		const result = { reloaded: 0, changed: 0, failed: [] as string[] };
 		if (!registry || !this.#agentId) return result;
 		const refs = registry.list();
 		const byId = new Map(refs.map(ref => [ref.id, ref]));
@@ -7977,8 +7982,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const session = ref.session;
 			if (!session || ref.runsElsewhere || !descends(ref)) continue;
 			try {
-				if (await session.refreshContext()) result.changed++;
-				result.refreshed++;
+				if (await session.reloadContext(keepCache)) result.changed++;
+				result.reloaded++;
 			} catch (error) {
 				logger.warn("Subagent refresh failed", { id: ref.id, error: String(error) });
 				result.failed.push(ref.id);
@@ -7988,7 +7993,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * `/refresh`: applies what the head would render now (held settings, skills, tools, and disk edits
+	 * `/reload`: applies what the head would render now (held settings, skills, tools, and disk edits
 	 * no event reported: prompt files, context files, rules, skills) as a forced fold, after `reload`
 	 * (the runtime's plugin/agent/command/MCP reload). False when the head the model gets is unchanged.
 	 * `reload` owns skill rediscovery, which also drops the discovery read cache that hides disk edits;
@@ -19662,7 +19667,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Refresh the project context prompt advisor sessions run against after
-	 * context files change on `/reload-plugins`. Rebuilds live advisor runtimes so
+	 * context files change on `/reload keep`. Rebuilds live advisor runtimes so
 	 * they stop evaluating turns against stale `AGENTS.md` instructions.
 	 */
 	setAdvisorContextPrompt(contextPrompt: string | undefined): void {

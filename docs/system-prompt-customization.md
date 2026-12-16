@@ -43,7 +43,7 @@ The native user path follows the active profile: with `omp --profile work`, `~/.
 
 ### Applying edits mid-session
 
-Prompt rebuilds read the files named by `--system-prompt`, `--system-prompt-template`, and `--append-system-prompt` (resolved to absolute paths at launch), `APPEND_SYSTEM.md`, `PERSONALITY.md`, and `systemPromptTemplates` files from disk; discovered `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, context files, rules, and skills come through a discovery cache. A rebuild can happen at any time (model switch, tool change), so an edit may land before you ask for it. A named file that becomes unreadable or empty mid-session keeps its last loaded text. Run `/refresh` to apply edits now: it reloads plugins, task agents, custom commands and (in the interactive TUI) MCP servers, drops the discovery cache, re-renders the prompt, and, when the result differs from what the model last received, sends it with the next request (one prompt-cache break). When nothing changed it reports so and leaves the cache intact. `TITLE_SYSTEM.md` is read once at launch.
+Prompt rebuilds read the files named by `--system-prompt`, `--system-prompt-template`, and `--append-system-prompt` (resolved to absolute paths at launch), `APPEND_SYSTEM.md`, `PERSONALITY.md`, and `systemPromptTemplates` files from disk; discovered `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, context files, rules, and skills come through a discovery cache. A rebuild can happen at any time (model switch, tool change), so an edit may land before you ask for it. A named file that becomes unreadable or empty mid-session keeps its last loaded text. Run `/reload` to apply edits now: it reloads plugins, task agents, custom commands and (in the interactive TUI) MCP servers, drops the discovery cache, re-renders the prompt, and, when the result differs from what the model last received, sends it with the next request (one prompt-cache break). When nothing changed it reports so and leaves the cache intact. `TITLE_SYSTEM.md` is read once at launch.
 
 ### Text or file resolution
 
@@ -119,7 +119,7 @@ The language uses a Jinja-style subset plus three extensions: loop separators, n
  
 Values inserted into a template are data, not a second template pass: template-looking text inside `toolCommandDocs`, context files, tool descriptions, or other values is not recursively rendered.
 
-Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI re-reads template files on every prompt rebuild; run `/refresh` after editing one. Programmatic raw source (`systemPromptTemplate`) is already in memory: rebuilds re-render it with current live data and settings.
+Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI re-reads template files on every prompt rebuild; run `/reload` after editing one. Programmatic raw source (`systemPromptTemplate`) is already in memory: rebuilds re-render it with current live data and settings.
 
 ## Plain-text and template contracts
 

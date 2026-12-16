@@ -1561,7 +1561,7 @@ export async function buildSessionOptions(
 	}
 
 	// Explicit prompt inputs win over discovered SYSTEM_TEMPLATE.md/SYSTEM.md/APPEND_SYSTEM.md. Every
-	// prompt rebuild re-reads both kinds, so file edits apply mid-session (`/refresh`).
+	// prompt rebuild re-reads both kinds, so file edits apply mid-session (`/reload`).
 	if (parsed.systemPrompt !== undefined && parsed.systemPromptTemplate !== undefined) {
 		throw new Error("--system-prompt and --system-prompt-template cannot be combined");
 	}
