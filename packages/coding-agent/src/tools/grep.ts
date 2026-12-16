@@ -50,6 +50,7 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
+	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
 	relativeSearchResultPath,
@@ -60,7 +61,7 @@ import {
 	splitPathAndSelPreferringLiteral,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
-import { searchApprovalDetails } from "./search-approval-targets";
+import { approvalRootCandidates, searchApprovalDetails } from "./search-approval-targets";
 import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath, splitPathAndSel } from "./details/read";
