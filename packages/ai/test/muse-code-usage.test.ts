@@ -180,6 +180,8 @@ describe("Muse Code subscription usage", () => {
 			{ id: "1w", amount: { usedFraction: 0.02 }, window: { resetsAt: weeklyResetsAt } },
 		]);
 		expect(report?.limits[0]?.window?.resetsAt).toBeUndefined();
+		// The carried weekly counter was measured with the first report, six hours earlier.
+		expect(report?.limits[1]?.sampledAt).toBe(now - 6 * hour);
 	});
 
 	test("zeroes carried weekly usage after reset and does not invent an unbounded window", async () => {
@@ -190,6 +192,7 @@ describe("Muse Code subscription usage", () => {
 			amount: { usedFraction: 0 },
 			window: { resetsAt: passedReset + week },
 		});
+		expect(rolled?.limits.find(limit => limit.id === "1w")).not.toHaveProperty("sampledAt");
 		for (const previous of [undefined, previousWeek(startedAt)]) {
 			const report = await fetchUsage(active, previous);
 			expect(report?.limits.map(limit => limit.id)).toEqual(["300m"]);

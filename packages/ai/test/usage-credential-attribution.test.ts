@@ -1,6 +1,7 @@
 // #19456: quota reports need the durable row ID for the session that actually consumed quota.
 import { afterEach, expect, it } from "bun:test";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { dedupeUsageReports } from "@oh-my-pi/pi-ai/auth/usage-report";
 import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { withEnv } from "./helpers";
@@ -75,6 +76,19 @@ it("merges same-account API keys while keeping every contributing credentialId",
 	const reports = await find();
 	expect(reports).toHaveLength(1);
 	expect(reports[0]?.metadata?.credentialIds).toEqual([2, 4]);
+});
+
+it("keeps each merged row's own sample time when same-account reports differ in age", () => {
+	const older = { ...apiReport("shared"), fetchedAt: 1_000 };
+	const newer: UsageReport = {
+		...apiReport("shared"),
+		fetchedAt: 5_000,
+		limits: [{ ...apiReport("shared").limits[0]!, id: "anthropic:7d:shared", window: { id: "7d", label: "7 Day" } }],
+	};
+	const [merged] = dedupeUsageReports([older, newer]);
+	expect(merged?.fetchedAt).toBe(5_000);
+	expect(merged?.limits.find(limit => limit.id === "anthropic:5h:shared")?.sampledAt).toBe(1_000);
+	expect(merged?.limits.find(limit => limit.id === "anthropic:7d:shared")?.sampledAt).toBeUndefined();
 });
 
 it("tags stored OAuth probes when the provider declares an env bearer but none is set", async () => {

@@ -104,7 +104,7 @@ describe("enrichReportWithPace", () => {
 		const report = { provider: "anthropic", fetchedAt: NOW, limits: [paced, unpaced] };
 		const snapshot = structuredClone(report);
 
-		const enriched = enrichReportWithPace(report);
+		const enriched = enrichReportWithPace(report, NOW);
 
 		expect(report).toEqual(snapshot);
 		expect(enriched.limits[0]?.pace).toEqual(computeUsagePace(paced, NOW));
@@ -113,19 +113,25 @@ describe("enrichReportWithPace", () => {
 	});
 
 	it("drops a previously attached pace once the window has reset", () => {
-		const before = enrichReportWithPace({ fetchedAt: NOW, limits: [limit(0.5, 2 * HOUR)] });
+		const before = enrichReportWithPace({ fetchedAt: NOW, limits: [limit(0.5, 2 * HOUR)] }, NOW);
 		expect(before.limits[0]?.pace).toBeDefined();
 
-		const after = enrichReportWithPace({ ...before, fetchedAt: NOW + WINDOW });
+		const after = enrichReportWithPace({ ...before, fetchedAt: NOW + WINDOW }, NOW + WINDOW);
 
 		expect(after.limits[0]).not.toHaveProperty("pace");
 		expect(dualBarFractions(after.limits[0]!, NOW + WINDOW).expected).toBeUndefined();
 	});
 
+	it("omits pace for a cached sample whose window has reset by now", () => {
+		const cached = { fetchedAt: NOW, limits: [limit(0.5, 2 * HOUR)] };
+		expect(enrichReportWithPace(cached, NOW + 7 * HOUR).limits[0]?.pace).toBeDefined();
+		expect(enrichReportWithPace(cached, NOW + 8 * HOUR).limits[0]).not.toHaveProperty("pace");
+	});
+
 	it("projects a row a merge retained at its own sample time, not the report's", () => {
 		// 50% two hours in runs out early; replaying that at hour 6 would read as behind.
 		const retained = { ...limit(0.5, 2 * HOUR), sampledAt: NOW };
-		const enriched = enrichReportWithPace({ fetchedAt: NOW + 4 * HOUR, limits: [retained] });
+		const enriched = enrichReportWithPace({ fetchedAt: NOW + 4 * HOUR, limits: [retained] }, NOW + 4 * HOUR);
 		expect(enriched.limits[0]?.pace).toEqual(computeUsagePace(retained, NOW));
 		expect(enriched.limits[0]?.pace?.stage).toBe("ahead");
 	});

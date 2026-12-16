@@ -155,21 +155,17 @@ function buildIdleLimits(
 	if (usedFraction === undefined || resetsAt === undefined) return limits;
 	const reset = resetsAt <= now;
 	if (reset) resetsAt += (Math.floor((now - resetsAt) / WEEK_MS) + 1) * WEEK_MS;
-	limits.push(
-		percentLimit(
-			WEEKLY_ID,
-			"Weekly",
-			reset ? 0 : usedFraction * 100,
-			{ id: WEEKLY_ID, label: "Weekly", durationMs: WEEK_MS, resetsAt },
-			tier,
-			accountId,
-			[
-				reset
-					? "Reset since the last reported usage"
-					: "Carried from the last reported usage; later usage not visible",
-			],
-		),
+	const weekly = percentLimit(
+		WEEKLY_ID,
+		"Weekly",
+		reset ? 0 : usedFraction * 100,
+		{ id: WEEKLY_ID, label: "Weekly", durationMs: WEEK_MS, resetsAt },
+		tier,
+		accountId,
+		[reset ? "Reset since the last reported usage" : "Carried from the last reported usage; later usage not visible"],
 	);
+	// A carried counter was measured with the previous report, not now.
+	limits.push(reset ? weekly : { ...weekly, sampledAt: previousWeekly?.sampledAt ?? previous?.fetchedAt });
 	return limits;
 }
 

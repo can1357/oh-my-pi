@@ -133,17 +133,19 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 		return (b.fetchedAt ?? 0) - (a.fetchedAt ?? 0);
 	});
 	const base = sorted[0];
-	const mergedLimits = [...base.limits];
+	const fetchedAt = Math.max(...reports.map(report => report.fetchedAt));
+	// Each row keeps the time its own report measured it, not the newest report's.
+	const sampled = (limit: UsageLimit, from: UsageReport): UsageLimit =>
+		from.fetchedAt < fetchedAt ? { ...limit, sampledAt: limit.sampledAt ?? from.fetchedAt } : limit;
+	const mergedLimits = base.limits.map(limit => sampled(limit, base));
 	const limitIds = new Set(mergedLimits.map(limit => limit.id));
 	const mergedMetadata: Record<string, unknown> = { ...base.metadata };
-	let fetchedAt = base.fetchedAt;
 
 	for (const report of sorted.slice(1)) {
-		fetchedAt = Math.max(fetchedAt, report.fetchedAt);
 		for (const limit of report.limits) {
 			if (!limitIds.has(limit.id)) {
 				limitIds.add(limit.id);
-				mergedLimits.push(limit);
+				mergedLimits.push(sampled(limit, report));
 			}
 		}
 		if (report.metadata) {

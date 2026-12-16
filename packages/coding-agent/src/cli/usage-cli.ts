@@ -1885,7 +1885,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				accounts,
 				policyOptions,
 			);
-			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => enrichReportWithPace(rest));
+			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => enrichReportWithPace(rest, nowMs));
 			let unreportedAccounts = annotated.accountsWithoutUsage;
 			if (redaction) {
 				trimmed = trimmed.map(report => redactReportForJson(report, redaction));
