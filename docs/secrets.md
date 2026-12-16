@@ -151,7 +151,7 @@ Environment variables are collected first, file-defined entries follow, and the 
 
 ## Tool-input digests
 
-The same per-install key also keys the digests compaction dedupe compares (`ToolResultMessage.inputDigest`, see [`compaction.md`](./compaction.md)). omp derives a separate HMAC key from it (`createToolInputDigestKey`) and never writes the derived key anywhere, so a session file or share snapshot never holds what it takes to test guesses against a digest of deobfuscated arguments. The derivation runs on the first tool call and creates the key file then, even with Hide Secrets off. In that mode nothing is redacted, the key file included, and turning Hide Secrets on later keeps using the same key.
+The same per-install key also keys the digests compaction dedupe compares (`ToolResultMessage.inputDigest`, see [`compaction.md`](./compaction.md)). omp derives a separate HMAC key from it (`createToolInputDigestKey`) and never writes the derived key anywhere, so a session file or share snapshot never holds what it takes to test guesses against a digest of deobfuscated arguments. The derivation runs on the first tool call. It never creates the key file while no obfuscator would redact it (a fresh install in `auto` mode with no secrets yet, or Hide Secrets off): it uses an existing key file if there is one, otherwise a random per-process key, so digests from such a run do not pair across restarts. In Hide Secrets off mode an existing key file is not redacted.
 
 ## Key files
 

@@ -137,9 +137,11 @@ export function getSecretPlaceholderKeySync(keyDir?: string): string {
  *
  * Resolved on the first digest, so startup touches no file. With a live
  * obfuscator the placeholder key resolves through it, which also starts
- * redacting the key from provider-bound and shared output; with Hide Secrets
- * off nothing is redacted, the key file included. A key that cannot be
- * persisted degrades to the process-ephemeral one.
+ * redacting the key from provider-bound and shared output. Without one no
+ * redactor would cover a key created now, so only a key file that already
+ * exists is used (Hide Secrets off redacts nothing, that file included);
+ * otherwise the digests use a process-ephemeral key and no file is created.
+ * A key that cannot be persisted degrades to the process-ephemeral one.
  */
 export function createToolInputDigestKey(
 	obfuscator: () => SecretObfuscator | undefined,
@@ -148,11 +150,29 @@ export function createToolInputDigestKey(
 	let key: Uint8Array | undefined;
 	return () => {
 		if (key === undefined) {
-			const placeholderKey = obfuscator()?.placeholderKey() ?? getSecretPlaceholderKeySync(keyDir);
+			const placeholderKey =
+				obfuscator()?.placeholderKey() ??
+				readExistingSecretPlaceholderKeySync(keyDir) ??
+				crypto.randomBytes(32).toString("base64url");
 			key = new Bun.CryptoHasher("sha256", placeholderKey).update("omp tool-input digest").digest();
 		}
 		return key;
 	};
+}
+
+/** The persisted placeholder key, if a valid one exists; never creates the file. */
+function readExistingSecretPlaceholderKeySync(keyDir?: string): string | undefined {
+	const keyPath = keyDir ? path.join(keyDir, "secret-placeholder.key") : getSecretPlaceholderKeyPath();
+	const cached = cachedPlaceholderKeys.get(keyPath);
+	if (cached !== undefined) return cached;
+	try {
+		const existing = fs.readFileSync(keyPath, "utf8").trim();
+		if (!PLACEHOLDER_KEY_RE.test(existing)) return undefined;
+		cachedPlaceholderKeys.set(keyPath, existing);
+		return existing;
+	} catch {
+		return undefined;
+	}
 }
 
 /** Read and validate the key file, optionally retrying briefly until a valid key lands. */

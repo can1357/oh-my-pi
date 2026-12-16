@@ -343,19 +343,33 @@ describe("lazy placeholder key", () => {
 		}
 	});
 
-	it("derives the tool-input digest key from the placeholder key on first use, stable across restarts", async () => {
+	it("derives the tool-input digest key from an existing placeholder key on first use, stable across restarts", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-input-digest-key-"));
 		try {
+			const placeholderKey = await getSecretPlaceholderKey(dir);
 			const digestKey = createToolInputDigestKey(() => undefined, dir);
-			// Building the provider touches no file.
-			expect(await getExistingSecretPlaceholderKey(dir)).toBeUndefined();
 			const key = digestKey();
-			const placeholderKey = await getExistingSecretPlaceholderKey(dir);
-			expect(placeholderKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
-			expect(Buffer.from(key).toString("base64url")).not.toBe(placeholderKey);
+			expect(Buffer.from(key)).toEqual(
+				crypto.createHmac("sha256", placeholderKey).update("omp tool-input digest").digest(),
+			);
 			expect(digestKey()).toBe(key);
 			// Another provider over the same file (as a later process builds) derives the same key.
 			expect(Buffer.from(createToolInputDigestKey(() => undefined, dir)())).toEqual(Buffer.from(key));
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("creates no placeholder key for digests while no obfuscator would redact it", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-input-digest-key-"));
+		try {
+			// A fresh install in `auto` mode with no secrets builds no obfuscator.
+			expect(
+				await buildSecretObfuscator({ cwd: dir, agentDir: dir, keyDir: dir, includeScanner: false }),
+			).toBeUndefined();
+			const key = createToolInputDigestKey(() => undefined, dir)();
+			expect(key).toHaveLength(32);
+			expect(await getExistingSecretPlaceholderKey(dir)).toBeUndefined();
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
