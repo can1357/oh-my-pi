@@ -76,6 +76,7 @@ import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
 import type { FileChangeCall } from "../../session/transcript/file-change-calls";
 import type { ShellRanIn } from "../tools/bash";
+import type { WaitRun } from "../tools/wait";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
 /** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
@@ -108,6 +109,21 @@ export interface ToolCallResult extends ToolResult {
 		readonly data?: string;
 		readonly mimeType?: string;
 	}[];
+}
+
+/** Compare the raw result facts, not their obfuscated presentation or a live/persisted message envelope. */
+export function sameToolResult(a: ToolCallResult | undefined, b: ToolCallResult | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || (a.isError === true) !== (b.isError === true)) return false;
+	return (
+		Bun.deepEquals(a.content, b.content, true) &&
+		Bun.deepEquals(a.details, b.details, true) &&
+		Bun.deepEquals(
+			"providerMetadata" in a ? a.providerMetadata : undefined,
+			"providerMetadata" in b ? b.providerMetadata : undefined,
+			true,
+		)
+	);
 }
 
 export interface ToolCallOptions {
@@ -198,12 +214,12 @@ function runningJob(result: ToolCallResult | undefined): boolean {
 
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
-	readonly id: string;
+	readonly #id: Signal<string>;
 	readonly name: string;
 	readonly label: string;
 	readonly presenter: ToolPresenter;
 	/** Wall-clock ms the model made the call (the concise row's clock). */
-	readonly calledAt: number;
+	readonly #calledAt: Signal<number>;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
 	readonly #displayArgs: Accessor<unknown>;
@@ -212,6 +228,7 @@ export class ToolCall {
 	readonly #startedAt = signal<number | undefined>(undefined);
 	readonly #settledAt = signal<number | undefined>(undefined);
 	readonly #result = signal<ToolCallResult | undefined>(undefined);
+	#rawResult: ToolCallResult | undefined;
 	readonly #partial = signal(false);
 	readonly #expanded = signal(false);
 	/** A native fold/unfold since the last expand change. */
@@ -227,6 +244,8 @@ export class ToolCall {
 	readonly #thread = signal<ToolThread | undefined>(undefined);
 	/** A wait card's job whose output its console shows (its tile clicked). */
 	readonly #openJob = signal<string | undefined>(undefined);
+	/** The earlier waits and job output a wait card stands for ({@link setRun}). */
+	readonly #run = signal<WaitRun | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -261,7 +280,7 @@ export class ToolCall {
 	readonly view: Accessor<ToolView | undefined>;
 
 	constructor(options: ToolCallOptions) {
-		this.id = options.id;
+		this.#id = signal(options.id);
 		this.name = options.name;
 		this.label = options.label ?? options.name;
 		this.presenter =
@@ -273,7 +292,7 @@ export class ToolCall {
 					}) as ToolPresenter)
 				: defaultPresenter);
 		this.#now = options.now ?? Date.now;
-		this.calledAt = options.timestamp ?? this.#now();
+		this.#calledAt = signal(options.timestamp ?? this.#now());
 		this.#args = signal(options.args ?? {});
 		this.#obfuscator = options.obfuscator;
 		// Made under an owner (a screen building its rows), the call goes with it.
@@ -336,11 +355,17 @@ export class ToolCall {
 		this.#scope.dispose();
 	}
 
-	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+	/** When the card's clock starts: the call's start, less the time the earlier waits of its run took. */
+	readonly #clockStart = (): number | undefined => {
 		const startedAt = this.#startedAt();
-		const settledAt = this.#settledAt();
+		return startedAt === undefined ? undefined : startedAt - (this.#run()?.earlierMs ?? 0);
+	};
+
+	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+		const startedAt = this.#clockStart();
 		const result = this.#result();
-		const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
+		const elapsedMs =
+			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - startedAt;
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
 			// A native fold wins over the transcript's expand state until it changes.
@@ -393,6 +418,46 @@ export class ToolCall {
 		});
 	}
 
+	get id(): string {
+		return this.#id();
+	}
+
+	rename(id: string): void {
+		this.#id.set(id);
+	}
+
+	get calledAt(): number {
+		return this.#calledAt();
+	}
+
+	/** A resumed final card uses journal timings, not the clock that dated its live events. */
+	reconcileCompletion(
+		calledAt: number | undefined,
+		startedAt: number | undefined,
+		settledAt: number | undefined,
+	): void {
+		batch(() => {
+			if (calledAt !== undefined) this.#calledAt.set(calledAt);
+			this.#startedAt.set(startedAt);
+			if (settledAt !== undefined) this.#settledAt.set(settledAt);
+			this.#argsComplete.set(startedAt !== undefined);
+			this.#streamPreview.set(undefined);
+		});
+	}
+
+	/** No background frame or sticky shell trace from an earlier progress update may survive a repair. */
+	matchesCompletion(expected: ToolCallResult | undefined): boolean {
+		const shown = this.#result.peek();
+		return (
+			shown !== undefined &&
+			!this.#partial.peek() &&
+			!this.#backgroundParked.peek() &&
+			(!this.#shellTrace.peek() || resultTrace(shown, undefined) === this.#shellTrace.peek()) &&
+			(!this.#shellRanIn || Bun.deepEquals(resultRanIn(shown, undefined), this.#shellRanIn, true)) &&
+			sameToolResult(this.#rawResult, expected)
+		);
+	}
+
 	/** The args as they are now. */
 	get args(): unknown {
 		return this.#args.peek();
@@ -417,6 +482,7 @@ export class ToolCall {
 	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
 	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const shown = providerDisplayData(result, this.#obfuscator?.(), partial);
+		this.#rawResult = result;
 		batch(() => {
 			const old = this.#shellTrace.peek();
 			if (this.#shell) {
@@ -609,6 +675,7 @@ export class ToolCall {
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;
+			context.run = this.#run();
 		}
 		const preview = this.#streamPreview();
 		if (preview !== undefined) context.streamPreview = preview;
@@ -623,6 +690,19 @@ export class ToolCall {
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
 		this.#renderContext.set(context);
+	}
+
+	/** The wait run a `wait` card stands for, if any. */
+	get run(): WaitRun | undefined {
+		return this.#run.peek();
+	}
+
+	/**
+	 * Make this `wait` card stand for `run` (`modes/utils/displaceable.ts`): it shows the run's job
+	 * output and counts its waits, and its clock counts on from the time the earlier ones took.
+	 */
+	setRun(run: WaitRun | undefined): void {
+		this.#run.set(run);
 	}
 
 	/** The job thread the card is unfolded as (reactive). */
@@ -678,7 +758,7 @@ export class ToolCall {
 		return {
 			result: this.#result,
 			partial: this.#partial,
-			startedAt: this.#startedAt,
+			startedAt: this.#clockStart,
 			settledAt: this.#settledAt,
 			expanded: this.#expanded,
 			fold: this.#fold,
@@ -822,6 +902,8 @@ export interface ToolNodeProps {
 	readonly collapsed?: boolean;
 	readonly preview?: ToolPreviewProp;
 	readonly tone?: TspTone;
+	/** The call ran out its time with nothing to show: the head strikes its icon through. */
+	readonly expired?: boolean;
 	readonly hidden?: boolean;
 	readonly tools?: ToolView["tools"];
 	/** The model's intent line (the call's `i` arg): Tern shows it while running and as the head's tooltip. */
@@ -977,6 +1059,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		collapsed,
 		preview,
 		tone,
+		expired: view?.expired === true ? true : undefined,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
 		intent: callIntent(input.args),
@@ -1154,12 +1237,13 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			badges={prop("badges")}
 			age={prop("age")}
 			took={prop("took")}
-			at={call.calledAt}
+			at={() => call.calledAt}
 			exit={prop("exit")}
 			note={prop("note")}
 			collapsed={prop("collapsed")}
 			preview={prop("preview")}
 			tone={prop("tone")}
+			expired={prop("expired")}
 			hidden={prop("hidden")}
 			tools={prop("tools")}
 			intent={prop("intent")}

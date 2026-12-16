@@ -86,14 +86,26 @@ export function FileRow(props: {
 	);
 }
 
-/** A file chip (`omp.tool.chip`) for wrapped file lists: icon and name (linked under `cwd`), the full path as its title. */
-export function FileChip(props: { readonly path: string; readonly cwd?: string }): JSXNode {
-	const href = listedFileHref(props.cwd, props.path);
-	const name = splitPath(props.path).name;
+/**
+ * A file chip (`omp.tool.chip`) for wrapped file lists: icon and name (linked under `cwd`, else to `href`), the
+ * full path as its title. A changed file's chip reads its `label` by its own `icon`, its `meta` (`+8 −1`) after.
+ */
+export function FileChip(props: {
+	readonly path: string;
+	readonly cwd?: string;
+	readonly href?: string;
+	/** What the chip reads in place of the file name. */
+	readonly label?: string;
+	readonly icon?: string;
+	readonly meta?: TspSpan[];
+}): JSXNode {
+	const href = props.href ?? listedFileHref(props.cwd, props.path);
+	const name = props.label ?? splitPath(props.path).name;
 	return (
 		<row key={props.path} role="omp.tool.chip" gap="xs" align="center" title={props.path}>
-			<icon name={isDirectory(props.path) ? "folder" : "file"} />
+			<icon name={props.icon ?? (isDirectory(props.path) ? "folder" : "file")} />
 			<text spans={[href ? { s: "strong", t: name, href } : { s: "strong", t: name }]} wrap="none" />
+			{props.meta && props.meta.length > 0 ? <text spans={props.meta} wrap="none" /> : undefined}
 		</row>
 	);
 }

@@ -38,7 +38,7 @@ const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	m: "Tag a model + thinking effort (or ^)",
 	chat: "Tag a live peer or a past conversation",
 	git: "Tag a diff, branch, commit, tag, PR, or issue (or #123)",
-	mcp: "Tag an MCP resource",
+	int: "Tag an MCP resource, or bring in computer use or the browser",
 	ssh: "Tag an SSH host",
 	s: "Tag a saved secret",
 };

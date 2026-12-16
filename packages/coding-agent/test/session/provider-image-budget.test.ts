@@ -147,7 +147,7 @@ const history = (provider: string, item: Record<string, unknown>) => ({
 });
 
 function parts(context: Context): (TextContent | ImageContent)[] {
-	return context.messages.flatMap(message =>
+	return context.messages.flatMap((message): readonly unknown[] =>
 		typeof message.content === "string" ? [text(message.content)] : message.content,
 	) as (TextContent | ImageContent)[];
 }
@@ -252,8 +252,9 @@ describe("provider context image budgets", () => {
 	it("drops the oldest images above the provider count cap, noting them beside preserved text", () => {
 		const context = ctx(seq(31, i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 21}`));
-		expect(textData(clamped)).toEqual(seq(31, i => (i < 21 ? [`text-${i}`, omitted()] : [`text-${i}`])).flat());
+		// 21 over a cap of 10 rounds up to the next 2-image step (a quarter of the cap): 22 dropped.
+		expect(imageData(clamped)).toEqual(seq(9, i => `image-${i + 22}`));
+		expect(textData(clamped)).toEqual(seq(31, i => (i < 22 ? [`text-${i}`, omitted()] : [`text-${i}`])).flat());
 		expect(imageData(context)).toEqual(seq(31, i => `image-${i}`));
 
 		const underCap = ctx([user([text("ok"), ...seq(10, i => image(`image-${i}`))])]);
@@ -281,9 +282,33 @@ describe("provider context image budgets", () => {
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
-	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
-		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
-		expect(imageData(clampProviderContextImages(context, model))).toEqual(seq(budget, i => `image-${i + 1}`));
+	] as const)(
+		"keeps the newest images within the count %s allows, dropping in quarter-cap steps",
+		(_label, model, budget) => {
+			const images = (count: number) => ctx(seq(count, i => user([image(`image-${i}`)], i)));
+			const atCap = images(budget);
+			expect(clampProviderContextImages(atCap, model)).toBe(atCap);
+			// One over drops a whole step of the oldest; images arriving within that step drop nothing more.
+			const step = Math.max(1, Math.floor(budget / 4));
+			expect(imageData(clampProviderContextImages(images(budget + 1), model))).toEqual(
+				seq(budget + 1 - step, i => `image-${i + step}`),
+			);
+			expect(imageData(clampProviderContextImages(images(budget + step), model))).toEqual(
+				seq(budget, i => `image-${i + step}`),
+			);
+		},
+	);
+
+	it.each([
+		[0, 1],
+		[50, 10],
+	] as const)("drops in steps of the configured %i%% of the cap", (percent, step) => {
+		const model = devinModel("claude-haiku-5-5");
+		const budget = 20;
+		const images = (count: number) => ctx(seq(count, i => user([image(`image-${i}`)], i)));
+		expect(imageData(clampProviderContextImages(images(budget + 1), model, percent))).toEqual(
+			seq(budget + 1 - step, i => `image-${i + step}`),
+		);
 	});
 
 	it("drops the oldest images over DeepSeek's 40 MiB inline-image budget", () => {
@@ -339,8 +364,9 @@ describe("provider context image budgets", () => {
 	it("keeps image-only tool results meaningful when every image block is dropped", () => {
 		const context = ctx(seq(11, i => toolResult(i, [image(`image-${i}`)], { toolName: "read" })));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 1}`));
+		expect(imageData(clamped)).toEqual(seq(9, i => `image-${i + 2}`));
 		expect(clamped.messages[0]?.content).toEqual([text(IMAGE_OMITTED)]);
+		expect(clamped.messages[1]?.content).toEqual([text(IMAGE_OMITTED)]);
 	});
 
 	it.each([
@@ -387,7 +413,8 @@ describe("provider context image budgets", () => {
 
 		const inputs = ctx([user([text("all of these"), ...seq(202, i => image(`input-${i}`))])]);
 		const clampedInputs = clampProviderContextImages(inputs, OPENAI_RESPONSES_MODEL);
-		expect(imageData(clampedInputs)).toEqual(seq(200, i => `input-${i + 2}`));
+		// 2 over OpenAI's 200 drops one 50-image step.
+		expect(imageData(clampedInputs)).toEqual(seq(152, i => `input-${i + 50}`));
 	});
 
 	it("retains exactly the configured inline byte budget, then drops oldest images without mutating the context", () => {
@@ -418,10 +445,16 @@ describe("provider context image budgets", () => {
 		const context = ctx(shots(240, "A".repeat(534_000)));
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
 		const keptImages = imageData(clamped);
-		expect(keptImages).toHaveLength(224);
-		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBe(119_616_000);
-		expect(textData(clamped)).toEqual(seq(240, i => (i < 16 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
+		// 8.16 MB over the 120 MB budget rounds up to one 30 MB step: 57 screenshots go.
+		expect(keptImages).toHaveLength(183);
+		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBe(97_722_000);
+		expect(textData(clamped)).toEqual(seq(240, i => (i < 57 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
 		expect(imageData(context)).toHaveLength(240);
+
+		// One more screenshot stays within the step: the same oldest 57 are dropped, nothing newer.
+		const grown = clampProviderContextImageBytes(ctx(shots(241, "A".repeat(534_000))), ANTHROPIC_MODEL);
+		expect(imageData(grown)).toHaveLength(184);
+		expect(textData(grown)).toEqual(seq(241, i => (i < 57 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
 
 		const decorated = decorateContextImages(context, () => "https://images.example/frame.png");
 		expect(clampProviderContextImageBytes(decorated, ANTHROPIC_MODEL)).toBe(decorated);
@@ -448,13 +481,16 @@ describe("provider context image budgets", () => {
 			...seq(12, i => user([text(`shot-${i}`), image(screenshot)], i + 1)),
 			user([text("next")], 13),
 		]);
-		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text.
+		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text: the ~108 MB left
+		// for images is exceeded by ~6 MB, which rounds up to one quarter-room (~27 MB) step.
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
-		expect(imageData(clamped)).toHaveLength(11);
-		expect(clamped.messages[1]?.content).toEqual([text("shot-0"), text(omitted())]);
+		expect(imageData(clamped)).toHaveLength(9);
+		for (const index of [1, 2, 3]) {
+			expect(clamped.messages[index]?.content).toEqual([text(`shot-${index - 1}`), text(omitted())]);
+		}
 		const body = await anthropicRequestBody(ANTHROPIC_MODEL, clamped);
 		expect(Buffer.byteLength(body)).toBeLessThan(ANTHROPIC_BODY_LIMIT);
-		expect(body.split(screenshot)).toHaveLength(12);
+		expect(body.split(screenshot)).toHaveLength(10);
 	});
 
 	const factoryShot = "A".repeat(600_000);
@@ -815,8 +851,8 @@ describe("provider context image budgets", () => {
 			seq(11, i => user([text(`ref-${i}`), { ...reference, url: `https://x.example/${i}.png` }], i)),
 		);
 		const countClamped = clampProviderContextImages(references, UMANS_MODEL);
-		expect(imageData(countClamped)).toHaveLength(10);
-		expect(textData(countClamped)).toEqual(["ref-0", omitted(), ...seq(10, i => `ref-${i + 1}`)]);
+		expect(imageData(countClamped)).toHaveLength(9);
+		expect(textData(countClamped)).toEqual(["ref-0", omitted(), "ref-1", omitted(), ...seq(9, i => `ref-${i + 2}`)]);
 	});
 
 	const half = image(HALF_ANTHROPIC_IMAGE_BUDGET);
