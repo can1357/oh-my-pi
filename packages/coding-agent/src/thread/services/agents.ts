@@ -297,7 +297,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		applyAgentModelChange: (_bridge, session, change) => session.applyAgentModelChange(change),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
-		refreshContext: (_bridge, session) => session.refreshContext(),
+		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }
