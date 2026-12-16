@@ -1638,7 +1638,6 @@ export class SessionManager {
 	#sessionFileRelocating: {
 		source: string;
 		dest: string;
-		copying?: boolean;
 		moved?: boolean;
 		sourceIdentity?: { ino: bigint; dev: bigint };
 	} | null = null;
@@ -1646,7 +1645,6 @@ export class SessionManager {
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
 	#artifactManager: ArtifactManager | null = null;
-	#artifactManagerLocalRoot: string | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
 	#projectLocation = new ProjectLocation();
 	readonly #snapshotResources = new WeakMap<
@@ -1793,7 +1791,6 @@ export class SessionManager {
 		if (this.#header.additionalDirectories) {
 			this.#header.additionalDirectories = this.#header.additionalDirectories.map(map);
 		}
-		if (this.#artifactManagerLocalRoot) this.#artifactManagerLocalRoot = map(this.#artifactManagerLocalRoot);
 		this.#landedRewrite = undefined;
 		this.#notifyLocationListeners();
 	}
@@ -2157,7 +2154,6 @@ export class SessionManager {
 			const sessionDir = artifactsDirectoryFor(to);
 			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => id });
 			this.#artifactManager.adoptContinuation(root, sessionDir, ready);
-			this.#artifactManagerLocalRoot = root;
 		}
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
@@ -3410,7 +3406,6 @@ export class SessionManager {
 		this.#turnOutputBaseline = 0;
 		this.#turnEvalOutput = 0;
 		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
 		this.#adoptedArtifactManager = null;
 
 		if (this.#persist) {
@@ -3539,7 +3534,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		const sessionDir = artifactsDirectoryFor(sessionFile);
 		const localRoot = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => this.#sessionId });
-		if (this.#artifactManager && this.#artifactManagerLocalRoot === localRoot) return this.#artifactManager;
+		if (this.#artifactManager?.dir === localRoot) return this.#artifactManager;
 
 		const pendingCopy = this.#pendingArtifactCopy;
 		this.#artifactManager = new ArtifactManager(
@@ -3547,7 +3542,6 @@ export class SessionManager {
 			sessionDir,
 			sessionFile && pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
 		);
-		this.#artifactManagerLocalRoot = localRoot;
 		return this.#artifactManager;
 	}
 
@@ -3709,7 +3703,6 @@ export class SessionManager {
 				this.#pendingArtifactCopy?.done ?? Promise.resolve(),
 			);
 		}
-		this.#artifactManagerLocalRoot = this.#artifactManager?.dir ?? null;
 		this.#adoptedArtifactManager = artifacts?.adopted ?? null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
@@ -3991,7 +3984,6 @@ export class SessionManager {
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
 		this.#stowColdEntries();
@@ -4160,7 +4152,6 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 
 		try {
@@ -4428,7 +4419,6 @@ export class SessionManager {
 				if (sessionPathChanged && !sessionMoved) this.#expectedDiskSize = null;
 				if (sessionMoved) this.#recordJournalBaseline(newSessionFile);
 				this.#artifactManager = null;
-				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
 			}
@@ -6339,7 +6329,6 @@ export class SessionManager {
 		this.#index.rebuild(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;
 
 		if (!this.#persist) {
