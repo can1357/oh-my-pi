@@ -4,12 +4,12 @@
 
 ### Added
 
-- `MarkdownOptions.softWraps` and `PaintContext.softWraps` mark the rows a wrapped paragraph, list item, quote or code line lands on, so hosts that copy rows themselves (fullscreen transcript) rejoin them into the original line.
+- `MarkdownOptions.softWraps` and `PaintContext.softWraps` mark the rows a wrapped paragraph, list item, quote or code line lands on, so hosts that copy rows themselves (fullscreen transcript) rejoin them into the original line ([#23080](https://github.com/can1357/oh-my-pi/pull/23080) by [@jamescarr](https://github.com/jamescarr)).
 
 ### Fixed
 
-- Fullscreen selections of wrapped markdown prose copy each paragraph, list item, quote and code line as one line instead of one line per wrapped row; a URL cut across rows copies intact. Tables still copy row by row.
-- Orca now gets OSC 8 hyperlinks under `tui.hyperlinks: auto`, so each wrapped fragment of a link carries the full URL.
+- Fullscreen selections of wrapped markdown prose copy each paragraph, list item, quote and code line as one line instead of one line per wrapped row; a URL cut across rows copies intact. Tables still copy row by row ([#23080](https://github.com/can1357/oh-my-pi/pull/23080) by [@jamescarr](https://github.com/jamescarr)).
+- Orca now gets OSC 8 hyperlinks under `tui.hyperlinks: auto`, so each wrapped fragment of a link carries the full URL ([#23080](https://github.com/can1357/oh-my-pi/pull/23080) by [@jamescarr](https://github.com/jamescarr)).
 
 ## [19.7.0] - 2026-12-15
 

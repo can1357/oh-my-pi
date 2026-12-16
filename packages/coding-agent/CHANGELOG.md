@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Copying a selection of assistant replies in `tui.screen: fullscreen` joins wrapped lines into one line, and a long URL copies intact. Tables still copy row by row; inline mode keeps terminal-native selection.
-- `tui.hyperlinks: auto` now emits OSC 8 hyperlinks in Orca, so each wrapped fragment of a link carries the full URL.
+- Copying a selection of assistant replies in `tui.screen: fullscreen` joins wrapped lines into one line, and a long URL copies intact. Tables still copy row by row; inline mode keeps terminal-native selection ([#23080](https://github.com/can1357/oh-my-pi/pull/23080) by [@jamescarr](https://github.com/jamescarr)).
+- `tui.hyperlinks: auto` now emits OSC 8 hyperlinks in Orca, so each wrapped fragment of a link carries the full URL ([#23080](https://github.com/can1357/oh-my-pi/pull/23080) by [@jamescarr](https://github.com/jamescarr)).
 
 ## [19.7.0] - 2026-12-15
 
