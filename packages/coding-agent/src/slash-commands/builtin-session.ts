@@ -633,7 +633,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.composer.setText("");
+			clearSubmittedText(runtime);
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) {
 				ctx.showStatus(parsed.error);

@@ -127,7 +127,8 @@ describe("queue shorthand sent while a turn streams", () => {
 		let atYield: Promise<void> | undefined;
 		Object.assign(ctx, {
 			isKnownSlashCommand: (text: string) => helpers.isKnownSlashCommand(text),
-			flushCompactionQueue: (options?: { willRetry?: boolean }) => helpers.flushCompactionQueue(options),
+			flushCompactionQueue: (options?: { willRetry?: boolean; throwOnDrop?: boolean }) =>
+				helpers.flushCompactionQueue(options),
 			restoreCompactionQueueToEditor: (status?: string) => input.restoreCompactionQueueToEditor(status),
 			waitForSubmissionDispatches: () => input.waitForSubmissionDispatches(),
 			runQueuedStepsAtYield: () => {
@@ -156,7 +157,7 @@ describe("queue shorthand sent while a turn streams", () => {
 		const setApiKey = (key: () => Promise<string | undefined>) => {
 			apiKey = key;
 		};
-		return { mock, events, showError, composer, queueMidTurn, finishTurn, setApiKey };
+		return { mock, events, showError, composer, live, queueMidTurn, finishTurn, setApiKey };
 	}
 
 	it("runs a read-only builtin at once and applies the others when the turn yields", async () => {
@@ -216,5 +217,28 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(events).toEqual(["goal ship it streaming=false"]);
 		const restored = composer.text();
 		for (const step of ["ITEM TWO", "/note hi", "ITEM FOUR"]) expect(restored).toContain(step);
+	});
+
+	it("stops the list at a step prompt dropped before it reached the model", async () => {
+		const { mock, events, composer, live, queueMidTurn, finishTurn, setApiKey } = await setup();
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		setApiKey(async () => {
+			reached.resolve();
+			await release.promise;
+			return "test-key";
+		});
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note hi\n4. ITEM FOUR");
+		const finished = finishTurn();
+		await reached.promise;
+		// An abort racing turn setup drops the step prompt without rejecting it by default.
+		await live.abort();
+		release.resolve();
+		await finished;
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		for (const step of ["ITEM TWO", "/note hi", "ITEM FOUR"]) expect(composer.text()).toContain(step);
 	});
 });

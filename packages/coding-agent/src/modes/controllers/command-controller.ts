@@ -2351,7 +2351,7 @@ export class CommandController {
 			this.ctx.compactionQueuedMessages = step;
 			// The flush holds off while steps wait for a yield; this is that yield.
 			this.ctx.queuedStepsOrigin = undefined;
-			await this.ctx.flushCompactionQueue({ willRetry: false });
+			await this.ctx.flushCompactionQueue({ willRetry: false, throwOnDrop: true });
 			// A failed flush puts its step back; input queued while it ran goes behind the held steps.
 			const current = this.ctx.compactionQueuedMessages;
 			const failed = current.filter(message => step.includes(message));

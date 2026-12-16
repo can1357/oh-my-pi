@@ -1711,7 +1711,7 @@ export class UiHelpers {
 		return this.ctx.fileSlashCommands.has(commandName);
 	}
 
-	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+	async flushCompactionQueue(options?: { willRetry?: boolean; throwOnDrop?: boolean }): Promise<void> {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first; held
 		// `=>` list steps wait for the yield (`runQueuedStepsAtYield`).
 		if (this.ctx.yieldCompaction || this.ctx.queuedStepsOrigin) return;
@@ -1891,6 +1891,8 @@ export class UiHelpers {
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						// Held `=>` list steps: a refused prompt fails its step, so the list stops there.
+						throwOnDrop: options?.throwOnDrop,
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

@@ -879,7 +879,7 @@ export interface InteractiveModeContext {
 		images?: ImageContent[],
 		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
 	): void;
-	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
+	flushCompactionQueue(options?: { willRetry?: boolean; throwOnDrop?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
 	/** Apply the `=>` list steps held in `compactionQueuedMessages` once the run yields, one turn at a time. */
