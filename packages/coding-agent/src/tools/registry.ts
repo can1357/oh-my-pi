@@ -522,6 +522,8 @@ export interface ToolSession {
 	) => TodoApplyOutcome | Promise<TodoApplyOutcome>;
 	/** Active workpool items whose incremental yields complete the current turn. */
 	getWorkPoolYieldItems?: () => readonly WorkPoolYieldItem[];
+	/** A workpool worker for the session's whole life, batch active or not; fixes its `yield` shape. */
+	workPoolWorker?: boolean;
 	/** The `i` intent the model wrote on a tool call of the current turn, by call ID. */
 	getToolCallIntent?: (toolCallId: string) => string | undefined;
 	/**

@@ -13,6 +13,7 @@ import {
 	type CustomMessage,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
+	type LiveDelegationDetails,
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
@@ -30,6 +31,10 @@ export {
 	DEFAULT_CUSTOM_MESSAGE_TYPE,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
+	LIVE_TRANSCRIPT_ENTRY_TYPE,
+	LIVE_CALL_ENTRY_TYPE,
+	type LiveTurn,
+	type LiveDelegationDetails,
 	type CustomMessageContent,
 	type CustomMessagePayload,
 	type NormalizedCustomMessagePayload,
@@ -1212,6 +1217,18 @@ registerMessageCacheInvalidator(message => {
 	convertGeneration++;
 });
 
+/** Voice turns a `live-delegation` message carries; empty for older messages saved without them. */
+function liveDelegationConversation(details: unknown): LiveDelegationDetails["conversation"] {
+	if (!isRecord(details) || !Array.isArray(details.conversation)) return [];
+	const turns: LiveDelegationDetails["conversation"] = [];
+	for (const turn of details.conversation) {
+		if (!isRecord(turn) || typeof turn.text !== "string") continue;
+		if (turn.role !== "user" && turn.role !== "assistant") continue;
+		turns.push({ role: turn.role, text: turn.text });
+	}
+	return turns;
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1314,9 +1331,14 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			}
 			// A spoken request: the model sees how its answer will reach the user; transcripts keep the request alone.
 			if (m.customType === LIVE_DELEGATION_MESSAGE_TYPE && typeof m.content === "string") {
+				const conversation = liveDelegationConversation(m.details);
 				const converted = convertMessageToLlm({
 					...m,
-					content: prompt.render(voiceRequestTemplate, { request: m.content }),
+					content: prompt.render(voiceRequestTemplate, {
+						request: m.content,
+						conversation: conversation.length > 0 ? conversation : undefined,
+						whileBusy: isRecord(m.details) && m.details.whileBusy === true,
+					}),
 				});
 				return converted ? [converted] : [];
 			}
