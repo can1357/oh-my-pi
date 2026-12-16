@@ -22,7 +22,9 @@ import {
 	renderHandoffPrompt,
 	SummaryNumberCheck,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -79,12 +81,18 @@ export interface SessionHandoffHost {
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
-	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
-	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
-	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	/** See `AgentSession.sideRequestOptions`. */
+	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions;
+	/** See `AgentSession.prepareConversationRequest`. */
+	prepareConversationRequest(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	): { context: Context; options: SimpleStreamOptions };
+	/** See `AgentSession.releaseSideSession`. */
+	releaseSideSession(sessionId: string): void;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -116,17 +124,15 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 
 			const cacheSessionId = this.#host.sessionId();
-			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
+			const handoffPrompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: handoffPromptText }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			markSideRequestStart(handoffPrompt);
+			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -134,45 +140,46 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-				signal,
-			);
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
+			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
+			// more turn over the same prefix.
+			const sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
+			const handoffRequest = this.#host.prepareConversationRequest(
+				model,
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal),
+				this.#host.sideRequestOptions(model, sideSessionId, {
 					preferWebsockets: false,
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
-				},
-				model.provider,
+				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
 			// Checked in the provider's (obfuscated) text space, where both the
 			// document and its input live.
 			const numberCheck = cfgCompactionNumberCheck.get(this.#host.settings) ? new SummaryNumberCheck() : undefined;
-			const handoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
-				model,
-				{
-					streamOptions: handoffStreamOptions,
-					completeImpl: async (requestModel, requestContext, requestOptions) => {
-						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-						const message = await stream.result();
-						journal?.(message);
-						onAttempt?.(message);
-						return message;
+			let handoffText: string;
+			try {
+				handoffText = await generateHandoffFromContext(
+					obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
+					model,
+					{
+						streamOptions: handoffRequest.options,
+						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
+							journal?.(message);
+							onAttempt?.(message);
+							return message;
+						},
+						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
+						thinkingLevel: this.#host.thinkingLevel(),
+						// One more turn over the live conversation: keep its reasoning.
+						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						numberCheck,
 					},
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					thinkingLevel: this.#host.thinkingLevel(),
-					numberCheck,
-				},
-			);
+				);
+			} finally {
+				this.#host.releaseSideSession(sideSessionId);
+			}
 
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);

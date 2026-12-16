@@ -1,3 +1,4 @@
+import type { BunFile } from "bun";
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -16,10 +17,14 @@ function failWrites(): () => void {
 	const failure = (): never => {
 		throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
 	};
+	const file = Bun.file.bind(Bun) as (...args: unknown[]) => BunFile;
 	const spies = [
 		spyOn(fs, "writeSync").mockImplementation(failure),
 		spyOn(fs, "writeFileSync").mockImplementation(failure),
 		spyOn(fs.promises, "writeFile").mockImplementation(failure as never),
+		// Async rewrites (the first materialization included) stream through a Bun file sink.
+		spyOn(Bun, "file").mockImplementation(((...args: unknown[]) =>
+			Object.assign(file(...args), { writer: failure })) as typeof Bun.file),
 	];
 	return () => {
 		for (const spy of spies) spy.mockRestore();

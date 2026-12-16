@@ -4,6 +4,7 @@
  * status glyphs and tones, the model a row's work came from, activity glyphs,
  * clocks and the usage formats.
  */
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
@@ -87,16 +88,12 @@ export interface HubModel {
 	/** Theme color of {@link level}. */
 	readonly levelColor?: string;
 	readonly fallback: boolean;
+	/**
+	 * The model that served the last turn, when {@link text} is an explicit pick that has not
+	 * answered yet (`gpt-5.6-sol (was claude-sonnet-5)`).
+	 */
+	readonly was?: string;
 }
-
-const THINKING_COLOR: Readonly<Record<string, string>> = {
-	minimal: "thinkingMinimal",
-	low: "thinkingLow",
-	medium: "thinkingMedium",
-	high: "thinkingHigh",
-	xhigh: "thinkingXhigh",
-	max: "thinkingXhigh",
-};
 
 function shownLevel(level: string | undefined): string | undefined {
 	return level !== undefined && level !== "off" && level !== "inherit" ? level : undefined;
@@ -112,16 +109,28 @@ function selectorModel(selector: string, fallback: boolean, liveLevel: string | 
 	return {
 		// A fallback keeps its provider: which provider took over is the point.
 		text: fallback ? model : model.slice(model.indexOf("/") + 1),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback,
 	};
+}
+
+/**
+ * A row's model: an explicit pick that has not answered yet, with the model that produced
+ * the row's work as `was`; else the model that produced it ({@link servedHubModel}).
+ */
+export function hubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
+	const served = servedHubModel(ref, observed);
+	const picked = ref.session?.servingModel?.picked;
+	if (!picked) return served;
+	const model = selectorModel(picked.selector, false, ref.session?.thinkingLevel);
+	return served && served.text !== model.text ? { ...model, was: served.text } : model;
 }
 
 /**
  * The model that produced a row's work: a serving fallback first, then the
  * exact model progress or history resolved, then the live session's model.
  */
-export function hubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
+function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
 	const progress = observed?.progress;
 	const liveLevel = ref.session?.thinkingLevel;
 	const serving = ref.session?.servingModel;
@@ -137,7 +146,7 @@ export function hubModel(ref: AgentRecordLike, observed: ObservableSession | und
 	const level = model.thinking ? shownLevel(ref.session?.thinkingLevel) : undefined;
 	return {
 		text: sanitizeDisplaySingleLine(model.id),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback: false,
 	};
 }

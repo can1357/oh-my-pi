@@ -8,6 +8,7 @@ import {
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createCodexModel } from "./helpers";
 import { assistant, eventsFor, rawStream, readSse, streamOf, usage } from "./helpers/tai7";
@@ -225,6 +226,16 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 	])("$name", ({ tool, expected }) => {
 		const result = parseRequest({ model: "m", messages: toolTurn({}, tool) }).context.messages.at(-1);
 		expect(result).toMatchObject({ role: "toolResult", toolName: expected });
+	});
+
+	it("keeps persistent distinct from explicit reasoning off", () => {
+		const parsed = parseRequest({
+			model: "openai-codex/gpt-6.3-astra",
+			messages: [{ role: "user", content: "hello" }],
+			reasoning_effort: "persistent",
+		});
+		expect(parsed.options.reasoning).toBe(Effort.Persistent);
+		expect(parsed.options.forceReasoningOff).not.toBe(true);
 	});
 
 	it('preserves reasoning_effort:"none" as an explicit reasoning-off request', () => {

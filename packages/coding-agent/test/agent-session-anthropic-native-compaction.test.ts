@@ -120,7 +120,7 @@ describe("AgentSession Anthropic native compaction", () => {
 	async function record(
 		respond: (request: number, ctx: Ctx) => Response,
 		drive: (ctx: Ctx) => Promise<void>,
-		options: { relocateForeignReasoning?: boolean; extensions?: ExtensionFactory[] } = {},
+		options: { extensions?: ExtensionFactory[] } = {},
 	): Promise<MessagesRequest[]> {
 		using tempDir = TempDir.createSync("pi-anthropic-native-compaction-");
 		const model = getBundledModel("anthropic", "claude-opus-5-5");
@@ -150,7 +150,6 @@ describe("AgentSession Anthropic native compaction", () => {
 				"compaction.methodOrder": ["remote"],
 				"compaction.keepRecentTokens": 1,
 				"tools.intentTracing": true,
-				relocateForeignReasoning: options.relocateForeignReasoning ?? false,
 			}),
 			model,
 			disableExtensionDiscovery: true,
@@ -239,7 +238,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		);
 	});
 
-	it("leaves out other models' reasoning the session stopped sending after a refusal", async () => {
+	it("keeps foreign reasoning out of live retries and native compaction", async () => {
 		const kimiPlan = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
 		const refusal = sse("msg_refused", [thinking("Considering")], {
 			stop_reason: "refusal",
@@ -248,7 +247,6 @@ describe("AgentSession Anthropic native compaction", () => {
 		const [refused, live, compaction] = await record(
 			request => (request === 1 ? refusal : request === 2 ? answer(request) : captured()),
 			async ({ session }) => {
-				// Structured reasoning from an earlier Kimi tool turn is relocated into its result.
 				const kimiTurn = assistantMessage(
 					[
 						{ type: "thinking", thinking: kimiPlan, thinkingSignature: "sig-kimi" },
@@ -272,9 +270,8 @@ describe("AgentSession Anthropic native compaction", () => {
 				await session.prompt("Continue");
 				await expect(session.compact()).rejects.toThrow("captured");
 			},
-			{ relocateForeignReasoning: true },
 		);
-		expect(JSON.stringify(refused.messages)).toContain(kimiPlan);
+		expect(JSON.stringify(refused.messages)).not.toContain(kimiPlan);
 		expect(JSON.stringify(live.messages)).toContain("index.ts contents");
 		expect(JSON.stringify(live.messages)).not.toContain(kimiPlan);
 		expectPrefix(compaction, live);
