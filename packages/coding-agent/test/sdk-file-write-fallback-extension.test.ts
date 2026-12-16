@@ -19,7 +19,12 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { FileWriteFallbackRequest } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { bareSessionOptions, initializeRunnerForTest } from "./helpers/sdk-bare-session";
+import {
+	bareSessionOptions,
+	initializeRunnerForTest,
+	noopContextActions,
+	noopExtensionActions,
+} from "./helpers/sdk-bare-session";
 
 const HASHLINE_HEADER_LINE = /^\[([^#\r\n]+)#([0-9A-F]{4})\]$/;
 
@@ -189,6 +194,49 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 			expect(fs.readFileSync(targetPath, "utf8")).toBe("export const enabled = true;\n");
 		},
 	);
+
+	itDenied("edit: a permission-denied write fallback cannot await its own restart", async () => {
+		const tempDir = makeTempDir();
+		const targetPath = path.join(tempDir, "restart.txt");
+		fs.writeFileSync(targetPath, "export const enabled = false;\n");
+		lock(targetPath, 0o400);
+		const { handler } = brokerWrite(targetPath, 0o400);
+		let restartError = "";
+		const { session, edit } = await startSession(tempDir, pi => {
+			pi.registerFileWriteFallback(async (req, ctx) => {
+				try {
+					await ctx.restart();
+				} catch (error) {
+					restartError = error instanceof Error ? error.message : String(error);
+				}
+				return handler(req);
+			});
+		});
+		const pendingRestart = Promise.withResolvers<void>();
+		let restartCalls = 0;
+		const runner = session.extensionRunner;
+		if (!runner) throw new Error("expected extension runner");
+		runner.initialize(
+			noopExtensionActions(),
+			{
+				...noopContextActions(),
+				restart: () => {
+					restartCalls++;
+					return pendingRestart.promise;
+				},
+			},
+			undefined,
+			undefined,
+			"tui",
+		);
+
+		// A fallback that reached the host would wait forever while native edit execution waited
+		// for the fallback. The guard instead rejects and lets the broker finish the edit.
+		await edit(targetPath, "PUT 1-1:", "+export const enabled = true;");
+		expect(restartCalls).toBe(0);
+		expect(restartError).toContain("ctx.restart() cannot be awaited from a tool or agent-loop event handler");
+		expect(fs.readFileSync(targetPath, "utf8")).toBe("export const enabled = true;\n");
+	});
 
 	// `MV` writes the destination directly (no LSP writethrough), then unlinks the source.
 	itDenied("edit: a hashline MV into an unwritable directory succeeds through a registered fallback", async () => {

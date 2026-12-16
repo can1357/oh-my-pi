@@ -683,10 +683,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () => {
-					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
-				}),
+				this.runner.runWithRestartGuard(() =>
+					withFileMutationSession(this.runner.sessionId, () => {
+						signal?.throwIfAborted();
+						return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					}),
+				),
 			);
 		} catch (err) {
 			executionError = toError(err);

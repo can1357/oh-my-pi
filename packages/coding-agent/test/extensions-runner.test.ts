@@ -460,7 +460,7 @@ describe("ExtensionRunner", () => {
 		});
 		// A host restart that reached this callback would stay pending, just as process replacement
 		// waits for the active tool or handler. Both executions must instead settle by rejecting.
-		const restart = vi.fn(() => new Promise<void>(() => {}));
+		const restart = vi.fn(() => Promise.withResolvers<void>().promise);
 		init(runner, { context: { restart }, mode: "tui" });
 		await runner.emit({ type: "session_start" });
 		const registered = runner.getRegisteredTool("saved_restart_tool");
