@@ -81,7 +81,12 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 		case "wait":
 			return "Waiting for background work or a peer";
 		case "context_notes":
-			return args.text === undefined ? "Read notes" : args.text === "" ? "Clear notes" : "Save notes";
+			// Validation drops an optional `null`, so the tool reads.
+			return args.text === undefined || args.text === null
+				? "Read notes"
+				: args.text === ""
+					? "Clear notes"
+					: "Save notes";
 		default: {
 			const common = pathSummary(args) ?? firstString(args, "query", "name", "task", "title");
 			if (common) return common;
