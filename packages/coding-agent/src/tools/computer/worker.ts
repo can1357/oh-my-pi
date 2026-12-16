@@ -103,7 +103,8 @@ type NativeFeatureSurface = Pick<
 	| "systemAudioStop"
 >;
 
-export interface NativeDesktopSession extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis">> {
+export interface NativeDesktopSession
+	extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis" | "menuTree">> {
 	readonly capabilities: DesktopCapabilities;
 	/** Lock and display-sleep state, read without waiting behind queued native work. */
 	readonly screenState: DesktopScreenState;
@@ -393,6 +394,18 @@ function replyError(payload: RunErrorPayload): Error {
 	if (payload.name) error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	return error;
+}
+
+/** Reads the exact id supplied by native dispatch or by a native element's window lookup. */
+function missingWindowId(error: unknown): string | undefined {
+	if (!(error instanceof Error)) return undefined;
+	const named = /^WindowNotFound: window id ("(?:[^"\\]|\\.)*"): /.exec(error.message)?.[1];
+	if (named !== undefined) return JSON.parse(named);
+	return /^WindowNotFound: window '([^'\r\n]+)' was not found\b/.exec(error.message)?.[1];
+}
+
+function windowNotListed(id: string): string {
+	return `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
 }
 
 const USER_INTERVENED = "UserIntervened: ";
@@ -755,10 +768,10 @@ function refuseControlMenu(
 	session: NativeDesktopSession,
 	context: ComputerRunContext,
 	call: string,
-	role: string,
+	role: string | undefined,
 	target: string,
 ): void {
-	if (!MENU_CONTROL_ROLES.includes(role)) return;
+	if (role === undefined || !MENU_CONTROL_ROLES.includes(role)) return;
 	refuseMenu(session, context, `${call} on an ${role}`, "its menu", MENU_CONTROL_ROUTE, target);
 }
 
@@ -1070,71 +1083,33 @@ async function emitScreenshot(
 	return result;
 }
 
-type ElementCheck = (getContext: RunContextAccessor, args: unknown[]) => void;
-
-/** Argument checks an element call runs before anything is sent; an `ElRef` runs them before its lookup too. */
-const ELEMENT_CHECKS = {
-	setValue: (getContext, [value]) => {
-		guardRun(getContext(), "setValue");
-		valueText(value);
-	},
-	selectText: (getContext, [text, options]) => {
-		strictOptions(options, axSelectTextKeys, "selectText");
-		guardRun(getContext(), "selectText");
-		validateString(text, "selectText(text)");
-	},
-	perform: (getContext, [action, options]) => {
-		strictOptions(options, menuKeys, "perform");
-		guardRun(getContext(), "perform");
-		validateString(action, "perform(action)", { nonEmpty: true });
-	},
-	press: (getContext, [chord, options]) => {
-		// Validate the overload being executed, not the union of its option types.
-		const menuForm = chord === undefined || isMenuOptions(chord);
-		strictOptions(options, menuForm ? [] : inputKeys, "press");
-		if (isMenuOptions(chord)) strictOptions(chord, menuKeys, "press");
-		guardRun(getContext(), "press");
-		return menuForm ? undefined : chordKeys(chord);
-	},
-	type: (getContext, [text, options]) => {
-		strictOptions(options, inputKeys, "type");
-		guardRun(getContext(), "type");
-		validateString(text, "type(text)");
-	},
-	click: (_, [options]) => strictOptions(options, clickKeys, "click"),
-	doubleClick: (_, [options]) => strictOptions(options, doubleClickKeys, "doubleClick"),
-} satisfies Record<string, ElementCheck>;
-
-class El {
+/** Operations address the ref directly; native checks it before input. Only menu policy needs a role read. */
+class ElementAccess {
 	readonly ref: string;
-	readonly role: string;
-	readonly nativeRole: string;
-	readonly title?: string;
-	readonly description?: string;
-	readonly enabled: boolean;
-	readonly focused: boolean;
-	readonly childCount: number;
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
+	readonly #knownRole?: string;
 
-	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, node: AxNode) {
+	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string, knownRole?: string) {
 		this.#session = session;
 		this.#getContext = getContext;
-		this.ref = node.ref;
-		this.role = node.role;
-		this.nativeRole = node.nativeRole;
-		this.title = node.title;
-		this.description = node.description;
-		this.enabled = node.enabled;
-		this.focused = node.focused;
-		this.childCount = node.childCount;
+		this.ref = ref;
+		this.#knownRole = knownRole;
 	}
 
 	#node(): Promise<AxNode> {
 		return nativeRead(this.#getContext, () => this.#session.axNode(this.ref));
 	}
 
-	#wrap = (node: AxNode): El => new El(this.#session, this.#getContext, node);
+	/** AX menu controls need a role check only when the user's setting refuses their menus. */
+	#menuRole(context: ComputerRunContext): string | Promise<string> | undefined {
+		if (context.snapshot.takeover !== "refuse" || this.#session.capabilities.backend !== "quartz") return undefined;
+		return this.#knownRole ?? this.#node().then(node => node.nativeRole);
+	}
+
+	#wrap(node: AxNode): El {
+		return new El(this.#session, this.#getContext, node);
+	}
 
 	/** Sends one element input call, refusing first a press whose menu would take the user's keyboard. */
 	async #input(
@@ -1148,7 +1123,7 @@ class El {
 		const native = pointerOptions(options);
 		if (count !== undefined) native.count = count;
 		if (method !== "press")
-			refusePointer(this.#session, context, method, native, `element ${this.ref}`, this.nativeRole);
+			refusePointer(this.#session, context, method, native, `element ${this.ref}`, await this.#menuRole(context));
 		await sendInput(this.#session, context, method, native, call, "element");
 	}
 
@@ -1157,17 +1132,22 @@ class El {
 	}
 
 	async setValue(value: string | number): Promise<void> {
-		ELEMENT_CHECKS.setValue(this.#getContext, [value]);
 		const context = this.#getContext();
+		guardRun(context, "setValue");
+		const text = valueText(value);
 		// Native chooses a popup's option by opening its menu and pressing the item.
-		if (this.nativeRole === "AXPopUpButton")
-			refuseControlMenu(this.#session, context, "setValue()", this.nativeRole, `element ${this.ref}`);
-		await nativeCall(context.signal, () => this.#session.axSetValue(this.ref, valueText(value)));
+		const role = await this.#menuRole(context);
+		if (role === "AXPopUpButton")
+			refuseControlMenu(this.#session, context, "setValue()", role, `element ${this.ref}`);
+		await nativeCall(context.signal, () => this.#session.axSetValue(this.ref, text));
 	}
 
 	async selectText(text: string, options?: AxSelectTextOptions): Promise<AxTextSelection> {
-		ELEMENT_CHECKS.selectText(this.#getContext, [text, options]);
-		return await nativeRead(this.#getContext, () => this.#session.axSelectText(this.ref, text, options));
+		strictOptions(options, axSelectTextKeys, "selectText");
+		const context = this.#getContext();
+		guardRun(context, "selectText");
+		validateString(text, "selectText(text)");
+		return await nativeCall(context.signal, () => this.#session.axSelectText(this.ref, text, options));
 	}
 
 	async bounds(): Promise<Bounds | null> {
@@ -1185,8 +1165,10 @@ class El {
 	}
 
 	async perform(action: string, options?: MenuOptions): Promise<void> {
-		ELEMENT_CHECKS.perform(this.#getContext, [action, options]);
+		strictOptions(options, menuKeys, "perform");
 		const context = this.#getContext();
+		guardRun(context, "perform");
+		validateString(action, "perform(action)", { nonEmpty: true });
 		const session = this.#session;
 		const call = `perform(${JSON.stringify(action)})`;
 		const target = `element ${this.ref}`;
@@ -1209,7 +1191,7 @@ class El {
 		// `AXShowMenu` opens the element's context menu.
 		if (native === "axshowmenu") refuseMenu(session, context, call, "a context menu", MENU_ROUTE, target);
 		if (menu !== undefined) refuseMenu(session, context, "perform with menu", "a menu", MENU_ROUTE, target);
-		if (native === "axpress") refuseControlMenu(session, context, call, this.nativeRole, target);
+		if (native === "axpress") refuseControlMenu(session, context, call, await this.#menuRole(context), target);
 		// macOS runs the key the refusals checked; UIA and AT-SPI match their own action names as given.
 		const sent = session.capabilities.backend === "quartz" ? native : action;
 		await nativeCall(context.signal, () => session.axPerform(this.ref, sent, menu));
@@ -1220,33 +1202,41 @@ class El {
 	 * with one, that chord typed into the element.
 	 */
 	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<void> {
-		const keys = ELEMENT_CHECKS.press(this.#getContext, [chord, options]);
-		if (keys) {
+		// Validate the overload being executed, not the union of its option types.
+		const menuOptions = isMenuOptions(chord) ? chord : undefined;
+		const semantic = chord === undefined || menuOptions !== undefined;
+		strictOptions(options, semantic ? [] : inputKeys, "press");
+		if (menuOptions !== undefined) strictOptions(menuOptions, menuKeys, "press");
+		const context = this.#getContext();
+		guardRun(context, "press");
+		if (!semantic) {
+			const keys = chordKeys(chord);
 			await this.#input("press", options, opts => this.#session.axKeyChord(this.ref, keys, opts));
 			return;
 		}
-		const context = this.#getContext();
-		const menu = isMenuOptions(chord) ? menuOption(chord) : undefined;
+		const menu = menuOption(menuOptions);
 		if (menu !== undefined)
 			refuseMenu(this.#session, context, "press with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
-		refuseControlMenu(this.#session, context, "press()", this.nativeRole, `element ${this.ref}`);
+		refuseControlMenu(this.#session, context, "press()", await this.#menuRole(context), `element ${this.ref}`);
 		await nativeCall(context.signal, () => this.#session.axPerform(this.ref, "press", menu));
 	}
 
 	async type(text: string, options?: InputOptions): Promise<void> {
-		ELEMENT_CHECKS.type(this.#getContext, [text, options]);
+		strictOptions(options, inputKeys, "type");
 		const context = this.#getContext();
+		guardRun(context, "type");
+		validateString(text, "type(text)");
 		const call = (opts: PointerOptions) => this.#session.axType(this.ref, text, opts);
 		await sendType(this.#session, context, pointerOptions(options), call, "element");
 	}
 
 	async click(options?: ClickOptions): Promise<void> {
-		ELEMENT_CHECKS.click(this.#getContext, [options]);
+		strictOptions(options, clickKeys, "click");
 		await this.#input("click", options, opts => this.#session.axClick(this.ref, opts));
 	}
 
 	async doubleClick(options?: Omit<ClickOptions, "count">): Promise<void> {
-		ELEMENT_CHECKS.doubleClick(this.#getContext, [options]);
+		strictOptions(options, doubleClickKeys, "doubleClick");
 		await this.#input("doubleClick", options, opts => this.#session.axClick(this.ref, opts), 2);
 	}
 
@@ -1273,12 +1263,36 @@ class El {
 	}
 
 	async children(): Promise<El[]> {
-		return (await nativeRead(this.#getContext, () => this.#session.axChildren(this.ref))).map(this.#wrap);
+		return (await nativeRead(this.#getContext, () => this.#session.axChildren(this.ref))).map(node =>
+			this.#wrap(node),
+		);
+	}
+}
+
+/** A resolved AX element includes its properties at the time it was read. */
+class El extends ElementAccess {
+	readonly role: string;
+	readonly nativeRole: string;
+	readonly title?: string;
+	readonly description?: string;
+	readonly enabled: boolean;
+	readonly focused: boolean;
+	readonly childCount: number;
+
+	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, node: AxNode) {
+		super(session, getContext, node.ref, node.nativeRole);
+		this.role = node.role;
+		this.nativeRole = node.nativeRole;
+		this.title = node.title;
+		this.description = node.description;
+		this.enabled = node.enabled;
+		this.focused = node.focused;
+		this.childCount = node.childCount;
 	}
 }
 
 const ELEMENT_FIELDS = ["ref", "role", "nativeRole", "title", "description", "enabled", "focused", "childCount"];
-const ELEMENT_METHODS = Object.getOwnPropertyNames(El.prototype).filter(method => method !== "constructor");
+const ELEMENT_METHODS = Object.getOwnPropertyNames(ElementAccess.prototype).filter(method => method !== "constructor");
 
 /** `find()`'s array answers element field reads and calls with how to pick one, instead of `undefined` or "is not a function". */
 function foundElements(elements: El[]): El[] {
@@ -1303,20 +1317,14 @@ function foundElements(elements: El[]): El[] {
 	return elements;
 }
 
-/**
- * `await ref("e5")` resolves the element; every element method chains on the handle, rejecting a read-only run
- * or a bad argument before the lookup reaches the native addon.
- */
-class ElRef implements PromiseLike<El> {
-	readonly ref: string;
-	readonly #getContext: RunContextAccessor;
+/** `await ref("e5")` reads the element's properties; chained operations normally need only its ref. */
+class ElRef extends ElementAccess implements PromiseLike<El> {
 	readonly #lookup: () => Promise<El>;
 	#element?: Promise<El>;
 
-	constructor(ref: string, getContext: RunContextAccessor, lookup: () => Promise<El>) {
-		this.ref = ref;
-		this.#getContext = getContext;
-		this.#lookup = lookup;
+	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string) {
+		super(session, getContext, ref);
+		this.#lookup = async () => new El(session, getContext, await nativeRead(getContext, () => session.axNode(ref)));
 	}
 
 	#resolve(): Promise<El> {
@@ -1338,21 +1346,6 @@ class ElRef implements PromiseLike<El> {
 
 	finally(onFinally?: (() => void) | null): Promise<El> {
 		return this.#resolve().finally(onFinally);
-	}
-
-	static {
-		const checks: Partial<Record<string, ElementCheck>> = ELEMENT_CHECKS;
-		for (const method of ELEMENT_METHODS) {
-			Object.defineProperty(ElRef.prototype, method, {
-				configurable: true,
-				writable: true,
-				async value(this: ElRef, ...args: unknown[]): Promise<unknown> {
-					checks[method]?.(this.#getContext, args);
-					const element = await this.#resolve();
-					return await Reflect.apply(Reflect.get(element, method), element, args);
-				},
-			});
-		}
 	}
 }
 
@@ -1379,8 +1372,8 @@ class WindowAccess {
 					path.length <= 1 && path[0] === undefined
 						? undefined
 						: menuPath("menu.items", path, { allowEmpty: true });
-				const items = await nativeCall(context.signal, () => this.#session.menuItems(this.id, segments));
-				return segments?.length ? await this.#menuTree(items, context.signal) : items;
+				if (segments?.length) return this.#menuTree(segments, context.signal);
+				return nativeCall(context.signal, () => this.#session.menuItems(this.id, segments));
 			},
 			select: async (...path: [string, ...string[]] | [string[]]): Promise<void> => {
 				const context = this.#getContext();
@@ -1391,7 +1384,12 @@ class WindowAccess {
 		};
 	}
 
-	async #menuTree(items: MenuItem[], signal: AbortSignal): Promise<MenuItem[]> {
+	async #menuTree(path: string[], signal: AbortSignal): Promise<MenuItem[]> {
+		const { menuTree } = this.#session;
+		if (this.#session.capabilities.backend === "quartz" && menuTree) {
+			return nativeCall(signal, () => menuTree.call(this.#session, this.id, path, MENU_TREE_LIMIT));
+		}
+		const items = await nativeCall(signal, () => this.#session.menuItems(this.id, path));
 		const listed: MenuItem[] = [];
 		let budget = MENU_TREE_LIMIT - items.length;
 		const visit = async (level: MenuItem[]): Promise<void> => {
@@ -2155,11 +2153,7 @@ class Win extends WindowAccess {
 
 function elementRef(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string): ElRef {
 	validateString(ref, "ref(ref)", { nonEmpty: true });
-	return new ElRef(
-		ref,
-		getContext,
-		async () => new El(session, getContext, await nativeRead(getContext, () => session.axNode(ref))),
-	);
+	return new ElRef(session, getContext, ref);
 }
 
 /** Hosts the persistent JavaScript runtime and native desktop session. */
@@ -2491,14 +2485,35 @@ export class ComputerWorkerCore {
 							this.#checkEscape(undefined, ESCAPE_AFTER_CALL_MESSAGE);
 							return settled;
 						},
-						error => {
+						async error => {
 							this.#checkEscape(error);
+							const id = missingWindowId(error);
+							if (id !== undefined) throw await this.#describeMissingWindow(session, id);
 							throw error;
 						},
 					);
 				};
 			},
 		});
+	}
+
+	async #describeMissingWindow(session: NativeDesktopSession, id: string): Promise<ToolError> {
+		const { signal } = this.#currentRunContext();
+		throwIfAborted(signal);
+		const lead = windowNotListed(id);
+		let windows: DesktopWindow[];
+		try {
+			windows = await session.listWindows();
+		} catch (error) {
+			this.#checkEscape(error);
+			throwIfAborted(signal);
+			// A diagnostic listing failure must not replace the original window miss.
+			return new ToolError(lead);
+		}
+		this.#checkEscape();
+		throwIfAborted(signal);
+		const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
+		return new ToolError(`${lead}\n${describeWindowMiss(windows, undefined, route)}`);
 	}
 
 	/**
@@ -2907,12 +2922,11 @@ export class ComputerWorkerCore {
 				if (matches.length === 0) {
 					const app = typeof selector === "object" ? selector?.app : undefined;
 					const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
-					// A retained handle re-resolves by its id, so this is how a window that closed under it reads.
 					const lead = unfiltered
 						? `${unfiltered}, and none is open`
 						: id === undefined
 							? `no window matches ${describeFilter(selector)}`
-							: `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
+							: windowNotListed(id);
 					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids, running)}`);
 				}
 				if (matches.length > 1) {

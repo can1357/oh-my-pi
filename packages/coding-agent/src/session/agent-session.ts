@@ -4169,6 +4169,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#agentId;
 	}
 
+	/** `"sub"` for a task subagent's session, else `"main"`. */
+	get agentKind(): "main" | "sub" {
+		return this.#agentKind;
+	}
+
 	/** Main session whose tree work spawned by this session joins. */
 	getSpawnRootSessionId(): string | undefined {
 		return this.#evalToolSession ? spawnRootSessionId(this.#evalToolSession) : this.sessionId;
@@ -7943,16 +7948,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#prefixEpoch++;
 	}
 
+	/** `/refresh` on this session alone: reload its skills and commands, then {@link foldHead}. */
+	refreshContext(): Promise<boolean> {
+		return this.foldHead(() => this.refreshSkillsAndCommands());
+	}
+
+	/**
+	 * `/refresh tree`: {@link AgentSessionHandle.refreshContext} on every live descendant subagent,
+	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
+	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 */
+	async refreshSubagents(): Promise<{ refreshed: number; changed: number; failed: string[] }> {
+		const registry = this.#agentRegistry;
+		const result = { refreshed: 0, changed: 0, failed: [] as string[] };
+		if (!registry || !this.#agentId) return result;
+		const refs = registry.list();
+		const byId = new Map(refs.map(ref => [ref.id, ref]));
+		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
+		const descends = (ref: AgentRef): boolean => {
+			const seen = new Set<string>([ref.id]);
+			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
+				if (parent === this.#agentId) return true;
+				seen.add(parent);
+			}
+			return false;
+		};
+		for (const ref of refs) {
+			const session = ref.session;
+			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			try {
+				if (await session.refreshContext()) result.changed++;
+				result.refreshed++;
+			} catch (error) {
+				logger.warn("Subagent refresh failed", { id: ref.id, error: String(error) });
+				result.failed.push(ref.id);
+			}
+		}
+		return result;
+	}
+
 	/**
 	 * `/refresh`: applies what the head would render now (held settings, skills, tools, and disk edits
-	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
+	 * no event reported: prompt files, context files, rules, skills) as a forced fold, after `reload`
+	 * (the runtime's plugin/agent/command/MCP reload). False when the head the model gets is unchanged.
+	 * `reload` owns skill rediscovery, which also drops the discovery read cache that hides disk edits;
+	 * the default does only that.
 	 */
-	async foldHead(): Promise<boolean> {
-		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
-		resetCapabilities();
-		if (!(await this.#tools.liveHeadDiffers())) return false;
-		await this.forceHeadFold();
-		return true;
+	async foldHead(reload: () => Promise<void> = () => this.#tools.rediscoverSkills()): Promise<boolean> {
+		const before = this.#tools.committedHead;
+		// A reload may itself fold the head when a fold is free; the hash comparison below reports that.
+		await reload();
+		if (await this.#tools.liveHeadDiffers()) {
+			await this.forceHeadFold();
+			return true;
+		}
+		const after = this.#tools.committedHead;
+		return before?.promptHash !== after?.promptHash || before?.toolsHash !== after?.toolsHash;
 	}
 
 	/**
@@ -12194,7 +12245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: () => this.refreshSkillsAndCommands(),
 		});
 		return true;
 	}
