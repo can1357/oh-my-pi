@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -38,7 +38,6 @@ import {
 	type DaemonRequest,
 	type DaemonResults,
 	type DaemonWelcome,
-	graceMsFromEnv,
 } from "./protocol";
 import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
@@ -49,14 +48,6 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
-/** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
-const REPLACE_DRAIN_MS = 1_000;
-/**
- * Longest an accepted upgrade may take to reach its exec; past it the daemon exits. A step that never
- * settles (a module that does not dispose, a child that does not pause) would otherwise leave it refusing
- * every request as restarting while it keeps the lock and endpoint from any successor.
- */
-const REPLACE_TIMEOUT_MS = 30_000;
 
 /** Daemon side of one tunnelled connection. */
 class ConnectionTunnel implements ModuleTunnel {
@@ -338,11 +329,7 @@ class Daemon {
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
 			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
 			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
-				void withTimeout(
-					this.#replace(state.hello),
-					REPLACE_TIMEOUT_MS,
-					`Daemon replacement did not reach its exec within ${REPLACE_TIMEOUT_MS / 1000}s`,
-				).catch(error => {
+				void this.#replace(state.hello).catch(error => {
 					logger.error("Daemon replacement failed", { error: errorMessage(error) });
 					process.exit(1);
 				});
@@ -434,10 +421,10 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
-		const blocker = this.#units.upgradeBlocker();
-		if (blocker) {
-			logger.warn("Daemon upgrade deferred: a module cannot hand its state to the next image", {
-				...blocker,
+		if (this.#units.blocksUpgrade()) {
+			// Mirror the touch-route refusal: a `busy` answer must be visible in the daemon log,
+			// or hosts where a session claim (or another unit's busy state) never clears look idle.
+			logger.warn("Daemon upgrade deferred: units report a busy state", {
 				build: daemonBuildId(),
 				client: hello.client.build,
 				clientPid: hello.client.pid,
@@ -459,12 +446,8 @@ class Daemon {
 
 	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */
 	async #replace(hello: DaemonHello | undefined): Promise<void> {
-		// Let the `upgrade` reply reach the client first. A client that stopped reading never drains;
-		// it loses what it did not read when the transport closes, like any client of an exiting daemon.
-		await Promise.race([
-			Promise.all(Array.from(this.#connections, connection => connection.connection.drained())),
-			Bun.sleep(REPLACE_DRAIN_MS),
-		]);
+		// Let the `upgrade` reply reach the client first.
+		await Promise.all(Array.from(this.#connections, connection => connection.connection.drained()));
 		if (process.platform === "win32" || !hello) {
 			await this.shutdown();
 			process.exit(0);
@@ -562,6 +545,12 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 		if (Date.now() >= deadline) return undefined;
 		await Bun.sleep(25);
 	}
+}
+
+/** Milliseconds from env var `name` when positive, else `fallback`. */
+function graceMsFromEnv(name: string, fallback: number): number {
+	const graceMs = Number(process.env[name]);
+	return graceMs > 0 ? graceMs : fallback;
 }
 
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
