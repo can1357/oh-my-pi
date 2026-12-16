@@ -9,7 +9,13 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
 import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import {
+	closeDaemonClient,
+	daemonClient,
+	probeDaemon,
+	UPGRADE_RETRY_MAX_MS,
+	UPGRADE_RETRY_MIN_MS,
+} from "../../src/daemon/client";
 import {
 	daemonDbPath,
 	daemonEndpoint,
@@ -341,6 +347,8 @@ describe("lease capability probes on a busy older daemon", () => {
 			try {
 				const other = await scriptedDaemon([{ reexec: false, reason: "busy" }]);
 				try {
+					// A refusal read through an address resolved after the dial would clear the
+					// harness deferral below. The deferral is bound to the endpoint dialed.
 					expect(await probe()).toBeUndefined();
 					expect(other.upgrades).toBe(1);
 				} finally {
@@ -350,12 +358,21 @@ describe("lease capability probes on a busy older daemon", () => {
 				process.env[DAEMON_DIR_ENV] = harness.dir;
 				await fs.rm(elsewhere, { recursive: true, force: true });
 			}
+			// The other endpoint's refusal did not touch this daemon's deferral. The wait
+			// the replacement's busy refusal started still holds.
+			expect(await probe()).toBeUndefined();
+			expect(replacement.upgrades).toBe(1);
+			now += UPGRADE_RETRY_MIN_MS;
+			expect(await probe()).toBeUndefined();
+			expect(replacement.upgrades).toBe(2);
 		} finally {
 			await replacement.close();
 		}
 	});
 
 	it("do not hold back after a refusal that is not busy", async () => {
+		// Every non-busy refusal, including `no-exe`, must clear the deferral. A regression
+		// that keys the deferral before reading the reason leaves the next probe held back.
 		const daemon = await scriptedDaemon([
 			{ reexec: false, reason: "not-newer" },
 			{ reexec: false, reason: "no-exe" },
@@ -364,6 +381,38 @@ describe("lease capability probes on a busy older daemon", () => {
 			expect(await probe()).toBeUndefined();
 			expect(await probe()).toBeUndefined();
 			expect(daemon.upgrades).toBe(2);
+			// The busy refusals above left no deferral for the probes that follow.
+			now += UPGRADE_RETRY_MAX_MS;
+			expect(await probe()).toBeUndefined();
+			expect(await probe()).toBeUndefined();
+			expect(daemon.upgrades).toBe(4);
+		} finally {
+			await daemon.close();
+		}
+	});
+
+	it("share one backoff across overlapping probes", async () => {
+		// Overlapping probes must not multiply the backoff. The first request is sent once,
+		// the overlapping probes skip it, and the wait that follows is one UPGRADE_RETRY_MIN_MS.
+		const daemon = await scriptedDaemon([{ reexec: false, reason: "busy" }, { reexec: true }], {
+			successorCaps: { [capability.kind]: capability.version },
+		});
+		try {
+			const overlapping = await Promise.all([probe(), probe(), probe()]);
+			expect(overlapping).toEqual([undefined, undefined, undefined]);
+			expect(daemon.upgrades).toBe(1);
+			now += 4_999;
+			expect(await probe()).toBeUndefined();
+			expect(daemon.upgrades).toBe(1);
+			now += 1;
+			const client = await probe();
+			if (!client) throw new Error("Handoff did not yield a lease-capable connection");
+			try {
+				expect(await client.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+				expect(daemon.upgrades).toBe(2);
+			} finally {
+				client.close();
+			}
 		} finally {
 			await daemon.close();
 		}
