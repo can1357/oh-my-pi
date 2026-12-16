@@ -14,6 +14,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- A table whose columns are ordered periods of one quantity (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) and whose up to six named rows share one scale now charts as one line per row, instead of a one-hue heatmap or bars grouped by period ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
@@ -40,6 +41,7 @@
 - A long paste whose text starts with `!` or `$ ` (such as Markdown opening with an image) is sent as a message instead of running its lines in the shell or Python ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
+- Table cells such as `Market 1` are no longer read as dates in auto-graph charts; only month names and their abbreviations start a date ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
 
