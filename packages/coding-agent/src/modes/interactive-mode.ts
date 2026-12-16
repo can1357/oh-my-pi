@@ -464,6 +464,8 @@ import {
 	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
+import { coordLink } from "../coord/link";
+import { watchCoordWidget } from "../coord/widget";
 import {
 	type Accessor,
 	actionRef,
@@ -2738,6 +2740,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#eventController.subscribeToAgent();
 
+		this.#eventBusUnsubscribers.push(watchCoordWidget(this, this.settings, coordLink(), currentTheme));
 		this.#syncJobWidgetsListener();
 		this.#eventBusUnsubscribers.push(() => {
 			this.#jobWidgetsListener?.unsubscribe();

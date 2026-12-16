@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `mutex` tool (`mutex.enabled`): agents of every omp session on this machine take named locks on resources they share and wait in line for a held one; `mutex.guards` refuses matching tool calls until the agent holds the lock, a widget shows who holds what, and `/mutex` lists them or takes one from its holder ([#23229](https://github.com/can1357/oh-my-pi/pull/23229) by [@Titaniumtown](https://github.com/Titaniumtown)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

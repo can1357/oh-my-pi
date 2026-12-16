@@ -8,8 +8,12 @@ import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { holdLabel } from "../coord/format";
+import { type CoordLink, coordLink } from "../coord/link";
+import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
-import { replaceTabs } from "../utils/text-width";
+import { TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -210,6 +214,40 @@ async function buildMcpRemoveCompletions(
 		)
 		.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
 	return matches.length > 0 ? matches : null;
+}
+
+/** What a completion row says about a stranger's text: one line, cut to a preview's width. */
+function previewText(text: string): string {
+	return truncateToWidth(sanitizeText(text).replace(/\s+/g, " ").trim(), TRUNCATE_LENGTHS.CONTENT);
+}
+
+/** getArgumentCompletions for `/mutex`: `release`, then the names of the held mutexes with their holders. */
+export function buildMutexArgumentCompletions(
+	subcommands: SubcommandDef[],
+	options: SubcommandCompletionOptions = {},
+	link: () => CoordLink = coordLink,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	const complete = buildArgumentCompletions(subcommands, options);
+	return argumentPrefix => {
+		const spaceIndex = argumentPrefix.indexOf(" ");
+		if (spaceIndex === -1) return complete(argumentPrefix);
+		const verb = argumentPrefix.slice(0, spaceIndex);
+		const namePrefix = argumentPrefix
+			.slice(spaceIndex + 1)
+			.trimStart()
+			.toLowerCase();
+		const { state, pid } = link();
+		if (verb.toLowerCase() !== "release" || !state || /\s/.test(namePrefix)) return null;
+		const matches = state.mutexes
+			.filter(mutex => mutex.name.toLowerCase().startsWith(namePrefix))
+			.sort((a, b) => Number(b.name.toLowerCase() === namePrefix) - Number(a.name.toLowerCase() === namePrefix))
+			.map(mutex => ({
+				value: `${verb} ${mutex.name} `,
+				label: mutex.name,
+				description: previewText(`held by ${holdLabel(state, mutex.holder, { pid, agent: MAIN_AGENT_ID })}`),
+			}));
+		return matches.length > 0 ? matches : null;
+	};
 }
 
 /**
