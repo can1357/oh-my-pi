@@ -115,19 +115,19 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 /**
  * Shared prompt for the pasted redirect URL or code. Handles the non-TTY
  * trailing newline for every caller (a pipe does not echo the answer's Enter,
- * so the next output line would join the prompt). When `optionalOnClose` is
- * set, stdin EOF drops the optional paste race instead of cancelling the
- * enclosing loopback login, leaving the callback server waiting for the browser.
+ * so the next output line would join the prompt). When stdin EOF rejects the
+ * prompt, `dropOnClose` decides whether an alternate loopback callback is still
+ * waiting to finish the login; paste-only custom flows keep EOF fatal.
  */
 function pasteRedirectPrompt(
 	rl: readline.Interface,
-	options: { optionalOnClose: boolean },
+	options: { dropOnClose: () => boolean },
 ): (signal?: AbortSignal) => Promise<string> {
 	return async (signal?: AbortSignal): Promise<string> => {
 		try {
 			return await promptLine(rl, MANUAL_REDIRECT_PROMPT, signal);
 		} catch (error) {
-			if (options.optionalOnClose && error instanceof PromptClosedError) {
+			if (error instanceof PromptClosedError && options.dropOnClose()) {
 				return waitForAbort(signal);
 			}
 			throw error;
@@ -223,16 +223,21 @@ export async function runTerminalOAuthLogin(
 	// Default terminal callers (the auth broker, paste-code providers) keep the
 	// prompt only where the provider expects a pasted code. `omp login` passes
 	// `pasteRedirect` so every provider races the loopback callback against the
-	// same prompt: the callback still wins locally, and for providers newly opted
-	// in by that flag stdin EOF drops the optional paste race rather than
-	// cancelling the login while the callback server keeps waiting.
+	// same prompt: the callback still wins locally. Only a flow that advertised a
+	// loopback callback can outlive stdin EOF; paste-only custom flows stay fatal.
 	const pasteCode = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
+	let loopbackCallback = false;
 	const manualInput =
 		pasteCode || options.pasteRedirect === true
-			? pasteRedirectPrompt(rl, { optionalOnClose: options.pasteRedirect === true && !pasteCode })
+			? pasteRedirectPrompt(rl, {
+					dropOnClose: () => options.pasteRedirect === true && loopbackCallback,
+				})
 			: undefined;
 	return storage.oauth.login(provider, {
 		onAuth({ url, launchUrl, instructions }) {
+			// OAuthCallbackFlow advertises a loopback launch URL only while its callback server is live;
+			// custom paste-only flows (e.g. antigravity-cli) call onAuth without one.
+			if (launchUrl !== undefined) loopbackCallback = true;
 			process.stdout.write("\nOpen this URL in your browser:\n");
 			// Full URL first so the CLI works from any machine, including SSH
 			// sessions where a `launchUrl` (loopback `/launch` on the OMP

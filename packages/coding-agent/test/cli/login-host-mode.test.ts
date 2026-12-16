@@ -17,6 +17,7 @@ import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "fake-loopback-login";
+const PASTE_REQUIRED_PROVIDER = "fake-paste-required-login";
 const AUTH_URL = "https://auth.example.test/authorize";
 const HOUR = 3_600_000;
 
@@ -130,11 +131,21 @@ describe("omp login host mode", () => {
 			login: callbacks =>
 				new LoopbackFlow({ ...callbacks, signal: abortLogin.signal }, { preferredPort: 0 }).login(),
 		});
+		registerOAuthProvider({
+			id: PASTE_REQUIRED_PROVIDER,
+			name: "Fake Paste Required",
+			login: async callbacks => {
+				callbacks.onAuth?.({ url: AUTH_URL });
+				const pasted = await callbacks.onManualCodeInput?.();
+				return { access: `access-${pasted ?? ""}`, refresh: "", expires: Date.now() + HOUR };
+			},
+		});
 	});
 
 	afterEach(() => {
 		abortLogin.abort("test done");
 		unregisterOAuthProvider(PROVIDER);
+		unregisterOAuthProvider(PASTE_REQUIRED_PROVIDER);
 		for (const restore of undo.reverse()) restore();
 		vi.restoreAllMocks();
 		process.exitCode = 0;
@@ -215,6 +226,22 @@ describe("omp login host mode", () => {
 			}
 		});
 	}
+
+	// Failure mode: a custom flow that requires the pasted code has no loopback callback to finish after EOF,
+	// so stdin closing must fail the login instead of leaving it waiting for the flow's own timeout.
+	it("fails a paste-required custom flow when stdin closes instead of dropping the prompt", async () => {
+		expect(PASTE_CODE_LOGIN_PROVIDERS.has(PASTE_REQUIRED_PROVIDER)).toBe(false);
+		const done = runLoginCommand(PASTE_REQUIRED_PROVIDER);
+		await outputShows(MANUAL_REDIRECT_PROMPT);
+		const ended = once(terminal.stdin, "end");
+		terminal.stdin.end();
+		await ended;
+		await done;
+
+		expect(authStorage.credentials.list(PASTE_REQUIRED_PROVIDER)).toEqual([]);
+		expect(stripVTControlCharacters(stderr)).toContain("Login failed: Login cancelled");
+		expect(process.exitCode).toBe(1);
+	});
 
 	// Failure mode: the paste prompt stays up and wins the terminal after the browser on this machine already
 	// finished, or raw mode is left on.
