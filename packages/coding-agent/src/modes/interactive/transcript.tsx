@@ -89,7 +89,7 @@ import type { ServedModelMismatch } from "../../session/transcript/served-model-
 import type { TurnUsageSummary } from "../view-model/overlays/usage-row";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadPresenter } from "../../ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock, type ReadPresenter, readLabel } from "../../ui/transcript/read-group";
 import {
 	sameToolResult,
 	ToolBlock,
@@ -1085,7 +1085,7 @@ export class TranscriptPresenter {
 			const items = computed(() => {
 				const shaped: SpotlightGroupItem[] = [];
 				for (const read of group.entries()) {
-					const item = read.result && spotlightItem(read.id, shortenPath(read.path), read.result);
+					const item = read.result && spotlightItem(read.id, readLabel(read), read.result);
 					if (item) shaped.push(item);
 				}
 				const unattached = group.unattached();

@@ -6,6 +6,7 @@
  * file's row opening that file's own comparison.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import { setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -55,6 +56,13 @@ function text(node: UiNode | undefined): string {
 
 function click(node: UiNode | undefined): void {
 	node?.handlers.onAction?.("spotlight", { type: "action", key: "", act: "spotlight", mods: [] });
+}
+
+/** The file labels a grouped notice's hover card lists under its totals. */
+function cardLabels(node: UiNode | undefined): string[] {
+	const props: Record<string, unknown> = { ...node?.props() };
+	const card = props.hovercard as { readonly c?: readonly { readonly p?: { readonly spans?: readonly TspSpan[] } }[] };
+	return (card?.c ?? []).slice(1).map(row => row.p?.spans?.[0]?.t ?? "");
 }
 
 /** Consecutive reads as the transcript groups them, in order, each settled with its trace (none: unshaped). */
@@ -191,6 +199,23 @@ describe("grouped read Spotlight", () => {
 			`${formatNumber(40_000)} held`,
 			`${formatNumber(3_000)} held`,
 		]);
+	});
+
+	it("shortens every target of a multi-path read under the home directory in the files' labels", () => {
+		setNativeRenderingForTest(true);
+		const ctx = createInteractiveModeContext();
+		const home = os.homedir();
+		const node = groupedReads(
+			ctx,
+			{ a: READ_A, b: READ_B },
+			{ a: `${home}/a.ts:1-5;${home}/b.ts:1-5`, b: `${home}/c.ts` },
+		);
+
+		expect(cardLabels(find(node, "omp.tool.spotlight"))).toEqual(["~/a.ts:1-5;~/b.ts:1-5", "~/c.ts"]);
+		const rows = findAll(node, "omp.tool.file");
+		expect(rows.map(row => findAll(row, "omp.tool.spotlight.mark").length)).toEqual([1, 0, 1]);
+		click(find(node, "omp.tool.spotlight"));
+		expect(contextSpotlightOpenings(ctx)).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
 	});
 
 	it("marks a read of several paths once, on its first file's row", () => {

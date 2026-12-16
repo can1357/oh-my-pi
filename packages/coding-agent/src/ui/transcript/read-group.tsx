@@ -193,6 +193,15 @@ function pathSpecs(raw: string): string[] {
 	return clean.every(part => splitTarget(part).sel !== undefined) ? clean : [raw];
 }
 
+/**
+ * How a read names what it read, for labels outside its rows: each target it names (a multi-target read: every
+ * part, as its rows split it) with the home directory shortened, joined by `;`.
+ */
+export function readLabel(entry: ReadEntry): string {
+	const specs = entry.displayPaths?.map(spec => spec.path) ?? pathSpecs(entry.path);
+	return specs.map(spec => shortenPath(spec)).join(";");
+}
+
 function targetsOf(entries: readonly ReadEntry[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
