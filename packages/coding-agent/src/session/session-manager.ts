@@ -1,5 +1,5 @@
 import { ChangeJournal } from "../commit/selective/journal";
-import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "./artifacts-dir-entries";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
@@ -233,6 +233,10 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
 }
 
+function sessionLocalRoot(sessionDir: string | null, sessionId: string): string {
+	return resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => sessionId });
+}
+
 function publishStagedEntry(operation: StagedOperation): boolean {
 	if (operation.kind === "dir") {
 		try {
@@ -268,17 +272,21 @@ function publishStagedArtifactsSync(stagingDir: string, destinationArtifactsDir:
 }
 
 function copySessionArtifactsSync(
-	sourceSessionFile: string,
-	destinationSessionFile: string,
+	source: ArtifactCopyHop["source"],
+	destinationArtifactsDir: string,
 	scope: "complete" | "without-journal",
 ): boolean {
-	let realSource = sourceSessionFile;
-	try {
-		realSource = fs.realpathSync(sourceSessionFile);
-	} catch {}
-	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
-	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return true;
+	let sourceArtifactsDir: string | null;
+	if ("journal" in source) {
+		let file = source.journal;
+		try {
+			file = fs.realpathSync(file);
+		} catch (error) {
+			if (!isEnoent(error)) logger.debug("Cannot resolve artifact source", { error: toError(error).message });
+		}
+		sourceArtifactsDir = artifactsDirectoryFor(file);
+	} else sourceArtifactsDir = source.directory;
+	if (!sourceArtifactsDir) return true;
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return true;
 	let stagingDir: string | undefined;
 	try {
@@ -359,7 +367,7 @@ async function publishStagedArtifacts(
 }
 
 interface ArtifactCopyHop {
-	from: string;
+	source: { journal: string } | { directory: string };
 	waitingForChanges?: boolean;
 	staged?: { directory: string; destination: string } | "copying";
 }
@@ -369,24 +377,27 @@ export async function copySessionArtifacts(
 	destinationSessionFile: string,
 	shouldPublish?: () => boolean,
 ): Promise<void> {
-	return stageSessionArtifacts(sourceSessionFile, destinationSessionFile, shouldPublish);
+	const destination = artifactsDirectoryFor(destinationSessionFile);
+	if (destination) await stageSessionArtifacts({ source: { journal: sourceSessionFile } }, destination, shouldPublish);
 }
 
 async function stageSessionArtifacts(
-	sourceSessionFile: string,
-	destinationSessionFile: string,
+	hop: ArtifactCopyHop,
+	destinationArtifactsDir: string,
 	shouldPublish?: () => boolean,
-	hop?: ArtifactCopyHop,
 ): Promise<void> {
-	// Artifacts sit beside the journal's real name: a session reached through a
-	// symlink keeps them next to the link's target, not next to the link.
-	let realSource = sourceSessionFile;
-	try {
-		realSource = await fs.promises.realpath(sourceSessionFile);
-	} catch {}
-	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
-	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
+	const { source } = hop;
+	let sourceArtifactsDir: string | null;
+	if ("journal" in source) {
+		let file = source.journal;
+		try {
+			file = await fs.promises.realpath(file);
+		} catch (error) {
+			if (!isEnoent(error)) logger.debug("Cannot resolve artifact source", { error: toError(error).message });
+		}
+		sourceArtifactsDir = artifactsDirectoryFor(file);
+	} else sourceArtifactsDir = source.directory;
+	if (!sourceArtifactsDir) return;
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
 	let stagingDir: string | undefined;
 	try {
@@ -397,13 +408,13 @@ async function stageSessionArtifacts(
 			// the destination, and a file the moved session already wrote wins.
 			fs.mkdirSync(destinationArtifactsDir, { recursive: true });
 			stagingDir = `${destinationArtifactsDir}.copy-${crypto.randomUUID()}`;
-			if (hop) hop.staged = "copying";
+			hop.staged = "copying";
 			await fs.promises.cp(sourceArtifactsDir, stagingDir, {
 				recursive: true,
 				force: false,
 				errorOnExist: false,
 			});
-			if (hop) hop.staged = { directory: stagingDir, destination: destinationArtifactsDir };
+			hop.staged = { directory: stagingDir, destination: destinationArtifactsDir };
 			await publishStagedArtifacts(stagingDir, destinationArtifactsDir, shouldPublish);
 		}
 	} catch (error) {
@@ -415,7 +426,7 @@ async function stageSessionArtifacts(
 			});
 		}
 	} finally {
-		if (hop) hop.staged = undefined;
+		hop.staged = undefined;
 		if (stagingDir) {
 			try {
 				await fs.promises.rm(stagingDir, { recursive: true, force: true });
@@ -2090,7 +2101,9 @@ export class SessionManager {
 		return contested;
 	}
 
-	#queueArtifactCopy(from: string, to: string): Promise<void> {
+	#queueArtifactCopy(from: string, to: string, spills?: { from: string; to: string }): Promise<void> {
+		const destination = artifactsDirectoryFor(to);
+		if (!destination && !spills) return Promise.resolve();
 		this.#pendingArtifactCopy ??= {
 			sessionFile: to,
 			done: Promise.resolve(),
@@ -2098,22 +2111,27 @@ export class SessionManager {
 		};
 		const queue = this.#pendingArtifactCopy;
 		queue.sessionFile = to;
-		const entry: ArtifactCopyHop = { from };
-		queue.hops.set(to, entry);
-		const source = artifactsDirectoryFor(from);
-		const changes = source && ChangeJournal.pending(source);
-		entry.waitingForChanges = !!changes;
-		const previous = changes ? Promise.all([queue.done, changes]) : queue.done;
-		queue.done = previous.then(async () => {
-			if (queue.hops.get(to) !== entry) return;
-			entry.waitingForChanges = false;
-			try {
-				await stageSessionArtifacts(from, to, () => queue.hops.get(to) === entry, entry);
-			} finally {
-				if (queue.hops.get(to) === entry) queue.hops.delete(to);
-				if (queue.hops.size === 0 && this.#pendingArtifactCopy === queue) this.#pendingArtifactCopy = undefined;
-			}
-		});
+		const enqueue = (entry: ArtifactCopyHop, target: string, changes?: Promise<void>) => {
+			queue.hops.set(target, entry);
+			entry.waitingForChanges = !!changes;
+			const previous = changes ? Promise.all([queue.done, changes]) : queue.done;
+			const current = () => queue.hops.get(target) === entry;
+			queue.done = previous.then(async () => {
+				if (!current()) return;
+				entry.waitingForChanges = false;
+				try {
+					await stageSessionArtifacts(entry, target, current);
+				} finally {
+					if (current()) queue.hops.delete(target);
+					if (queue.hops.size === 0 && this.#pendingArtifactCopy === queue) this.#pendingArtifactCopy = undefined;
+				}
+			});
+		};
+		if (spills) enqueue({ source: { directory: spills.from } }, spills.to);
+		if (destination) {
+			const source = artifactsDirectoryFor(from);
+			enqueue({ source: { journal: from } }, destination, source ? ChangeJournal.pending(source) : undefined);
+		}
 		return queue.done;
 	}
 
@@ -2125,16 +2143,22 @@ export class SessionManager {
 		const queue = this.#pendingArtifactCopy;
 		if (!queue || queue.inherited) return;
 		// Removing a published hop cancels its async publisher. A pending hop keeps its successors ordered.
-		let waiting = false;
+		let waitingForHistory = false;
+		let waitingForSpills = false;
 		for (const [to, entry] of queue.hops) {
-			waiting ||= !!entry.waitingForChanges;
-			if (waiting) {
-				copySessionArtifactsSync(entry.from, to, "without-journal");
+			const spill = "directory" in entry.source;
+			waitingForHistory ||= !!entry.waitingForChanges;
+			if (spill ? waitingForSpills : waitingForHistory) {
+				copySessionArtifactsSync(entry.source, to, spill ? "complete" : "without-journal");
 				continue;
 			}
 			if (entry.staged && entry.staged !== "copying") {
 				publishStagedArtifactsSync(entry.staged.directory, entry.staged.destination);
-			} else if (!copySessionArtifactsSync(entry.from, to, "complete")) return;
+			} else if (!copySessionArtifactsSync(entry.source, to, "complete")) {
+				if (spill) waitingForSpills = true;
+				else waitingForHistory = true;
+				continue;
+			}
 			queue.hops.delete(to);
 		}
 		if (!queue.hops.size) this.#pendingArtifactCopy = undefined;
@@ -2185,12 +2209,18 @@ export class SessionManager {
 		this.#expectedDiskSize = null;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
-		const ready = this.#queueArtifactCopy(from, to);
-		if (this.#artifactManager) {
-			const sessionDir = artifactsDirectoryFor(to);
-			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => id });
-			this.#artifactManager.adoptContinuation(root, sessionDir, ready);
-		}
+		const sourceDir = artifactsDirectoryFor(from);
+		const sessionDir = artifactsDirectoryFor(to);
+		const oldRoot = this.#artifactManager?.dir ?? sessionLocalRoot(sourceDir, previousSessionId);
+		const root = sessionLocalRoot(sessionDir, id);
+		const adjacent =
+			sourceDir &&
+			sessionDir &&
+			oldRoot === path.resolve(sourceDir, LOCAL_ROOT_DIR) &&
+			root === path.resolve(sessionDir, LOCAL_ROOT_DIR);
+		const spills = adjacent || oldRoot === root ? undefined : { from: oldRoot, to: root };
+		const ready = this.#queueArtifactCopy(from, to, spills);
+		this.#artifactManager?.adoptContinuation(root, sessionDir, ready);
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
 		this.#notifyLocationListeners();
@@ -3613,7 +3643,7 @@ export class SessionManager {
 
 		const sessionFile = this.#sessionFile;
 		const sessionDir = artifactsDirectoryFor(sessionFile);
-		const localRoot = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => this.#sessionId });
+		const localRoot = sessionLocalRoot(sessionDir, this.#sessionId);
 		if (this.#artifactManager?.dir === localRoot) return this.#artifactManager;
 
 		const pendingCopy = this.#pendingArtifactCopy;
@@ -3787,7 +3817,7 @@ export class SessionManager {
 		const sessionDir = artifactsDirectoryFor(snapshot.sessionFile);
 		const ready = artifacts?.ready;
 		if ((this.#artifactManager || ready) && this.#artifactManager?.sessionDir !== sessionDir) {
-			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => snapshot.sessionId });
+			const root = sessionLocalRoot(sessionDir, snapshot.sessionId);
 			if (this.#artifactManager)
 				this.#artifactManager.adoptContinuation(root, sessionDir, ready ?? Promise.resolve());
 			else this.#artifactManager = new ArtifactManager(root, sessionDir, ready);

@@ -1,9 +1,12 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import * as localRootModule from "@oh-my-pi/pi-coding-agent/internal-urls/local-root";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -995,6 +998,71 @@ describe("continuation artifacts", () => {
 			expect(await Bun.file(dir.join("source", "draft.txt")).text()).toBe("unsent message");
 		});
 	}, 30_000);
+
+	it.each(["flush", "flushSync", "journal only"])(
+		"Windows fallback spill root survives a continuation at %s",
+		async operation => {
+			using dir = TempDir.createSync("omp-win32-fallback-");
+			const sessionDir = dir.join("s".repeat(Math.max(1, 130 - dir.path().length)));
+			const storage = new ContendedStorage();
+			const resolve = localRootModule.resolveLocalRoot;
+			const resolver = spyOn(localRootModule, "resolveLocalRoot").mockImplementation(options =>
+				resolve(options, "win32"),
+			);
+			const temp = spyOn(os, "tmpdir").mockReturnValue(dir.path());
+			const manager = SessionManager.create(dir.path(), sessionDir, storage);
+			try {
+				const { id } = await openJournal(manager);
+				const original = manager.getArtifactsDir()!;
+				if (operation === "journal only") {
+					const changes = ChangeJournal.at(original);
+					changes.recordChange({
+						agent: "Main",
+						tool: "write",
+						path: dir.join("code.ts"),
+						before: "a",
+						after: "b",
+					});
+					await changes.flush();
+					expect(fs.existsSync(manager.getArtifactManager().dir)).toBe(false);
+					storage.contested = id;
+					manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, { kind: "process_exit" });
+					const root = continuationRoot(manager, id);
+					manager.flushSync();
+					const blobs = fs.readdirSync(path.join(original, CHANGE_BLOBS_DIR));
+					for (const name of [CHANGE_JOURNAL_FILE, ...blobs.map(blob => path.join(CHANGE_BLOBS_DIR, blob))]) {
+						expect(fs.readFileSync(path.join(root, name))).toEqual(fs.readFileSync(path.join(original, name)));
+					}
+					return;
+				}
+				const savedId = await manager.getArtifactManager().save("inherited");
+				const before = path.join(dir.path(), "omp-local", id, `${savedId}.log`);
+				expect(await Bun.file(before).text()).toBe("inherited");
+				expect(fs.existsSync(path.join(original, "local", `${savedId}.log`))).toBe(false);
+				if (operation === "flushSync") await Bun.write(path.join(original, "notes.txt"), "named");
+				storage.contested = id;
+				manager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+				const root = continuationRoot(manager, id);
+				const carried = path.join(dir.path(), "omp-local", manager.getSessionId(), `${savedId}.log`);
+				if (operation === "flushSync") {
+					manager.flushSync();
+					expect(fs.readFileSync(carried, "utf8")).toBe("inherited");
+					expect(fs.readFileSync(path.join(root, "notes.txt"), "utf8")).toBe("named");
+				} else await manager.flush();
+				expect(await manager.getArtifactPath(savedId)).toBe(carried);
+				const next = await manager.getArtifactManager().save("new output");
+				expect(next).not.toBe(savedId);
+				await manager.close();
+				expect(await Bun.file(carried).text()).toBe("inherited");
+				expect(await Bun.file(before).text()).toBe("inherited");
+			} finally {
+				temp.mockRestore();
+				resolver.mockRestore();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
 });
 
 describe("session artifact copy paths", () => {
