@@ -319,9 +319,11 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		return text;
 	};
-	// Item lists rebuild on every filter or search change; an entry's parts never change.
+	// Message labels are stable across searches. Marker labels depend on the active symbol preset.
 	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
+		if (entry.type === "custom_message" || entry.type === "custom" || entry.type === "compaction")
+			return entryParts(entry, toolLabels, textOf);
 		let parts = partsCache.get(entry);
 		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolLabels, textOf)));
 		return parts;
@@ -939,6 +941,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				onAction={(act, event) => onAction(act, event.value)}
 			>
 				{graphPane}
+				{/* Track selection and theme signals without reloading the preview on unrelated paint epochs. */}
 				{structural(preview)}
 			</picker>
 		</col>

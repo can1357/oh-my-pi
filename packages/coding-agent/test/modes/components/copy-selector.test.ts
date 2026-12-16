@@ -187,6 +187,37 @@ describe("copy selector", () => {
 		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
+	it("shares the selected stowed reply across block extraction and repeated copies", () => {
+		const prose = ASSISTANT_TEXT.repeat(30);
+		const assistant = reply([text(prose)]);
+		const source = entry("a", null, assistant);
+		const store = ColdStore.open(os.tmpdir())!;
+		store.stow(assistant, "content");
+		const load = Object.getOwnPropertyDescriptor(assistant, "content")!.get!;
+		const read = vi.fn(() => load.call(assistant));
+		Object.defineProperty(assistant, "content", { get: read });
+		const picks: string[] = [];
+		const term = mountOverlay(() =>
+			CopySelector({
+				entries: [source, entry("b", "a", reply([text("Next turn")]))],
+				onPick(content, _label, pick) {
+					expect(pick.entry).toBe(source);
+					picks.push(content);
+				},
+				onCancel() {},
+			}),
+		);
+		try {
+			// Exclude the initial timeline scan and transcript paint. Measure selecting this turn.
+			read.mockClear();
+			for (const key of ["up", "enter", "enter", "right", "enter"]) term.press(key);
+			expect(picks).toEqual([prose, prose, CODE]);
+			expect(read).toHaveBeenCalledTimes(1);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("loads a stowed eval call once for the tool card and the reply painted after its result", () => {
 		const code = "print(42)\n".repeat(250);
 		const assistant = reply([text("Checking totals."), call("eval", "eval", { language: "py", code })], "toolUse");

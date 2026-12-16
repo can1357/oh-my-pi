@@ -29,6 +29,7 @@ import type { JobResultData } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
+	selectorMessages,
 	type TranscriptEntryLike,
 	textContent,
 	transcriptEntryMessage,
@@ -72,6 +73,8 @@ export interface Target {
 	readonly turnId: string;
 	readonly isUserTurn: boolean;
 	readonly entries: readonly TranscriptEntryLike[];
+	/** Selected turn only. Leave the source entries intact for the pick callback. */
+	readonly opening?: AgentMessage;
 }
 
 interface MarkdownToken {
@@ -166,10 +169,10 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 export function collectBlocks(target: Target): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
 	for (const entry of target.entries) {
-		const message = transcriptEntryMessage(entry);
+		const message = entry === target.entries[0] && target.opening ? target.opening : transcriptEntryMessage(entry);
 		if (!message) continue;
 		if (message.role === "user") {
-			blocks.push(...markdownBlocks(textContent(readColdTransiently(() => message.content)), entry));
+			blocks.push(...markdownBlocks(messageText(message), entry));
 		} else if (message.role === "assistant") {
 			const content = readColdTransiently(() => message.content);
 			blocks.push(...markdownBlocks(textContent(content).trim(), entry));
@@ -186,10 +189,7 @@ export function collectBlocks(target: Target): CopyBlock[] {
 					});
 			}
 		} else if (message.role === "toolResult") {
-			const text = textContent(
-				readColdTransiently(() => message.content),
-				"\n",
-			).trim();
+			const text = messageText(message, "\n").trim();
 			if (text) blocks.push({ label: `${message.toolName} result`, content: text, entry });
 		} else if (message.role === "bashExecution") {
 			blocks.push({ label: "command", content: message.command, entry, language: "bash" });
@@ -205,26 +205,20 @@ export function collectBlocks(target: Target): CopyBlock[] {
 /** The whole turn's clipboard text and what it is, falling back to its blocks when the turn has no prose. */
 export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { content: string; label: string } {
 	const entry = target.entries[0]!;
-	const message = transcriptEntryMessage(entry);
+	const message = target.opening ?? transcriptEntryMessage(entry);
 	switch (message?.role) {
 		case "user":
 			return {
-				content: textContent(
-					readColdTransiently(() => message.content),
-					"\n",
-				),
+				content: messageText(message, "\n"),
 				label: "user message",
 			};
 		case "assistant": {
-			const text = textContent(readColdTransiently(() => message.content)).trim();
+			const text = messageText(message).trim();
 			if (text) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {
-			const content = textContent(
-				readColdTransiently(() => message.content),
-				"\n",
-			).trim();
+			const content = messageText(message, "\n").trim();
 			if (content) return { content, label: `${message.toolName} result` };
 			break;
 		}
@@ -281,15 +275,7 @@ function timelineItem(target: Target): TspPickerItem {
 	const id = target.turnId;
 	const message = transcriptEntryMessage(entry);
 	if (target.isUserTurn) {
-		const label =
-			message?.role === "user"
-				? textContent(
-						readColdTransiently(() => message.content),
-						" ",
-					)
-						.replace(/\s+/g, " ")
-						.trim()
-				: id;
+		const label = message?.role === "user" ? messageText(message, " ").replace(/\s+/g, " ").trim() : id;
 		const at = entryTime(entry);
 		return { id, label: label || "(empty)", node: "user", ...(at ? { facts: { at } } : {}) };
 	}
@@ -387,15 +373,11 @@ function previewSection(
 /** Preview of a turn's text: prose as markdown, command and tool output as a plain code block. */
 export function turnPreview(target: Target, content: string): JSXNode {
 	if (!content.trim()) return <text spans={[{ t: "(no text)", s: "muted" }]} />;
-	const message = transcriptEntryMessage(target.entries[0]!);
+	const message = target.opening ?? transcriptEntryMessage(target.entries[0]!);
 	switch (message?.role) {
 		case "assistant":
 			// A pure tool turn previews its joined commands and results, not prose.
-			return textContent(readColdTransiently(() => message.content)).trim() ? (
-				<md text={content} />
-			) : (
-				<code text={content} wrap={true} />
-			);
+			return messageText(message).trim() ? <md text={content} /> : <code text={content} wrap={true} />;
 		case "user":
 		case "custom":
 		case "hookMessage":
@@ -415,7 +397,13 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 	const selected = signal(Math.max(0, targets().length - 1));
 	/** The focused block while descended into the turn's blocks. */
 	const blockAt = signal<number | undefined>(undefined);
-	const target = (): Target | undefined => targets()[selected()];
+	const target = computed<Target | undefined>(() => {
+		const current = targets()[selected()];
+		const first = current?.entries[0];
+		if (first?.type !== "message") return current;
+		const opening = selectorMessages()(first.message);
+		return opening === first.message ? current : { ...current, opening };
+	});
 	// Only the outlined turn needs its clipboard text, which includes the full tool output.
 	const currentBlocks = computed(() => {
 		const current = target();
@@ -621,7 +609,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			turns: targets().map((t, index) => ({
 				blocks: views.blocks(t.turnId, messagesOf(t)),
 				outlined: index === selected() && at === undefined,
-				count: t === current ? blocks.length : 0,
+				count: index === selected() ? blocks.length : 0,
 			})),
 			descended:
 				at === undefined || !current

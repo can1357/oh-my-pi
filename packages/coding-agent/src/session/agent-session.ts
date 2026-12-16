@@ -1201,11 +1201,13 @@ function toolCommandPromptDelivery(
 	return { catalog, routes: catalog && later.every(kept) };
 }
 
-/** True for transcript messages that create, use, or report on eval runtime state. */
+/** Eval evidence available without loading any stowed fields. */
+function hasEvalResult(message: AgentMessage): boolean {
+	return message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval");
+}
+
 function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
+	if (hasEvalResult(message)) return true;
 	return (
 		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
 	);
