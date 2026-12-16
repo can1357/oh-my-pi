@@ -173,8 +173,10 @@ describe("openai-completions encrypted reasoning traces", () => {
 			{ content: "done" },
 		]);
 		expect(result.stopReason).toBe("stop");
+		// The mirrored field equal to the configured `reasoningContentField`
+		// is adopted as the held (source) field.
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace, sourceField: "reasoning_content" },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -284,7 +286,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			{ content: "done" },
 		]);
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace, sourceField: "reasoning_content" },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -399,6 +401,31 @@ describe("openai-completions encrypted reasoning traces", () => {
 		const { result } = await scriptedChat(model, { reasoning: "low" }, [
 			{ reasoning_content: "rt1.0.QUJD" },
 			{ reasoning: "REVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("replays only the first trace when a turn carries two traces", () => {
+		const second = "rt1.1.WFlaWQ==";
+		const assistant = replay([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "mid" },
+			{ type: "redactedThinking", data: second, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+		expect(assistant?.reasoning).toBe(trace);
+		expect(JSON.stringify(assistant)).not.toContain(second);
+	});
+
+	it("ignores a repeat whole-trace snapshot from a caught-up mirror field", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning_content: trace },
+			{ reasoning_content: trace },
 			{ content: "done" },
 		]);
 		expect(result.content).toEqual([

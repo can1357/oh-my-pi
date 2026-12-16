@@ -42,6 +42,7 @@ import {
 	storeGeminiToolCallSignature,
 } from "./openai-completions";
 import { coerceNullMessageContentInPlace } from "./openai-shared";
+import { isEncryptedReasoningTrace } from "../utils/reasoning-source";
 
 export type { ParsedRequest };
 
@@ -524,7 +525,9 @@ function flattenAssistant(message: AssistantMessage): {
 			case "redactedThinking":
 				// Opaque blob — surface verbatim on the reasoning channel so the
 				// concatenation round-trips through clients that just echo it.
-				reasoning += part.data;
+				// Encrypted `rt1` traces are the exception: they must not surface
+				// as readable reasoning text on the non-streaming wire.
+				if (!isEncryptedReasoningTrace(part.data)) reasoning += part.data;
 				break;
 			case "toolCall":
 				toolCalls.push(part);

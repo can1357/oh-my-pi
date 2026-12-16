@@ -1509,12 +1509,17 @@ const streamOpenAICompletionsOnce = (
 				let add = delta;
 				if (held !== undefined && field !== heldEncryptedReasoningField) {
 					const offset = heldMirrorOffsets[field] ?? 0;
-					if (held.startsWith(add, offset)) {
-						heldMirrorOffsets[field] = offset + add.length;
+					// Fully mirrored text (including a repeat snapshot once the
+					// offset reaches the held length) carries nothing new; when
+					// the mirror field is the configured reasoning field, adopt
+					// it as the held field so replay binds there.
+					if (held.startsWith(add, offset) || (offset === held.length && add === held)) {
+						heldMirrorOffsets[field] = Math.max(offset, Math.min(held.length, offset + add.length));
+						if (field === model.compat.reasoningContentField) heldEncryptedReasoningField = field;
 						return;
 					}
 					const remaining = held.slice(offset);
-					if (add.startsWith(remaining)) {
+					if (remaining.length > 0 && add.startsWith(remaining)) {
 						// Mirror catch-up extending past the held text: only the
 						// suffix beyond it is new.
 						add = add.slice(remaining.length);
@@ -1860,11 +1865,9 @@ const streamOpenAICompletionsOnce = (
 					if (liteLLMThinkingBlocks) {
 						for (const entry of liteLLMThinkingBlocks) appendLiteLLMThinkingBlock(entry);
 					} else if (!hasTypedThinking) {
-						// A mirrored second field in the same chunk must not feed the
-						// trace hold twice (its text is already captured from the
-						// first field, per `mirroredReasoningField`); a field that
-						// first appears in a later chunk may still continue the hold.
-						let capturedReasoningFieldThisChunk = false;
+						// Mirrored second fields in the same chunk route through
+						// `pushReasoningField`, whose mirror reconciliation drops
+						// already-held text and passes genuinely new text through.
 						for (const field of reasoningFields) {
 							const raw = deltaRecord[field];
 							if (typeof raw !== "string" || !raw) continue;
@@ -1882,6 +1885,14 @@ const streamOpenAICompletionsOnce = (
 									// Field switch mid-trace: this field's first snapshot
 									// repeats the held text, so only the extension is new.
 									delta = raw.slice(heldEncryptedReasoning.length);
+									if (!delta) {
+										// Fully covered by the hold: seed this field's mirror
+										// offset (the deduped `continue` below never reaches
+										// `pushReasoningField` to record it), adopting the
+										// configured field as held field.
+										heldMirrorOffsets[field] = heldEncryptedReasoning.length;
+										if (field === model.compat.reasoningContentField) heldEncryptedReasoningField = field;
+									}
 								}
 								lastCumulativeReasoning[field] = raw;
 							}
@@ -1891,15 +1902,6 @@ const streamOpenAICompletionsOnce = (
 								if (thinkingStream.source === "details") continue;
 								reasoningDetailsText = "";
 							}
-							if (
-								encryptedReasoningTrace &&
-								capturedReasoningFieldThisChunk &&
-								heldEncryptedReasoning !== undefined &&
-								field !== heldEncryptedReasoningField
-							) {
-								continue;
-							}
-							capturedReasoningFieldThisChunk = true;
 							pushReasoningField(field, delta);
 						}
 						if (reasoningDetailsText) {
@@ -2270,6 +2272,9 @@ const streamOpenAICompletionsOnce = (
 			// the same, because degenerate reasoning is replay garbage (#12525).
 			if (repetitionStop) {
 				output.content = [];
+				heldEncryptedReasoning = undefined;
+				heldEncryptedReasoningField = undefined;
+				resetHeldMirrorOffsets();
 				// The sweep above already closed every block. Clear the handle so the
 				// catch's `finishOpenBlocksOnError` does not re-emit a `thinking_end`
 				// against an index that no longer exists in the emptied content array.
@@ -3224,7 +3229,9 @@ export function convertMessages(
 				// Drop the trace if plain replay landed on ANY reasoning field
 				// (signature field may differ from the configured field).
 				if (!assistantMsg.reasoning_content && !assistantMsg.reasoning && !assistantMsg.reasoning_text) {
-					assistantMsg[reasoningField] = encryptedReasoningTraces.join("");
+					// First trace only: concatenated traces (`rt1…rt1…`) are not
+					// decryptable as one payload.
+					assistantMsg[reasoningField] = encryptedReasoningTraces[0];
 				}
 			}
 

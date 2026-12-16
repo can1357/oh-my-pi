@@ -313,6 +313,18 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 		});
 	});
 
+	it("excludes encrypted rt1 traces from the non-streaming reasoning channel", () => {
+		const message = chatAssistant([
+			{ type: "redactedThinking", data: "rt1.0.QUJDREVGRw==" },
+			{ type: "thinking", thinking: "plain reasoning" },
+			{ type: "text", text: "done" },
+		]);
+		const response = encodeResponse(message, "gpt-5.2");
+		const wire = response.choices[0].message as Record<string, unknown>;
+		expect(wire.reasoning_content).toBe("plain reasoning");
+		expect(JSON.stringify(wire)).not.toContain("rt1.0.");
+	});
+
 	it("maps length stop reason and emits null content when text is empty", () => {
 		expect(encodeResponse(chatAssistant([], { stopReason: "length" }), "gpt-test")).toMatchObject({
 			choices: [{ finish_reason: "length", message: { content: null } }],
