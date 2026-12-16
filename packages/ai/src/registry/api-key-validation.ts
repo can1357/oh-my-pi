@@ -26,6 +26,8 @@ type ModelListValidationOptions = {
 	provider: string;
 	apiKey: string;
 	modelsUrl: string;
+	/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+	model?: string;
 	headers?: Record<string, string> | (() => Record<string, string> | undefined);
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
@@ -78,6 +80,11 @@ async function createApiKeyValidationError(
 		? `${provider} API key validation failed (${response.status}): ${details}`
 		: `${provider} API key validation failed (${response.status})`;
 	return new ProviderHttpError(message, response.status, { headers: response.headers, code });
+}
+
+function modelsResponseListsModel(body: unknown, model: string): boolean {
+	if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) return false;
+	return body.data.some(row => row !== null && typeof row === "object" && "id" in row && row.id === model);
 }
 
 /**
@@ -153,6 +160,8 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
  *
  * Useful for providers where access to specific models may vary by plan and
  * should not block key validation.
+ * When `model` is set, the roster must list it, so a valid key for another
+ * plan (whose roster lacks the model) is rejected.
  */
 export async function validateApiKeyAgainstModelsEndpoint(options: ModelListValidationOptions): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);
@@ -169,6 +178,22 @@ export async function validateApiKeyAgainstModelsEndpoint(options: ModelListVali
 	});
 
 	if (response.ok) {
+		if (options.model === undefined) return;
+		const body = await response.text();
+		let listed = false;
+		try {
+			listed = modelsResponseListsModel(JSON.parse(body), options.model);
+		} catch {
+			// An unparseable roster cannot prove entitlement. Body-read and
+			// abort failures above propagate instead of masquerading as 403.
+		}
+		if (!listed) {
+			throw new ProviderHttpError(
+				`${options.provider} API key validation failed: models endpoint does not list required model "${options.model}"; the key is not entitled to this login`,
+				403,
+				{ headers: response.headers },
+			);
+		}
 		return;
 	}
 

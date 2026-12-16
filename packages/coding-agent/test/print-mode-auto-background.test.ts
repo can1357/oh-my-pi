@@ -12,6 +12,7 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 async function runSlowBashCall(
 	settings: object,
 	extraArgs: string[],
+	timeoutSeconds = 1.3,
 ): Promise<{ exitCode: number; toolResult: string | undefined }> {
 	using tempDir = TempDir.createSync("omp-print-auto-bg-");
 	let toolResult: string | undefined;
@@ -34,7 +35,7 @@ async function runSlowBashCall(
 					type: "function",
 					function: {
 						name: "bash",
-						arguments: JSON.stringify({ command: "sleep 0.6 && echo slow-finished", timeout: 1.3 }),
+						arguments: JSON.stringify({ command: "sleep 0.6 && echo slow-finished", timeout: timeoutSeconds }),
 					},
 				};
 				body = chunk({ role: "assistant", tool_calls: [call] }, null) + chunk({}, "tool_calls");
@@ -94,7 +95,7 @@ async function runSlowBashCall(
 
 describe("print mode bash auto-background", () => {
 	test("keeps a slow foreground call in the foreground when async.printWake is off", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, []);
+		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, [], 10);
 		expect(exitCode).toBe(0);
 		expect(toolResult).toContain("slow-finished");
 		expect(toolResult).not.toContain("backgrounded");

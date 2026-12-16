@@ -228,7 +228,7 @@ it("live zsh completion reflects the registered commands and flags", async () =>
 	}
 	for (const fragment of [
 		"{-r,--resume}",
-		":value:(off minimal low medium high xhigh max auto)",
+		":value:(off minimal low medium high xhigh max persistent auto)",
 		":value:(always-ask always-ask-cached write yolo)",
 		"_omp_cmd_commit",
 		"'completions:",

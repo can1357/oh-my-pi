@@ -6,6 +6,7 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type ApiKeyResolution,
+	type AudioContent,
 	type ComputerAction,
 	type ComputerSafetyCheck,
 	type Context,
@@ -26,6 +27,10 @@ import {
 	toolWireSchema,
 	withRequestServiceTier,
 	type UserMessage,
+	type VideoReferenceContent,
+	type VideoMetadataWireOutput,
+	type VideoReadFrameOptions,
+	type VideoReadMediaWireOutput,
 } from "@oh-my-pi/pi-ai";
 import {
 	type Dialect,
@@ -45,6 +50,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -78,7 +84,6 @@ import {
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
 } from "./telemetry";
-import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
 	createAdditionalContextMessage,
@@ -376,12 +381,44 @@ function snapshotToolCallProviderMetadata(value: unknown): ToolCallProviderMetad
 	if (value === undefined) return undefined;
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const metadata = value as Record<string, unknown>;
-	if (
-		metadata.type !== "computer" ||
-		typeof metadata.providerItemId !== "string" ||
-		metadata.providerItemId.length === 0
-	)
-		return undefined;
+	if (typeof metadata.providerItemId !== "string" || metadata.providerItemId.length === 0) return undefined;
+	if (metadata.type === "video_metadata") {
+		if (metadata.execution !== "client" && metadata.execution !== "server") return undefined;
+		return {
+			type: "video_metadata",
+			providerItemId: metadata.providerItemId,
+			execution: metadata.execution,
+			...(typeof metadata.videoId === "string" ? { videoId: metadata.videoId } : {}),
+			...(typeof metadata.fileId === "string" ? { fileId: metadata.fileId } : {}),
+		};
+	}
+	if (metadata.type === "video_read") {
+		if (metadata.execution !== "client" && metadata.execution !== "server") return undefined;
+		if (typeof metadata.startSeconds !== "number" || typeof metadata.endSeconds !== "number") return undefined;
+		if (
+			!Array.isArray(metadata.modalities) ||
+			!metadata.modalities.every(mode => mode === "frames" || mode === "audio")
+		) {
+			return undefined;
+		}
+		return {
+			type: "video_read",
+			providerItemId: metadata.providerItemId,
+			execution: metadata.execution,
+			...(typeof metadata.videoId === "string" ? { videoId: metadata.videoId } : {}),
+			...(typeof metadata.fileId === "string" ? { fileId: metadata.fileId } : {}),
+			startSeconds: metadata.startSeconds,
+			endSeconds: metadata.endSeconds,
+			modalities: [...metadata.modalities],
+			...(metadata.frames !== undefined
+				? { frames: cloneJsonTree(metadata.frames) as VideoReadFrameOptions | null }
+				: {}),
+			...(typeof metadata.compression === "number" || metadata.compression === null
+				? { compression: metadata.compression }
+				: {}),
+		};
+	}
+	if (metadata.type !== "computer") return undefined;
 	if (!Array.isArray(metadata.actions) || metadata.actions.length === 0) return undefined;
 	const actions = metadata.actions.map(snapshotComputerAction);
 	if (actions.some(action => action === undefined)) return undefined;
@@ -402,6 +439,62 @@ function snapshotToolResultProviderMetadata(value: unknown): {
 	if (value === undefined) return { malformed: false };
 	if (!value || typeof value !== "object" || Array.isArray(value)) return { malformed: true };
 	const metadata = value as Record<string, unknown>;
+	if (metadata.type === "video_metadata") {
+		if (metadata.execution !== "client" && metadata.execution !== "server") return { malformed: true };
+		if (typeof metadata.output === "string") {
+			return {
+				malformed: false,
+				metadata: { type: "video_metadata", execution: metadata.execution, output: metadata.output },
+			};
+		}
+		if (!metadata.output || typeof metadata.output !== "object" || Array.isArray(metadata.output)) {
+			return { malformed: true };
+		}
+		const out = metadata.output as Record<string, unknown>;
+		if (
+			typeof out.duration_seconds !== "number" ||
+			typeof out.width !== "number" ||
+			typeof out.height !== "number" ||
+			typeof out.has_audio !== "boolean"
+		) {
+			return { malformed: true };
+		}
+		const metaOutput: VideoMetadataWireOutput = {
+			duration_seconds: out.duration_seconds,
+			width: out.width,
+			height: out.height,
+			has_audio: out.has_audio,
+			...(typeof out.source_fps === "number" || out.source_fps === null ? { source_fps: out.source_fps } : {}),
+		};
+		return {
+			malformed: false,
+			metadata: {
+				type: "video_metadata",
+				execution: metadata.execution,
+				output: metaOutput,
+			},
+		};
+	}
+	if (metadata.type === "video_read") {
+		if (metadata.execution !== "client" && metadata.execution !== "server") return { malformed: true };
+		if (typeof metadata.output === "string") {
+			return {
+				malformed: false,
+				metadata: { type: "video_read", execution: metadata.execution, output: metadata.output },
+			};
+		}
+		if (!metadata.output || typeof metadata.output !== "object" || Array.isArray(metadata.output)) {
+			return { malformed: true };
+		}
+		return {
+			malformed: false,
+			metadata: {
+				type: "video_read",
+				execution: metadata.execution,
+				output: cloneJsonTree(metadata.output) as VideoReadMediaWireOutput,
+			},
+		};
+	}
 	if (
 		metadata.type !== "computer" ||
 		!metadata.screenshot ||
@@ -584,7 +677,7 @@ const EMPTY_ERROR_TOOL_RESULT_TEXT = "Tool failed with no output.";
 
 function hasSubstantiveToolResultContent(content: AgentToolResult["content"]): boolean {
 	for (const block of content) {
-		if (block.type === "image") return true;
+		if (block.type === "image" || block.type === "audio" || block.type === "video") return true;
 		if (block.type === "text" && block.text.trim().length > 0) return true;
 	}
 	return false;
@@ -634,6 +727,19 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			typeof (block as { mimeType?: unknown }).mimeType === "string"
 		) {
 			content.push(block as { type: "image"; data: string; mimeType: string });
+		} else if (
+			block.type === "audio" &&
+			typeof (block as { data?: unknown }).data === "string" &&
+			typeof (block as { mimeType?: unknown }).mimeType === "string"
+		) {
+			content.push(block as AudioContent);
+		} else if (
+			block.type === "video" &&
+			typeof (block as { videoId?: unknown }).videoId === "string" &&
+			typeof (block as { sourcePath?: unknown }).sourcePath === "string" &&
+			typeof (block as { mimeType?: unknown }).mimeType === "string"
+		) {
+			content.push(block as VideoReferenceContent);
 		} else {
 			invalidBlocks++;
 		}
@@ -857,6 +963,7 @@ async function emitTurnEnd(
 		toolResults,
 		additionalMessages: [],
 		willContinue: false,
+		continuesTurn: false,
 		...context,
 	});
 }
@@ -1099,15 +1206,17 @@ export interface NormalizeToolsOptions {
 	intentDescription?: string;
 	/** Strip descriptions from the wire specs when the catalog rides in the system prompt. */
 	pruneDescriptions?: boolean;
-	/** A fork's owner-worded descriptions; see {@link InheritedToolDescriptions}. */
-	inheritedDescriptions?: InheritedToolDescriptions;
+	/** Keep provider-native `video_read` tools only when the active model supports them. */
+	supportsVideoRead?: boolean;
 }
 
 export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
 	const pruneDescriptions = options.pruneDescriptions === true;
 	const injectIntent = options.injectIntent && Bun.env.PI_NO_INTENT !== "1";
 	const intentDescription = Bun.env.PI_INTENT_DESC || options.intentDescription || DEFAULT_INTENT_FIELD_DESCRIPTION;
-	return tools?.map(t => {
+	const visibleTools =
+		options.supportsVideoRead === true ? tools : tools?.filter(t => t.native?.type !== "video_read");
+	return visibleTools?.map(t => {
 		const intentMode = resolveIntentMode(t.intent);
 		const doInjectIntent =
 			injectIntent && intentMode !== "omit" && !schemaDefinesProperty(toolWireSchema(t), INTENT_FIELD);
@@ -1131,11 +1240,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const description = t.description ?? "";
 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return toolSpec(
-			t,
-			parameters,
-			options.inheritedDescriptions?.resolve(t.name, finalDescription) ?? finalDescription,
-		);
+		return toolSpec(t, parameters, finalDescription);
 	});
 }
 
@@ -1604,7 +1709,9 @@ async function runLoopBody(
 						streamFn,
 						harmonyRetryAttempt,
 						hostToolChoice,
-						softRequirementState.forcedToolChoice,
+						softRequirementState.forcedToolChoice && allowsForcedToolChoice(preparedProviderCall.model)
+							? softRequirementState.forcedToolChoice
+							: undefined,
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
@@ -1799,14 +1906,17 @@ async function runLoopBody(
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
+				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
+				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
+				// reply (with or without tool calls that ran), or the nudge after a tool call leaked as text.
+				let continuesTurn = false;
 				if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
-					// skipped result and force the required tool next turn. This is the
-					// only turn that changes toolChoice; a model that complies with the
-					// reminder pays no message-cache invalidation. Re-engage so the loop
-					// never yields while the requirement is unmet.
+					// skipped result and retry with a forced choice when supported. A model
+					// that complies with the reminder pays no message-cache invalidation.
+					// Re-engage so the loop never yields while the requirement is unmet.
 					for (const toolCall of toolCalls) {
 						// A call to the required tool that fails `satisfies` already did what the
 						// generic notice asks; give it the host's notice naming the invocation needed.
@@ -1836,12 +1946,13 @@ async function runLoopBody(
 					// tail, which would run the calls the gate just refused.
 					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
 						throw new AgentLoopError(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
+							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} retries; aborting to avoid an unbounded retry loop.`,
 						);
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
 					const executionResult = await executeToolCalls(
 						currentContext,
@@ -1895,6 +2006,7 @@ async function runLoopBody(
 					}
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						continuesTurn = true;
 					}
 				}
 
@@ -1907,6 +2019,8 @@ async function runLoopBody(
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
+					// The calls ran, but a paused reply leaves its turn open: the next request continues it.
+					if (hasMoreToolCalls && message.stopDetails?.type === "pause_turn") continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1920,6 +2034,7 @@ async function runLoopBody(
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1939,12 +2054,14 @@ async function runLoopBody(
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				}
 
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
+					continuesTurn,
 				});
 				turnOpen = false;
 
@@ -2188,35 +2305,30 @@ async function prepareProviderCall(
 	const llmMessages = await config.convertToLlm(messages, model);
 	laps?.lap("convertToLlmMs");
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
-	const ownedDialect: Dialect | undefined =
-		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
+	// The committed tool head, when the host pinned one for this model: live getters cannot move the prefix.
+	const wire = config.getWireTools?.(model);
+	const ownedDialect: Dialect | undefined = wire
+		? wire.dialect
+		: ((config.getDialect ? config.getDialect(model) : config.dialect) ??
+			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT));
+	const supportsVideoRead =
+		model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
 		pruneDescriptions: pruneToolDescriptions && !ownedDialect,
-		inheritedDescriptions: config.inheritedToolDescriptions,
+		supportsVideoRead,
 	};
-	let llmContext: Context;
-	if (config.appendOnlyContext) {
-		config.appendOnlyContext.syncMessages(normalizedMessages);
-		llmContext = config.appendOnlyContext.build(context, {
-			intentTracing: toolOptions.injectIntent,
-			intentDescription: toolOptions.intentDescription,
-			pruneToolDescriptions: toolOptions.pruneDescriptions,
-			inheritedToolDescriptions: toolOptions.inheritedDescriptions,
-		});
-	} else {
-		llmContext = {
-			systemPrompt: context.systemPrompt,
-			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, toolOptions),
-		};
-	}
+	let llmContext: Context = {
+		systemPrompt: context.systemPrompt,
+		messages: normalizedMessages,
+		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
+	};
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
 	if (config.sentToolDefinitions) {
-		const standbyTools = normalizeTools(context.standbyTools, toolOptions);
+		const standbyTools = wire ? [...wire.standby] : normalizeTools(context.standbyTools, toolOptions);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
 	}
 	laps?.lap("buildContextMs");
@@ -2422,6 +2534,7 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			config.onModelCallDispatch?.(llmContext);
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
@@ -2541,10 +2654,22 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
-							context.tools ?? [],
-						);
+						const result = await response.result();
+						const streamedContent = turnSnapshot?.content;
+						// The shared watchdog can finish with an empty error after the UI
+						// received output. Preserve the last snapshot so recovery sees it.
+						const timedOutAfterOutput =
+							result.stopReason === "error" &&
+							result.content.length === 0 &&
+							AIError.is(result.errorId, AIError.Flag.Timeout) &&
+							streamedContent !== undefined &&
+							streamedContent.length > 0;
+						let finalMessage = timedOutAfterOutput
+							? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
+							: recoverTransientErrorToolTurn(
+									retainCompletedToolCalls(result, completedToolCallIds),
+									context.tools ?? [],
+								);
 						if (harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {
