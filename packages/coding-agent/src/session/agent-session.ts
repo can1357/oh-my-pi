@@ -15756,9 +15756,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.toggleFastMode();
 	}
 
-	/** Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. */
+	/**
+	 * Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. While a
+	 * retry fallback serves, the primary it stands in for gets it too, since recovery returns to it.
+	 */
 	applyRoleFastMode(role: string): void {
 		this.#models.applyRoleFastMode(role);
+		const primary = this.#recovery.retryFallbackPrimary();
+		if (primary) this.#models.applyRoleFastMode(role, primary);
 	}
 
 	/** Sets (or clears) the fast tier of `model`'s family, re-arming the tier for `model` as `/fast` does. */

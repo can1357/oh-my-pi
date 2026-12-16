@@ -795,6 +795,21 @@ describe("AgentSession retry fallback", () => {
 		},
 	);
 
+	it("applies a live role-fast edit to the primary a serving retry fallback stands in for", async () => {
+		const { session, settings } = h.fallback({
+			chains: [MINI],
+			settings: { modelRoleFast: { default: true } },
+			respond: { [SONNET]: [RATE_LIMITED] },
+		});
+		expect(session.setFastMode(true)).toBe(true);
+		await turn(session, "Rate limit hops to the fallback");
+		expect(sel(session.model!)).toBe(MINI);
+
+		settings.setModelRoleFast("default", false);
+		session.applyRoleFastMode("default");
+		expect(session.serviceTierByFamily.anthropic).toBeUndefined();
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";

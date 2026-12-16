@@ -241,6 +241,17 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it("records an unchanged standard-tier startup preference so a resume keeps it", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { default: false },
+		});
+		await startSession({ settings, seedRoleFast: true }, started => {
+			expect(started.serviceTierByFamily).toEqual({});
+			expect(started.sessionManager.getEntries().some(entry => entry.type === "service_tier_change")).toBe(true);
+		});
+	});
+
 	it("starts a main session whose role has no preference on standard once another role has one, as a switch back to it does", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },

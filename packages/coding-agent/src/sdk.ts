@@ -5586,11 +5586,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? settings.getRoleSwitchFast(aliasRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
-			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
-			if (seeded !== initialServiceTierByFamily) {
-				initialServiceTierByFamily = seeded;
-				persistInitialServiceTier = true;
-			}
+			initialServiceTierByFamily = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
+			// Recorded even when unchanged: a resume must keep this decision, not reread a later tier.* setting.
+			persistInitialServiceTier = true;
 		}
 
 		// One-shot launch-latency marker: fired the first time the loop dispatches
