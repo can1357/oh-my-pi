@@ -20,7 +20,7 @@ export const MENTION_NAMESPACES = {
 	m: { category: "models" },
 	chat: { category: "chat" },
 	git: { category: "vcs" },
-	mcp: { category: "mcp" },
+	int: { category: "integrations" },
 	ssh: { category: "ssh" },
 	s: { category: "secrets" },
 } as const satisfies Readonly<Record<string, MentionNamespaceRule>>;

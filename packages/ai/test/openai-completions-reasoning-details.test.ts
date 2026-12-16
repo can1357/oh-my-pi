@@ -117,6 +117,26 @@ describe("openai-completions reasoning_details", () => {
 		expect(replayed.tool_calls).toMatchObject([{ id: "call_1", function: { name: "get_weather" } }]);
 	});
 
+	it("combines distinct channels live and replays the readable trace once, without the placeholder", async () => {
+		const { assistant, thinkingDeltas, replayed } = await replay(
+			openrouter("moonshotai/kimi-k3"),
+			turn(
+				{ reasoning_content: " … ", reasoning: "Read docs." },
+				{ reasoning_details: [text("Check implementation.")] },
+				{ content: "<think>Compare results.</think>Answer." },
+				call(0, "call_1"),
+			),
+		);
+		expect(thinkingDeltas.join("")).toBe("Read docs.Check implementation.Compare results.");
+		expect(assistant.content.filter(block => block.type === "thinking").map(block => block.thinking)).toEqual([
+			"Read docs.",
+			"Check implementation.",
+			"Compare results.",
+		]);
+		expect(replayed.reasoning).toBe("Read docs.\nCheck implementation.\nCompare results.");
+		expect(replayed.content).toBe("Answer.");
+	});
+
 	it("renders reasoning.text once when the mirrored reasoning string streams after it", async () => {
 		const { assistant, thinkingDeltas } = await replay(
 			openrouter(),

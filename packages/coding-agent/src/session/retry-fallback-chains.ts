@@ -91,6 +91,22 @@ export interface ServingModel {
 	 * instead of the one the run started on.
 	 */
 	contextWindow?: number | null;
+	/**
+	 * A model explicitly picked since (model selector, `/switch`, `agent://<id>/model`) that has
+	 * not answered a turn yet. The fields above keep naming the model that served the last turn,
+	 * so observers show the pick without crediting it with that model's work.
+	 */
+	picked?: PickedModel;
+}
+
+/** An explicit model pick awaiting its first turn; see {@link ServingModel.picked}. */
+export interface PickedModel {
+	/** Full selector including routing and thinking level. */
+	selector: string;
+	/** Provider/id including routing, with no added thinking suffix. */
+	modelIdentity: string;
+	/** Thinking level the session runs the pick at. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
