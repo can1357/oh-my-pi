@@ -38,7 +38,9 @@ impl JjWorkspace {
 			match resolve_repo_dir_with(current, &metadata, &read_to_string) {
 				Ok(Some(repo_dir)) => return Ok(Some(Self { root: current.to_owned(), repo_dir })),
 				Ok(None) => {},
-				Err(err) => return Err(err.into()),
+				Err(source) => {
+					return Err(Error::InaccessibleWorkspace { path: current.to_owned(), source });
+				},
 			}
 			match current.parent() {
 				Some(parent) => current = parent,

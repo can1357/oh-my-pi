@@ -24,6 +24,7 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isSqliteBusyError, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { expectedScopeKey } from "../helpers/memory-scope";
 import { initBareRepository, initRepository, linkWorktree } from "../helpers/worktree-layout";
@@ -261,10 +262,47 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("expands a Windows short-name component before deriving the worktree prefix", () => {
+		for (const checkout of [main, worktree]) fs.mkdirSync(path.join(checkout, "PackagesLong"));
+		const short = path.join(worktree, "PACKAG~1");
+		fs.symlinkSync(path.join(worktree, "PackagesLong"), short, "junction");
+		const expand = spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+			input.replaceAll("PACKAG~1", "PackagesLong"),
+		);
+		try {
+			const scope = normalizeScopeCwd(short, "win32");
+			expect(normalizeScopeCwd(scope, "win32")).toBe(scope);
+			expect(scope).toBe(expectedScopeKey(path.join(main, "PackagesLong"), "win32"));
+		} finally {
+			expand.mockRestore();
+		}
+	});
+
 	it("keeps the cwd of a worktree folder reached through a link", () => {
 		const link = path.join(root, "worktree-web-link");
 		fs.symlinkSync(path.join(worktree, web), link, "junction");
 		expect(scopeOf(link)).toBe(expectedScopeKey(link));
+	});
+
+	it("keeps a worktree folder when its destination has only jj ownership", () => {
+		// The primary is colocated with jj. An independent Git repository at the destination whose
+		// metadata is inaccessible makes native combined discovery return only that jj workspace.
+		fs.mkdirSync(path.join(main, ".jj", "repo"), { recursive: true });
+		initRepository(path.join(main, "service", ".git"));
+		fs.mkdirSync(path.join(worktree, "service"));
+		for (const checkout of [main, worktree]) fs.mkdirSync(path.join(checkout, "ordinary"));
+		const destination = path.join(main, "service");
+		const repo = vcs.repo;
+		const discovery = spyOn(vcs, "repo").mockImplementation((dir, options) =>
+			path.resolve(dir) === destination ? vcs.repoForDisplay(main) : repo(dir, options),
+		);
+		try {
+			expect(scopeOf(path.join(worktree, "service"))).toBe(expectedScopeKey(path.join(worktree, "service")));
+			// An ordinary destination in the same colocated primary still has confirmed Git ownership.
+			expect(scopeOf(path.join(worktree, "ordinary"))).toBe(expectedScopeKey(path.join(main, "ordinary")));
+		} finally {
+			discovery.mockRestore();
+		}
 	});
 
 	it("keeps the cwd of a directory the repository does not list as a worktree", () => {

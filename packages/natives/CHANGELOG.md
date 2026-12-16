@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Repository discovery stops at inaccessible nested `.git` and `.jj` boundaries instead of walking past them and adopting an enclosing repository or workspace; local memory keeps the nested project's own scope rather than exposing its threads and consolidation to that enclosing project ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+- Repository discovery stops at inaccessible nested `.git` and `.jj` boundaries instead of walking past them and adopting an enclosing repository or workspace; local memory keeps the nested project's own scope rather than exposing its threads and consolidation to that enclosing project. An inaccessible outer `.jj` boundary does not hide a readable Git checkout nearer to the queried directory ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
 - `vcs.detachGitDir` finds the worktree entry of a checkout whose entry records a relative `gitdir` (`worktree.useRelativePaths`), as git reads it, and removes it with the `.git` pointer instead of leaving it behind ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.7.1] - 2026-12-17

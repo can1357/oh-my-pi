@@ -89,6 +89,17 @@ pub enum Error {
 		command: String,
 	},
 
+	/// A jj workspace boundary that cannot be inspected. Discovery uses the
+	/// workspace root to decide whether a confirmed Git checkout is nearer.
+	#[error("cannot inspect jj workspace boundary at {path}: {source}")]
+	InaccessibleWorkspace {
+		/// Directory containing the inaccessible `.jj` marker.
+		path:   PathBuf,
+		/// Underlying metadata or pointer-read failure.
+		#[source]
+		source: std::io::Error,
+	},
+
 	/// Filesystem error outside any more specific failure mode.
 	#[error(transparent)]
 	Io(#[from] std::io::Error),
@@ -150,7 +161,7 @@ impl Error {
 			Self::PatchFailed { .. } => "PatchFailed",
 			Self::Cli { .. } => "Cli",
 			Self::CliTimeout { .. } => "CliTimeout",
-			Self::Io(_) => "Io",
+			Self::InaccessibleWorkspace { .. } | Self::Io(_) => "Io",
 			Self::Backend { .. } => "Backend",
 			Self::Canceled => "Canceled",
 			Self::Unsupported { .. } => "Unsupported",

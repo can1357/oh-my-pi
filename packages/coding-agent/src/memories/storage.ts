@@ -160,14 +160,23 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 	// may lack the folder it lands on, a package only the worktree has.
 	if (!path.isAbsolute(cwd) || !fs.existsSync(cwd)) return undefined;
 	try {
-		const git = ownerOf(cwd)?.asGit();
+		// An embedding may spell any component of a Windows cwd with its 8.3 alias. Expand
+		// those before deriving the transferable prefix, not just in the destination root.
+		const source = platform === "win32" ? standardizeProjectPath(cwd, platform) : cwd;
+		const git = ownerOf(source)?.asGit();
 		const linked = git?.linkedWorktree();
 		if (!git || !linked?.registered) return undefined;
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
-		const prefix = git.prefixOf(cwd);
+		const prefix = git.prefixOf(source);
 		if (prefix === null) return undefined;
 		const destination = ownerOf(path.resolve(linked.primaryRoot, prefix));
-		if (!destination || path.resolve(destination.root()) !== path.resolve(linked.primaryRoot)) return undefined;
+		if (
+			!destination ||
+			destination.kind() !== "git" ||
+			path.resolve(destination.root()) !== path.resolve(linked.primaryRoot)
+		) {
+			return undefined;
+		}
 		return primaryFolderPath(linked.primaryRoot, prefix, platform);
 	} catch (error) {
 		// A `.git` pointer that cannot be read (or is not UTF-8) makes discovery throw: the cwd keeps its own scope.
