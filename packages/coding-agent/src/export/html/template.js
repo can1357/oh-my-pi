@@ -1836,6 +1836,7 @@
         lastSidebarTrigger = document.activeElement || hamburger;
         sidebar.classList.add('open');
         overlay.classList.add('open');
+        sidebar.setAttribute('role', 'dialog');
         sidebar.setAttribute('aria-modal', 'true');
         hamburger.setAttribute('aria-expanded', 'true');
         syncModalInert();
@@ -1846,6 +1847,7 @@
         const wasOpen = sidebar.classList.contains('open');
         sidebar.classList.remove('open');
         overlay.classList.remove('open');
+        sidebar.removeAttribute('role');
         sidebar.removeAttribute('aria-modal');
         hamburger.setAttribute('aria-expanded', 'false');
         syncModalInert();
