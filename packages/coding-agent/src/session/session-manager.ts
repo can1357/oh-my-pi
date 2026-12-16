@@ -4996,6 +4996,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
+		promptPrelude?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5015,6 +5016,7 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
+			promptPrelude,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
@@ -5243,6 +5245,16 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (this.#header.taskPromptCacheKey === key && this.#header.providerPromptCacheKey === undefined) return;
 		this.#header.taskPromptCacheKey = key;
+		this.#header.providerPromptCacheKey = undefined;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+	async dropProviderPromptCacheKey(key: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		this.#rewriteRequired = true;

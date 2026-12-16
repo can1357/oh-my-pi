@@ -52,7 +52,9 @@ export function replyHandlers(
 			else return usage(message?.error ?? usageText, runtime);
 		},
 		handleTui: thenClear(async (ctx, command) => {
-			const message = await reply(command.args, ctx.session, ctx.settings, true);
+			const session = ctx.commandSession();
+			if (!session) return;
+			const message = await reply(command.args, session, session.settings, true);
 			ctx.statusLine.refresh();
 			if (typeof message === "string") ctx.showStatus(message, ...status);
 			else if (message && "result" in message) ctx.showStatus(message.result);

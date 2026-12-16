@@ -1079,7 +1079,9 @@ export class Settings {
 	 */
 	#operatorLayers(): RawSettings {
 		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} }, { operator: true });
-		return this.#parent ? this.#deepMerge(this.#parent.#operatorLayers(), own) : own;
+		if (!this.#parent) return own;
+		const inherited = this.#sessionModelPreset ? this.#parent.#presetlessView(true) : this.#parent.#operatorLayers();
+		return this.#deepMerge(inherited, own);
 	}
 
 	/**
@@ -1357,6 +1359,25 @@ export class Settings {
 		const own = getByPath(this.#overrides, setting.segments);
 		if (own !== undefined && own !== null) return !this.#softPins.has(setting);
 		return this.#parent?.hasRuntimeOverride(setting) ?? false;
+	}
+
+	/**
+	 * This instance's own runtime override of `setting`, not an overlay parent's; undefined when none.
+	 * A record patch applies over it, so the entries it leaves out keep the layer that supplies them.
+	 */
+	ownOverrideValue(setting: AnySetting): unknown {
+		return getByPath(this.#overrides, setting.segments);
+	}
+
+	/**
+	 * Whether the bound session preset decides `setting` (`key`: one `modelRoles` entry), so a global
+	 * write of it becomes this session's preset edit rather than config (see {@link writeValue}).
+	 */
+	sessionPresetDecides(setting: AnySetting, key?: string): boolean {
+		if (setting === cfgDefaultThinkingLevel) {
+			return this.#boundSessionPresetValues()?.defaultThinkingLevel !== undefined;
+		}
+		return setting === cfgModelRoles && key !== undefined && this.#sessionPresetMasksRole(key);
 	}
 
 	/**
@@ -2543,7 +2564,10 @@ export class Settings {
 		delete overrides.modelRoles;
 		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
 		view.#storage = this.#storage;
-		view.#global = this.#mergeOverParent(this.#mergeOwnLayers({ ...this.#ownLayers(), overrides }, { preset }));
+		view.#global = this.#mergeOverParent(
+			this.#mergeOwnLayers({ ...this.#ownLayers(), overrides }, { preset }),
+			preset !== undefined,
+		);
 		view.#rebuildMerged();
 		return view;
 	}
@@ -3412,6 +3436,15 @@ export class Settings {
 
 		// encourageEdits was retired: the system prompt always forbids python edits.
 		delete raw.encourageEdits;
+
+		// provider.appendOnlyContext was retired: every session now pins a committed
+		// request head and transforms messages prefix-causally.
+		if (isRecord(raw.provider)) {
+			const providerObj = raw.provider as Record<string, unknown>;
+			delete providerObj.appendOnlyContext;
+			if (Object.keys(providerObj).length === 0) delete raw.provider;
+		}
+		delete raw["provider.appendOnlyContext"];
 
 		// Migrate old flat "theme" string to nested theme.dark/theme.light
 		if (typeof raw.theme === "string") {
@@ -4800,9 +4833,21 @@ export class Settings {
 		return this.#deepMerge(merged, layers.overrides);
 	}
 
-	/** `own` merged over an overlay parent's current view (itself for a root instance). */
-	#mergeOverParent(own: RawSettings): RawSettings {
-		return this.#parent ? this.#deepMerge(this.#parent.#mergedView(), own) : own;
+	/**
+	 * `own` merged over an overlay parent's current view (itself for a root instance). On a session
+	 * preset (`onPreset`: whether one is bound, by default) the parent's view leaves out every inherited
+	 * preset: this preset replaces the parent session's rather than merging over its roles.
+	 */
+	#mergeOverParent(own: RawSettings, onPreset = this.#sessionModelPreset !== undefined): RawSettings {
+		if (!this.#parent) return own;
+		return this.#deepMerge(onPreset ? this.#parent.#presetlessView(false) : this.#parent.#mergedView(), own);
+	}
+
+	/** Merged layers up the parent chain with no session preset applied; `operator` builds the grant view's. */
+	#presetlessView(operator: boolean): RawSettings {
+		const layers = operator ? { ...this.#ownLayers(), project: {} } : this.#ownLayers();
+		const own = this.#mergeOwnLayers(layers, { preset: undefined, operator });
+		return this.#parent ? this.#deepMerge(this.#parent.#presetlessView(operator), own) : own;
 	}
 
 	/**

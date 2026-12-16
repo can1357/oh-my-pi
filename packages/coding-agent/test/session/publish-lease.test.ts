@@ -7,7 +7,7 @@ import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 it("excludes rewrites and raw appends while a different daemon connection owns the publish key", async () => {
-	await using daemon = await IsolatedDaemon.running();
+	await using _daemon = await IsolatedDaemon.running();
 	using dir = TempDir.createSync("omp-publish-lease-");
 	const storage = new FileSessionStorage();
 	const file = dir.join("session.jsonl");

@@ -163,6 +163,23 @@ function corruptStoreError(detail: string): Error {
 	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
 }
 
+/**
+ * Rebuilds `history`'s b-tree indexes: quick_check does not compare index entries with the table, so a
+ * stale index passes it and fails the next write that updates its row. A stale unique index can also
+ * have let a prompt in twice; rebuilding then fails, and the store goes to quarantine, whose salvage
+ * merges the copies.
+ */
+function reindexHistory(db: Database): void {
+	try {
+		db.run("REINDEX main.history");
+	} catch (error) {
+		const constraint =
+			error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT");
+		if (!constraint) throw error;
+		throw corruptStoreError(error.message);
+	}
+}
+
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
 	upsertRow: Statement;
@@ -402,6 +419,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
 				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get()) reindexHistory(db);
 				// quick_check passes some full-text index damage (a lost averages record) that fails every
 				// insert; the index is derived from `history`, so rebuild it.
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())

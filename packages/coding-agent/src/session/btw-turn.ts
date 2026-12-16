@@ -5,6 +5,7 @@
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
+import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
 
@@ -15,6 +16,11 @@ export interface BtwTurnStart {
 	history?: readonly BtwHistoryTurn[];
 	/** Provider lineage key; successful follow-ups share one, a failed turn starts a fresh one. */
 	conversationKey: string;
+}
+
+/** The message that steers the main session with a topic's conversation (`formatBtwConversation`'s text). */
+export function renderBtwSteerPrompt(conversation: string): string {
+	return prompt.render(btwSteerPrompt, { conversation });
 }
 
 /** Start a new topic headed by `title` when given, or append a follow-up turn to `previous`. */
