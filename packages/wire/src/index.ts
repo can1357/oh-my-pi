@@ -376,11 +376,15 @@ export type CollabUiRequestDraft =
 			helpText?: string;
 			/** The select asks for a permission (a tool approval, a settings change), not an answer. */
 			approval?: boolean;
+			/** The whole `ask` form this request is one step of, as the HTML the agent wrote, so a guest can show its context. Absent outside an `ask` form. */
+			formHtml?: string;
 	  }
 	| {
 			kind: "editor";
 			title: string;
 			prefill?: string;
+			/** The whole `ask` form this request is one step of, as the HTML the agent wrote, so a guest can show its context. Absent outside an `ask` form. */
+			formHtml?: string;
 	  };
 
 export type CollabUiRequest = CollabUiRequestDraft & { reqId: number };
