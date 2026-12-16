@@ -59,11 +59,12 @@ export interface PromptCacheReport {
 	promptTokens: number;
 }
 
-/** What the next request finds in the prompt cache: the `cache` segment's marker and its details. */
+/** Local cache policy and the provider's most recent cache report. */
 export interface PromptCacheStatus {
-	/** `cold`: the next request rewrites the cached prefix. */
+	/** Expiry and invalidation verdict for the idle gate. Without a tracked expiry or invalidation,
+	 * `promptCacheLook` displays `lastReply` instead: a warm entry can coexist with a reported miss. */
 	state: "warm" | "cold";
-	/** Why it is cold; absent while warm. */
+	/** Why the entry is cold. A report without a cache entry is cold with no reason, like no entry at the idle gate. */
 	reason?: PromptCacheColdReason;
 	/** Read off the transcript of a reopened session, not a response this process saw: thinking level, tools and credential are unknown. */
 	inferred: boolean;
