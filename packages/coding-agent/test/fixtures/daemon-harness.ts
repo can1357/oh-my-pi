@@ -74,7 +74,7 @@ export class IsolatedDaemon {
 	static async running(): Promise<IsolatedDaemon> {
 		const harness = await IsolatedDaemon.create();
 		try {
-			harness.track((await daemonClient()).welcome.daemon.pid);
+			await harness.peer();
 			return harness;
 		} catch (error) {
 			await harness.dispose();

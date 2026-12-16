@@ -6,7 +6,6 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
@@ -78,8 +77,7 @@ describe("session manager ownership windows", () => {
 		expect(saved.entries.at(-1)).toMatchObject({ type: "title_change", title: "Renamed" });
 		expect(saved.titleSlot?.title).toBe("Renamed");
 
-		const peer = await daemonClient();
-		daemon.track(peer.welcome.daemon.pid);
+		const peer = await daemon.peer();
 		const claim = { profile: getSessionsDir(), key: `session:${id}` };
 		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
 		await peer.call(SESSION_LEASES_KIND, "release", claim);

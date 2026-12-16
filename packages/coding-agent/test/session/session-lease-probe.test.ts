@@ -136,8 +136,7 @@ describe("session lease bridge", () => {
 			expect(performance.now() - started).toBeLessThan(5_000);
 			expect(lease).not.toBeNull();
 			try {
-				const peer = await daemonClient();
-				daemon.track(peer.welcome.daemon.pid);
+				const peer = await daemon.peer();
 				const params = { profile: getSessionsDir(), ids: [id] };
 				await waitFor(
 					async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
@@ -183,8 +182,7 @@ describe("session lease bridge", () => {
 		const release = storage.claimSession(id, file, { draftCwd: dir.path() });
 		expect(release).not.toBeNull();
 		try {
-			const peer = await daemonClient();
-			daemon.track(peer.welcome.daemon.pid);
+			const peer = await daemon.peer();
 			const params = { profile: getSessionsDir(), ids: [id] };
 			await waitFor(
 				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
@@ -368,8 +366,7 @@ describe("session lease bridge", () => {
 		try {
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
 			await closeDaemonClient();
-			const peer = await daemonClient();
-			daemon.track(peer.welcome.daemon.pid);
+			const peer = await daemon.peer();
 			const params = { profile: getSessionsDir(), ids: [id] };
 			await waitFor(
 				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
