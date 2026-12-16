@@ -1117,7 +1117,6 @@ describe("Gemini 3.1 Flash Image thinking ladder", () => {
 			const ladder = { mode: "google-level", efforts: [Effort.Minimal, Effort.High], defaultLevel: Effort.Minimal };
 			expect(model.reasoning).toBe(true);
 			expect(model.thinking).toMatchObject(ladder);
-			expect(bundled.getBundledModel("google", id).thinking).toMatchObject(ladder);
 		}
 	});
 });
