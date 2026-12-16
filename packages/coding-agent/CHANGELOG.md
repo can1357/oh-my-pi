@@ -9,7 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- Spotlight compaction prepares turn briefs faster in long sessions ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Spotlight compaction prepares turn briefs faster in long sessions ([#23135](https://github.com/can1357/oh-my-pi/pull/23135) by [@itskaism](https://github.com/itskaism)).
 
 ### Added
 
