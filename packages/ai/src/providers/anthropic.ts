@@ -18,15 +18,7 @@ import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import {
-	$env,
-	$flag,
-	logger,
-	parseJsonWithRepair,
-	parseStreamingJsonThrottled,
-	readSseEvents,
-	type ServerSentEvent,
-} from "@oh-my-pi/pi-utils";
+import { $env, $flag, logger, parseJsonWithRepair, readSseEvents, type ServerSentEvent } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -85,6 +77,7 @@ import {
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
+	appendStreamingArguments,
 	clearStreamingPartialJson,
 	copyPerCallContextMessage,
 	type ConversationalUserCarrier,
@@ -2532,15 +2525,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
-								block[kStreamingPartialJson] += delta.partial_json;
-								const throttled = parseStreamingJsonThrottled(
-									block[kStreamingPartialJson],
-									block[kStreamingLastParseLen] ?? 0,
-								);
-								if (throttled) {
-									block.arguments = throttled.value;
-									block[kStreamingLastParseLen] = throttled.parsedLen;
-								}
+								appendStreamingArguments(block, delta.partial_json);
 								pushToolCallEvent({
 									type: "toolcall_delta",
 									contentIndex,

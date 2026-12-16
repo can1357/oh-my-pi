@@ -24,6 +24,7 @@ import {
 	type ToolSpeculationFinalizeContext,
 	type ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
+import { trackStreamingArgumentDelta } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { TaskParams } from "./task-details";
 import type { SpawnRun } from "./spawn-run";
 
@@ -69,11 +70,13 @@ export class BatchArgsScanner {
 		return this.#malformed;
 	}
 
-	/** Scan the streamed buffer; a buffer that does not extend the previous one restarts the scan. */
-	feed(raw: string): void {
-		if (!raw.startsWith(this.#raw)) this.#reset();
+	/** Scan a snapshot, using the producer's last append only when both endpoints match. */
+	feed(raw: string, source?: AgentToolCall): void {
+		if (raw === this.#raw) return;
+		const delta = source && trackStreamingArgumentDelta(source, this.#raw, raw);
+		if (delta === undefined && !raw.startsWith(this.#raw)) this.#reset();
 		this.#raw = raw;
-		this.#scan(raw.slice(this.#pos));
+		this.#scan(delta ?? raw.slice(this.#pos));
 	}
 
 	/**
@@ -223,7 +226,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	update(toolCall: AgentToolCall, partialJson?: string): void {
 		if (this.#closed || this.#halted || partialJson === undefined) return;
 		const scanner = this.#scanner;
-		scanner.feed(partialJson);
+		scanner.feed(partialJson, toolCall);
 		// Items are launchable only once `context` closed before them: every
 		// spawn carries it, and a later `context` would change launched params.
 		const context = scanner.context;

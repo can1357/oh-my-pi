@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
+import { appendStreamingArguments, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { decodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
@@ -72,6 +74,41 @@ describe("BatchArgsScanner", () => {
 			}
 		}
 	});
+
+	it("catches up once when queued events share a snapshot several appends ahead", () => {
+		const scanner = new BatchArgsScanner();
+		const block = { ...toolCall };
+		scanner.feed(appendStreamingArguments(block, '{"context":"ctx","tasks":['), block);
+		appendStreamingArguments(block, JSON.stringify(args.tasks[0]));
+		const ahead = appendStreamingArguments(block, ",");
+		scanner.feed(ahead, block);
+		expect(scanner.items).toEqual([args.tasks[0]]);
+		scanner.feed(ahead, block);
+		scanner.feed(appendStreamingArguments(block, JSON.stringify(args.tasks[1])), block);
+		expect(scanner.items).toEqual(args.tasks);
+		expect(scanner.itemsOpened).toBe(2);
+	});
+
+	it("rescans an equal-length replacement even when the appended suffix fits", () => {
+		const scanner = new BatchArgsScanner();
+		const block = { ...toolCall };
+		const prefix = '{"context":"Alpha","tasks":[';
+		scanner.feed(appendStreamingArguments(block, prefix), block);
+		const changed = appendStreamingArguments(block, '{"task":"Do A."}', prefix.replace("Alpha", "Bravo"));
+		scanner.feed(changed, block);
+		expect(scanner.context).toBe("Bravo");
+		expect(scanner.items).toEqual([{ task: "Do A." }]);
+	});
+
+	it("uses the decoded context when a split glyph token rewrites a snapshot", () => {
+		const scanner = new BatchArgsScanner();
+		const block = { ...toolCall };
+		scanner.feed(appendStreamingArguments(block, '{"context":"before⟦UE0'), block);
+		const wire = appendStreamingArguments(block, '00⟧","tasks":[{"task":"Do A."}');
+		scanner.feed(decodeGlyphText(wire), block);
+		expect(scanner.context).toBe("before\uE000");
+		expect(scanner.items).toEqual([{ task: "Do A." }]);
+	});
 });
 
 describe("task speculative launch", () => {
@@ -134,6 +171,18 @@ describe("task speculative launch", () => {
 
 	const createManager = useJobManagers();
 
+	it("launches before toolcall_end when toolcall_start already supplied the context", async () => {
+		const { session } = await openSession();
+		const block = { ...toolCall };
+		const split = alphaClosed.indexOf("[") + 1;
+		setStreamingPartialJson(block, alphaClosed.slice(0, split));
+		session.update(block, appendStreamingArguments(block, alphaClosed.slice(split)));
+		await spawn("Alpha").started.promise;
+		expect([...startedIds]).toEqual(["Alpha"]);
+		expect(session.matchesFinalArgs(args)).toBe(true);
+		session.discard("test complete");
+	});
+
 	it("starts each item as it closes and dispatch adopts the running agents", async () => {
 		const { tool, manager, session } = await openSession();
 
@@ -186,11 +235,14 @@ describe("task speculative launch", () => {
 		{ label: "changes after launch", tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
 	])("aborts started agents when the final call $label", async ({ label, tasks }) => {
 		const { session } = await openSession();
-		session.update(toolCall, alphaClosed);
+		const block = { ...toolCall };
+		const close = alphaClosed.indexOf("}");
+		session.update(block, appendStreamingArguments(block, alphaClosed.slice(0, close)));
+		session.update(block, appendStreamingArguments(block, alphaClosed.slice(close)));
 		await spawn("Alpha").started.promise;
 		const finalArgs = { ...args, tasks };
 		if (label === "changes after launch") expect(session.matchesFinalArgs(finalArgs)).toBe(false);
-		session.finalize({ toolCall, args: finalArgs });
+		session.finalize({ toolCall: block, args: finalArgs });
 
 		await spawn("Alpha").aborted.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);

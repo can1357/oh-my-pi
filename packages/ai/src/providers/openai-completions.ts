@@ -6,7 +6,7 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -50,11 +50,11 @@ import {
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
+	appendStreamingArguments,
 	clearStreamingPartialJson,
 	isDemotedThinking,
 	kStreamingLastParseLen,
 	type StreamingPartialJsonCarrier,
-	setStreamingPartialJson,
 } from "../utils/block-symbols";
 import {
 	hasVisibleAssistantContent,
@@ -1921,16 +1921,7 @@ const streamOpenAICompletionsOnce = (
 								if (rawArgs.length > 0) {
 									delta = rawArgs;
 									const prev = typeof block.partialArgs === "string" ? block.partialArgs : "";
-									block.partialArgs = prev + rawArgs;
-									setStreamingPartialJson(block, block.partialArgs);
-									const throttled = parseStreamingJsonThrottled(
-										block.partialArgs,
-										block[kStreamingLastParseLen] ?? 0,
-									);
-									if (throttled) {
-										block.arguments = throttled.value;
-										block[kStreamingLastParseLen] = throttled.parsedLen;
-									}
+									block.partialArgs = appendStreamingArguments(block, rawArgs, prev);
 								}
 							} else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
 								// MiniMax-compatible hosts stream `function.arguments` as an object instead of the
