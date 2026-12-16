@@ -654,6 +654,25 @@ describe("formatUsageBreakdown", () => {
 		expect(text).not.toContain("Usage (OpenAI)");
 	});
 
+	it("evaluates caps on shared quota copies hidden by display collapse", () => {
+		const shared = { provider: "google", windowId: "5h", durationMs: FIVE_HOURS, sharedGroup: "3p-5h" };
+		const report = makeReport("google", "user@example.test", [
+			makeLimit("google:anthropic:default:3p-5h", 0.25, shared),
+			makeLimit("google:openai:default:3p-5h", 0.25, shared),
+		]);
+		const options: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: () => ({
+				provider: "google",
+				account: { email: "user@example.test" },
+				maxUsedPct: { "google:openai:default:3p-5h": 20 },
+			}),
+		};
+		const text = breakdown([report], [], { now: NOW, policy: options });
+		expect(text).toContain("caps google:openai:default:3p-5h≤20%");
+		expect(text).toContain("⛔ capped google:openai:default:3p-5h 25% >= 20%");
+	});
+
 	it("keeps near-exhausted capacity fractional instead of rounding it to an exact need", () => {
 		const text = breakdown([fiveHour("near-a@example.test", 1), fiveHour("near-b@example.test", 0.99)]);
 		expect(text).toContain("capacity: 5h → 1.99/2 accounts used (0.01× quota left)");
