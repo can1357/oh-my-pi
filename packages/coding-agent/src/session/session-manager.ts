@@ -1975,6 +1975,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
+		writer?.assertLease?.();
 		this.#diskEpoch++;
 		const epoch = this.#diskEpoch;
 		this.#writer = undefined;
@@ -2240,6 +2241,7 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
+			this.#writer?.assertLease?.();
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
@@ -2371,6 +2373,7 @@ export class SessionManager {
 		try {
 			do {
 				this.#atomicRewriteDirty = false;
+				this.#writer?.assertLease?.();
 				await this.#closeWriterHandle();
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
 				const sessionFile = this.#sessionFile;
