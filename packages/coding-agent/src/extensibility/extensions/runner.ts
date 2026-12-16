@@ -387,16 +387,8 @@ function createHandlerContext(
 	ui: ExtensionUIContext,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
-	restartGuard?: { active: boolean },
 ): ExtensionContext {
 	const scoped: ExtensionContext = Object.create(ctx);
-	if (restartGuard) {
-		Object.defineProperty(scoped, "restart", {
-			value: () => (restartGuard.active ? restartFromAgentLoop() : ctx.restart()),
-			enumerable: true,
-			configurable: true,
-		});
-	}
 	Object.defineProperty(scoped, "ui", {
 		value: createHandlerUIContext(ui, handlerSignal, timeoutBudget),
 		enumerable: true,
@@ -733,6 +725,8 @@ export class ExtensionRunner {
 	#reloadHandler: () => Promise<void> = async () => {};
 	#shutdownHandler: ShutdownHandler = () => {};
 	#restartHandler?: () => Promise<void>;
+	/** Active tool/agent-loop execution whose teardown would wait on itself if it awaited a restart. */
+	#restartExecutionScope = new AsyncLocalStorage<{ active: boolean }>();
 	#resolvePlanReviewFn: NonNullable<ExtensionContextActions["resolvePlanReview"]> = () => false;
 	#getPendingPlanReviewFn: NonNullable<ExtensionContextActions["getPendingPlanReview"]> = () => undefined;
 	#openPlanReviewFn: NonNullable<ExtensionContextActions["openPlanReview"]> = async () => false;
@@ -2187,6 +2181,17 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
+	/** Run a tool or event handler with a restart guard shared by every context used inside it. */
+	async runWithRestartGuard<T>(fn: () => T | Promise<T>): Promise<T> {
+		const scope = { active: true };
+		try {
+			return await this.#restartExecutionScope.run(scope, fn);
+		} finally {
+			// Detached callbacks retain the async scope, but may restart once execution has settled.
+			scope.active = false;
+		}
+	}
+
 	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
@@ -2210,13 +2215,10 @@ export class ExtensionRunner {
 			context?: AgentToolContext;
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback;
-			/** Refuses `ctx.restart()` while active; lifted once the tool execute settles. */
-			restartGuard?: { active: boolean };
 		},
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
 		const getModel = model ? () => model : this.#getModel;
-		const restartGuard = delegation?.restartGuard;
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
@@ -2256,9 +2258,7 @@ export class ExtensionRunner {
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
-			restart: restartGuard
-				? () => (restartGuard.active ? restartFromAgentLoop() : this.restart())
-				: () => this.restart(),
+			restart: () => this.restart(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
@@ -2367,6 +2367,7 @@ export class ExtensionRunner {
 	 * replaced; rejects where the host has no restart (non-interactive modes).
 	 */
 	restart(): Promise<void> {
+		if (this.#restartExecutionScope.getStore()?.active) return restartFromAgentLoop();
 		if (!this.#restartHandler) return unavailableRestart();
 		return this.#restartHandler();
 	}
@@ -2454,7 +2455,7 @@ export class ExtensionRunner {
 				raceHandlerWithTimeout(
 					async (handlerSignal, budget) => {
 						registrationScope.signal = handlerSignal;
-						const restartGuard = RESTART_ALLOWED_EVENTS[event.type] === true ? undefined : { active: true };
+						const guardRestart = RESTART_ALLOWED_EVENTS[event.type] !== true;
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
@@ -2466,16 +2467,18 @@ export class ExtensionRunner {
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
 									: undefined,
-								restartGuard,
 							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
-							);
+							result = guardRestart
+								? await this.runWithRestartGuard(() =>
+										this.#toolRegistrationScope.run(registrationScope, () => handler(event, handlerContext)),
+									)
+								: await this.#toolRegistrationScope.run(registrationScope, () =>
+										handler(event, handlerContext),
+									);
 						} catch (error) {
 							handlerFailure = { error };
 						} finally {
 							registrationScope.closed = true;
-							if (restartGuard) restartGuard.active = false;
 						}
 						try {
 							await this.#flushToolRegistrations(registrationScope.pending);
