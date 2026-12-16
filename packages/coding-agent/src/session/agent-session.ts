@@ -3513,6 +3513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalBoundToolNames: config.evalBoundToolNames,
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
+			createFullWriteTool: config.createFullWriteTool,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
 			restoredHead: this.#persistedHeadFor(this.model),
@@ -9753,6 +9754,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether the edit tool is registered in this session. */
 	get hasEditTool(): boolean {
 		return this.#tools.hasEditTool;
+	}
+
+	/** True when `write` is only the agent:// reply transport of a read-only agent. */
+	get isAgentOnlyWrite(): boolean {
+		return this.#tools.isAgentOnlyWrite;
 	}
 
 	/** Looks up a registered tool by name. */
