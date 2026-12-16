@@ -196,7 +196,7 @@
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- `omp models --json` rows now carry an `enabled` flag computed from the `enabledModels` allow-list, so consumers can tell excluded models apart without losing the full catalog ([#23042](https://github.com/can1357/oh-my-pi/issues/23042) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+- `omp models --json` rows now carry an `enabled` flag computed from the `enabledModels` allow-list, so consumers can tell excluded models apart without losing the full catalog ([#23103](https://github.com/can1357/oh-my-pi/pull/23103) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
 
 ## [19.7.0] - 2026-12-15
 
