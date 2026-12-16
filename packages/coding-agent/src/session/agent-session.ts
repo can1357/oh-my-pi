@@ -7609,24 +7609,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * When the prompt-cache entry the last served turn left lapses: its send time (or the reply's, when a
-	 * warm refresh has moved the entry since) plus the entry's lifetime. Undefined when the next request
-	 * finds the cache cold or the entry never expires. Warm refreshes are not counted, so the warmer cannot
-	 * extend it.
+	 * When the prompt-cache entry the last served turn left lapses: the send time of the last real request
+	 * that read or wrote it plus the entry's lifetime. Undefined when the next request finds the cache cold
+	 * or the entry never expires. Warm refreshes are not counted, so the warmer cannot extend it.
 	 */
 	#servedPromptCacheExpiry(): number | undefined {
 		// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
 		const status = this.getPromptCacheStatus(Date.now(), 0);
 		if (status?.state !== "warm" || status.ttlMs === undefined) return undefined;
-		// Only a reply that read or wrote the cache served it; a gate-stop marker or an error sent nothing.
-		const lastReply = this.messages.findLast(
-			message =>
-				message.role === "assistant" &&
-				message.stopReason !== "error" &&
-				(message.usage.cacheRead > 0 || message.usage.cacheWrite > 0),
-		);
-		const servedAt = lastReply ? Math.min(status.touchedAt, lastReply.timestamp) : status.touchedAt;
-		return servedAt + status.ttlMs;
+		// A live entry records its request's last dispatch (a replay resends it); an entry inferred from the
+		// branch counts from its newest reply that read or wrote the cache.
+		const servedAt = status.inferred
+			? this.#branchPromptCacheObservation()?.reply.timestamp
+			: this.#cacheWarmer?.confirmedEntry?.servedAt;
+		return servedAt === undefined ? undefined : servedAt + status.ttlMs;
 	}
 
 	/**

@@ -993,9 +993,14 @@ describe("AgentSession retry fallback", () => {
 		/**
 		 * A session that fell back off a rate-limited primary onto a fallback whose reply wrote the prompt
 		 * cache, with the primary recovered afterwards. Warming is off, so only served turns move the entry's
-		 * lifetime, and the clock moves only through the returned `advance`.
+		 * lifetime, and the clock moves only through the returned `advance`. `replayAfterMs` resends the
+		 * fallback's request that long after its first send, as a provider's compatibility replay does: the
+		 * reply keeps the first build's timestamp.
 		 */
-		async function fallBackWithCachedPrompt(revertPolicy: "cooldown-expiry" | "cache-expiry" = "cache-expiry") {
+		async function fallBackWithCachedPrompt(
+			revertPolicy: "cooldown-expiry" | "cache-expiry" = "cache-expiry",
+			replayAfterMs?: number,
+		) {
 			const advance = frozenClock();
 			let primaryDown = true;
 			const run = h.fallback({
@@ -1012,7 +1017,13 @@ describe("AgentSession retry fallback", () => {
 						id: model.id,
 						handler: () => ({ content: [`ok:${sel(model)}`], usage: { input: 10, cacheWrite: 1_000 } }),
 					});
-					return mock.stream(model, context, {});
+					const stream = mock.stream(model, context, {});
+					if (replayAfterMs !== undefined && primaryDown) {
+						run.session.markPromptCacheDispatched(context);
+						advance(replayAfterMs);
+						run.session.markPromptCacheDispatched(context);
+					}
+					return stream;
 				},
 				session: {
 					cacheWarmer: new CacheWarmer({
@@ -1094,6 +1105,16 @@ describe("AgentSession retry fallback", () => {
 			expect(
 				await run.promptAfter(FALLBACK_CACHE_TTL_MS, "Marker since, but no cache-serving turn: revert"),
 			).toEqual([MINI]);
+		});
+
+		it("counts the hold from the request's last send when a replay resent it", async () => {
+			const replayAfterMs = 60_000;
+			const run = await fallBackWithCachedPrompt("cache-expiry", replayAfterMs);
+			const reply = run.session.messages.findLast(message => message.role === "assistant")!;
+			expect(Date.now() - reply.timestamp).toBe(replayAfterMs);
+
+			// Past a lifetime from the first build, but the entry lives a lifetime from the replay that served it.
+			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS - 1, "Replayed send still warm: stay")).toEqual([SONNET]);
 		});
 
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {

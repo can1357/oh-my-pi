@@ -436,6 +436,8 @@ export interface ConfirmedPromptCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
 	touchedAt: number;
+	/** Send time of the latest real request that read or wrote the entry; warm refreshes leave it. */
+	servedAt: number;
 	/** Lifetime after the last touch ({@link promptCacheTtlMs}). */
 	ttlMs: number;
 	/** Anthropic's cache keepalive holds the entry at least until then while it renews the entry's request. */
@@ -470,6 +472,8 @@ interface TrackedCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
 	touchedAt: number;
+	/** Send time of the latest real request: {@link touchedAt} without warm refreshes. */
+	servedAt: number;
 	change: () => PromptCacheChange | undefined;
 	refreshMissed?: boolean;
 	promptTokens?: number;
@@ -636,6 +640,7 @@ export class CacheWarmer {
 			model: entry.model,
 			tier: entry.tier,
 			touchedAt: entry.touchedAt,
+			servedAt: entry.servedAt,
 			ttlMs: promptCacheTtlMs(entry.model, entry.tier),
 			...(heldUntil !== undefined ? { keptAliveUntil: heldUntil } : {}),
 			change,
@@ -659,14 +664,23 @@ export class CacheWarmer {
 		const isOAuthToken =
 			request.model.api === "anthropic-messages" && typeof apiKey === "string" && isAnthropicOAuthToken(apiKey);
 		const tier = resolvePromptCacheTier(request.model, request.options, isOAuthToken);
+		const now = Date.now();
 		const entry: TrackedCacheEntry | undefined =
 			tier === undefined
 				? undefined
-				: { model: request.model, tier, touchedAt: Date.now(), change, sessionId: request.options.sessionId };
+				: {
+						model: request.model,
+						tier,
+						touchedAt: now,
+						servedAt: now,
+						change,
+						sessionId: request.options.sessionId,
+					};
 		// The entry's lifetime, and so the next decision, counts from the send, past any wait for a provider slot.
+		// A provider that rebuilds and resends the request (a compatibility replay) calls it again: the last send counts.
 		const dispatched = () => {
 			if (!entry) return;
-			entry.touchedAt = Date.now();
+			entry.touchedAt = entry.servedAt = Date.now();
 			const run = this.#run;
 			if (run?.entry !== entry || run.timer === undefined) return;
 			clearTimeout(run.timer);

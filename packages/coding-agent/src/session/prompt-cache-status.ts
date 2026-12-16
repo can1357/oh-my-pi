@@ -10,7 +10,7 @@ import type { CacheWarmingStatus, ConfirmedPromptCacheEntry } from "./cache-warm
  * A cache entry the session knows of: confirmed by a response this process saw, or inferred from the transcript.
  * A replaced transcript is read off its own branch instead, so no `history` change reaches here.
  */
-export interface ObservedPromptCacheEntry extends Omit<ConfirmedPromptCacheEntry, "change"> {
+export interface ObservedPromptCacheEntry extends Omit<ConfirmedPromptCacheEntry, "change" | "servedAt"> {
 	change?: Exclude<PromptCacheColdReason, { kind: "expired" | "refresh-missed" }>;
 	inferred: boolean;
 }
