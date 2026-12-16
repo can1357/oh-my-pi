@@ -2,11 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Antigravity CLI checks saved checkpoints faster after edits to long conversations ([#23008](https://github.com/can1357/oh-my-pi/pull/23008) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.7.0] - 2026-12-15
 
-- Custom (grammar) tools on OpenAI Responses and Codex accept the `*** End Patch` row GPT models like to close with, and the tool receives its input without it; a tool whose grammar spells `End Patch` itself receives the row as written
-- Gemini 3+ on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated (the `streamFunctionCallArguments` stream option, off by default), so large tool calls show progress instead of going silent until the whole call is written. It stays off unless asked for because Gemini fails long streamed calls as malformed far more often.
-- Antigravity CLI checks saved checkpoints faster after edits to long conversations ([#23008](https://github.com/can1357/oh-my-pi/pull/23008) by [@itskaism](https://github.com/itskaism)).
 ### Added
 
 - GPT-5.4 and later on OpenAI and OpenCode Go can enable tools mid-conversation without invalidating the cached prompt prefix or losing earlier reasoning. Disabled tools remain declared until compaction. Endpoints that reject incremental tool declarations fall back to standard declarations for the rest of the session.
