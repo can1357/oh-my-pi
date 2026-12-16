@@ -411,25 +411,25 @@ describe("ModelBrowser provider glyphs", () => {
 		const previous = currentTheme().symbols.preset;
 		try {
 			initTheme({ symbolPreset: "unicode" });
-			expect(rowOf("anthropic/claude-x")).toContain("✻ anthropic/claude-x");
+			expect(rowOf("anthropic/claude-x")).toContain("✻ Anthropic/claude-x");
 			// A Bifrost row takes its upstream's glyph, else Bifrost's own.
-			expect(rowOf("bifrost/openrouter/z-ai/glm")).toContain("⇄ bifrost/openrouter/z-ai/glm");
-			expect(rowOf("bifrost/acme/x")).toContain("⋈ bifrost/acme/x");
+			expect(rowOf("bifrost/openrouter/z-ai/glm")).toContain("⇄ Bifrost/openrouter/z-ai/glm");
+			expect(rowOf("bifrost/acme/x")).toContain("⋈ Bifrost/acme/x");
 			// Unknown providers keep a blank column so names stay aligned.
 			expect(rowOf("mystery/x")).toContain("❯   mystery/x");
 			// Narrow rows give the glyph's cells back to the name.
 			expect(rowOf("anthropic/claude-x", 40)).not.toContain("✻");
 
 			initTheme({ symbolPreset: "nerd" });
-			expect(rowOf("anthropic/claude-x")).toContain("\uec82 anthropic/claude-x");
+			expect(rowOf("anthropic/claude-x")).toContain("\uec82 Anthropic/claude-x");
 			// Brand logos where Nerd Fonts ships one; aliases share their parent's.
-			expect(rowOf("amazon-bedrock/claude-x")).toContain("\u{f0e0f} amazon-bedrock/claude-x");
-			expect(rowOf("gitlab-duo-agent/x")).toContain("\u{f0ba0} gitlab-duo-agent/x");
-			expect(rowOf("bifrost/vercel-ai-gateway/x")).toContain("\ue8d3 bifrost/vercel-ai-gateway/x");
+			expect(rowOf("amazon-bedrock/claude-x")).toContain("\u{f0e0f} Amazon Bedrock/claude-x");
+			expect(rowOf("gitlab-duo-agent/x")).toContain("\u{f0ba0} GitLab Duo Agent/x");
+			expect(rowOf("bifrost/vercel-ai-gateway/x")).toContain("\ue8d3 Bifrost/vercel-ai-gateway/x");
 
 			initTheme({ symbolPreset: "ascii" });
 			const ascii = rowOf("anthropic/claude-x");
-			expect(ascii).toStartWith("> anthropic/claude-x");
+			expect(ascii).toStartWith("> Anthropic/claude-x");
 			expect(ascii).not.toContain("✻");
 			expect(ascii).not.toContain("\uec82");
 		} finally {

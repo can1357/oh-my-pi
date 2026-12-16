@@ -1149,8 +1149,8 @@ describe("ModelHub", () => {
 						.map(line => new RegExp(`^│[ ❯]+(\\S+) ${provider} `).exec(line)?.[1])
 						.find(match => match !== undefined);
 				const symbols = currentTheme().symbols;
-				expect(icon("openai")).toBe(providerGlyph(symbols, "openai"));
-				expect(icon("anthropic")).toBe(symbols.symbol("status.shadowed"));
+				expect(icon("OpenAI")).toBe(providerGlyph(symbols, "openai"));
+				expect(icon("Anthropic")).toBe(symbols.symbol("status.shadowed"));
 			} finally {
 				await setSymbolPreset(previous);
 			}
