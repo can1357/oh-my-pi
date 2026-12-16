@@ -1,3 +1,4 @@
+import { SPEECH_MODULE_VERSION } from "../daemon/modules/speech-frames";
 import { type ModelWorkerMessage, ModelWorkerHost } from "../subprocess/model-worker-host";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import type { SttProgressEvent, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
@@ -10,9 +11,27 @@ type TranscribeRequest = {
 	reject: (error: Error) => void;
 };
 
+/** Background load of a model ahead of its first use; quiet: its failure is not a download error and it never holds the process. */
+type WarmRequest = {
+	kind: "warm";
+	modelKey: SttModelKey;
+	quiet: true;
+	resolve: (loaded: boolean) => void;
+	reject: (error: Error) => void;
+};
+
+/** How long a warm-up may wait for the worker before it is given up on; a worker that predates `warm` never answers. */
+const WARM_TIMEOUT_MS = 120_000;
+
 export interface SttTranscribeOptions {
 	language?: string;
 	signal?: AbortSignal;
+}
+
+export interface SttWarmOptions {
+	signal?: AbortSignal;
+	/** `stt.keepLoaded` of the session asking: makes the worker persistent (or lease-held) with this client's choice. */
+	keepLoaded?: boolean;
 }
 
 export interface SttDownloadOptions {
@@ -71,13 +90,23 @@ export const STT_WORKER_ARG = "__omp_worker_stt";
 
 export class SttClient {
 	#streams = new Map<string, StreamState>();
-	#host: ModelWorkerHost<SttModelKey, SttWorkerInbound, SttWorkerOutbound, TranscribeRequest, SttProgressEvent>;
+	#workerLostListeners = new Set<() => void>();
+	#host: ModelWorkerHost<
+		SttModelKey,
+		SttWorkerInbound,
+		SttWorkerOutbound,
+		TranscribeRequest | WarmRequest,
+		SttProgressEvent
+	>;
 
 	/** `smoke`: a private unit the daemon stops once {@link terminate} releases it. */
 	constructor(options: { smoke?: boolean } = {}) {
 		this.#host = new ModelWorkerHost({
 			name: "stt",
 			smoke: options.smoke,
+			onWorkerLost: () => {
+				for (const listener of this.#workerLostListeners) listener();
+			},
 			workerArg: STT_WORKER_ARG,
 			modelLabel: modelKey => getSttModelSpec(modelKey)?.label ?? modelKey,
 			handleMessage: message => this.#handleMessage(message),
@@ -89,6 +118,16 @@ export class SttClient {
 
 	onProgress(listener: (event: SttProgressEvent) => void): () => void {
 		return this.#host.onProgress(listener);
+	}
+
+	/**
+	 * Observe the daemon connection coming back after a restart, which lost the worker tunnel: the host has dropped
+	 * it, so the next request opens a fresh unit. A kept worker is warmed again by the listening session. Returns
+	 * the unsubscribe.
+	 */
+	onWorkerLost(listener: () => void): () => void {
+		this.#workerLostListeners.add(listener);
+		return () => this.#workerLostListeners.delete(listener);
 	}
 
 	/**
@@ -104,6 +143,32 @@ export class SttClient {
 			(resolve, reject) => ({ kind: "transcribe", modelKey, resolve, reject }),
 			(_resolve, reject) => reject(new DOMException("The operation was aborted.", "AbortError")),
 		);
+	}
+
+	/**
+	 * Load `modelKey` into the shared worker ahead of its first use when all its files are already on disk, and
+	 * resolve whether it is loaded (false: they are not, nothing was fetched, or the daemon speaks an older speech
+	 * protocol). It never downloads, reports no failure as a download error, never keeps the process alive, and
+	 * gives up after {@link WARM_TIMEOUT_MS}.
+	 */
+	async warmModel(modelKey: SttModelKey, options: SttWarmOptions = {}): Promise<boolean> {
+		options.signal?.throwIfAborted();
+		if (options.keepLoaded !== undefined) this.#host.setKeepLoaded(options.keepLoaded);
+		if ((await this.#host.speechModuleVersion()) < SPEECH_MODULE_VERSION) return false;
+		const limit = AbortSignal.timeout(WARM_TIMEOUT_MS);
+		const signal = options.signal;
+		return this.#host.request<boolean>(
+			signal ? AbortSignal.any([signal, limit]) : limit,
+			id => ({ type: "warm", id, modelKey }),
+			(resolve, reject) => ({ kind: "warm", modelKey, quiet: true, resolve, reject }),
+			(_resolve, reject) => reject(new DOMException("The operation was aborted.", "AbortError")),
+		);
+	}
+
+	/** Set the session's `stt.keepLoaded` and apply it to the worker this client has open now. */
+	syncKeepLoaded(keepLoaded: boolean): void {
+		this.#host.setKeepLoaded(keepLoaded);
+		this.#host.syncKeepLoaded();
 	}
 
 	/**
@@ -206,8 +271,12 @@ export class SttClient {
 			if (pending.kind === "transcribe") pending.resolve(message.text);
 			return;
 		}
+		if (message.type === "warmed") {
+			if (pending.kind === "warm") pending.resolve(message.loaded);
+			return;
+		}
 		// message.type === "error"
-		if (pending.kind === "ping") {
+		if (pending.kind === "ping" || pending.kind === "warm") {
 			pending.reject(new Error(message.error));
 			return;
 		}

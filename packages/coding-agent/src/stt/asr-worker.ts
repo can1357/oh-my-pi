@@ -15,12 +15,15 @@ import {
 	sendLog,
 	sendProgress,
 	TRANSFORMERS_VERSION,
+	trimNativeHeap,
+	isTransformersRuntimeInstalled,
 } from "../subprocess/worker-runtime";
 import { resolveTinyModelDevicePreference, type TinyModelDevice, tinyModelDeviceLoadOrder } from "../tiny/device";
 import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "../tiny/dtype";
 import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
+import { sttModelFilesCached } from "./model-cache";
 import {
 	getSttModelSpec,
 	type SherpaSttModelSpec,
@@ -30,6 +33,7 @@ import {
 	type TransformersSttModelSpec,
 } from "./models";
 import {
+	isSherpaRuntimeInstalled,
 	loadSherpaRuntime,
 	SHERPA_PACKAGE,
 	SHERPA_VERSION,
@@ -132,6 +136,108 @@ type LoadedModel =
 	| { engine: "sherpa"; mode: "online"; recognizer: SherpaOnlineRecognizer };
 
 const models = new Map<SttModelKey, Promise<LoadedModel>>();
+
+// ── Model residency ─────────────────────────────────────────────────
+//
+// `models` keeps every model a client asked for. Nothing else frees one, so a worker whose users moved on to another
+// model (a changed `modelRoles.dictation`) would hold both for good, and a kept worker would grow with every model
+// the user ever tried. A model is freed once it has gone unused for UNUSED_MODEL_MS, when another model is asked for:
+// the user's current model stays, a second one in alternating use (two sessions with different dictation models)
+// stays too, so they do not evict each other, and what was abandoned goes.
+
+/**
+ * How long a loaded model may go unused before the worker frees it for another one. The daemon stops an idle speech
+ * worker after the same window, so a model nobody wanted for this long would not have outlived its worker either.
+ */
+const UNUSED_MODEL_MS = 15 * 60_000;
+
+/** When a loaded model last served, and how many live sessions and requests use it right now. */
+interface ModelUse {
+	usedAt: number;
+	holds: number;
+}
+
+const uses = new Map<SttModelKey, ModelUse>();
+
+/** Mark `modelKey` used and keep it loaded until the matching {@link releaseModel}. */
+function holdModel(modelKey: SttModelKey): void {
+	const use = uses.get(modelKey) ?? { usedAt: 0, holds: 0 };
+	use.holds++;
+	use.usedAt = performance.now();
+	uses.set(modelKey, use);
+}
+
+function releaseModel(modelKey: SttModelKey): void {
+	const use = uses.get(modelKey);
+	if (!use) return;
+	use.holds--;
+	use.usedAt = performance.now();
+	// A load that failed left nothing loaded to keep a record for.
+	if (use.holds === 0 && !models.has(modelKey)) uses.delete(modelKey);
+}
+
+/**
+ * Free the models other than `current` that nothing holds and nothing has used for {@link UNUSED_MODEL_MS}. Called
+ * when `current` becomes the model in use, so a worker whose users moved on ends up holding the model they use.
+ */
+function retireUnusedModels(current: SttModelKey, transport: SttTransport): void {
+	const now = performance.now();
+	for (const [modelKey, loaded] of models) {
+		if (modelKey === current) continue;
+		const use = uses.get(modelKey);
+		if (use && (use.holds > 0 || now - use.usedAt < UNUSED_MODEL_MS)) continue;
+		models.delete(modelKey);
+		uses.delete(modelKey);
+		// The release must run after `unloadModel` returned: its frame still references the model.
+		void unloadModel(modelKey, loaded, transport).then(releaseNativeMemory);
+	}
+}
+
+/** Release what a loaded model holds explicitly; a sherpa recognizer has no such call and goes with its last reference. */
+async function unloadModel(
+	modelKey: SttModelKey,
+	loaded: Promise<LoadedModel>,
+	transport: SttTransport,
+): Promise<void> {
+	try {
+		const model = await loaded;
+		if (model.engine === "transformers") await model.pipeline.dispose();
+		sendLog(transport, "debug", "stt: unused model unloaded", { modelKey });
+	} catch (error) {
+		sendLog(transport, "warn", "stt: unloading an unused model failed", { modelKey, error: errorMessage(error) });
+	}
+}
+
+/**
+ * Make the native memory of a model nothing references any more leave the process: collect the JS objects that own
+ * it, whose finalizers free it, then hand the freed pages back to the OS.
+ */
+async function releaseNativeMemory(): Promise<void> {
+	// A turn first: a reference the finishing request still has on its stack would keep the model through this collection.
+	await Bun.sleep(0);
+	Bun.gc(true);
+	// The native finalizers run on the event loop once the collection returned.
+	await Bun.sleep(0);
+	trimNativeHeap();
+}
+
+/** Load `modelKey` for `use`, keeping it loaded meanwhile; a model that became the one in use retires the unused others. */
+async function withModel<T>(
+	modelKey: SttModelKey,
+	transport: SttTransport,
+	requestId: string,
+	use: (model: LoadedModel) => Promise<T>,
+): Promise<T> {
+	holdModel(modelKey);
+	try {
+		const model = await loadModel(modelKey, transport, requestId);
+		retireUnusedModels(modelKey, transport);
+		return await use(model);
+	} finally {
+		releaseModel(modelKey);
+	}
+}
+
 // Serialize all model inference on a single chain: the recognizers are not
 // guaranteed reentrant and there is one CPU-bound model per tier. Batch
 // transcribes and live-stream segment/partial decodes share this lock.
@@ -349,6 +455,24 @@ async function ensureHubFile(
 	return dest;
 }
 
+/**
+ * Whether loading `spec` would fetch or install nothing: its engine runtime is installed, all its model files are
+ * on disk, and a model that needs one has the Silero VAD that is otherwise fetched with it.
+ */
+async function modelFilesPresent(spec: SttModel): Promise<boolean> {
+	const runtimeInstalled =
+		spec.engine === "sherpa"
+			? await isSherpaRuntimeInstalled()
+			: await isTransformersRuntimeInstalled(getSttRuntimeDir());
+	if (!runtimeInstalled) return false;
+	if (!(await sttModelFilesCached(spec))) return false;
+	if (!needsEndpointer(spec)) return true;
+	const vad = await fs
+		.stat(path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO, SILERO_VAD_FILE))
+		.catch(() => undefined);
+	return vad !== undefined && vad.size > 0;
+}
+
 // One VAD fetch per process: the model prefetch and a session start may both ask
 // for it, and two concurrent downloads would share one `.part` file.
 let vadModel: Promise<string> | undefined;
@@ -552,19 +676,37 @@ async function transcribeAudio(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	const model = await loadModel(modelKey, transport, requestId);
-	const { text } = await runOnModel(() => decodeSegment(model, audio, language));
-	return text;
+	return withModel(modelKey, transport, requestId, async model => {
+		const { text } = await runOnModel(() => decodeSegment(model, audio, language));
+		return text;
+	});
+}
+
+/** Load `modelKey` when all its files are already on disk, and report whether it is loaded; never fetches anything. */
+async function warmModel(
+	transport: SttTransport,
+	request: Extract<SttWorkerInbound, { type: "warm" }>,
+): Promise<boolean> {
+	const { modelKey } = request;
+	const spec = getSttModelSpec(modelKey);
+	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
+	if (!models.has(modelKey) && !(await modelFilesPresent(spec))) return false;
+	await withModel(modelKey, transport, request.id, async () => {});
+	return true;
 }
 
 async function handleBatchRequest(
 	transport: SttTransport,
-	request: Extract<SttWorkerInbound, { type: "transcribe" | "download" }>,
+	request: Extract<SttWorkerInbound, { type: "transcribe" | "download" | "warm" }>,
 ): Promise<void> {
 	try {
 		if (request.type === "download") {
-			await loadModel(request.modelKey, transport, request.id);
+			await withModel(request.modelKey, transport, request.id, async () => {});
 			transport.send({ type: "downloaded", id: request.id });
+			return;
+		}
+		if (request.type === "warm") {
+			transport.send({ type: "warmed", id: request.id, loaded: await warmModel(transport, request) });
 			return;
 		}
 		const text = await transcribeAudio(transport, request.id, request.modelKey, request.audio, request.language);
@@ -580,6 +722,9 @@ async function handleBatchRequest(
 interface StreamingSession {
 	id: string;
 	spec: SttModel;
+	/** The model's key as the client named it; the session holds the model loaded until it ends. */
+	modelKey: SttModelKey;
+	held: boolean;
 	/** Configured language, or the one detected from the session's first non-empty segment. */
 	language: string | undefined;
 	model: Promise<LoadedModel>;
@@ -605,6 +750,14 @@ interface StreamingSession {
 
 const sessions = new Map<string, StreamingSession>();
 
+/** Forget a finished or cancelled session and let go of its model. */
+function endSession(session: StreamingSession): void {
+	if (sessions.get(session.id) === session) sessions.delete(session.id);
+	if (!session.held) return;
+	session.held = false;
+	releaseModel(session.modelKey);
+}
+
 function startStreamingSession(
 	transport: SttTransport,
 	request: Extract<SttWorkerInbound, { type: "stream_start" }>,
@@ -621,7 +774,12 @@ function startStreamingSession(
 			if (!session.cancelled) transport.send(message);
 		},
 	};
-	const model = Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id));
+	holdModel(request.modelKey);
+	const model = Promise.resolve().then(async () => {
+		const loaded = await loadModel(request.modelKey, sessionTransport, request.id);
+		retireUnusedModels(request.modelKey, transport);
+		return loaded;
+	});
 	// Windows binds every later `onnxruntime.dll` import to the first one loaded. Whisper's
 	// onnxruntime-node binding fails on Sherpa's older copy, while Sherpa runs on Whisper's,
 	// so a Whisper session loads its model before the Sherpa VAD.
@@ -629,6 +787,8 @@ function startStreamingSession(
 	const session: StreamingSession = {
 		id: request.id,
 		spec,
+		modelKey: request.modelKey,
+		held: true,
 		language: request.language,
 		model,
 		endpointer: needsEndpointer(spec)
@@ -705,7 +865,7 @@ async function pumpOnlineSession(
 		decodeOnlineStream(session, transport, recognizer, stream, true);
 		commitOnlineSegment(session, transport, recognizer.getResult(stream).text.trim());
 		transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
-		sessions.delete(session.id);
+		endSession(session);
 	});
 }
 
@@ -777,11 +937,11 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 		}
 		if (session.flushed && !session.cancelled && session.segmentQueue.length === 0 && !session.pendingPartial) {
 			transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
-			sessions.delete(session.id);
+			endSession(session);
 		}
 	} catch (error) {
 		if (!session.cancelled) transport.send({ type: "error", id: session.id, error: errorText(error) });
-		sessions.delete(session.id);
+		endSession(session);
 	} finally {
 		session.pumping = false;
 	}
@@ -814,7 +974,7 @@ function handleStreamMessage(
 			session.audioQueue.length = 0;
 			session.segmentQueue.length = 0;
 			session.pendingPartial = null;
-			sessions.delete(message.id);
+			endSession(session);
 			return;
 	}
 }
@@ -827,6 +987,7 @@ export function startSttWorker(transport: SttTransport): void {
 				return;
 			case "transcribe":
 			case "download":
+			case "warm":
 				void handleBatchRequest(transport, message);
 				return;
 			default:
