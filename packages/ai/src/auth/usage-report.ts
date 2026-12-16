@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction, retainSampleTime } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -134,10 +134,7 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 	});
 	const base = sorted[0];
 	const fetchedAt = Math.max(...reports.map(report => report.fetchedAt));
-	// Each row keeps the time its own report measured it, not the newest report's.
-	const sampled = (limit: UsageLimit, from: UsageReport): UsageLimit =>
-		from.fetchedAt < fetchedAt ? { ...limit, sampledAt: limit.sampledAt ?? from.fetchedAt } : limit;
-	const mergedLimits = base.limits.map(limit => sampled(limit, base));
+	const mergedLimits = base.limits.map(limit => retainSampleTime(limit, base.fetchedAt, fetchedAt));
 	const limitIds = new Set(mergedLimits.map(limit => limit.id));
 	const mergedMetadata: Record<string, unknown> = { ...base.metadata };
 
@@ -145,7 +142,7 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 		for (const limit of report.limits) {
 			if (!limitIds.has(limit.id)) {
 				limitIds.add(limit.id);
-				mergedLimits.push(sampled(limit, report));
+				mergedLimits.push(retainSampleTime(limit, report.fetchedAt, fetchedAt));
 			}
 		}
 		if (report.metadata) {

@@ -5,6 +5,7 @@
  * half the allowance is the "expected" spend. The current burn rate projects
  * when the allowance runs out.
  */
+import { isUsageLimitExhausted } from "../auth/usage-report";
 import type { UsageLimit } from "../usage";
 import { resolveUsedFraction } from "../usage";
 
@@ -49,13 +50,16 @@ export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | u
 	const actual = Math.min(Math.max(fraction * 100, 0), 100);
 	// Spend at the very start of a window has no measurable rate.
 	if (elapsedMs === 0 && actual > 0) return undefined;
+	const exhausted = isUsageLimitExhausted(limit);
+	// A full counter the provider still accepts requests on (a rounded 100%) supports no ETA.
+	if (actual >= 100 && !exhausted) return undefined;
 	const expected = (elapsedMs / durationMs) * 100;
 	const delta = actual - expected;
 	const stage =
 		Math.abs(delta) <= ON_TRACK_TOLERANCE + TOLERANCE_EPSILON ? "on_track" : delta > 0 ? "ahead" : "behind";
 
 	let etaMs: number | undefined;
-	if (actual >= 100 || limit.status === "exhausted") {
+	if (exhausted) {
 		etaMs = 0;
 	} else if (actual > 0) {
 		const projectedMs = ((100 - actual) * elapsedMs) / actual;

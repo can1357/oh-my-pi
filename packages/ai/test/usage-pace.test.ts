@@ -75,6 +75,10 @@ describe("computeUsagePace", () => {
 		expect(pace?.willLastToReset).toBe(false);
 	});
 
+	it("gives no projection for a full counter the provider still reports usable", () => {
+		expect(computeUsagePace({ ...limit(1, 4 * HOUR), status: "warning" }, NOW)).toBeUndefined();
+	});
+
 	it.each([
 		["no window", { ...limit(0.5, HOUR), window: undefined }],
 		["no resetsAt", limit(0.5, HOUR, { resetsAt: undefined })],

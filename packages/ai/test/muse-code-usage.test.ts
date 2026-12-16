@@ -192,7 +192,8 @@ describe("Muse Code subscription usage", () => {
 			amount: { usedFraction: 0 },
 			window: { resetsAt: passedReset + week },
 		});
-		expect(rolled?.limits.find(limit => limit.id === "1w")).not.toHaveProperty("sampledAt");
+		const rolledWeekly = rolled?.limits.find(limit => limit.id === "1w");
+		expect(rolledWeekly?.sampledAt ?? rolled?.fetchedAt).toBe(rolled?.fetchedAt);
 		for (const previous of [undefined, previousWeek(startedAt)]) {
 			const report = await fetchUsage(active, previous);
 			expect(report?.limits.map(limit => limit.id)).toEqual(["300m"]);

@@ -2,6 +2,7 @@ import * as AIError from "../error";
 import { parseMuseCodeCredential, requestMuseCodeKey, type MuseCodeKeyResponse } from "../registry/oauth/muse-code";
 import {
 	resolveUsedFraction,
+	retainSampleTime,
 	type UsageAmount,
 	type UsageFetchParams,
 	type UsageLimit,
@@ -164,8 +165,9 @@ function buildIdleLimits(
 		accountId,
 		[reset ? "Reset since the last reported usage" : "Carried from the last reported usage; later usage not visible"],
 	);
-	// A carried counter was measured with the previous report, not now.
-	limits.push(reset ? weekly : { ...weekly, sampledAt: previousWeekly?.sampledAt ?? previous?.fetchedAt });
+	// A carried counter keeps the time the previous report measured it; a reset one is known now.
+	const sampledAt = reset || !previous ? now : (previousWeekly?.sampledAt ?? previous.fetchedAt);
+	limits.push(retainSampleTime(weekly, sampledAt, now));
 	return limits;
 }
 

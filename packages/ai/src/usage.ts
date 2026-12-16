@@ -199,6 +199,14 @@ export function resolveUsedFraction(limit: UsageLimit): number | undefined {
 	return undefined;
 }
 
+/**
+ * `limit` as measured at `sampledAt`, for merging into a report fetched at `mergedAt`:
+ * a row older than that report keeps its own measurement time in `sampledAt`.
+ */
+export function retainSampleTime(limit: UsageLimit, sampledAt: number, mergedAt: number): UsageLimit {
+	return sampledAt < mergedAt ? { ...limit, sampledAt: limit.sampledAt ?? sampledAt } : limit;
+}
+
 /** Float slack so a remaining fraction derived as `1 - used` still matches a reserve it sits exactly on. */
 const RESERVE_BOUNDARY_EPSILON = 1e-9;
 

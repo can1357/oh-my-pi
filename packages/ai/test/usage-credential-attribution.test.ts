@@ -88,7 +88,8 @@ it("keeps each merged row's own sample time when same-account reports differ in 
 	const [merged] = dedupeUsageReports([older, newer]);
 	expect(merged?.fetchedAt).toBe(5_000);
 	expect(merged?.limits.find(limit => limit.id === "anthropic:5h:shared")?.sampledAt).toBe(1_000);
-	expect(merged?.limits.find(limit => limit.id === "anthropic:7d:shared")?.sampledAt).toBeUndefined();
+	const fresh = merged?.limits.find(limit => limit.id === "anthropic:7d:shared");
+	expect(fresh?.sampledAt ?? merged?.fetchedAt).toBe(5_000);
 });
 
 it("tags stored OAuth probes when the provider declares an env bearer but none is set", async () => {

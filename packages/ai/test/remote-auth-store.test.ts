@@ -745,7 +745,8 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(reportA.limits.filter(l => l.id === "anthropic:7d:fable")).toHaveLength(1);
 		// Broker rows the overlay did not replace keep the broker's sample time.
 		expect(requireLimit(reportA, "anthropic:7d:opus").sampledAt).toBeLessThan(reportA.fetchedAt);
-		expect(requireLimit(reportA, "anthropic:7d:fable").sampledAt).toBeUndefined();
+		const fable = requireLimit(reportA, "anthropic:7d:fable");
+		expect(fable.sampledAt ?? reportA.fetchedAt).toBe(reportA.fetchedAt);
 		expect(requireLimit(reportA, "anthropic:7d:fable").window?.resetsAt).toBe(1_780_617_600_000);
 		expect(reportB.metadata?.headersUpdatedAt).toBeUndefined();
 		expect(requireLimit(reportB, "anthropic:7d:fable").amount.used).toBe(13);

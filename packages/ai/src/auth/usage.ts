@@ -11,7 +11,7 @@ import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
-import { resolveUsedFraction } from "../usage";
+import { resolveUsedFraction, retainSampleTime } from "../usage";
 import type {
 	ClientUsageReport,
 	ClientUsageSummary,
@@ -782,7 +782,7 @@ export class UsageService implements UsageApi {
 					headerLimitsById.delete(limit.id);
 				} else {
 					// Retained rows were not re-sampled by these headers; keep their own sample time.
-					limits.push({ ...limit, sampledAt: limit.sampledAt ?? prior.fetchedAt });
+					limits.push(retainSampleTime(limit, prior.fetchedAt, now));
 				}
 			}
 			for (const limit of headerLimitsById.values()) {
