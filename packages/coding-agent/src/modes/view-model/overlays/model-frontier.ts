@@ -12,7 +12,7 @@ import {
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
 import type { TspChartPoint } from "@oh-my-pi/pi-wire";
-import { connectedProviderName } from "../chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	formatCostLeg,
 	heldRolesByModel,
@@ -166,7 +166,7 @@ function blendedPrice(item: ModelBrowserItem): number | undefined {
  * `(Thinking)`, `(xhigh)`); `(Fast)` or `(Preview)` stay, as their rows are models of their own.
  */
 const ROUTE_NOTE =
-	/\s*\((?:thinking|reasoning|non-reasoning|batch|free|exacto|nitro|beta|no zdr|global|us|eu|apac|au|jp|india|canada|govcloud|minimal|low|medium|high|xhigh|max)\)\s*$/i;
+	/\s*\((?:thinking|reasoning|non-reasoning|batch|free|exacto|nitro|beta|no zdr|global|us|eu|apac|au|jp|india|canada|govcloud|minimal|low|medium|high|xhigh|max|persistent)\)\s*$/i;
 
 /** A catalog name without a `Vendor: ` lead, wrapper tags or a trailing route note; undefined when only the id is left. */
 function cleanName(item: ModelBrowserItem): string | undefined {
@@ -311,7 +311,7 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 			price,
 			int,
 			...(tps !== undefined ? { tps } : {}),
-			providers: [...new Set(routes.map(({ item }) => connectedProviderName(item.provider)))],
+			providers: [...new Set(routes.map(({ item }) => providerDisplayName(item.provider)))],
 			routes: routes.map(({ item }) => item.selector),
 		});
 	}

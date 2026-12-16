@@ -608,10 +608,12 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 // environment, GitHub Actions injects `GITHUB_TOKEN`,
 // and a host may carry provider API keys. Any of these make env-sensitive code
 // non-deterministic in tests — e.g. leaked AWS creds make `amazon-bedrock` look
-// authenticated and win the provider startup fallback over `anthropic`. Run the
-// suites in a hermetic environment with all credential / cloud-config variables
-// stripped so resolution depends only on the test's own fixtures.
-const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_"];
+// authenticated and win the provider startup fallback over `anthropic`. A run
+// from a Tern pane inherits `TERN_*`, so code under test would talk to the live
+// Tern daemon (e.g. ask it for a Stencil token mid-test). Run the suites in a
+// hermetic environment with all credential / cloud-config / host-terminal
+// variables stripped so resolution depends only on the test's own fixtures.
+const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_", "TERN_"];
 const SCRUBBED_ENV_NAMES = new Set([
 	"GITHUB_TOKEN",
 	"GH_TOKEN",

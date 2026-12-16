@@ -57,7 +57,9 @@ For reasoning-capable models, set how much thinking budget omp requests with `/e
 /effort
 ```
 
-Running `/effort` with no argument opens the thinking selector in the TUI (or prints the active level and available options). Supported levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `auto`. If you pick a level a model does not support, omp snaps it to the nearest level that model accepts.
+Running `/effort` with no argument opens the thinking selector in the TUI (or prints the active level and available options). Ordinary levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `auto`. If you pick a depth a model does not support, omp snaps it to the nearest level that model accepts.
+
+On supported Codex models, use `/effort persistent` or `omp --model openai-codex/gpt-6.3-astra:persistent` for long-running tasks. Persistent asks the agent to follow work through to a verified result. The main agent gets time reminders and a task deadline (by default 24 hours, renewed after 12 hours of work). This does not extend a hard timeout or override a stop request. Neither `max` nor `auto` selects Persistent.
 
 You can also set effort per launch or pin it to a role:
 
@@ -201,7 +203,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 |---|---|---|
 | `modelRoles` | `{}` | Map of role names to model selectors, comma lists, or `@role` aliases. |
 | `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`. |
-| `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`). |
+| `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`). |
 | `cycleOrder` | `[smol, default, slow]` | Role order for `Ctrl+P` / `Shift+Ctrl+P`. |
 | `modelPresets` | `{}` | Named snapshots of `modelRoles` and `defaultThinkingLevel`, managed by `/modelpreset`. |
 | `modelTags` | `{}` | Display metadata (`name`, `color`, `hidden`) for built-in or custom roles. |
