@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
+import { sleepLong, untilAborted } from "@oh-my-pi/pi-utils";
 import { boundedCleanup } from "../utils/bounded-cleanup";
 
 const GEMINI_FILES_ORIGIN = "https://generativelanguage.googleapis.com";
@@ -119,30 +120,36 @@ export function createGeminiProviderFileClient(
 
 	const awaitActive = async (initial: GeminiFileResource, signal: AbortSignal | undefined) => {
 		const pollIntervalMs = processing.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-		const deadline = Date.now() + (processing.maxWaitMs ?? DEFAULT_MAX_PROCESSING_WAIT_MS);
+		// One deadline for the whole processing phase: the waits, the state requests and their bodies all observe it.
+		const deadline = AbortSignal.timeout(processing.maxWaitMs ?? DEFAULT_MAX_PROCESSING_WAIT_MS);
+		const phaseSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let file = initial;
 		try {
-			while (file.state === "PROCESSING" || file.state === "STATE_UNSPECIFIED") {
-				if (Date.now() >= deadline) {
+			try {
+				while (file.state === "PROCESSING" || file.state === "STATE_UNSPECIFIED") {
+					await sleepLong(pollIntervalMs, phaseSignal);
+					let response: Response;
+					try {
+						response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${file.name}`, {
+							method: "GET",
+							headers: { "x-goog-api-key": credential },
+							signal: phaseSignal,
+						});
+					} catch (error) {
+						if (phaseSignal.aborted) throw error;
+						throw new Error("Gemini Files API file state request failed");
+					}
+					if (!response.ok) {
+						throw new Error(`Gemini Files API file state request failed with HTTP ${response.status}`);
+					}
+					const body = await untilAborted(phaseSignal, responseJson(response, "file state"));
+					file = parseFileResource(body, "file state");
+				}
+			} catch (error) {
+				if (deadline.aborted && !signal?.aborted) {
 					throw new Error(`Gemini Files API did not finish processing ${file.name} in time`);
 				}
-				await Bun.sleep(pollIntervalMs);
-				signal?.throwIfAborted();
-				let response: Response;
-				try {
-					response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${file.name}`, {
-						method: "GET",
-						headers: { "x-goog-api-key": credential },
-						signal,
-					});
-				} catch (error) {
-					if (signal?.aborted) throw error;
-					throw new Error("Gemini Files API file state request failed");
-				}
-				if (!response.ok) {
-					throw new Error(`Gemini Files API file state request failed with HTTP ${response.status}`);
-				}
-				file = parseFileResource(await responseJson(response, "file state"), "file state");
+				throw error;
 			}
 			if (file.state !== "ACTIVE") {
 				throw new Error(`Gemini Files API could not process ${file.name} (state ${file.state})`);

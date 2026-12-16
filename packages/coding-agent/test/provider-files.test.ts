@@ -369,6 +369,50 @@ describe("provider-native file clients", () => {
 		expect(methods.at(-1)).toBe("DELETE https://generativelanguage.googleapis.com/v1beta/files/slow-1");
 	});
 
+	test("Gemini abandons a processing upload at maxWaitMs even when a state request stalls", async () => {
+		const methods: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			methods.push(`${init.method} ${String(input)}`);
+			if (String(input).endsWith("/upload/v1beta/files")) {
+				return new Response(null, {
+					status: 200,
+					headers: { "X-Goog-Upload-URL": "https://upload.example.test/s" },
+				});
+			}
+			if (init.method === "POST") {
+				return Response.json({
+					file: {
+						name: "files/stuck-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/stuck-1",
+						mimeType: "video/mp4",
+						expirationTime: "2026-08-23T00:00:00.000Z",
+						state: "PROCESSING",
+					},
+				});
+			}
+			if (init.method === "DELETE") return new Response(null, { status: 200 });
+			// The state request does not answer on its own. The 2 s backstop only lets a client that ignores its
+			// deadline fail this test with a wrong error instead of hanging the runner.
+			const { promise, reject } = Promise.withResolvers<Response>();
+			const stop = init.signal
+				? AbortSignal.any([init.signal, AbortSignal.timeout(2_000)])
+				: AbortSignal.timeout(2_000);
+			stop.addEventListener("abort", () => reject(stop.reason));
+			return promise;
+		};
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", fetchImpl, {
+			pollIntervalMs: 1,
+			maxWaitMs: 20,
+		});
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		// Only a deadline on the request itself ends the stalled state check at maxWaitMs.
+		await expect(client.upload({ bytes: new Uint8Array([1]), mimeType: "video/mp4" })).rejects.toThrow(
+			"Gemini Files API did not finish processing files/stuck-1 in time",
+		);
+		expect(methods.at(-1)).toBe("DELETE https://generativelanguage.googleapis.com/v1beta/files/stuck-1");
+	});
+
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {
 		let requestCount = 0;
 		const forbiddenFetch: FetchImpl = async () => {
