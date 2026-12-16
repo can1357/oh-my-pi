@@ -442,6 +442,19 @@ export function resolvePluginExtensionPaths(plugin: InstalledPlugin): string[] {
 	return resolvePluginPaths(plugin, "extensions");
 }
 
+/**
+ * Extension entries the manifest declares in its base list and every feature,
+ * enabled or not. Independent of the feature selection, so module names derived
+ * from it stay stable when features toggle.
+ */
+export function countDeclaredPluginExtensions(manifest: PluginManifest): number {
+	const count = (entries: unknown): number => (Array.isArray(entries) ? entries.length : entries ? 1 : 0);
+	let declared = count(manifest.extensions);
+	const features = manifest.features ?? {};
+	for (const name in features) declared += count(features[name]?.extensions);
+	return declared;
+}
+
 // =============================================================================
 // Aggregated Discovery
 // =============================================================================

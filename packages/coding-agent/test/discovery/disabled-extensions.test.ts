@@ -13,7 +13,7 @@ import {
 import { discoverExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { type ExtensionState, isShadowedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
-import { useTempHome, writeFiles } from "../helpers/tcodingagen30-discovery-plugins";
+import { clearDiscoveryCaches, useTempHome, writeFiles } from "../helpers/tcodingagen30-discovery-plugins";
 
 describe("disabledExtensions runtime filtering", () => {
 	const ctx = useTempHome("omp-disabled-ext-home-");
@@ -189,5 +189,44 @@ describe("disabledExtensions runtime filtering", () => {
 		const loaded = await discoverExtensionPaths([], project, disabledIds);
 		expect(loaded).not.toContain(caveman);
 		expect(loaded).toEqual(expect.arrayContaining([tips, ...multi]));
+	});
+
+	test("keeps a plugin module's id when an optional feature adds a sibling entry", async () => {
+		const pluginRoot = path.join(project, ".omp", "plugins");
+		const extra = path.join(pluginRoot, "node_modules", "feat", "extra.ts");
+		const omp = { extensions: ["./base.ts"], features: { extra: { extensions: ["./extra.ts"] } } };
+		await writeFiles(pluginRoot, {
+			"package.json": JSON.stringify({ dependencies: { feat: "1.0.0" } }),
+			"node_modules/feat/package.json": JSON.stringify({ name: "feat", version: "1.0.0", omp }),
+			"node_modules/feat/base.ts": "export default () => {};\n",
+			"node_modules/feat/extra.ts": "export default () => {};\n",
+		});
+		const roots: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
+		const disabledIds = ["extension-module:feat/base"];
+		const state = async () => ({
+			rows: (await loadAllExtensions(project, disabledIds, roots))
+				.filter(row => row.kind === "extension-module")
+				.map(row => [row.id, row.state]),
+			loaded: (await discoverExtensionPaths([], project, disabledIds)).filter(file => file.includes("feat")),
+		});
+
+		// Feature off: the base entry alone still carries the stem, so the id survives enabling it.
+		expect(await state()).toEqual({ rows: [["extension-module:feat/base", "disabled"]], loaded: [] });
+
+		await Bun.write(
+			path.join(pluginRoot, "omp-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { feat: { version: "1.0.0", enabled: true, enabledFeatures: ["extra"] } },
+				settings: {},
+			}),
+		);
+		clearDiscoveryCaches();
+		expect(await state()).toEqual({
+			rows: [
+				["extension-module:feat/base", "disabled"],
+				["extension-module:feat/extra", "active"],
+			],
+			loaded: [extra],
+		});
 	});
 });

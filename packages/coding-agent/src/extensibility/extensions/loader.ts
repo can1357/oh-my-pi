@@ -36,7 +36,7 @@ import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
-import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
+import { countDeclaredPluginExtensions, getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
@@ -706,9 +706,14 @@ export interface PackageExtensionModule {
 	toggleable: boolean;
 }
 
-/** Toggle name of `entry` among the extension `entries` one package declares. */
-function packageModuleName(packageName: string, entries: readonly string[], entry: string): string {
-	return entries.length > 1 ? `${packageName}/${getExtensionNameFromPath(entry)}` : packageName;
+/**
+ * Toggle name of `entry` from a package declaring `declared` extension entries
+ * that resolve to `files` files. Appends the entry's stem whenever the package
+ * may contribute several modules, judged by its whole declaration (every
+ * feature, enabled or not) so toggling a feature never renames another entry.
+ */
+function packageModuleName(packageName: string, entry: string, counts: { declared: number; files: number }): string {
+	return counts.declared > 1 || counts.files > 1 ? `${packageName}/${getExtensionNameFromPath(entry)}` : packageName;
 }
 
 /**
@@ -728,10 +733,11 @@ export async function listPackageExtensionModules(
 		for (const plugin of await getEnabledPlugins(cwd)) {
 			const entries = resolvePluginExtensionPaths(plugin);
 			const packageName = plugin.manifest.name || plugin.name;
+			const counts = { declared: countDeclaredPluginExtensions(plugin.manifest), files: entries.length };
 			for (const entry of entries) {
 				modules.push({
 					path: entry,
-					name: packageModuleName(packageName, entries, entry),
+					name: packageModuleName(packageName, entry, counts),
 					description: plugin.manifest.description,
 					level: plugin.scope,
 					toggleable: true,
@@ -757,7 +763,9 @@ export async function listPackageExtensionModules(
 				const pkg = packages.find(candidate => candidate.files.includes(entry));
 				modules.push({
 					path: entry,
-					name: pkg ? packageModuleName(pkg.name, pkg.files, entry) : getExtensionNameFromPath(entry),
+					name: pkg
+						? packageModuleName(pkg.name, entry, { declared: pkg.declared, files: pkg.files.length })
+						: getExtensionNameFromPath(entry),
 					description: pkg?.description,
 					level,
 					toggleable: true,

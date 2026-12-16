@@ -18,6 +18,8 @@ export interface ExtensionPackage {
 	name: string;
 	/** Manifest `description`. */
 	description?: string;
+	/** Extension entries the manifest declares, whether or not they resolve. */
+	declared: number;
 	/** Declared entries that exist. */
 	files: string[];
 }
@@ -110,7 +112,11 @@ function readDeclaredManifestEntries(
 		(value): value is string => typeof value === "string" && value.length > 0,
 	);
 	const description = typeof manifest.description === "string" ? manifest.description : undefined;
-	return { declared: true, files, packages: [{ name: name ?? path.basename(dir), description, files }] };
+	return {
+		declared: true,
+		files,
+		packages: [{ name: name ?? path.basename(dir), description, declared: entries.length, files }],
+	};
 }
 
 /**
