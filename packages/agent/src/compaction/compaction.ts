@@ -7,6 +7,7 @@
 
 import {
 	type AnthropicCompactionFiles,
+	type AudioContent,
 	type Api,
 	type ApiKey,
 	type AssistantMessage,
@@ -22,6 +23,7 @@ import {
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 	standardEffort,
+	type TextContent,
 	type Tool,
 	type Usage,
 	withAuth,
@@ -714,22 +716,33 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
  * summary covers what the recordings held, and the note lets the model read them again.
  */
 function withoutRetainedAudio(message: Message): Message {
-	if (message.role === "assistant" || !Array.isArray(message.content)) return message;
-	if (!message.content.some(block => block.type === "audio")) return message;
-	const content = message.content.map(block =>
-		block.type === "audio"
-			? {
-					type: "text" as const,
-					text: formatAudioOmission("compacted", {
-						durationSeconds: block.durationSeconds,
-						sourcePath: block.sourcePath,
-					}),
-				}
-			: block,
-	);
-	return message.role === "toolResult"
-		? { ...message, content: content as typeof message.content }
-		: ({ ...message, content, providerPayload: undefined } as Message);
+	const note = (audio: AudioContent): TextContent => ({
+		type: "text",
+		text: formatAudioOmission("compacted", { durationSeconds: audio.durationSeconds, sourcePath: audio.sourcePath }),
+	});
+	switch (message.role) {
+		case "toolResult":
+			if (!message.content.some(block => block.type === "audio")) return message;
+			return { ...message, content: message.content.map(block => (block.type === "audio" ? note(block) : block)) };
+		case "user":
+			if (typeof message.content === "string" || !message.content.some(block => block.type === "audio"))
+				return message;
+			return {
+				...message,
+				content: message.content.map(block => (block.type === "audio" ? note(block) : block)),
+				providerPayload: undefined,
+			};
+		case "developer":
+			if (typeof message.content === "string" || !message.content.some(block => block.type === "audio"))
+				return message;
+			return {
+				...message,
+				content: message.content.map(block => (block.type === "audio" ? note(block) : block)),
+				providerPayload: undefined,
+			};
+		default:
+			return message;
+	}
 }
 
 /**

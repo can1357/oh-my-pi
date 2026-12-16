@@ -1,12 +1,4 @@
-import type {
-	Context,
-	Message,
-	Model,
-	TextContent,
-	ToolResultMessage,
-	UserContentBlock,
-	VideoReadMediaWireOutput,
-} from "@oh-my-pi/pi-ai";
+import type { Context, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
 import { type AudioOmissionReason, formatAudioOmission } from "@oh-my-pi/pi-ai/utils/audio-omission";
@@ -15,13 +7,6 @@ import { resolveDecodedAudioBudget } from "@oh-my-pi/pi-catalog/compat/request-s
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MAX_AUDIO_DURATION_SEC, readWavLayout } from "../utils/audio";
 import { DEFAULT_EVICTION_STEP_PERCENT, steppedExcess } from "./provider-image-budget";
-
-/**
- * Lowest bitrate assumed for a compressed recording without a probed duration (no ffprobe), so it is charged at least
- * what it decodes to at any encoding of 32 kbps or more; never above {@link MAX_AUDIO_DURATION_SEC}, the longest
- * recording `read` attaches.
- */
-const MIN_COMPRESSED_BITS_PER_SECOND = 32_000;
 
 /** Sample rate the Responses wire assumes for headerless `audio/pcm` without one (`convertResponsesInputAudio`). */
 const DEFAULT_PCM_SAMPLE_RATE = 16_000;
@@ -52,7 +37,9 @@ interface Recording {
 
 /**
  * Seconds of audio in a payload without a probed duration. Headerless PCM gives it by its sample rate and a WAV by its
- * `fmt ` byte rate, whatever its MIME label; anything else is bounded at {@link MIN_COMPRESSED_BITS_PER_SECOND}.
+ * `fmt ` byte rate, whatever its MIME label. Any other encoding (no ffprobe) is charged {@link MAX_AUDIO_DURATION_SEC},
+ * the longest recording `read` attaches and OpenAI accepts: its size bounds nothing, since a low bitrate decodes to far
+ * more than any fixed ratio assumes.
  */
 function payloadSeconds(
 	base64: string,
@@ -70,10 +57,7 @@ function payloadSeconds(
 		const dataBytes = wav.dataSize > 0 ? Math.min(wav.dataSize, available) : available;
 		return { seconds: Math.max(0, dataBytes) / wav.byteRate, estimated: false };
 	}
-	return {
-		seconds: Math.min((bytes * 8) / MIN_COMPRESSED_BITS_PER_SECOND, MAX_AUDIO_DURATION_SEC),
-		estimated: true,
-	};
+	return { seconds: MAX_AUDIO_DURATION_SEC, estimated: true };
 }
 
 /** `[mimeType, base64]` of an inline `data:` URL, or `undefined` for a reference the provider resolves. */
@@ -220,13 +204,6 @@ function chooseEvictions(
 	return evicted;
 }
 
-/** `output` without its soundtrack: its frames, or `note` for a read that returned only audio. */
-function withoutSoundtrack(output: unknown, note: string): unknown {
-	return isRecord(output) && Array.isArray(output.frames) && output.frames.length > 0
-		? { frames: output.frames }
-		: note;
-}
-
 /** `message` with each evicted recording replaced by its note. */
 function rewriteMessage(message: Message, notes: ReadonlyArray<[RecordingSite, string]>): Message {
 	if (message.role === "assistant") return message;
@@ -238,7 +215,13 @@ function rewriteMessage(message: Message, notes: ReadonlyArray<[RecordingSite, s
 			if (!item) continue;
 			replayed = true;
 			if (site.kind === "replaySoundtrack") {
-				items[site.itemIndex] = { ...item, output: withoutSoundtrack(item.output, text) };
+				const output = item.output;
+				// A read may return frames alone; one that returned only audio says why it has none.
+				const kept =
+					isRecord(output) && Array.isArray(output.frames) && output.frames.length > 0
+						? { frames: output.frames }
+						: text;
+				items[site.itemIndex] = { ...item, output: kept };
 			} else if (site.kind === "replay" && Array.isArray(item.content)) {
 				const content = [...item.content];
 				content[site.partIndex] = { type: "input_text", text };
@@ -253,23 +236,39 @@ function rewriteMessage(message: Message, notes: ReadonlyArray<[RecordingSite, s
 		if (site.kind === "block") blockNotes.set(site.blockIndex, text);
 		else if (site.kind === "soundtrack") soundtrackNote = text;
 	}
-	const replace = <T>(block: T, index: number): T | TextContent => {
+	const noted = (index: number): TextContent | undefined => {
 		const text = blockNotes.get(index);
-		return text === undefined ? block : { type: "text", text };
+		return text === undefined ? undefined : { type: "text", text };
 	};
-	if (message.role === "toolResult") {
-		const content = message.content.map(replace) as ToolResultMessage["content"];
-		if (soundtrackNote === undefined || message.providerMetadata?.type !== "video_read")
-			return { ...message, content };
-		const output = withoutSoundtrack(message.providerMetadata.output, soundtrackNote) as
-			| VideoReadMediaWireOutput
-			| string;
-		return { ...message, content, providerMetadata: { ...message.providerMetadata, output } };
+	switch (message.role) {
+		case "toolResult": {
+			const content = message.content.map((block, index) => noted(index) ?? block);
+			if (soundtrackNote === undefined || message.providerMetadata?.type !== "video_read") {
+				return { ...message, content };
+			}
+			const output = message.providerMetadata.output;
+			// A read may return frames alone; one that returned only audio says why it has none.
+			const kept = typeof output === "object" && output.frames?.length ? { frames: output.frames } : soundtrackNote;
+			return { ...message, content, providerMetadata: { ...message.providerMetadata, output: kept } };
+		}
+		// The dropped audio must not return through a native replay of the original message.
+		case "user":
+			if (typeof message.content === "string") return message;
+			return {
+				...message,
+				content: message.content.map((block, index) => noted(index) ?? block),
+				providerPayload: undefined,
+			};
+		case "developer":
+			if (typeof message.content === "string") return message;
+			return {
+				...message,
+				content: message.content.map((block, index) => noted(index) ?? block),
+				providerPayload: undefined,
+			};
+		default:
+			return message;
 	}
-	if (!Array.isArray(message.content)) return message;
-	const content = message.content.map(replace) as UserContentBlock[];
-	// The dropped audio must not return through a native replay of the original message.
-	return { ...message, content, providerPayload: undefined } as Message;
 }
 
 /**

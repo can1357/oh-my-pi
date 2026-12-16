@@ -146,19 +146,17 @@ describe("clampProviderContextAudio", () => {
 		]);
 	});
 
-	it("sends a lone unprobed song, and drops it first once newer audio needs the room", () => {
-		// No ffprobe: 6 MB of MP3 of unknown length is charged at most the 20-minute read limit, never as too long.
-		const unprobed = () =>
-			readResult("song", undefined, { mimeType: "audio/mpeg", data: Buffer.alloc(6_000_000).toString("base64") });
+	it("charges an unprobed compressed recording the longest one read accepts, whatever its size", () => {
+		// No ffprobe: an MP3's size says nothing about its length. Two small 12-minute 16 kbps takes decode to 1,440 s.
+		const unprobed = (name: string) =>
+			readResult(name, undefined, { mimeType: "audio/mpeg", data: Buffer.alloc(1_440_000).toString("base64") });
 
-		expect(texts(clampProviderContextAudio({ messages: [unprobed()] }, CODEX_ASTRA))).toEqual([
-			"runtime/song.wav|<audio>",
+		expect(texts(clampProviderContextAudio({ messages: [unprobed("take")] }, CODEX_ASTRA))).toEqual([
+			"runtime/take.wav|<audio>",
 		]);
-		expect(
-			texts(clampProviderContextAudio({ messages: [unprobed(), readResult("next", 200)] }, CODEX_ASTRA)),
-		).toEqual([
-			"runtime/song.wav|[audio omitted: provider audio limit; source: runtime/song.wav]",
-			"runtime/next.wav|<audio>",
+		expect(texts(clampProviderContextAudio({ messages: [unprobed("a"), unprobed("b")] }, CODEX_ASTRA))).toEqual([
+			"runtime/a.wav|[audio omitted: provider audio limit; source: runtime/a.wav]",
+			"runtime/b.wav|<audio>",
 		]);
 	});
 
