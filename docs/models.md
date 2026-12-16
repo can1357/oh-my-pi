@@ -136,7 +136,7 @@ models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay 
 
 `omitMaxOutputTokens` omits the model-derived output cap.
 
-Speech (`openai-speech`/`xai-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
+Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
 ```yaml
 providers:
@@ -1012,16 +1012,17 @@ If a role points at another role, the target model still inherits normally and a
 
 ### Model presets
 
-A model preset is a named snapshot of every role assignment plus `defaultThinkingLevel`, so you can swap a whole setup at once:
+A model preset is a named set of role assignments plus `defaultThinkingLevel`, so you can swap a whole setup at once:
 
 ```text
 /modelpreset save cheap      # save the current roles and thinking level
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
+/modelpreset clear           # leave the preset for the configured roles
 /modelpreset list | delete <name>
 ```
 
-Start a session on a preset without switching scopes with `omp --preset <name>`. The preset's roles and `defaultThinkingLevel` apply as runtime overrides for that run, nothing is written to config, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. On a fresh session the preset's `defaultThinkingLevel` outranks the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
+Start a session on a preset with `omp --preset <name>`: the session (a resumed one too) is put on that preset without changing the preset new sessions start on, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. A fresh session on a preset, from `--preset` or `modelPreset`, starts at the preset's `defaultThinkingLevel` over the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
 
 In `/models`, press `s` in the Roles view to save the current setup under a name. Presets live under `modelPresets` in `config.yml`:
 
@@ -1031,14 +1032,21 @@ modelPresets:
       modelRoles:
          default: anthropic/claude-opus-4-5:high
          smol: anthropic/claude-sonnet-4-5
+         plan: null # unset, even where config assigns it
       defaultThinkingLevel: high
 ```
 
-Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` is written to the global config. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` set by a project config or `--config` file: the session still switches to the preset's level, but the message names that layer, whose level returns on the next start.
+A session is on a preset by name, recorded in its session file. The preset's roles, as it is defined now, override `modelRoles` from the global and project config, so editing the preset reaches every session on it. Roles the preset leaves out still come from config, and a `null` role is unset even where config assigns it. Its `defaultThinkingLevel`, when set, replaces the configured one. A `--config` file and the per-role launch flags still win over the preset. A resumed session gets its own preset back. One recorded before presets were kept per session keeps the preset already in use, or starts on `modelPreset` when `omp --resume` opens it.
+
+Switching puts the current session on the preset, drops `--model`/`--smol` session overrides and the session's own edits, and records the preset as `modelPreset`, the one new sessions start on. It writes neither `modelRoles` nor `defaultThinkingLevel`, so a switch in another omp instance never changes a running session or its subagents. It then switches the active model to the preset's `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed.
+
+Assigning or clearing a role in `/models` while on a preset changes only that session, over the preset and any launch flag for that role (with `modelRoleStorage: project`, no project or global scope is asked for); a cleared role stays unset even where the preset or config assigns it. Picking Auto thinking for the default role keeps `:auto` on that role instead of changing `defaultThinkingLevel`. No preset shows as active until `/modelpreset save <name>` writes the preset's roles with those edits (a cleared role as `null`) and puts the session on that preset again; when a project or `--config` file defines a preset of that name, which wins over the saved one, the session keeps its edits instead. A write that would otherwise be hidden behind the preset (a role the preset sets or the preset's `defaultThinkingLevel`, changed through `/settings`, `cfg://` or any other config write from this session) is made the same kind of session edit rather than written to config; removing such a role (a `null` entry in a `cfg://` patch) unsets it for the session, like clearing it in `/models`. Resuming, forking or rewinding a session with unsaved edits shows a warning. A preset only a project config defines routes the session but never widens the per-call model grants only the operator can grant; the edits you make on it do grant.
+
+`/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker) takes the session off its preset: it drops `--model`/`--smol` session overrides and the session's own edits, switches to the configured `default` role, and unsets `modelPreset`, so new sessions start on config `modelRoles` too. A resumed session that left its preset stays off it. Deleting the preset `modelPreset` names unsets `modelPreset` as well.
 
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
-Saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
 
 Related settings:
 

@@ -22,11 +22,13 @@ import { HindsightSessionState } from "./state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
-/** Reload the active session's mental-model cache and prompt. */
+/** Reload the active session's mental-model cache and prompt; an explicit reload applies now (forced fold). */
 export async function reloadMentalModelsForSession(session: AgentSession): Promise<boolean> {
 	const state = session.getHindsightSessionState();
 	if (!state) return false;
-	return await state.reloadMentalModels();
+	const ok = await state.reloadMentalModels();
+	if (ok) await session.forceHeadFold();
+	return ok;
 }
 export const hindsightBackend: MemoryBackend = {
 	id: "hindsight",
@@ -356,7 +358,7 @@ async function installPrimaryState(
 	// Kick off mental-model bootstrap. Resolves asynchronously; the first
 	// turn races and is covered in `beforeAgentStartPrompt` via
 	// `mentalModelsLoadPromise`. Subsequent turns see the populated cache
-	// because `runMentalModelLoad` calls `refreshBaseSystemPrompt`.
+	// because `runMentalModelLoad` calls `proposeHeadRefresh`.
 	if (config.mentalModelsEnabled) {
 		state.mentalModelsLoadPromise = state.runMentalModelLoad(scope).catch(err => {
 			logger.debug("Hindsight: mental-model bootstrap failed", { bankId: state.bankId, error: String(err) });
@@ -408,7 +410,7 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
 	const state = await installPrimaryState(session, settings, sameBankConfig ? current.banksSet : new Set());
 	if (!state) return false;
 	// A destination with no recall injection must not reuse the source bank's prompt.
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	return true;
 }
 

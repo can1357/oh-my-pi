@@ -152,6 +152,7 @@ describe("yield in a tool batch", () => {
 	it("publishes intermediate workpool items immediately and permits retry of an interrupted final item", async () => {
 		const tool = new YieldTool({
 			...toolSession(),
+			workPoolWorker: true,
 			getWorkPoolYieldItems: () => [
 				{ id: "one", index: 1 },
 				{ id: "two", index: 2 },
