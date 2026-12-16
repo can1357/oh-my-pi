@@ -73,7 +73,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		for await (const event of stream) seen.push(event.type);
 		const result = await stream.result();
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 		expect(seen).not.toContain("thinking_delta");
@@ -88,7 +88,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -122,7 +122,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		const { result } = await scriptedChat(model, { reasoning: "low" }, [{ reasoning: trace, content: "391" }]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "391" },
 		]);
 	});
@@ -130,7 +130,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 	it("flushes a held trace at stream end when no content follows", async () => {
 		const { result } = await scriptedChat(model, { reasoning: "low" }, [{ reasoning: trace }]);
 		expect(result.stopReason).toBe("stop");
-		expect(result.content).toEqual([{ type: "redactedThinking", data: trace }]);
+		expect(result.content).toEqual([{ type: "redactedThinking", data: trace, sourceField: "reasoning" }]);
 	});
 
 	it("seals a held trace ahead of a tool call", async () => {
@@ -148,7 +148,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			},
 		]);
 		expect(result.stopReason).toBe("toolUse");
-		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
+		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace, sourceField: "reasoning" });
 		expect(result.content[1]).toMatchObject({ type: "toolCall", name: "get_weather" });
 		expect(result.content.some(block => block.type === "thinking")).toBe(false);
 	});
@@ -161,7 +161,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -174,14 +174,14 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning_content" },
 			{ type: "text", text: "done" },
 		]);
 	});
 
 	it("replays an encrypted trace on the configured reasoning field, exactly once, not as thinking_blocks", () => {
 		const assistant = replay([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "ready" },
 		]);
 		expect(assistant).toMatchObject({ reasoning: trace, content: "ready" });
@@ -203,7 +203,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		});
 		const assistant = replay(
 			[
-				{ type: "redactedThinking", data: trace },
+				{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 				{ type: "thinking", thinking: "plain thoughts", thinkingSignature: "reasoning" },
 				{ type: "text", text: "ready" },
 			],
@@ -240,7 +240,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 	it("replays a trace-shaped redacted block as thinking_blocks without the trace policy", () => {
 		const assistant = replay(
 			[
-				{ type: "redactedThinking", data: trace },
+				{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 				{ type: "text", text: "ready" },
 			],
 			otherModel,
@@ -255,7 +255,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			{ thinking_blocks: [{ type: "thinking", thinking: "litellm thought", signature: "sig123" }] },
 			{ content: "done" },
 		]);
-		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
+		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace, sourceField: "reasoning" });
 		expect(result.content[1]).toMatchObject({
 			type: "thinking",
 			thinking: "litellm thought",
@@ -272,7 +272,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -284,7 +284,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			{ content: "done" },
 		]);
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning_content" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -297,7 +297,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			},
 			{ content: "done" },
 		]);
-		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
+		expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace, sourceField: "reasoning" });
 		expect(result.content.some(block => block.type === "thinking" && block.thinking === "detail thought")).toBe(true);
 		expect(result.content.some(block => block.type === "thinking" && block.thinking.includes("rt1"))).toBe(false);
 	});
@@ -311,9 +311,9 @@ describe("openai-completions encrypted reasoning traces", () => {
 			{ content: "done" },
 		]);
 		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 			{ type: "text", text: "mid" },
-			{ type: "redactedThinking", data: second },
+			{ type: "redactedThinking", data: second, sourceField: "reasoning" },
 			{ type: "text", text: "done" },
 		]);
 	});
@@ -340,7 +340,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 			},
 		).result();
 		expect(result.stopReason).toBe("error");
-		expect(result.content).toContainEqual({ type: "redactedThinking", data: trace });
+		expect(result.content).toContainEqual({ type: "redactedThinking", data: trace, sourceField: "reasoning" });
 		expect(result.content.some(block => block.type === "thinking")).toBe(false);
 	});
 
@@ -359,7 +359,7 @@ describe("openai-completions encrypted reasoning traces", () => {
 		});
 		const assistant = replay(
 			[
-				{ type: "redactedThinking", data: trace },
+				{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
 				{ type: "thinking", thinking: "plain thoughts", thinkingSignature: "reasoning_content" },
 				{ type: "text", text: "ready" },
 			],
@@ -368,6 +368,57 @@ describe("openai-completions encrypted reasoning traces", () => {
 		expect(assistant?.reasoning_content).toBe("plain thoughts");
 		expect(assistant?.reasoning).toBeUndefined();
 		expect(JSON.stringify(assistant)).not.toContain(trace);
+	});
+
+	it("seals a complete held trace before a following plain reasoning delta instead of rendering it", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning: "plain followup" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			expect.objectContaining({
+				type: "thinking",
+				thinking: "plain followup",
+				thinkingSignature: "reasoning",
+			}),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("seals a complete held trace before a second trace in the next reasoning delta", async () => {
+		const second = "rt1.1.WFlaWQ==";
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning: second },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "redactedThinking", data: second, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("replays a trace on its arrival field when only the compat flag is set", () => {
+		const flagOnly = testModel({
+			id: "subq-flag-only",
+			api: "openai-completions",
+			provider: "subq",
+			baseUrl: "https://api.subq.ai/v1",
+			reasoning: true,
+			compat: { encryptedReasoningTrace: true },
+		});
+		const assistant = replay(
+			[
+				{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+				{ type: "text", text: "ready" },
+			],
+			flagOnly,
+		);
+		expect(assistant?.reasoning).toBe(trace);
+		expect(assistant?.reasoning_content).toBeUndefined();
 	});
 
 	it("reports a truncated trace-only stream as incomplete instead of completing", async () => {

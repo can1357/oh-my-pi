@@ -1158,6 +1158,13 @@ export interface ThinkingContent {
 export interface RedactedThinkingContent {
 	type: "redactedThinking";
 	data: string;
+	/**
+	 * Reasoning field an encrypted `rt1.…` trace arrived on
+	 * (`reasoning_content` | `reasoning` | `reasoning_text`), when known.
+	 * Encrypted-trace replay binds to this field rather than the configured
+	 * `reasoningContentField`, so the compat flag alone round-trips.
+	 */
+	sourceField?: "reasoning_content" | "reasoning" | "reasoning_text";
 }
 
 /**

@@ -1482,7 +1482,7 @@ const streamOpenAICompletionsOnce = (
 					thinkingStream.boundary();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
-					output.content.push({ type: "redactedThinking", data: held });
+					output.content.push({ type: "redactedThinking", data: held, sourceField: field });
 					return;
 				}
 				thinkingStream.push(field, held);
@@ -1492,12 +1492,24 @@ const streamOpenAICompletionsOnce = (
 					thinkingStream.push(field, delta);
 					return;
 				}
-				const next = (heldEncryptedReasoning ?? "") + delta;
+				let next = (heldEncryptedReasoning ?? "") + delta;
 				if (isEncryptedReasoningTracePrefix(next)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = next;
 					heldEncryptedReasoningField = field;
 					return;
+				}
+				if (heldEncryptedReasoning !== undefined && isEncryptedReasoningTrace(heldEncryptedReasoning)) {
+					// A complete trace seals before any non-extending delta —
+					// falling through would render the ciphertext as thinking.
+					flushHeldEncryptedReasoning();
+					next = delta;
+					if (isEncryptedReasoningTracePrefix(next)) {
+						if (!firstTokenTime) firstTokenTime = performance.now();
+						heldEncryptedReasoning = next;
+						heldEncryptedReasoningField = field;
+						return;
+					}
 				}
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningField = undefined;
@@ -3163,7 +3175,16 @@ export function convertMessages(
 			// itself, not state bound to provider-issued tool-call IDs, and
 			// cross-provider replays already strip redacted blocks upstream.
 			if (encryptedReasoningTracesEnabled && encryptedReasoningTraces.length > 0) {
-				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
+				// Bind replay to the field the trace arrived on when recorded;
+				// the configured field is only the legacy fallback.
+				const arrivalField = msg.content.find(
+					(block): block is Extract<AssistantMessage["content"][number], { type: "redactedThinking" }> =>
+						block.type === "redactedThinking" &&
+						isEncryptedReasoningTrace(block.data) &&
+						block.sourceField !== undefined &&
+						isReasoningField(block.sourceField),
+				)?.sourceField;
+				const reasoningField = arrivalField ?? compat.reasoningContentField ?? "reasoning_content";
 				// Drop the trace if plain replay landed on ANY reasoning field
 				// (signature field may differ from the configured field).
 				if (!assistantMsg.reasoning_content && !assistantMsg.reasoning && !assistantMsg.reasoning_text) {
