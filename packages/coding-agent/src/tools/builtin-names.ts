@@ -80,7 +80,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	monitor: { summary: "Create, list, poll and delete recurring web monitors", defaultState: "off" },
 };
 
-export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think"] as const;
+export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think", "video_read"] as const;
 
 export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
 
