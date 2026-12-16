@@ -346,6 +346,89 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it.each(["replacement", "in-place edit"])("preserves a peer %s during a cross-device copy", async change => {
+		const { session, oldFile, oldArtifacts } = await customSession();
+		session.appendMessage({ role: "user", content: "retained history", timestamp: 2 });
+		await session.flush();
+		const original = await Bun.file(oldFile).text();
+		const peer =
+			change === "replacement"
+				? original.replace(session.getSessionId(), crypto.randomUUID())
+				: original.replace("retained history", "modified history");
+		expect(peer).not.toBe(original);
+		const destinationDir = path.join(testAgentDir, "destination");
+		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+		const copyFile = fs.promises.copyFile.bind(fs.promises);
+		let edited = false;
+		const copySpy = spyOn(fs.promises, "copyFile").mockImplementation(async (from, to, flags) => {
+			await copyFile(from, to, flags);
+			if (edited || from.toString() !== oldFile) return;
+			edited = true;
+			if (change === "replacement") {
+				await fsp.writeFile(`${oldFile}.peer`, peer);
+				await fsp.rename(`${oldFile}.peer`, oldFile);
+			} else await fsp.writeFile(oldFile, peer);
+		});
+		const renameSpy = failRename(from => (from === oldFile ? fsError("EXDEV", "cross-device move") : undefined));
+		try {
+			await withSpies([copySpy, renameSpy], () =>
+				expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("journal changed"),
+			);
+			expect(await fsp.readdir(destinationDir)).toEqual([]);
+			expect(await Bun.file(spillPath(oldArtifacts, "1")).text()).toBe("saved output");
+		} finally {
+			await session.close();
+		}
+		expect(await Bun.file(oldFile).text()).toBe(peer);
+	});
+
+	it.each(["occupied source", "changed destination", "cleanup failure"])(
+		"keeps the current journal discoverable on refused move rollback: %s",
+		async failure => {
+			const { session, oldFile, oldArtifacts } = await customSession();
+			session.appendMessage(makeAssistantMessage());
+			await session.flush();
+			const original = await Bun.file(oldFile).text();
+			const peer = original.replace(session.getSessionId(), crypto.randomUUID());
+			expect(peer).not.toBe(original);
+			const destinationDir = path.join(testAgentDir, "destination");
+			const destination = path.join(destinationDir, path.basename(oldFile));
+			await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+			const renameSpy = failRename(from => {
+				if (from !== oldArtifacts) return;
+				if (failure === "occupied source") fs.writeFileSync(oldFile, peer);
+				if (failure === "changed destination") fs.writeFileSync(destination, peer);
+				return fsError("EACCES", "artifact move denied");
+			});
+			const unlink = fs.unlinkSync.bind(fs);
+			const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(file => {
+				if (failure === "cleanup failure" && file.toString() === destination) throw fsError("EBUSY", "file busy");
+				unlink(file);
+			});
+			try {
+				await withSpies([renameSpy, unlinkSpy], () =>
+					expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("the session file remains at"),
+				);
+				expect(await Bun.file(spillPath(oldArtifacts, "1")).text()).toBe("saved output");
+				if (failure === "changed destination") {
+					expect(session.getSessionFile()).not.toBe(destination);
+					expect(hasAssistant(await loadEntriesFromFile(session.getSessionFile()!))).toBe(true);
+				} else {
+					expect(session.getSessionFile()).toBe(destination);
+					expect(await Bun.file(destination).text()).toBe(original);
+				}
+				session.appendMessage({ role: "user", content: "still live", timestamp: 2 });
+				await session.flush();
+			} finally {
+				await session.close();
+			}
+			expect(hasUserMessage(await loadEntriesFromFile(session.getSessionFile()!), "still live")).toBe(true);
+			if (failure === "occupied source") expect(await Bun.file(oldFile).text()).toBe(peer);
+			if (failure === "changed destination") expect(await Bun.file(destination).text()).toBe(peer);
+			if (failure === "cleanup failure") expect(fs.existsSync(oldFile)).toBe(false);
+		},
+	);
+
 	it("includes completed appends made while a cross-device copy is staged", async () => {
 		const { session, oldFile } = await customSession();
 		const copyFile = fs.promises.copyFile.bind(fs.promises);
@@ -410,15 +493,17 @@ describe("SessionManager.moveTo", () => {
 			await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
 			const destinationDir = path.join(testAgentDir, "destination");
 			const destination = path.join(destinationDir, path.basename(oldFile));
-			const rename = fs.promises.rename.bind(fs.promises);
+			const unlink = fs.promises.unlink.bind(fs.promises);
 			const foreign = "other journal".padEnd(fs.statSync(oldFile).size, "x");
 			const rollbackStarted = Promise.withResolvers<void>();
 			const resumeRollback = Promise.withResolvers<void>();
 			let paused = false;
-			const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-				if (from.toString() === oldArtifacts) throw fsError("EACCES", "artifact move denied");
-				const result = await rename(from, to);
-				if (!paused && from.toString() === destination) {
+			const renameSpy = failRename(from =>
+				from === oldArtifacts ? fsError("EACCES", "artifact move denied") : undefined,
+			);
+			const unlinkSpy = spyOn(fs.promises, "unlink").mockImplementation(async file => {
+				const result = await unlink(file);
+				if (!paused && file.toString().endsWith(".move")) {
 					paused = true;
 					rollbackStarted.resolve();
 					await resumeRollback.promise;
@@ -437,6 +522,7 @@ describe("SessionManager.moveTo", () => {
 			} finally {
 				resumeRollback.resolve();
 				renameSpy.mockRestore();
+				unlinkSpy.mockRestore();
 			}
 
 			if (reused) expect(await Bun.file(destination).text()).toBe(foreign);

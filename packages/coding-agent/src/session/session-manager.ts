@@ -4566,7 +4566,13 @@ export class SessionManager {
 							await moveFileAcrossDevices(
 								oldSessionFile,
 								newSessionFile,
-								() => !this.#relocationOwnershipLost(),
+								() => {
+									if (this.#relocationOwnershipLost()) return false;
+									this.#assertMoveSourceCurrent(oldSessionFile);
+									if (!this.#matchesRetainedJournal(oldSessionFile))
+										throw new SessionMoveRefusedError("The journal changed during the move");
+									return true;
+								},
 								() => {
 									if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = true;
 								},
@@ -4602,19 +4608,29 @@ export class SessionManager {
 					}
 
 					if (sessionMoved) {
+						const canRestore = () =>
+							!this.#relocationOwnershipLost() && this.#matchesRetainedJournal(newSessionFile);
 						try {
-							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
+							if (!canRestore()) throw new SessionMoveRefusedError("The moved journal changed before rollback");
+							await moveFileAcrossDevices(newSessionFile, oldSessionFile, canRestore, () => {
 								if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = false;
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile, undefined, () => {
-									if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = false;
-								});
-							}
+								this.#recordJournalBaseline(oldSessionFile);
+							});
 						} catch (rollbackErr) {
+							if (canRestore()) {
+								this.#sessionFile = newSessionFile;
+								this.#sessionDir = nextSessionDir;
+								this.#recordJournalBaseline(newSessionFile);
+								this.#rememberBreadcrumb(this.#cwd, newSessionFile);
+								this.#notifyLocationListeners();
+							} else {
+								this.#sessionFileRelocating = null;
+								this.#rewriteSynchronously("replaced");
+								if (this.#diskFailure) throw this.#diskFailure;
+							}
 							throw new Error(
-								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+								`Cannot restore the original journal: ${toError(rollbackErr).message}; the session file remains at ${this.#sessionFile}`,
+								{ cause: err },
 							);
 						}
 					}
