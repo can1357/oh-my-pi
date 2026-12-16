@@ -11,7 +11,7 @@ import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { oklabDistance, relativeLuminance } from "@oh-my-pi/pi-utils";
-import { accentAtHue } from "../../theme/accent-hue";
+import { accentAtHue, DARK_MAX_LIGHTNESS } from "../../theme/accent-hue";
 
 /** CSS px per terminal row. */
 export const PX_PER_ROW = 16;
@@ -215,6 +215,34 @@ function seriesColors(
 	}
 	return picked;
 }
+
+/** Program stylesheet (TSP `s`) carrying the figure series colors to Tern. */
+export const FIGURE_SERIES_SHEET = "omp-figure-series";
+
+/** Hue turns (degrees) of series 2…6 from the accent: a triad first, then the hues between. */
+const SERIES_TURNS = [120, 240, 60, 180, 300] as const;
+/** Least OKLCH chroma of a turned series color, so a gray accent still yields hues. */
+const SERIES_MIN_CHROMA = 0.12;
+/**
+ * Least OKLCH lightness of a turned series color. With {@link DARK_MAX_LIGHTNESS} it bounds the turned colors
+ * where sRGB still has room for hue: a white or black accent (a Tern CSS theme may set one) would otherwise turn
+ * into six whites or six blacks. Every built-in theme's accent lies between the two.
+ */
+const SERIES_MIN_LIGHTNESS = 0.4;
+
+/**
+ * The {@link FIGURE_SERIES_SHEET}. Tern draws a figure's `var(--c1)`…`var(--c6)` from its `--fig-c1`…`--fig-c6`,
+ * the theme's six syntax colors, which repeat in many built-in themes (titanium's keyword and type colors are one
+ * blue, dark-retro's are three ambers), so a reply's charts and ```svg figures drew several series in one color
+ * there. The sheet keeps series 1 the accent Tern gives figures (`--fig-accent`, a figure's own `var(--accent)`)
+ * and turns it around the hue wheel at the accent's lightness for the rest: apart in every theme, and following
+ * Tern's theme and its switches without a resend. `--fig-*` are Tern's own variables on `.sf-md` and `.sf-image`,
+ * not a documented styling hook.
+ */
+export const FIGURE_SERIES_CSS = `.sf-md,.sf-image{--fig-c1:var(--fig-accent);${SERIES_TURNS.map(
+	(turn, at) =>
+		`--fig-c${at + 2}:oklch(from var(--fig-c1) clamp(${SERIES_MIN_LIGHTNESS},l,${DARK_MAX_LIGHTNESS}) max(c,${SERIES_MIN_CHROMA}) calc(h + ${turn}))`,
+).join(";")}}`;
 
 /**
  * An SVG ready to draw in a theme: `var(--token)` colors resolved from the

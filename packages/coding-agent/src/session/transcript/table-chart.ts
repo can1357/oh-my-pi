@@ -231,7 +231,8 @@ function drawChart(analysis: TableAnalysis, plan: ChartPlan, guessed = false): s
  * figure tokens stay unresolved: the terminal draws the fence as a figure in
  * the palette it shows the prose in, so the chart cannot fall out of step with
  * the page when omp's own idea of the appearance does, and a theme switch
- * recolors it without a resend.
+ * recolors it without a resend. Series colors (`c1`…`c6`) come from omp's
+ * `FIGURE_SERIES_CSS` sheet, which keeps them distinct where the theme's do not.
  */
 export function chartFence(svg: string): string {
 	return `\`\`\`svg\n${svg}\n\`\`\``;

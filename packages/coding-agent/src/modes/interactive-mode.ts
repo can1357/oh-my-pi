@@ -56,6 +56,7 @@ import {
 } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -313,7 +314,13 @@ import type {
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
 import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
-import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
+import {
+	DEFAULT_FIGURE_CELL,
+	FIGURE_SERIES_CSS,
+	FIGURE_SERIES_SHEET,
+	type FigureCell,
+	figureMaxRows,
+} from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
 import type { SentPrompt } from "../ui/transcript/messages/user-message";
@@ -2301,6 +2308,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#appearanceRefreshDeadline = 0;
 			untrack(() => this.shell.host?.replayHistory());
 		});
+		// Tern colors figure series from the theme's syntax colors, which repeat in many themes: give it distinct ones.
+		installNativeStylesheet(FIGURE_SERIES_SHEET, FIGURE_SERIES_CSS);
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
 		// Tern routes link clicks itself: follow it as it comes and goes.
 		this.#effect(() => {
