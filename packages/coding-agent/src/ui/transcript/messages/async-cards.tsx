@@ -28,6 +28,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
+import type { AsyncResultOutput } from "../../../session/async-job-delivery";
+import { unescapeHarnessTags } from "../../../session/harness-tags";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
@@ -76,6 +78,8 @@ export interface AsyncResultJob {
 	readonly exitCode?: number;
 	readonly durationMs?: number;
 	readonly meta?: Pick<OutputMeta, "artifactError" | "minimized">;
+	/** Where the delivery's text carries its output; older sessions did not record it. */
+	readonly output?: Readonly<AsyncResultOutput>;
 }
 
 /** `details` of an `async-result` message: a batch (`jobs`) or, as older sessions wrote it, one job inline. */
@@ -130,14 +134,17 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
 };
 
-/** A line of a job's recorded output under its row, two cells past `indent`; natively it joins that row's notice. */
+/**
+ * A line of a job's recorded output under its row, two cells past `indent`: tabs expanded, and in the
+ * terminal an overlong line cut (natively the notice wraps it in full).
+ */
 function outputRow(line: string, indent: number | undefined): StatusRow {
 	// A blank line keeps its row: the painter drops a row with no text.
-	const text = sanitizeText(line) || " ";
+	const text = replaceTabs(sanitizeText(line)) || " ";
 	return {
-		parts: [{ text, color: "dim" }],
+		parts: [{ text: truncate(text, TRUNCATE_LENGTHS.LINE), color: "dim" }],
 		indent: (indent ?? 1) + 2,
-		native: { tone: "info", body: true, message: [{ t: text, s: "dim" }] },
+		native: { tone: "info", body: true, message: [{ t: text, s: "mono" }] },
 	};
 }
 
@@ -171,7 +178,12 @@ export function asyncResultRows(
 			},
 		});
 		const output = job.type === "task" ? undefined : outputs?.[index];
-		if (output) for (const line of output.split("\n")) rows.push(outputRow(line, indent));
+		if (output) {
+			const lines = output.split("\n");
+			const shown = lines.slice(0, PREVIEW_LIMITS.OUTPUT_EXPANDED);
+			for (const line of shown) rows.push(outputRow(line, indent));
+			if (lines.length > shown.length) rows.push(outputRow(`… ${lines.length - shown.length} more`, indent));
+		}
 		rows.push(...jobNotes(job, indent));
 	}
 	const note = deliveryNote(details, indent);
@@ -179,8 +191,36 @@ export function asyncResultRows(
 	return rows;
 }
 
+/** Whether `output` is a range of a `length`-long text, as a delivery records it. */
+function recordedRange(output: Readonly<AsyncResultOutput> | undefined, length: number): boolean {
+	return (
+		typeof output?.start === "number" &&
+		typeof output.end === "number" &&
+		output.start >= 0 &&
+		output.start <= output.end &&
+		output.end <= length
+	);
+}
+
+/**
+ * Each of `jobs`' output as the delivery notice `text` (an `async-result` message's content) carries
+ * it, in order, as it read before the notice escaped its harness tags: where the delivery recorded
+ * it, else (older sessions) where the notice's layout puts it ({@link legacyOutputs}). Task jobs,
+ * which their agents' receipts report, get none from a recording delivery.
+ */
+function asyncResultOutputs(text: string, jobs: readonly AsyncResultJob[]): (string | undefined)[] {
+	if (jobs.every(job => job.type === "task" || recordedRange(job.output, text.length))) {
+		return jobs.map(({ type, output }) =>
+			type === "task" || !output
+				? undefined
+				: unescapeHarnessTags(text.slice(output.start, output.end), output.escapes ?? []),
+		);
+	}
+	return legacyOutputs(text, jobs).map(output => (output === undefined ? undefined : unescapeHarnessTags(output)));
+}
+
 const NOTICE_CLOSE = "</system-notice>";
-/** The lead line of a one-job delivery notice; the job's output follows it. */
+/** The lead line of a one-job delivery notice from older sessions; the job's output follows it. */
 const RESUME_LINE = "Resume your work using the result below.\n";
 
 /** Where one job's section of a batch notice starts: `cut` ends the section before it, `body` starts its output. */
@@ -189,7 +229,7 @@ interface JobMark {
 	readonly body: number;
 }
 
-/** Job `id`'s `── Job <id> (label) ──` line in a batch notice, from `from` on. */
+/** Job `id`'s `── Job <id> (label) ──` line in a batch notice from older sessions, from `from` on. */
 function rulerMark(text: string, id: string, from: number): JobMark | undefined {
 	const needle = `── Job ${id} `;
 	for (let at = text.indexOf(needle, from); at >= 0; at = text.indexOf(needle, at + 1)) {
@@ -202,12 +242,12 @@ function rulerMark(text: string, id: string, from: number): JobMark | undefined 
 }
 
 /**
- * Each of `jobs`' output as the delivery notice `text` (an `async-result` message's content,
- * `prompts/tools/async-result.md`) recorded it, in order: a lone job's after the resume line, each
- * job of a batch between its own `── Job <id> ──` ruler and the next. When the notice does not mark
- * every job, none gets an output rather than risk showing another job's.
+ * Each of `jobs`' output as a delivery notice `text` from before deliveries recorded where
+ * (`prompts/tools/async-result.md`): a lone job's after the resume line, each job of a batch between
+ * its own `── Job <id> ──` ruler and the next. When the notice does not mark every job, none gets
+ * an output rather than risk showing another job's.
  */
-function asyncResultOutputs(text: string, jobs: readonly AsyncResultJob[]): (string | undefined)[] {
+function legacyOutputs(text: string, jobs: readonly AsyncResultJob[]): (string | undefined)[] {
 	const closeAt = text.lastIndexOf(NOTICE_CLOSE);
 	const close = closeAt < 0 ? text.length : closeAt;
 	const section = (from: number, to: number): string => text.slice(from, to).replace(/^\n+/, "").trimEnd();

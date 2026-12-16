@@ -19,7 +19,7 @@
 
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- A finished background job's heading in the native transcript now unfolds the output its delivery recorded, each job of a batch its own, also after a session resume or once the job is gone; previously its Show button only reached a live job's tool card. Expanding the terminal transcript lists that output under each job, where search finds it. ([#23119](https://github.com/can1357/oh-my-pi/pull/23119) by [@Xytronix](https://github.com/Xytronix))
+- Finished background job receipts open their recorded output from the heading, also after a session resume. ([#23119](https://github.com/can1357/oh-my-pi/pull/23119) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
 
