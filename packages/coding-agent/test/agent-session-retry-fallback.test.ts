@@ -3214,10 +3214,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requested.filter(selector => selector === MINI)).toHaveLength(1);
 	});
 
-	it.each([
-		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
-		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
-	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back }) => {
+	it("in one tool loop on a fallback, with no new prompt, returns to the primary at the first turn after its cooldown ends", async () => {
 		const advance = frozenClock();
 		const { tool, moves } = clockTool(advance);
 		const { session, requested, contexts, events } = h.fallback({
@@ -3225,17 +3222,42 @@ describe("AgentSession retry fallback", () => {
 			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 			agent: { state: { tools: [tool] } },
 			session: { toolRegistry: registryOf([tool]) },
-			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
-			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
+			// The primary cools for 200ms. The first wait ends inside the cooldown and the second past it.
+			respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
 		});
 
 		await turn(session, "Work through the tool loop");
 
-		expect(requested).toEqual([SONNET, MINI, MINI, back ? SONNET : MINI]);
+		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
 		expect(moves).toEqual([100, 140]);
 		// The returned request carries both of the fallback's tool results.
 		expect(contexts.at(-1)!.messages.filter(message => message.role === "toolResult")).toHaveLength(2);
 		expect(events("retry_fallback_applied")).toHaveLength(1);
+	});
+
+	it("in one tool loop on a usage-pinned fallback, with no new prompt, keeps the pinned fallback", async () => {
+		// A classifier refusal no longer pins a fallback; the credit-only consult never makes the
+		// paid hop. A usage-aware fallback is the real pin here. No cooldown restore returns the
+		// primary while its credential is spent.
+		stubAnthropicUsage(h.registry, () => ({ state: "depleted", accounts: [account(1, "depleted")] }));
+		const advance = frozenClock();
+		const { tool, moves } = clockTool(advance);
+		const { session, requested, contexts, events } = h.fallback({
+			chains: [MINI],
+			settings: { ...COOLDOWN_REVERT, ...USAGE_AWARE },
+			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
+			respond: { [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
+		});
+
+		await turn(session, "Work through the tool loop");
+
+		expect(requested).toEqual([MINI, MINI, MINI]);
+		expect(moves).toEqual([100, 140]);
+		// Every request carries the tool results the fallback produced so far.
+		expect(contexts.at(-1)!.messages.filter(message => message.role === "toolResult")).toHaveLength(2);
+		expect(events("retry_fallback_applied")).toHaveLength(1);
+		expect(sel(session.model!)).toBe(MINI);
 	});
 
 	it("promotes a tool loop's return to a primary whose window the history outgrew to the large-window model", async () => {
