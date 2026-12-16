@@ -214,6 +214,7 @@ async function startRevival(
 					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
 					: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
+				workerResult: init.workerResult,
 				signal,
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,

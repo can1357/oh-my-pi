@@ -1012,9 +1012,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * schema or `yield` tool and returns its final message, unless its agent
 	 * declares `structured: true` (resolved in the shared subagent policy).
 	 */
-	#resultParams(params: TaskParams): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured"> {
+	#resultParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured" | "workerResult"> {
 		if (params.workerResult !== undefined) {
-			return { outputSchema: workerResultSchema(params.workerResult), schemaMode: "strict" };
+			return {
+				outputSchema: workerResultSchema(params.workerResult),
+				schemaMode: "strict",
+				workerResult: params.workerResult,
+			};
 		}
 		if (!this.#isStructured()) return { structured: false };
 		return {
@@ -1808,6 +1814,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.cost = singleResult?.usage?.cost.total ?? 0;
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
+					progress.workerResultStatus = singleResult?.workerResult?.report.status;
 					progress.retryState = undefined;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;

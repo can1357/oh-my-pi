@@ -86,7 +86,7 @@ Your terminal `yield` MUST use exactly this shape — the schema fields go insid
 {% endif %}
 {% endif %}
 
-Giving up is a last resort. If truly blocked, describe what you tried and the exact blocker. {% if workPoolYieldItems %}Yield `{ key, error }` for that item.{% else %}If assigned a worker result contract, return its `blocked` or `needs_parent` status in `data`; otherwise terminal-yield `{ error }`.{% endif %}
+Giving up is a last resort. If truly blocked, you MUST {% if workPoolYieldItems %}yield `{ key, error }` for that item{% elif workerResult %}yield your worker report with status `blocked` or `needs_parent` in `data`{% else %}terminal-yield `{ error }`{% endif %} describing what you tried and the exact blocker.
 {% else %}
 No TODO tracking, no progress updates. Execute; your final message is your result.
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { validateWorkerResult, workerResultModeOfSchema, workerResultSchema } from "../src/worker-result";
+import { buildOutputValidator } from "../src/tools/output-schema-validator";
+import { validateWorkerResult, workerResultSchema } from "../src/worker-result";
 
 const report = {
 	status: "needs_parent" as const,
@@ -9,12 +10,20 @@ const report = {
 };
 
 describe("explicit worker results", () => {
-	test("only the intact declared contract survives a session round trip", () => {
-		const schema = JSON.parse(JSON.stringify(workerResultSchema("status")));
-		expect(workerResultModeOfSchema(schema)).toBe("status");
-		expect(workerResultModeOfSchema({ title: schema.title })).toBeUndefined();
-		expect(workerResultModeOfSchema({ ...schema, additionalProperties: true })).toBeUndefined();
-		expect(workerResultModeOfSchema({ type: "object", "x-omp-worker-result": "status" })).toBeUndefined();
+	test("the schema the child sees enforces the same contract as the report parser", async () => {
+		const { validator } = buildOutputValidator(workerResultSchema("status"));
+		for (const payload of [
+			report,
+			{ ...report, summary: " " },
+			{ ...report, approved: true },
+			{ status: "blocked" },
+		]) {
+			const accepted = await validateWorkerResult(payload, "status").then(
+				() => true,
+				() => false,
+			);
+			expect(validator?.validate(payload).success).toBe(accepted);
+		}
 	});
 
 	test.each(["completed", "blocked", "retryable", "needs_parent"])(

@@ -17,6 +17,7 @@ import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { WorkerResultMode } from "../worker-result";
 import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
@@ -502,6 +503,8 @@ export interface PersistedSessionInit {
 	outputSchema?: unknown;
 	/** Enforcement policy recorded with the output schema for faithful revival. */
 	outputSchemaMode?: StructuredSubagentSchemaMode;
+	/** Opted-in worker report (`task` `workerResult`); revival re-applies it rather than inferring it from {@link outputSchema}. */
+	workerResult?: WorkerResultMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
 	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */

@@ -152,7 +152,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { validateWorkerResult, workerResultModeOfSchema } from "../worker-result";
+import { validateWorkerResult, type WorkerResultMode } from "../worker-result";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -579,6 +579,8 @@ export interface ExecutorOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Origin of the selected schema, preserved in {@link SingleResult.structuredOutput}. */
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultMode;
 	/**
 	 * Caller supplied a schema that supersedes the agent's native output prompt.
 	 * Eval `agent(..., schema=...)` sets this so built-in agents ignore stale yield labels.
@@ -830,6 +832,8 @@ export interface FinalizeSubprocessOutputArgs {
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultMode;
 	/**
 	 * Nothing drove the turn to a result: it is an undriven turn of a kept-alive subagent (an IRC wake or a
 	 * focused-session prompt; see {@link attachIrcWakeTurnMonitor}), and no yield reminders ran. When it does not
@@ -892,7 +896,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	let { rawOutput, exitCode, stderr } = args;
 	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
 	// A worker report is only ever a strictly validated yield: never a permissive override, never parsed prose.
-	const workerReport = workerResultModeOfSchema(outputSchema) !== undefined;
+	const workerReport = args.workerResult !== undefined;
 	const mode = workerReport ? "strict" : (args.outputSchemaMode ?? "permissive");
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
@@ -935,9 +939,14 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			} else {
 				const { validator, error: schemaError, normalized } = buildOutputValidator(outputSchema);
-				const submittedData = recoverSubmittedData(assembled.data ?? null, validator);
+				// A worker report is judged exactly as submitted: no JSON-string decoding, no null stripping.
+				const submittedData = workerReport
+					? (assembled.data ?? null)
+					: recoverSubmittedData(assembled.data ?? null, validator);
 				const completeData =
-					mode === "strict" ? (validator?.normalize(submittedData) ?? submittedData) : submittedData;
+					mode === "strict" && !workerReport
+						? (validator?.normalize(submittedData) ?? submittedData)
+						: submittedData;
 				const validation = validator?.validate(completeData);
 				const failure =
 					validation && !validation.success
@@ -3565,6 +3574,8 @@ interface FinalizeRunArgs {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultMode;
 	signal?: AbortSignal;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -3619,6 +3630,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			outputSchema: args.outputSchema,
 			outputSchemaMode: args.outputSchemaMode,
 			outputSchemaSource: args.outputSchemaSource,
+			workerResult: args.workerResult,
 			undriven: args.undriven,
 		});
 	} finally {
@@ -3629,7 +3641,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	stderr = finalized.stderr;
 	// An opted-in worker report counts only from a run that itself succeeded through a valid yield;
 	// a transport failure, abort, or timeout never becomes a report. Rejection fails the run.
-	const workerResultMode = workerResultModeOfSchema(args.outputSchema);
+	const workerResultMode = args.workerResult;
 	let workerResult: SingleResult["workerResult"];
 	const reportOutput = finalized.structuredOutput;
 	if (
@@ -3873,6 +3885,8 @@ export interface IrcWakeTurnMonitorOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultMode;
 	artifactsDir?: string;
 	/** See {@link ExecutorOptions.onWakeJob}. */
 	onWakeJob?: (update: WakeJobUpdate) => void;
@@ -4419,6 +4433,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					outputSchema: options.outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
+					workerResult: options.workerResult,
 					artifactsDir: options.artifactsDir,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
@@ -4691,6 +4706,8 @@ export interface FollowUpTurnOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/** Opted-in worker report, carried per spawn and never inferred from a schema. */
+	workerResult?: WorkerResultMode;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	eventBus?: EventBus;
@@ -4943,6 +4960,7 @@ async function driveFollowUpTurn(
 			outputSchema: options.outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
+			workerResult: options.workerResult,
 			signal,
 			artifactsDir: options.artifactsDir,
 			eventBus: options.eventBus,
@@ -4979,6 +4997,8 @@ interface SubagentPromptInputs {
 	structured: boolean;
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
+	/** Opted-in worker report; selects the blocked-report wording of the Completion protocol. */
+	workerResult: boolean;
 	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
 	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
@@ -5073,6 +5093,7 @@ function buildSubagentSessionOptions(
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				workerResult: inputs.workerResult,
 				pendingJobs: inputs.pendingJobs,
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
@@ -5703,6 +5724,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,
+		workerResult: options.workerResult,
 		artifactsDir: options.artifactsDir,
 	};
 
@@ -6163,6 +6185,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
+					workerResult: options.workerResult !== undefined,
 					pendingJobs: pendingJobs?.mode,
 					ircEnabled,
 					ircRoot: {},
@@ -6372,6 +6395,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				cacheRetention: options.cacheRetentionOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
+				workerResult: options.workerResult,
 				// Marks a workpool worker for its whole life, so a revival keeps its `yield` shape.
 				workPoolYieldItems: options.workPoolYieldItems && [...options.workPoolYieldItems],
 				restrictToolNames: restrictToolNames || undefined,
@@ -6666,6 +6690,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
+			workerResult: options.workerResult,
 			signal,
 			artifactsDir: options.artifactsDir,
 			eventBus: options.eventBus,

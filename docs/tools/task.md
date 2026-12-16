@@ -78,7 +78,9 @@ Set `workerResult: "status"` on a spawn to ask for a validated report. An ordina
 {"status":"needs_parent","summary":"Choose the deployment region.","evidence":["Both regions passed preflight."],"requestedActions":["Choose a region"]}
 ```
 
-`status` is `completed`, `blocked`, `retryable` or `needs_parent`. Use nonblank text for `summary` and each entry in `evidence` and `requestedActions`; use `[]` for an empty list. Explanations default to English between agents but can be in any language. A report is separate from the job's execution state. It never schedules a retry, authorizes an action or overrides a provider error.
+`status` is `completed`, `blocked`, `retryable` or `needs_parent`. Use nonblank text for `summary` and each entry in `evidence` and `requestedActions`; use `[]` for an empty list. The report must be yielded as the object itself: a JSON-encoded string is refused, not decoded. Explanations default to English between agents but can be in any language. A report is separate from the job's execution state. It never schedules a retry, authorizes an action or overrides a provider error.
+
+The opt-in belongs to that one spawn: the child's own `task` spawns never inherit the report schema or its strict mode, and a revived child keeps its opt-in. A conflicting item (`outputSchema` or a permissive `schemaMode` next to `workerResult`) refuses the whole call before anything is dispatched. With speculative launch, an earlier item may already have started while the call streamed; the refused call then aborts it like any other invalid call, and nothing is adopted or delivered.
 
 ## Outputs
 
