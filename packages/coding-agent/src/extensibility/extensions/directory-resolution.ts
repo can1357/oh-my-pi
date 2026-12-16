@@ -8,6 +8,18 @@ export interface ExtensionDirectoryResolution {
 	declared: boolean;
 	/** Existing files selected by the authoritative manifest or directory conventions. */
 	files: string[];
+	/** Packages whose manifests declared some of `files`; convention-selected files belong to none. */
+	packages: ExtensionPackage[];
+}
+
+/** Package whose package.json `omp`/`pi` manifest declared extension entries. */
+export interface ExtensionPackage {
+	/** Manifest `name`, else package.json `name`, else the package directory's name. */
+	name: string;
+	/** Manifest `description`. */
+	description?: string;
+	/** Declared entries that exist. */
+	files: string[];
 }
 
 /** Source-specific suffix, ordering, and error policies for extension discovery. */
@@ -55,7 +67,7 @@ function readDeclaredManifestEntries(
 		raw = fs.readFileSync(packageJsonPath, "utf8");
 	} catch (error) {
 		if (!isUnavailable(error)) options.onReadError?.(packageJsonPath, error);
-		return { declared: false, files: [] };
+		return { declared: false, files: [], packages: [] };
 	}
 
 	let pkg: unknown;
@@ -63,13 +75,16 @@ function readDeclaredManifestEntries(
 		pkg = JSON.parse(raw);
 	} catch (error) {
 		options.onReadError?.(packageJsonPath, error);
-		return { declared: false, files: [] };
+		return { declared: false, files: [], packages: [] };
 	}
 
 	const manifest = isRecord(pkg) ? (pkg.omp ?? pkg.pi) : undefined;
-	const entries = isRecord(manifest) ? manifest.extensions : undefined;
+	if (!isRecord(pkg) || !isRecord(manifest)) {
+		return { declared: false, files: [], packages: [] };
+	}
+	const entries = manifest.extensions;
 	if (!Array.isArray(entries) || entries.length === 0) {
-		return { declared: false, files: [] };
+		return { declared: false, files: [], packages: [] };
 	}
 
 	const files: string[] = [];
@@ -91,7 +106,11 @@ function readDeclaredManifestEntries(
 			files.push(candidate);
 		}
 	}
-	return { declared: true, files };
+	const name = [manifest.name, pkg.name].find(
+		(value): value is string => typeof value === "string" && value.length > 0,
+	);
+	const description = typeof manifest.description === "string" ? manifest.description : undefined;
+	return { declared: true, files, packages: [{ name: name ?? path.basename(dir), description, files }] };
 }
 
 /**
@@ -107,18 +126,19 @@ export function resolveExtensionDirectory(
 	if (manifest.declared) return manifest;
 
 	const directIndex = findExtensionDirectoryIndex(dir, options.indexNames, options);
-	if (directIndex) return { declared: false, files: [directIndex] };
+	if (directIndex) return { declared: false, files: [directIndex], packages: [] };
 
 	let children: string[];
 	try {
 		children = fs.readdirSync(dir);
 	} catch (error) {
 		if (!isUnavailable(error)) options.onReadError?.(dir, error);
-		return { declared: false, files: [] };
+		return { declared: false, files: [], packages: [] };
 	}
 	if (options.sortChildren) children.sort();
 
 	const files: string[] = [];
+	const packages: ExtensionPackage[] = [];
 	for (const child of children) {
 		const childPath = path.join(dir, child);
 		let stats: fs.Stats;
@@ -133,6 +153,7 @@ export function resolveExtensionDirectory(
 			const childManifest = readDeclaredManifestEntries(childPath, options);
 			if (childManifest.declared) {
 				files.push(...childManifest.files);
+				packages.push(...childManifest.packages);
 				continue;
 			}
 			const index = findExtensionDirectoryIndex(childPath, options.indexNames, options);
@@ -141,5 +162,5 @@ export function resolveExtensionDirectory(
 			files.push(childPath);
 		}
 	}
-	return { declared: false, files };
+	return { declared: false, files, packages };
 }

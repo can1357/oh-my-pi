@@ -149,12 +149,23 @@ other discovery subsystems.
 For ambient extension modules, installed-plugin entries, and entries expanded
 from configured directories, `disabledExtensions` filters by extension id format:
 
-- `extension-module:<derivedName>`
+- `extension-module:<name>`
 
-`derivedName` is based on entry path (`getExtensionNameFromPath`), for example:
+For native extension modules and convention-selected entries of configured
+directories (a directory index or one-level scan without a declaring
+`package.json`), `name` comes from the entry path (`getExtensionNameFromPath`):
 
 - `/x/foo.ts` -> `foo`
 - `/x/bar/index.ts` -> `bar`
+
+Installed-plugin entries and entries a configured directory's `package.json`
+declares take the package's name: `omp.name` (or `pi.name`), else the
+`package.json` `name` (for a configured package without either, its directory
+name). A package that declares several entries appends each entry's path-derived
+name:
+
+- `omp-caveman` declaring `./src/index.ts` -> `omp-caveman`
+- `my-pkg` declaring `./a.ts` and `./b/index.ts` -> `my-pkg/a`, `my-pkg/b`
 
 Example:
 

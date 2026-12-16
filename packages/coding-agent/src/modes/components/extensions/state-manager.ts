@@ -22,7 +22,7 @@ import {
 	isProviderEnabled,
 	loadCapability,
 } from "../../../discovery";
-import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
+import { createSourceMeta } from "../../../discovery/helpers";
 import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
 import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
 import type { MCPDroppedServer } from "../../../mcp/transforms";
@@ -91,7 +91,8 @@ async function loadPackageModules(
 		if (seen.has(key)) continue;
 		seen.add(key);
 		modules.push({
-			name: getExtensionNameFromPath(entry.path),
+			name: entry.name,
+			description: entry.description,
 			path: entry.path,
 			level: entry.level,
 			_source: { ...createSourceMeta(PACKAGE_MODULE_PROVIDER, entry.path, entry.level), providerName },
@@ -211,7 +212,7 @@ export async function loadAllExtensions(
 				nativeModules,
 				effectiveDisabledIds,
 			);
-			addItems(packageModules, "extension-module", { itemGateOnly: true });
+			addItems(packageModules, "extension-module", { itemGateOnly: true, getDescription: m => m.description });
 		}
 	} catch (error) {
 		logger.warn("Failed to load extension-modules capability", { error: String(error) });
