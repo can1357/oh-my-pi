@@ -666,13 +666,13 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
 	// Live voice
-	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
+	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {
 			id?: string;
 			type: "response";
 			command: "live_connect";
 			success: true;
-			data: { voice: string; sdpAnswer: string };
+			data: { voice?: string; sdpAnswer: string };
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	| { id?: string; type: "response"; command: "live_mute"; success: true; data: { muted: boolean } }
@@ -859,6 +859,10 @@ export type RpcExtensionUIRequest =
 			markableCount?: number;
 			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 			approval?: boolean;
+			/** On a tool approval: the id of the tool call it gates. */
+			toolCallId?: string;
+			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+			parentToolCallId?: string;
 			timeout?: number;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }

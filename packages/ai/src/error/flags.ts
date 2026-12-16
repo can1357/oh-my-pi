@@ -255,13 +255,15 @@ export const TRANSIENT_TRANSPORT_PATTERN =
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
-	/\b(?:malformed[_. ]?(?:function[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
+	/\b(?:malformed[_. ]?(?:(?:function|tool)[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
 const PROVIDER_FINISH_ERROR_PATTERN = /\bProvider (?:returned error finish_reason|finish_reason:\s*error)\b/i;
 const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i;
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
 export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
+/** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
+const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
@@ -688,8 +690,13 @@ function isProviderFinishErrorText(text: string): boolean {
 	return PROVIDER_FINISH_ERROR_PATTERN.test(text);
 }
 
+/** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
+export function isPromptPolicyRefusal(text: string): boolean {
+	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+}
+
 function isContentBlockedText(text: string): boolean {
-	return CONTENT_FILTER_PATTERN.test(text);
+	return CONTENT_FILTER_PATTERN.test(text) || isPromptPolicyRefusal(text);
 }
 
 function matchesOverflowText(text: string): boolean {

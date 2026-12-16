@@ -177,8 +177,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
-		syncAfterModelChange: async () => {},
-		refreshBaseSystemPrompt: async () => {},
+		reconcileHead: async () => {},
+		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
@@ -418,7 +418,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					await releaseRestore.promise;
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				syncStarted.resolve();
 				await releaseSync.promise;
 			};
@@ -491,7 +491,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				await releaseSync.promise;
 			};
 			host.emitSessionEvent = async event => {
@@ -580,7 +580,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const secondSyncStarted = Promise.withResolvers<void>();
 			const releaseSecondSync = Promise.withResolvers<void>();
 			let syncCalls = 0;
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				syncCalls++;
 				if (syncCalls === 1) {
 					secondSyncStarted.resolve();
@@ -645,7 +645,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			host.setModelWithProviderSessionReset = async nextModel => {
 				activeModel = nextModel;
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				syncCalls++;
 				if (syncCalls === 2) {
 					restoreSyncStarted.resolve();
@@ -811,7 +811,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				await releaseSync.promise;
 			};
 			host.emitSessionEvent = async event => {
@@ -878,12 +878,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
-				syncStarted.resolve();
-				await releaseSync.promise;
-			};
-			host.refreshBaseSystemPrompt = async () => {
-				promptRebuilds += 1;
+			let headCalls = 0;
+			host.reconcileHead = async () => {
+				headCalls += 1;
+				if (headCalls === 1) {
+					syncStarted.resolve();
+					await releaseSync.promise;
+				}
 			};
 			const recovery = new TurnRecovery(host);
 			const controller = new AbortController();
@@ -903,20 +904,25 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			await syncStarted.promise;
 			// The cancellation lands inside the post-swap synchronization, but a newer
 			// effort-only selection also landed there: it advanced the fallback epoch
-			// without swapping the model, so the rollback no longer owns the session.
+			// without swapping the model, so the rollback no longer owns the effort.
 			controller.abort();
 			recovery.noteExternalThinkingSelection();
 			releaseSync.resolve();
 			const committed = await applying;
 
-			expect(committed).toBe(false);
-			// The newer selection owns model and effort: the rollback must not restore
-			// the primary, rejournal the cancelled hop's effort, discard the hop's
-			// entry, or rebuild the stale prompt surface.
+			// The candidate is installed and unrecorded, so the continuation must
+			// finish the model transaction instead of abandoning it: journal, attribute
+			// and synchronize, and keep the candidate so cooldown-based restoration can
+			// still run — without writing the fallback effort over the user's newer
+			// selection.
+			expect(committed).toBe(true);
 			expect(activeModel).toBe(fallback);
+			expect(modelChanges).toHaveLength(1);
+			// The hop's own effort write happened before the newer selection landed;
+			// the rollback must not add the cancelled hop's saved level on top.
 			expect(thinkingChanges).toHaveLength(1);
 			expect(discardedEntry.value).toBeNull();
-			expect(promptRebuilds).toBe(0);
+			expect(headCalls).toBe(1);
 		});
 
 		it("completes the model transaction after an effort-only epoch bump", async () => {
@@ -948,7 +954,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				syncStarted.resolve();
 				await releaseSync.promise;
 			};
@@ -1025,7 +1031,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					swapCompleted.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {};
+			host.reconcileHead = async () => {};
 			host.emitSessionEvent = async (event: never) => {
 				emittedEvents.push((event as { type: string }).type);
 			};
@@ -1110,7 +1116,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				await releaseSync.promise;
 			};
 			const recovery = new TurnRecovery(host);
@@ -1137,118 +1143,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			// The newer tier entry survived the discard, so the preserved snapshot
 			// must not be replayed over it: no re-journal happens.
 			expect(rejournalledTiers).toEqual([]);
-		});
-
-		it("forwards an ownership predicate to the stale prompt rebuild during cancellation rollback", async () => {
-			const fallback = getBundledModel("openai", "gpt-4o-mini");
-			if (!fallback) throw new Error("Expected bundled fallback model");
-			let activeModel = model;
-			const fallbackApplied = Promise.withResolvers<void>();
-			const releaseSync = Promise.withResolvers<void>();
-			const commitIfReceived = { value: false };
-			const host = createHost(model);
-			host.model = () => activeModel;
-			host.sessionManager = {
-				appendModelChange: (selector: string) => `model-change`,
-				getLeafId: () => "model-change",
-				discardEntryDurably: async () => {},
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = () => {};
-			host.setModelWithProviderSessionReset = async nextModel => {
-				activeModel = nextModel;
-				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-					fallbackApplied.resolve();
-				}
-			};
-			host.syncAfterModelChange = async () => {
-				await releaseSync.promise;
-			};
-			host.refreshBaseSystemPrompt = async (commitIf?: () => boolean) => {
-				commitIfReceived.value = typeof commitIf === "function";
-			};
-			const recovery = new TurnRecovery(host);
-			const controller = new AbortController();
-			const applying = recovery.applyRetryFallbackCandidate(
-				"default",
-				{
-					raw: `${fallback.provider}/${fallback.id}`,
-					provider: fallback.provider,
-					id: fallback.id,
-					thinkingLevel: undefined,
-				},
-				`${model.provider}/${model.id}`,
-				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-
-			await fallbackApplied.promise;
-			controller.abort();
-			releaseSync.resolve();
-			const committed = await applying;
-
-			expect(committed).toBe(false);
-			expect(activeModel).toBe(model);
-			// The rollback rebuilds the previous model's prompt surface through the
-			// ownership predicate, so a newer selection landing mid-render is rejected
-			// before it can journal a stale prompt.
-			expect(commitIfReceived.value).toBe(true);
-		});
-
-		it("keeps the rollback prompt repair committable across an effort-only generation bump", async () => {
-			const fallback = getBundledModel("openai", "gpt-4o-mini");
-			if (!fallback) throw new Error("Expected bundled fallback model");
-			let activeModel = model;
-			const fallbackApplied = Promise.withResolvers<void>();
-			const releaseSync = Promise.withResolvers<void>();
-			const commitVerdicts: boolean[] = [];
-			const host = createHost(model);
-			host.model = () => activeModel;
-			host.sessionManager = {
-				appendModelChange: () => `model-change`,
-				getLeafId: () => "model-change",
-				discardEntryDurably: async () => {},
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = () => {};
-			host.setModelWithProviderSessionReset = async nextModel => {
-				activeModel = nextModel;
-				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-					fallbackApplied.resolve();
-				}
-			};
-			host.syncAfterModelChange = async () => {
-				await releaseSync.promise;
-			};
-			host.refreshBaseSystemPrompt = async (commitIf?: () => boolean) => {
-				// The user's effort-only choice lands while the rebuild awaits: it
-				// advances the fallback generation without changing the model.
-				recovery.noteExternalThinkingSelection();
-				commitVerdicts.push(commitIf?.() ?? false);
-			};
-			const recovery = new TurnRecovery(host);
-			const controller = new AbortController();
-			const applying = recovery.applyRetryFallbackCandidate(
-				"default",
-				{
-					raw: `${fallback.provider}/${fallback.id}`,
-					provider: fallback.provider,
-					id: fallback.id,
-					thinkingLevel: undefined,
-				},
-				`${model.provider}/${model.id}`,
-				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-
-			await fallbackApplied.promise;
-			controller.abort();
-			releaseSync.resolve();
-			const committed = await applying;
-
-			expect(committed).toBe(false);
-			expect(activeModel).toBe(model);
-			// The effort-only bump must not reject the repair: the restored model is
-			// still current, so the rebuild commits the previous model's prompt surface.
-			expect(commitVerdicts).toEqual([true]);
 		});
 
 		it("rejournals a service-tier choice that landed inside a discarded rollback hop", async () => {
@@ -1286,7 +1180,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					fallbackApplied.resolve();
 				}
 			};
-			host.syncAfterModelChange = async () => {
+			host.reconcileHead = async () => {
 				await releaseSync.promise;
 			};
 			const recovery = new TurnRecovery(host);
