@@ -21,7 +21,7 @@
  * `omp.activity` (`panel.ts`), the `omp.custom` frame (`frame.ts`) and the
  * `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`).
  */
-import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -31,7 +31,7 @@ import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import { FleetReceipt, receiptLine } from "../../fleet/thread";
-import type { Receipt } from "../../fleet/types";
+import { jobRunKey, type Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
@@ -66,6 +66,8 @@ function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boo
 export interface AsyncResultJob {
 	readonly jobId?: string;
 	readonly type?: string;
+	/** When its run settled (epoch ms): with `jobId`, the run a receipt names ({@link jobRunKey}). */
+	readonly endTime?: number;
 	/** How it ended (`completed`, `failed`, `cancelled`); older sessions did not record it. */
 	readonly status?: string;
 	readonly label?: string;
@@ -129,33 +131,51 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
 };
 
-/** Rows of an `async-result` message; `indent` pads them (default 1). */
-export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
-	const symbols = currentTheme().symbols;
+/**
+ * Rows of an `async-result` message; `indent` pads them (default 1). A job run whose receipt is in
+ * the transcript (`receipted`, by {@link jobRunKey}: a subagent's result card) draws no outcome row
+ * here, only its notes.
+ */
+export function asyncResultRows(
+	details: AsyncResultDetails | undefined,
+	indent?: number,
+	receipted?: (run: string) => boolean,
+): StatusRow[] {
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
-		const jobId = job.jobId ?? "unknown";
-		const type = job.type ?? "job";
-		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
-		const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
-		rows.push({
-			parts: [
-				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
-				{ text: `[${type}]`, color: "dim" },
-				{ text: jobId, color: "accent" },
-				duration ? { text: `(${duration})`, color: "dim" } : undefined,
-			],
-			indent,
-			native: {
-				tone: outcome.tone,
-				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
-			},
-		});
+		const hasReceipt =
+			receipted !== undefined &&
+			job.jobId !== undefined &&
+			job.endTime !== undefined &&
+			receipted(jobRunKey(job.jobId, job.endTime));
+		if (!hasReceipt) rows.push(jobOutcomeRow(job, indent));
 		rows.push(...jobNotes(job, indent));
 	}
 	const note = deliveryNote(details, indent);
 	if (note) rows.push(note);
 	return rows;
+}
+
+/** A finished job's `✔ Background job completed [type] id (duration)` row. */
+function jobOutcomeRow(job: AsyncResultJob, indent: number | undefined): StatusRow {
+	const symbols = currentTheme().symbols;
+	const jobId = job.jobId ?? "unknown";
+	const type = job.type ?? "job";
+	const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+	const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
+	return {
+		parts: [
+			{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
+			{ text: `[${type}]`, color: "dim" },
+			{ text: jobId, color: "accent" },
+			duration ? { text: `(${duration})`, color: "dim" } : undefined,
+		],
+		indent,
+		native: {
+			tone: outcome.tone,
+			message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
+		},
+	};
 }
 
 /** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
@@ -182,20 +202,27 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
  * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
  * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden.
+ * draws nothing; a delivery with nothing else is hidden. The terminal skips the outcome row of a
+ * job run whose receipt the shown transcript holds as well (that receipt is its one result card),
+ * but keeps the run's notes; the rows follow as that receipt comes and goes.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
 	indent?: number;
 	visible: Reactive<boolean>;
+	receipted?: (run: string) => boolean;
 }): JSXNode {
 	const { details, indent } = props;
 	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
+	const rows = computed(() => asyncResultRows(details, indent, props.receipted));
 	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
-			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
+		<ToolActivity
+			visible={() => read(props.visible) && !(nativeRendering() ? empty : rows().length === 0)}
+			chatPart="note"
+		>
+			<col role="omp.status-block" term={() => ({ rows: rows() })}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
 					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
@@ -216,6 +243,8 @@ export interface AsyncResultProps {
 	/** The extension renderer registered for `async-result`: it owns the card. */
 	readonly renderer?: FrameRenderer;
 	readonly onToggle?: (expanded: boolean) => void;
+	/** Whether a job run's receipt ({@link jobRunKey}: a subagent's result card) is in the transcript. */
+	readonly receipted?: (run: string) => boolean;
 }
 
 /**
@@ -226,8 +255,10 @@ export interface AsyncResultProps {
 export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
 	const custom = props.renderer;
-	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
-	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
+	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} receipted={props.receipted} />;
+	const fallback = (): JSXNode => (
+		<AsyncResultBlock details={details} indent={0} visible={props.visible} receipted={props.receipted} />
+	);
 	const renderer: FrameRenderer = expanded => {
 		try {
 			return custom(expanded) ?? fallback();

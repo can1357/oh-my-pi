@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `formatElapsed` to format a running duration as `12.3s`, `4m 05s` or `1h 02m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed

@@ -12,8 +12,10 @@
  *   addressee's state.
  * - **Receipts.** A background job of the main agent (a background subagent's, or a command's)
  *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
- *   as a display-only message (never in the model's context).
+ *   as a display-only message (never in the model's context). The job runs whose receipt the
+ *   shown transcript holds are read off its blocks, as its cards are ({@link FleetThreads.receipted}).
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	type Accessor,
 	batch,
@@ -30,6 +32,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { TanResultDetails } from "../session/transcript/messages";
+import { structuredReport, structuredSummary } from "../task/report-summary";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
 import { shellStep } from "../tools/shell-commands";
@@ -41,6 +44,7 @@ import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	type FleetMentions,
 	type FleetSentDetails,
+	jobRunKey,
 	type Receipt,
 	type FleetView,
 	type JobRun,
@@ -83,6 +87,8 @@ export interface FleetThreadsHost<Block> {
 	readonly transcript: Accessor<readonly Block[]>;
 	/** The tool card registered on a block, if it has one. */
 	toolCall(block: Block): ToolCall | undefined;
+	/** The message a block shows, if it shows one: a receipt's names the job run it settled. */
+	message(block: Block): AgentMessage | undefined;
 	/** Receipts are drawn: a native host draws the tray. */
 	receipts(): boolean;
 	/** Draw `row` at the end of the main transcript now and record it in the session. */
@@ -113,14 +119,28 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
+/** The job run ({@link jobRunKey}) an agent's receipt names, when `message` is one. */
+function receiptRun(message: AgentMessage | undefined): string | undefined {
+	if (message?.role !== "custom" || message.customType !== FLEET_RECEIPT_MESSAGE_TYPE) return undefined;
+	const details = message.details as Receipt | undefined;
+	return details?.kind === "agent" ? details.run : undefined;
+}
+
+/** Where a task result cut to its preview keeps the whole output (`<preview full-output="agent://…">`). */
+const FULL_OUTPUT = /<preview\b[^>]*\bfull-output="([^"]+)"/;
+
+/** What `task-summary.md` may put after a block's closing line: the next block or the envelope's end. */
+const ENVELOPE_NEXT = String.raw`(?=<(?:output|preview|handed-off-jobs|merge-summary)\b|</task-result>|$)`;
+
 /**
  * The lines inside the first of `tags` that holds text in a task result's
  * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
- * `text` is no envelope.
+ * `text` is no envelope. A block ends at its last closing line the envelope
+ * continues after, so a report quoting `</output>` keeps its rest.
  */
 function envelope(text: string, tags: readonly string[]): string[] {
 	for (const tag of tags) {
-		const body = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`).exec(text)?.[1];
+		const body = new RegExp(String.raw`<${tag}\b[^>]*>([\s\S]*)\n?</${tag}>\s*${ENVELOPE_NEXT}`).exec(text)?.[1];
 		if (body?.trim()) return body.split("\n");
 	}
 	return [];
@@ -285,6 +305,10 @@ export class FleetThreads<Block> implements FleetView {
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
+	/** Job runs ({@link jobRunKey}) whose receipt the shown transcript holds: indexed with its cards. */
+	readonly #receipted = new Set<string>();
+	/** Bumped whenever {@link #receipted} changes: {@link FleetThreads.receipted} reads it. */
+	readonly #receiptsTick = signal(0);
 	readonly #edits = new Map<string, EditTally>();
 	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
 	readonly #tallied = new WeakSet<object>();
@@ -366,6 +390,11 @@ export class FleetThreads<Block> implements FleetView {
 
 	openMention(ref: string): void {
 		this.#host.act("fleet.open", ref);
+	}
+
+	receipted(run: string): boolean {
+		this.#receiptsTick();
+		return this.#receipted.has(run);
 	}
 
 	job(id: string): JobRun | undefined {
@@ -514,12 +543,21 @@ export class FleetThreads<Block> implements FleetView {
 			this.#cardRoutes.update(n => n + 1);
 			start = 0;
 		}
+		let receipts = start === 0 && this.#receipted.size > 0;
+		if (start === 0) this.#receipted.clear();
 		runWithOwner(this.#cardScope, () => {
 			for (let i = start; i < blocks.length; i++) {
-				const call = this.#host.toolCall(blocks[i]!);
+				const block = blocks[i]!;
+				const call = this.#host.toolCall(block);
 				if (call) this.#indexCard(call, i);
+				const run = receiptRun(this.#host.message(block));
+				if (run !== undefined && !this.#receipted.has(run)) {
+					this.#receipted.add(run);
+					receipts = true;
+				}
 			}
 		});
+		if (receipts) this.#receiptsTick.update(n => n + 1);
 	}
 
 	#indexCard(call: ToolCall, index: number): void {
@@ -648,10 +686,32 @@ export class FleetThreads<Block> implements FleetView {
 		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
 		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
 		const report = envelope(text, ["output", "preview"]);
+		const error = envelope(text, ["error"]);
+		// Structured output reads as JSON: the summary names its fields, the card pretty-prints it.
+		const data = job.structured?.data;
+		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
+		// A permissive yield accepted against its schema leads with what the check found.
+		const check = job.structured;
+		const checkError = check?.error && check.status !== "valid" ? sanitizeText(check.error) : "";
+		const checkNote =
+			checkError && check?.status === "invalid" ? `Output does not match its schema: ${checkError}` : checkError;
 		const summary =
 			status === "failed"
-				? why || reportLine(envelope(text, ["error"])) || reportLine(report) || reportLine(text.split("\n"))
-				: reportLine(report) || plainLine(session?.progress?.recentOutput ?? []) || reportLine(text.split("\n"));
+				? why || reportLine(error) || reportLine(report) || reportLine(text.split("\n"))
+				: checkNote ||
+					(structured ? structuredSummary(structured) : reportLine(report)) ||
+					plainLine(session?.progress?.recentOutput ?? []) ||
+					reportLine(text.split("\n"));
+		// A report cut to its preview points at the agent's full output; a whole `<output>` may quote a
+		// preview of its own, which names no output of this run.
+		const fullOutput = envelope(text, ["output"]).length === 0 ? FULL_OUTPUT.exec(text)?.[1] : undefined;
+		const textBody = (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
+		const body = structured
+			? JSON.stringify(structured, null, 2)
+			: fullOutput
+				? `${textBody}\n\n…\n\nFull output: \`${fullOutput}\``
+				: textBody;
+		const model = session?.progress?.resolvedModelIdentity ?? session?.progress?.resolvedModel;
 		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
@@ -661,6 +721,9 @@ export class FleetThreads<Block> implements FleetView {
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
 			summary: receiptLine(summary),
+			...(model ? { model } : {}),
+			...(body ? { report: body } : {}),
+			...(job.endTime !== undefined ? { run: jobRunKey(job.id, job.endTime) } : {}),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {
