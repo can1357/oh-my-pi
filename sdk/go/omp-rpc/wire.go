@@ -2225,6 +2225,28 @@ func (v *SubagentStatus) UnmarshalJSON(data []byte) error {
 	return unknownValue("SubagentStatus", s)
 }
 
+type AsyncJobStatus string
+
+const (
+	AsyncJobStatusRunning   AsyncJobStatus = "running"
+	AsyncJobStatusCompleted AsyncJobStatus = "completed"
+	AsyncJobStatusFailed    AsyncJobStatus = "failed"
+	AsyncJobStatusCancelled AsyncJobStatus = "cancelled"
+)
+
+func (v *AsyncJobStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AsyncJobStatus")
+	if err != nil {
+		return err
+	}
+	switch value := AsyncJobStatus(s); value {
+	case AsyncJobStatusRunning, AsyncJobStatusCompleted, AsyncJobStatusFailed, AsyncJobStatusCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("AsyncJobStatus", s)
+}
+
 type TodoItem struct {
 	Content string     `json:"content"`
 	Status  TodoStatus `json:"status"`
@@ -2873,6 +2895,8 @@ type SessionState struct {
 	QueuedMessageCount int64         `json:"queuedMessageCount"`
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
+	// Running background jobs: the `running` rows of `get_jobs`.
+	AsyncJobCount int64 `json:"asyncJobCount"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
 	IsSettled      bool                `json:"isSettled"`
 	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
@@ -2925,6 +2949,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("messageCount", &out.MessageCount, `0`)
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
+	d.defaulted("asyncJobCount", &out.AsyncJobCount, `0`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
 	d.defaulted("todoPhases", &out.TodoPhases, `[]`)
@@ -3832,6 +3857,85 @@ func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("reset", &out.Reset)
 	d.required("entries", &out.Entries)
 	d.required("messages", &out.Messages)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// An agent owning listed jobs, or an ancestor linking one to the session.
+type AsyncJobAgent struct {
+	ID       string  `json:"id"`
+	ParentID *string `json:"parentId,omitempty"`
+}
+
+func (v *AsyncJobAgent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJobAgent", v.decodeFrom)
+}
+
+func (v *AsyncJobAgent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJobAgent
+	d := fieldDecoder{raw: raw, owner: "AsyncJobAgent"}
+	d.required("id", &out.ID)
+	d.optional("parentId", &out.ParentID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A background job as `/jobs` lists it.
+type AsyncJob struct {
+	ID string `json:"id"`
+	// Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job.
+	Type   string         `json:"type"`
+	Status AsyncJobStatus `json:"status"`
+	Label  string         `json:"label"`
+	// Epoch ms the job started.
+	StartTime float64 `json:"startTime"`
+	// How long the job has run: until `endTime` once settled, else until this snapshot.
+	ElapsedMs float64 `json:"elapsedMs"`
+	// What the model said the call is for; `/jobs` leads its rows with it.
+	Intent *string `json:"intent,omitempty"`
+	// Full command line of a job that runs a process; `label` is cut to 120 characters.
+	Command *string `json:"command,omitempty"`
+	// One line on what a long command does and when it ends, while job widgets are on.
+	Caption *string `json:"caption,omitempty"`
+	// Registry id of the agent that owns the job; a subagent's jobs name the subagent.
+	OwnerID *string `json:"ownerId,omitempty"`
+	// Subagent a task job runs.
+	AgentID *string `json:"agentId,omitempty"`
+	// A running task's current step in its own words, one line.
+	Stage *string `json:"stage,omitempty"`
+	// A running task's latest completion self-estimate, 0-100.
+	CompletionPercent *float64 `json:"completionPercent,omitempty"`
+	// Epoch ms the job settled; absent while it runs.
+	EndTime *float64 `json:"endTime,omitempty"`
+}
+
+func (v *AsyncJob) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJob", v.decodeFrom)
+}
+
+func (v *AsyncJob) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJob
+	d := fieldDecoder{raw: raw, owner: "AsyncJob"}
+	d.required("id", &out.ID)
+	d.required("type", &out.Type)
+	d.required("status", &out.Status)
+	d.required("label", &out.Label)
+	d.required("startTime", &out.StartTime)
+	d.required("elapsedMs", &out.ElapsedMs)
+	d.optional("intent", &out.Intent)
+	d.optional("command", &out.Command)
+	d.optional("caption", &out.Caption)
+	d.optional("ownerId", &out.OwnerID)
+	d.optional("agentId", &out.AgentID)
+	d.optional("stage", &out.Stage)
+	d.optional("completionPercent", &out.CompletionPercent)
+	d.optional("endTime", &out.EndTime)
 	if d.err != nil {
 		return d.err
 	}
@@ -5571,6 +5675,32 @@ func (v *SessionSettledEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v SessionSettledEvent) MarshalJSON() ([]byte, error) {
 	type plain SessionSettledEvent
 	return encodeObject(plain(v), `"type":"session_settled"`, nil)
+}
+
+// The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second.
+type AsyncJobsUpdateEvent struct {
+	Jobs []AsyncJob `json:"jobs"`
+}
+
+func (v *AsyncJobsUpdateEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJobsUpdateEvent", v.decodeFrom)
+}
+
+func (v *AsyncJobsUpdateEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJobsUpdateEvent
+	d := fieldDecoder{raw: raw, owner: "AsyncJobsUpdateEvent"}
+	d.constant("type", "async_jobs_update")
+	d.required("jobs", &out.Jobs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AsyncJobsUpdateEvent) MarshalJSON() ([]byte, error) {
+	type plain AsyncJobsUpdateEvent
+	return encodeObject(plain(v), `"type":"async_jobs_update"`, nil)
 }
 
 type ExtensionError struct {
@@ -7606,6 +7736,7 @@ type RpcNotificationVariant interface {
 func (ReadyEvent) isRpcNotification()                   {}
 func (PromptResultEvent) isRpcNotification()            {}
 func (SessionSettledEvent) isRpcNotification()          {}
+func (AsyncJobsUpdateEvent) isRpcNotification()         {}
 func (ExtensionError) isRpcNotification()               {}
 func (ExtensionUiRequest) isRpcNotification()           {}
 func (AvailableCommandsUpdateEvent) isRpcNotification() {}
@@ -7683,6 +7814,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[PromptResultEvent](raw)
 	case "session_settled":
 		value, err = decodeVariant[SessionSettledEvent](raw)
+	case "async_jobs_update":
+		value, err = decodeVariant[AsyncJobsUpdateEvent](raw)
 	case "extension_error":
 		value, err = decodeVariant[ExtensionError](raw)
 	case "extension_ui_request":
@@ -7826,6 +7959,7 @@ func (HostUriCancelRequest) isRpcServerFrame()         {}
 func (ReadyEvent) isRpcServerFrame()                   {}
 func (PromptResultEvent) isRpcServerFrame()            {}
 func (SessionSettledEvent) isRpcServerFrame()          {}
+func (AsyncJobsUpdateEvent) isRpcServerFrame()         {}
 func (ExtensionError) isRpcServerFrame()               {}
 func (ExtensionUiRequest) isRpcServerFrame()           {}
 func (AvailableCommandsUpdateEvent) isRpcServerFrame() {}
@@ -7913,6 +8047,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[PromptResultEvent](raw)
 	case "session_settled":
 		value, err = decodeVariant[SessionSettledEvent](raw)
+	case "async_jobs_update":
+		value, err = decodeVariant[AsyncJobsUpdateEvent](raw)
 	case "extension_error":
 		value, err = decodeVariant[ExtensionError](raw)
 	case "extension_ui_request":
@@ -8279,6 +8415,27 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 	var out CancelSubagentResult
 	d := fieldDecoder{raw: raw, owner: "CancelSubagentResult"}
 	d.required("cancelled", &out.Cancelled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetJobsResult struct {
+	Jobs   []AsyncJob      `json:"jobs"`
+	Agents []AsyncJobAgent `json:"agents"`
+}
+
+func (v *GetJobsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetJobsResult", v.decodeFrom)
+}
+
+func (v *GetJobsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetJobsResult
+	d := fieldDecoder{raw: raw, owner: "GetJobsResult"}
+	d.required("jobs", &out.Jobs)
+	d.required("agents", &out.Agents)
 	if d.err != nil {
 		return d.err
 	}
@@ -9006,6 +9163,13 @@ type SteerSubagentCommand struct {
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.
 func (c Commands) SteerSubagent(ctx context.Context, p SteerSubagentCommand) error {
 	return c.call(ctx, "steer_subagent", p, 0, nil)
+}
+
+// GetJobs sends "get_jobs": List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.
+func (c Commands) GetJobs(ctx context.Context) ([]AsyncJob, error) {
+	var out GetJobsResult
+	err := c.call(ctx, "get_jobs", nil, 0, &out)
+	return out.Jobs, err
 }
 
 // LiveStartCommand holds the parameters of "live_start".

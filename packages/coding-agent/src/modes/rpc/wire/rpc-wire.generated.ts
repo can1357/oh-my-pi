@@ -424,6 +424,8 @@ export type AgentSource = "bundled" | "user" | "project";
 
 export type SubagentStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 
+export type AsyncJobStatus = "running" | "completed" | "failed" | "cancelled";
+
 export interface TodoItem {
 	content: string;
 	status: TodoStatus;
@@ -601,6 +603,8 @@ export interface SessionState {
 	queuedMessageCount?: number;
 	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork?: boolean;
+	/** Running background jobs: the `running` rows of `get_jobs`. */
+	asyncJobCount?: number;
 	/** Idle with nothing queued or pending; same predicate as `session_settled`. */
 	isSettled?: boolean;
 	queuedMessages?: QueuedMessagesState;
@@ -910,6 +914,41 @@ export interface SubagentMessages {
 	reset: boolean;
 	entries: Record<string, unknown>[];
 	messages: AgentMessage[];
+}
+
+/** An agent owning listed jobs, or an ancestor linking one to the session. */
+export interface AsyncJobAgent {
+	id: string;
+	parentId?: string;
+}
+
+/** A background job as `/jobs` lists it. */
+export interface AsyncJob {
+	id: string;
+	/** Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job. */
+	type: string;
+	status: AsyncJobStatus;
+	label: string;
+	/** Epoch ms the job started. */
+	startTime: number;
+	/** How long the job has run: until `endTime` once settled, else until this snapshot. */
+	elapsedMs: number;
+	/** What the model said the call is for; `/jobs` leads its rows with it. */
+	intent?: string;
+	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
+	command?: string;
+	/** One line on what a long command does and when it ends, while job widgets are on. */
+	caption?: string;
+	/** Registry id of the agent that owns the job; a subagent's jobs name the subagent. */
+	ownerId?: string;
+	/** Subagent a task job runs. */
+	agentId?: string;
+	/** A running task's current step in its own words, one line. */
+	stage?: string;
+	/** A running task's latest completion self-estimate, 0-100. */
+	completionPercent?: number;
+	/** Epoch ms the job settled; absent while it runs. */
+	endTime?: number;
 }
 
 /** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
@@ -1301,6 +1340,12 @@ export interface PromptResultEvent {
 /** The session went quiet: the last run yielded and no background work can wake it. */
 export interface SessionSettledEvent {
 	type: "session_settled";
+}
+
+/** The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second. */
+export interface AsyncJobsUpdateEvent {
+	type: "async_jobs_update";
+	jobs: AsyncJob[];
 }
 
 export interface ExtensionError {
@@ -1788,7 +1833,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | AsyncJobsUpdateEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1952,6 +1997,11 @@ export interface CancelSubagentResult {
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
+}
+
+export interface GetJobsResult {
+	jobs: AsyncJob[];
+	agents: AsyncJobAgent[];
 }
 
 export interface LiveStartParams {
@@ -2229,6 +2279,7 @@ export interface RpcWireCommands {
 	get_subagent_messages: { params: GetSubagentMessagesParams; result: SubagentMessages };
 	cancel_subagent: { params: CancelSubagentParams; result: CancelSubagentResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
+	get_jobs: { params: undefined; result: GetJobsResult };
 	live_start: { params: LiveStartParams; result: LiveStartResult };
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
 	live_stop: { params: undefined; result: undefined };

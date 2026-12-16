@@ -55,6 +55,10 @@ export const frameDefs = {
 		{ type: "'session_settled'" },
 		"The session went quiet: the last run yielded and no background work can wake it.",
 	),
+	AsyncJobsUpdateEvent: doc(
+		{ type: "'async_jobs_update'", jobs: "AsyncJob[]" },
+		"The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second.",
+	),
 	ExtensionError: { type: "'extension_error'", extensionPath: "string", event: "string", error: "string" },
 	AvailableCommandsUpdateEvent: doc(
 		{ type: "'available_commands_update'", commands: "AvailableSlashCommand[]" },

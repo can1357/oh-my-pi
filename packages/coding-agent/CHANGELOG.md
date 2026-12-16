@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC `get_jobs` lists the background jobs `/jobs` reads, subagents' included, with each one's owner, intent, stage, completion estimate, elapsed time and caption, and `get_state` reports how many are running (`asyncJobCount`) ([#23327](https://github.com/can1357/oh-my-pi/pull/23327) by [@mttzzz](https://github.com/mttzzz))
+- RPC `async_jobs_update` pushes that background job list when a job starts, settles or its widget changes, at most four frames a second ([#23336](https://github.com/can1357/oh-my-pi/pull/23336) by [@mttzzz](https://github.com/mttzzz))
+- `ctx.getAsyncJobSnapshot()` rows carry a running task's `stage`, the subagent's current step, next to its `completionPercent` ([#23327](https://github.com/can1357/oh-my-pi/pull/23327) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

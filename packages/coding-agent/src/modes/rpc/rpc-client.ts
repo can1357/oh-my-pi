@@ -30,6 +30,9 @@ import {
 } from "./rpc-messages";
 import type {
 	RpcAbortAndRestoreQueueResult,
+	RpcAsyncJob,
+	RpcAsyncJobsResult,
+	RpcAsyncJobsUpdateFrame,
 	RpcAvailableCommandsUpdateFrame,
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
@@ -283,6 +286,10 @@ function isRpcAvailableCommandsUpdateFrame(value: unknown): value is RpcAvailabl
 	return value.type === "available_commands_update" && Array.isArray(value.commands);
 }
 
+function isRpcAsyncJobsUpdateFrame(value: unknown): value is RpcAsyncJobsUpdateFrame {
+	return isRecord(value) && value.type === "async_jobs_update" && Array.isArray(value.jobs);
+}
+
 function isRpcBtwDeltaFrame(value: unknown): value is RpcBtwDeltaFrame {
 	return (
 		isRecord(value) &&
@@ -363,6 +370,7 @@ export class RpcClient {
 	#subagentProgressListeners = new Set<RpcSubagentProgressListener>();
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
+	#asyncJobsUpdateListeners = new Set<(frame: RpcAsyncJobsUpdateFrame) => void>();
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
 	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
@@ -682,6 +690,12 @@ export class RpcClient {
 	onAvailableCommandsUpdate(listener: RpcAvailableCommandsUpdateListener): () => void {
 		this.#availableCommandsUpdateListeners.add(listener);
 		return () => this.#availableCommandsUpdateListeners.delete(listener);
+	}
+
+	/** Subscribe to `async_jobs_update` frames: the background job list whenever it changes. */
+	onAsyncJobsUpdate(listener: (frame: RpcAsyncJobsUpdateFrame) => void): () => void {
+		this.#asyncJobsUpdateListeners.add(listener);
+		return () => this.#asyncJobsUpdateListeners.delete(listener);
 	}
 
 	/** Subscribe to `btw_delta` frames: text appended to the running side question's answer. */
@@ -1023,6 +1037,21 @@ export class RpcClient {
 	async getSubagents(): Promise<RpcSubagentSnapshot[]> {
 		const response = await this.#send({ type: "get_subagents" });
 		return this.#getData<{ subagents: RpcSubagentSnapshot[] }>(response).subagents;
+	}
+
+	/**
+	 * Return the background jobs `/jobs` lists, subagents' included: running first, then recent.
+	 */
+	async getJobs(): Promise<RpcAsyncJob[]> {
+		return (await this.getJobTree()).jobs;
+	}
+
+	/**
+	 * Return the background jobs and the agent lineage `/jobs` uses to nest them.
+	 */
+	async getJobTree(): Promise<RpcAsyncJobsResult> {
+		const response = await this.#send({ type: "get_jobs" });
+		return this.#getData<RpcAsyncJobsResult>(response);
 	}
 
 	/**
@@ -1726,6 +1755,13 @@ export class RpcClient {
 		if (isRpcAvailableCommandsUpdateFrame(data)) {
 			for (const listener of this.#availableCommandsUpdateListeners) {
 				listener(data.commands);
+			}
+			return;
+		}
+
+		if (isRpcAsyncJobsUpdateFrame(data)) {
+			for (const listener of this.#asyncJobsUpdateListeners) {
+				listener(data);
 			}
 			return;
 		}

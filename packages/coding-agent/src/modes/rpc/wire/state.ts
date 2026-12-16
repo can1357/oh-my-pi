@@ -29,6 +29,7 @@ export const stateDefs = {
 	),
 	AgentSource: "'bundled' | 'user' | 'project'",
 	SubagentStatus: "'pending' | 'running' | 'completed' | 'failed' | 'aborted'",
+	AsyncJobStatus: "'running' | 'completed' | 'failed' | 'cancelled'",
 
 	TodoItem: {
 		content: "string",
@@ -211,6 +212,7 @@ export const stateDefs = {
 			),
 			false,
 		),
+		asyncJobCount: absentAs(doc("number.integer", "Running background jobs: the `running` rows of `get_jobs`."), 0),
 		isSettled: absentAs(
 			doc("boolean", "Idle with nothing queued or pending; same predicate as `session_settled`."),
 			false,
@@ -473,6 +475,35 @@ export const stateDefs = {
 			messages: "AgentMessage[]",
 		},
 		"Incremental subagent transcript read.",
+	),
+	AsyncJobAgent: doc(
+		{
+			id: "string",
+			"parentId?": "string",
+		},
+		"An agent owning listed jobs, or an ancestor linking one to the session.",
+	),
+	AsyncJob: doc(
+		{
+			id: "string",
+			type: doc(
+				"string",
+				"Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job.",
+			),
+			status: "AsyncJobStatus",
+			label: "string",
+			"intent?": doc("string", "What the model said the call is for; `/jobs` leads its rows with it."),
+			"command?": doc("string", "Full command line of a job that runs a process; `label` is cut to 120 characters."),
+			"caption?": doc("string", "One line on what a long command does and when it ends, while job widgets are on."),
+			"ownerId?": doc("string", "Registry id of the agent that owns the job; a subagent's jobs name the subagent."),
+			"agentId?": doc("string", "Subagent a task job runs."),
+			"stage?": doc("string", "A running task's current step in its own words, one line."),
+			"completionPercent?": doc("number", "A running task's latest completion self-estimate, 0-100."),
+			startTime: doc("number", "Epoch ms the job started."),
+			"endTime?": doc("number", "Epoch ms the job settled; absent while it runs."),
+			elapsedMs: doc("number", "How long the job has run: until `endTime` once settled, else until this snapshot."),
+		},
+		"A background job as `/jobs` lists it.",
 	),
 	BtwStatus: doc(
 		"'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",

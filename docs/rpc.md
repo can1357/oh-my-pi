@@ -101,6 +101,7 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
 15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
 16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_levels`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
+17.   Background job updates (`{ type: "async_jobs_update", jobs }`), pushed when a job starts, settles or its widget changes, at most four frames a second; see [Background jobs](#background-jobs)
 
 Protocol v2 may wrap oversized logical frames from these categories in `rpc_chunk` frames.
 
@@ -168,6 +169,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_subagent_messages", subagentId?: string, sessionFile?: string, fromByte?: number }`
 - `{ id?, type: "cancel_subagent", subagentId: string }`
 - `{ id?, type: "steer_subagent", subagentId: string, message: string }`
+- `{ id?, type: "get_jobs" }`
 
 ### Model
 
@@ -587,6 +589,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"messageCount": 0,
 	"queuedMessageCount": 0,
 	"hasPendingAsyncWork": false,
+	"asyncJobCount": 0,
 	"isSettled": true,
 	"queuedMessages": { "steering": [], "followUp": [] },
 	"todoPhases": [
@@ -1005,7 +1008,7 @@ Extension runner errors are emitted separately as:
 
 `message_start`, `message_update`, and `message_end` carry a `messageId` string assigned by RPC mode. One message keeps the same id from its start through every update to its end; ids are unique within the process. Records injected mid-stream (advisor cards, IRC messages) get their own id and do not disturb the id of the reply streaming around them.
 
-`set_event_filter` restricts which session event frames are written: pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to all events emitted through the session subscription, not just the common types listed above; every other outbound category (responses, `prompt_result`, `session_settled`, extension UI and host tool/URI requests, `extension_error`, `available_commands_update`, subagent frames, side-question frames, builtin slash-command side channels, and session-persistence and `btw-history` `notice` frames) is unaffected by this filter. Hosts that fail closed on unknown event kinds can pin the set they understand here instead of breaking when OMP adds an event.
+`set_event_filter` restricts which session event frames are written: pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to all events emitted through the session subscription, not just the common types listed above; every other outbound category (responses, `prompt_result`, `session_settled`, extension UI and host tool/URI requests, `extension_error`, `available_commands_update`, background job updates, subagent frames, side-question frames, builtin slash-command side channels, and session-persistence and `btw-history` `notice` frames) is unaffected by this filter. Hosts that fail closed on unknown event kinds can pin the set they understand here instead of breaking when OMP adds an event.
 
 The optional `messageUpdates: "delta"` projects only `message_update` frames to `{ type: "message_update", messageId, message: { role }, assistantMessageEvent }`: `assistantMessageEvent.partial` is omitted, while all other event fields (including subtype, `delta`, and `contentIndex`) are preserved, and enough is added to rebuild the message client-side. `text_start`, `thinking_start`, and `toolcall_start` carry `block`: the shell of the content block at `contentIndex`, with its streamed content emptied (`text` and `thinking` are `""`, a tool call's `arguments` are `{}`; its `id`, `name`, and other metadata are kept), so the deltas that follow always apply from empty. The server snapshots a block when it handles the event, not when the model emitted it, so a start's snapshot can already hold text that a later delta delivers; hence the emptying. `text_end` and `thinking_end` keep `content` and add `block`: the same block without its text, so its signature and other metadata (`textSignature`, `thinkingSignature`, ...) are available; rebuild the block as `{ ...block, text: content }` or `{ ...block, thinking: content }`. `image_end` carries the whole image as `content` and `toolcall_end` the whole tool call as `toolCall`; each is the block at `contentIndex`. A `start` (a restart of the streaming message within a turn) carries `message`: the whole message to restart from; that snapshot can likewise be ahead of the deltas that follow, so treat each block's `*_end` as authoritative for its final content. `text_delta` and `thinking_delta` carry the text to append to the block at `contentIndex`; `toolcall_delta` carries a fragment of the tool call's arguments JSON, and the arguments are complete only in `toolcall_end`'s `toolCall`. Rebuilding covers the message's `content`: `usage`, `responseId`, `stopReason`, and the other message fields arrive only in `message_end`. `message_start`, `message_end`, and all other frames are unchanged; `message_end` still carries the full message and is authoritative: it can differ from the rebuilt content, for example when inline-edit recovery lifts edit payload text out of a text block and synthesizes an `edit` tool call just before it. Block kinds with no start event also arrive only in full there. Hosts must still accept chunked protocol-v2 frames for large blocks and full messages. Switching modes mid-message does not change its `messageId`. The projection applies to the session's own frames only: `subagent_event` payloads forwarded under `set_subagent_subscription` level `"events"` keep their full `message_update` snapshots.
 
@@ -1243,6 +1246,65 @@ Failure responses:
 - the subagent drops or rejects the message before accepting it (for example
   an abort or a usage-limit preflight denial lands first) →
   `error: "Subagent refused the message: <reason>"`
+
+### Background jobs
+
+`get_jobs` returns `{ jobs, agents }`: the rows the TUI's `/jobs` reads, as one
+flat list, and the lineage that nests them. It holds the session's own jobs and
+its subagents', the running ones first, then the 10 newest settled ones, which
+stay listed for a short while after they end. A session without a job registry
+returns empty `jobs` and `agents` lists.
+
+```json
+{ "id": "req_1", "type": "get_jobs" }
+{ "id": "req_1", "type": "response", "command": "get_jobs", "success": true, "data": { "jobs": [
+	{ "id": "build", "type": "bash", "status": "running", "label": "bun run build", "command": "bun run build", "intent": "Build the package", "ownerId": "Main", "startTime": 1797328490243, "elapsedMs": 41200 },
+	{ "id": "Parser", "type": "task", "status": "running", "label": "Parser", "ownerId": "Main", "agentId": "Parser", "stage": "writing the parser", "completionPercent": 42, "startTime": 1797328440100, "elapsedMs": 91343 }
+], "agents": [{ "id": "Parser", "parentId": "Main" }] } }
+```
+
+Each job has:
+
+- `id`, `type`, `status` (`running`, `completed`, `failed` or `cancelled`) and
+  `label`. `type` is a string: `bash`, `task`, `eval` or `extension` today.
+  Kinds keep being added, so map one you do not know to a generic job.
+- `intent` (what the model said the call is for), `command` (the whole command
+  line of a job that runs a process; `label` is cut to 120 characters) and
+  `caption` (one line on what a long command does and when it ends), when there
+  are any. A caption is written only while job widgets are authored: under
+  `--mode rpc-ui`, or under `--mode rpc` when `async.widgets` is set explicitly.
+- `ownerId`, the agent that owns the job (a subagent's jobs name the subagent),
+  and `agentId`, the subagent a `task` job runs
+- `stage` and `completionPercent` of a running `task` job: the subagent's
+  current step in its own words and its latest completion self-estimate
+  (0–100), once it has made one
+- `startTime`, `endTime` (once settled) and `elapsedMs`, how long the job has
+  run: up to `endTime` once it settled, otherwise up to the moment of the answer
+
+`agents` contains every subagent that owns a listed job and the ancestors
+linking it to the session, each as `{ id, parentId? }`; the session itself is
+the root and is not repeated there. A subagent's jobs nest under the `task` job
+whose `agentId` is their `ownerId`. An agent declared `blocking: true` runs
+inline and registers no `task` job, so its jobs nest directly under its parent
+from `agents`. An agent an extension runs elsewhere (`ctx.startAgent`, see
+[extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent))
+registers one `task` job per turn, all with the same `agentId`; nest its jobs
+under the running one, else the newest.
+
+`get_state` carries `asyncJobCount`, the number of running jobs in that list,
+so a host that attaches late can show how much runs in the background without
+listing it.
+
+`async_jobs_update` pushes the same list when a job starts, reports progress,
+settles or its widget changes, so a host draws a live jobs strip without
+polling `get_jobs`. It bypasses `set_event_filter`. A frame is sent at most
+once per 250 ms: the first change in a quiet window is sent at once, and
+changes that arrive before the window ends coalesce into one trailing frame
+carrying the latest list. An identical list (apart from `elapsedMs`, which is
+measured when the frame is built) is not sent again; a widget update still
+reaches clients as a frame. The background job state is therefore always
+available from `get_jobs`, and a client that missed frames while disconnected
+recovers it there.
 
 ### Side questions (`/btw`)
 

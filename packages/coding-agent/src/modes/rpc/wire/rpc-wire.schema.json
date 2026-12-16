@@ -353,6 +353,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_jobs",
+				"doc": "List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.",
+				"params": null,
+				"result": "GetJobsResult",
+				"nullable": false,
+				"unwrap": "jobs",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "live_start",
 				"doc": "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 				"params": "LiveStartParams",
@@ -2461,6 +2472,15 @@
 			],
 			"type": "string"
 		},
+		"AsyncJobStatus": {
+			"enum": [
+				"running",
+				"completed",
+				"failed",
+				"cancelled"
+			],
+			"type": "string"
+		},
 		"TodoItem": {
 			"type": "object",
 			"properties": {
@@ -3009,6 +3029,11 @@
 					"type": "boolean",
 					"description": "Background jobs, their deliveries, child agents or queued peer messages can still wake the session.",
 					"default": false
+				},
+				"asyncJobCount": {
+					"type": "integer",
+					"description": "Running background jobs: the `running` rows of `get_jobs`.",
+					"default": 0
 				},
 				"isSettled": {
 					"type": "boolean",
@@ -3978,6 +4003,88 @@
 				"messages"
 			],
 			"description": "Incremental subagent transcript read."
+		},
+		"AsyncJobAgent": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"parentId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id"
+			],
+			"description": "An agent owning listed jobs, or an ancestor linking one to the session."
+		},
+		"AsyncJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"type": {
+					"type": "string",
+					"description": "Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job."
+				},
+				"status": {
+					"$ref": "#/$defs/AsyncJobStatus"
+				},
+				"label": {
+					"type": "string"
+				},
+				"startTime": {
+					"type": "number",
+					"description": "Epoch ms the job started."
+				},
+				"elapsedMs": {
+					"type": "number",
+					"description": "How long the job has run: until `endTime` once settled, else until this snapshot."
+				},
+				"intent": {
+					"type": "string",
+					"description": "What the model said the call is for; `/jobs` leads its rows with it."
+				},
+				"command": {
+					"type": "string",
+					"description": "Full command line of a job that runs a process; `label` is cut to 120 characters."
+				},
+				"caption": {
+					"type": "string",
+					"description": "One line on what a long command does and when it ends, while job widgets are on."
+				},
+				"ownerId": {
+					"type": "string",
+					"description": "Registry id of the agent that owns the job; a subagent's jobs name the subagent."
+				},
+				"agentId": {
+					"type": "string",
+					"description": "Subagent a task job runs."
+				},
+				"stage": {
+					"type": "string",
+					"description": "A running task's current step in its own words, one line."
+				},
+				"completionPercent": {
+					"type": "number",
+					"description": "A running task's latest completion self-estimate, 0-100."
+				},
+				"endTime": {
+					"type": "number",
+					"description": "Epoch ms the job settled; absent while it runs."
+				}
+			},
+			"required": [
+				"id",
+				"type",
+				"status",
+				"label",
+				"startTime",
+				"elapsedMs"
+			],
+			"description": "A background job as `/jobs` lists it."
 		},
 		"BtwStatus": {
 			"enum": [
@@ -5259,6 +5366,25 @@
 				"type"
 			],
 			"description": "The session went quiet: the last run yielded and no background work can wake it."
+		},
+		"AsyncJobsUpdateEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "async_jobs_update"
+				},
+				"jobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AsyncJob"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"jobs"
+			],
+			"description": "The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second."
 		},
 		"ExtensionError": {
 			"type": "object",
@@ -6807,6 +6933,9 @@
 					"$ref": "#/$defs/SessionSettledEvent"
 				},
 				{
+					"$ref": "#/$defs/AsyncJobsUpdateEvent"
+				},
+				{
 					"$ref": "#/$defs/ExtensionError"
 				},
 				{
@@ -7373,6 +7502,27 @@
 			"required": [
 				"subagentId",
 				"message"
+			]
+		},
+		"GetJobsResult": {
+			"type": "object",
+			"properties": {
+				"jobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AsyncJob"
+					}
+				},
+				"agents": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AsyncJobAgent"
+					}
+				}
+			},
+			"required": [
+				"jobs",
+				"agents"
 			]
 		},
 		"LiveStartParams": {

@@ -29,6 +29,8 @@ import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcAgentSessionEventFrame,
 	RpcAskDialogQuestion,
+	RpcAsyncJob,
+	RpcAsyncJobsUpdateFrame,
 	RpcAvailableCommandsUpdateFrame,
 	RpcAvailableSlashCommand,
 	RpcBtwDeltaFrame,
@@ -212,6 +214,7 @@ export type Frames = Assert<
 		promptError: Outbound<RpcPromptError, Wire.PromptError>;
 		sessionSettled: Outbound<RpcSessionSettledFrame, Wire.SessionSettledEvent>;
 		availableCommands: Outbound<RpcAvailableCommandsUpdateFrame, Wire.AvailableCommandsUpdateEvent>;
+		asyncJobsUpdate: Outbound<RpcAsyncJobsUpdateFrame, Wire.AsyncJobsUpdateEvent>;
 		subagentLifecycle: Outbound<RpcSubagentLifecycleFrame, Wire.SubagentLifecycleEvent>;
 		subagentLifecyclePayload: Outbound<RpcSubagentLifecycleFrame["payload"], Wire.SubagentLifecyclePayload>;
 		subagentProgress: Outbound<RpcSubagentProgressFrame, Wire.SubagentProgressEvent>;
@@ -296,6 +299,7 @@ export type State = Assert<
 		slashCommand: Outbound<RpcAvailableSlashCommand, Wire.AvailableSlashCommand>;
 		slashSubcommand: Outbound<NonNullable<RpcAvailableSlashCommand["subcommands"]>[number], Wire.SlashSubcommand>;
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
+		asyncJob: Outbound<RpcAsyncJob, Wire.AsyncJob>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
 		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
 		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;

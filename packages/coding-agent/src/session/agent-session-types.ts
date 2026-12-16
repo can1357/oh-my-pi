@@ -105,6 +105,11 @@ export type AsyncJobSnapshotItem = Pick<
 	 * completion probe (`task.completionProbe`); absent until the first estimate and once settled.
 	 */
 	completionPercent?: number;
+	/**
+	 * A running task job's current step in the subagent's own words (one line), from the same probe
+	 * reply as {@link completionPercent}; absent until the first estimate and once settled.
+	 */
+	stage?: string;
 };
 
 /** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
