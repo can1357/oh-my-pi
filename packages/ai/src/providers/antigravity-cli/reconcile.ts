@@ -26,10 +26,26 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 
 const TEXT_BLOCK_FRAMING_BYTES = 2;
 
-/** A rendered summary is one text block. Image blocks do not consume the text allowance. */
-export function summaryReplayByteBudget(model: Model): number | undefined {
+function replayTextBytes(blocks: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of blocks) {
+		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES;
+	}
+	return bytes;
+}
+
+/** Reserve one text block for the summary and the original framing of any following context notes. */
+export function summaryReplayByteBudget(model: Model, notes?: readonly Message[]): number | undefined {
 	const limit = resolveReplayByteLimit(model);
-	return limit === undefined ? undefined : limit - TEXT_BLOCK_FRAMING_BYTES;
+	if (limit === undefined) return undefined;
+	let budget = limit - TEXT_BLOCK_FRAMING_BYTES;
+	if (notes) {
+		for (const note of notes) {
+			if (!isInputMessage(note)) throw new Error("Expected a user or developer note after handoff instructions");
+			budget -= replayTextBytes(inputBlocks(note));
+		}
+	}
+	return budget;
 }
 
 export class ReplayLimitError extends Error {
@@ -210,10 +226,7 @@ export function replayPrompt(replay: readonly Message[], model: Model): ContentB
 	}
 	const limit = resolveReplayByteLimit(model);
 	if (limit !== undefined) {
-		let bytes = 0;
-		for (const block of blocks) {
-			if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES;
-		}
+		const bytes = replayTextBytes(blocks);
 		if (bytes > limit) throw new ReplayLimitError(bytes, limit);
 	}
 	return blocks;

@@ -24,6 +24,7 @@ import {
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -201,34 +202,38 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result).toBe("combined");
 	});
 
-	test.each(Array.from({ length: 18 }, (_, offset) => 1024 + offset))(
-		"fits fresh input when window two leaves only %i bytes before carry",
-		async available => {
-			const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
-			const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers) - available);
-			const prompts: string[] = [];
-			await generateSummary(
-				[userMessage("a".repeat(1200)), userMessage("second window")],
-				model,
-				16_384,
-				"key",
-				undefined,
-				undefined,
-				undefined,
-				{
-					promptOverride: instructions,
-					completeImpl: async (_, context) => {
-						prompts.push(replay(context));
-						return textReply("notes".repeat(100));
-					},
+	test.each([
+		[1041, false],
+		[1042, true],
+	] as const)("fits fresh input when window two leaves %i bytes before carry", async (available, retainsCarry) => {
+		const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
+		const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers) - available);
+		const prompts: string[] = [];
+		await generateSummary(
+			[userMessage("a".repeat(1200)), userMessage("second window")],
+			model,
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				promptOverride: instructions,
+				completeImpl: async (_, context) => {
+					prompts.push(replay(context));
+					return textReply("notes".repeat(100));
 				},
-			);
-			expect(prompts[1]).toContain("second window");
+			},
+		);
+		expect(prompts[1]).toContain("second window");
+		if (retainsCarry) {
+			expect(prompts[1]).toMatch(/<previous-summary>\s*n\s+.*truncated/);
+		} else {
 			expect(prompts[1]).not.toContain("<previous-summary>");
-			expect(prompts[1]).toContain(instructions);
-			expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
-		},
-	);
+		}
+		expect(prompts[1]).toContain(instructions);
+		expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
+	});
 
 	test("rejects irreducible instructions before sending a partial request", async () => {
 		let attempts = 0;
@@ -434,6 +439,44 @@ describe("Antigravity CLI compaction replay", () => {
 			[late.data, screenshot.data],
 		]);
 	});
+
+	test.each(["user", "developer"] as const)(
+		"keeps a %s context note after the marked instructions in every handoff window",
+		async role => {
+			const handoff = { role: "user" as const, content: renderHandoffPrompt("keep file paths"), timestamp: 2 };
+			markSideRequestStart(handoff);
+			const note = {
+				role,
+				content: [
+					{ type: "text" as const, text: "Current directory: /資料" },
+					{ type: "text" as const, text: "Status: ready" },
+				],
+				timestamp: 3,
+			};
+			const context: Context = {
+				messages: [
+					{ role: "user", content: "early:" + "a".repeat(byteBudget), timestamp: 1 },
+					textReply("late progress"),
+					handoff,
+					note,
+				],
+			};
+			const windows: string[] = [];
+			await generateHandoffFromContext(context, model, {
+				streamOptions: { apiKey: "key" },
+				completeImpl: async (_, request) => {
+					const input = replay(request);
+					expect(request.messages.at(-1)).toMatchObject({ role, content: note.content });
+					expect(input.slice(input.lastIndexOf("</conversation>"))).toContain("keep file paths");
+					windows.push(input);
+					return textReply("earlier decisions");
+				},
+			});
+			expect(windows[0]).toContain("early:");
+			expect(windows[1]).toContain("late progress");
+			expect(windows[1]).toContain("earlier decisions");
+		},
+	);
 
 	test("folds an oversized handoff without dropping its trailing request", async () => {
 		const context: Context = {

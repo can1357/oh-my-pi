@@ -38,16 +38,18 @@ import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/provi
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, truncateUtf8Bytes, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
@@ -966,8 +968,7 @@ const CONVERSATION_CLOSE = "\n</conversation>\n\n";
 function clampReplayText(text: string, bytes: number): string {
 	if (Buffer.byteLength(text) <= bytes) return text;
 	if (bytes < TRUNCATION_BYTES) throw new Error("Not enough room for summary input");
-	const { read } = new TextEncoder().encodeInto(text, new Uint8Array(bytes - TRUNCATION_BYTES));
-	return text.slice(0, read) + TRUNCATION_MARKER;
+	return truncateUtf8Bytes(text, bytes - TRUNCATION_BYTES, "head").text + TRUNCATION_MARKER;
 }
 
 /** Size the rendered frame before packing messages, including the escaped answer from the last window. */
@@ -1329,7 +1330,7 @@ function matchesFullReplayRejection(error: unknown, context: Context, model: Mod
  *
  * The caller assembles `context` exactly like a live agent turn — same system
  * prompt, normalized tools, transformed + obfuscated message history, with the
- * trailing handoff-prompt message already appended — and supplies
+ * handoff prompt marked before any context hooks append notes — and supplies
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
@@ -1342,8 +1343,7 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	const byteBudget = summaryReplayByteBudget(model);
-	if (byteBudget === undefined) return completeHandoff(context, model, options);
+	if (resolveReplayByteLimit(model) === undefined) return completeHandoff(context, model, options);
 
 	// A matching checkpoint may still fail to fork or load. In that case the
 	// host encodes the entire transcript, not just the tail measured here.
@@ -1360,21 +1360,25 @@ export async function generateHandoffFromContext(
 		}
 	}
 
-	const last = context.messages.at(-1);
-	if (last?.role !== "user") throw new Error("Missing handoff instructions");
-	const instructions = typeof last.content === "string" ? last.content : joinTextContent(last.content);
-	const images = Array.from(messageImageBlocks([last]));
+	// Direct callers append the prompt last. Session hooks can add notes after the marked prompt.
+	const marked = context.messages.findIndex(isSideRequestStart);
+	const index = marked === -1 ? context.messages.length - 1 : marked;
+	const handoff = context.messages[index];
+	if (handoff?.role !== "user") throw new Error("Missing handoff instructions");
+	const notes = context.messages.slice(index + 1);
+	const instructions = typeof handoff.content === "string" ? handoff.content : joinTextContent(handoff.content);
+	const images = Array.from(messageImageBlocks([handoff]));
 	return summarizeWindows(
-		context.messages.slice(0, -1),
+		context.messages.slice(0, index),
 		model,
 		MAX_SUMMARY_TOKENS,
 		options.streamOptions.signal,
 		undefined,
-		byteBudget,
+		summaryReplayByteBudget(model, notes),
 		windowInstructions(instructions),
 		(text, messages) => {
 			const content = [{ type: "text" as const, text }, ...messageImageBlocks(messages), ...images];
-			return completeHandoff({ ...context, messages: [{ ...last, content }] }, model, options);
+			return completeHandoff({ ...context, messages: [{ ...handoff, content }, ...notes] }, model, options);
 		},
 	);
 }

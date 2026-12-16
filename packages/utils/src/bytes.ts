@@ -19,3 +19,36 @@ export function asStrictBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 		return bytes;
 	return new Uint8Array(bytes);
 }
+
+/** Keep a head or tail of at most `maxBytes` UTF-8 bytes without cutting a code point. */
+export function truncateUtf8Bytes(
+	data: string | Uint8Array,
+	maxBytes: number,
+	mode: "head" | "tail",
+): { text: string; bytes: number } {
+	if (maxBytes <= 0) return { text: "", bytes: 0 };
+
+	let buf: Buffer;
+	if (typeof data === "string") {
+		// A UTF-16 code unit costs at least one UTF-8 byte. Encode only the window that could fit.
+		const window = mode === "head" ? data.slice(0, maxBytes) : data.slice(-maxBytes);
+		const bytes = Buffer.byteLength(window);
+		if (bytes <= maxBytes) return { text: window, bytes };
+		buf = Buffer.from(window);
+	} else {
+		buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+	}
+
+	let start = 0;
+	let end = buf.length;
+	if (end > maxBytes) {
+		if (mode === "head") {
+			end = maxBytes;
+			while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+		} else {
+			start = end - maxBytes;
+			while (start < end && (buf[start]! & 0xc0) === 0x80) start++;
+		}
+	}
+	return { text: buf.toString("utf8", start, end), bytes: end - start };
+}
