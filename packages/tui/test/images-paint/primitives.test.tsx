@@ -381,6 +381,26 @@ test("the chart painter places constant huge coordinates and draws no x span pas
 	});
 });
 
+test("the chart painter keeps the log scale notice when series keys fill the legend row", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const series = [
+			{ label: "Alpha", values: [1, 10, 100] },
+			{ label: "Beta", values: [2, 20, 200] },
+			{ label: "Gamma", values: [3, 30, 300] },
+		];
+		const node = (
+			<chart kind="line" yLog xLog xValues={[1, 10, 100]} labels={["a", "b", "c"]} series={series} />
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		expect(rows[0]).toContain("● Alpha");
+		expect(rows.slice(0, 2).join("\n")).toContain("log scale · log x");
+		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+		dispose();
+	});
+});
+
 test("the chart painter prints byte ticks between sizes in whole bytes", () => {
 	createRoot(dispose => {
 		const env = corpusEnvironment("dark");

@@ -322,9 +322,11 @@ function plain(text: string): string {
 	return singleLine(stripControl(text));
 }
 
-/** A legend line: each series' marker and name, as many as fit `width`. */
-function legendRow(names: readonly string[], paint: Paint, width: number, note?: string): string | undefined {
-	if (names.length < 2 && !note) return undefined;
+/**
+ * Legend lines: each series' marker and name, as many as fit `width`, then `note` (scale notices, axis names) on the
+ * same line, or on its own line when the keys leave no room for it.
+ */
+function legendRows(names: readonly string[], paint: Paint, width: number, note?: string): string[] {
 	let out = "";
 	let used = 0;
 	if (names.length >= 2)
@@ -335,8 +337,9 @@ function legendRow(names: readonly string[], paint: Paint, width: number, note?:
 			out += " ".repeat(gap) + paint(at, key);
 			used += gap + visibleWidth(key);
 		}
-	if (note && used + (used ? 2 : 0) + visibleWidth(note) <= width) out += (used ? "  " : "") + note;
-	return out;
+	if (!note) return used ? [out] : [];
+	if (used && used + 2 + visibleWidth(note) <= width) return [`${out}  ${note}`];
+	return used ? [out, truncate(note, width)] : [truncate(note, width)];
 }
 
 /** A grid of braille cells, each dot owned by the series drawn into it last; markers stand over cells. */
@@ -562,13 +565,14 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	const rows: string[] = [];
 	const notes = [log && "log scale", xLog && "log x"].filter(Boolean).join(" · ");
 	const note = notes ? theme.fg("muted", notes) : undefined;
-	const legend = legendRow(
-		series.map((entry, at) => entry.label ?? `${at + 1}`),
-		paint,
-		width,
-		note,
+	rows.push(
+		...legendRows(
+			series.map((entry, at) => entry.label ?? `${at + 1}`),
+			paint,
+			width,
+			note,
+		),
 	);
-	if (legend) rows.push(legend);
 	rows.push(...plotRows(canvas, paint, theme, ticks, axisWidth));
 	if (labels.length > 0) {
 		const center = (labels.length - 1) >> 1;
@@ -631,8 +635,7 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 		.filter(Boolean)
 		.join(" · ");
 	const rows: string[] = [];
-	const legend = legendRow(names, paint, width, axes ? theme.fg("muted", axes) : undefined);
-	if (legend) rows.push(legend);
+	rows.push(...legendRows(names, paint, width, axes ? theme.fg("muted", axes) : undefined));
 	rows.push(...plotRows(canvas, paint, theme, ticks, axisWidth));
 	const unscale = (at: number): number => (log ? 10 ** at : at);
 	// A linear x axis prints its ends to the decimals their span needs; a log one's are whole decades.
@@ -684,16 +687,17 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	const room = width - labelWidth - 1 - (figureWidth > 0 ? figureWidth + 1 : 0);
 	if (room < 4) return [];
 	const rows: string[] = [];
-	const legend = legendRow(
-		series.map((entry, at) =>
-			!colored && series.length > 1
-				? `${FILLS[at % FILLS.length]}${entry.label ?? ""}`
-				: (entry.label ?? `${at + 1}`),
+	rows.push(
+		...legendRows(
+			series.map((entry, at) =>
+				!colored && series.length > 1
+					? `${FILLS[at % FILLS.length]}${entry.label ?? ""}`
+					: (entry.label ?? `${at + 1}`),
+			),
+			paint,
+			width,
 		),
-		paint,
-		width,
 	);
-	if (legend) rows.push(legend);
 	for (let at = 0; at < count; at++) {
 		const label = theme.fg("muted", padTo(truncate(labels[at]!, labelWidth), labelWidth));
 		if (stacked) {
