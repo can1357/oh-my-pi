@@ -586,8 +586,14 @@ async function preflightPerCallModel(
 							matchPreferences: grants.matchPreferences,
 						}).model
 					: undefined;
+			// A synthesized route variant keeps its base row here too, as in the literal branch above.
 			const roleChat = fuzzyBase
-				? literalChat.filter(model => model.provider === fuzzyBase.provider && model.id === fuzzyBase.id)
+				? literalChat.filter(
+						model =>
+							model.provider === fuzzyBase.provider &&
+							(model.id === fuzzyBase.id ||
+								findOpenRouterRouteVariant(`${fuzzyBase.provider}/${fuzzyBase.id}`, [model]) !== undefined),
+					)
 				: literalChat;
 			// Role values remain configurable; absent captured preferences cannot inherit later settings.
 			const resolution = candidateRole

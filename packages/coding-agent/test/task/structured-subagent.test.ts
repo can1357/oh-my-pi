@@ -970,6 +970,16 @@ describe("per-call model preflight", () => {
 		},
 	);
 
+	it("applies a role selector's level to a non-canonical route value through its base row", async () => {
+		mockDiscovery(AGENT);
+		const base = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+		// Role resolution accepts the mixed-case provider; the exact catalog probe does not.
+		const perCall = perCallSession({ config: { modelRoles: { review: "OpenRouter/z-ai/glm-4.7:nitro" } } });
+		Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" }));
+		expect(policy).toMatchObject({ modelOverride: ["openrouter/z-ai/glm-4.7:nitro:high"], modelRole: "review" });
+	});
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([
