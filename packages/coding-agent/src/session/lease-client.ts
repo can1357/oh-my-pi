@@ -183,6 +183,8 @@ function stopEmptyRetry(): void {
 	}
 }
 
+class OfflineLeaseContention extends Error {}
+
 function failEnrollment(lease: HeldLease, error: unknown): void {
 	lease.error = error instanceof Error ? error : new Error(String(error));
 	let failed = failedProfiles.get(lease.profile);
@@ -200,7 +202,8 @@ function enrollOffline(client: LeaseBridge): void {
 				params: { profile: lease.profile, key: lease.key, session: lease.session },
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+			if (!granted)
+				throw new OfflineLeaseContention(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 			lease.generation = nextBindingGeneration++;
 		} catch (error) {
@@ -232,9 +235,16 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 		}, 500).unref();
 }
 
-function assertProfile(profile: string): void {
+function assertEnrollment(profile: string, key: string): void {
 	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+	if (!failed) return;
+	for (const lease of failed) {
+		if (!(lease.error instanceof OfflineLeaseContention) || lease.key === key) throw lease.error;
+		if (!key.startsWith("publish:")) continue;
+		const file =
+			lease.session?.file ?? (lease.key.startsWith("publish:") ? lease.key.slice("publish:".length) : undefined);
+		if (file && sameJournalPath(file, key.slice("publish:".length))) throw lease.error;
+	}
 }
 
 function bindingLost(lease: HeldLease): boolean {
@@ -295,9 +305,10 @@ function enrollOfflineLease(lease: HeldLease): void {
 		if (granted === true && !client.lost) {
 			lease.client = client;
 			lease.generation = nextBindingGeneration++;
-		} else if (granted === false) failEnrollment(lease, new Error(`Another writer holds ${lease.key}`));
+		} else if (granted === false)
+			failEnrollment(lease, new OfflineLeaseContention(`Another writer holds ${lease.key}`));
 	}
-	assertProfile(lease.profile);
+	assertEnrollment(lease.profile, lease.key);
 }
 
 /** Enroll an offline-held lease now that a daemon may be reachable; false when contention proves it is not held. */
@@ -325,8 +336,9 @@ export function claimLease(
 		recoverQuarantined,
 	}: { share: boolean; session?: SessionOwnerInfo; managed?: boolean; recoverQuarantined?: boolean },
 ): LeaseHandle | null {
-	assertProfile(profile);
 	let held = heldKeys.get(key);
+	if (held?.profile === profile && held.error instanceof OfflineLeaseContention) return null;
+	assertEnrollment(profile, key);
 	if (held) {
 		if (!share || !held.share || held.profile !== profile) return null;
 		if (held.session && session && !sameJournalPath(held.session.file, session.file)) return null;
@@ -335,7 +347,14 @@ export function claimLease(
 			// Only storage can validate the journal before reclaiming a session.
 			if (held.session || rebindLease(held, recoverQuarantined === true) !== "held") return null;
 		} else {
-			if (held.client === undefined) enrollOfflineLease(held);
+			if (held.client === undefined) {
+				try {
+					enrollOfflineLease(held);
+				} catch (error) {
+					if (error === held.error && error instanceof OfflineLeaseContention) return null;
+					throw error;
+				}
+			}
 			if (owner) updateSessionOwner(profile, owner);
 		}
 		held.refs++;
@@ -345,7 +364,7 @@ export function claimLease(
 		const client = bridge(target);
 		if (client && offline.size) {
 			enrollOffline(client);
-			assertProfile(profile);
+			assertEnrollment(profile, key);
 		}
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
@@ -369,7 +388,7 @@ export function claimLease(
 	let released = false;
 	return {
 		assertHeld: () => {
-			assertProfile(profile);
+			assertEnrollment(profile, key);
 			if (claim.quarantined && openedAt < claim.quarantined.before) {
 				throw new Error("Session lease daemon connection was lost");
 			}
@@ -405,15 +424,15 @@ export function claimLease(
 
 /** Update an existing writer's identity without dropping its ownership or acquiring another reference. */
 export function updateSessionOwner(profile: string, session: SessionOwnerInfo): void {
-	assertProfile(profile);
 	const key = `session:${session.id}`;
+	assertEnrollment(profile, key);
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
 	if (!held.client) {
 		const client = bridge();
 		if (client) {
 			enrollOffline(client);
-			assertProfile(profile);
+			assertEnrollment(profile, key);
 		}
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });

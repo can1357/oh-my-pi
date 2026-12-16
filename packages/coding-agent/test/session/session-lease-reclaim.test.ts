@@ -61,16 +61,13 @@ function journal(content: string) {
 	return { id: header.id, continuationOf: header.continuationOf, turns };
 }
 
-function withoutRetry<T>(claim: () => T): T {
-	// Cancel the background enrollment before yielding, so only the explicit probe can contact the daemon.
-	const intervals = spyOn(globalThis, "setInterval");
+async function withPeerBeforeRetry(daemon: IsolatedDaemon, key: string, whileHeld: () => Promise<void>) {
+	const child = launchClaimant(path.join(daemon.dir, "claimed"), key);
 	try {
-		return claim();
+		await whileHeld();
 	} finally {
-		for (const result of intervals.mock.results) {
-			if (result.type === "return") clearInterval(result.value);
-		}
-		intervals.mockRestore();
+		child.kill();
+		await child.exited;
 	}
 }
 
@@ -119,16 +116,16 @@ import { FileSessionStorage } from "${PEER_STORAGE_MODULE}";
 import { daemonClient } from "${PEER_CLIENT_MODULE}";
 import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
-const [pid, id, file, body, ready] = process.argv.slice(1);
+const [ready, key, pid, id, file, body] = process.argv.slice(1);
 try {
 	if (pid) process.kill(Number(pid), "SIGKILL");
 	const peer = await daemonClient();
 	if (peer.welcome.daemon.pid === Number(pid)) throw new Error("Peer reconnected to the previous daemon");
 	const granted = await peer.call(SESSION_LEASES_KIND, "claim", {
-		profile: getSessionsDir(), key: "session:" + id, session: { id, file }
+		profile: getSessionsDir(), key, session: id ? { id, file } : undefined
 	});
 	if (granted !== true) throw new Error("Peer claim refused");
-	new FileSessionStorage().writeTextSync(file, body);
+	if (id) new FileSessionStorage().writeTextSync(file, body);
 	fs.writeFileSync(ready, "ready");
 	setInterval(() => {}, 1000);
 } catch (error) {
@@ -139,6 +136,7 @@ try {
 
 class PeerClaimStorage extends FileSessionStorage {
 	armed = false;
+	daemonPid = 0;
 	peerId = "";
 	peerBody = "";
 	readyPath = "";
@@ -194,19 +192,22 @@ async function replaceOpenJournal(daemon: IsolatedDaemon, storage: FileSessionSt
 }
 
 function launchPeer(
-	peer: { daemonPid?: number; peerId: string; peerBody: string; readyPath: string },
+	peer: { daemonPid: number; peerId: string; peerBody: string; readyPath: string },
 	file: string,
 ): { kill(): void } {
 	const { daemonPid, peerId, peerBody, readyPath } = peer;
+	if (daemonPid <= 0) throw new Error("Expected a running test daemon before takeover");
+	return launchClaimant(readyPath, `session:${peerId}`, String(daemonPid), peerId, file, peerBody);
+}
+
+function launchClaimant(readyPath: string, key: string, ...replacement: [] | [string, string, string, string]) {
 	const failure = readyPath + ".failed";
-	const child = Bun.spawn(
-		[process.execPath, "-e", PEER_SCRIPT, String(daemonPid ?? ""), peerId, file, peerBody, readyPath],
-		{
-			stdout: "ignore",
-			stderr: "inherit",
-		},
-	);
-	const deadline = performance.now() + (daemonPid ? 20_000 : 10_000);
+	const child = Bun.spawn([process.execPath, "-e", PEER_SCRIPT, readyPath, key, ...replacement], {
+		env: process.env,
+		stdout: "ignore",
+		stderr: "inherit",
+	});
+	const deadline = performance.now() + (replacement[0] ? 20_000 : 10_000);
 	const stamp = new Int32Array(new SharedArrayBuffer(4));
 	while (!fs.existsSync(readyPath)) {
 		if (fs.existsSync(failure)) throw new Error(fs.readFileSync(failure, "utf8"));
@@ -487,43 +488,137 @@ describe("session leases after a daemon restart", () => {
 		const file = dir.join("session.jsonl");
 		const storage = new FileSessionStorage();
 		const id = Bun.randomUUIDv7();
-		const release = withoutRetry(() => storage.claimSession(id, file));
+		const release = storage.claimSession(id, file);
 		if (!release) throw new Error("Could not claim offline journal");
 		try {
-			const peer = await daemon.peer();
-			await expectPeerCanClaim(peer, "session:" + id, async () => {
+			await withPeerBeforeRetry(daemon, "session:" + id, async () => {
 				await waitFor(() => !storage.hasSessionClaim(id, file), "offline enrollment refused");
 				expect(storage.hasSessionClaim(id, file)).toBe(false);
 				expect(storage.hasSessionClaim(id)).toBe(false);
 				expect(storage.sessionClaimRevalidated(id)).toBe(false);
 				expect(probeSessionLeases([id]).held).toContain(id);
 			});
+			await waitFor(() => !probeSessionLeases([id]).held.includes(id), "peer release");
 			expect(probeSessionLeases([id]).held).not.toContain(id);
 		} finally {
 			release();
 		}
 	}, 30_000);
 
+	it("returns null to a second claim when a peer holds the key an offline lease enrolls for", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-offline-contention-");
+		const file = dir.join("session.jsonl");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const release = storage.claimSession(id, file);
+		if (!release) throw new Error("Could not claim offline journal");
+		try {
+			await withPeerBeforeRetry(daemon, "session:" + id, async () => {
+				// The first repeat enrolls the offline lease and the broker refuses it.
+				expect(storage.claimSession(id, file)).toBeNull();
+				// The refusal is recorded now, so a further repeat is refused without throwing.
+				expect(storage.claimSession(id, file)).toBeNull();
+				expect(storage.hasSessionClaim(id, file)).toBe(false);
+				expect(storage.hasSessionClaim(id)).toBe(false);
+				expect(storage.sessionClaimRevalidated(id)).toBe(false);
+				expect(() => storage.updateSessionOwner(id, file, { draftCwd: dir.path(), draftDirectories: [] })).toThrow(
+					`Another writer holds session:${id}`,
+				);
+				expect(probeSessionLeases([id]).held).toContain(id);
+			});
+			await waitFor(() => !probeSessionLeases([id]).held.includes(id), "peer release");
+			expect(storage.claimSession(id, file)).toBeNull();
+			expect(probeSessionLeases([id]).held).not.toContain(id);
+		} finally {
+			release();
+		}
+		const reacquired = storage.claimSession(id, file);
+		expect(reacquired).not.toBeNull();
+		try {
+			expect(storage.hasSessionClaim(id, file)).toBe(true);
+			expect(probeSessionLeases([id]).held).toContain(id);
+		} finally {
+			reacquired?.();
+		}
+		expect(probeSessionLeases([id]).held).not.toContain(id);
+	}, 30_000);
+
+	it("publishes a fresh continuation without unblocking a refused offline journal", async () => {
+		using dir = TempDir.createSync("omp-offline-handoff-");
+		const storage = new FileSessionStorage();
+		const seed = SessionManager.create(dir.path(), dir.path(), storage);
+		const { file, id, original } = await openJournal(seed);
+		await seed.close();
+		await using daemon = await IsolatedDaemon.create();
+		const release = storage.claimSession(id, file, { managed: true });
+		if (!release) throw new Error("Expected offline ownership");
+		try {
+			await withPeerBeforeRetry(daemon, "session:" + id, async () => {
+				const reader = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					reader.appendMessage({ role: "user", content: "after", timestamp: 2 });
+					await reader.flush();
+					const sibling = reader.getSessionFile();
+					if (!sibling) throw new Error("Expected a continuation");
+					expect(sibling).not.toBe(file);
+					expect(journal(await Bun.file(sibling).text())).toMatchObject({
+						continuationOf: id,
+						turns: ["before", "after"],
+					});
+					expect(() => storage.writeTextSync(file, "unowned")).toThrow();
+					expect(await Bun.file(file).text()).toBe(original);
+				} finally {
+					await reader.close();
+				}
+			});
+		} finally {
+			release();
+		}
+	}, 30_000);
+
+	it.skipIf(!SYMLINKS_USABLE)(
+		"fences the relocated target of a refused offline publish lease",
+		async () => {
+			await using daemon = await IsolatedDaemon.create();
+			using dir = TempDir.createSync("omp-offline-publish-");
+			const storage = new FileSessionStorage();
+			const file = dir.join("live.jsonl");
+			const target = dir.join("relocated.jsonl");
+			fs.writeFileSync(file, "retained");
+			const writer = storage.openWriter(file, { managed: true });
+			try {
+				await withPeerBeforeRetry(daemon, `publish:${file}`, async () => {
+					fs.renameSync(file, target);
+					fs.symlinkSync(target, file, "file");
+					const sibling = dir.join("sibling.jsonl");
+					storage.writeTextSync(sibling, "independent");
+					expect(() => storage.writeTextSync(file, "unowned")).toThrow();
+					expect(await Bun.file(target).text()).toBe("retained");
+					expect(await Bun.file(sibling).text()).toBe("independent");
+				});
+			} finally {
+				await writer.close();
+			}
+		},
+		30_000,
+	);
+
 	it("does not enroll an offline reservation when probing an unrelated session", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		const id = Bun.randomUUIDv7();
-		const reservation = withoutRetry(() => tryAcquireSessionLease(id));
+		const reservation = tryAcquireSessionLease(id);
 		if (!reservation) throw new Error("Could not reserve offline session");
 		try {
-			const peer = await daemon.peer();
-			const profile = getSessionsDir();
 			const otherId = Bun.randomUUIDv7();
-			const other = { profile, key: `session:${otherId}` };
-			expect(await peer.call(SESSION_LEASES_KIND, "claim", other)).toBe(true);
-			try {
-				// Observe a real remote result, even if the bridge briefly caches a failed startup probe.
-				await waitFor(() => probeSessionLeases([otherId]).held.includes(otherId), "unrelated peer lease");
-				const claim = { profile, key: `session:${id}` };
-				expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
-				await peer.call(SESSION_LEASES_KIND, "release", claim);
-			} finally {
-				await peer.call(SESSION_LEASES_KIND, "release", other);
-			}
+			await withPeerBeforeRetry(daemon, "session:" + otherId, async () => {
+				expect(probeSessionLeases([otherId]).held).toContain(otherId);
+				const witness = launchClaimant(path.join(daemon.dir, "witness"), "session:" + id);
+				witness.kill();
+				await witness.exited;
+			});
 		} finally {
 			reservation.release();
 		}
@@ -970,17 +1065,22 @@ describe("session leases after a daemon restart", () => {
 		using dir = TempDir.createSync("omp-staged-refusal-");
 		const storage = new GatedAtomicStorage();
 		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const gate = Promise.withResolvers<void>();
 		try {
 			const { file, id, entryId } = await openJournal(manager);
 			const entry = manager.getEntry(entryId);
 			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
 			entry.message.content = "revised";
 
-			const gate = Promise.withResolvers<void>();
 			storage.gate = gate.promise;
 			storage.entered = Promise.withResolvers<void>();
 			const rewriting = manager.rewriteEntries();
-			await storage.entered.promise;
+			await Promise.race([
+				storage.entered.promise,
+				rewriting.then(() => {
+					throw new Error("Expected staged write");
+				}),
+			]);
 			const peer = await daemon.restart();
 			expect(
 				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
@@ -998,6 +1098,7 @@ describe("session leases after a daemon restart", () => {
 			expect(texts.some(t => t.includes("revised"))).toBe(true);
 			expect(await Bun.file(file).text()).toContain("before");
 		} finally {
+			gate.resolve();
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
@@ -1228,17 +1329,22 @@ describe("session leases after a daemon restart", () => {
 		using dir = TempDir.createSync("omp-authoritative-fence-");
 		const storage = new GatedAtomicStorage();
 		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const gate = Promise.withResolvers<void>();
 		try {
 			const { file, id, entryId } = await openJournal(manager);
 			const entry = manager.getEntry(entryId);
 			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
 			entry.message.content = "zzzzzz";
 
-			const gate = Promise.withResolvers<void>();
 			storage.gate = gate.promise;
 			storage.entered = Promise.withResolvers<void>();
 			const repairing = manager.recoverPersistenceFromCurrentState();
-			await storage.entered.promise;
+			await Promise.race([
+				storage.entered.promise,
+				repairing.then(() => {
+					throw new Error("Expected staged write");
+				}),
+			]);
 			const peer = await daemon.restart();
 			expect(
 				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
@@ -1258,6 +1364,7 @@ describe("session leases after a daemon restart", () => {
 			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
 			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
 		} finally {
+			gate.resolve();
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
@@ -1272,7 +1379,7 @@ describe("session leases after a daemon restart", () => {
 			const entry = manager.getEntry(entryId);
 			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
 			entry.message.content = "zzzzzz";
-			await daemon.restart();
+			storage.daemonPid = (await daemon.restart()).welcome.daemon.pid;
 			const original = await Bun.file(file).text();
 			const peerBody = original.replace("before", "befoxe");
 			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
@@ -1285,6 +1392,7 @@ describe("session leases after a daemon restart", () => {
 			manager.appendMessage({ role: "user", content: "after-peer-claim", timestamp: 2 });
 			// The peer-owned journal keeps the peer rewrite byte for byte; this
 			// session's entries land in a lease-lost sibling instead.
+			expect(storage.child).toBeDefined();
 			expect(await Bun.file(file).text()).toBe(peerBody);
 			const files = storage.listFilesSync(dir.path(), "*.jsonl");
 			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
