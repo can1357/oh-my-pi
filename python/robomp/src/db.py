@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_state_received
   ON events(state, received_at);
 
+CREATE INDEX IF NOT EXISTS events_received
+  ON events(received_at DESC);
+
 CREATE INDEX IF NOT EXISTS events_issue_state
   ON events(issue_key, state);
 
