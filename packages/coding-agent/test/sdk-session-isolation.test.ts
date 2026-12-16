@@ -5,9 +5,13 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resetActiveRulesForTests, setActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetActiveSkillsForTests, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import { RuleProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/rule-protocol";
+import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -173,6 +177,52 @@ describe("createAgentSession session storage isolation", () => {
 		).rejects.toThrow("already owned by another session generation");
 		expect(registry.get("shared-worker")).toBe(replacement);
 		expect(replacement).toMatchObject({ status: "idle", session: null });
+	});
+
+	it.each([
+		{
+			failure: "cannot restore its saved model",
+			error: "Could not restore model missing-provider/missing-model",
+			extra: (cwd: string): Partial<CreateAgentSessionOptions> => {
+				const sessionManager = SessionManager.inMemory(cwd);
+				sessionManager.appendModelChange("missing-provider/missing-model");
+				return { sessionManager, hasUI: false };
+			},
+		},
+		{
+			failure: "is refused its agent id",
+			error: "already owned by another session generation",
+			// Only subagents pass `expectedAgentRef` in shipped code. Here the registration refuses the id that an
+			// inline extension takes during startup, so every startup step before the registration has run.
+			extra: (): Partial<CreateAgentSessionOptions> => {
+				const registry = new AgentRegistry();
+				const takeMain = () => {
+					registry.register({ id: "Main", displayName: "main", kind: "main", session: null, status: "idle" });
+				};
+				return { agentRegistry: registry, expectedAgentRef: null, extensions: [takeMain] };
+			},
+		},
+	])("keeps the live skill:// and rule:// lists when a top-level startup $failure", async ({ error, extra }) => {
+		const { cwd, options } = setup();
+		setActiveSkills([
+			{ name: "live", description: "", filePath: "/skills/live/SKILL.md", baseDir: "/skills/live", source: "test" },
+		]);
+		setActiveRules([
+			{
+				name: "live",
+				path: "/rules/live.md",
+				content: "# live",
+				_source: { provider: "test", providerName: "test", path: "/rules/live.md", level: "project" },
+			},
+		]);
+		try {
+			await expect(createAgentSession(options(extra(cwd)))).rejects.toThrow(error);
+			expect((await new SkillProtocolHandler().complete()).map(entry => entry.value)).toEqual(["live"]);
+			expect((await new RuleProtocolHandler().complete()).map(entry => entry.value)).toEqual(["live"]);
+		} finally {
+			resetActiveSkillsForTests();
+			resetActiveRulesForTests();
+		}
 	});
 
 	it("reclaims an unrevivable parked generation before a fresh same-id spawn", async () => {
