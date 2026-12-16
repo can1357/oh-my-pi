@@ -260,7 +260,7 @@ describe("runSubprocess", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain('"batch": true');
 		expect(result.output).not.toContain("intruder");
-		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("waits out a running turn before installing the pooled contract", async () => {
@@ -545,8 +545,10 @@ describe("runSubprocess", () => {
 
 	it("fails after 3 reminders when yield is never called for a structured task", async () => {
 		let prompts = 0;
+		const texts: string[] = [];
 		const session = createMockSession(ctx => {
 			prompts++;
+			texts.push(ctx.text);
 			stop(ctx, "still no yield");
 		});
 		const { result } = await run(session, {
@@ -555,6 +557,35 @@ describe("runSubprocess", () => {
 		expect(prompts).toBe(4);
 		expect(result).toMatchObject({ exitCode: 1, aborted: false, stderr: SUBAGENT_WARNING_MISSING_YIELD });
 		expect(result.abortReason).toBeUndefined();
+		for (const reminder of [texts[1], texts[2]]) {
+			expect(reminder).toContain("**Resume work**");
+			expect(reminder).not.toMatch(/last reminder/i);
+		}
+		expect(texts[3]).toMatch(/last reminder/i);
+		expect(texts[3]).not.toContain("**Resume work**");
+	});
+
+	it("asks a workpool worker for keyed items, never the unkeyed whole-result yield", async () => {
+		const texts: string[] = [];
+		const session = createMockSession(
+			ctx => {
+				texts.push(ctx.text);
+				stop(ctx, "still no yield");
+			},
+			{ getWorkPoolYieldItems: () => [{ id: "batch#1", index: 1 }] },
+		);
+		await run(session, { outputSchema: { type: "object" } });
+		for (const reminder of texts.slice(1)) {
+			expect(reminder).toContain("numbered `key`");
+			expect(reminder).not.toContain("**Yield the result**");
+			expect(reminder).not.toContain("**Yield success**");
+			expect(reminder).not.toContain("incremental section");
+		}
+		expect(texts[1]).toContain("**Yield an item**");
+		expect(texts[3]).toMatch(/last reminder/i);
+		expect(texts[3]).toMatch(/only one more `yield`/i);
+		expect(texts[3]).not.toContain("every remaining");
+		expect(texts[3]).not.toContain("per item not yet submitted");
 	});
 
 	it("surfaces abort reason when yield reports aborted status", async () => {

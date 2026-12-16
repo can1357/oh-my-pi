@@ -108,15 +108,6 @@ fn with_global_modifiers(
 	with_global_keys(&keys[..count], operation)
 }
 
-fn scroll_steps(delta: f64) -> i32 {
-	if delta.abs() < f64::EPSILON {
-		0
-	} else {
-		let magnitude = ((delta.abs() + 50.0) / 100.0).floor().max(1.0);
-		delta.signum() as i32 * magnitude.min(f64::from(i32::MAX)) as i32
-	}
-}
-
 const WHEEL_DELTA: i32 = 120;
 /// Largest `background_wheel` notch count; `wheel_amount` reuses it as the UIA
 /// step cap.
@@ -180,6 +171,8 @@ fn global_key_chord(keys: &[KeyName]) -> CoreResult<()> {
 	with_global_keys(keys, || Ok(()))
 }
 
+pub(super) use background::gesture_route;
+
 mod background {
 	use std::{ffi::c_void, time::Duration};
 
@@ -218,6 +211,8 @@ mod background {
 		},
 		window,
 	};
+
+	include!("../gesture/windows.rs");
 
 	const MK_LBUTTON: usize = 0x0001;
 	const MK_RBUTTON: usize = 0x0002;
@@ -397,8 +392,8 @@ mod background {
 		ensure_integrity(id, root)?;
 		// A scroll with no wheel steps sends nothing, so no route can refuse it.
 		if let PointerEvent::Scroll { dx, dy, .. } = event
-			&& super::scroll_steps(dx) == 0
-			&& super::scroll_steps(dy) == 0
+			&& crate::desktop::backend::wheel_notches(dx) == 0
+			&& crate::desktop::backend::wheel_notches(dy) == 0
 		{
 			return Ok(());
 		}
@@ -527,8 +522,8 @@ mod background {
 				})
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
-				let horizontal_steps = super::scroll_steps(dx);
-				let vertical_steps = super::scroll_steps(dy);
+				let horizontal_steps = crate::desktop::backend::wheel_notches(dx);
+				let vertical_steps = crate::desktop::backend::wheel_notches(dy);
 				let point = screen_point(x, y);
 				// Wheel messages carry screen coordinates; unhandled wheel input
 				// bubbles from the child up its parent chain.
@@ -962,6 +957,7 @@ mod background {
 
 mod foreground {
 	use std::{
+		cell::Cell,
 		ptr::null_mut,
 		time::{Duration, Instant},
 	};
@@ -1019,6 +1015,57 @@ mod foreground {
 	/// is handed back.
 	const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+	/// What a send compares the session's newest input not OMP's
+	/// ([`activity::last_input`]) against.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum UserBaseline {
+		/// No takeover is sending on this thread.
+		Outside,
+		/// The running takeover began sending when that input was this.
+		Since(Option<Duration>),
+	}
+
+	thread_local! {
+		static USER_BASELINE: Cell<UserBaseline> = const { Cell::new(UserBaseline::Outside) };
+	}
+
+	/// Keeps a takeover's user-input baseline current on this thread until
+	/// dropped, restoring the one it replaced.
+	struct UserWatch(UserBaseline);
+
+	impl UserWatch {
+		fn enter(baseline: Option<Duration>) -> Self {
+			Self(USER_BASELINE.replace(UserBaseline::Since(baseline)))
+		}
+	}
+
+	impl Drop for UserWatch {
+		fn drop(&mut self) {
+			USER_BASELINE.set(self.0);
+		}
+	}
+
+	/// Before each takeover send: refuses once the session has had input that
+	/// was not OMP's (a key, click or pointer move) since the takeover began
+	/// sending, so the user taking over the keyboard or pointer stops it at
+	/// once; releases of what was already pressed still go out. Outside a
+	/// takeover it reads nothing.
+	fn uninterrupted(
+		baseline: UserBaseline,
+		last_input: impl FnOnce() -> CoreResult<Option<Duration>>,
+	) -> CoreResult<()> {
+		match baseline {
+			UserBaseline::Since(baseline) if last_input()? != baseline => {
+				Err(DesktopError::user_intervened(
+					"the user pressed a key, clicked or moved the pointer during this takeover; input \
+					 sent before that may already have landed, nothing more was sent and held keys and \
+					 buttons were released; observe the window again before acting",
+				))
+			},
+			_ => Ok(()),
+		}
+	}
+
 	/// Activates the target for foreground input and hands the foreground back
 	/// to the user's window once the target has consumed it.
 	struct ForegroundGuard {
@@ -1066,7 +1113,10 @@ mod foreground {
 		fn run(mut self, operation: impl FnOnce(HWND) -> CoreResult<()>) -> CoreResult<()> {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
-				.and_then(|()| operation(self.target));
+				.and_then(|()| {
+					let _watch = UserWatch::enter(activity::last_input()?);
+					operation(self.target)
+				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
@@ -1181,6 +1231,7 @@ mod foreground {
 	/// newly opened sibling/modal windows never become silent input targets.
 	fn send_to(target: HWND, events: &[INPUT]) -> CoreResult<()> {
 		control::check()?;
+		uninterrupted(USER_BASELINE.get(), activity::last_input)?;
 		ensure_foreground(target)?;
 		send(events)
 	}
@@ -1344,8 +1395,8 @@ mod foreground {
 	/// The horizontal then vertical wheel packets for `dx`/`dy` (one notch per
 	/// 100 units, rounded half up; positive `dy` scrolls down).
 	fn wheel_events(dx: f64, dy: f64) -> impl Iterator<Item = INPUT> {
-		let horizontal = super::scroll_steps(dx).saturating_mul(120);
-		let vertical = super::scroll_steps(dy).saturating_mul(-120);
+		let horizontal = crate::desktop::backend::wheel_notches(dx).saturating_mul(120);
+		let vertical = crate::desktop::backend::wheel_notches(dy).saturating_mul(-120);
 		[(MOUSEEVENTF_HWHEEL, horizontal), (MOUSEEVENTF_WHEEL, vertical)]
 			.into_iter()
 			.filter(|&(_, data)| data != 0)
@@ -1804,6 +1855,44 @@ mod foreground {
 	#[cfg(test)]
 	mod tests {
 		use super::*;
+		use crate::desktop::error::ErrorCode;
+
+		#[test]
+		fn user_input_during_a_takeover_stops_its_next_send() {
+			let at = |ms| Some(Duration::from_millis(ms));
+			// Outside a takeover nothing is read, so nothing can refuse.
+			assert!(uninterrupted(UserBaseline::Outside, || unreachable!()).is_ok());
+			// Only OMP's own input since the takeover began: keep sending.
+			assert!(uninterrupted(UserBaseline::Since(at(5)), || Ok(at(5))).is_ok());
+			assert!(uninterrupted(UserBaseline::Since(None), || Ok(None)).is_ok());
+			// The user's key, click or pointer move since then stops it.
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(at(5)), || Ok(at(9)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(None), || Ok(at(1)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+		}
+
+		#[test]
+		fn a_nested_takeover_watch_restores_the_outer_baseline() {
+			let outer = Some(Duration::from_millis(3));
+			{
+				let _outer = UserWatch::enter(outer);
+				{
+					let _inner = UserWatch::enter(None);
+					assert_eq!(USER_BASELINE.get(), UserBaseline::Since(None));
+				}
+				assert_eq!(USER_BASELINE.get(), UserBaseline::Since(outer));
+			}
+			assert_eq!(USER_BASELINE.get(), UserBaseline::Outside);
+		}
 
 		#[test]
 		fn foreground_loss_skips_activation_capable_callback() {
@@ -2025,7 +2114,8 @@ mod tests {
 			[(0.0, Some(0)), (27_300.0, Some(32_760)), (27_400.0, None), (f64::MAX, None)]
 		{
 			assert_eq!(
-				background_wheel(scroll_steps(delta)).map_err(|error| error.code),
+				background_wheel(crate::desktop::backend::wheel_notches(delta))
+					.map_err(|error| error.code),
 				expected.ok_or(super::super::super::error::ErrorCode::InputFailed),
 				"{delta}"
 			);

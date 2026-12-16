@@ -25,6 +25,7 @@ export function createSessionDefaults() {
 		isAdvisorActive: () => false,
 		subscribeRunState: () => () => {},
 		addDisposer: () => {},
+		setProjectMoveScope: () => {},
 		getWorkPoolYieldItems: () => [],
 		getSessionInit: () => null,
 		settings: Settings.isolated(),

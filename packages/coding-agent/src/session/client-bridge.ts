@@ -22,8 +22,8 @@ export interface ClientBridgeCapabilities {
 
 export interface ClientBridgePermissionToolCall {
 	toolCallId: string;
-	toolName: string;
-	title: string;
+	toolName?: string;
+	title?: string;
 	kind?: string;
 	status?: "pending" | "in_progress" | "completed" | "failed";
 	rawInput?: unknown;
@@ -74,18 +74,26 @@ export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
+	/** Whether this tool call start was delivered to the ACP client in the current turn. */
+	isToolCallPublished?(
+		toolCallId: string,
+		toolName: string,
+		customWireName?: string,
+		emittedName?: string,
+	): boolean | Promise<boolean>;
+	/** Finish a permission-only tool call without exposing tool output. */
+	finishPermissionToolCall?(toolCallId: string, status: "completed" | "failed"): Promise<void>;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
 	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
 	requestPermission?(
 		toolCall: ClientBridgePermissionToolCall,
 		options: ClientBridgePermissionOption[],
-		signal?: AbortSignal,
 		/**
-		 * Aborts when a user steer is queued onto the live turn while this
-		 * elicit is open. The implementation should cancel its pending client
-		 * dialog and resolve cancelled instead of waiting behind the steer.
+		 * Aborts on a hard turn abort or when a user steer supersedes the dialog: the
+		 * implementation cancels the pending client dialog and resolves cancelled. An
+		 * already-aborted signal resolves cancelled without opening a dialog.
 		 */
-		steeringSignal?: AbortSignal,
+		signal?: AbortSignal,
 	): Promise<ClientBridgePermissionOutcome>;
 }

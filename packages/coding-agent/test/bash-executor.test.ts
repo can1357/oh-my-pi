@@ -28,7 +28,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -168,6 +168,31 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const started = path.join(tempDir, "started");
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (fs.existsSync(started)) {
+				// Simulate a native event landing after the first revision probe.
+				if (++probes === 1) return seq - 1;
+				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			}
+			return seq;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
+	});
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
 		expect(result.output.trim()).toBe("done");
@@ -189,6 +214,10 @@ describe("executeBash", () => {
 	it.each([
 		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
 		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+		[
+			"an external command's argv",
+			`v=$(cat token.txt); ${shellQuote(process.execPath)} -e 'process.stdout.write(process.argv.at(-1))' "$v" | wc -c`,
+		],
 	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
 		const token = "sk-test-0123456789abcdef";
 		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
@@ -318,6 +347,30 @@ describe("executeBash", () => {
 		expect(fs.existsSync(saved[0])).toBe(true);
 		removeSyncWithRetries(saved[0]);
 		expect(result.output).not.toContain("\x1bP");
+	});
+
+	it("keeps binary output that contains graphics introducers as text, without phantom images", async () => {
+		// A binary dump (e.g. a PNG written to stdout) contains `ESC P … q` and `ESC _ G`
+		// with non-ASCII bytes before the next ST; the Sixel decoder turned such bodies into images.
+		const binPath = path.join(tempDir, "dump.bin");
+		const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
+		await Bun.write(
+			binPath,
+			new Uint8Array([
+				...ascii("before\x1bP1q"),
+				0xff,
+				0xfe,
+				...ascii("~~~~~~\x1b\\middle\x1b_Ga=T,f=100;"),
+				0x80,
+				...ascii("AAAA\x1b\\after"),
+			]),
+		);
+		const result = await run(`cat ${shellQuote(binPath)}`);
+		expect(result.images).toBeUndefined();
+		expect(savedImagePaths(result.output)).toEqual([]);
+		expect(result.output).toContain("before");
+		expect(result.output).toContain("middle");
+		expect(result.output).toContain("after");
 	});
 
 	it("keeps images emitted before a timeout", async () => {

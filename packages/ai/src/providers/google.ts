@@ -2,6 +2,7 @@ import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { resolveCacheAffinitySessionId } from "../utils";
 import { applyInferenceHeaders } from "./inference-headers";
 import {
 	buildGoogleGenerateContentParams,
@@ -48,7 +49,7 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 				providerType: model.providerType,
 				protocol: "google",
 				sessionId: options?.sessionId ?? options?.promptCacheKey,
-				parentSessionId: options?.parentSessionId,
+				affinitySessionId: resolveCacheAffinitySessionId(options),
 			});
 			return { params, url, headers, fetch: options?.fetch };
 		},
