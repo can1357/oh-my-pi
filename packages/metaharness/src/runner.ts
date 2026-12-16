@@ -33,6 +33,7 @@ const AGENT_DIR = path.join(PKG_DIR, "agent");
 const CODING_AGENT_DIR = path.join(REPO_ROOT, "packages", "coding-agent");
 const AGENT_IMPORT_PATH = "omp_local:OmpLocal";
 const PI_UPSTREAM_IMPORT_PATH = "pi_upstream:PiUpstream";
+const ISOLATED_LOGS_ENV_IMPORT_PATH = "docker_isolated_logs:DockerIsolatedLogsEnvironment";
 /** Upstream `@earendil-works/pi-coding-agent` version pinned for `--agent pi`. */
 const PI_UPSTREAM_VERSION = "0.86.1";
 /** Agents this runner installs itself (config + secrets travel via `OMP_BENCH_*`). */
@@ -98,6 +99,8 @@ export interface Config {
 	filterErrorTypes: string[];
 	/** Harbor environment backend running the task containers. */
 	envType: "docker" | "apple-container";
+	/** Docker only: keep /logs/verifier inside the container (agent/docker_isolated_logs.py). */
+	isolateVerifierLogs: "auto" | "on" | "off";
 	passthrough: string[];
 	env: Record<string, string>;
 }
@@ -141,6 +144,7 @@ function defaultConfig(): Config {
 		resume: null,
 		filterErrorTypes: [],
 		envType: "docker",
+		isolateVerifierLogs: "auto",
 		passthrough: [],
 		env: {},
 	};
@@ -192,6 +196,11 @@ Gateway (auth, no keys in container; providers the gateway doesn't serve but
 Environment:
       --environment <type>       docker (default) | apple-container (Apple 'container' CLI;
                                  no Docker needed, gateway auto-forwarded via 192.168.64.1)
+      --isolate-verifier-logs <auto|on|off>
+                                 Keep /logs/verifier inside the container instead of bind-mounting
+                                 it, so its permissions hold (default auto: on for VM-backed Docker
+                                 hosts — macOS, OrbStack, Docker Desktop — which ignore bind-mount
+                                 permissions)
 
 Output / control:
   -o, --jobs-dir <path>          Default <repo>/runs/harbor
@@ -403,6 +412,14 @@ export function parseArgs(argv: string[]): Config {
 					throw new Error("--environment must be docker|apple-container");
 				}
 				cfg.envType = v;
+				break;
+			}
+			case "--isolate-verifier-logs": {
+				const v = take(arg);
+				if (v !== "auto" && v !== "on" && v !== "off") {
+					throw new Error("--isolate-verifier-logs must be auto|on|off");
+				}
+				cfg.isolateVerifierLogs = v;
 				break;
 			}
 			default:
@@ -1396,6 +1413,20 @@ function forwardVmnetPort(port: number): { stop(): void } {
 	};
 }
 
+/**
+ * Whether docker trials run in agent/docker_isolated_logs.py, which keeps
+ * /logs/verifier inside the container. VM-backed Docker hosts share host files
+ * without enforcing Unix permissions for unprivileged container users, so a
+ * verifier's `chmod 0700` of a bind-mounted /logs/verifier stops nothing and
+ * permission-hardening tests fail regardless of the submission.
+ */
+function isolatesVerifierLogs(cfg: Config): boolean {
+	if (cfg.isolateVerifierLogs !== "auto") return cfg.isolateVerifierLogs === "on";
+	if (process.platform === "darwin" || process.platform === "win32") return true;
+	const r = spawnSync("docker", ["info", "--format", "{{.OperatingSystem}}"], { encoding: "utf8" });
+	return /OrbStack|Docker Desktop/i.test(r.stdout ?? "");
+}
+
 function buildHarborArgs(
 	cfg: Config,
 	jobName: string,
@@ -1417,6 +1448,7 @@ function buildHarborArgs(
 		a.push("--extra-docker-compose", composeOverlayPath);
 	}
 	if (cfg.envType !== "docker") a.push("-e", cfg.envType);
+	else if (isolatesVerifierLogs(cfg)) a.push("--environment-import-path", ISOLATED_LOGS_ENV_IMPORT_PATH);
 	if (mountsJson) a.push("--mounts", mountsJson);
 
 	if (MANAGED_AGENTS[cfg.agent]) {
@@ -1480,11 +1512,13 @@ export function buildHarborEnv(
 	// PostHog unless HARBOR_TELEMETRY turns it off. Default it off for every
 	// harbor process this runner starts; a non-blank value the caller set is kept.
 	if (!env.HARBOR_TELEMETRY?.trim()) env.HARBOR_TELEMETRY = "0";
-	if (!MANAGED_AGENTS[cfg.agent]) return env;
 	const prepend = (k: string, v: string): void => {
 		env[k] = env[k] ? `${v}:${env[k]}` : v;
 	};
+	// Managed agents and the docker_isolated_logs environment (any agent, and
+	// resumed jobs whose config.json names it) import from here.
 	prepend("PYTHONPATH", AGENT_DIR);
+	if (!MANAGED_AGENTS[cfg.agent]) return env;
 	if (cfg.agent === "pi") {
 		env.OMP_BENCH_PI_VERSION = cfg.version ?? PI_UPSTREAM_VERSION;
 		env.OMP_BENCH_PI_MODELS = JSON.stringify(upstreamModelSpecs(cfg));
