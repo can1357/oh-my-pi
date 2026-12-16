@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -48,6 +49,7 @@ describe("queue shorthand sent while a turn streams", () => {
 		const streaming = Promise.withResolvers<void>();
 		let first = true;
 		let gate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+		let failNextCall = false;
 		const mock = createMockModel({
 			handler: async () => {
 				// Hold the first turn open so the list arrives mid-turn.
@@ -60,6 +62,9 @@ describe("queue shorthand sent while a turn streams", () => {
 					gate = undefined;
 					held.reached.resolve();
 					await held.release.promise;
+				} else if (failNextCall) {
+					failNextCall = false;
+					return { stopReason: "error", errorMessage: "provider down" };
 				}
 				return { content: ["ok"] };
 			},
@@ -99,11 +104,25 @@ describe("queue shorthand sent while a turn streams", () => {
 		const live = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false, "retry.enabled": false }),
 			modelRegistry,
 			extensionRunner,
 			// A file command runs a model turn of its own.
 			slashCommands: [{ name: "ask", description: "Ask", content: "ASK $ARGUMENTS", source: "test" }],
+			customCommands: [
+				{
+					path: "boom",
+					resolvedPath: "boom",
+					source: "bundled",
+					command: {
+						name: "boom",
+						description: "Throws",
+						execute: () => {
+							throw new Error("setup broke");
+						},
+					},
+				},
+			],
 		});
 		session = live;
 		live.setFollowUpMode("one-at-a-time", false);
@@ -152,6 +171,8 @@ describe("queue shorthand sent while a turn streams", () => {
 			isKnownSlashCommand: (text: string) => helpers.isKnownSlashCommand(text),
 			flushCompactionQueue: (options?: { willRetry?: boolean; step?: boolean }) =>
 				helpers.flushCompactionQueue(options),
+			queueCompactionMessage: (...args: Parameters<UiHelpers["queueCompactionMessage"]>) =>
+				helpers.queueCompactionMessage(...args),
 			restoreCompactionQueueToEditor: (status?: string) => input.restoreCompactionQueueToEditor(status),
 			waitForSubmissionDispatches: () => input.waitForSubmissionDispatches(),
 			runQueuedStepsAtYield: () => {
@@ -185,6 +206,10 @@ describe("queue shorthand sent while a turn streams", () => {
 			gate = { reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 			return gate;
 		};
+		/** End the next model call in a provider error. */
+		const failNextModelCall = () => {
+			failNextCall = true;
+		};
 		return {
 			mock,
 			events,
@@ -198,6 +223,7 @@ describe("queue shorthand sent while a turn streams", () => {
 			finishTurn,
 			setApiKey,
 			holdNextCall,
+			failNextModelCall,
 		};
 	}
 
@@ -383,5 +409,42 @@ describe("queue shorthand sent while a turn streams", () => {
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("stops the list at a custom command that fails", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /boom\n2. ITEM TWO\n3. /note dependent");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /boom\n2. ITEM TWO\n3. /note dependent");
+	});
+
+	it("stops the list when a step's turn ends in a provider error", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn, failNextModelCall } = await setup();
+		failNextModelCall();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note dependent\n4. ITEM FOUR");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(composer.text()).toBe("=>\n1. /note dependent\n2. ITEM FOUR");
+	});
+
+	it("keeps the recording of a follow-up sent behind held steps", async () => {
+		const { mock, composer, input, queueMidTurn, finishTurn } = await setup();
+		const audio: AudioContent = { type: "audio", data: "YXVkaW8=", mimeType: "audio/mpeg" };
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO");
+		composer.attachAudio(audio);
+		composer.insertText("listen");
+		await input.handleFollowUp();
+		await finishTurn();
+
+		const sent = mock.calls.at(-1)?.context.messages.findLast(message => message.role === "user");
+		expect(Array.isArray(sent?.content) && sent.content.some(part => part.type === "audio")).toBe(true);
 	});
 });

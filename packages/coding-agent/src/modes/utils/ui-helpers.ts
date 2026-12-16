@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
@@ -1609,7 +1609,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1618,6 +1618,7 @@ export class UiHelpers {
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
+			...(options?.audios?.length ? { audios: options.audios } : {}),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
@@ -1659,6 +1660,7 @@ export class UiHelpers {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
+				audios: message.audios,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
@@ -1684,12 +1686,13 @@ export class UiHelpers {
 			const forwarded = await this.ctx.session.prompt(text, {
 				richText: message.richText,
 				images: message.images,
+				audios: message.audios,
 				...(step && HELD_STEP_PROMPT),
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, audios: message.audios };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1908,6 +1911,7 @@ export class UiHelpers {
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
+						audios: first.audios,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,

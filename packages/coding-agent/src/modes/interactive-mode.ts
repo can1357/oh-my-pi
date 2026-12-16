@@ -7514,7 +7514,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}

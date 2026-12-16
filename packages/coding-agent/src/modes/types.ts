@@ -108,6 +108,7 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	audios?: AudioContent[];
 };
 
 /**
@@ -877,7 +878,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean; step?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */

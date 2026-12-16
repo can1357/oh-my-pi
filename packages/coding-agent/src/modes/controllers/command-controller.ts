@@ -2312,6 +2312,8 @@ export class CommandController {
 
 	async #watchQueuedSteps(): Promise<void> {
 		const session = this.ctx.session;
+		/** Where the transcript ended when the last step was sent: its turn's messages follow. */
+		let stepStart: number | undefined;
 		while (this.ctx.queuedStepsOrigin) {
 			await session.waitForIdle();
 			await this.ctx.waitForSubmissionDispatches();
@@ -2330,6 +2332,14 @@ export class CommandController {
 				this.ctx.queuedStepsOrigin = undefined;
 				return;
 			}
+			// The last step's turn ended in a provider error that no retry recovered: the rest depended on it.
+			if (
+				stepStart !== undefined &&
+				session.messages.slice(stepStart).findLast(message => message.role === "assistant")?.stopReason === "error"
+			) {
+				this.ctx.restoreCompactionQueueToEditor("Step failed: queued steps returned to the editor");
+				return;
+			}
 			if (!continuesConversation(this.ctx.sessionManager, origin)) {
 				this.ctx.restoreCompactionQueueToEditor();
 				return;
@@ -2338,6 +2348,7 @@ export class CommandController {
 			// of its own, a prompt's turn) takes every later step back, and later input stays behind them. The
 			// flush returns once the step settled, its turn included, so a late refusal still fails it.
 			const entry = held[0]!;
+			stepStart = session.messages.length;
 			await this.ctx.flushCompactionQueue({ willRetry: false, step: true });
 			if (!this.ctx.queuedStepsOrigin) {
 				// Esc or a conversation change took the steps back while this one ran; a step it puts back

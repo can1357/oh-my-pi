@@ -2480,6 +2480,7 @@ export class InputController {
 				text: last.text,
 				richText: last.richText,
 				images: last.images,
+				audios: last.audios,
 				queue: last.mode === "steer" ? "steering" : "followUp",
 			};
 		}
@@ -2863,7 +2864,7 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
+			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText, audios });
 			return;
 		}
 
@@ -3073,13 +3074,20 @@ export class InputController {
 		const composer = this.ctx.composer;
 		const images = [...composer.pendingImages];
 		const links = [...composer.pendingImageLinks];
+		const audios = [...composer.pendingAudios];
+		const audioLinks = [...composer.pendingAudioLinks];
 		const restored: RichText[] = [];
 		for (const entry of entries) {
 			const rich = entry.richText ?? legacyTextToRichText(entry.text);
-			restored.push(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0));
+			const shifted = shiftImageAtoms(rich, images.length, entry.images?.length ?? 0);
+			restored.push(shiftAudioAtoms(shifted, audios.length, entry.audios?.length ?? 0));
 			if (entry.images) {
 				images.push(...entry.images);
 				links.push(...entry.images.map(() => undefined));
+			}
+			if (entry.audios) {
+				audios.push(...entry.audios);
+				audioLinks.push(...entry.audios.map(() => undefined));
 			}
 		}
 		const current = options?.currentText;
@@ -3099,7 +3107,7 @@ export class InputController {
 							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
 						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
 					];
-		composer.setRichText(combined, images, links);
+		composer.setRichText(combined, images, links, audios, audioLinks);
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}
