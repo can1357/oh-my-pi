@@ -162,6 +162,11 @@ export class TtsrCoordinator {
 	#messageOpen = false;
 	/** Assistant messages started so far; see {@link streamGeneration}. */
 	#streamGeneration = 0;
+	/**
+	 * The holds of the message the latest `message_start` cut off while still open, by its
+	 * {@link streamGeneration}: its `message_end` may settle late and still judges its own output.
+	 */
+	#cutOffHolds: { stream: number; held: ReadonlySet<string> } | undefined;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
@@ -310,6 +315,9 @@ export class TtsrCoordinator {
 	 * it, text from the earlier response would combine with the later one.
 	 */
 	onAssistantMessageStart(): void {
+		this.#cutOffHolds = this.#messageOpen
+			? { stream: this.#streamGeneration, held: this.#manager?.heldRules() ?? new Set() }
+			: undefined;
 		this.#messageOpen = true;
 		this.#streamGeneration++;
 		this.#manager?.resetBuffer();
@@ -417,9 +425,11 @@ export class TtsrCoordinator {
 		try {
 			const regexMatches = this.#checkStream("", matchContext, toolCall, FINAL_CHECK);
 			matched = this.#matchedExcerpts(regexMatches, matchContext);
-			matches = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
+			const merged = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
 				(rule, index, all) => all.findIndex(candidate => candidate.name === rule.name) === index,
 			);
+			// A `/ttsr suspend` landing while the AST matcher awaited also takes the regex matches made before it.
+			matches = this.#manager.unsuspended(merged);
 		} finally {
 			if (matchContext.streamKey) this.#manager.clearStream(matchContext.streamKey);
 		}
@@ -462,8 +472,12 @@ export class TtsrCoordinator {
 		if (!this.#abortPending) this.resolveResume();
 		this.#settleUnendedStreams(message);
 		this.#queueDeferredInjectionIfNeeded(message);
-		this.#judgeCompletedMessage(message);
-		if (stream !== this.#streamGeneration) return;
+		const current = stream === this.#streamGeneration;
+		const cutOff = this.#cutOffHolds?.stream === stream ? this.#cutOffHolds.held : undefined;
+		if (cutOff) this.#cutOffHolds = undefined;
+		// A late end judges with its own message's holds, not those of the message streaming now.
+		this.#judgeCompletedMessage(message, current ? (this.#manager?.heldRules() ?? new Set()) : (cutOff ?? new Set()));
+		if (!current) return;
 		// The checks above were the held message's last: calls issued after it see resumed rules.
 		this.#messageOpen = false;
 		this.#manager?.releaseHeldRules();
@@ -827,13 +841,13 @@ export class TtsrCoordinator {
 	 * Asks the judge about each completed output of `message` in the background.
 	 * Aborted and failed messages are skipped: their output never took effect.
 	 */
-	#judgeCompletedMessage(message: AssistantMessage): void {
+	#judgeCompletedMessage(message: AssistantMessage, held: ReadonlySet<string>): void {
 		if (!this.#manager?.hasJudgedRules() || message.stopReason === "aborted" || message.stopReason === "error") {
 			return;
 		}
 		const generation = this.#host.sessionGeneration();
 		for (const output of this.#inspector.outputs(message)) {
-			const pending: Promise<void> = this.#judgeOutput(output, generation)
+			const pending: Promise<void> = this.#judgeOutput(output, generation, held)
 				.catch(error => {
 					logger.warn("TTSR judged rule check failed", {
 						subject: output.subject,
@@ -846,10 +860,10 @@ export class TtsrCoordinator {
 	}
 
 	/** One judge request per output: every eligible rule's question shares the billed state. */
-	async #judgeOutput(output: TtsrOutput, generation: number): Promise<void> {
+	async #judgeOutput(output: TtsrOutput, generation: number, held: ReadonlySet<string>): Promise<void> {
 		const manager = this.#manager;
 		if (!manager) return;
-		const candidates = await manager.judgedCandidates(output.content, output.context);
+		const candidates = await manager.judgedCandidates(output.content, output.context, held);
 		if (candidates.length === 0) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
@@ -1008,9 +1022,8 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-					// The rewind is dropped, so the interrupted run is over: its once-suspension
-					// must not leak into the next prompt sharing this run.
-					this.onRunEnd();
+					// The rewind is dropped, but the run may go on (a manual `/compact` continues it): its
+					// once-suspension ends only when the session closes or abandons the run (`onRunEnd`).
 					this.#cancelRetry();
 					return;
 				}

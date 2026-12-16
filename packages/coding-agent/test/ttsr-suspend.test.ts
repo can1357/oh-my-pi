@@ -56,13 +56,13 @@ function commandRuntime(coordinator: TtsrCoordinator, output: string[]): SlashCo
 }
 
 /** A coordinator over a minimal session host whose rules interrupt on match, plus stream drivers. */
-function interruptHarness() {
+function interruptHarness(tools: AgentTool[] = []) {
 	const messages: AgentMessage[] = [];
 	const postPromptTasks: Array<(signal: AbortSignal) => Promise<void>> = [];
 	const continues: CapturedContinue[] = [];
 	const host = {
 		agent: {
-			state: { messages, tools: [], isStreaming: false },
+			state: { messages, tools, isStreaming: false },
 			abort: () => undefined,
 			replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),
 			appendMessage: (message: AgentMessage) => messages.push(message),
@@ -255,7 +255,7 @@ describe("/ttsr suspensions", () => {
 		expect(output[0]).toContain("no active stream rule named typo");
 	});
 
-	it("ends a once-suspension when the rewind is dropped before its continuation", async () => {
+	it("keeps a once-suspension when the rewind is dropped until the session closes the run", async () => {
 		const { coordinator, postPromptTasks, stream } = interruptHarness();
 		coordinator.suspendNextRun(["probe-check"]);
 		coordinator.onUserPrompt();
@@ -264,12 +264,14 @@ describe("/ttsr suspensions", () => {
 		expect(await stream("push the branch")).toBe(true);
 		expect(postPromptTasks).toHaveLength(1);
 
-		// The interrupted run ends with its abort pending, so no agent_end closes it; then the
-		// rewind is dropped: the user aborts before the continuation ever starts.
+		// The rewind is dropped before its continuation starts: a user abort, or a manual /compact
+		// whose own continuation keeps the run going. Only the session knows whether the run is over.
 		const aborted = new AbortController();
 		aborted.abort();
 		await postPromptTasks[0](aborted.signal);
+		expect(coordinator.isSuspended("probe-check")).toBe(true);
 
+		coordinator.onRunEnd();
 		expect(coordinator.isSuspended("probe-check")).toBe(false);
 		// The next prompt's run is not covered either: the suspension ended with that run.
 		coordinator.onUserPrompt();
@@ -392,6 +394,46 @@ describe("/ttsr suspensions", () => {
 			command: "rm -rf build",
 		});
 		expect(result?.block).toBe(true);
+	});
+
+	it("drops a bridged call's regex match whose rule a suspension took while the AST matcher awaited", async () => {
+		// A write tool exposing its source snapshot, as the real one does, so the AST matcher runs.
+		const write = {
+			name: "write",
+			matcherDigest: (args: { content?: string }) => args.content,
+		} as unknown as AgentTool;
+		const { coordinator, manager } = interruptHarness([write]);
+		for (const [name, frontmatter] of [
+			["console-check", "condition: 'console'"],
+			["no-console", "astCondition: 'console.log($$$)'"],
+		]) {
+			manager.addRule(
+				buildRuleFromMarkdown(
+					`${name}.md`,
+					`---\n${frontmatter}\nscope: tool:write(*.ts)\n---\nNo console.\n`,
+					`${name}.md`,
+					createSourceMeta("test", `${name}.md`, "project"),
+				),
+			);
+		}
+		const ensure = spyOn(grammars, "ensureGrammar").mockImplementation(async () => {
+			coordinator.suspendSession(["console-check"]);
+			return true;
+		});
+		try {
+			const result = await coordinator.beforeBridgedToolCall("call-1", write, {
+				path: "a.ts",
+				content: "console.log('x');",
+			});
+			expect(ensure).toHaveBeenCalled();
+			expect(result?.reason ?? "").not.toContain("console-check");
+		} finally {
+			ensure.mockRestore();
+		}
+		// Never delivered, so never recorded as injected: it fires again once resumed.
+		expect(coordinator.resumeRules()).toBe(true);
+		const context: TtsrMatchContext = { source: "tool", toolName: "write", filePaths: ["a.ts"], streamKey: "c2" };
+		expect(manager.checkDelta("console", context, { final: true }).map(rule => rule.name)).toContain("console-check");
 	});
 
 	it("drops an AST match whose rule a suspension took while the matcher awaited", async () => {

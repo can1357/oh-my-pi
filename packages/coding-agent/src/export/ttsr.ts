@@ -617,6 +617,19 @@ export class TtsrManager {
 		this.#heldUntilStreamEnd.clear();
 	}
 
+	/** The rules {@link holdUntilStreamEnd} holds now, as a snapshot. */
+	heldRules(): ReadonlySet<string> {
+		return new Set(this.#heldUntilStreamEnd);
+	}
+
+	/**
+	 * The rules among `rules` no suspension or hold has taken since they matched. Repeat state is
+	 * left alone: a concurrent bridged call may have recorded the same rule and still reports it.
+	 */
+	unsuspended(rules: readonly Rule[]): Rule[] {
+		return rules.filter(rule => !this.#suspended?.(rule) && !this.#heldUntilStreamEnd.has(rule.name));
+	}
+
 	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
 	#canTrigger(rule: Rule): boolean {
 		if (this.#suspended?.(rule) || this.#heldUntilStreamEnd.has(rule.name)) return false;
@@ -1023,14 +1036,17 @@ export class TtsrManager {
 	 * Judged rules to ask about one completed output: in scope, inside the rule's
 	 * path globs, past the repeat gate, and — when the rule also declares
 	 * `condition`/`astCondition` — passing that cheap prefilter first. The rules
-	 * {@link holdUntilStreamEnd} holds when it is called stay out for the whole
-	 * collection, though the stream ends while a prefilter awaits.
+	 * in `held` (by default what {@link holdUntilStreamEnd} holds when it is called)
+	 * stay out for the whole collection, though the stream ends while a prefilter awaits.
 	 */
-	async judgedCandidates(content: string, context: TtsrMatchContext): Promise<JudgedCandidate[]> {
+	async judgedCandidates(
+		content: string,
+		context: TtsrMatchContext,
+		held: ReadonlySet<string> = this.heldRules(),
+	): Promise<JudgedCandidate[]> {
 		if (!this.hasJudgedRules()) {
 			return [];
 		}
-		const held = new Set(this.#heldUntilStreamEnd);
 		const candidates: JudgedCandidate[] = [];
 		for (const entry of this.#rules.values()) {
 			if (
