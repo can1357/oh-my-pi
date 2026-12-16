@@ -9,6 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, FetchInput } from "../blob-broker/uploader-runtime";
@@ -420,29 +421,26 @@ async function downloadRedditVideo(
 		// Reddit's own media host serves the playlists and everything they name, over https, and every URL and redirect
 		// hop is checked before it is requested; ffmpeg then reads only the local copies, so it never opens the network
 		// or a file outside them. `allowed_extensions` lets it open the local key files its own copies name.
-		const playlists = await fs.mkdtemp(path.join(dir, "hls-"));
-		try {
-			const playlist = await localizeHls(post, mediaUrl(post, video.hls_url), playlists, maxBytes, signal, deps);
-			// `-fs` stops one byte past the limit, so an oversized video is detected without writing all of it.
-			await (deps.runFfmpeg ?? runFfmpeg)(
-				[
-					"-protocol_whitelist",
-					"file,crypto",
-					"-allowed_extensions",
-					"ALL",
-					"-i",
-					playlist,
-					"-c",
-					"copy",
-					"-fs",
-					String(maxBytes + 1),
-					dest,
-				],
-				signal,
-			);
-		} finally {
-			await fs.rm(playlists, { recursive: true, force: true });
-		}
+		// Removed with retries once the remux is done: a segment Windows still holds briefly must not fail the video.
+		await using playlists = await TempDir.create(path.join(dir, "hls-"));
+		const playlist = await localizeHls(post, mediaUrl(post, video.hls_url), playlists.path(), maxBytes, signal, deps);
+		// `-fs` stops one byte past the limit, so an oversized video is detected without writing all of it.
+		await (deps.runFfmpeg ?? runFfmpeg)(
+			[
+				"-protocol_whitelist",
+				"file,crypto",
+				"-allowed_extensions",
+				"ALL",
+				"-i",
+				playlist,
+				"-c",
+				"copy",
+				"-fs",
+				String(maxBytes + 1),
+				dest,
+			],
+			signal,
+		);
 		if ((await fs.stat(dest)).size > maxBytes) throw tooLarge(post, maxBytes);
 		return dest;
 	}

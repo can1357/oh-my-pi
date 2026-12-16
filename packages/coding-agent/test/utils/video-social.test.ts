@@ -297,6 +297,36 @@ describe("resolveSocialVideo", () => {
 		expect(await fs.readdir(dir)).toEqual(["reddit.mp4"]);
 	});
 
+	it("returns the remuxed Reddit video when removing its staged segments first fails with a transient lock", async () => {
+		const rm = fs.rm;
+		const platform = process.platform;
+		let attempts = 0;
+		// The first removal of the staging directory hits a Windows lock (EBUSY); the platform reads as win32 only
+		// while that failure is judged, so a retrying cleanup tries again and nothing else sees the change.
+		using _rm = spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			if (!String(target).includes(`${path.sep}hls-`)) return rm(target, options);
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+			if (attempts++ > 0) return rm(target, options);
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		});
+		try {
+			const net = routes({ [redditJson]: redditVideo({ hls_url: hlsMaster }), ...hlsRoutes });
+			const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+				fetchImpl: net.fetchImpl,
+				findYtDlp: () => null,
+				runFfmpeg: async args => {
+					await Bun.write(args.at(-1)!, MP4);
+				},
+			});
+			expect(attempts).toBe(2);
+			expect(await Bun.file(file).bytes()).toEqual(MP4);
+			expect(await fs.readdir(dir)).toEqual(["reddit.mp4"]);
+		} finally {
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+		}
+	});
+
 	it("refuses a Reddit playlist that names a segment or key off the media host", async () => {
 		for (const entry of [
 			"https://169.254.169.254/seg.ts",
@@ -430,7 +460,7 @@ describe("resolveSocialVideo", () => {
 						start(controller) {
 							controller.enqueue(new TextEncoder().encode(`#EXTM3U\n#${"x".repeat(MAX)}\n`));
 						},
-						cancel: () => new Promise<void>(() => {}),
+						cancel: () => Promise.withResolvers<void>().promise,
 					}),
 				),
 		});

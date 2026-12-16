@@ -76,7 +76,7 @@ describe("tool asset downloads", () => {
 					start(controller) {
 						controller.enqueue(new Uint8Array(64 * 1024 + 1));
 					},
-					cancel: () => new Promise<void>(() => {}),
+					cancel: () => Promise.withResolvers<void>().promise,
 				}),
 				{ status: 503, headers: { "retry-after": "0" } },
 			);
