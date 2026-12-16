@@ -26,8 +26,9 @@ afterEach(async () => {
 });
 
 /** An OpenAI-compatible `/embeddings` endpoint that answers nothing until released. */
-function heldEmbedder(): { url: string; pending: () => number; release: () => void } {
+function heldEmbedder(): { url: string; arrived: Promise<void>; pending: () => number; release: () => void } {
 	const held: Array<() => void> = [];
+	const arrival = Promise.withResolvers<void>();
 	let released = false;
 	const answer = async (request: Request): Promise<Response> => {
 		const { input } = (await request.json()) as { input: string[] };
@@ -41,6 +42,7 @@ function heldEmbedder(): { url: string; pending: () => number; release: () => vo
 			if (released) return answer(request);
 			const { promise, resolve } = Promise.withResolvers<Response>();
 			held.push(() => resolve(answer(request)));
+			arrival.resolve();
 			return promise;
 		},
 	});
@@ -52,7 +54,7 @@ function heldEmbedder(): { url: string; pending: () => number; release: () => vo
 		release();
 		server.stop(true);
 	});
-	return { url: `http://127.0.0.1:${server.port}/v1`, pending: () => held.length, release };
+	return { url: `http://127.0.0.1:${server.port}/v1`, arrived: arrival.promise, pending: () => held.length, release };
 }
 
 function openState(dir: TempDir, overrides: Record<string, unknown>, automaticRecallTimeoutMs?: number) {
@@ -106,6 +108,8 @@ it("recalls by keyword instead of waiting on an embedder busy with a resumed reb
 	const preparation = await state.beforeAgentStartPrompt("where is the deploy runbook?");
 
 	expect(preparation?.context).toContain(MEMORY);
+	// Recall has returned without the embedder's answer. On a loaded runner its request can still be on the way.
+	await embedder.arrived;
 	expect(embedder.pending()).toBeGreaterThan(0);
 
 	embedder.release();
