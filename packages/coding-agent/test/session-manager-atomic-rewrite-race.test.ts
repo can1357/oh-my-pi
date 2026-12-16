@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
-import { utimesSync, writeFileSync } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
@@ -444,7 +443,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		using tempDir = TempDir.createSync("omp-session-rewrite-conflict-");
 		const { file } = await createSession(tempDir.path());
 		// A torn line makes the next append replace the whole file.
-		if (tornTail) await fs.appendFile(file, '{"type":"message"\n');
+		if (tornTail) await fs.promises.appendFile(file, '{"type":"message"\n');
 		const storage = new FileSessionStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
 		// A writer without the ownership lease appends to the same file.
@@ -472,7 +471,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const resumed = await openFile(file, dir);
 		try {
 			expect(userTurnsOf(resumed.getBranch())).toEqual(turns);
-			expect(resumed.captureState().expectedDiskSize).toBe((await fs.stat(file)).size);
+			expect(resumed.captureState().expectedDiskSize).toBe((await fs.promises.stat(file)).size);
 		} finally {
 			await resumed.close();
 		}
@@ -487,15 +486,15 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			manager.appendMessage(userTurn("my first append"));
 			if (mode === "closed descriptor") await manager.rewriteEntries();
 			const sibling = await createSession(dir.path());
-			const original = await fs.readFile(sibling.file);
-			if (mode === "held descriptor") await fs.rename(sibling.file, file);
-			else await fs.writeFile(file, original);
+			const original = await fs.promises.readFile(sibling.file);
+			if (mode === "held descriptor") await fs.promises.rename(sibling.file, file);
+			else await fs.promises.writeFile(file, original);
 			try {
 				manager.appendMessage(userTurn("my next append"));
 				await manager.flush();
-				expect(await fs.readFile(file)).toEqual(original);
+				expect(await fs.promises.readFile(file)).toEqual(original);
 				expect(manager.getHeader()?.continuationOf).toBe(sessionId);
-				const saved = parseSessionContent(await fs.readFile(fileOf(manager), "utf8"));
+				const saved = parseSessionContent(await fs.promises.readFile(fileOf(manager), "utf8"));
 				expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([
 					before,
 					"my first append",
@@ -511,8 +510,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	it("keeps the same journal after adopting an append-only replacement during synchronous repair", async () => {
 		using dir = TempDir.createSync("omp-adopt-swap-");
 		const { file, sessionId } = await createSession(dir.path());
-		const original = await fs.readFile(file, "utf8");
-		await fs.appendFile(file, '{"type":"message"\n');
+		const original = await fs.promises.readFile(file, "utf8");
+		await fs.promises.appendFile(file, '{"type":"message"\n');
 		const storage = new FileSessionStorage();
 		const manager = await openFile(file, dir.path(), storage);
 		const { notices, errors } = watch(manager);
@@ -524,7 +523,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			message: userTurn("peer addition"),
 		};
 		const replacement = dir.join("next.jsonl");
-		await fs.writeFile(replacement, original + JSON.stringify(peer) + "\n");
+		await fs.promises.writeFile(replacement, original + JSON.stringify(peer) + "\n");
 		const publish = storage.writeTextSync.bind(storage);
 		storage.writeTextSync = (...args) => {
 			storage.writeTextSync = publish;
@@ -564,7 +563,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				timestamp: "2026-01-01T00:00:00Z",
 				message: userTurn("version one"),
 			};
-			await fs.appendFile(file, JSON.stringify(first) + "\n");
+			await fs.promises.appendFile(file, JSON.stringify(first) + "\n");
 			const read = storage.readText.bind(storage);
 			const original = await read(file);
 			const updated = original.replace("version one", "version two");
@@ -573,11 +572,11 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				storage.readText = read;
 				const snapshot = await read(p);
 				if (mode === "replacement") {
-					await fs.writeFile(file + ".new", updated);
-					await fs.rename(file + ".new", file);
+					await fs.promises.writeFile(file + ".new", updated);
+					await fs.promises.rename(file + ".new", file);
 				} else {
-					await fs.writeFile(file, updated);
-					await fs.utimes(file, 1, 1);
+					await fs.promises.writeFile(file, updated);
+					await fs.promises.utimes(file, 1, 1);
 				}
 				return snapshot;
 			};
@@ -611,10 +610,10 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			manager.appendMessage(userTurn("local turn"));
 			await manager.flush();
 		}
-		const original = await fs.readFile(file, "utf8");
+		const original = await fs.promises.readFile(file, "utf8");
 		const peer = original.replace(before, "X".repeat(before.length));
-		if (change === "edit") await fs.writeFile(file, peer);
-		await fs.utimes(file, 1, 1);
+		if (change === "edit") await fs.promises.writeFile(file, peer);
+		await fs.promises.utimes(file, 1, 1);
 		try {
 			if (operation === "rename") await manager.setSessionName("Renamed", "user");
 			else await manager.rewriteEntries();
@@ -626,12 +625,12 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			expect(fileOf(manager)).toBe(file);
 			await expectResumedBranch(file, dir.path(), previous === "append" ? [before, "local turn"] : [before]);
 			if (operation === "rename") {
-				expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.title).toBe("Renamed");
+				expect(parseSessionContent(await fs.promises.readFile(file, "utf8")).titleSlot?.title).toBe("Renamed");
 			}
 		} else {
-			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
-			const local = await fs.readFile(fileOf(manager), "utf8");
+			const local = await fs.promises.readFile(fileOf(manager), "utf8");
 			expect(local).toContain(before);
 			if (previous === "append") expect(local).toContain("local turn");
 			if (operation === "rename") expect(parseSessionContent(local).titleSlot?.title).toBe("Renamed");
@@ -641,8 +640,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	it.each(["edited", "unchanged"])("rechecks a resumed journal at atomic commit: %s", async change => {
 		using dir = TempDir.createSync("omp-staged-same-time-");
 		const { file, sessionId } = await createSession(dir.path());
-		await fs.utimes(file, 1, 1);
-		const original = await fs.readFile(file, "utf8");
+		await fs.promises.utimes(file, 1, 1);
+		const original = await fs.promises.readFile(file, "utf8");
 		const peer = change === "edited" ? original.replace(before, "X".repeat(before.length)) : original;
 		const storage = new FileSessionStorage();
 		const write = storage.writeLinesAtomic.bind(storage);
@@ -651,8 +650,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			await write(path, lines, {
 				...options,
 				commitGuard: () => {
-					writeFileSync(file, peer);
-					utimesSync(file, 1, 1);
+					fs.writeFileSync(file, peer);
+					fs.utimesSync(file, 1, 1);
 					return options?.commitGuard?.() ?? true;
 				},
 			});
@@ -666,7 +665,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			await manager.close();
 		}
 		if (change === "edited") {
-			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
 		} else {
 			expect(manager.getSessionId()).toBe(sessionId);
@@ -696,7 +695,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 					} finally {
 						await other.close();
 					}
-					replacement = await fs.readFile(file, "utf8");
+					replacement = await fs.promises.readFile(file, "utf8");
 				};
 				return writer;
 			};
@@ -710,9 +709,11 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			if (replacement === undefined) throw new Error("The joined writer did not publish a title");
 			expect(replacement).toContain("another writer");
 			expect(parseSessionContent(replacement).titleSlot?.title).toBe("Other title");
-			expect(await fs.readFile(file, "utf8")).toBe(replacement);
+			expect(await fs.promises.readFile(file, "utf8")).toBe(replacement);
 			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
-			expect(parseSessionContent(await fs.readFile(fileOf(manager), "utf8")).titleSlot?.title).toBe("Local title");
+			expect(parseSessionContent(await fs.promises.readFile(fileOf(manager), "utf8")).titleSlot?.title).toBe(
+				"Local title",
+			);
 		},
 	);
 
@@ -731,7 +732,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			await manager.close();
 		}
 		expect(manager.getSessionId()).toBe(sessionId);
-		const saved = parseSessionContent(await fs.readFile(file, "utf8"));
+		const saved = parseSessionContent(await fs.promises.readFile(file, "utf8"));
 		expect(saved.titleSlot?.title).toBe("Confirmed title");
 		expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual(["intentional edit"]);
 	});
@@ -788,7 +789,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			local.appendMessage(userTurn("retry"));
 			await local.flush();
 			expect(fileOf(local)).toBe(file);
-			const { entries, malformedRecords } = parseSessionContent(await fs.readFile(file, "utf8"));
+			const { entries, malformedRecords } = parseSessionContent(await fs.promises.readFile(file, "utf8"));
 			expect(malformedRecords).toBe(0);
 			expect(entries[0]).toMatchObject({ type: "session", id: sessionId });
 			expect(userTurnsOf(entries.slice(1) as SessionEntry[])).toEqual([
@@ -816,8 +817,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			manager.appendMessage(userTurn("my next append"));
 			await manager.flush();
 			expect(manager.getSessionFile()).toBe(file);
-			expect(manager.captureState().expectedDiskSize).toBe((await fs.stat(file)).size);
-			const saved = parseSessionContent(await fs.readFile(file, "utf8"));
+			expect(manager.captureState().expectedDiskSize).toBe((await fs.promises.stat(file)).size);
+			const saved = parseSessionContent(await fs.promises.readFile(file, "utf8"));
 			expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([
 				before,
 				"concurrent turn",
@@ -842,7 +843,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	] as const)("reconciles raw bytes after a torn UTF-8 tail on %s (wrapped: %s)", async (operation, wrapped) => {
 		using dir = TempDir.createSync("omp-torn-utf8-");
 		const { file } = await createSession(dir.path());
-		await fs.appendFile(file, Buffer.from([0xc3]));
+		await fs.promises.appendFile(file, Buffer.from([0xc3]));
 		class MeasuredStorage extends FileSessionStorage {
 			override statSync(file: string) {
 				return super.statSync(file);
@@ -862,13 +863,16 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			timestamp: "2026-01-01T00:00:00Z",
 			message: userTurn("kept peer"),
 		};
-		await fs.appendFile(file, "\n" + JSON.stringify(peer) + "\n");
+		await fs.promises.appendFile(file, "\n" + JSON.stringify(peer) + "\n");
 		if (wrapped === "racing read") {
 			const read = storage.readText.bind(storage);
 			storage.readText = async file => {
 				storage.readText = read;
 				const snapshot = await read(file);
-				await fs.appendFile(file, JSON.stringify({ ...peer, id: "later", message: userTurn("later peer") }) + "\n");
+				await fs.promises.appendFile(
+					file,
+					JSON.stringify({ ...peer, id: "later", message: userTurn("later peer") }) + "\n",
+				);
 				return snapshot;
 			};
 		}
@@ -877,7 +881,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			else manager.appendMessage(userTurn("local"));
 			await manager.flush();
 			expect(fileOf(manager)).toBe(file);
-			const body = parseSessionContent(await fs.readFile(file, "utf8"));
+			const body = parseSessionContent(await fs.promises.readFile(file, "utf8"));
 			expect(body.malformedRecords).toBe(0);
 			const expected = operation === "rewrite" ? [before, "kept peer"] : [before, "local", "kept peer"];
 			if (wrapped === "racing read") expected.push("later peer");
@@ -902,7 +906,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				kind !== "longer" && kind !== "replaced with extra turn"
 					? "x".repeat(before.length)
 					: "the peer expanded this turn in place";
-			let peer = (await fs.readFile(file, "utf8")).replace(before, changed);
+			let peer = (await fs.promises.readFile(file, "utf8")).replace(before, changed);
 			if (kind === "replaced with extra turn") {
 				peer +=
 					JSON.stringify({
@@ -914,18 +918,18 @@ describe("SessionManager cross-process rewrite freshness", () => {
 					}) + "\n";
 			}
 			if (kind === "replaced" || kind === "replaced with extra turn") {
-				await fs.writeFile(file + ".other", peer);
-				await fs.rename(file + ".other", file);
+				await fs.promises.writeFile(file + ".other", peer);
+				await fs.promises.rename(file + ".other", file);
 			} else {
-				await fs.writeFile(file, peer);
-				await fs.utimes(file, 1, 1);
+				await fs.promises.writeFile(file, peer);
+				await fs.promises.utimes(file, 1, 1);
 			}
 			try {
 				manager.appendMessage(userTurn("new local turn"));
 				await manager.flush();
-				expect(await fs.readFile(file, "utf8")).toBe(peer);
+				expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 				expect(manager.getHeader()?.continuationOf).toBe(sessionId);
-				const saved = parseSessionContent(await fs.readFile(fileOf(manager), "utf8"));
+				const saved = parseSessionContent(await fs.promises.readFile(fileOf(manager), "utf8"));
 				expect(saved.entries[0]).toMatchObject({ type: "session", continuationOf: sessionId });
 				expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([before, "new local turn"]);
 			} finally {
@@ -939,15 +943,15 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		using dir = TempDir.createSync("omp-new-workspace-");
 		const { file, sessionId } = await createSession(dir.path());
 		const reader = await openFile(file, dir.path());
-		const lines = (await fs.readFile(file, "utf8")).split("\n");
+		const lines = (await fs.promises.readFile(file, "utf8")).split("\n");
 		lines[1] = JSON.stringify({ ...JSON.parse(lines[1]), additionalDirectories: [dir.join("other")] });
 		const changed = lines.join("\n");
-		await fs.writeFile(file, changed);
+		await fs.promises.writeFile(file, changed);
 		try {
 			if (operation === "append") reader.appendMessage(userTurn("local"));
 			else await reader.rewriteEntries();
 			await reader.flush();
-			expect(await fs.readFile(file, "utf8")).toBe(changed);
+			expect(await fs.promises.readFile(file, "utf8")).toBe(changed);
 			expect(reader.getHeader()?.continuationOf).toBe(sessionId);
 		} finally {
 			await reader.close();
@@ -959,23 +963,23 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		async mode => {
 			using dir = TempDir.createSync("omp-journal-layout-");
 			const { file } = await createSession(dir.path());
-			const lines = (await fs.readFile(file, "utf8")).split("\n");
+			const lines = (await fs.promises.readFile(file, "utf8")).split("\n");
 			if (mode === "legacy") lines.shift();
 			else if (mode !== "moved project") {
 				const index = mode === "reordered slot" ? 0 : 1;
 				lines[index] = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(lines[index])).reverse()));
 			}
-			await fs.writeFile(file, lines.join("\n"));
+			await fs.promises.writeFile(file, lines.join("\n"));
 			const reader = await openFile(file, dir.path());
 			let journal = file;
 			try {
 				if (mode === "moved project") {
 					const dest = dir.join("moved");
-					await fs.mkdir(dest);
+					await fs.promises.mkdir(dest);
 					journal = path.join(dest, path.basename(file));
 					await reader.freezeProjectJournal();
 					try {
-						await fs.rename(file, journal);
+						await fs.promises.rename(file, journal);
 						reader.adoptProjectJournal([{ from: dir.path(), to: dest }]);
 					} finally {
 						reader.thawProjectJournal();
@@ -988,7 +992,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 					timestamp: "2026-01-01T00:00:00Z",
 					message: userTurn("peer turn"),
 				};
-				await fs.appendFile(journal, JSON.stringify(peer) + "\n");
+				await fs.promises.appendFile(journal, JSON.stringify(peer) + "\n");
 				reader.appendMessage(userTurn("ours"));
 				await reader.flush();
 				expect(fileOf(reader)).toBe(journal);
@@ -1004,23 +1008,23 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		using dir = TempDir.createSync("omp-in-place-growth-");
 		const { file } = await createSession(dir.path());
 		const manager = await openFile(file, dir.path());
-		const original = await fs.readFile(file, "utf8");
-		const inode = (await fs.stat(file)).ino;
+		const original = await fs.promises.readFile(file, "utf8");
+		const inode = (await fs.promises.stat(file)).ino;
 		const peer = original.replace(before, "the peer expanded a previously saved turn");
-		await fs.writeFile(file, peer);
-		expect((await fs.stat(file)).ino).toBe(inode);
+		await fs.promises.writeFile(file, peer);
+		expect((await fs.promises.stat(file)).ino).toBe(inode);
 		await manager.rewriteEntries();
 		await manager.close();
-		expect(await fs.readFile(file, "utf8")).toBe(peer);
+		expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 		expect(fileOf(manager)).not.toBe(file);
-		expect(await fs.readFile(fileOf(manager), "utf8")).toContain(before);
+		expect(await fs.promises.readFile(fileOf(manager), "utf8")).toContain(before);
 	});
 
 	it("leaves a peer replacement that discarded a previously durable turn intact", async () => {
 		using dir = TempDir.createSync("omp-peer-discard-");
 		const { file } = await createSession(dir.path());
 		const manager = await openFile(file, dir.path());
-		const original = await fs.readFile(file, "utf8");
+		const original = await fs.promises.readFile(file, "utf8");
 		const peer = original
 			.split("\n")
 			.map(line => {
@@ -1031,11 +1035,11 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				return JSON.stringify(entry);
 			})
 			.join("\n");
-		await fs.writeFile(file + ".peer", peer);
-		await fs.rename(file + ".peer", file);
+		await fs.promises.writeFile(file + ".peer", peer);
+		await fs.promises.rename(file + ".peer", file);
 		await manager.rewriteEntries();
 		await manager.close();
-		expect(await fs.readFile(file, "utf8")).toBe(peer);
+		expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 		expect(fileOf(manager)).not.toBe(file);
 	});
 
@@ -1044,15 +1048,15 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { file } = await createSession(dir.path());
 		const reader = await openFile(file, dir.path());
 		const peer = await openFile(file, dir.path());
-		const inode = (await fs.stat(file)).ino;
+		const inode = (await fs.promises.stat(file)).ino;
 		await peer.setSessionName("peer title", "user");
 		await peer.close();
-		expect((await fs.stat(file)).ino).toBe(inode);
+		expect((await fs.promises.stat(file)).ino).toBe(inode);
 		if (operation === "append") reader.appendMessage(userTurn("new turn"));
 		await reader.rewriteEntries();
 		await reader.close();
-		expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.title).toBe("peer title");
-		if (operation === "append") expect(await fs.readFile(fileOf(reader), "utf8")).toContain("new turn");
+		expect(parseSessionContent(await fs.promises.readFile(file, "utf8")).titleSlot?.title).toBe("peer title");
+		if (operation === "append") expect(await fs.promises.readFile(fileOf(reader), "utf8")).toContain("new turn");
 	});
 
 	it("preserves the loaded title across project adoption before a peer changes only the slot", async () => {
@@ -1060,12 +1064,12 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { file } = await createSession(dir.path());
 		const manager = await openFile(file, dir.path());
 		const next = dir.join("moved");
-		await fs.mkdir(next);
+		await fs.promises.mkdir(next);
 		const moved = path.join(next, path.basename(file));
 		try {
 			await manager.freezeProjectJournal();
 			try {
-				await fs.rename(file, moved);
+				await fs.promises.rename(file, moved);
 				manager.adoptProjectJournal([{ from: dir.path(), to: next }]);
 			} finally {
 				manager.thawProjectJournal();
@@ -1075,10 +1079,10 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				source: "user",
 				updatedAt: new Date().toISOString(),
 			});
-			const peer = await fs.readFile(moved, "utf8");
+			const peer = await fs.promises.readFile(moved, "utf8");
 			await manager.rewriteEntries();
 			await manager.flush();
-			expect(await fs.readFile(moved, "utf8")).toBe(peer);
+			expect(await fs.promises.readFile(moved, "utf8")).toBe(peer);
 			expect(fileOf(manager)).not.toBe(moved);
 		} finally {
 			await manager.close();
@@ -1089,17 +1093,17 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		using dir = TempDir.createSync("omp-slot-only-");
 		const { file } = await createSession(dir.path());
 		const reader = await openFile(file, dir.path());
-		const size = (await fs.stat(file)).size;
+		const size = (await fs.promises.stat(file)).size;
 		await new FileSessionStorage().updateSessionTitle(file, {
 			title: "peer slot",
 			source: "user",
 			updatedAt: new Date().toISOString(),
 		});
-		const peer = await fs.readFile(file, "utf8");
+		const peer = await fs.promises.readFile(file, "utf8");
 		expect(Buffer.byteLength(peer)).toBe(size);
 		await reader.rewriteEntries();
 		await reader.close();
-		expect(await fs.readFile(file, "utf8")).toBe(peer);
+		expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 	});
 
 	it("keeps the user source when a peer confirms an automatic title", async () => {
@@ -1112,7 +1116,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await peer.close();
 		await reader.rewriteEntries();
 		await reader.close();
-		expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.source).toBe("user");
+		expect(parseSessionContent(await fs.promises.readFile(file, "utf8")).titleSlot?.source).toBe("user");
 	});
 
 	it.each(["append", "rewrite"])(
@@ -1120,7 +1124,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		async operation => {
 			using dir = TempDir.createSync("omp-normalized-usage-");
 			const { file } = await createSession(dir.path());
-			const preceding = parseSessionContent(await fs.readFile(file, "utf8")).entries.at(-1)!;
+			const preceding = parseSessionContent(await fs.promises.readFile(file, "utf8")).entries.at(-1)!;
 			const reply = {
 				type: "message",
 				id: "reply",
@@ -1128,7 +1132,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				timestamp: "2026-01-01T00:00:00Z",
 				message: { ...assistant("reply"), usage: { input: 17 } },
 			};
-			await fs.appendFile(file, JSON.stringify(reply) + "\n");
+			await fs.promises.appendFile(file, JSON.stringify(reply) + "\n");
 			const manager = await openFile(file, dir.path());
 			const peer = await openFile(file, dir.path());
 			const peerId = peer.appendMessage(userTurn("peer"));
@@ -1149,7 +1153,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	it("rejects genuine changes to normalized usage while retaining the local branch", async () => {
 		using dir = TempDir.createSync("omp-usage-mismatch-");
 		const { file } = await createSession(dir.path());
-		const header = await fs.readFile(file, "utf8");
+		const header = await fs.promises.readFile(file, "utf8");
 		const row = (input: number) =>
 			JSON.stringify({
 				type: "message",
@@ -1158,14 +1162,14 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				timestamp: "2026-01-01T00:00:00Z",
 				message: { ...assistant("reply"), usage: { input } },
 			}) + "\n";
-		await fs.appendFile(file, row(17));
+		await fs.promises.appendFile(file, row(17));
 		const reader = await openFile(file, dir.path());
 		const peer = header + row(108);
 		try {
-			await fs.writeFile(file, peer);
+			await fs.promises.writeFile(file, peer);
 			reader.appendMessage(userTurn("ours"));
 			await reader.flush();
-			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(await fs.promises.readFile(file, "utf8")).toBe(peer);
 			expect(fileOf(reader)).not.toBe(file);
 			expect(reader.getEntry("reply")).toMatchObject({ message: { usage: { input: 17 } } });
 		} finally {
@@ -1184,7 +1188,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reader.rewriteEntries();
 		await reader.close();
 		expect(fileOf(reader)).toBe(file);
-		expect(await fs.readFile(file, "utf8")).toContain("peer addition");
+		expect(await fs.promises.readFile(file, "utf8")).toContain("peer addition");
 	});
 
 	it("does not pair bytes from a pending load with a replacement identity", async () => {
@@ -1196,8 +1200,8 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const peer = original.replace(before, "X".repeat(before.length));
 		vi.spyOn(storage, "readText").mockImplementationOnce(async target => {
 			const snapshot = await read(target);
-			await fs.writeFile(target + ".new", peer);
-			await fs.rename(target + ".new", target);
+			await fs.promises.writeFile(target + ".new", peer);
+			await fs.promises.rename(target + ".new", target);
 			return snapshot;
 		});
 		const manager = await openFile(file, dir.path(), storage);
@@ -1212,20 +1216,20 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			using dir = TempDir.createSync("omp-unclaimed-replacement-");
 			const { file } = await createSession(dir.path());
 			const reader = await openFile(file, dir.path());
-			const original = await fs.readFile(file, "utf8");
+			const original = await fs.promises.readFile(file, "utf8");
 			const peer = original.replace(before, "X".repeat(before.length));
 			expect(peer).not.toBe(original);
-			await fs.writeFile(`${file}.new`, peer);
-			await fs.rename(`${file}.new`, file);
+			await fs.promises.writeFile(`${file}.new`, peer);
+			await fs.promises.rename(`${file}.new`, file);
 			if (operation === "append") reader.appendMessage(userTurn("next turn"));
 			if (operation === "rename") await reader.setSessionName("new title", "user");
 			await reader.rewriteEntries();
 			await reader.close();
-			const saved = await fs.readFile(file, "utf8");
+			const saved = await fs.promises.readFile(file, "utf8");
 			expect(userTurnsOf(parseSessionContent(saved).entries.slice(1) as SessionEntry[])[0]).toBe(
 				"X".repeat(before.length),
 			);
-			const local = await fs.readFile(fileOf(reader), "utf8");
+			const local = await fs.promises.readFile(fileOf(reader), "utf8");
 			if (operation === "append") expect(local).toContain("next turn");
 			if (operation === "rename") expect(parseSessionContent(local).titleSlot?.title).toBe("new title");
 		},
@@ -1288,7 +1292,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	it("does not count an uncommitted local turn as durable on a second conflict", async () => {
 		using dir = TempDir.createSync("omp-two-appends-");
 		const { file } = await createSession(dir.path());
-		await fs.appendFile(file, "{malformed\n");
+		await fs.promises.appendFile(file, "{malformed\n");
 		const storage = new FileSessionStorage();
 		const manager = await openFile(file, dir.path(), storage);
 		const peer = new FileSessionStorage().openWriter(file);
@@ -1313,7 +1317,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			await manager.flush();
 			expect(fileOf(manager)).toBe(file);
 			const saved = userTurnsOf(
-				parseSessionContent(await fs.readFile(file, "utf8")).entries.slice(1) as SessionEntry[],
+				parseSessionContent(await fs.promises.readFile(file, "utf8")).entries.slice(1) as SessionEntry[],
 			);
 			expect(saved.sort()).toEqual([before, "pending local", "first peer", "second peer"].sort());
 		} finally {
@@ -1392,10 +1396,10 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		// Something outside omp deletes the live transcript; the writer's descriptor now names an unlinked inode.
 		// One attempt meets the stale size and one republishes the whole transcript; later turns append again.
 		const rewrites = await countFullRewrites(storage, ours, async () => {
-			await fs.unlink(file);
+			await fs.promises.unlink(file);
 			ours.appendMessage(userTurn(ourTurnsAfter[0]));
 			// Durable before any later write or close: the last turn before an exit is not left behind.
-			expect(await fs.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
+			expect(await fs.promises.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
 		});
 		expect(rewrites).toBe(2);
 		expect(ours.getSessionFile()).toBe(file);
@@ -1417,7 +1421,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { notices, errors } = watch(ours);
 		ours.appendMessage(userTurn("our turn before the delete"));
 
-		await fs.rm(dir, { recursive: true });
+		await fs.promises.rm(dir, { recursive: true });
 		ours.appendMessage(userTurn("our turn after the delete"));
 		await ours.close();
 
