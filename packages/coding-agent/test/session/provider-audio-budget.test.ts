@@ -306,6 +306,22 @@ describe("clampProviderContextAudio", () => {
 			]);
 		});
 
+		it("charges a compressed soundtrack its requested range, past the 20-minute recording limit", () => {
+			// A 30-minute slice goes out as M4A: no header length, and no per-recording cap on video reads.
+			const m4a: ToolResultMessage = {
+				...videoResult("v1", 1, true),
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					output: { frames, audio: { start_seconds: 0, audio_url: "data:audio/mp4;base64,AAAAIGZ0eXBNNEEg" } },
+				},
+			};
+
+			const clamped = clampProviderContextAudio({ messages: [videoCall("v1", 1800), m4a] }, OPENAI_ASTRA);
+
+			expect(outputs(clamped)).toEqual([{ frames }]);
+		});
+
 		it("leaves soundtracks to the text summary on a model without native video reads", () => {
 			const [first, second] = outputs(clampProviderContextAudio({ messages: session() }, CODEX_ASTRA));
 			expect(typeof first === "object" && first.audio).toBeTruthy();

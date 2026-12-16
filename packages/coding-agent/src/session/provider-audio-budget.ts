@@ -1,5 +1,6 @@
 import type { Context, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { type DecodedDataUri, decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
 import { type AudioOmissionReason, formatAudioOmission } from "@oh-my-pi/pi-ai/utils/audio-omission";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
@@ -60,18 +61,29 @@ function payloadSeconds(
 	return { seconds: MAX_AUDIO_DURATION_SEC, estimated: true };
 }
 
-/** `[mimeType, base64]` of an inline `data:` URL, or `undefined` for a reference the provider resolves. */
-function splitDataUrl(url: unknown): [string, string] | undefined {
-	if (typeof url !== "string" || url.slice(0, 5).toLowerCase() !== "data:") return undefined;
-	const comma = url.indexOf(",");
-	if (comma < 0) return undefined;
-	return [url.slice(5, url.indexOf(";") > 0 ? url.indexOf(";") : comma), url.slice(comma + 1)];
-}
-
 /** A `video_read` call's source and requested range, by tool call id. */
 interface VideoReadCall {
 	source: string;
 	seconds: number;
+}
+
+/** `video_read` call `id` reading `video` from `start` to `end` seconds. */
+function videoReadCall(id: unknown, video: unknown, start: unknown, end: unknown): [string, VideoReadCall] | undefined {
+	if (typeof id !== "string" || typeof start !== "number" || typeof end !== "number" || !(end > start)) return;
+	return [id, { source: `video ${typeof video === "string" ? video : "?"} ${start}s–${end}s`, seconds: end - start }];
+}
+
+/**
+ * Length of a `video_read` soundtrack: exact from its own WAV header; for a compressed one (long slices go out as M4A),
+ * the requested range, which the read clamps to the video's end. That range is an upper bound with no 20-minute cap,
+ * so it may be judged too long to send.
+ */
+function soundtrackSeconds(
+	audio: DecodedDataUri,
+	call: VideoReadCall | undefined,
+): { seconds: number; estimated: boolean } {
+	const length = payloadSeconds(audio.data, audio.mimeType, undefined);
+	return length.estimated && call ? { seconds: call.seconds, estimated: false } : length;
 }
 
 /** Every recording `context` sends, oldest first, charged at `bytesPerSecond`. */
@@ -81,7 +93,7 @@ function collectRecordings(context: Context, model: Model, bytesPerSecond: numbe
 		messageIndex: number,
 		site: RecordingSite,
 		length: { seconds: number; estimated: boolean },
-		probedSeconds?: number,
+		durationSeconds: number | undefined,
 		sourcePath?: string,
 	) =>
 		recordings.push({
@@ -89,7 +101,7 @@ function collectRecordings(context: Context, model: Model, bytesPerSecond: numbe
 			site,
 			bytes: Math.ceil(length.seconds * bytesPerSecond),
 			estimated: length.estimated,
-			durationSeconds: length.estimated ? undefined : (probedSeconds ?? length.seconds),
+			durationSeconds,
 			sourcePath,
 		});
 	// Soundtracks travel only where the model reads video natively; elsewhere the result goes as a text summary.
@@ -101,10 +113,8 @@ function collectRecordings(context: Context, model: Model, bytesPerSecond: numbe
 			for (const block of message.content) {
 				if (block.type !== "toolCall" || block.providerMetadata?.type !== "video_read") continue;
 				const { videoId, fileId, startSeconds, endSeconds } = block.providerMetadata;
-				videoReads.set(block.id, {
-					source: `video ${videoId ?? fileId ?? "?"} ${startSeconds}s–${endSeconds}s`,
-					seconds: endSeconds - startSeconds,
-				});
+				const call = videoReadCall(block.id, videoId ?? fileId, startSeconds, endSeconds);
+				if (call) videoReads.set(...call);
 			}
 			continue;
 		}
@@ -114,30 +124,47 @@ function collectRecordings(context: Context, model: Model, bytesPerSecond: numbe
 				: undefined;
 		if (replayItems) {
 			// The payload goes out in place of the content.
+			const replayReads = new Map<string, VideoReadCall>();
 			for (let itemIndex = 0; itemIndex < replayItems.length; itemIndex++) {
 				const item = replayItems[itemIndex]!;
+				if (item.type === "video_read_call") {
+					const call = videoReadCall(
+						item.call_id,
+						item.video_id ?? item.file_id,
+						item.start_seconds,
+						item.end_seconds,
+					);
+					if (call) replayReads.set(...call);
+					continue;
+				}
 				if (item.type === "video_read_call_output" && isRecord(item.output)) {
-					if (!sendsSoundtracks) continue;
-					const audio = isRecord(item.output.audio) ? splitDataUrl(item.output.audio.audio_url) : undefined;
-					if (audio)
-						add(
-							messageIndex,
-							{ kind: "replaySoundtrack", itemIndex },
-							payloadSeconds(audio[1], audio[0], undefined),
-						);
+					const url = isRecord(item.output.audio) ? item.output.audio.audio_url : undefined;
+					const audio = sendsSoundtracks && typeof url === "string" ? decodeDataUri(url) : undefined;
+					if (!audio) continue;
+					const call = typeof item.call_id === "string" ? replayReads.get(item.call_id) : undefined;
+					const length = soundtrackSeconds(audio, call);
+					const durationSeconds =
+						length.estimated || length.seconds === call?.seconds ? undefined : length.seconds;
+					add(messageIndex, { kind: "replaySoundtrack", itemIndex }, length, durationSeconds, call?.source);
 					continue;
 				}
 				if (!Array.isArray(item.content)) continue;
 				for (let partIndex = 0; partIndex < item.content.length; partIndex++) {
 					const part: unknown = item.content[partIndex];
-					if (!isRecord(part) || part.type !== "input_audio") continue;
-					const audio = splitDataUrl(part.audio_url);
+					if (!isRecord(part) || part.type !== "input_audio" || typeof part.audio_url !== "string") continue;
+					const audio = decodeDataUri(part.audio_url);
 					if (!audio) continue;
 					const rate =
 						isRecord(part.format) && typeof part.format.sample_rate === "number"
 							? part.format.sample_rate
 							: undefined;
-					add(messageIndex, { kind: "replay", itemIndex, partIndex }, payloadSeconds(audio[1], audio[0], rate));
+					const length = payloadSeconds(audio.data, audio.mimeType, rate);
+					add(
+						messageIndex,
+						{ kind: "replay", itemIndex, partIndex },
+						length,
+						length.estimated ? undefined : length.seconds,
+					);
 				}
 			}
 			continue;
@@ -152,23 +179,22 @@ function collectRecordings(context: Context, model: Model, bytesPerSecond: numbe
 					probed !== undefined && Number.isFinite(probed) && probed > 0
 						? { seconds: probed, estimated: false }
 						: payloadSeconds(block.data, block.mimeType, block.format?.sampleRate);
-				add(messageIndex, { kind: "block", blockIndex }, length, probed, block.sourcePath);
+				const durationSeconds = length.estimated ? undefined : length.seconds;
+				add(messageIndex, { kind: "block", blockIndex }, length, durationSeconds, block.sourcePath);
 			}
 		}
 		if (!sendsSoundtracks || message.role !== "toolResult" || message.providerMetadata?.type !== "video_read") {
 			continue;
 		}
 		const output = message.providerMetadata.output;
-		const audio = typeof output === "object" ? splitDataUrl(output.audio?.audio_url) : undefined;
+		const url = typeof output === "object" ? output.audio?.audio_url : undefined;
+		const audio = url ? decodeDataUri(url) : undefined;
 		if (!audio) continue;
 		const call = videoReads.get(message.toolCallId);
-		// The soundtrack's own WAV header is exact. A compressed one is bounded by the requested range, which the read
-		// clamps to the video's end, so it is an estimate: never judged too long to send.
-		let length = payloadSeconds(audio[1], audio[0], undefined);
-		if (length.estimated && call && call.seconds > 0) {
-			length = { seconds: Math.min(call.seconds, MAX_AUDIO_DURATION_SEC), estimated: true };
-		}
-		add(messageIndex, { kind: "soundtrack" }, length, undefined, call?.source);
+		const length = soundtrackSeconds(audio, call);
+		// The source names the range; a length bounded by it would only repeat it.
+		const durationSeconds = length.estimated || length.seconds === call?.seconds ? undefined : length.seconds;
+		add(messageIndex, { kind: "soundtrack" }, length, durationSeconds, call?.source);
 	}
 	return recordings;
 }
