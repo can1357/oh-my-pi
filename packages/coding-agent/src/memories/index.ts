@@ -242,6 +242,15 @@ interface TranscriptMemoryState {
 	value: string | undefined;
 	/** The snapshot is not in the transcript yet; the prompt commit records it. */
 	pending: boolean;
+	/**
+	 * A prompt dropped this block, so its staging was cancelled.
+	 *
+	 * The state stays registered so a later prompt that carries the block
+	 * again (with no rebuild in between) can re-arm and record it, but a
+	 * build must not reuse it: the next build reads the memory files again
+	 * instead of serving the block the dropped prompt rejected.
+	 */
+	cancelled?: boolean;
 }
 
 const memoryStateByTranscript = new WeakMap<MemoryTranscript, TranscriptMemoryState>();
@@ -551,6 +560,7 @@ export function rebindMemorySnapshotSessionFile(transcript: MemoryTranscript | u
 	// The snapshot now belongs to the branch the new file holds.
 	state.stagedLeafId = activeBranchLeafId(transcript);
 	state.pending = state.snapshot !== undefined;
+	state.cancelled = false;
 }
 
 /**
@@ -601,9 +611,12 @@ function promptCarriesMemoryBlock(promptParts: readonly string[], memoryBlock: s
  * prompt's commit re-arm the staging (see {@link stagedMemorySnapshot}).
  * Until a prompt carries the block again, `pendingMemorySnapshotCommit`
  * stays `undefined`, so nothing records the rejected block.
+ * A build in between must not reuse it either: it reads the memory files
+ * again instead of serving the rejected block (see `cancelled`).
  */
 function cancelStagedMemorySnapshot(state: TranscriptMemoryState): void {
 	state.pending = false;
+	state.cancelled = true;
 }
 
 /**
@@ -652,6 +665,7 @@ export function stagedMemorySnapshot(transcript: MemoryTranscript | undefined): 
 			// earlier one-turn replacement that dropped it is re-armed: this
 			// prompt is the first one that actually sends the block.
 			state.pending = true;
+			state.cancelled = false;
 			return memorySnapshotRecorder(transcript, state);
 		},
 	};
@@ -792,8 +806,18 @@ export async function buildMemoryToolDeveloperInstructions(
 	// The leaf the snapshot is staged on: the branch it belongs to.
 	const stagedLeafId = activeBranchLeafId(transcript);
 	const state = memoryStateByTranscript.get(transcript);
+	// A cancelled staging is not reusable: its prompt was dropped, so this
+	// build reads the current memory files instead of serving the rejected
+	// block. It stays registered only so a prompt that carries the block
+	// again, with no rebuild in between, can re-arm it.
 	const reusable =
-		state && state.sessionFile === sessionFile && state.scope === scope && state.token === token ? state : undefined;
+		state &&
+		!state.cancelled &&
+		state.sessionFile === sessionFile &&
+		state.scope === scope &&
+		state.token === token
+			? state
+			: undefined;
 	if (reusable && reusable.recordedEntryId === recorded?.entryId) {
 		// The state still describes the branch it was staged on only while that
 		// branch holds the staged leaf. A leaf that moved onto another branch
