@@ -156,6 +156,34 @@ describe("attachment band", () => {
 			expect(submitted(composer)?.text).toBe(`${pasted} `);
 			dispose();
 		}));
+
+	test("editing a paste chip via change updates its content and clearing removes it, undoably", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const pasted = "one\ntwo\nthree\nfour\nfive";
+			composer.insertTextAttachment(pasted);
+			const band = ComposerChips({ composer, editPaste: () => true });
+			if (!isUiNode(band)) throw new Error("the band is one node");
+			const env = staticEnvironment(currentTheme());
+			const cardNode = () => band.children()[0];
+			const cardTree = () => (describeTree(band, env) as NativeNode).c?.[0];
+
+			expect(cardTree()?.p?.actions).toEqual({ click: "edit" });
+			cardNode()?.handlers.onChange?.({ type: "change", key: "", value: "edited one\nedited two" });
+			expect(cardTree()?.c?.[0]?.p?.spans).toEqual([{ s: "muted", t: "edited one\nedited two" }]);
+			expect(cardTree()?.c?.[1]?.p?.spans).toEqual([{ s: "dim", t: "+2 lines" }]);
+			expect(composer.expandedText()).toBe("edited one\nedited two ");
+
+			// Undo restores the previous paste content.
+			composer.undo();
+			expect(composer.expandedText()).toBe(`${pasted} `);
+
+			// Emptying the paste removes the chip cleanly.
+			cardNode()?.handlers.onChange?.({ type: "change", key: "", value: "" });
+			expect(composer.chips()).toEqual([]);
+			expect(composer.text()).toBe("");
+			dispose();
+		}));
 });
 
 describe("submitting audio chips", () => {

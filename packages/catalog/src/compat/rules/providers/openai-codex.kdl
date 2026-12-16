@@ -4,6 +4,14 @@ provider "openai-codex" {
 	default-model "gpt-5.5"
 	env "OPENAI_CODEX_OAUTH_TOKEN"
 	dynamic-models-authoritative #true
+	// Desktop voice draws down the included budget; the credit rate applies only to paid credit usage.
+	// https://developers.openai.com/codex/pricing#how-much-does-voice-cost
+	models "gpt-live-1.1-codex" {
+		voice-duration-rates {
+			usd-per-minute 0.05
+			credits-per-minute 1.25
+		}
+	}
 	// Codex `/models` `display_name` is a title-cased slug (`GPT-6.1-Sol`,
 	// `GPT-5.6-Luna`) while the generator names bundled rows from the shared
 	// reference (`GPT-6.1 Sol`); without this the composer chip flips spelling
