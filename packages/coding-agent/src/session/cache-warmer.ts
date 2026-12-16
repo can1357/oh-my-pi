@@ -219,7 +219,7 @@ export function promptTokensOf(usage: Usage): number {
  * server-side fallback retags the response with the served model, so its
  * fallback marker's `from` names the model the request went to.
  */
-function answers(message: AssistantMessage, model: Model<Api>): boolean {
+export function answers(message: AssistantMessage, model: Model<Api>): boolean {
 	if (message.provider !== model.provider) return false;
 	if (message.model === model.id) return true;
 	const fallback = message.content.find(block => block.type === "fallback");

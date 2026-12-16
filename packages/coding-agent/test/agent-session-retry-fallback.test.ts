@@ -1006,7 +1006,7 @@ describe("AgentSession retry fallback", () => {
 			const advance = frozenClock();
 			let primaryDown = true;
 			let fallbackRejects = false;
-			let fallbackRefuses = false;
+			let fallbackRefuses: { servedBy?: string } | undefined;
 			// What the Anthropic API answers a revoked key with, through the real provider transport.
 			const revokedKeyFetch = (async () =>
 				Response.json(
@@ -1021,11 +1021,30 @@ describe("AgentSession retry fallback", () => {
 					if (sel(model) === MINI && primaryDown) return RATE_LIMITED;
 					if (sel(model) === SONNET && fallbackRefuses) {
 						const refusal = cyberRefusal("Classifier declined this turn.");
-						return createMockModel({ provider: model.provider, id: model.id, handler: () => refusal }).stream(
-							model,
-							context,
-							{},
-						);
+						const refused = createMockModel({
+							provider: model.provider,
+							id: model.id,
+							handler: () => refusal,
+						}).stream(model, context, {});
+						const servedBy = fallbackRefuses.servedBy;
+						if (servedBy === undefined) return refused;
+						// An Anthropic server-side fallback retags the reply with the model that served it.
+						const handedOff = new AssistantMessageEventStream();
+						void (async () => {
+							for await (const event of refused) {
+								if (event.type === "error") {
+									event.error.model = servedBy;
+									event.error.content.unshift({
+										type: "fallback",
+										from: { model: model.id },
+										to: { model: servedBy },
+									});
+								}
+								handedOff.push(event);
+							}
+							handedOff.end();
+						})();
+						return handedOff;
 					}
 					if (sel(model) === SONNET && fallbackRejects) {
 						return streamAnthropic(model as Model<"anthropic-messages">, context, {
@@ -1081,9 +1100,9 @@ describe("AgentSession retry fallback", () => {
 				rejectFallback() {
 					fallbackRejects = true;
 				},
-				/** Makes every later fallback request end in a terminal classifier refusal. */
-				refuseFallback() {
-					fallbackRefuses = true;
+				/** Makes every later fallback request end in a terminal classifier refusal, served by `servedBy` after a server-side handoff. */
+				refuseFallback(servedBy?: string) {
+					fallbackRefuses = { servedBy };
 				},
 				/** Models requested by the latest `promptAfter`. */
 				async promptAfter(elapsedMs: number, text: string): Promise<string[]> {
@@ -1203,18 +1222,24 @@ describe("AgentSession retry fallback", () => {
 			expect(await run.promptAfter(1_000, "Fallback failed: revert")).toEqual([MINI]);
 		});
 
-		it("leaves a fallback whose last turn was a refusal pruned from context even while its cache is warm", async () => {
-			const run = await fallBackWithCachedPrompt();
-			run.refuseFallback();
-			expect(await run.promptAfter(1_000, "Primary recovered, cache warm: stay")).toEqual([SONNET]);
-			// The refusal settles out of active context; only the settled-reply accessor still reports it.
-			expect(run.session.agent.state.messages.findLast(message => message.role === "assistant")).toMatchObject({
-				stopReason: "stop",
-			});
-			expect(run.session.getLastAssistantMessage()?.stopReason).toBe("error");
+		it.each([
+			{ name: "", servedBy: undefined },
+			{ name: " after a server-side handoff", servedBy: "claude-opus-4-5" },
+		])(
+			"leaves a fallback whose last turn was a refusal$name pruned from context even while its cache is warm",
+			async ({ servedBy }) => {
+				const run = await fallBackWithCachedPrompt();
+				run.refuseFallback(servedBy);
+				expect(await run.promptAfter(1_000, "Primary recovered, cache warm: stay")).toEqual([SONNET]);
+				// The refusal settles out of active context; only the settled-reply accessor still reports it.
+				expect(run.session.agent.state.messages.findLast(message => message.role === "assistant")).toMatchObject({
+					stopReason: "stop",
+				});
+				expect(run.session.getLastAssistantMessage()?.stopReason).toBe("error");
 
-			expect(await run.promptAfter(1_000, "Fallback refused: revert")).toEqual([MINI]);
-		});
+				expect(await run.promptAfter(1_000, "Fallback refused: revert")).toEqual([MINI]);
+			},
+		);
 
 		it.each([
 			{ next: "account-b", expected: [MINI], outcome: "reverts" },

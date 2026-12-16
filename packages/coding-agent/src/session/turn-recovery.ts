@@ -57,6 +57,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { answers } from "./cache-warmer";
 import type {
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
@@ -1998,10 +1999,10 @@ export class TurnRecovery {
 		return id;
 	}
 
-	/** True when the session's newest settled reply came from `model` and ended in an error. */
+	/** True when the session's newest settled reply answers a request sent to `model` and ended in an error. */
 	#lastReplyFailedOn(model: Model): boolean {
 		const latest = this.#host.lastSettledAssistantMessage?.();
-		return latest?.stopReason === "error" && latest.provider === model.provider && latest.model === model.id;
+		return latest?.stopReason === "error" && answers(latest, model);
 	}
 
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
