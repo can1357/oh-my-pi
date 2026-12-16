@@ -12,6 +12,7 @@
 
 ### Added
 
+- In Tern, the interactive console's body names its id (`ref`, the job line's `console-N`) and takes an `input=<id>` action whose value goes to the program, so a client can answer a waiting prompt without typing into the pane, where keys could reach the editor if the console closed first ([#23156](https://github.com/can1357/oh-my-pi/pull/23156) by [@enieuwy](https://github.com/enieuwy))
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.

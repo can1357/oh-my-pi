@@ -22,6 +22,7 @@ import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../../src/ui/overlay
 import { SpotlightSheet, spotlightOverlay } from "../../src/ui/overlays/panels/spotlight-sheet";
 import { type SheetAttributes, sheetView, showSheet } from "../../src/ui/overlays/sheet";
 import { type NativeNode, nativeShell } from "../helpers/native-shell";
+import type { TspNode } from "@oh-my-pi/pi-wire";
 import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
@@ -389,6 +390,70 @@ describe("sheets Tern draws", () => {
 		finish?.();
 		await shown;
 		closed();
+	});
+
+	it("takes input=<id> actions on the console node only while the program runs", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const input: string[] = [];
+		const open = async (ref: string) => {
+			let finish: (() => void) | undefined;
+			let shown: Promise<void> | undefined;
+			let model: PtyConsoleModel | undefined;
+			const closed = await overDraft(ui, async () => {
+				({ shown } = await openCustom((host, _theme, _keybindings, done) => {
+					finish = () => done();
+					const size = host.size();
+					model = new PtyConsoleModel("read x", PtyConsoleModel.gridFor(size.columns, size.rows), {
+						onInput: data => void input.push(`${ref}:${data}`),
+						onKill: () => {},
+						onResize: () => {},
+					});
+					return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model, id: ref }));
+				}));
+			});
+			// The console's body names its id in `ref`.
+			const find = (node: TspNode): string | undefined =>
+				(node.p as { ref?: string } | undefined)?.ref === ref
+					? node.id
+					: node.c?.map(find).find(found => found !== undefined);
+			const id = ui
+				.surface()
+				.layer.map(node => find(ui.tree(node.id)))
+				.find(found => found !== undefined)!;
+			expect(id).toBeDefined();
+			const close = async () => {
+				finish?.();
+				await shown;
+				closed();
+			};
+			return { id, model: model!, close };
+		};
+		const act = (id: string, name: string, value?: string) =>
+			ui.send({ ev: "action", sf: ui.sf, id, act: name, ...(value === undefined ? {} : { value }) });
+
+		const first = await open("console-7");
+		act(first.id, "input=console-7", "overwrite\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		// Another console's id, an empty value or a missing one sends nothing.
+		act(first.id, "input=console-8", "no\r");
+		act(first.id, "input=console-7", "");
+		act(first.id, "input=console-7");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		// A finished program takes no input.
+		first.model.complete({ exitCode: 0, cancelled: false, timedOut: false });
+		act(first.id, "input=console-7", "late\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		await first.close();
+
+		// A late action for the closed console reaches neither the next console
+		// (whose body may take the same node id) nor the composer.
+		const second = await open("console-8");
+		act(first.id, "input=console-7", "stale\r");
+		act(second.id, "input=console-7", "stale\r");
+		expect(input).toEqual(["console-7:overwrite\r"]);
+		act(second.id, "input=console-8", "y\r");
+		expect(input).toEqual(["console-7:overwrite\r", "console-8:y\r"]);
+		await second.close();
 	});
 
 	it("titles the autoresearch sheet by the experiment and closes it on q", async () => {

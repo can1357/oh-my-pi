@@ -304,7 +304,13 @@ export interface TspColProps {
 	hub?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
-	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
+	/**
+	 * On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). On the
+	 * body of an `omp.overlay.console` sheet: the console's id (its job line's `console-N`); an
+	 * `input=<id>` action on that col sends the action's `value` to the program, as a paste would, while
+	 * it runs. Node ids name a position, so the id in the act keeps a later sheet in that place from
+	 * taking the input.
+	 */
 	ref?: string;
 	/** On `omp.tray.card`: the item's state. */
 	status?: TspTrayStatus;

@@ -171,7 +171,11 @@ export async function runInteractiveBashPty(
 					kill: () => model.kill(),
 				};
 				const consoleSheet = () =>
-					sheetView(native, CONSOLE_SHEET, PtyConsole({ model, onMinimize: native ? minimize : undefined }));
+					sheetView(
+						native,
+						CONSOLE_SHEET,
+						PtyConsole({ model, onMinimize: native ? minimize : undefined, id: line.id }),
+					);
 				const minimize = (): void => {
 					if (finished || untrack(minimizedConsoles).includes(line)) return;
 					sheet?.close();
