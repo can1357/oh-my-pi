@@ -65,6 +65,7 @@ const notificationDefs = {
 			"ReadyEvent",
 			"PromptResultEvent",
 			"SessionSettledEvent",
+			"AsyncJobsUpdateEvent",
 			"ExtensionError",
 			"ExtensionUiRequest",
 			"AvailableCommandsUpdateEvent",

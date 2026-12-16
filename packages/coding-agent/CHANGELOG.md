@@ -82,6 +82,11 @@
 
 - Steering messages from `/btw`, including those sent via `app.btw.inject`, now appear in the transcript as `btw → main` rather than as your own messages.
 - MCP servers above `mcp.namespaceThreshold` (12 tools by default) now expose a single `mcp-<server>` Bash command with subcommands and a server namespace in eval, instead of one command per tool. Tools are grouped by name prefix, with documentation available on demand.
+- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
+- The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- RPC `get_jobs` lists the background jobs `/jobs` reads, subagents' included, with each one's owner, intent, stage, completion estimate, elapsed time and caption, and `get_state` reports how many are running (`asyncJobCount`)
+- RPC `async_jobs_update` pushes that background job list when a job starts, settles or its widget changes, at most four frames a second
+- `ctx.getAsyncJobSnapshot()` rows carry a running task's `stage`, the subagent's current step, next to its `completionPercent`
 
 ### Fixed
 
