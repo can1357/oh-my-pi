@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -124,5 +125,115 @@ describe("startup role resolution against providers outside the startup catalog"
 			...options,
 		});
 		expect(`${session.model?.provider}/${session.model?.id}`).toBe(target);
+	});
+
+	it("keeps a parent's dynamic extension model visible while an ordinary child rebinds its provider", async () => {
+		const providerName = "dynamic-snapshot-provider";
+		const modelId = "dynamic-only-model";
+		const sourceId = "<inline-0>";
+		const activeKit = new LeanSessionKit("@pi-sdk-provider-rebind-", {
+			registry: (authStorage, modelsPath) =>
+				new ModelRegistry(authStorage, modelsPath, {
+					fetch: () => Promise.reject(new Error("network disabled in SDK catalog snapshot test")),
+				}),
+		});
+		kit = activeKit;
+		const { modelRegistry } = activeKit;
+		const dynamicModels: NonNullable<ProviderConfigInput["models"]> = [
+			{
+				id: modelId,
+				name: "Dynamic-only Model",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			},
+		];
+		const fetchDynamicModels = vi.fn(async () => dynamicModels);
+		const providerConfig: ProviderConfigInput = {
+			baseUrl: "https://dynamic-snapshot.example.com/v1",
+			apiKey: "snapshot-test-key",
+			api: "openai-completions",
+			fetchDynamicModels,
+		};
+		const dynamicProviderExtension: ExtensionFactory = pi => {
+			pi.registerProvider(providerName, providerConfig);
+		};
+		const options: Partial<CreateAgentSessionOptions> = {
+			model: undefined,
+			settings: Settings.isolated({
+				modelRoles: { default: `${providerName}/${modelId}` },
+				"compaction.enabled": false,
+			}),
+			extensions: [dynamicProviderExtension],
+			toolNames: ["read"],
+			cacheWarming: "off",
+		};
+
+		try {
+			// Seed SQLite through real runtime discovery; registration itself has
+			// no static rows that could hide the clear/rebind hydration gap.
+			modelRegistry.registerProvider(providerName, providerConfig, sourceId);
+			await modelRegistry.refreshRuntimeProviders("online");
+			expect(modelRegistry.find(providerName, modelId)).toBeDefined();
+			expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+
+			const parentResult = await activeKit.create(options);
+			const parent = parentResult.session;
+			await parentResult.startBackgroundModelDiscovery?.();
+			expect(parent.modelRegistry).toBe(modelRegistry);
+			expect(parent.model).toMatchObject({ provider: providerName, id: modelId });
+
+			const observations: { phase: string; model: Model<Api> | undefined }[] = [];
+			const observe = (phase: string): void => {
+				observations.push({ phase, model: parent.modelRegistry.find(providerName, modelId) });
+			};
+			const clearSourceRegistrations = modelRegistry.clearSourceRegistrations.bind(modelRegistry);
+			const clearSpy = vi.spyOn(modelRegistry, "clearSourceRegistrations").mockImplementation(sourceIds => {
+				const sources = typeof sourceIds === "string" ? [sourceIds] : [...sourceIds];
+				clearSourceRegistrations(sources);
+				if (!sources.includes(sourceId)) return;
+				// Observe only natural microtask interleavings: do not add an await
+				// between clearing, rebinding, and publishing the cached catalog.
+				queueMicrotask(() => {
+					observe("after source replacement");
+					queueMicrotask(() => observe("following reader"));
+				});
+			});
+			try {
+				queueMicrotask(() => observe("child startup"));
+				const childResult = await activeKit.create({
+					...options,
+					model: parent.model,
+					taskDepth: 1,
+					agentId: "SubAgent",
+				});
+				const child = childResult.session;
+				await childResult.startBackgroundModelDiscovery?.();
+
+				expect(child.modelRegistry).toBe(parent.modelRegistry);
+				expect(observations.map(({ phase }) => phase)).toEqual([
+					"child startup",
+					"after source replacement",
+					"following reader",
+				]);
+				for (const { model } of observations) {
+					expect(model).toMatchObject({ provider: providerName, id: modelId });
+				}
+				expect(child.model).toMatchObject({ provider: providerName, id: modelId });
+				expect(childResult.modelFallbackMessage).toBeUndefined();
+				expect(modelRegistry.find(providerName, modelId)).toMatchObject({ provider: providerName, id: modelId });
+				expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+			} finally {
+				clearSpy.mockRestore();
+			}
+		} finally {
+			try {
+				await activeKit.disposeSessions();
+			} finally {
+				modelRegistry.clearSourceRegistrations(sourceId);
+			}
+		}
 	});
 });
