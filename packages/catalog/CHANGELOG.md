@@ -2,15 +2,27 @@
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added TrustedRouter (`trustedrouter`) provider: `/login trustedrouter` or `TRUSTEDROUTER_API_KEY` (validated against `/v1/key`, optional `TRUSTEDROUTER_BASE_URL`), with its chat models and `trustedrouter/*` routing presets discovered live from `/v1/models` ([#20621](https://github.com/can1357/oh-my-pi/pull/20621) by [@jperla](https://github.com/jperla))
+
+## [19.7.0] - 2026-12-15
 
 ### Added
 
-- Added the `streamFunctionCallArguments` compat flag, marking Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API as able to stream tool-call arguments when the caller asks.
-- Added the `drop-unparsed-tool-calls` compatibility flag, on for Gemini, so replays leave out tool calls whose arguments never parsed.
-- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go: OpenCode Go was verified live to pass `additional_tools` input items through, and OpenAI is enabled per its documented API
+- Amazon Bedrock now discovers models and cross-region inference profiles available in your AWS region, including those released after this version, using your Bedrock API key or AWS credentials.
+- Added the `streamFunctionCallArguments` compatibility flag for on-request streaming of tool-call arguments on Gemini 3+ through Vertex AI (except Gemini 3.1 Flash-Lite) and the Gemini Interactions API.
+- Added the `drop-unparsed-tool-calls` compatibility flag. It is enabled for Gemini so replayed conversations omit tool calls whose arguments could not be parsed.
+- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go, enabling `additional_tools` input items.
+
+### Fixed
+
+- Model IDs with omitted version dots, such as Venice’s `openai-gpt-55` and `claude-opus-45`, now resolve to the correct model families and versions, restoring the expected reasoning effort options, image sizing, tokenizer selection, and delegation behavior.
+- Fixed requests to Bedrock Mantle models by using Anthropic Messages for Claude, Responses for Grok, Gemma 4, and OpenAI GPT-5 and GPT-6, and Chat Completions for other models.
+- Bedrock Mantle now shows model names, prices, and context limits, and hides models unavailable to your account. Models with unknown prices are shown as unpriced rather than free.
+- Amazon Bedrock cross-region inference profiles now use consistent region labels in their display names, including US and global profiles.
+- Standardized capitalization of GLM, DeepSeek, and MiniMax model names across providers.
 
 ## [19.6.1] - 2026-12-14
 
@@ -164,7 +176,6 @@
 
 ### Added
 
-- Added TrustedRouter (`trustedrouter`) provider with live public `/v1/models` discovery, `trustedrouter/*` routing presets, and `/login trustedrouter` (`TRUSTEDROUTER_API_KEY`, optional `TRUSTEDROUTER_BASE_URL`, validated against `/v1/key`) ([#20621](https://github.com/can1357/oh-my-pi/pull/20621) by [@jperla](https://github.com/jperla))
 - Added `MiniMax-M4` across `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn` with official pricing ($0.80 input, $3.10 output, $0.05 cache read; China PAYG equivalent on `minimax-cn` and `minimax-code-cn`), 1M context window, 262,144-token output cap, native image input, `low`–`max` adaptive thinking effort (defaulting to `max`), and MiniMax tokenizer support ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 - Added `MINIMAX_CN_API_KEY` environment-key resolution, default model (`MiniMax-M4`), `api.minimax.cn` official endpoint host, and auth policy for `minimax-cn` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 

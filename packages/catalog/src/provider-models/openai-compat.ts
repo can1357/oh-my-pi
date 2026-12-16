@@ -72,6 +72,8 @@ import {
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
 import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import { bedrockRuntimeReference } from "./amazon-bedrock";
+import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -3227,15 +3229,50 @@ function museSparkLineageSpec(id: string): ModelSpec<"openai-responses"> | undef
 	return { ...lineage, id, name: contributor ? `Muse Spark ${revision} (C)` : `Muse Spark ${revision}` };
 }
 
-const BEDROCK_MANTLE_BASE_URL = "https://bedrock-mantle.{region}.api.aws/openai/v1";
+const BEDROCK_MANTLE_APIS = ["anthropic-messages", "openai-completions", "openai-responses"] as const;
+/** Mantle's endpoint per wire; `api-routes` in `runtime/behavior.kdl` picks each model's wire. */
+const BEDROCK_MANTLE_BASE_URLS: Record<(typeof BEDROCK_MANTLE_APIS)[number], string> = {
+	"anthropic-messages": "https://bedrock-mantle.{region}.api.aws/anthropic",
+	"openai-completions": "https://bedrock-mantle.{region}.api.aws/v1",
+	"openai-responses": "https://bedrock-mantle.{region}.api.aws/openai/v1",
+};
 const BEDROCK_MANTLE_MODEL_BY_ID = new Map(
 	seedModels<"openai-responses">("bedrock-mantle").map(model => [model.id, model]),
 );
 
-export function bedrockMantleModelManagerOptions(
-	config: ModelManagerConfig = {},
-): ModelManagerOptions<"openai-responses"> {
-	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URL).replace(/\/openai\/v1\/?$/, "/v1");
+/**
+ * Mantle `/v1/models` rows carry only ids. Mantle is a second front door to
+ * Bedrock's own models and rates, so an id without a Mantle seed borrows the
+ * intrinsic facts (name, modalities, limits, price) of the same foundation
+ * model's Bedrock Runtime row; wire policy (thinking, caching) re-derives for
+ * the Mantle route. Ids Bedrock Runtime does not list stay unpriced, not free.
+ */
+function mapBedrockMantleModel(entry: OpenAICompatibleModelRecord, defaults: ModelSpec<Api>): ModelSpec<Api> | null {
+	// The roster also lists models the account cannot invoke (`status: "unavailable"`).
+	if (entry.status !== undefined && entry.status !== "available") return null;
+	const api = routedApi("bedrock-mantle", defaults.id, BEDROCK_MANTLE_APIS);
+	if (!api) return null;
+	const routed: ModelSpec<Api> = { ...defaults, api, baseUrl: BEDROCK_MANTLE_BASE_URLS[api] };
+	const seed = BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id);
+	if (seed) return mapWithBundledReference(entry, routed, seed);
+	const runtime = bedrockRuntimeReference(defaults.id);
+	if (!runtime) return { ...routed, pricingStatus: "unknown" };
+	return {
+		...routed,
+		name: bedrockFoundationName(runtime.name),
+		reasoning: runtime.reasoning,
+		input: runtime.input,
+		cost: runtime.cost,
+		contextWindow: runtime.contextWindow,
+		maxTokens: runtime.maxTokens,
+	};
+}
+
+export function bedrockMantleModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URLS["openai-responses"]).replace(
+		/\/openai\/v1\/?$/,
+		"/v1",
+	);
 	return {
 		providerId: "bedrock-mantle",
 		staticModels: seedModels<"openai-responses">("bedrock-mantle"),
@@ -3243,17 +3280,12 @@ export function bedrockMantleModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		...(config.authenticated && {
 			fetchDynamicModels: () =>
-				fetchOpenAICompatibleModels({
-					api: "openai-responses",
+				fetchOpenAICompatibleModels<Api>({
+					api: "openai-completions",
 					provider: "bedrock-mantle",
 					baseUrl: discoveryBaseUrl,
 					fetch: config.fetch,
-					mapModel: (entry, defaults) =>
-						mapWithBundledReference(
-							entry,
-							{ ...defaults, baseUrl: BEDROCK_MANTLE_BASE_URL },
-							BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id),
-						),
+					mapModel: mapBedrockMantleModel,
 				}),
 		}),
 	};
@@ -5305,22 +5337,17 @@ export const MODELS_DEV_PROVIDER_DESCRIPTORS: readonly ModelsDevProviderDescript
 		{
 			// Undrivable SKUs are rule-owned (`runtime/behavior.kdl` exclude-models).
 			filterModel: (id, m) => m.tool_call === true && !isExcludedModel("amazon-bedrock", id),
-			transformModel: (model, modelId, m) => {
-				const crossRegionId = bedrockCrossRegionId(modelId);
-				const bedrockModel: ModelSpec<Api> = {
+			transformModel: (model, modelId) => {
+				const profile = (id: string): ModelSpec<Api> => ({
 					...model,
-					id: crossRegionId,
-					name: toModelName(m.name, crossRegionId),
-				};
+					id,
+					name: bedrockProfileName(id, model.name),
+				});
+				const bedrockModel = profile(bedrockCrossRegionId(modelId));
 				// Bare `anthropic.` ids also get EU and GovCloud (`us-gov.`) geo profiles; without
 				// them GovCloud ids are rejected or misrouted onto commercial geos.
 				if (modelId.split(".", 1)[0] !== "anthropic") return bedrockModel;
-				const displayName = toModelName(m.name, modelId);
-				return [
-					bedrockModel,
-					{ ...bedrockModel, id: `eu.${modelId}`, name: `${displayName} (EU)` },
-					{ ...bedrockModel, id: `us-gov.${modelId}`, name: `${displayName} (GovCloud)` },
-				];
+				return [bedrockModel, profile(`eu.${modelId}`), profile(`us-gov.${modelId}`)];
 			},
 		},
 	),

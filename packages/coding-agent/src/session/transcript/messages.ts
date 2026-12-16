@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	AudioContent,
@@ -70,6 +71,25 @@ export interface LiveDelegationDetails {
 
 /** Session custom entry (outside LLM context) recording one finished voice turn: `{ role, text, delegationId? }`. */
 export const LIVE_TRANSCRIPT_ENTRY_TYPE = "live-transcript";
+
+/** The UI-only projection of a finished voice turn, never a coding-agent user or assistant message. */
+export type LiveTranscriptMessage = CustomMessage<LiveTurn["role"]> & {
+	customType: typeof LIVE_TRANSCRIPT_ENTRY_TYPE;
+	content: string;
+	display: true;
+	excludeFromContext: true;
+};
+
+export function isLiveTranscriptMessage(message: AgentMessage): message is LiveTranscriptMessage {
+	return (
+		message.role === "custom" &&
+		message.customType === LIVE_TRANSCRIPT_ENTRY_TYPE &&
+		message.display === true &&
+		message.excludeFromContext === true &&
+		typeof message.content === "string" &&
+		(message.details === "user" || message.details === "assistant")
+	);
+}
 
 /** Session custom entry (outside LLM context) recording a live call's start or end: `{ event, voice, model, error? }`. */
 export const LIVE_CALL_ENTRY_TYPE = "live-call";

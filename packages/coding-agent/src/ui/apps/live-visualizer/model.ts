@@ -10,6 +10,9 @@ import type { LivePhase } from "../../../modes/view-model/apps/live-visualizer";
 
 export type { LivePhase };
 
+/** Native icon names shared by the device buttons and picker headings. */
+export const LIVE_DEVICE_ICONS = { input: "mic", output: "volume" };
+
 /** Status glyph per phase (the working phase shows a spinner instead). */
 export const PHASE_ICONS: Readonly<Record<LivePhase, string>> = {
 	connecting: "○",

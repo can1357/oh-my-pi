@@ -154,7 +154,7 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(true);
 	});
 
-	it("presents the spoken reply in the accent tone under its GPT-Live badge", async () => {
+	it("settles the finished spoken reply with its complete text", async () => {
 		const { ctx } = createContext();
 		const view = { message: signal(undefined), transient: signal(false), finalized: signal(false) };
 		const present = vi.fn((..._args: Parameters<InteractiveModeContext["presentAssistant"]>) => view);
@@ -166,16 +166,15 @@ describe("LiveCommandController", () => {
 		try {
 			await controller.handleCommand();
 			expect(present).toHaveBeenCalledTimes(1);
-			const [message, options] = present.mock.calls[0]!;
+			const [message] = present.mock.calls[0]!;
 			expect(message?.content).toEqual([{ type: "text", text: "Hello there" }]);
-			expect(options).toEqual({ tone: "accent", label: "gpt-live · voice" });
 			expect(view.finalized()).toBe(true);
 		} finally {
 			await controller.stop();
 		}
 	});
 
-	it("shows the user's finished spoken turn as a labeled row above the reply still streaming to it", async () => {
+	it("shows the user's finished spoken turn above the reply still streaming to it", async () => {
 		const { ctx } = createContext();
 		const block = { id: "reply" };
 		const view = { block, message: signal(undefined), transient: signal(false), finalized: signal(false) };
@@ -196,9 +195,8 @@ describe("LiveCommandController", () => {
 			const [factory, options] = present.mock.calls[0]!;
 			expect<unknown>(options?.before).toBe(block);
 			const [row] = resolveChildren(factory())();
-			expect(row?.props()).toMatchObject({ head: [{ t: "you · voice" }] });
-			const body = row?.children().find(child => child.kind === "md");
-			expect(body?.props()).toMatchObject({ text: "Keep the custom kvd" });
+			const body = row?.children().find(child => child.kind === "text");
+			expect(body?.props()).toMatchObject({ spans: [{ t: "Keep the custom kvd" }] });
 		} finally {
 			await controller.stop();
 		}

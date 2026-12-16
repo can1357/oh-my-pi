@@ -8,13 +8,13 @@
  *   hide its persisted message).
  * - With `collapseAfterLines`, the card is collapsible and clamps the body
  *   while collapsed.
- * - `/live` rows: a spoken request handed to the agent (`live-delegation`)
- *   heads its accent card with a mic and `delegated to agent`; the user's
- *   finished spoken turn ({@link SpokenTurnBlock}) with a mic and `you · voice`.
+ * - `/live` delegations show as a compact callout; the user's finished spoken
+ *   turn ({@link SpokenTurnBlock}) reads as a right-aligned bubble.
  *
  * Terminal look: `omp.custom*` / `omp.hook` (`src/ui/styles/messages/frame.ts`).
  */
 import { computed, type JSXNode, type Reactive, untrack } from "@oh-my-pi/pi-tui";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../session/transcript/messages";
 import { cardExpansion } from "../expansion";
@@ -38,10 +38,6 @@ export interface MessageFrameProps {
 	readonly icon?: string;
 	/** A literal glyph before the type (instead of `icon`). */
 	readonly glyph?: string;
-	/** Icon name of the native head (default: the one the role implies). */
-	readonly headIcon?: string;
-	/** Header text (default: the message's type). */
-	readonly label?: string;
 	/** Theme color of the outline (default `borderMuted`). */
 	readonly borderColor?: string;
 	/** Clamp the body to this many lines while collapsed (and make the card collapsible). */
@@ -89,7 +85,7 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 	});
 	const text = messageText(props.message.content);
 	const collapse = props.collapseAfterLines;
-	const tag = props.label ?? props.message.customType;
+	const tag = props.message.customType;
 	return () => {
 		const custom = rendered();
 		if (custom !== undefined) {
@@ -104,7 +100,6 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 				role={props.role}
 				tone={props.borderColor ? BORDER_TONE[props.borderColor] : undefined}
 				head={[{ t: tag, s: "customMessageLabel strong" }]}
-				icon={props.headIcon}
 				collapsible={collapse !== undefined}
 				collapsed={() => (collapse !== undefined ? !expanded() : undefined)}
 				preview={collapse !== undefined ? { lines: collapse } : undefined}
@@ -130,16 +125,27 @@ export function CustomMessageBlock(props: {
 	renderer?: FrameRenderer;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
-	const delegation = props.message.customType === LIVE_DELEGATION_MESSAGE_TYPE;
+	if (props.message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
+		const text = replaceTabs(messageText(props.message.content));
+		return (
+			<col role="omp.custom.delegation">
+				<text
+					key="request"
+					wrap="word"
+					spans={[
+						{ t: "Delegated to agent · ", s: "muted strong" },
+						{ t: text, s: "muted em" },
+					]}
+				/>
+			</col>
+		);
+	}
 	const hook = props.message.role === "hookMessage";
 	return (
 		<MessageFrame
 			message={props.message}
-			role={hook ? "omp.hook" : delegation ? "omp.custom.delegation" : "omp.custom"}
-			icon={hook ? "icon.extensionHook" : delegation ? "icon.mic" : "icon.package"}
-			headIcon={delegation ? "voice" : undefined}
-			label={delegation ? "delegated to agent" : undefined}
-			borderColor={delegation ? "borderAccent" : undefined}
+			role={hook ? "omp.hook" : "omp.custom"}
+			icon={hook ? "icon.extensionHook" : "icon.package"}
 			renderer={props.renderer}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
@@ -147,18 +153,12 @@ export function CustomMessageBlock(props: {
 	);
 }
 
-/** What the user said in a `/live` call, once its transcription is final: a row of its own, apart from typed prompts. */
+/** What the user said in a `/live` call, shown in a right-aligned bubble once final. */
 export function SpokenTurnBlock(props: { text: string }): JSXNode {
 	return (
-		<MessageFrame
-			message={{ customType: "live-transcript", content: props.text }}
-			role="omp.custom.voice"
-			icon="icon.mic"
-			headIcon="voice"
-			label="you · voice"
-			borderColor="userMessageText"
-			expanded={false}
-		/>
+		<row role="omp.user.spoken" justify="end">
+			<text wrap="word" spans={[{ t: replaceTabs(props.text), s: "customMessageLabel em" }]} />
+		</row>
 	);
 }
 

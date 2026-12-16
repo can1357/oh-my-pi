@@ -66,8 +66,16 @@ export type LiveClientMessage =
 	  }
 	| { type: "session.close" };
 
+/** Provider-reported cumulative billable duration for one media session. */
+export interface LiveUsage {
+	seconds: number;
+	active_seconds?: number;
+	paused_seconds?: number;
+}
+
 /** Parsed Frameless Bidi server events, including unsupported wire event types. */
 export type LiveServerEvent =
+	| { type: "session.usage.updated" | "session.closed"; usage: LiveUsage }
 	| {
 			type: "session.started" | "session.updated";
 			session: { id: string; instructions?: string };
@@ -166,6 +174,23 @@ function parseErrorEvent(payload: UnknownRecord): LiveServerEvent | null {
 	return message === null ? null : { type: "error", message };
 }
 
+function isBillableSeconds(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseUsage(value: unknown): LiveUsage | null {
+	if (!isRecord(value)) return null;
+	const { seconds, active_seconds, paused_seconds } = value;
+	if (!isBillableSeconds(seconds)) return null;
+	if (active_seconds !== undefined && !isBillableSeconds(active_seconds)) return null;
+	if (paused_seconds !== undefined && !isBillableSeconds(paused_seconds)) return null;
+	return {
+		seconds,
+		...(active_seconds !== undefined ? { active_seconds } : {}),
+		...(paused_seconds !== undefined ? { paused_seconds } : {}),
+	};
+}
+
 /** Parse a JSON string or decoded value from the Frameless Bidi data channel. */
 export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 	const parsed = parsePayload(payload);
@@ -175,6 +200,11 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 		case "session.started":
 		case "session.updated":
 			return parseSessionEvent(parsed.type, parsed);
+		case "session.usage.updated":
+		case "session.closed": {
+			const usage = parseUsage(parsed.usage);
+			return usage ? { type: parsed.type, usage } : null;
+		}
 		case "output_audio.delta":
 			return typeof parsed.audio === "string" ? { type: parsed.type, audio: parsed.audio } : null;
 		case "input_transcript.added":
