@@ -15,6 +15,7 @@
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Added SEC EDGAR full-text search (`web/sec`): `web_search` queries scoped to `site:sec.gov/Archives` now search filing and exhibit text before the configured engines ([#22075](https://github.com/can1357/oh-my-pi/pull/22075) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
