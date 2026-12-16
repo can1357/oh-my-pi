@@ -5,7 +5,7 @@
  * thinking level stay the same.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -35,17 +35,16 @@ afterEach(async () => {
 		await disposeTestSessions();
 	} finally {
 		uninstallInMemoryRelay();
-		for (const dir of dirs.splice(0)) dir.removeSync();
+		for (const dir of dirs.splice(0)) await dir.remove();
 	}
 });
 
 /** Settings with global presets `alpha`/`bravo` and a project-layer preset `team`; a session on none at `high`. */
 async function presetFixture() {
-	const dir = TempDir.createSync("pi-collab-model-presets-");
+	const dir = await TempDir.create("pi-collab-model-presets-");
 	dirs.push(dir);
 	const projectDir = path.join(dir.path(), "project");
-	fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
-	fs.writeFileSync(
+	await Bun.write(
 		path.join(projectDir, ".omp", "config.yml"),
 		`modelRoles:\n  default: ${SONNET}\ndefaultThinkingLevel: high\nmodelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n    defaultThinkingLevel: high\n`,
 	);
@@ -141,13 +140,12 @@ it("re-emits state with the new active preset on switch and clear while model an
 });
 
 it("re-emits state when a project config reload invalidates the active preset without changing effective roles", async () => {
-	const dir = TempDir.createSync("pi-collab-model-presets-reload-");
+	const dir = await TempDir.create("pi-collab-model-presets-reload-");
 	dirs.push(dir);
 	const projectDir = path.join(dir.path(), "project");
 	const agentDir = path.join(dir.path(), "agent");
-	fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
-	fs.mkdirSync(agentDir, { recursive: true });
-	fs.writeFileSync(
+	await fs.mkdir(projectDir, { recursive: true });
+	await Bun.write(
 		path.join(agentDir, "config.yml"),
 		`modelRoles:\n  default: ${SONNET}\nmodelPresets:\n  alpha:\n    modelRoles: {}\n`,
 	);
@@ -171,7 +169,7 @@ it("re-emits state when a project config reload invalidates the active preset wi
 
 	// The project entry shadows the global preset whole and lacks `modelRoles`, while the
 	// merged `modelPresets` record and effective roles/thinking stay the same.
-	fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), "modelPresets:\n  alpha: {}\n");
+	await Bun.write(path.join(projectDir, ".omp", "config.yml"), "modelPresets:\n  alpha: {}\n");
 	const beforeReload = stateFrames(frames).length;
 	await settings.reloadFromDisk();
 	expect(settings.getModelRoles().default).toBe(SONNET);
