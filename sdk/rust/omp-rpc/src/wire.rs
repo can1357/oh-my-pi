@@ -4847,6 +4847,12 @@ pub struct SelectUiRequest {
 	/// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub approval: Option<bool>,
+	/// On a tool approval: the id of the tool call it gates.
+	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub tool_call_id: Option<String>,
+	/// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
+	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub parent_tool_call_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
