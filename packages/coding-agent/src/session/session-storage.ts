@@ -8,7 +8,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { publishStagedFileSync } from "../utils/atomic-file";
+import { publishStagedFileSync, statPathByHandle } from "../utils/atomic-file";
 import {
 	claimLease,
 	enrollLocalLease,
@@ -384,31 +384,6 @@ const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandl
 		logger.warn("Could not release an abandoned session writer", { error: toError(error).message });
 	}
 });
-
-/**
- * Identity of the file `filePath` currently names, read through a descriptor.
- * Handle and by-name stat can disagree for the same file (Windows FSLogix
- * profile disks report different dev/ino), so identity checks compare
- * descriptor to descriptor. Returns undefined when the path is missing.
- */
-function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
-	let fd: number;
-	try {
-		fd = fs.openSync(filePath, "r");
-	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		throw err;
-	}
-	try {
-		return fs.fstatSync(fd, { bigint: true });
-	} finally {
-		try {
-			fs.closeSync(fd);
-		} catch {
-			// Read-only descriptor; nothing to roll back.
-		}
-	}
-}
 
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;

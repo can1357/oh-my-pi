@@ -1,6 +1,30 @@
 import * as fs from "node:fs";
 import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 
+function closeReader(fd: number): void {
+	try {
+		fs.closeSync(fd);
+	} catch (error) {
+		logger.warn("Failed to close read-only file", { error: toError(error).message });
+	}
+}
+
+/** Windows FSLogix can report different dev/ino by name and through a handle. Compare handles to handles. */
+export function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(filePath, "r");
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+	try {
+		return fs.fstatSync(fd, { bigint: true });
+	} finally {
+		closeReader(fd);
+	}
+}
+
 function copyToReservedFile(from: string, fd: number): void {
 	const source = fs.openSync(from, "r");
 	try {

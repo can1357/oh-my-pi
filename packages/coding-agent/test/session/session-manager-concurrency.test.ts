@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { openJournal } from "../fixtures/open-journal";
+import { openJournal, skewPathIdentity } from "../fixtures/open-journal";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -27,6 +27,40 @@ class GatedStorage extends FileSessionStorage {
 }
 
 describe("session manager ownership windows", () => {
+	it.each(["rewrite", "rename", "move"])(
+		"keeps the resumed journal on %s when by-name and handle identities disagree",
+		async operation => {
+			using dir = TempDir.createSync("omp-resume-identity-");
+			const owner = SessionManager.create(dir.path(), dir.path());
+			const { file, id } = await openJournal(owner);
+			await owner.close();
+			using _skew = skewPathIdentity(file);
+			const resumed = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			const target = dir.join("moved");
+			const expected = operation === "move" ? path.join(target, path.basename(file)) : file;
+			try {
+				if (operation === "move") await resumed.moveTo(target, target);
+				else if (operation === "rename") await resumed.setSessionName("New title", "user");
+				else await resumed.rewriteEntries();
+				resumed.appendMessage({ role: "user", content: "after resume", timestamp: 2 });
+				await resumed.flush();
+				expect(resumed.getSessionFile()).toBe(expected);
+				expect(resumed.getSessionId()).toBe(id);
+			} finally {
+				await resumed.close();
+			}
+			const saved = parseSessionContent(await Bun.file(expected).text());
+			expect(
+				saved.entries.flatMap(entry =>
+					entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+				),
+			).toEqual(["before", "after resume"]);
+			if (operation === "rename") expect(saved.titleSlot?.title).toBe("New title");
+		},
+	);
+
 	it("releases the session lease after close drains a queued title write", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-close-leak-");

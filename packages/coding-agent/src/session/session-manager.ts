@@ -40,7 +40,7 @@ import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { moveFileAcrossDevices, publishStagedFileSync } from "../utils/atomic-file";
+import { moveFileAcrossDevices, publishStagedFileSync, statPathByHandle } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi, ProjectLocation, type SpillAllocation } from "./artifacts";
@@ -2430,7 +2430,7 @@ export class SessionManager {
 
 	#journalIdentity(file: string) {
 		if (!(this.#storage instanceof FileSessionStorage)) return undefined;
-		const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+		const stat = statPathByHandle(file);
 		return stat && { ino: stat.ino, dev: stat.dev, size: Number(stat.size), mtimeNs: stat.mtimeNs };
 	}
 

@@ -26,12 +26,13 @@ import {
 	resolveImageDataUrl,
 	resolveImageDataUrlSync,
 } from "./blob-store";
+import { statPathByHandle } from "../utils/atomic-file";
 import { buildSessionContext } from "./session-context";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
-import { enotdir } from "./session-storage-errors";
+import { enoent, enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
@@ -555,7 +556,7 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 
 async function wrappedReadStat(file: string, before: fs.BigIntStats, content: string) {
 	try {
-		const after = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+		const after = statPathByHandle(file);
 		if (!after || !after.isFile()) return before;
 		if (after.ino === before.ino && after.dev === before.dev) {
 			if (after.size !== before.size && content.includes("\uFFFD")) return undefined;
@@ -592,8 +593,9 @@ export async function loadSessionFile(
 		if (storage.readText === nativeFileSessionStorageReadText) {
 			return await loadFromOpenedFile(filePath);
 		}
-		const stat =
-			storage.statSync === nativeFileSessionStorageStatSync ? fs.statSync(filePath, { bigint: true }) : undefined;
+		const nativeStat = storage.statSync === nativeFileSessionStorageStatSync;
+		const stat = nativeStat ? statPathByHandle(filePath) : undefined;
+		if (nativeStat && !stat) throw enoent(filePath);
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		if (shouldStreamEntries(storage, size)) return await loadFromOpenedFile(filePath);
 		const content = await storage.readText(filePath);
