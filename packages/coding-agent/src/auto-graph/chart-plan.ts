@@ -566,7 +566,8 @@ function leadingDate(header: string): string | undefined {
 
 /**
  * What a step header of `kind` ({@link stepKind}) measures besides its step and year: `revenue` in `Q1 2026 Revenue`
- * or `2026 Q1 Revenue`, `7 day retention` in `Q1 7-day retention`; empty for a bare step (`Q1 2026`).
+ * or `2026 Q1 Revenue`, `7 day retention` in `Q1 7-day retention`; empty for a bare step (`Q1 2026`). Only a word in
+ * lower or title case is folded to lower case: any other case is a unit's (`Mb/s` is not `MB/s`) and stays as written.
  */
 function stepMeasure(header: string, kind: string): string {
 	const step = header.replace(YEAR_FIRST, "");
@@ -579,9 +580,9 @@ function stepMeasure(header: string, kind: string): string {
 	return step
 		.slice(lead?.length ?? 0)
 		.replace(STEP_YEARS, " ")
-		.toLowerCase()
 		.split(/[\s/,.:–-]+/)
 		.filter(Boolean)
+		.map(word => (/^\p{Lu}?[^\p{Lu}]*$/u.test(word) ? word.toLowerCase() : word))
 		.join(" ");
 }
 

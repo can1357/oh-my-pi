@@ -102,6 +102,21 @@ describe("local guess", () => {
 		];
 		const suffixed = ["2026-01-01 Margin", "2026-01-03 Margin", "2026-01-02 Margin", "2026-01-04 Margin"];
 		expect(lines(["Product", ...suffixed], margins)).toBe(false);
+		const throughput = [
+			["North", "800", "110", "960", "130"],
+			["South", "640", "90", "720", "100"],
+			["East", "400", "60", "480", "70"],
+		];
+		const units = ["Q1 Throughput (Mb/s)", "Q2 Throughput (MB/s)", "Q3 Throughput (Mb/s)", "Q4 Throughput (MB/s)"];
+		expect(lines(["Product", ...units], throughput)).toBe(false);
+		// A measure word's capitalization alone does not split the run.
+		const steady = [
+			["North", "100", "110", "120", "130"],
+			["South", "80", "90", "95", "100"],
+			["East", "50", "60", "65", "70"],
+		];
+		const titled = ["Q1 Throughput (MB/s)", "Q2 throughput (MB/s)", "Q3 Throughput (MB/s)", "Q4 throughput (MB/s)"];
+		expect(lines(["Product", ...titled], steady)).toBe(true);
 		const retention = [
 			["North", "40", "42", "44", "46"],
 			["South", "38", "40", "41", "43"],
