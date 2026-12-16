@@ -136,7 +136,7 @@ Context files add project instructions. These files change omp's own instruction
 | `SYSTEM.md` | Replaces omp's built-in instructions with your text. omp still adds context files, skills, and rules, but its own guidance on tools and workflow is gone. |
 | `SYSTEM_TEMPLATE.md` | Replaces the built-in instructions with a template that can insert live data such as the tool list. For advanced use. |
 
-The project file wins over the user file. For one run, `--append-system-prompt` and `--system-prompt` take text or a file path and override the files. After you edit any of them, run `/refresh` to apply the change.
+The project file wins over the user file. For one run, `--append-system-prompt` and `--system-prompt` take text or a file path and override the files. After you edit any of them, run `/reload` to apply the change.
 
 ## Turn context files off
 
@@ -155,7 +155,7 @@ Run `/extensions`. The dashboard lists every context file omp found, where it ca
 
 Run `/context` to see how much of the context window each file uses.
 
-omp reads context files when a session starts. After you edit one, run `/refresh` to load the change into the current conversation. You do not need to restart.
+omp reads context files when a session starts. After you edit one, run `/reload` to load the change into the current conversation. You do not need to restart.
 
 ## Troubleshooting
 
@@ -168,7 +168,7 @@ omp reads context files when a session starts. After you edit one, run `/refresh
 | Instructions from `~/.claude/CLAUDE.md` no longer apply. | omp does not read other agents' home directories. Copy the text into `~/.omp/agent/AGENTS.md`. |
 | An import stays as `@path`. | Resolve the path from the importing file, and keep the token outside code spans and code blocks. |
 | A subagent ignores a project rule. | Subagents do not get `AGENTS.md`. Move the rule to `RULES.md`. |
-| An edit has no effect. | Run `/refresh`. |
+| An edit has no effect. | Run `/reload`. |
 
 ## Related
 
