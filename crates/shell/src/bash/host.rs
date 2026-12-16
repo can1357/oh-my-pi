@@ -283,8 +283,23 @@ pub trait Host {
 		_detached: bool,
 	) {
 	}
+	/// `Ready` once the output unit `token` wrote so far reached where the
+	/// host forwards it; otherwise registers `cx`'s waker. Asked before the
+	/// ended command vproc is reaped, so a `wait` for it returns after its
+	/// output, as a parent shell's own reads would see it.
+	fn poll_unit_output(&mut self, _token: JobToken, _cx: &mut Context<'_>) -> Poll<()> {
+		Poll::Ready(())
+	}
 	/// The command vproc ended (including compound commands and disowned jobs).
 	fn unit_ended(&mut self, _token: JobToken, _status: i32) {}
+	/// The engine is about to run code of a vproc descended from run `run`
+	/// (its submitted script, or a job or subshell that script started): what
+	/// the host serves per run (its filesystem, its commands) is that run's
+	/// until the next call. Called before each slice; cheap when unchanged.
+	fn enter_run(&mut self, _run: RunId) {}
+	/// Run `run` ended and no vproc descended from it is left: what the host
+	/// kept for it can go.
+	fn run_released(&mut self, _run: RunId) {}
 	/// Observe an event, synchronously at a safepoint.
 	///
 	/// Must not re-enter the [`Shell`](crate::bash::Shell). The event borrows
