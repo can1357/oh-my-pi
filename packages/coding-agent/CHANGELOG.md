@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore`.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

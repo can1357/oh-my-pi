@@ -6,7 +6,7 @@
  * and removes it from `process.env` and the OS environment so child processes
  * (tools, subagents, shells, MCP/LSP servers) never inherit it. As the session starts, persists
  * to disk, switches, forks, or changes working directory, omp reports its
- * exact `--restore` command and working directory authenticated with SHA-256.
+ * configured recovery command and working directory authenticated with SHA-256.
  *
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
@@ -46,6 +46,7 @@ function hasControlChar(text: string): boolean {
 
 /** Live session metadata read when emitting OSC 7577 resume reports. */
 export interface ProgramResumeSource {
+	mode?(): "restore" | "resume";
 	/** Resolved session file path when materialized on disk (`isSessionOnDisk()`), else undefined. */
 	sessionFile(): string | undefined;
 	/** Current session working directory. */
@@ -77,21 +78,20 @@ const runtime: {
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
- * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
+ * on-disk `sessionFile`. Only OSC 7577 can opt into passive recovery; `/restart` restores.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[] },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; mode?: "restore" | "resume" },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
 	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
-		// `--restore <file>` goes directly after the base command so trust rules can match
-		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
-		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
+		// Rex trust rules match the recovery flag and path before the kept launch flags.
+		...(sessionFile ? [options?.mode === "resume" ? "--resume" : "--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
 			launchArgs,
 			{
@@ -189,6 +189,7 @@ export function reportProgramResume(): void {
 	const sessionFile = runtime.source.sessionFile();
 	const cwd = path.resolve(runtime.source.cwd());
 	const argv = buildResumeArgv(sessionFile, cwd, {
+		mode: runtime.source.mode?.(),
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
 	});

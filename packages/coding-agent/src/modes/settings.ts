@@ -589,6 +589,14 @@ export const cfgTerminalShowProgress = register({
 	},
 });
 
+/** Terminal recovery can reopen the conversation without restarting interrupted work. */
+export const cfgTerminalProgramResumeMode = register({
+	id: "terminal.programResumeMode",
+	type: "enum",
+	values: ["restore", "resume"] as const,
+	default: "restore",
+});
+
 export const cfgTerminalProgramStatus = register({
 	id: "terminal.programStatus",
 	type: "boolean",
