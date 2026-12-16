@@ -60,9 +60,9 @@ const PERSISTED_TRACE_BYTES = 1024 * 1024;
  * without the values it expanded (argv, assignments, redirect targets, loop variables), which a command that
  * never printed them
  * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
- * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not routed
- * through here: they carry the full trace so live views can draw values while the run is going. Undefined when
- * the structure alone is too large to persist, or when the run executed script text read at run time.
+ * run stays bound, so a card that drew the run keeps presenting the run itself. In-process progress keeps the
+ * full trace so live views can draw values. Undefined when the structure alone is too large to persist, or
+ * when the run executed script text read at run time.
  */
 export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 	// A unit with a `runner` holds script text read at run time (`eval "$x"`, `. file`): its source and syntax

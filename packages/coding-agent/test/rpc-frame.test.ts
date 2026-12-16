@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
+import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import {
 	encodeRpcFrame,
 	MAX_RPC_FRAME_BYTES,
@@ -29,6 +30,19 @@ function decodeBounded(encoded: string): Record<string, unknown> {
 	return decode(encoded);
 }
 
+function bashUpdate(trace: ShellTrace, state?: "running" | "completed") {
+	return {
+		type: "tool_execution_update",
+		toolCallId: "call-1",
+		toolName: "bash",
+		args: { command: trace.script },
+		partialResult: {
+			content: [{ type: "text", text: "latest output" }],
+			details: { trace, ...(state && { async: { state, jobId: "job-1", type: "bash" } }) },
+		},
+	};
+}
+
 /** Asserts a terminal frame kept (shrunk) messages instead of compacting them against streamed snapshots. */
 function expectUncompacted(encoded: string, messageCount: number): void {
 	const decoded = decode(encoded);
@@ -37,6 +51,53 @@ function expectUncompacted(encoded: string, messageCount: number): void {
 }
 
 describe("RPC frame encoding", () => {
+	it("bounds foreground bash and background subagent traces on the wire without losing output or recent replay", () => {
+		const trace: ShellTrace = {
+			v: 1,
+			seq: 3,
+			t_ns: 3,
+			script: "printf x",
+			units: [],
+			history: [
+				{ kind: "Output", seq: 1, t_ns: 1, text: "🙂\u2028".repeat(7_000) },
+				{ kind: "IterStart", seq: 2, t_ns: 2, iteration: 4 },
+				{ kind: "Output", seq: 3, t_ns: 3, text: "latest output" },
+			],
+		};
+		const expectedTrace = { ...trace, history: trace.history?.slice(1), historyTruncated: true };
+		const foreground = bashUpdate(trace);
+		const background = bashUpdate(trace, "running");
+		const subagent = { type: "subagent_event", payload: { id: "worker", event: background } };
+		const expected = (event: typeof foreground) => ({
+			...event,
+			partialResult: {
+				...event.partialResult,
+				details: { ...event.partialResult.details, trace: expectedTrace },
+			},
+		});
+		const v1 = streamingEncoder(1).encode(foreground);
+		const v2 = streamingEncoder(2).encode(subagent);
+		expect(Buffer.byteLength(v1)).toBeLessThan(64 * 1024);
+		expect(Buffer.byteLength(v2)).toBeLessThan(64 * 1024);
+		expect(decode(v1)).toEqual(expected(foreground));
+		expect(decode(v2)).toEqual({ ...subagent, payload: { ...subagent.payload, event: expected(background) } });
+
+		// The finished job may carry a larger persisted trace for replay.
+		const settled = bashUpdate({ ...trace, status: 0 }, "completed");
+		expect(decode(streamingEncoder(2).encode(settled))).toEqual(settled);
+	});
+
+	it("keeps bash progress text when even the trace structure is over budget", () => {
+		const frame = bashUpdate({ v: 1, seq: 0, t_ns: 0, script: `# ${"🙂".repeat(20_000)}`, units: [] }, "running");
+		expect(decode(encodeRpcFrame(frame))).toEqual({
+			...frame,
+			partialResult: {
+				content: frame.partialResult.content,
+				details: { async: { state: "running", jobId: "job-1", type: "bash" } },
+			},
+		});
+	});
+
 	it("passes fitting frames through verbatim and reads a message_end message once", () => {
 		const response = { id: "request-1", type: "response", command: "get_state", success: true, data: { ok: true } };
 		expect(encodeRpcFrame(response)).toBe(`${JSON.stringify(response)}\n`);

@@ -1,5 +1,6 @@
 import { escapeJsonLineBreakers, stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import type { RpcChunkFrame } from "./rpc-types";
 
 /** Maximum UTF-8 size of one newline-delimited RPC frame, including the newline. */
@@ -68,6 +69,56 @@ function serializeFrame(frame: object): string {
 		}
 	}
 	return stringifyJsonLine(frame);
+}
+
+/** UTF-8 budget for the trace field of one live bash update, independent of RPC protocol version. */
+const LIVE_BASH_TRACE_BYTES = 64 * 1024;
+
+function boundedLiveTrace(trace: Record<string, unknown>): Record<string, unknown> | undefined {
+	const history = trace.history;
+	if (!Array.isArray(history) || history.length === 0) {
+		return Buffer.byteLength(stringifyJsonLine(trace)) <= LIVE_BASH_TRACE_BYTES ? trace : undefined;
+	}
+
+	const tail: unknown[] = [];
+	const bounded = { ...trace, history: tail, historyTruncated: trace.historyTruncated === true };
+	let remaining = LIVE_BASH_TRACE_BYTES - Buffer.byteLength(stringifyJsonLine(bounded));
+	if (remaining < 0) return undefined;
+	// Serialize only the newest contiguous suffix that can fit, accounting for array commas.
+	for (let index = history.length - 1; index >= 0; index--) {
+		const entry: unknown = history[index];
+		remaining -= Buffer.byteLength(stringifyJsonLine(entry ?? null)) + (tail.length === 0 ? 0 : 1);
+		if (remaining < 0) {
+			bounded.historyTruncated = true;
+			tail.reverse();
+			return bounded;
+		}
+		tail.push(entry);
+	}
+	return trace;
+}
+
+function boundBashUpdate(event: Record<string, unknown>): Record<string, unknown> {
+	if (event.type !== "tool_execution_update" || event.toolName !== "bash" || !isRecord(event.partialResult))
+		return event;
+	const { partialResult } = event;
+	const { details } = partialResult;
+	if (!isRecord(details) || isSettledJobFrame(details)) return event;
+	const { trace, ...rest } = details;
+	if (!isRecord(trace)) return event;
+	const bounded = boundedLiveTrace(trace);
+	if (bounded === trace) return event;
+	return { ...event, partialResult: { ...partialResult, details: bounded ? { ...rest, trace: bounded } : rest } };
+}
+
+/** Cap the wire copy only, leaving local visualization and final replay snapshots intact. */
+function boundLiveBashTrace(frame: object): object {
+	if (!isRecord(frame)) return frame;
+	if (frame.type === "subagent_event" && isRecord(frame.payload) && isRecord(frame.payload.event)) {
+		const event = boundBashUpdate(frame.payload.event);
+		return event === frame.payload.event ? frame : { ...frame, payload: { ...frame.payload, event } };
+	}
+	return boundBashUpdate(frame);
 }
 
 interface PendingRpcChunks {
@@ -324,6 +375,7 @@ function encodeRpcFrameFromJson(
 
 /** Serialize a complete JSONL frame while enforcing the transport byte ceiling. */
 export function encodeRpcFrame(frame: object, streamedMessageCount = 0, streamedMessages?: readonly unknown[]): string {
+	frame = boundLiveBashTrace(frame);
 	return encodeRpcFrameFromJson(frame, serializeFrame(frame), streamedMessageCount, streamedMessages);
 }
 
@@ -353,6 +405,7 @@ export class RpcFrameEncoder {
 	 * returned iterable MUST be fully consumed exactly once.
 	 */
 	encodeFrames(frame: object): Iterable<string> {
+		frame = boundLiveBashTrace(frame);
 		if (isRecord(frame) && frame.type === "agent_start") this.#streamedMessages = [];
 		const json = serializeFrame(frame);
 		let frames: Iterable<string>;
