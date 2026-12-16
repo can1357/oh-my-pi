@@ -17,6 +17,10 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 
+### Changed
+
+- A `wait` for a reply or a parent's message now starts with the long window. It keeps the 5-second first window when another agent already needs the caller to act ([#22786](https://github.com/can1357/oh-my-pi/pull/22786) by [@ykakade](https://github.com/ykakade))
+
 ### Fixed
 
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.

@@ -1013,6 +1013,18 @@ describe("wait", () => {
 			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
 		});
 
+		test("delivers a reply after 5 seconds in the first wait", async () => {
+			const { child } = registerParentAndChild();
+			await ask();
+			vi.useFakeTimers();
+			const waiting = childWait();
+			await flushMicrotasks();
+			vi.advanceTimersByTime(6_000);
+			await flushMicrotasks();
+			await answer();
+			expect(await received(waiting, child)).toMatchObject([answered]);
+		});
+
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
 			const { child } = registerParentAndChild();
 			vi.spyOn(Date, "now").mockReturnValue(1_000_000);
@@ -1165,27 +1177,65 @@ describe("wait", () => {
 			vi.useFakeTimers();
 			for (const value of ["none", "1h"]) {
 				const tool = new WaitTool(session(undefined, "Child", false, idleTimeout(value)));
-				expect((await elapse(tool, 5_000)).useless).toBe(true);
+				expect((await elapse(tool, 240_000)).useless).toBe(true);
 				expect((await elapse(tool, 240_000)).useless).toBe(true);
 			}
 		});
 
-		test.each<["job" | "reply" | "parent", number, number]>([
-			["job", 3_600_000, 1_800_000],
-			["job", 600_000, 540_000],
-			["job", 300_000, 240_000],
-			["reply", 3_600_000, 1_800_000],
-			["reply", 600_000, 540_000],
-			["parent", 600_000, 540_000],
-		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs) => {
-			const manager = quietManager();
-			if (kind === "job") runningJob(manager);
-			else registerParentAndChild({ subagent: kind === "parent" });
-			if (kind === "reply") await ask();
+		// A job wait starts at the 5s floor; a reply or parent wait that no agent waits on starts at the top
+		// window, since the reply ends it the moment it arrives and an early return only costs a request.
+		test.each<["job" | "reply" | "parent", number, number, number]>([
+			["job", 3_600_000, 5_000, 1_800_000],
+			["job", 600_000, 5_000, 540_000],
+			["job", 300_000, 5_000, 240_000],
+			["reply", 3_600_000, 1_800_000, 1_800_000],
+			["reply", 600_000, 540_000, 540_000],
+			["parent", 600_000, 540_000, 540_000],
+		])(
+			"a %s wait with a cache lifetime of %pms blocks %pms, then up to %pms back to back",
+			async (kind, ttlMs, firstMs, topMs) => {
+				const manager = quietManager();
+				if (kind === "job") runningJob(manager);
+				else registerParentAndChild({ subagent: kind === "parent" });
+				if (kind === "reply") await ask();
+				vi.useFakeTimers();
+				const tool = cached(manager, kind === "job" ? "Main" : "Child", ttlMs);
+				expect((await elapse(tool, firstMs)).useless).toBe(true);
+				expect((await elapse(tool, topMs)).useless).toBe(true);
+			},
+		);
+
+		test("a long first reply wait drops to 5s once another agent waits on the caller", async () => {
+			const { registry } = registerParentAndChild();
+			await ask();
 			vi.useFakeTimers();
-			const tool = cached(manager, kind === "job" ? "Main" : "Child", ttlMs);
-			expect((await elapse(tool, 5_000)).useless).toBe(true);
-			expect((await elapse(tool, topMs)).useless).toBe(true);
+			const tool = cached(quietManager(), "Child", 600_000);
+			let settled = false;
+			const waiting = tool.execute("idle-wait", {}).finally(() => {
+				settled = true;
+			});
+			await flushMicrotasks();
+			vi.advanceTimersByTime(2_000);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			registry.register({
+				id: "Grandchild",
+				displayName: "Grandchild",
+				kind: "sub",
+				parentId: "Child",
+				session: new LiveSession().session,
+				status: "running",
+			});
+			const release = registry.awaits.hold("Grandchild", ["Child"], { interruptible: true, message: true });
+			await flushMicrotasks();
+			vi.advanceTimersByTime(2_999);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			vi.advanceTimersByTime(1);
+			await flushMicrotasks();
+			expect(settled).toBe(true);
+			expect((await waiting).useless).toBe(true);
+			release();
 		});
 
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
