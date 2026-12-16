@@ -290,12 +290,36 @@ describe("AgentSession prompt-cache status", () => {
 			await tick(0);
 		});
 
-		it("keeps a logged-in Codex entry warm across any gap", async () => {
+		it("keeps a logged-in Codex entry warm across any gap, reporting what the newest reply read", async () => {
 			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
 			session.setCacheWarmingMode("off");
-			const status = session.getPromptCacheStatus(send() + 24 * 3_600_000);
-			expect(status?.state).toBe("warm");
+			const later = send() + 24 * 3_600_000;
+			append(usage({ cacheRead: 40_000 }));
+			const status = session.getPromptCacheStatus(later);
+			expect(status).toMatchObject({ state: "warm", lastReply: { cachedTokens: 40_000, promptTokens: 40_001 } });
 			expect(status?.expiresAt).toBeUndefined();
+
+			// A reply after the gap that read nothing is reported as such; the warm state the idle gate reads stays.
+			append(usage({}));
+			expectStatus(later, { state: "warm", lastReply: { cachedTokens: 0, promptTokens: 1 } });
+
+			// A reply that reported no usage leaves nothing to report.
+			session.sessionManager.appendMessage({ ...reply(model, { ...usage({}), input: 0 }), stopReason: "aborted" });
+			expect(session.getPromptCacheStatus(later)?.lastReply).toBeUndefined();
+		});
+
+		it("reports a Codex branch whose replies never read the cache as cold without a reason", () => {
+			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
+			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
+			append(usage({}));
+			const status = session.getPromptCacheStatus(Date.now());
+			expect(status).toMatchObject({ state: "cold", lastReply: { cachedTokens: 0, promptTokens: 1 } });
+			expect(status?.reason).toBeUndefined();
+
+			// Another provider keeps main's outcome: nothing used the cache, so nothing is shown.
+			createSession(sonnet());
+			append(usage({}));
+			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
 		});
 
 		it("assumes a five-minute lifetime for a model that declares none", () => {

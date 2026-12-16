@@ -53,30 +53,49 @@ test("the native composer cache fact describes the next message only when cache 
 			const cache = {
 				inferred: true,
 				touchedAt: base.now,
+				ttlMs: 300_000,
+				expiresAt: base.now + 300_000,
 				cachedTokens: 42,
 				nextTokens: 60,
 				tier: "short",
 			} as const;
 			facts.set({ ...base, promptCache: { ...cache, state: "warm" } });
 			const warm = (native() as NativeNode).c?.[0];
+			const [warmHead] = ((warm?.p?.title as string | undefined) ?? "").split("\n");
+			expect(warmHead).toStartWith("Likely cached until ");
 			expect(warm).toMatchObject({
 				k: "seg",
 				key: "cache",
-				p: {
-					role: "omp.composer.cache",
-					side: "right",
-					aria: "Likely cached, no expiry",
-					actions: { click: "status.cache" },
-				},
+				p: { role: "omp.composer.cache", side: "right", aria: warmHead, actions: { click: "status.cache" } },
 			});
 			expect(warm?.p?.hovercard).toMatchObject({
 				k: "col",
 				p: { role: "omp.composer.cache.card" },
 				c: [
-					{ k: "text", p: { text: "Likely cached, no expiry" } },
+					{ k: "text", p: { text: warmHead } },
 					{ k: "text", p: { spans: [{ t: "Next message reads ~42 from cache", s: "muted" }] } },
 				],
 			});
+
+			// Without a tracked lifetime (logged-in Codex) the card reports the last reply, never a future read.
+			const { ttlMs: _ttl, expiresAt: _expires, ...untracked } = cache;
+			const next = "Next message sends ~60; cache reads unknown until it replies";
+			facts.set({
+				...base,
+				promptCache: { ...untracked, state: "warm", lastReply: { cachedTokens: 0, promptTokens: 58 } },
+			});
+			const missed = (native() as NativeNode).c?.[0];
+			expect(missed?.p).toMatchObject({ tone: "warning", title: `Last reply read 0 of ~58 from cache\n${next}` });
+			expect(missed?.p?.hovercard).toMatchObject({
+				c: [
+					{ k: "text", p: { spans: [{ t: "Last reply read 0 of ~58 from cache", s: "warning" }] } },
+					{ k: "text", p: { spans: [{ t: next, s: "muted" }] } },
+				],
+			});
+			facts.set({ ...base, promptCache: { ...untracked, state: "warm" } });
+			const unverified = (native() as NativeNode).c?.[0];
+			expect(unverified?.p).not.toHaveProperty("tone");
+			expect(unverified?.p?.title).toBe(`Cache unverified — last reply reported no usage\n${next}`);
 
 			facts.set({ ...base, promptCache: { ...cache, state: "cold", reason: { kind: "expired", at: base.now } } });
 			const cold = (native() as NativeNode).c?.[0];

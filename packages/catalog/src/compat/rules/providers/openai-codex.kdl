@@ -37,8 +37,8 @@ provider "openai-codex" {
 	// The backend decodes zstd request bodies, as the official client sends.
 	// Its rejection body is undocumented, so any 400/415 re-checks uncompressed.
 	request-encodings "zstd"
-	// Logged-in Codex accounts keep prompt-cache entries with no TTL, so
-	// idle compaction would only discard a prefix that stays warm.
+	// Codex manages retention. Don't discard a potentially reusable prefix
+	// on a local timer; only response usage establishes how much was reused.
 	prompt-cache-persistent #true
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
