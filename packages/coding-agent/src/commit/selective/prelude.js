@@ -59,7 +59,9 @@
 			log(response.text, silent);
 			return response;
 		}
-		// The methods returning this handle already print unless silent. Explicit print(d) still inspects it.
+		// The methods returning this handle print their own output unless silent, so a cell's final-expression
+		// echo skips every draft; a bare trailing `d` prints nothing. Explicit print(d) and console.log(d) still
+		// show the summary.
 		get [Symbol.for("omp.eval.skipEcho")]() {
 			return true;
 		}
