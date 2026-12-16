@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -97,6 +98,62 @@ describe("SDK systemPrompt replacements", () => {
 			expect.objectContaining({ text: expect.stringContaining("Retained instruction") }),
 		]);
 		expect(data.notices).toEqual([]);
+	});
+});
+
+describe("/refresh re-reads prompt files", () => {
+	it("applies edits to discovered SYSTEM_TEMPLATE.md and APPEND_SYSTEM.md", async () => {
+		const appendFile = kit.dir.join("global-agent", "APPEND_SYSTEM.md");
+		await Bun.write(appendFile, "APPEND v1");
+		const session = await start({ promptFiles: {} }, "TEMPLATE v1");
+		expect(session.systemPrompt.join("\n")).toContain("TEMPLATE v1");
+		expect(session.systemPrompt.join("\n")).toContain("APPEND v1");
+		await Bun.write(kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md"), "TEMPLATE v2");
+		await Bun.write(appendFile, "APPEND v2");
+		expect(await session.foldHead()).toBe(true);
+		const text = session.systemPrompt.join("\n");
+		expect(text).toContain("TEMPLATE v2");
+		expect(text).toContain("APPEND v2");
+		expect(text).not.toContain("v1");
+	});
+
+	it("applies edits to a --system-prompt-template file", async () => {
+		const file = kit.dir.join("cli-template.md");
+		await Bun.write(file, "CLI TEMPLATE v1");
+		const session = await start({ promptFiles: { systemPromptTemplateFile: file } });
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
+		await Bun.write(file, "CLI TEMPLATE v2");
+		expect(await session.foldHead()).toBe(true);
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v2");
+		expect(await session.foldHead()).toBe(false);
+	});
+
+	it("keeps the last loaded --system-prompt-template text when the file goes missing or empty", async () => {
+		const file = kit.dir.join("cli-template.md");
+		await Bun.write(file, "CLI TEMPLATE v1");
+		const session = await start({ promptFiles: { systemPromptTemplateFile: file } });
+		// A fresh session has no committed head yet; the first fold commits it.
+		await session.foldHead();
+		await Bun.write(file, "");
+		expect(await session.foldHead()).toBe(false);
+		await fs.rm(file);
+		expect(await session.foldHead()).toBe(false);
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
+	});
+
+	it("reports a change a reload already applied", async () => {
+		const appendFile = kit.dir.join("global-agent", "APPEND_SYSTEM.md");
+		const session = await start({ promptFiles: {} });
+		// Commit an unsent head, so the reload's own proposal folds it and leaves nothing for /refresh to diff.
+		await session.foldHead();
+		expect(
+			await session.foldHead(async () => {
+				await Bun.write(appendFile, "APPEND FROM RELOAD");
+				// What `/reload-plugins` runs: a skill refresh that proposes (and, cold, commits) the head.
+				await session.refreshSkills();
+			}),
+		).toBe(true);
+		expect(session.systemPrompt.join("\n")).toContain("APPEND FROM RELOAD");
 	});
 });
 
