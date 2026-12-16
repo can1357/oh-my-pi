@@ -58,7 +58,11 @@ describe("InteractiveMode restart", () => {
 	}
 
 	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
-	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
+	async function restart(
+		argv: string[],
+		beforeRestart?: (mode: InteractiveMode) => Promise<void>,
+		onRestart?: (mode: InteractiveMode) => void,
+	) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -87,7 +91,9 @@ describe("InteractiveMode restart", () => {
 		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
 		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
 		vi.spyOn(postmortem, "quit").mockResolvedValue();
-		await mode.restart();
+		const pending = mode.restart();
+		onRestart?.(mode);
+		await pending;
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		relaunch = command;
@@ -159,6 +165,17 @@ describe("InteractiveMode restart", () => {
 		const journal = await persist();
 		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", `--session-dir=${relativeDir}`]);
 		await expectResumes(parsed, journal, [{ role: "user", content: "saved request", timestamp: 1 }]);
+	});
+
+	it("claims the close synchronously before the first await", async () => {
+		let shuttingDown = false;
+		let disposed = false;
+		await restart(["--model", "anthropic/claude-sonnet-4-5"], undefined, mode => {
+			shuttingDown = mode.isShuttingDown;
+			disposed = mode.session.isDisposed;
+		});
+		expect(shuttingDown).toBe(true);
+		expect(disposed).toBe(true);
 	});
 
 	it("does not resume a journal that has never materialized", async () => {
