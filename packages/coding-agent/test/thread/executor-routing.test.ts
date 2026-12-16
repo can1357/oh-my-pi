@@ -493,19 +493,15 @@ describe("subagent runs routed into pooled workers", () => {
 		const worker = pool.forThread(home);
 		if (!worker) throw new Error("home worker missing");
 
-		const turn = runSubagentFollowUpTurn({
-			id: "Crash",
-			agent: AGENT,
-			message: HANG_TASK,
-			modelSelectionTier: "agent-override",
-		});
+		// Like a Vibe follow-up, the turn passes no tier: the session's persisted session_init holds it.
+		const turn = runSubagentFollowUpTurn({ id: "Crash", agent: AGENT, message: HANG_TASK });
 		await server.hung();
 		worker.terminate("worker crashed: boom");
 		const failed = await turn;
 		expect(failed.exitCode).toBe(1);
 		expect(failed.error).toContain(`Subagent worker ${home}`);
 		expect(failed.error).toContain("boom");
-		// The failed result of a turn lost with its worker keeps the selection source.
+		// The failed result of a turn lost with its worker keeps the selection source its session recorded.
 		expect(failed.modelSelectionTier).toBe("agent-override");
 		const ref = AgentRegistry.global().get("Crash");
 		expect(ref?.status).toBe("parked");
