@@ -4,6 +4,7 @@ import type { Model, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from 
 // addon behind it) stays lazy.
 import {
 	realizesPriorityServiceTier,
+	resolveModelServiceTier,
 	SERVICE_TIER_FAMILIES,
 	serviceTierFamily,
 	shouldSendServiceTier,
@@ -289,11 +290,11 @@ export function resolveAgentServiceTierOverride(
 
 /**
  * The fast tier `tiers` realizes for `model` through its service-tier family, as the
- * statusline marks it: `ultrafast` where the model offers it, `priority` where it takes effect.
+ * statusline marks it: `ultrafast` where the model offers it, `priority` where it takes effect,
+ * including the Priority an `ultrafast` selection degrades to on a model without Ultrafast.
  */
 export function familyFastTier(model: Model, tiers: ServiceTierByFamily | undefined): FastServiceTier | undefined {
-	const family = serviceTierFamily(model);
-	const tier = family ? tiers?.[family] : undefined;
+	const tier = resolveModelServiceTier(tiers, model);
 	if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
 	return realizesPriorityServiceTier(tier, model) ? "priority" : undefined;
 }

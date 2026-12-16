@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
@@ -327,5 +328,25 @@ describe("SelectorController model selector writes", () => {
 
 		expect(await refreshed.promise).toBe(1_050_000);
 		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("applies the default role's fast preference when assigning it on a model preset", async () => {
+		authStorage.keys.setRuntime("openai", "test-key");
+		const gpt = getBundledModel("openai", "gpt-5.5") as Model;
+		const sonnet = model("claude-sonnet-4-5");
+		const settings = await projectSettings({
+			modelRoles: { default: "openai/gpt-5.5" },
+			modelRoleFast: { default: true },
+		});
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: "openai/gpt-5.5" } });
+		settings.setSessionModelPreset({ preset: "p" });
+		const { controller, showError } = start(settings, gpt);
+		const callbacks = openModelHub(controller);
+
+		await callbacks.onAssign(sonnet, "default", undefined, "anthropic/claude-sonnet-4-5");
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(session!.model?.id).toBe("claude-sonnet-4-5");
+		expect(session!.serviceTierByFamily.anthropic).toBe("priority");
 	});
 });

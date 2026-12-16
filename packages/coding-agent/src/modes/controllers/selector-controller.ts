@@ -1166,6 +1166,7 @@ export class SelectorController {
 								selector,
 								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
 								persist: false,
+								applyRoleFast: true,
 							});
 							if (!switched) return false;
 							this.#applyPickedThinking(isAuto, concreteThinking, false);

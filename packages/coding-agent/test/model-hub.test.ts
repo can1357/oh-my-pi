@@ -1253,6 +1253,14 @@ describe("ModelHub fast mode", () => {
 		expectText(rowWith(hub, "gpt-5.5"), [], [fast, rocket]);
 	});
 
+	test("F turns off an Ultrafast selection a model realizes as its Priority fallback", () => {
+		const astra = bundled("openai-codex", "gpt-6.3-astra");
+		const tiers: ServiceTierByFamily = { openai: "ultrafast" };
+		const { hub } = createHub([astra], { serviceTiers: tiers });
+		press(hub, RIGHT, "F");
+		expect(tiers).toEqual({});
+	});
+
 	test("F skips Ultrafast on a family that lacks it", () => {
 		const tiers: ServiceTierByFamily = {};
 		const { hub } = createHub([SONNET], { serviceTiers: tiers });
