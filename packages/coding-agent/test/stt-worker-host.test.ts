@@ -61,6 +61,7 @@ interface FakeDaemon {
 	client: DaemonClient;
 	openRequests: OpenRequest[];
 	keepCalls: { keepLoaded: boolean; unitId: string }[];
+	units: Map<string, UnitSnapshot>;
 	tunnels: FakeTunnel[];
 	closeTunnels(reason?: string): void;
 	reconnect(): void;
@@ -72,6 +73,7 @@ function fakeDaemon(
 	const openRequests: OpenRequest[] = [];
 	const keepCalls: { keepLoaded: boolean; unitId: string }[] = [];
 	const reconnectSinks = new Set<() => void>();
+	const units = new Map<string, UnitSnapshot>();
 	const tunnels: FakeTunnel[] = [];
 	const welcome: DaemonWelcome = {
 		v: 1,
@@ -114,8 +116,13 @@ function fakeDaemon(
 	};
 	const client = {
 		welcome,
-		request: async (operation: { op: string }) => {
+		request: async (operation: { op: string; unit?: unknown }) => {
 			if (operation.op === "list") return { units: options.units ?? [] };
+			if (operation.op === "describe") {
+				const unit = units.get(String(operation.unit));
+				if (!unit) throw new Error(`unknown unit ${String(operation.unit)}`);
+				return { unit };
+			}
 			return {};
 		},
 		open: async (request: OpenRequest) => {
@@ -126,7 +133,9 @@ function fakeDaemon(
 				"keepLoaded" in request.params &&
 				request.params.keepLoaded === true;
 			const unit = snapshot({
+				id: `u${openRequests.length}`,
 				key: request.key,
+				leases: request.lease === false ? 0 : 1,
 				policy: {
 					hold: keepLoaded ? "persist" : "leases",
 					idleMs: 15 * 60_000,
@@ -135,6 +144,7 @@ function fakeDaemon(
 					survive: "none",
 				},
 			});
+			units.set(unit.id, unit);
 			return { unit, lease: "lease-1", created: true };
 		},
 		release: async () => {},
@@ -164,6 +174,7 @@ function fakeDaemon(
 		client: client as unknown as DaemonClient,
 		openRequests,
 		keepCalls,
+		units,
 		tunnels,
 		closeTunnels: reason => {
 			for (const tunnel of tunnels) tunnel.closeFromDaemon(reason);
@@ -348,6 +359,50 @@ describe("speech worker host", () => {
 			expect(fake.openRequests[2]?.params).toMatchObject({ keepLoaded: true });
 			await client.terminate();
 			await warm;
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("unkeeps the old unit on q8 to fp32 rollover and keep off targets the current unit", async () => {
+		const client = startClient({});
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			await client.ping(5_000);
+			expect(fake.openRequests[0]?.key).toBe("stt:auto:q8");
+
+			env = { PI_TINY_DTYPE: "fp32" };
+			await client.ping(5_000);
+			expect(fake.openRequests[1]?.key).toBe("stt:auto:fp32");
+			for (let i = 0; i < 4; i++) await nextTurn();
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1" });
+			expect(fake.openRequests[1]?.params).toMatchObject({ keepLoaded: true });
+
+			client.syncKeepLoaded(false);
+			for (let i = 0; i < 4; i++) await nextTurn();
+			expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u2" });
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("does not unkeep a replaced unit another client has leased", async () => {
+		const client = startClient({});
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			await client.ping(5_000);
+			fake.units.get("u1")!.leases = 2;
+
+			env = { PI_TINY_DTYPE: "fp32" };
+			await client.ping(5_000);
+			for (let i = 0; i < 4; i++) await nextTurn();
+			expect(fake.keepCalls).not.toContainEqual({ keepLoaded: false, unitId: "u1" });
+			await client.terminate();
 		} finally {
 			envSpy.mockRestore();
 		}

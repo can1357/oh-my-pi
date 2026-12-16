@@ -305,7 +305,7 @@ export class ModelWorkerHost<
 	}
 
 	/** Close the tunnel and drop the lease; the shared worker stays warm for its idle window. */
-	async terminate(): Promise<void> {
+	async terminate(options: { releaseKeep?: boolean } = {}): Promise<void> {
 		const connection = this.#connection;
 		this.#connection = null;
 		this.#connectionKey = undefined;
@@ -315,7 +315,9 @@ export class ModelWorkerHost<
 		this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
 		if (!connection) return;
 		try {
-			await this.#dispose(await connection);
+			const open = await connection;
+			if (options.releaseKeep) await this.#unkeepReplacedUnit(open);
+			await this.#dispose(open);
 		} catch {
 			// Never connected, or the daemon is already gone.
 		}
@@ -358,6 +360,26 @@ export class ModelWorkerHost<
 		}, KEEP_ALIVE_CHECK_MS);
 	}
 
+	/**
+	 * A device/dtype replacement abandons this unit key: release this host's keep before dropping its lease so
+	 * an idle old worker gets its normal deadline instead of staying pinned forever. Another client's lease
+	 * leaves it alone.
+	 */
+	async #unkeepReplacedUnit(open: Connection): Promise<void> {
+		if (open.capability < SPEECH_MODULE_VERSION || !open.kept) return;
+		let unit;
+		try {
+			({ unit } = await open.daemon.request({ op: "describe", unit: open.unitId }));
+		} catch (error) {
+			logger.debug(`${this.#options.name}: could not inspect the replaced worker`, {
+				error: errorMessage(error),
+			});
+			return;
+		}
+		if (unit.policy.hold !== "persist" || unit.leases > (open.lease ? 1 : 0)) return;
+		if (await this.#callKeep(open.daemon, open.unitId, false)) open.kept = false;
+	}
+
 	async #dispose(open: Connection): Promise<void> {
 		open.writer.close();
 		open.tunnel.close();
@@ -373,7 +395,7 @@ export class ModelWorkerHost<
 				return this.#connection;
 			}
 			// Device/dtype changed while idle: release the old unit and open the matching one.
-			void this.terminate();
+			void this.terminate({ releaseKeep: true });
 		}
 		const generation = ++this.#generation;
 		const connection = this.#open(key, env, generation);
