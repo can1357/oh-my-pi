@@ -6,6 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
+import type { UsagePace } from "./usage/pace";
 export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -84,6 +85,10 @@ export interface UsageLimit {
 	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
 	modelUsages?: UsageModelShare[];
 	notes?: string[];
+	/** When this row was last measured, if older than the report's `fetchedAt` (rows a header merge kept). */
+	sampledAt?: number;
+	/** Linear pace projection; providers leave it unset, display layers attach it via `enrichReportWithPace`. */
+	pace?: UsagePace;
 }
 
 /**
@@ -192,6 +197,14 @@ export function resolveUsedFraction(limit: UsageLimit): number | undefined {
 	if (amount.unit === "percent" && amount.used !== undefined) return amount.used / 100;
 	if (amount.remainingFraction !== undefined) return Math.max(0, 1 - amount.remainingFraction);
 	return undefined;
+}
+
+/**
+ * `limit` as measured at `sampledAt`, for merging into a report fetched at `mergedAt`:
+ * a row older than that report keeps its own measurement time in `sampledAt`.
+ */
+export function retainSampleTime(limit: UsageLimit, sampledAt: number, mergedAt: number): UsageLimit {
+	return sampledAt < mergedAt ? { ...limit, sampledAt: limit.sampledAt ?? sampledAt } : limit;
 }
 
 /** Float slack so a remaining fraction derived as `1 - used` still matches a reserve it sits exactly on. */
@@ -359,6 +372,7 @@ export const usageLimitSchema = type({
 	"status?": usageStatusSchema,
 	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
+	"sampledAt?": "number",
 });
 
 export const usageResetCreditDetailSchema = type({

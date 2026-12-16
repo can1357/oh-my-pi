@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction, retainSampleTime } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -133,17 +133,16 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 		return (b.fetchedAt ?? 0) - (a.fetchedAt ?? 0);
 	});
 	const base = sorted[0];
-	const mergedLimits = [...base.limits];
+	const fetchedAt = Math.max(...reports.map(report => report.fetchedAt));
+	const mergedLimits = base.limits.map(limit => retainSampleTime(limit, base.fetchedAt, fetchedAt));
 	const limitIds = new Set(mergedLimits.map(limit => limit.id));
 	const mergedMetadata: Record<string, unknown> = { ...base.metadata };
-	let fetchedAt = base.fetchedAt;
 
 	for (const report of sorted.slice(1)) {
-		fetchedAt = Math.max(fetchedAt, report.fetchedAt);
 		for (const limit of report.limits) {
 			if (!limitIds.has(limit.id)) {
 				limitIds.add(limit.id);
-				mergedLimits.push(limit);
+				mergedLimits.push(retainSampleTime(limit, report.fetchedAt, fetchedAt));
 			}
 		}
 		if (report.metadata) {

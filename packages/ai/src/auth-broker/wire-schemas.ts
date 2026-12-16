@@ -264,6 +264,7 @@ const usageLimitSchema = type({
 	"status?": readEnumOrUnknown(usageStatusSchema),
 	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
+	"sampledAt?": "number",
 });
 
 const usageResetCreditsSchema = type({

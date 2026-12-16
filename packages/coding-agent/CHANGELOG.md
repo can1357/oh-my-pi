@@ -16,6 +16,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- `omp usage` marks where linear pace expects each windowed limit to be with `┃` on its bar and prints a `pace:` line under it (ahead, behind or on track, and when the allowance runs out at the current rate); `omp usage --json` adds the same `pace` object to those limits ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

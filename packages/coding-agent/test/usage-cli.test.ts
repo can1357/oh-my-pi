@@ -5,6 +5,7 @@ import {
 	AuthStorage,
 	type DisabledCredentialSummary,
 	type UsageLimit,
+	type UsagePace,
 	type UsageReport,
 	type UsageResetCredit,
 	type UsageScope,
@@ -793,6 +794,26 @@ describe("formatUsageBreakdown", () => {
 		}
 	});
 
+	it("marks expected usage on the bar and prints the pace of the sample under the limit", () => {
+		const base = makeLimit("anthropic:5h", 0.6, { label: "5 Hour", window: "5h" });
+		const fiveHour: UsageLimit = { ...base, window: { ...base.window!, resetsAt: NOW + 3 * HOUR } };
+		const reports = [{ ...makeReport("anthropic", "pace@example.test", [fiveHour]), fetchedAt: NOW }];
+		const fresh = breakdown(reports, [], { now: NOW });
+		expect(limitRows(fresh, true)[0]).toContain(`${"█".repeat(11)}┃${"█".repeat(5)}${"░".repeat(11)}`);
+		const paceLine = (text: string) => text.split("\n").find(line => line.trim().startsWith("pace:"));
+		for (const part of ["20% ahead", "expected 40%", "1h20m"]) expect(paceLine(fresh)).toContain(part);
+		// A cached sample keeps the projection it was measured with until its window resets,
+		// while its ETA keeps counting down from now.
+		const hourLater = paceLine(breakdown(reports, [], { now: NOW + HOUR }));
+		for (const part of ["expected 40%", "20m"]) expect(hourLater).toContain(part);
+		expect(hourLater).not.toContain("1h20m");
+		expect(paceLine(breakdown(reports, [], { now: NOW + 2 * HOUR }))).toContain("out by now");
+		expect(paceLine(breakdown(reports, [], { now: NOW + 3 * HOUR + 1 }))).toBeUndefined();
+		// A row a header merge retained projects from its own sample, not the newer report time.
+		const merged = [{ ...reports[0]!, fetchedAt: NOW + HOUR, limits: [{ ...fiveHour, sampledAt: NOW }] }];
+		expect(paceLine(breakdown(merged, [], { now: NOW + HOUR }))).toContain("expected 40%");
+	});
+
 	it("renders saved reset expiry state for future and expired credits", () => {
 		const banked = (provider: string, email: string, resetCredits: UsageReport["resetCredits"]): UsageReport => ({
 			...makeReport(provider, email),
@@ -1192,12 +1213,25 @@ describe("omp usage account policy", () => {
 		await runUsageCommand({ json: true, redact, noExtensions: true });
 
 		const payload: {
-			reports: Array<{ provider: string; policy?: unknown; limits: Array<{ amount: { usedFraction?: number } }> }>;
+			reports: Array<{
+				provider: string;
+				policy?: unknown;
+				limits: Array<{ amount: { usedFraction?: number }; pace?: UsagePace }>;
+			}>;
 			accountsWithoutUsage: Array<{ provider: string; policy?: unknown }>;
 		} = JSON.parse(out.stdout);
+		const anthropicLimit = (used: number) =>
+			payload.reports
+				.filter(r => r.provider === "anthropic")
+				.flatMap(r => r.limits)
+				.find(l => l.amount.usedFraction === used);
 		const policyFor = (used: number) =>
 			payload.reports.find(r => r.provider === "anthropic" && r.limits.some(l => l.amount.usedFraction === used))
 				?.policy;
+		// 2 hours before the reset of a 5-hour window, 60% is the linear expectation.
+		expect(anthropicLimit(0.4)?.pace).toMatchObject({ stage: "behind", willLastToReset: true });
+		expect(anthropicLimit(0.4)?.pace?.expectedUsedPercent).toBeCloseTo(60, 0);
+		expect(anthropicLimit(0.99)?.pace).toMatchObject({ stage: "ahead", willLastToReset: false });
 		expect(policyFor(0.99)).toEqual({
 			...overrideReserve(20, 2),
 			reclaimAbovePct: 30,
