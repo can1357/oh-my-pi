@@ -6,7 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
-import { saveOutputArtifact } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { saveOutputArtifact, writeOutputArtifact } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { saveArtifactText } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import type { ForgeCliResult } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
@@ -58,7 +58,7 @@ async function createSession(): Promise<ToolSession> {
 	};
 }
 
-it.each(["tool", "github"])("finishes whole-file %s output in the continuation", async kind => {
+it.each(["tool", "github", "path"])("finishes whole-file %s output in the continuation", async kind => {
 	const session = await createSession();
 	const source = path.join(session.cwd, "source");
 	const next = path.join(session.cwd, "next");
@@ -74,11 +74,134 @@ it.each(["tool", "github"])("finishes whole-file %s output in the continuation",
 		},
 	};
 	const save = kind === "tool" ? saveOutputArtifact : saveArtifactText;
-	const id = await save(redirected, "completed output");
+	const receipt = kind === "path" ? await writeOutputArtifact(redirected, "completed output") : undefined;
+	const id = kind === "path" ? receipt?.id : await save(redirected, "completed output");
 	if (!id) throw new Error("Missing spill ID");
 	const file = await artifacts.getPath(id);
 	if (!file) throw new Error("Missing continuation spill");
+	if (kind === "path") expect(receipt?.path).toBe(file);
 	expect(await Bun.file(file).text()).toBe("completed output");
+});
+
+it.each(["allocation", "finalization"] as const)(
+	"blocks a project freeze while a spill write is in flight (%s) and returns complete bytes at the returned path",
+	async stage => {
+		const session = await createSession();
+		const oldRoot = path.join(session.cwd, "old");
+		const artifacts = new ArtifactManager(path.join(oldRoot, "local"), oldRoot);
+		const gate = Promise.withResolvers<void>();
+		const inFlight = Promise.withResolvers<void>();
+		const pause = async () => {
+			inFlight.resolve();
+			await gate.promise;
+		};
+		const gated = {
+			...session,
+			getArtifactManager: () => artifacts,
+			allocateOutputArtifact: async () => {
+				if (stage === "allocation") await pause();
+				const allocation = await artifacts.allocatePath();
+				return {
+					...allocation,
+					finishSpill: async () => {
+						if (stage === "finalization") await pause();
+						return allocation.finishSpill();
+					},
+				};
+			},
+		};
+		const pending = writeOutputArtifact(gated, "complete spill bytes");
+		await inFlight.promise;
+		try {
+			expect(() => artifacts.projectMoveWriter.freeze()).toThrow("filesystem operation is in progress");
+		} finally {
+			artifacts.projectMoveWriter.thaw();
+			gate.resolve();
+		}
+		const result = await pending;
+		if (!result?.id || !result.path) throw new Error("Missing spill result");
+		expect(await Bun.file(result.path).text()).toBe("complete spill bytes");
+		expect(await artifacts.getPath(result.id)).toBe(result.path);
+		artifacts.projectMoveWriter.freeze();
+		try {
+			const newRoot = path.join(session.cwd, "new");
+			await fs.rename(oldRoot, newRoot);
+			artifacts.adoptProjectPaths([{ from: oldRoot, to: newRoot }]);
+		} finally {
+			artifacts.projectMoveWriter.thaw();
+		}
+		const moved = await artifacts.getPath(result.id);
+		if (!moved) throw new Error("Missing moved spill");
+		expect(moved).not.toBe(result.path);
+		expect(await Bun.file(moved).text()).toBe("complete spill bytes");
+	},
+);
+
+it("a failed spill receipt releases the project move writer", async () => {
+	const session = await createSession();
+	const artifacts = new ArtifactManager(path.join(session.cwd, "local"), session.cwd);
+	const failed = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => ({
+			...(await artifacts.allocatePath()),
+			finishSpill: async () => {
+				throw new Error("receipt lost");
+			},
+		}),
+	};
+	await expect(writeOutputArtifact(failed, "complete")).rejects.toThrow("receipt lost");
+	expect(await saveOutputArtifact(failed, "complete")).toBeUndefined();
+	artifacts.projectMoveWriter.freeze();
+	try {
+		expect(await saveOutputArtifact(failed, "blocked")).toBeUndefined();
+	} finally {
+		artifacts.projectMoveWriter.thaw();
+	}
+	const saved = await artifacts.save("usable again");
+	expect(await Bun.file((await artifacts.getPath(saved))!).text()).toBe("usable again");
+});
+
+it("returns the allocator path for a partial allocation without finishSpill and releases the writer", async () => {
+	const session = await createSession();
+	const artifacts = new ArtifactManager(path.join(session.cwd, "local"), session.cwd);
+	await fs.mkdir(artifacts.dir, { recursive: true });
+	const target = path.join(artifacts.dir, "manual.log");
+	const partial = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => ({ id: "manual", path: target }),
+	};
+	const result = await writeOutputArtifact(partial, "partial spill bytes");
+	expect(result).toEqual({ id: "manual", path: target });
+	expect(await Bun.file(target).text()).toBe("partial spill bytes");
+	artifacts.projectMoveWriter.freeze();
+	artifacts.projectMoveWriter.thaw();
+});
+
+it("returns no artifact for an empty allocation or a frozen writer and releases the writer", async () => {
+	const session = await createSession();
+	const artifacts = new ArtifactManager(path.join(session.cwd, "local"), session.cwd);
+	const released = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => ({}),
+	};
+	expect(await writeOutputArtifact(released, "complete spill bytes")).toBeUndefined();
+	artifacts.projectMoveWriter.freeze();
+	artifacts.projectMoveWriter.thaw();
+	const frozen = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => artifacts.allocatePath(),
+	};
+	artifacts.projectMoveWriter.freeze();
+	try {
+		expect(await writeOutputArtifact(frozen, "complete spill bytes")).toBeUndefined();
+		expect(await saveOutputArtifact(frozen, "complete spill bytes")).toBeUndefined();
+	} finally {
+		artifacts.projectMoveWriter.thaw();
+	}
 });
 
 const capturedLog: ForgeCliResult = { exitCode: 0, stdout: "first log line\nCAPTURED_LOG", stderr: "" };

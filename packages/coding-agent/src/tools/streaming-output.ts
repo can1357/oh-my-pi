@@ -766,13 +766,22 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 }
 
 export async function writeOutputArtifact(session: ToolSession, text: string) {
-	const allocation = await session.allocateOutputArtifact?.();
-	if (!allocation?.path) return undefined;
+	if (!session.allocateOutputArtifact) return undefined;
+	const manager = session.getArtifactManager?.();
+	let lease: Disposable | undefined;
+	try {
+		lease = manager?.projectMoveWriter?.enter();
+	} catch {
+		return undefined;
+	}
+	using _writer = lease;
+	const allocation = await session.allocateOutputArtifact();
+	if (!allocation.path) return undefined;
 	await writeArtifact(allocation.path, text);
 	const id = allocation.finishSpill ? await allocation.finishSpill() : allocation.id;
 	if (!id || id === allocation.id) return { id, path: allocation.path };
-	const path = await session.getArtifactManager?.()?.getPath(id);
-	return { id, path: path ?? undefined };
+	const resolvedPath = await manager?.getPath(id);
+	return { id, path: resolvedPath ?? undefined };
 }
 
 /** Write `text` to a new session output artifact and return its id; undefined when none can be allocated or written. */
