@@ -316,6 +316,21 @@ describe("read video target routing", () => {
 		);
 	});
 
+	it("splits a ; list of video questions when a later question names an h:mm:ss timestamp", async () => {
+		const stub = recordingCompletion("A short answer.");
+		await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "https://youtu.be/jNQXAC9IVRw?q=Summarize;https://youtu.be/dQw4w9WgXcQ?q=What happens at 1:23:45",
+		});
+		expect(stub.calls.map(call => call.parts[0])).toEqual([
+			{ fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" } },
+			{ fileData: { fileUri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", mimeType: "video/mp4" } },
+		]);
+		expect(stub.calls.map(call => JSON.stringify(call.context.messages[0]!.content))).toEqual([
+			JSON.stringify("Summarize"),
+			JSON.stringify("What happens at 1:23:45"),
+		]);
+	});
+
 	it("refuses a YouTube question when URL reads are disabled", async () => {
 		const stub = recordingCompletion("He talks about elephants' trunks.");
 		const session = { ...makeQuestionSession(testDir), settings: Settings.isolated({ "fetch.enabled": false }) };

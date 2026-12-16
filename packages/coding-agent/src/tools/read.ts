@@ -1563,12 +1563,13 @@ function acceptsLineSelector(path: string): boolean {
 }
 
 /**
- * Whether `readPath` parses as a web URL target. A malformed URL selector counts as no URL, so probing `;` list
- * boundaries never throws on text that is not a selector (a video question naming `1:23:45`); the read reports it.
+ * Whether `readPath` is a web URL target: a video or post question, which owns its whole `?q=` text, or a URL with
+ * a valid trailing selector. A malformed URL selector counts as no URL, so probing `;` list boundaries never throws
+ * on text that is not a selector (a question naming `1:23:45`); the read reports it.
  */
 function isWebUrlTarget(readPath: string): boolean {
 	try {
-		return parseReadUrlTarget(readPath) !== null;
+		return splitVideoUrlQuestionTarget(readPath) !== null || parseReadUrlTarget(readPath) !== null;
 	} catch {
 		return false;
 	}
