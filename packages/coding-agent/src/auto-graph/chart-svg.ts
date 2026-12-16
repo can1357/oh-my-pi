@@ -3506,7 +3506,6 @@ function drawPanels(spec: RenderSpec): Layer {
 	const panelWidth = (spec.width - 2 * PAD - gap * (across - 1)) / across;
 	const panelHeight = 20 + categories.length * 14 + 14;
 	const top = 0;
-	const titleChars = Math.floor(panelWidth / (TICK_SIZE * ADVANCE));
 	series.forEach((entry, index) => {
 		const x = PAD + (index % across) * (panelWidth + gap);
 		const y = top + Math.floor(index / across) * panelHeight;
@@ -3532,7 +3531,7 @@ function drawPanels(spec: RenderSpec): Layer {
 			const middle = y + 27 + at * 14;
 			if (!point) {
 				const note = entry.notes[at];
-				if (note) parts.push(noteText(x, middle, clip(note, titleChars)));
+				if (note) parts.push(noteText(x, middle, fitText(note, panelWidth, TICK_SIZE)));
 				return;
 			}
 			const end = Math.max(x + MIN_BAR, scale.at(point.value));

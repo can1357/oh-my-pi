@@ -1312,6 +1312,51 @@ describe("chart width", () => {
 		}
 	});
 
+	it("fits missing-value notes to their small-multiple panel width", () => {
+		const table = analyzeTable(
+			["Metric", "Build A", "Build B", "Build C"],
+			[
+				["Startup latency", "1 ms", "2 ms", "3 ms"],
+				["Memory layout", "1 MiB", "UNSUPPORTED MEMORY LAYOUT", "3 MiB"],
+				["Peak RSS", "2 MiB", "3 MiB", "1 MiB"],
+				["Disk footprint", "3 MiB", "1 MiB", "2 MiB"],
+				["Compile time", "2 ms", "3 ms", "1 ms"],
+				["Request p95", "3 ms", "1 ms", "2 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: true });
+		const spec = buildChart(table, plan)!;
+		const full = "UNSUPPORTED MEMORY LAYOUT";
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const svg = renderChartSvg(spec, { width: 366 });
+		const note = [...svg.matchAll(/<text ([^>]*)>(UNSUPPORTED[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(note).toBeDefined();
+		const advances: Record<string, number> = {
+			U: 0.74,
+			N: 0.75,
+			S: 0.64,
+			P: 0.61,
+			O: 0.79,
+			R: 0.7,
+			T: 0.62,
+			E: 0.64,
+			D: 0.78,
+			" ": 0.32,
+			M: 0.87,
+			L: 0.56,
+			A: 0.69,
+			Y: 0.62,
+			"…": 0.7,
+		};
+		const width = [...note!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(note!.x + width).toBeLessThanOrEqual(366);
+		expect(note!.content).not.toBe(full);
+		expect(note!.content.endsWith("…")).toBe(true);
+	});
+
 	it("reflows small-multiple panels for a narrow viewport so bars stay proportional", () => {
 		const table = analyzeTable(
 			["Metric", "Build A", "Build B", "Build C"],
