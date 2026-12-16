@@ -30,6 +30,25 @@ export type HtmlPasteParts = HtmlPastePart[] & {
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
+// Mask strings before matching declarations so quoted semicolons and comment markers stay inert.
+const CSS_STRING_OR_COMMENT = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?(?:\*\/|$)/g;
+const DISPLAY_DECLARATION = /(?:^|;)\s*display\s*:([^;]+)/gi;
+const IMPORTANT = /!\s*important$/i;
+const DISPLAY_INSIDE = /^(?:flow|flow-root|flex|grid|table|ruby)$/;
+const DISPLAY_STARTS_LINE: Readonly<Record<string, boolean>> = {
+	inline: false,
+	"inline-block": false,
+	"inline-flex": false,
+	"inline-grid": false,
+	"inline-table": false,
+	contents: false,
+	block: true,
+	flex: true,
+	grid: true,
+	table: true,
+	"list-item": true,
+	"flow-root": true,
+};
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
@@ -48,6 +67,16 @@ const LINE_ELEMENTS: Readonly<Record<string, true>> = {
 	H5: true,
 	H6: true,
 };
+
+/** Some block containers pass block display to children without adding paste breaks of their own. */
+function defaultBlock(node: TurndownNode): boolean {
+	return (
+		LINE_ELEMENTS[node.nodeName] === true ||
+		/^(?:ADDRESS|ARTICLE|ASIDE|BODY|DD|DETAILS|DIALOG|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|HEADER|HGROUP|HR|HTML|MAIN|MENU|NAV|OL|SEARCH|SECTION|SUMMARY|TABLE|UL)$/.test(
+			node.nodeName,
+		)
+	);
+}
 
 /**
  * `html` as paste parts: Markdown text with the images it carries between. Undefined when it
@@ -161,30 +190,117 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 	return turndown.turndown(root);
 }
 
+/** In a two-keyword display value, only the outer type determines line breaks. */
+function displayStartsLine(value: string): boolean | undefined {
+	const single = DISPLAY_STARTS_LINE[value];
+	if (typeof single === "boolean") return single;
+	const [first, second, extra] = value.split(/\s+/, 3);
+	if (!first || !second || extra) return undefined;
+	if (first === "inline" || first === "block") return DISPLAY_INSIDE.test(second) ? first === "block" : undefined;
+	if (second === "inline" || second === "block") return DISPLAY_INSIDE.test(first) ? second === "block" : undefined;
+	return undefined;
+}
+
+/**
+ * Whether a CSS-wide `display` keyword starts a line on `node`; undefined for other values.
+ * Without stylesheets, `revert` and `revert-layer` fall back to the tag's default display.
+ */
+function cssWideStartsLine(value: string, node: TurndownNode, parentStartsLine: boolean): boolean | undefined {
+	switch (value) {
+		case "initial":
+		case "unset":
+			return false;
+		case "revert":
+		case "revert-layer":
+			return defaultBlock(node);
+		case "inherit":
+			return parentStartsLine;
+		default:
+			return undefined;
+	}
+}
+
+/** The winning recognized display override, or undefined to keep the tag's paste behavior. */
+function displayOverride(node: TurndownNode, parentStartsLine: boolean): boolean | undefined {
+	const style = node.getAttribute("style");
+	if (!style) return undefined;
+	const declarations = /["']|\/\*/.test(style)
+		? style.replace(CSS_STRING_OR_COMMENT, token => (token.startsWith("/") ? " " : '""'))
+		: style;
+
+	let block: boolean | undefined;
+	let important = false;
+	for (const match of declarations.matchAll(DISPLAY_DECLARATION)) {
+		const declaration = match[1].trim();
+		const priority = IMPORTANT.exec(declaration);
+		if (important && !priority) continue;
+		const value = (priority ? declaration.slice(0, priority.index).trimEnd() : declaration).toLowerCase();
+		const display = cssWideStartsLine(value, node, parentStartsLine) ?? displayStartsLine(value);
+		if (display === undefined) continue;
+		block = display;
+		// Later recognized declarations win at equal priority.
+		important = priority !== null;
+	}
+	return block;
+}
+
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
 function verbatim(node: TurndownNode, images: ImageContent[]): string {
 	let out = "";
-	for (const child of Array.from(node.childNodes)) {
-		if (child.nodeType === 3) {
-			out += child.textContent ?? "";
-		} else if (child.nodeType !== 1 || DROPPED.includes(child.nodeName.toLowerCase())) {
-			continue;
-		} else if (child.nodeName === "BR") {
-			out += "\n";
-		} else if (child.nodeName === "IMG") {
-			out += (child.getAttribute("src") ?? "").startsWith("data:")
-				? image(child, images)
-				: (child.getAttribute("alt") ?? "");
-		} else if (LINE_ELEMENTS[child.nodeName]) {
-			// A line's closing `<br>` ends it; it adds no line of its own.
-			const line = verbatim(child, images).replace(/\n$/, "");
-			if (out && !out.endsWith("\n")) out += "\n";
-			out += `${line}\n`;
-		} else {
-			out += verbatim(child, images);
+	let atLineStart = true;
+
+	function append(text: string): void {
+		if (!text) return;
+		out += text;
+		atLineStart = text.endsWith("\n");
+	}
+
+	function walk(parent: TurndownNode, parentStartsLine: boolean): void {
+		for (const child of Array.from(parent.childNodes)) {
+			if (child.nodeType === 3) {
+				append(child.textContent ?? "");
+			} else if (child.nodeType !== 1 || DROPPED.includes(child.nodeName.toLowerCase())) {
+				continue;
+			} else if (child.nodeName === "BR") {
+				append("\n");
+			} else if (child.nodeName === "IMG") {
+				append(
+					(child.getAttribute("src") ?? "").startsWith("data:")
+						? image(child, images)
+						: (child.getAttribute("alt") ?? ""),
+				);
+			} else {
+				const display = displayOverride(child, parentStartsLine);
+				if (!(display ?? LINE_ELEMENTS[child.nodeName])) {
+					walk(child, display ?? defaultBlock(child));
+					continue;
+				}
+				if (!atLineStart) append("\n");
+				const before = out.length;
+				walk(child, true);
+				// Preserve empty lines, but don't double a closing <br>.
+				if (out.length === before || !atLineStart) append("\n");
+			}
 		}
 	}
+
+	walk(node, resolvedStartsLine(node));
 	return out;
+}
+
+/** The line behavior of `node` resolved from its outermost element ancestor down, each style in the chain parsed once. */
+function resolvedStartsLine(node: TurndownNode): boolean {
+	if (node.nodeType !== 1) return false;
+	const chain: TurndownNode[] = [];
+	for (let element: TurndownNode | null = node; element?.nodeType === 1; element = element.parentNode) {
+		chain.push(element);
+	}
+	let block = false;
+	for (let index = chain.length - 1; index >= 0; index--) {
+		const element = chain[index];
+		block = displayOverride(element, block) ?? defaultBlock(element);
+	}
+	return block;
 }
 
 /** A slot for `img`'s `data:` image, appended to `images`; its `alt` when the URL holds no image. */
