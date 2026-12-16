@@ -526,6 +526,16 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/**
+	 * Reject with `CommandFailedError` when the prompt runs an extension command whose
+	 * handler throws (default: false, the failure is only reported through the extension runner).
+	 */
+	throwOnCommandFailure?: boolean;
+	/**
+	 * Whether a prompt dropped before reaching the agent goes to the host's drop hook
+	 * (`setPromptDropped`) (default: true). False when the caller hands it back itself.
+	 */
+	reportDropped?: boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */

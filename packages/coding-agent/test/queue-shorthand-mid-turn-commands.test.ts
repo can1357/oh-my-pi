@@ -1,4 +1,7 @@
 // Slash commands in a `=>` list sent while a turn streams run as commands, never as prose (#6884, #13095).
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -16,6 +19,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { Skill } from "../src/extensibility/skills";
 import { Composer } from "../src/ui/composer/composer";
 
 function requestedPrompts(mock: MockModel): string[] {
@@ -43,6 +47,7 @@ describe("queue shorthand sent while a turn streams", () => {
 		const turn = Promise.withResolvers<void>();
 		const streaming = Promise.withResolvers<void>();
 		let first = true;
+		let gate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 		const mock = createMockModel({
 			handler: async () => {
 				// Hold the first turn open so the list arrives mid-turn.
@@ -50,6 +55,11 @@ describe("queue shorthand sent while a turn streams", () => {
 					first = false;
 					streaming.resolve();
 					await turn.promise;
+				} else if (gate) {
+					const held = gate;
+					gate = undefined;
+					held.reached.resolve();
+					await held.release.promise;
 				}
 				return { content: ["ok"] };
 			},
@@ -69,6 +79,11 @@ describe("queue shorthand sent while a turn streams", () => {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
+				pi.registerCommand("fail", {
+					handler: async () => {
+						throw new Error("setup broke");
+					},
+				});
 				pi.registerCommand("note", {
 					handler: async args => {
 						events.push(`note ${args} streaming=${session?.isStreaming}`);
@@ -87,12 +102,19 @@ describe("queue shorthand sent while a turn streams", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
 			modelRegistry,
 			extensionRunner,
+			// A file command runs a model turn of its own.
+			slashCommands: [{ name: "ask", description: "Ask", content: "ASK $ARGUMENTS", source: "test" }],
 		});
 		session = live;
 		live.setFollowUpMode("one-at-a-time", false);
+		// As in interactive mode: a dropped prompt the session reports lands in an empty composer.
+		live.setPromptDropped(prompt => {
+			if (!composer.text().trim()) composer.setText(prompt.text);
+		});
 
 		const showError = vi.fn();
 		const composer = new Composer();
+		const skillCommands = new Map<string, Skill>();
 		const ctx = {
 			composer,
 			session: live,
@@ -103,8 +125,9 @@ describe("queue shorthand sent while a turn streams", () => {
 			yieldCompaction: undefined,
 			compactionQueueOrigin: undefined,
 			compactionQueuedMessages: [],
-			fileSlashCommands: new Set<string>(),
-			skillCommands: new Map(),
+			fileSlashCommands: new Set<string>(["ask"]),
+			skillCommands,
+			locallySubmittedUserSignatures: new Set<string>(),
 			loopModeEnabled: false,
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
@@ -127,7 +150,7 @@ describe("queue shorthand sent while a turn streams", () => {
 		let atYield: Promise<void> | undefined;
 		Object.assign(ctx, {
 			isKnownSlashCommand: (text: string) => helpers.isKnownSlashCommand(text),
-			flushCompactionQueue: (options?: { willRetry?: boolean; throwOnDrop?: boolean }) =>
+			flushCompactionQueue: (options?: { willRetry?: boolean; step?: boolean }) =>
 				helpers.flushCompactionQueue(options),
 			restoreCompactionQueueToEditor: (status?: string) => input.restoreCompactionQueueToEditor(status),
 			waitForSubmissionDispatches: () => input.waitForSubmissionDispatches(),
@@ -157,7 +180,25 @@ describe("queue shorthand sent while a turn streams", () => {
 		const setApiKey = (key: () => Promise<string | undefined>) => {
 			apiKey = key;
 		};
-		return { mock, events, showError, composer, live, queueMidTurn, finishTurn, setApiKey };
+		/** Hold the next model call until released. */
+		const holdNextCall = () => {
+			gate = { reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			return gate;
+		};
+		return {
+			mock,
+			events,
+			showError,
+			composer,
+			ctx,
+			input,
+			skillCommands,
+			live,
+			queueMidTurn,
+			finishTurn,
+			setApiKey,
+			holdNextCall,
+		};
 	}
 
 	it("runs a read-only builtin at once and applies the others when the turn yields", async () => {
@@ -240,5 +281,107 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(requestedPrompts(mock)).toEqual([]);
 		expect(events).toEqual(["goal ship it streaming=false"]);
 		for (const step of ["ITEM TWO", "/note hi", "ITEM FOUR"]) expect(composer.text()).toContain(step);
+	});
+
+	it("stops the list at an extension command that fails", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /fail\n2. ITEM TWO\n3. /note dependent");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /fail\n2. ITEM TWO\n3. /note dependent");
+	});
+
+	it("returns the later steps on Esc while a leading command runs its own turn", async () => {
+		const { mock, events, composer, input, queueMidTurn, finishTurn, holdNextCall } = await setup();
+
+		await queueMidTurn("=>\n1. /ask why\n2. /note dependent\n3. ITEM THREE");
+		const call = holdNextCall();
+		const finished = finishTurn();
+		await call.reached.promise;
+		input.restoreQueuedMessagesToEditor({ abort: true });
+		call.release.resolve();
+		await finished;
+
+		expect(requestedPrompts(mock)).toEqual(["ASK why"]);
+		expect(events).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /note dependent\n2. ITEM THREE");
+	});
+
+	it("returns held steps to the editor as a list", async () => {
+		const { composer, input, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /note hi\n2. B");
+		input.restoreQueuedMessagesToEditor({ abort: true });
+		await finishTurn();
+
+		expect(composer.text()).toBe("=>\n1. /note hi\n2. B");
+	});
+
+	it("dequeues the newest held step before an earlier follow-up", async () => {
+		const { mock, events, composer, input, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. ITEM ONE\n2. /goal X\n3. ITEM THREE");
+		input.handleDequeue();
+		expect(composer.text()).toBe("=> ITEM THREE");
+		composer.setText("");
+
+		await finishTurn();
+		expect(requestedPrompts(mock)).toEqual(["ITEM ONE"]);
+		expect(events).toEqual(["goal X streaming=false"]);
+	});
+
+	it("returns a final step prompt that fails after its setup began", async () => {
+		const { mock, events, composer, ctx, queueMidTurn, finishTurn, setApiKey } = await setup();
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		setApiKey(async () => {
+			reached.resolve();
+			await release.promise;
+			return undefined;
+		});
+
+		await queueMidTurn("=>\n1. /note hi\n2. A");
+		const finished = finishTurn();
+		await reached.promise;
+		release.resolve();
+		await finished;
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual(["note hi streaming=false"]);
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+		expect(composer.text()).toBe("=> A");
+	});
+
+	it("stops the list at a skill step dropped before it reached the model", async () => {
+		const { mock, events, composer, skillCommands, live, queueMidTurn, finishTurn, setApiKey } = await setup();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "queue-skill-"));
+		try {
+			const filePath = path.join(dir, "SKILL.md");
+			fs.writeFileSync(filePath, "---\nname: setup\ndescription: Setup\n---\nSet things up.\n");
+			skillCommands.set("skill:setup", { name: "setup", filePath, baseDir: dir } as Skill);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			setApiKey(async () => {
+				reached.resolve();
+				await release.promise;
+				return "test-key";
+			});
+
+			await queueMidTurn("=>\n1. /goal ship it\n2. /skill:setup now\n3. /note dependent");
+			const finished = finishTurn();
+			await reached.promise;
+			await live.abort();
+			release.resolve();
+			await finished;
+
+			expect(requestedPrompts(mock)).toEqual([]);
+			expect(events).toEqual(["goal ship it streaming=false"]);
+			expect(composer.text()).toContain("/note dependent");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

@@ -127,6 +127,8 @@ export type ReplayContext = Pick<SessionContext, "messages" | "cacheMissExplaine
 	readonly clipped?: boolean;
 };
 
+/** Prompt options for a held `=>` list step: a failed or dropped step rejects, and the step flush alone hands it back. */
+const HELD_STEP_PROMPT = { throwOnDrop: true, throwOnCommandFailure: true, reportDropped: false } as const;
 const NO_BLOCKS: ReadonlySet<TranscriptBlock> = new Set();
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
@@ -1634,10 +1636,14 @@ export class UiHelpers {
 		if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 	}
 
-	/** Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues. */
+	/**
+	 * Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues.
+	 * A held `=>` list `step` rejects when its command fails or its prompt is dropped.
+	 */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		step = false,
 	): Promise<void> {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
@@ -1657,6 +1663,7 @@ export class UiHelpers {
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
 				onPromptQueued: onQueued,
+				...(step && HELD_STEP_PROMPT),
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1674,7 +1681,11 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				...(step && HELD_STEP_PROMPT),
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
@@ -1711,10 +1722,14 @@ export class UiHelpers {
 		return this.ctx.fileSlashCommands.has(commandName);
 	}
 
-	async flushCompactionQueue(options?: { willRetry?: boolean; throwOnDrop?: boolean }): Promise<void> {
+	/**
+	 * Send the input held in the compaction queue. `step` sends only the first entry, as one step of a held
+	 * `=>` list (`runQueuedStepsAtYield`): the rest stays queued, and a failed or dropped entry goes back.
+	 */
+	async flushCompactionQueue(options?: { willRetry?: boolean; step?: boolean }): Promise<void> {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first; held
-		// `=>` list steps wait for the yield (`runQueuedStepsAtYield`).
-		if (this.ctx.yieldCompaction || this.ctx.queuedStepsOrigin) return;
+		// `=>` list steps wait for the yield, which sends them one step at a time.
+		if (this.ctx.yieldCompaction || (this.ctx.queuedStepsOrigin && !options?.step)) return;
 		const origin = this.ctx.compactionQueueOrigin;
 		this.ctx.compactionQueueOrigin = undefined;
 		if (this.ctx.compactionQueuedMessages.length === 0) return;
@@ -1725,8 +1740,9 @@ export class UiHelpers {
 			return;
 		}
 
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
-		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
+		const queued = this.ctx.compactionQueuedMessages as CompactionQueuedMessage[];
+		const queuedMessages = options?.step ? queued.slice(0, 1) : [...queued];
+		this.ctx.compactionQueuedMessages = options?.step ? queued.slice(1) : [];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
 		// onto the session queues must leave them. Only those: what other sources queue (an
@@ -1790,7 +1806,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, onDelivered, options?.step);
 				}
 				return;
 			}
@@ -1804,7 +1820,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await this.#deliverQueuedMessage(message, onDelivered, options?.step);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1858,6 +1874,9 @@ export class UiHelpers {
 			// recordLocalSubmission and dispose manually in the catch. Skill prompts
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
+			// A held `=>` list step waits for its prompt's outcome (its turn included), so a refusal that lands
+			// after setup still fails the step before the next one runs.
+			let firstSettled: Promise<unknown> | undefined;
 			if (isKnownSkillCommand(this.ctx, first.text, first.richText)) {
 				const built = await buildSkillCommandPrompt(
 					this.ctx,
@@ -1868,11 +1887,12 @@ export class UiHelpers {
 					first.richText,
 				);
 				if (built) {
-					this.ctx.session
+					firstSettled = this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
 							onPromptQueued: onFirstQueued,
 							onPromptAdmitted: onFirstAdmitted,
+							throwOnDrop: options?.step,
 						})
 						.then(sent => {
 							if (sent === false) onFirstDropped();
@@ -1884,20 +1904,24 @@ export class UiHelpers {
 					first.images?.length ?? 0,
 					first.richText,
 				);
-				this.ctx.session
+				firstSettled = this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
-						// Held `=>` list steps: a refused prompt fails its step, so the list stops there.
-						throwOnDrop: options?.throwOnDrop,
+						// A held `=>` list step: a refused prompt fails its step, so the list stops there.
+						...(options?.step && HELD_STEP_PROMPT),
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();
 						onFirstFailed(error);
 					});
+			}
+			if (options?.step) {
+				await firstSettled;
+				return;
 			}
 
 			for (const message of rest) {

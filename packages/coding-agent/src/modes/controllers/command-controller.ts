@@ -45,9 +45,8 @@ import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
-import type { CompactionQueuedMessage, InteractiveModeContext } from "../../modes/types";
+import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
-import { richTextToLlmText } from "../../atoms";
 import { continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
@@ -2313,7 +2312,6 @@ export class CommandController {
 
 	async #watchQueuedSteps(): Promise<void> {
 		const session = this.ctx.session;
-		let lastStep: readonly CompactionQueuedMessage[] = [];
 		while (this.ctx.queuedStepsOrigin) {
 			await session.waitForIdle();
 			await this.ctx.waitForSubmissionDispatches();
@@ -2332,41 +2330,30 @@ export class CommandController {
 				this.ctx.queuedStepsOrigin = undefined;
 				return;
 			}
-			// The previous step's prompt failed after the flush returned (it is not awaited): the flush put
-			// that step back ahead of the rest, so running it again would repeat its commands.
-			if (lastStep.includes(held[0]!)) {
-				this.ctx.restoreCompactionQueueToEditor("Queued steps returned to the editor");
-				return;
-			}
 			if (!continuesConversation(this.ctx.sessionManager, origin)) {
 				this.ctx.restoreCompactionQueueToEditor();
 				return;
 			}
-			const firstPrompt = held.findIndex(
-				message =>
-					!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text),
-			);
-			const step = firstPrompt === -1 ? held : held.slice(0, firstPrompt + 1);
-			const later = held.slice(step.length);
-			this.ctx.compactionQueuedMessages = step;
-			// The flush holds off while steps wait for a yield; this is that yield.
-			this.ctx.queuedStepsOrigin = undefined;
-			await this.ctx.flushCompactionQueue({ willRetry: false, throwOnDrop: true });
-			// A failed flush puts its step back; input queued while it ran goes behind the held steps.
-			const current = this.ctx.compactionQueuedMessages;
-			const failed = current.filter(message => step.includes(message));
-			this.ctx.compactionQueuedMessages = [
-				...failed,
-				...later,
-				...current.filter(message => !step.includes(message)),
-			];
-			if (failed.length > 0) {
+			// One step at a time, the rest still held and visible: Esc while a step runs (a command with a turn
+			// of its own, a prompt's turn) takes every later step back, and later input stays behind them. The
+			// flush returns once the step settled, its turn included, so a late refusal still fails it.
+			const entry = held[0]!;
+			await this.ctx.flushCompactionQueue({ willRetry: false, step: true });
+			if (!this.ctx.queuedStepsOrigin) {
+				// Esc or a conversation change took the steps back while this one ran; a step it puts back
+				// afterwards (a drop that raced the stop) follows them.
+				if (this.ctx.compactionQueuedMessages.includes(entry)) {
+					this.ctx.queuedStepsOrigin = origin;
+					this.ctx.restoreCompactionQueueToEditor("Run stopped: queued steps returned to the editor");
+				}
+				return;
+			}
+			// A failed step (a command that threw, a refused prompt) is back at the front.
+			if (this.ctx.compactionQueuedMessages[0] === entry) {
 				this.ctx.restoreCompactionQueueToEditor("Queued steps returned to the editor");
 				return;
 			}
-			if (this.ctx.compactionQueuedMessages.length === 0) return;
-			lastStep = step;
-			// The commands may have moved the conversation on (`/new`, `/resume`): the rest follows it.
+			// A command may have moved the conversation on (`/new`, `/resume`): the rest follows it.
 			this.ctx.queuedStepsOrigin = conversationPosition(this.ctx.sessionManager);
 			this.ctx.updatePendingMessagesDisplay();
 		}

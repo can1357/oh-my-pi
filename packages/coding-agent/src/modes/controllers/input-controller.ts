@@ -2462,9 +2462,11 @@ export class InputController {
 	 */
 	#popLastQueuedMessage(): DequeuedMessage | undefined {
 		const yieldCompaction = this.ctx.focusedAgentId ? undefined : this.ctx.yieldCompaction;
-		// Steering pops first, as in `AgentSession.popLastQueuedMessage`. Behind a yield compaction,
-		// the session's follow-ups are older than it: the follow-ups it holds go next, then the request.
-		const queued = yieldCompaction ? this.ctx.viewSession.getQueuedMessages() : undefined;
+		// Steering pops first, as in `AgentSession.popLastQueuedMessage`. Behind a yield compaction or held
+		// `=>` list steps, the session's follow-ups are older than what the compaction queue holds: those go
+		// first, then the request.
+		const holdsNewer = yieldCompaction || (!this.ctx.focusedAgentId && this.ctx.queuedStepsOrigin);
+		const queued = holdsNewer ? this.ctx.viewSession.getQueuedMessages() : undefined;
 		if (!queued || queued.steering.length > queued.liveSteered) {
 			const fromQueue = this.ctx.viewSession.popLastQueuedMessage();
 			if (fromQueue) return fromQueue;
@@ -2490,7 +2492,8 @@ export class InputController {
 				queue: "followUp",
 			};
 		}
-		return undefined;
+		// Nothing newer is held any more: the session's follow-ups come next.
+		return queued ? this.ctx.viewSession.popLastQueuedMessage() : undefined;
 	}
 
 	/**
@@ -2972,6 +2975,7 @@ export class InputController {
 		// advertises; otherwise a skill/text queued during compaction is stranded.
 		const compactionQueued = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueuedMessages = [];
+		const steps = this.ctx.queuedStepsOrigin !== undefined;
 		this.ctx.queuedStepsOrigin = undefined;
 		const yieldCompaction = this.ctx.yieldCompaction;
 		this.ctx.yieldCompaction = undefined;
@@ -2982,7 +2986,8 @@ export class InputController {
 			...(yieldCompaction ? [yieldCompaction] : []),
 			...compactionQueued.filter(e => e.mode === "followUp"),
 		];
-		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		// Held `=>` list steps come back as a list, so Enter sends each as its own step again.
+		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText, queued: steps });
 		return allQueued.length;
 	}
 
@@ -2995,11 +3000,12 @@ export class InputController {
 		const request = this.ctx.yieldCompaction;
 		const held = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueueOrigin = undefined;
+		const steps = this.ctx.queuedStepsOrigin !== undefined;
 		this.ctx.queuedStepsOrigin = undefined;
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor([...(request ? [request] : []), ...held]);
+		this.#restoreEntriesToEditor([...(request ? [request] : []), ...held], { queued: steps });
 		this.ctx.showStatus(status);
 	}
 

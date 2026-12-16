@@ -862,6 +862,14 @@ export class PromptDroppedError extends Error {
 	}
 }
 
+/** An extension command run by a prompt threw; rejected under {@link PromptOptions.throwOnCommandFailure}. */
+export class CommandFailedError extends Error {
+	constructor(command: string) {
+		super(`Command failed: ${command}`);
+		this.name = "CommandFailedError";
+	}
+}
+
 /**
  * A transcript snapshot ({@link AgentSession.fork} at an entry, a /btw branch) was
  * refused because a turn, user command, or maintenance pass could still write into
@@ -11134,7 +11142,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
 					if (command === "ran") followUps?.release();
-					else if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
+					else {
+						if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
+						if (options?.throwOnCommandFailure) throw new CommandFailedError(text);
+					}
 					return false;
 				}
 
@@ -12935,12 +12946,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "reportDropped"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.reportDropped === false) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),

@@ -7519,7 +7519,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
 
-	flushCompactionQueue(options?: { willRetry?: boolean; throwOnDrop?: boolean }): Promise<void> {
+	flushCompactionQueue(options?: { willRetry?: boolean; step?: boolean }): Promise<void> {
 		return this.#uiHelpers.flushCompactionQueue(options);
 	}
 
