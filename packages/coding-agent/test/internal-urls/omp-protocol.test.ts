@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { getDocsDiskRoot, getEmbeddedDoc } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
+import { getDocsDiskRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
 
 describe("OmpProtocolHandler", () => {
 	// `locate` materializes docs into the docs cache, so point it at a throwaway
@@ -106,8 +106,11 @@ describe("OmpProtocolHandler", () => {
 		const router = InternalUrlRouter.instance();
 		const located = await router.locate("omp://tui.md");
 		expect(located).toBeString();
-		const embedded = (await getEmbeddedDoc("tui.md"))!;
-		expect(await Bun.file(located!).text()).toBe(embedded);
+		// The cached body is the embedded doc with its corpus-relative links
+		// rewritten to cached targets, so regeneration is judged against the
+		// first cached body rather than the embedded text.
+		const firstBody = await Bun.file(located!).text();
+		expect(firstBody).toContain("# ");
 
 		// Replace the body in place: the path still names the old digest, but the
 		// bytes are no longer the embedded doc.
@@ -116,7 +119,29 @@ describe("OmpProtocolHandler", () => {
 
 		const again = await router.locate("omp://tui.md");
 		expect(again).toBeString();
-		expect(await Bun.file(again!).text()).toBe(embedded);
+		expect(await Bun.file(again!).text()).toBe(firstBody);
+	});
+
+	it("rewrites a cached doc's relative links to existing cached files", async () => {
+		// tui.md links its sibling docs relatively (`./agent-hub.md`,
+		// `./extensions.md#…`). Each doc is cached under its own digest dir,
+		// so as written those destinations resolve nowhere; the cached copy
+		// must point at the targets' cached files, anchors preserved.
+		const router = InternalUrlRouter.instance();
+		const located = await router.locate("omp://tui.md");
+		expect(located).toBeString();
+		const cached = await Bun.file(located!).text();
+		const dests = [...cached.matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]!);
+
+		for (const doc of ["agent-hub.md", "extensions.md"]) {
+			const dest = dests.find(value => value.includes(doc));
+			expect(dest).toBeString();
+			expect(dest).not.toBe(`./${doc}`);
+			const resolved = path.resolve(path.dirname(located!), dest!.split("#")[0]);
+			expect(await Bun.file(resolved).exists()).toBe(true);
+		}
+		const extensions = dests.find(value => value.includes("extensions.md"));
+		expect(extensions).toContain("#rendering-extension-points");
 	});
 
 	it("keeps the link when the docs cache root is a symlink", async () => {

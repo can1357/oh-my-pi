@@ -163,6 +163,11 @@ export class OmpProtocolHandler implements ProtocolHandler {
 	}
 }
 
+/** SHA-256 prefix of a doc body's bytes. */
+function digestOf(content: string): string {
+	return new Bun.CryptoHasher("sha256").update(content).digest("hex").slice(0, 16);
+}
+
 /**
  * Materialize one embedded doc into the content-addressed read-only cache and
  * return its absolute path, or `null` when the cache is unwritable (the link
@@ -171,8 +176,23 @@ export class OmpProtocolHandler implements ProtocolHandler {
  * The digest keys the doc body, not the install, so a rebuilt bundle or a dev
  * tree can never serve a stale file and concurrent renders write identical
  * bytes into distinct temp paths, racing harmlessly on the rename.
+ *
+ * Relative links to other docs cannot survive that layout as written: each
+ * doc lives under its own digest dir, so `./other.md` in a cached copy points
+ * at a sibling that was never cached there (a source checkout loses its
+ * in-tree resolution the same way). The cached copy therefore rewrites each
+ * corpus-relative destination to the target doc's cached path — relative to
+ * this file, anchor and title preserved — and materializes the target first,
+ * so the link resolves to a real cached file. Destinations outside the
+ * corpus (anchors, external URLs, `../packages/...` source references) stay
+ * as written. The bytes on disk are the rewritten body, so a cache hit is
+ * verified against the rewritten body's digest, not the embedded body's.
  */
-async function materializeOmpDoc(docPath: string, content: string): Promise<string | null> {
+async function materializeOmpDoc(
+	docPath: string,
+	content: string,
+	ancestors: Map<string, string> = new Map(),
+): Promise<string | null> {
 	const root = getDocsCacheDir();
 	// The cache root can sit behind a symlink (`/var` → `/private/var`, a
 	// symlinked `XDG_CACHE_HOME` or home directory). Containment is proven
@@ -184,20 +204,86 @@ async function materializeOmpDoc(docPath: string, content: string): Promise<stri
 	// still proves; the mkdir below creates it and later renders resolve it
 	// canonically.
 	const realRoot = (await realpathIfExists(root)) ?? path.resolve(root);
-	const digest = new Bun.CryptoHasher("sha256").update(content).digest("hex").slice(0, 16);
+	const digest = digestOf(content);
 	const target = path.resolve(realRoot, digest, docPath);
+	// A doc already being materialized by an ancestor on this call stack (a
+	// link cycle) has a deterministic target the ancestor is about to write;
+	// link to that path instead of recursing into it again.
+	if (ancestors.has(docPath)) return ancestors.get(docPath)!;
+	ancestors.set(docPath, target);
 	// Write-path containment: a missing leaf is only safe when every existing
 	// ancestor resolves inside the cache root, so a symlinked digest dir (or
 	// any symlinked prefix) is refused instead of being followed by mkdir and
 	// the write. `missing` is the ordinary cache miss, which the write fills.
 	const resolution = await resolveContainedPathForWrite(realRoot, target);
 	if (resolution.status === "outside") return null;
+
+	// Plan the link rewrites and collect the corpus targets to materialize.
+	// An ancestor target's path is already known; any other target's path is
+	// derived from its body's digest without touching its file yet.
+	const corpus = new Set(getDocFilenames());
+	const rewrites: Array<{ dest: string; normalized: string; replacement: string }> = [];
+	const seenDests = new Set<string>();
+	const pending = new Map<string, string>();
+	for (const match of content.matchAll(/\]\((<[^>\s]+>|[^\s)]+)(?:[ \t]+(?:"[^"]*"|'[^']*'))?\)/g)) {
+		const token = match[1];
+		if (token === undefined) continue;
+		const dest = token.startsWith("<") ? token.slice(1, -1) : token;
+		if (seenDests.has(dest)) continue;
+		seenDests.add(dest);
+		const suffixAt = dest.search(/[#?]/);
+		const destPath = suffixAt === -1 ? dest : dest.slice(0, suffixAt);
+		const suffix = suffixAt === -1 ? "" : dest.slice(suffixAt);
+		if (destPath.length === 0 || destPath.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(destPath)) continue;
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(destPath);
+		} catch {
+			continue;
+		}
+		const normalized = path.posix.normalize(path.posix.join(path.posix.dirname(docPath), decoded));
+		if (!corpus.has(normalized)) continue;
+		let targetPath: string;
+		const ancestorPath = ancestors.get(normalized);
+		if (ancestorPath !== undefined) {
+			targetPath = ancestorPath;
+		} else {
+			const targetContent = await getEmbeddedDoc(normalized);
+			if (targetContent === undefined) continue;
+			pending.set(normalized, targetContent);
+			targetPath = path.resolve(realRoot, digestOf(targetContent), normalized);
+		}
+		const rel = path.relative(path.dirname(target), targetPath).split(path.sep).join("/");
+		rewrites.push({ dest, normalized, replacement: rel + suffix });
+	}
+	const buildRewritten = (failed: ReadonlySet<string>): string =>
+		content.replace(
+			/\]\((<[^>\s]+>|[^\s)]+)([ \t]+(?:"[^"]*"|'[^']*'))?\)/g,
+			(whole: string, token: string, title: string | undefined) => {
+				const dest = token.startsWith("<") ? token.slice(1, -1) : token;
+				const rewrite = rewrites.find(entry => entry.dest === dest && !failed.has(entry.normalized));
+				if (!rewrite) return whole;
+				return `](${token.startsWith("<") ? `<${rewrite.replacement}>` : rewrite.replacement}${title ?? ""})`;
+			},
+		);
+	let rewritten = buildRewritten(new Set());
 	if (resolution.status === "ok") {
 		// The path is content-addressed: a hit is only valid while the bytes
-		// still hash to the digest that names the directory. A replaced file
-		// (same path, different body) fails the check and is regenerated below.
-		if ((await hashFileDigest(target)) === digest) return target;
+		// still hash to the rewritten body they were written from. A replaced
+		// file (same path, different body) fails the check and is regenerated
+		// below; its link targets were materialized when it was written.
+		if ((await hashFileDigest(target)) === digestOf(rewritten)) return target;
 	}
+
+	// Materialize each linked doc first so a rewritten destination resolves
+	// to a file that exists. Ancestor targets are written by the ancestor;
+	// a target that refuses (containment) keeps its original destination.
+	const failed = new Set<string>();
+	for (const [normalized, targetContent] of pending) {
+		if ((await materializeOmpDoc(normalized, targetContent, ancestors)) === null) failed.add(normalized);
+	}
+	if (failed.size > 0) rewritten = buildRewritten(failed);
+
 	// The random suffix keeps concurrent writers of the same doc from colliding
 	// on one temp path before the atomic rename.
 	const tempPath = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
@@ -206,7 +292,7 @@ async function materializeOmpDoc(docPath: string, content: string): Promise<stri
 		// Recheck the now-existing parent: a component could have been swapped
 		// for a symlink between the pre-check and the mkdir.
 		if ((await resolveContainedPath(realRoot, path.dirname(target))).status !== "ok") return null;
-		await Bun.write(tempPath, content, { mode: 0o444 });
+		await Bun.write(tempPath, rewritten, { mode: 0o444 });
 		await fs.rename(tempPath, target);
 	} catch (error) {
 		await fs.rm(tempPath, { force: true }).catch(() => undefined);
