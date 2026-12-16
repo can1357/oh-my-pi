@@ -38,6 +38,7 @@ describe("read → edit round-trip for out-of-cwd files", () => {
 	beforeEach(async () => {
 		cwdDir = await tempDir(os.tmpdir(), "read-edit-cwd-");
 		const settings = Settings.isolated();
+		cfgEditMode.set(settings, "hashline");
 		cfgReadSummarizeEnabled.set(settings, false);
 		session = {
 			cwd: cwdDir,

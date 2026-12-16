@@ -149,6 +149,17 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 	});
 
+	it("resyncs the composer when a shell draft flips between sent and kept from the model", () => {
+		const { ctx, editor } = wired();
+		editor.setText("!ls");
+		editor.setText("!!ls");
+		editor.setText("!!ls -a");
+		editor.setText("!ls -a");
+		// One border update entering bash mode; `!` ↔ `!!` keeps the mode, so the composer's state syncs instead.
+		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
+		expect(ctx.syncComposerState).toHaveBeenCalledTimes(2);
+	});
+
 	it.each([
 		["retries the failed turn", {}, true, undefined],
 		["retries the focused view session instead of the main one", { focusedAgentId: "worker" }, true, undefined],

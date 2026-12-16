@@ -127,8 +127,10 @@ test("an unavailable advisor model survives confirmation until a replacement is 
 	press(enter, enter);
 	expect(screen()).toContain(warning);
 
-	// Filtering the list is not a choice, even when only one model matches.
-	press(..."sonnet", enter);
+	// Filtering by the exact selector is not a choice, even when only one model matches.
+	press(..."anthropic/claude-sonnet-4-5");
+	expect(screen()).toContain("Anthropic/claude-sonnet-4-5");
+	press(enter);
 	expect(screen()).toContain(warning);
 	expect(screen()).not.toContain("unsaved");
 	press(esc, esc, esc, up, up, enter);

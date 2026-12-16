@@ -22,7 +22,7 @@
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "./driver";
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
-import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
+import { DEFAULT_HELLO_FEATURES, encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
 import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
@@ -35,6 +35,7 @@ import {
 	type TranscriptScroll,
 } from "./term/backend";
 import type { Theme } from "./theme/contract";
+import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
@@ -64,6 +65,8 @@ export interface HostOptions extends Pick<
 	readonly role?: string;
 	/** Program version sent in the TSP hello. */
 	readonly version?: string;
+	/** Features the TSP hello advertises besides {@link DEFAULT_HELLO_FEATURES} (e.g. `live-audio`). */
+	readonly features?: readonly string[];
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
 	/** Sees every decoded input event (keys, pastes, mouse, OSC replies) before routing; true consumes it. */
@@ -185,6 +188,11 @@ export interface Host {
 	 */
 	requestFrame(): void;
 	/**
+	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
+	 * synchronous work that would hold the timer back. Nothing when no change is pending.
+	 */
+	presentNow(): void;
+	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
 	 */
@@ -252,6 +260,14 @@ export function nativeSupports(kind: string): boolean {
 }
 
 /**
+ * The TSP connection of the host rendering this process's surface natively (reactive): undefined
+ * while a host renders terminal rows. For program features beyond rendering (queries, events).
+ */
+export function nativeTspConnection(): TspConnection | undefined {
+	return nativeSurface() ? nativeConnection : undefined;
+}
+
+/**
  * Whether the terminal drawing this process's surface natively lists feature
  * `name` (reactive), such as `styles` for program stylesheets. False while a
  * host renders terminal rows, and until the terminal's `hello` reply names it.
@@ -292,6 +308,7 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
+	| "presentNow"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
@@ -304,12 +321,18 @@ type Renderer = Pick<
  * In a Tern pane (`TERM_PROGRAM=tern`) the surface opens natively right after
  * the driver starts, on an assumed `hello` (`TspConnection.assume`), instead
  * of waiting for the reply: on a loaded machine the reply can come after a
- * fixed wait gave up. The reply then replaces what was assumed. When the
- * terminal answers DA1 without it, answers a version this build does not
- * speak, or stays silent for {@link HELLO_CONFIRM_MS}, the surface closes and
- * the host falls back to the terminal renderer ({@link Host.onChange}).
+ * fixed wait gave up. The reply then replaces what was assumed. A pane that
+ * answered DA1 without it while the driver started never opens the surface
+ * (its `TERM_PROGRAM=tern` was inherited: another emulator draws it, and
+ * would print the TSP messages). When the terminal answers DA1 without it
+ * later, answers a version this build does not speak, or stays silent for
+ * {@link HELLO_CONFIRM_MS}, the surface closes and the host falls back to the
+ * terminal renderer ({@link Host.onChange}).
  */
 export async function startHost(options: HostOptions): Promise<Host> {
+	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
+	// not on this thread when the first blocks of a resumed transcript paint.
+	void prepareHighlighting();
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
@@ -320,7 +343,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			isLoopStalled: () => watchdog.isStalled(),
 			deferShellLine: () => options.screen?.() === "fullscreen",
 			...options.driver,
-			...(native ? { hello: encodeHelloQuery(options.version ? { ver: options.version } : {}) } : {}),
+			...(native
+				? {
+						hello: encodeHelloQuery({
+							...(options.version ? { ver: options.version } : {}),
+							...(options.features ? { features: [...DEFAULT_HELLO_FEATURES, ...options.features] } : {}),
+						}),
+					}
+				: {}),
 		},
 		() => {
 			if (stopped) return;
@@ -355,7 +385,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	if (options.title) driver.setTitle(options.title);
 	let connection = await connecting;
 	if (assumed) {
-		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it.
+		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it
+		// (DA1 came first, or the reply named a version this build does not speak).
 		if (driver.tspExpected && assumed.confirmation !== "unsupported") connection = assumed;
 		else assumed.close();
 	}
@@ -431,6 +462,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
+			presentNow: () => backend.flush(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -501,6 +533,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
+			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -558,6 +591,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);

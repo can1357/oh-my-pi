@@ -5,7 +5,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { getHeaderCaseInsensitive } from "../utils";
 import { isFoundryEnabled } from "../utils/foundry";
-import { RESUMPTION_BETA, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
+import { THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { claudeCodeSdkVersion, getClaudeCodeUserAgent } from "./claude-code-fingerprint";
 import { type ClaudeCodeTurn, claudeCodeTurnHeaders } from "./claude-code-turn";
 
@@ -101,8 +101,6 @@ export type ClaudeCodeBetaProfile = {
 	supportsMidConversationToolChanges?: boolean;
 	supportsTurnScopedSystem?: boolean;
 	supportsThinkingBindingControls?: boolean;
-	/** The reply opts into resumption tokens (`resumption-2026-10-08`). */
-	resumption?: boolean;
 	/** The request asks for a cache keepalive record. */
 	cacheKeepalive?: boolean;
 	/** A prompt-cache breakpoint carries `ttl: "1h"`. */
@@ -143,7 +141,6 @@ export function buildClaudeCodeBetas(profile: ClaudeCodeBetaProfile): string[] {
 	if (thinkingTurn) betas.push(effortBeta);
 	if (!agentRequest && !profile.disableStrictTools) betas.push(structuredOutputsBeta);
 	if (thinkingTurn && profile.supportsThinkingBindingControls) betas.push(THINKING_BINDING_CONTROLS_BETA);
-	if (agentRequest && profile.resumption) betas.push(RESUMPTION_BETA);
 	if (profile.extendedCacheTtl && !dropPromptCacheBetas) betas.push(extendedCacheTtlBeta);
 	betas.push(cacheDiagnosisBeta);
 	if (agentRequest && profile.cacheKeepalive) betas.push(cacheKeepaliveBeta);
