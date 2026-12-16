@@ -1651,6 +1651,7 @@ export class UiHelpers {
 			ctx: this.ctx,
 			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
 			draftDetached: true,
+			throwOnFailure: step,
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);

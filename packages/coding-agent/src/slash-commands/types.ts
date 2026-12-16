@@ -121,6 +121,8 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/** Reject with `CommandFailedError` when the command consumes the input but reports failure. */
+	throwOnFailure?: boolean;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare

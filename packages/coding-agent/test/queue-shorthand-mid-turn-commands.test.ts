@@ -50,6 +50,7 @@ describe("queue shorthand sent while a turn streams", () => {
 		let first = true;
 		let gate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 		let failNextCall = false;
+		let onHotkeys: (() => Promise<unknown>) | undefined;
 		const mock = createMockModel({
 			handler: async () => {
 				// Hold the first turn open so the list arrives mid-turn.
@@ -155,8 +156,9 @@ describe("queue shorthand sent while a turn streams", () => {
 			recordLocalSubmission: () => () => {},
 			withLocalSubmission: async <T>(_text: string, fn: () => Promise<T>) => fn(),
 			hasPendingSubmission: () => false,
-			handleHotkeysCommand: () => {
+			handleHotkeysCommand: async () => {
 				events.push(`hotkeys streaming=${live.isStreaming}`);
+				await onHotkeys?.();
 			},
 			handleGoalModeCommand: async (objective?: string) => {
 				events.push(`goal ${objective} streaming=${live.isStreaming}`);
@@ -210,6 +212,10 @@ describe("queue shorthand sent while a turn streams", () => {
 		const failNextModelCall = () => {
 			failNextCall = true;
 		};
+		/** Run `hook` inside the next `/hotkeys`, before it returns. */
+		const duringHotkeys = (hook: () => Promise<unknown>) => {
+			onHotkeys = hook;
+		};
 		return {
 			mock,
 			events,
@@ -224,6 +230,7 @@ describe("queue shorthand sent while a turn streams", () => {
 			setApiKey,
 			holdNextCall,
 			failNextModelCall,
+			duringHotkeys,
 		};
 	}
 
@@ -260,6 +267,30 @@ describe("queue shorthand sent while a turn streams", () => {
 		await finishTurn();
 		expect(events).toEqual(["goal ship it streaming=false", "hotkeys streaming=false"]);
 		expect(requestedPrompts(mock)).toEqual(["ITEM THREE"]);
+	});
+
+	it("returns the rest of the list when the conversation changes while a read-only builtin runs", async () => {
+		const { mock, events, composer, live, queueMidTurn, finishTurn, duringHotkeys } = await setup();
+		duringHotkeys(() => live.sessionManager.newSession());
+
+		await queueMidTurn("=>\n1. /hotkeys\n2. ITEM TWO\n3. /note dependent");
+		await finishTurn();
+
+		expect(events).toEqual(["hotkeys streaming=true"]);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. ITEM TWO\n2. /note dependent");
+	});
+
+	it("stops the list at a builtin that reports failure", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn } = await setup();
+
+		// `/commit` without the eval `commit` namespace consumes the input and reports failure.
+		await queueMidTurn("=>\n1. /commit\n2. ITEM TWO\n3. /note dependent");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /commit\n2. ITEM TWO\n3. /note dependent");
 	});
 
 	it("keeps later input behind the held steps", async () => {
@@ -383,10 +414,10 @@ describe("queue shorthand sent while a turn streams", () => {
 
 	it("stops the list at a skill step dropped before it reached the model", async () => {
 		const { mock, events, composer, skillCommands, live, queueMidTurn, finishTurn, setApiKey } = await setup();
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "queue-skill-"));
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "queue-skill-"));
 		try {
 			const filePath = path.join(dir, "SKILL.md");
-			fs.writeFileSync(filePath, "---\nname: setup\ndescription: Setup\n---\nSet things up.\n");
+			await Bun.write(filePath, "---\nname: setup\ndescription: Setup\n---\nSet things up.\n");
 			skillCommands.set("skill:setup", { name: "setup", filePath, baseDir: dir } as Skill);
 			const reached = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
@@ -407,7 +438,7 @@ describe("queue shorthand sent while a turn streams", () => {
 			expect(events).toEqual(["goal ship it streaming=false"]);
 			expect(composer.text()).toContain("/note dependent");
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fs.promises.rm(dir, { recursive: true, force: true });
 		}
 	});
 

@@ -527,8 +527,8 @@ export interface PromptOptions {
 	 */
 	throwOnDrop?: boolean;
 	/**
-	 * Reject with `CommandFailedError` when the prompt runs an extension command whose
-	 * handler throws (default: false, the failure is only reported through the extension runner).
+	 * Reject with `CommandFailedError` when the prompt runs an extension or custom command
+	 * that fails (default: false, the failure is only reported through the extension runner).
 	 */
 	throwOnCommandFailure?: boolean;
 	/**
@@ -800,4 +800,12 @@ export interface EphemeralTurnOptions {
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+}
+
+/** A command failed: rejected under {@link PromptOptions.throwOnCommandFailure} and its builtin counterpart. */
+export class CommandFailedError extends Error {
+	constructor(command: string) {
+		super(`Command failed: ${command}`);
+		this.name = "CommandFailedError";
+	}
 }

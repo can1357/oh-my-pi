@@ -2710,16 +2710,24 @@ export class InputController {
 				queuedCount = messages.length;
 			}
 			let held = 0;
+			// The list belongs to the conversation it was sent in, even if a read-only builtin awaited below
+			// outlasts a switch (`/new`, `/resume`).
+			const origin = conversationPosition(this.ctx.sessionManager);
 			while (queuedCount < messages.length) {
 				const item = messages[queuedCount]!;
 				if (!this.ctx.queuedStepsOrigin && (await this.#runReadOnlyQueuedCommand(item.text))) {
 					queuedCount++;
+					if (queuedCount < messages.length && !continuesConversation(this.ctx.sessionManager, origin)) {
+						this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
+						this.ctx.showStatus("Conversation changed: queued input returned to the editor");
+						break;
+					}
 					continue;
 				}
 				if (this.ctx.queuedStepsOrigin || this.ctx.isKnownSlashCommand(item.text)) {
 					// A command applies when the run yields, never as prose: it and every later step wait
 					// in list order, each prompt among them running as its own turn.
-					this.ctx.queuedStepsOrigin ??= conversationPosition(this.ctx.sessionManager);
+					this.ctx.queuedStepsOrigin ??= origin;
 					this.ctx.compactionQueuedMessages.push({ ...item, mode: "followUp" });
 					held++;
 					queuedCount++;

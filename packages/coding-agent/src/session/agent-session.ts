@@ -416,7 +416,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { CommandFailedError, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
@@ -859,14 +859,6 @@ export class PromptDroppedError extends Error {
 		super(refusal?.message ?? "Prompt dropped before provider dispatch.");
 		this.refusal = refusal;
 		this.name = "PromptDroppedError";
-	}
-}
-
-/** An extension command run by a prompt threw; rejected under {@link PromptOptions.throwOnCommandFailure}. */
-export class CommandFailedError extends Error {
-	constructor(command: string) {
-		super(`Command failed: ${command}`);
-		this.name = "CommandFailedError";
 	}
 }
 
