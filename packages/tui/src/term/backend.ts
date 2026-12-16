@@ -1131,10 +1131,9 @@ export class TermBackend {
 					firstHit: hits.length,
 				});
 			const fullscreenSession = !flush && screen === "fullscreen";
-			const restore =
-				fullscreenSession && this.#options.images
-					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
-					: undefined;
+			const restore = this.#options.images
+				? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
+				: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };

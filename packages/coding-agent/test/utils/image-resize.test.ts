@@ -5,6 +5,7 @@ import {
 	readImageHeaderDimensions,
 	readRgba,
 	resizeImage,
+	thumbnailPng,
 } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 
@@ -34,6 +35,24 @@ async function makeRedPng(width: number, height: number): Promise<string> {
 	const upscaled = await new Bun.Image(seed).resize(width, height, { filter: "nearest" }).png().bytes();
 	return Buffer.from(upscaled).toBase64();
 }
+
+it("centres a portrait above SIXEL's incomplete band and accounts for a wider displayed cell", async () => {
+	const source = Buffer.from(await makeRedPng(160, 320), "base64");
+	// 12×4 cells at 14×34 px. The last four rows cannot be drawn. A display stretching the
+	// raster to twice its width must get half as many red pixels, with the same vertical extent.
+	for (const [displayWidth, inset] of [
+		[168, 52],
+		[336, 68],
+	] as const) {
+		const png = await thumbnailPng(source, 168, 136, displayWidth, 0);
+		const { pixels, width } = (await readRgba(new Bun.Image(png)))!;
+		const red = (x: number, y: number) => pixels[(y * width + x) * 4];
+		expect([red(inset - 1, 4), red(inset, 4), red(167 - inset, 131), red(168 - inset, 131)]).toEqual([
+			0, 255, 255, 0,
+		]);
+		expect([red(84, 3), red(84, 132)]).toEqual([0, 0]);
+	}
+});
 
 async function makeRedWebP(width: number, height: number): Promise<string> {
 	const seed = Buffer.from(RED_1X1_PNG_BASE64, "base64");

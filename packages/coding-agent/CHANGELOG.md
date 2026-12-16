@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Image and video attachments now show previews in the composer on iTerm2 and SIXEL terminals.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

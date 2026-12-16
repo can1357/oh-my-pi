@@ -295,14 +295,29 @@ export async function squareImagePng(input: Uint8Array, side: number): Promise<U
 	const resized = await readRgba(new Bun.Image(premultiplied ?? input).resize(scaledWidth, scaledHeight));
 	if (!resized) throw new Error("squareImagePng: the resized image did not read back as RGB(A)");
 	if (premultiplied) unpremultiply(resized.pixels);
-	const canvas = new Uint8Array(side * side * 4);
-	const left = (side - resized.width) >> 1;
-	const top = (side - resized.height) >> 1;
-	const stride = resized.width * 4;
-	for (let y = 0; y < resized.height; y++) {
-		canvas.set(resized.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * side + left) * 4);
-	}
-	return encodeRawPng(canvas, side, side, 4);
+	return padRgba(resized, side, side, "transparent");
+}
+
+/** Fit to the displayed rectangle, then map to the terminal's raster pixels. */
+export async function thumbnailPng(
+	input: Uint8Array,
+	width: number,
+	height: number,
+	displayWidth: number,
+	background?: number,
+): Promise<Uint8Array> {
+	// Cell sizes are terminal reports. Bound the allocation independently of the source.
+	if (width * height > 1024 * 1024) throw new RangeError("Thumbnail exceeds one megapixel");
+	const image = new Bun.Image(input);
+	const size = await image.metadata();
+	// SIXEL drops an incomplete bottom band. Reserve matching space at the top to keep the image centred.
+	const margin = background !== undefined && height >= 6 ? height % 6 : 0;
+	const scale = Math.min(1, displayWidth / size.width, (height - 2 * margin) / size.height);
+	const w = Math.max(1, Math.round((size.width * scale * width) / displayWidth));
+	const h = Math.max(1, Math.round(size.height * scale));
+	const resized = await readRgba(image.resize(w, h));
+	if (!resized) throw new Error("Could not decode thumbnail pixels");
+	return padRgba(resized, width, height, background ?? "transparent");
 }
 
 /**
@@ -828,7 +843,7 @@ async function fitImageBytes(
 	} else {
 		const source = await readRgba(resized);
 		if (!source) throw new Error("fitImage: the resized image did not read back as RGBA");
-		png = padRgba(source, canvasWidth, canvasHeight, left, top);
+		png = padRgba(source, canvasWidth, canvasHeight, "corner");
 	}
 
 	let encoded = png;
@@ -853,14 +868,33 @@ async function fitImageBytes(
 	};
 }
 
-/** `source` at (`left`, `top`) on a `width`×`height` canvas filled with its top-left pixel, as PNG. */
-function padRgba(source: RgbaPixels, width: number, height: number, left: number, top: number): Uint8Array {
+/** Centre `source` on a canvas with transparent padding, its corner colour or a terminal background. */
+function padRgba(
+	source: RgbaPixels,
+	width: number,
+	height: number,
+	background: "corner" | "transparent" | number,
+): Uint8Array {
+	const left = (width - source.width) >> 1;
+	const top = (height - source.height) >> 1;
 	const canvas = new Uint8Array(width * height * 4);
-	// Both views use platform byte order, so the fill keeps the pixel's channel order.
-	new Uint32Array(canvas.buffer).fill(new Uint32Array(source.pixels.slice(0, 4).buffer)[0]);
+	if (background === "corner") {
+		// Both views use platform byte order, so the fill keeps the pixel's channel order.
+		new Uint32Array(canvas.buffer).fill(new Uint32Array(source.pixels.slice(0, 4).buffer)[0]);
+	}
 	const stride = source.width * 4;
 	for (let y = 0; y < source.height; y++) {
 		canvas.set(source.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * width + left) * 4);
+	}
+	if (typeof background === "number") {
+		// Some SIXEL clients fill transparent holes with a palette colour. The encoder handles partial alpha.
+		for (let i = 0; i < canvas.length; i += 4) {
+			if (canvas[i + 3] !== 0) continue;
+			canvas[i] = background >> 16;
+			canvas[i + 1] = (background >> 8) & 255;
+			canvas[i + 2] = background & 255;
+			canvas[i + 3] = 255;
+		}
 	}
 	return encodeRawPng(canvas, width, height, 4);
 }

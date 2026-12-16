@@ -1,9 +1,10 @@
-/** Graphics which are not text cells need explicit clipping/damage in an alternate-screen viewport. */
+/** Clipping and damage for graphics that draw across text rows. */
 import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
 import { stripEscapes } from "../../text/ansi";
 import { padTo, visibleWidth } from "../../text/width";
 import { wrapTmuxPassthrough } from "../mux/tmux";
 import { column } from "../output/ansi";
+import { anchoredRise } from "./anchor";
 import { kittyDeletePlacement } from "./kitty";
 import { type SixelBands, sixelBands, sliceSixel } from "./sixel-window";
 
@@ -12,6 +13,13 @@ const TMUX = "\x1bPtmux;";
 const ST = "\x1b\\";
 const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/;
 const DRAW = /\x1b(?:_Ga=[pT],|\]1337;File=|P(?:[\d;]*q|tmux;|\x1b(?:_G|\]1337;)))/;
+// A thumbnail saves the cursor just past its blank cells, then steps back over them to draw.
+const THUMBNAIL = /(?:\x1b\[(\d+)G)?\x1b7(?:\x1b\[(\d+)A)?\x1b\[(\d+)D[\s\S]*?\x1b8/g;
+const THUMBNAIL_START = /\x1b7(?:\x1b\[\d+A)?\x1b\[\d+D/;
+
+export function hasThumbnail(row: string): boolean {
+	return row.includes("\x1b7\x1b[") && THUMBNAIL_START.test(row);
+}
 
 interface Anchored {
 	readonly row: number;
@@ -115,17 +123,16 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
 export function rasterDamage(previous: readonly string[], next: readonly string[]): Uint8Array | undefined {
 	let damage: Uint8Array | undefined;
-	for (let y = 0; y < next.length; y++) {
+	for (let y = 0; y < previous.length; y++) {
 		const old = previous[y];
 		if (!old || old === next[y]) continue;
-		const match = ANCHOR.exec(old);
-		if (match) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - Number(match[1])), y + 1);
+		const rise = anchoredRise(old);
+		if (rise) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - rise), y + 1);
 	}
 	for (let y = 0; y < next.length; y++) {
 		if (previous[y] !== next[y]) continue; // Already repainting this anchor.
-		const match = ANCHOR.exec(next[y]!);
-		if (!match) continue;
-		for (let r = Math.max(0, y - Number(match[1])); r < y; r++) {
+		const rise = anchoredRise(next[y]!);
+		for (let r = Math.max(0, y - rise); r < y; r++) {
 			if (previous[r] === next[r] && !damage?.[r]) continue;
 			(damage ??= new Uint8Array(next.length))[y] = 1;
 			break;
@@ -184,6 +191,21 @@ export function maskOverlayImages(
 ): (() => void) | undefined {
 	let kept: { row: number; bytes: string }[] | undefined;
 	for (let y = top; y < rows.length; ++y) {
+		const row = rows[y]!;
+		if (hasThumbnail(row)) {
+			// Strip every payload before slicing text. A second sheet must reuse the first sheet's
+			// saved column, since restored drawings now follow all the text on this row.
+			let end = 0;
+			let from = 0;
+			rows[y] = row.replace(THUMBNAIL, (bytes, cha: string, rise: string, columns: string, at: number) => {
+				end = cha ? Number(cha) - 1 : end + visibleWidth(row.slice(from, at));
+				from = at + bytes.length;
+				if (y - Number(rise ?? 0) < top + height && left < end && left + width > end - Number(columns)) return "";
+				(kept ??= []).push({ row: y, bytes: cha ? bytes : column(end) + bytes });
+				return "";
+			});
+			continue;
+		}
 		const image = drawing(rows[y]!);
 		if (!image || y - image.above >= top + height) continue;
 		const cells = /(?:,c=|;width=)(\d+)/.exec(image.bytes);
@@ -194,9 +216,9 @@ export function maskOverlayImages(
 		rows[y] = image.without;
 		if (!covered) (kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
 	}
-	if (kept)
-		return () => {
-			for (const image of kept) rows[image.row] += image.bytes;
-		};
-	return undefined;
+	if (!kept) return undefined;
+	const drawings = kept;
+	return () => {
+		for (const image of drawings) rows[image.row] += image.bytes;
+	};
 }

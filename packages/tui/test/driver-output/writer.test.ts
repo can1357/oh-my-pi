@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
+import { maskOverlayImages } from "@oh-my-pi/pi-tui/driver/images/viewport";
 import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { duplicated, lines, Vt } from "./vt";
 
@@ -89,6 +91,48 @@ describe("viewport", () => {
 });
 
 describe("images", () => {
+	it("keeps each thumbnail at its own column through stacked sheets and removes both when clipped", () => {
+		const vt = new Vt({ columns: 10, rows: 4 });
+		const data = itermImage("AAAA", 3, 3);
+		const picture = anchoredRows(data, 3, 3);
+		const cards = picture.map(row => `|${row}||${row}|`);
+		const rows = cards.slice();
+		maskOverlayImages(rows, 2, 1, 0, 1, 10)?.();
+		maskOverlayImages(rows, 0, 1, 2, 1, 10)?.();
+		vt.present({ viewport: rows, cursor: null });
+		const bytes = vt.since(0);
+		expect(bytes.split(data)).toHaveLength(2);
+		// Stop immediately before the image. Its top left is at column 6 on the first row.
+		const probe = new Vt({ columns: 10, rows: 4 });
+		probe.term.write(bytes.slice(0, bytes.indexOf(data)));
+		expect(probe.term.cursor).toMatchObject({ x: 6, y: 0 });
+		const restore = vt.writes.length;
+		vt.present({ viewport: cards, cursor: null });
+		expect(vt.since(restore).split(data)).toHaveLength(3);
+		expect(vt.screen().slice(0, 3)).toEqual(Array(3).fill("|   ||   |"));
+		const clip = vt.writes.length;
+		vt.present({ viewport: [...cards, "input", "status"], cursor: null });
+		expect(vt.since(clip)).not.toContain(data);
+		expect(vt.screen()).toEqual(["|   ||   |", "|   ||   |", "input", "status"]);
+	});
+
+	it.each([false, true])("repaints the covered rows and their thumbnail together (alternate=%s)", alternate => {
+		const vt = new Vt({ columns: 10, rows: 4 });
+		const data = itermImage("AAAA", 3, 3);
+		const rows = anchoredRows(data, 3, 3).map(row => `|${row}|`);
+		const draw = (viewport: string[]) =>
+			vt.present(alternate ? { viewport: [], fullscreen: viewport, cursor: null } : { viewport, cursor: null });
+		draw(rows);
+		rows[0] = "!   |";
+		const change = vt.writes.length;
+		draw(rows);
+		expect(vt.since(change)).toContain(data);
+		const clear = vt.writes.length;
+		draw(rows.slice(0, 2));
+		expect(vt.since(clear)).toContain("!   |");
+		expect(vt.since(clear)).not.toContain(data);
+	});
+
 	it("streams image data ahead of the frame's synchronized update and places before its rows, once", () => {
 		let queued = { uploads: "\x1b_Ga=t,i=7;AAAA\x1b\\", commands: "\x1b_Ga=p,U=1,i=7\x1b\\" };
 		const vt = new Vt({

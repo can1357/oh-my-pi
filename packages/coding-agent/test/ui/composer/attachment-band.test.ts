@@ -6,17 +6,21 @@
  * the picture asks for Tern's annotator on click and the picture handed back becomes the chip's image.
  */
 import { describe, expect, test } from "bun:test";
+import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
 import { createRoot, isUiNode, type JSXNode, signal, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { readRgba } from "../../../src/utils/image-resize";
+import { encodeRawPng } from "../../../src/utils/png-encode";
 import { Composer, ComposerChips, type DraftImage } from "../../../src/ui/composer";
 import type { OverlayOptions } from "../../../src/ui/shell/overlays";
 import { key, sendKey } from "./harness";
@@ -25,6 +29,29 @@ const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAA
 const KITTY_PLACEHOLDER = "\u{10EEEE}";
 /** Stand-in bytes of the annotated picture Tern returns. */
 const ANNOTATED = Buffer.from("annotated jpeg bytes").toString("base64");
+
+function capabilities(images: TerminalCapabilities["images"]): TerminalCapabilities {
+	return {
+		truecolor: true,
+		colors: 16_777_216,
+		synchronizedOutput: true,
+		hyperlinks: false,
+		images,
+		kittyKeyboard: true,
+		bracketedPaste: true,
+		background: null,
+		dark: true,
+		cell: { w: 10, h: 20 },
+		cellAspect: null,
+		multiplexer: null,
+		textSizing: false,
+		tsp: false,
+		emoji: CONSERVATIVE_EMOJI,
+		styledUnderlines: false,
+		italics: true,
+		glyphs: false,
+	};
+}
 
 /** A node as the native backend describes it. */
 interface NativeNode {
@@ -100,26 +127,7 @@ describe("attachment band", () => {
 	test("the card draws the picture between its borders as cells of text, and the chip glyph where the terminal has none", () =>
 		createRoot(dispose => {
 			const { band } = attached();
-			const caps = signal<TerminalCapabilities>({
-				truecolor: true,
-				colors: 16_777_216,
-				synchronizedOutput: true,
-				hyperlinks: false,
-				images: "kitty",
-				kittyKeyboard: true,
-				bracketedPaste: true,
-				background: null,
-				dark: true,
-				cell: { w: 10, h: 20 },
-				cellAspect: null,
-				multiplexer: null,
-				textSizing: false,
-				tsp: false,
-				emoji: CONSERVATIVE_EMOJI,
-				styledUnderlines: false,
-				italics: true,
-				glyphs: false,
-			});
+			const caps = signal(capabilities("kitty"));
 			const placeholders = signal(false);
 			const images = new TerminalImages({ capabilities: caps, placeholders });
 			const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
@@ -143,6 +151,42 @@ describe("attachment band", () => {
 			expect(interior().join("\n")).not.toContain(glyph);
 			expect(sent()).toContain("a=t");
 			dispose();
+		}));
+
+	test("two raster cards keep their borders and repaint transparent pixels when the background changes", () =>
+		createRoot(async dispose => {
+			try {
+				const { band, composer } = attached();
+				const data = encodeRawPng(new Uint8Array([255, 0, 0, 0, 0, 0, 255, 255]), 2, 1, 4).toBase64();
+				composer.attachImage({ type: "image", mimeType: "image/png", data }, { size: { w: 2, h: 1 } });
+				const caps = signal(capabilities("sixel"));
+				const images = new TerminalImages({ capabilities: caps });
+				const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
+				const paint = () => paintNode(env, band, 30).rows.slice(2, 6);
+				const preview = async () => {
+					paint();
+					await images.whenEncoded();
+					const rows = paint();
+					expect(rows.map(visibleWidth)).toEqual([30, 30, 30, 30]);
+					const sixel = caps().images === "sixel";
+					const matches = [...rows[3]!.matchAll(sixel ? /\x1bP[\d;]*q[\s\S]*?\x1b\\/g : /;height=4:([^\x07]+)/g)];
+					expect(matches).toHaveLength(2);
+					const last = matches[1]!;
+					const png = sixel ? decodeSixelToPng(Buffer.from(last[0])) : Buffer.from(last[1]!, "base64");
+					const { width, pixels } = (await readRgba(new Bun.Image(png)))!;
+					const at = (39 * width + 59) * 4;
+					expect(Array.from(pixels.subarray(at + 4, at + 8))).toEqual([0, 0, 255, 255]);
+					return Array.from(pixels.subarray(at, at + 4));
+				};
+				expect(await preview()).toEqual([0, 0, 0, 255]);
+				caps.set({ ...caps(), background: { r: 51, g: 102, b: 153 } });
+				expect(await preview()).toEqual([51, 102, 153, 255]);
+				caps.set(capabilities("iterm"));
+				expect((await preview())[3]).toBe(0);
+				expect(submitted(composer)?.images[1]?.data).toBe(data);
+			} finally {
+				dispose();
+			}
 		}));
 
 	test("a paste card names its kind and carries the full pasted text", () =>

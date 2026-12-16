@@ -4,9 +4,8 @@
  * cells inside a rounded border in the chip's color, two cells apart, as
  * many as fit. The top border carries the chip's token, the bottom one its
  * caption, both bold and centred. A text chip shows its first lines muted; an image or
- * video chip its picture centred, where the terminal draws images as cells
- * of text (kitty Unicode placeholders, the only form that fits between the
- * card's borders), else its glyph. While its image still loads (a `progress`
+ * video chip its picture centred on Kitty placeholders, iTerm2 or SIXEL,
+ * else its glyph. While its image still loads (a `progress`
  * child), the glyph over a bar filled as far as it is along.
  */
 import type { TspImageProps, TspMeterProps, TspProgressProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -16,6 +15,7 @@ import { waveRows } from "@oh-my-pi/pi-tui/term/painters/meter";
 import { pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { thumbnailPng } from "../../../utils/image-resize";
 import { fileLink } from "../tools/file-common";
 
 /** Terminal-only facts of a chip card (its `term` prop). */
@@ -27,6 +27,7 @@ export type ChipCardTerm = {
 
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
+const thumbnail = { columns: INNER_COLS, rows: INNER_ROWS, png: thumbnailPng };
 /** Rows a chip card band paints: the blank row above it, then the 12×4 card interior and its top and bottom borders. */
 export const CHIP_BAND_ROWS = INNER_ROWS + 3;
 const CARD_GAP = 2;
@@ -110,7 +111,7 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 		}
 	} else {
 		const picture = children.find(child => child.kind === "image");
-		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", cells: true });
+		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", thumbnail });
 		if (drawn?.state === "image") {
 			interior = centred(drawn.rows, drawn.columns);
 		} else {
