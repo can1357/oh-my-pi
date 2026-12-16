@@ -76,6 +76,7 @@ import {
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { watchRunEnd } from "../../session/session-settle";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -924,24 +925,6 @@ export async function handleRpcSteerSubagent(
 	} finally {
 		unsubscribe();
 	}
-}
-
-/**
- * Watches a session change for the end of the run that was open when it began. A switch that fails after it cancelled
- * the session's jobs has closed that run without an `agent_end` (the run goes idle), even if a `session_switch` hook
- * started another turn that still streams when the change throws.
- */
-function watchRunEnd(session: Pick<AgentSession, "subscribeRunState">): { readonly ended: boolean } & Disposable {
-	let ended = false;
-	const unsubscribe = session.subscribeRunState(state => {
-		if (state === "idle") ended = true;
-	});
-	return {
-		get ended() {
-			return ended;
-		},
-		[Symbol.dispose]: unsubscribe,
-	};
 }
 
 export async function handleRpcSessionChange(

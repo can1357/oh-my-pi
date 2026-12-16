@@ -25,3 +25,24 @@ export function isSessionSettled(session: SessionSettleState, scheduledTurn?: ()
 		scheduledTurn?.() !== true
 	);
 }
+
+/**
+ * Watches a session change for the end of the run that was open when it began. A switch that fails after it cancelled
+ * the session's jobs has closed that run without an `agent_end` (the run goes idle), even if a `session_switch` hook
+ * started another turn that still streams when the change throws.
+ */
+export function watchRunEnd(session: { subscribeRunState?: AgentSession["subscribeRunState"] }): {
+	readonly ended: boolean;
+} & Disposable {
+	let ended = false;
+	const unsubscribe =
+		session.subscribeRunState?.(state => {
+			if (state === "idle") ended = true;
+		}) ?? (() => {});
+	return {
+		get ended() {
+			return ended;
+		},
+		[Symbol.dispose]: unsubscribe,
+	};
+}

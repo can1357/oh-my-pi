@@ -1013,6 +1013,31 @@ describe("ACP agent", () => {
 		).rejects.toMatchObject({ code: -32002 });
 	});
 
+	it("refuses Plan mode while a goal exists", async () => {
+		const { harness, created, sessionId, session } = await openSession({}, () =>
+			cfgPlanEnabled.set(Settings.instance, true),
+		);
+		expectAcpStructure(zNewSessionResponse, created);
+		session.goalModeState = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "g1",
+				objective: "Ship the release",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		};
+		await expect(harness.agent.setSessionMode({ sessionId, modeId: "plan" })).rejects.toThrow(
+			"Exit goal mode first.",
+		);
+		expect(session.planModeState).toBeUndefined();
+		expect(session.goalModeState?.goal.objective).toBe("Ship the release");
+	});
+
 	it("advertises plan mode and emits schema-valid mode updates", async () => {
 		const { harness, created, sessionId, session } = await openSession({}, () =>
 			cfgPlanEnabled.set(Settings.instance, true),
@@ -2306,6 +2331,34 @@ describe("ACP agent", () => {
 		const result = await promptText(harness, sessionId, "/skill:sample");
 		expect(result.stopReason).toBe("end_turn");
 		expect(session.customMessages.map(message => message.customType)).toEqual(["skill-prompt", "goal-continuation"]);
+	});
+
+	it("drives goal continuations after a locally handled turn emits agent_end", async () => {
+		const { harness, sessionId, session } = await openSession();
+		cfgGoalContinuationModes.set(Settings.instance, ["interactive", "acp"]);
+		session.goalModeState = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "g1",
+				objective: "Ship the release",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		};
+		session.prompt = async text => {
+			session.promptCalls.push(text);
+			session.isStreaming = true;
+			session.finishTurn();
+			session.isStreaming = false;
+			return false;
+		};
+		const result = await promptText(harness, sessionId, "/extension-turn");
+		expect(result.stopReason).toBe("end_turn");
+		expect(session.customMessages.map(message => message.customType)).toEqual(["goal-continuation"]);
 	});
 
 	it("reconciles goal state and clears omp/goal when an extension changes the session", async () => {

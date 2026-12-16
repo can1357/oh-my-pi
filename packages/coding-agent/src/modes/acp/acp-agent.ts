@@ -82,6 +82,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { watchRunEnd } from "../../session/session-settle";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -417,23 +418,6 @@ function goalSnapshot(goal: Goal | null): AcpGoalUpdate {
 		tokenBudget: goal.tokenBudget ?? null,
 		tokensUsed: goal.tokensUsed,
 		timeUsedSeconds: goal.timeUsedSeconds,
-	};
-}
-
-/** Tracks whether a live run reaches idle during a session change (for detached-run detection). */
-function watchRunEnd(session: { subscribeRunState?: AgentSession["subscribeRunState"] }): {
-	readonly ended: boolean;
-} & Disposable {
-	let ended = false;
-	const unsubscribe =
-		session.subscribeRunState?.(state => {
-			if (state === "idle") ended = true;
-		}) ?? (() => {});
-	return {
-		get ended() {
-			return ended;
-		},
-		[Symbol.dispose]: unsubscribe,
 	};
 }
 
@@ -1648,7 +1632,11 @@ export class AcpAgent implements Agent {
 					await this.#waitForExtensionUserMessages(record, residualBaseline);
 					await this.#waitForPromptEventHandlers(promptTurn);
 					if (!this.#ownsSettlement(record, promptTurn)) return;
-					this.#finishPrompt(record, { stopReason: "end_turn" });
+					if (promptTurn.goalDriverSettles) {
+						await this.#driveGoalContinuations(record, promptTurn);
+					} else {
+						this.#finishPrompt(record, { stopReason: "end_turn" });
+					}
 				} else if (record.goalController.hostDrivenContinuation) {
 					await this.#settleHostDrivenTurn(record, promptTurn);
 				}
@@ -1676,7 +1664,11 @@ export class AcpAgent implements Agent {
 			await this.#waitForExtensionUserMessages(record, extensionPromptBaseline);
 			await this.#waitForPromptEventHandlers(promptTurn);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
-			this.#finishPrompt(record, { stopReason: "end_turn" });
+			if (promptTurn.goalDriverSettles) {
+				await this.#driveGoalContinuations(record, promptTurn);
+			} else {
+				this.#finishPrompt(record, { stopReason: "end_turn" });
+			}
 		} else if (record.goalController.hostDrivenContinuation) {
 			await this.#settleHostDrivenTurn(record, promptTurn);
 		}
@@ -1690,7 +1682,9 @@ export class AcpAgent implements Agent {
 	async #settleHostDrivenTurn(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		if (!this.#ownsSettlement(record, promptTurn)) return;
 		while (this.#ownsSettlement(record, promptTurn) && !promptTurn.agentEndSeen) {
-			await new Promise<void>(resolve => promptTurn.agentEndWaiters.add(resolve));
+			const waiter = Promise.withResolvers<void>();
+			promptTurn.agentEndWaiters.add(waiter.resolve);
+			await waiter.promise;
 		}
 		if (!this.#ownsSettlement(record, promptTurn) || !promptTurn.goalDriverSettles) return;
 		await this.#driveGoalContinuations(record, promptTurn);
@@ -2937,6 +2931,10 @@ export class AcpAgent implements Agent {
 			throw new Error(`Unsupported ACP mode: ${modeId}`);
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
+			const goal = session.getGoalModeState()?.goal;
+			if (goal && goal.status !== "complete" && goal.status !== "dropped") {
+				throw new Error("Exit goal mode first.");
+			}
 			const previous = session.getPlanModeState();
 			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
@@ -3765,11 +3763,11 @@ export class AcpAgent implements Agent {
 			if (overlappedReconcile) {
 				// This change started from an extension hook inside a running reconcile,
 				// which cannot finish until the hook returns; publish once it settles.
-				const published = record.goalController.settled().then(() => this.#publishGoalState(record));
-				if (record.promptTurn) record.promptTurn.promptEventHandlers.add(published);
-				void published.catch(error => {
-					logger.warn("Failed to publish ACP goal state after session change", { error });
-				});
+				this.#trackLifetimeDelivery(
+					record,
+					"goal_updated",
+					record.goalController.settled().then(() => this.#publishGoalState(record)),
+				);
 			} else {
 				await record.goalController.settled();
 				// Reconcile updates its goal state without emitting goal_updated when the

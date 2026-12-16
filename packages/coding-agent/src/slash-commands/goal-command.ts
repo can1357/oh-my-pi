@@ -1,23 +1,8 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { parseGoalBudget, parseGoalSubcommand } from "../goals/command";
-import type { GoalModeState } from "../goals/state";
+import { formatGoalDetails } from "../goals/format";
 import { commandConsumed } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "./types";
-
-function formatGoalState(state: GoalModeState): string {
-	const goal = state.goal;
-	const used = goal.tokensUsed.toLocaleString();
-	const budget =
-		goal.tokenBudget !== undefined
-			? `${used} / ${goal.tokenBudget.toLocaleString()} (${Math.max(0, goal.tokenBudget - goal.tokensUsed).toLocaleString()} left)`
-			: `${used} (no budget)`;
-	return [
-		`Objective: ${goal.objective}`,
-		`Status: ${goal.status}${state.enabled ? "" : " (paused)"}`,
-		`Tokens: ${budget}`,
-		`Time spent: ${goal.timeUsedSeconds}s`,
-	].join("\n");
-}
 
 /** `/goal` for ACP/text hosts: goal lifecycle commands through the shared controller. */
 export async function handleGoalCommand(
@@ -33,7 +18,7 @@ export async function handleGoalCommand(
 
 	if (!command.args.trim() || subcommand === "show") {
 		const result = await controller.handle({ op: "get" });
-		await runtime.output(result.state?.goal ? formatGoalState(result.state) : "No goal set.");
+		await runtime.output(result.state?.goal ? formatGoalDetails(result.state) : "No goal set.");
 		return { consumed: true };
 	}
 
@@ -71,7 +56,7 @@ export async function handleGoalCommand(
 					await runtime.output("No goal set.");
 					return { consumed: true, failed: true };
 				}
-				await runtime.output(formatGoalState(result.state));
+				await runtime.output(formatGoalDetails(result.state));
 				return commandConsumed({ agentInvoked: controller.continuationWanted });
 			}
 			case "set": {

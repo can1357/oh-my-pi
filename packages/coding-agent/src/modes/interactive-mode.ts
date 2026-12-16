@@ -425,6 +425,7 @@ import {
 	cfgExtensionTranscriptPresenters,
 } from "../extensibility/settings";
 import { parseGoalBudget, parseGoalSubcommand, type GoalSubcommand } from "../goals/command";
+import { formatGoalDetails } from "../goals/format";
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
@@ -6067,23 +6068,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#showGoalDetails(): void {
 		const state = this.session.getGoalModeState();
-		const goal = state?.goal;
-		if (!goal) {
+		if (!state?.goal) {
 			this.showStatus("No goal set.");
 			return;
 		}
-		const used = goal.tokensUsed.toLocaleString();
-		const budgetLine =
-			goal.tokenBudget !== undefined
-				? `${used} / ${goal.tokenBudget.toLocaleString()} (${Math.max(0, goal.tokenBudget - goal.tokensUsed).toLocaleString()} left)`
-				: `${used} (no budget)`;
-		const lines = [
-			`Objective: ${goal.objective}`,
-			`Status: ${goal.status}${state?.enabled ? "" : " (paused)"}`,
-			`Tokens: ${budgetLine}`,
-			`Time spent: ${formatCoarseDuration(goal.timeUsedSeconds * 1000)}`,
-		];
-		this.showStatus(lines.join("\n"));
+		this.showStatus(
+			formatGoalDetails(state, {
+				formatTimeUsed: seconds => formatCoarseDuration(seconds * 1000),
+			}),
+		);
 	}
 
 	async #promptGoalBudgetEdit(): Promise<void> {
