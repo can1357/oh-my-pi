@@ -566,15 +566,29 @@ async function preflightPerCallModel(
 				? resolveModelOverride([sourceBase], { getAvailable: () => catalog }, undefined, exact).model
 				: undefined;
 			// A synthesized OpenRouter route variant (`…:nitro`) has no catalog row: its base row resolves it.
-			const roleChat = literal
+			// The resolved id has the value's thinking suffix and upstream pin already parsed off.
+			const literalChat = literal
 				? chat.filter(
 						model =>
 							model.provider === literal.provider &&
-							(model.id === literal.id || findOpenRouterRouteVariant(sourceBase, [model]) !== undefined),
+							(model.id === literal.id ||
+								findOpenRouterRouteVariant(`${literal.provider}/${literal.id}`, [model]) !== undefined),
 					)
 				: catalog.some(model => model.id === sourceBase)
 					? chat.filter(model => model.id === sourceBase)
 					: chat;
+			// A fuzzy value resolves before the caller's level applies: `worker` + `:high` must stay on the model
+			// `worker` names, never fuzzy-match a distinct `…worker:high` catalog model.
+			const fuzzyBase =
+				candidateRole && !literal && roleLevels[index]
+					? resolveModelRoleValue(sourceBase, literalChat, {
+							roleLookup: operatorSettings,
+							matchPreferences: grants.matchPreferences,
+						}).model
+					: undefined;
+			const roleChat = fuzzyBase
+				? literalChat.filter(model => model.provider === fuzzyBase.provider && model.id === fuzzyBase.id)
+				: literalChat;
 			// Role values remain configurable; absent captured preferences cannot inherit later settings.
 			const resolution = candidateRole
 				? resolveModelRoleValue(source, roleChat, {

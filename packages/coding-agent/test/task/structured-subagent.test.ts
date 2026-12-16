@@ -940,6 +940,36 @@ describe("per-call model preflight", () => {
 		expect(policy).toMatchObject({ modelOverride: ["openrouter/acme/worker:nitro"], modelRole: "review" });
 	});
 
+	it("applies a role selector's level to a fuzzy role value's resolved model, not to a sibling it names", async () => {
+		mockDiscovery(AGENT);
+		// `review` is the fuzzy `worker`, which resolves to `mock/coding-worker`; `mock/coding-worker:high` is distinct.
+		const worker = createMockModel({ id: "coding-worker", reasoning: true });
+		const sibling = createMockModel({ id: "coding-worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" })),
+		).rejects.toThrow(
+			/selects mock\/coding-worker at level high, but "mock\/coding-worker:high" names a different catalog model/,
+		);
+	});
+
+	// A real OpenRouter row: route modifiers and upstream pins resolve as they do for any configured value.
+	it.each(["openrouter/z-ai/glm-4.7:nitro:high", "openrouter/z-ai/glm-4.7:nitro@cerebras"])(
+		"expands a role whose value %s is a route variant with modifiers",
+		async value => {
+			mockDiscovery(AGENT);
+			const base = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+			const perCall = perCallSession({ config: { modelRoles: { review: value } } });
+			Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+			const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review" }));
+			expect(policy).toMatchObject({ modelOverride: [value], modelRole: "review" });
+		},
+	);
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([
