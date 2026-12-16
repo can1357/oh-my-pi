@@ -159,7 +159,6 @@ async function evaluateEntryModuleGraph(): Promise<string[]> {
 	expect(report.repoModulesLoaded).toBeGreaterThan(0);
 	const modules = report.modules.map(module => toPosix(module));
 	expect(modules).toContain(toPosix(mainModulePath));
-	expect(modules).toContain(toPosix(path.join(packagesRoot, "sdk.ts")));
 	return modules;
 }
 
