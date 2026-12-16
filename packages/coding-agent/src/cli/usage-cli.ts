@@ -1416,37 +1416,94 @@ async function resolveBrokerClient(): Promise<AuthBrokerClient | undefined> {
 	return config ? new AuthBrokerClient({ url: config.url, token: config.token }) : undefined;
 }
 
-/** One OAuth account as `omp usage accounts` lists it. */
-interface OAuthIdentityKeyRow {
+/** One stored credential as `omp usage accounts` lists it. Identity and state only; tokens never leave the store. */
+interface UsageAccountRow {
 	provider: string;
-	/** `null` when the credential carries no account identity, so no pool can name it. */
+	/** Stored credential row id (the id `/logout` and `usage reset` take). */
+	credentialId: number;
+	type: "oauth" | "api_key";
+	/** `null` when the credential carries no account identity (an API key or an identity-less OAuth login). */
 	identityKey: string | null;
-	/** Organization or workspace display name, when the provider reports one. */
+	email?: string;
+	accountId?: string;
+	projectId?: string;
+	enterpriseUrl?: string;
+	orgId?: string;
 	orgName?: string;
+	/** Present on a disabled tombstone: the captured cause and when the row was disabled. */
+	disabled?: { cause: string; atMs?: number };
+	/** Epoch ms the latest active block lifts, while the credential is blocked. */
+	blockedUntilMs?: number;
 }
 
 /**
- * Every OAuth account this process sees (after any broker account pool), with
- * the identity key that `task.agentAccountPools`, `sessions.restrict`, and
- * broker account pools match. Only the provider, the key, and the
- * organization's display name leave each credential; tokens never do.
+ * Every stored credential this process sees (after any broker account pool),
+ * including the identity key that `task.agentAccountPools`,
+ * `sessions.restrict`, and broker account pools match, plus the disabled
+ * tombstones `omp usage` surfaces. Only identity, ids, and routing state leave
+ * each credential; tokens never do.
  */
-function collectOAuthIdentityKeys(authStorage: AuthStorage, provider: string | undefined): OAuthIdentityKeyRow[] {
-	const rows: OAuthIdentityKeyRow[] = [];
-	for (const { provider: rowProvider, credential } of authStorage.credentials.list(provider)) {
-		if (credential.type !== "oauth") continue;
-		const identityKey = resolveCredentialIdentityKey(rowProvider, credential);
-		rows.push(
-			credential.orgName
-				? { provider: rowProvider, identityKey, orgName: credential.orgName }
-				: { provider: rowProvider, identityKey },
-		);
+async function collectUsageAccounts(
+	authStorage: AuthStorage,
+	provider: string | undefined,
+): Promise<UsageAccountRow[]> {
+	const rows: UsageAccountRow[] = [];
+	for (const { id, provider: rowProvider, credential } of authStorage.credentials.list(provider)) {
+		const row: UsageAccountRow = {
+			provider: rowProvider,
+			credentialId: id,
+			type: credential.type,
+			identityKey: resolveCredentialIdentityKey(rowProvider, credential),
+		};
+		if (credential.type === "oauth") {
+			if (credential.email) row.email = credential.email;
+			if (credential.accountId) row.accountId = credential.accountId;
+			if (credential.projectId) row.projectId = credential.projectId;
+			if (credential.enterpriseUrl) row.enterpriseUrl = credential.enterpriseUrl;
+			if (credential.orgId) row.orgId = credential.orgId;
+			if (credential.orgName) row.orgName = credential.orgName;
+		}
+		rows.push(row);
+	}
+	const blockedUntil = new Map<number, number>();
+	for (const block of authStorage.blocks.list(rows.map(row => row.credentialId))) {
+		const current = blockedUntil.get(block.credentialId);
+		if (current === undefined || block.blockedUntilMs > current) {
+			blockedUntil.set(block.credentialId, block.blockedUntilMs);
+		}
+	}
+	for (const row of rows) {
+		const until = blockedUntil.get(row.credentialId);
+		if (until !== undefined) row.blockedUntilMs = until;
+	}
+	let disabled: DisabledCredentialSummary[] = [];
+	try {
+		disabled = await authStorage.credentials.listDisabled(provider);
+	} catch {
+		// A broker predating the tombstone endpoint has none; live rows still list.
+	}
+	for (const summary of actionableDisables(disabled, rows)) {
+		const row: UsageAccountRow = {
+			provider: summary.provider,
+			credentialId: summary.id,
+			type: summary.type,
+			identityKey: summary.identityKey ?? null,
+			disabled: {
+				cause: summary.cause,
+				...(summary.disabledAtMs !== undefined ? { atMs: summary.disabledAtMs } : {}),
+			},
+		};
+		if (summary.email) row.email = summary.email;
+		if (summary.accountId) row.accountId = summary.accountId;
+		if (summary.orgId) row.orgId = summary.orgId;
+		if (summary.orgName) row.orgName = summary.orgName;
+		rows.push(row);
 	}
 	return rows;
 }
 
-/** Render {@link collectOAuthIdentityKeys} rows grouped under their provider, one key per line. */
-function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
+/** Render {@link collectUsageAccounts} OAuth rows grouped under their provider, one key per line. */
+function formatOAuthIdentityKeys(rows: readonly UsageAccountRow[]): string {
 	const width = Math.max(...rows.map(row => row.identityKey?.length ?? 0));
 	const lines: string[] = [];
 	let provider: string | undefined;
@@ -1759,12 +1816,13 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			} catch {
 				// Stale identities beat no output.
 			}
-			const rows = collectOAuthIdentityKeys(authStorage, cmd.provider?.toLowerCase());
+			const rows = await collectUsageAccounts(authStorage, cmd.provider?.toLowerCase());
 			if (cmd.json) {
 				process.stdout.write(`${JSON.stringify({ accounts: rows }, null, 2)}\n`);
 				return;
 			}
-			if (rows.length === 0) {
+			const oauthRows = rows.filter(row => row.type === "oauth" && row.disabled === undefined);
+			if (oauthRows.length === 0) {
 				const scope = cmd.provider ? ` for provider "${cmd.provider}"` : "";
 				process.stderr.write(
 					chalk.yellow(`No OAuth accounts found${scope}. Run \`omp\` and use /login to add accounts.\n`),
@@ -1772,7 +1830,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				process.exitCode = 1;
 				return;
 			}
-			process.stdout.write(`${formatOAuthIdentityKeys(rows)}\n`);
+			process.stdout.write(`${formatOAuthIdentityKeys(oauthRows)}\n`);
 			return;
 		}
 		if (cmd.action === "reset") {

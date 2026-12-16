@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp usage accounts --json` now lists every stored credential with its `credentialId`, type, identity fields, a controlled disabled reason code and `blockedUntilMs` while blocked, so scripts and host apps can target accounts without reading tokens ([#18805](https://github.com/can1357/oh-my-pi/issues/18805), [#23164](https://github.com/can1357/oh-my-pi/pull/23164) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

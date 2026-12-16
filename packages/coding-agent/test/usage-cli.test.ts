@@ -1127,25 +1127,141 @@ describe("omp usage accounts", () => {
 		vi.spyOn(authStorage, "close").mockImplementation(() => {});
 
 		try {
-			type Listed = { provider: string; identityKey: string; orgName?: string };
+			type Listed = {
+				provider: string;
+				credentialId: number;
+				type: "oauth" | "api_key";
+				identityKey: string | null;
+				email?: string;
+				accountId?: string;
+				orgId?: string;
+				orgName?: string;
+			};
+			const stored = authStorage.credentials.list();
+			const storedId = (provider: string, index: number) => {
+				const row = stored.filter(entry => entry.provider === provider)[index];
+				if (!row) throw new Error(`Expected stored ${provider} credential #${index}`);
+				return row.id;
+			};
 			const { accounts } = await runUsageJson<{ accounts: Listed[] }>({ action: "accounts" });
 			expect(accounts).toEqual([
-				{ provider: "anthropic", identityKey: "email:dev@example.com|org:org-team", orgName: "Team" },
-				{ provider: "anthropic", identityKey: "email:dev@example.com|org:org-personal" },
-				{ provider: "openai-codex", identityKey: "account:acct-codex" },
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 0),
+					type: "oauth",
+					identityKey: "email:dev@example.com|org:org-team",
+					email: "dev@example.com",
+					orgId: "org-team",
+					orgName: "Team",
+				},
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 1),
+					type: "oauth",
+					identityKey: "email:dev@example.com|org:org-personal",
+					email: "dev@example.com",
+					orgId: "org-personal",
+				},
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 2),
+					type: "api_key",
+					identityKey: null,
+				},
+				{
+					provider: "openai-codex",
+					credentialId: storedId("openai-codex", 0),
+					type: "oauth",
+					identityKey: "account:acct-codex",
+					accountId: "acct-codex",
+				},
 			]);
 			// Each listed key, used as a pool, routes a session to exactly that account.
 			for (const [index, account] of accounts.entries()) {
+				if (account.identityKey === null) continue;
 				authStorage.sessions.restrict(account.provider, `pooled-${index}`, [account.identityKey]);
 			}
 			expect(await authStorage.keys.get("anthropic", "pooled-0")).toBe("access-team");
 			expect(await authStorage.keys.get("anthropic", "pooled-1")).toBe("access-personal");
 
-			const out = captureOutput();
+			let out = captureOutput();
 			await runUsageCommand({ action: "accounts" });
 			const text = stripVTControlCharacters(out.stdout);
-			for (const account of accounts) expect(text).toContain(account.identityKey);
+			for (const account of accounts) {
+				if (account.type === "oauth" && account.identityKey !== null) expect(text).toContain(account.identityKey);
+			}
 			expect(text).not.toMatch(/access-|refresh-|sk-stored/);
+
+			out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			expect(out.stdout).not.toMatch(/access-|refresh-|sk-stored/);
+		} finally {
+			vi.restoreAllMocks();
+			authStorage.close();
+		}
+	});
+
+	it("lists disabled tombstones and active blocks without token material", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("anthropic", [
+			oauth("access-blocked", { email: "blocked@example.com", orgId: "org-blocked" }),
+			oauth("access-dead", { email: "dead@example.com", orgId: "org-dead" }),
+		]);
+		const [blocked, dead] = authStorage.credentials.list("anthropic");
+		if (!blocked || !dead) throw new Error("Expected stored OAuth credentials");
+		authStorage.blocks.upsert({
+			credentialId: blocked.id,
+			providerKey: "anthropic:oauth",
+			blockScope: OAUTH_ORG_POLICY_BLOCK_SCOPE,
+			blockedUntilMs: Date.now() + HOUR,
+		});
+		const latestUntilMs = Date.now() + 2 * HOUR;
+		authStorage.blocks.upsert({
+			credentialId: blocked.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "tier:fable",
+			blockedUntilMs: latestUntilMs,
+		});
+		await authStorage.credentials.disable(dead.id, "oauth refresh failed: invalid_grant");
+		useUsageEnv(authStorage);
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+
+		try {
+			const out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			const payload = JSON.parse(out.stdout) as {
+				accounts: Array<{
+					provider: string;
+					credentialId: number;
+					type: string;
+					identityKey: string | null;
+					email?: string;
+					orgId?: string;
+					disabled?: { cause: string; atMs?: number };
+					blockedUntilMs?: number;
+				}>;
+			};
+			expect(payload.accounts).toEqual([
+				{
+					provider: "anthropic",
+					credentialId: blocked.id,
+					type: "oauth",
+					identityKey: "email:blocked@example.com|org:org-blocked",
+					email: "blocked@example.com",
+					orgId: "org-blocked",
+					blockedUntilMs: latestUntilMs,
+				},
+				{
+					provider: "anthropic",
+					credentialId: dead.id,
+					type: "oauth",
+					identityKey: "email:dead@example.com|org:org-dead",
+					email: "dead@example.com",
+					orgId: "org-dead",
+					disabled: { cause: "oauth refresh failed: invalid_grant", atMs: expect.any(Number) },
+				},
+			]);
+			expect(out.stdout).not.toMatch(/access-|refresh-/);
 		} finally {
 			vi.restoreAllMocks();
 			authStorage.close();
