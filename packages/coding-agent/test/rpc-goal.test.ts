@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { RpcGoalController, type RpcGoalSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
+import { GoalController, type GoalSession } from "@oh-my-pi/pi-coding-agent/goals/controller";
 import {
 	RpcSessionSettleWatcher,
 	watchedScheduledTurnProbe,
@@ -497,9 +497,35 @@ describe("RPC goal command", () => {
 		// The host prompt re-armed continuation; a goal turn follows it.
 		expect(results).toEqual([false]);
 	}, 30_000);
+
+	test("rpc prompt text /goal drives the goal lifecycle with continuation", async () => {
+		const rpc = await start({ continuation: true, script: "idle" });
+		const updates: string[] = [];
+		const offEvents = rpc.onSessionEvent(event => {
+			if (event.type === "goal_updated") updates.push(event.state?.goal.status ?? "none");
+		});
+		try {
+			await untilSettled(rpc, "Goal slash command", () => rpc.promptAndWait("/goal Ship the release"));
+			const state = await rpc.getState();
+			expect(state.goal?.goal.objective).toBe("Ship the release");
+			expect(state.isSettled).toBe(true);
+			expect(await continuationCount(rpc)).toBe(1);
+			expect(updates).toContain("active");
+
+			await rpc.promptAndWait("/goal pause");
+			expect((await rpc.getState()).goal?.goal.status).toBe("paused");
+
+			await rpc.promptAndWait("/goal clear");
+			const cleared = await rpc.getState();
+			expect(cleared.goal).toBeNull();
+			expect(toolsOf(cleared)).not.toContain("goal");
+		} finally {
+			offEvents();
+		}
+	}, 30_000);
 });
 
-describe("RpcGoalController continuation gate", () => {
+describe("GoalController continuation gate", () => {
 	const agentEnd = { type: "agent_end", messages: [] } as unknown as AgentSessionEvent;
 	const hostInput = { type: "message_start", message: { role: "user", content: [] } } as unknown as AgentSessionEvent;
 	const C = "goal-continuation";
@@ -619,7 +645,7 @@ describe("RpcGoalController continuation gate", () => {
 			waitForQueueDrain: () => settle.whenQueueDrained(),
 		};
 		let dropped = 0;
-		const controller = new RpcGoalController(session as unknown as RpcGoalSession, () => dropped++);
+		const controller = new GoalController(session as unknown as GoalSession, () => dropped++);
 		return {
 			session,
 			controller,
@@ -657,6 +683,22 @@ describe("RpcGoalController continuation gate", () => {
 			},
 		};
 	}
+
+	test("waitForContinuationTurn waits for the scheduled continuation to run and end", async () => {
+		const { controller, admitted, yields } = fakeSession();
+		await controller.handle({ op: "pause" });
+		await controller.handle({ op: "resume" });
+		let settled = false;
+		const waiting = controller.waitForContinuationTurn().then(ran => {
+			settled = true;
+			return ran;
+		});
+		await nextMacrotask();
+		expect(admitted).toEqual([C]);
+		expect(settled).toBe(false);
+		await yields(agentEnd);
+		expect(await waiting).toBe(true);
+	});
 
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads

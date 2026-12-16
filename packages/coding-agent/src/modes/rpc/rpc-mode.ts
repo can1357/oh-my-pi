@@ -99,7 +99,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
-import { RpcGoalController } from "./rpc-goal";
+import { GoalController } from "../../goals/controller";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -1790,7 +1790,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
-	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
+	const goalController = new GoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
 	// and any report of "not settled" for that reason is later closed by `session_settled`.
 	const goalTurnScheduled = watchedScheduledTurnProbe(
@@ -2304,6 +2304,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						sessionManager: session.sessionManager,
 						settings: session.settings,
 						cwd: session.sessionManager.getCwd(),
+						goalController,
 						output: commandOutput => output({ type: "command_output", text: commandOutput }),
 						refreshCommands: emitAvailableCommandsUpdate,
 						reloadPlugins: reloadPluginState,
@@ -2341,13 +2342,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (builtinResult !== false) {
 						if (!("prompt" in builtinResult)) {
 							if (builtinResult.agentInvoked === true && ticket) {
-								void session.waitForIdle().then(
-									() => promptResults.settle(ticket),
-									(idleError: unknown) =>
-										promptResults.fail(
-											ticket,
-											idleError instanceof Error ? idleError.message : String(idleError),
-										),
+								void (async () => {
+									await goalController.waitForContinuationTurn();
+									await session.waitForIdle();
+									promptResults.settle(ticket);
+								})().catch((idleError: unknown) =>
+									promptResults.fail(
+										ticket,
+										idleError instanceof Error ? idleError.message : String(idleError),
+									),
 								);
 								return "builtin-agent";
 							}

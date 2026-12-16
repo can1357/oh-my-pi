@@ -1,5 +1,5 @@
 /**
- * Goal mode for RPC hosts (`--mode rpc` and `--mode rpc-ui`).
+ * Goal mode controller for headless hosts (`--mode rpc`, `--mode acp`).
  *
  * The durable lifecycle (create/resume/pause/drop, accounting, persistence) is
  * `GoalRuntime`, shared with the TUI and the `goal` tool. This controller adds
@@ -8,29 +8,31 @@
  * opt-in continuation driver keyed to agent lifecycle events instead of an
  * editor idle window.
  */
-import type { Goal } from "../../tools/details/goal";
+import type { Goal } from "../tools/details/goal";
 import { logger } from "@oh-my-pi/pi-utils";
-import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
-import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
-import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { cfgGoalContinuationModes, cfgGoalEnabled } from "./settings";
+import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "./state";
+import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
+/** `goal.continuationModes` value that enables automatic continuation for ACP hosts. */
+export const ACP_GOAL_CONTINUATION_MODE = "acp";
 
-export type RpcGoalOp = "get" | "create" | "resume" | "pause" | "drop";
+export type GoalOp = "get" | "create" | "resume" | "pause" | "drop";
 
-export interface RpcGoalCommand {
-	op: RpcGoalOp;
+export interface GoalCommand {
+	op: GoalOp;
 	objective?: string;
 	token_budget?: number;
 }
 
-export interface RpcGoalResult {
+export interface GoalResult {
 	goal: Goal | null;
 	state: GoalModeState | null;
 }
 
-export type RpcGoalSession = Pick<
+export type GoalSession = Pick<
 	AgentSession,
 	| "settings"
 	| "sessionManager"
@@ -53,8 +55,8 @@ export type RpcGoalSession = Pick<
 	| "queuedMessageCount"
 >;
 
-export class RpcGoalController {
-	readonly #session: RpcGoalSession;
+export class GoalController {
+	readonly #session: GoalSession;
 	/** Whether goal mode added `goal` to the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
@@ -72,6 +74,15 @@ export class RpcGoalController {
 	#continuationScheduled = false;
 	/** Bumped by a host abort or session change; a waiting continuation from before is void. */
 	#continuationGeneration = 0;
+	/** Waiters for a scheduled continuation to admit or drop (see {@link waitForContinuationTurn}). */
+	readonly #scheduledStartWaiters = new Set<(started: boolean) => void>();
+	/** Waiters for a pending continuation turn to reach its `agent_end`. */
+	readonly #turnEndWaiters = new Set<() => void>();
+	/**
+	 * ACP hosts drive continuation inside their own open client turn instead of letting
+	 * this controller schedule hidden autonomous turns.
+	 */
+	readonly #hostDrivenContinuation: boolean;
 	/** Tool-set restoration triggered by session events; commands and reads wait for it. */
 	#exitTask: Promise<void> = Promise.resolve();
 	/** Session changes in progress; goal turns are held until they end. */
@@ -91,14 +102,23 @@ export class RpcGoalController {
 	 */
 	#changeOverlappedReconcile = false;
 	readonly #onContinuationDropped: (() => void) | undefined;
+	readonly #continuationMode: string;
 
 	/**
 	 * @param onContinuationDropped called when a pending continuation is abandoned
 	 *   (a gate closed while it waited), so settle reporting can re-check.
+	 * @param continuationMode `goal.continuationModes` value this host honors.
 	 */
-	constructor(session: RpcGoalSession, onContinuationDropped?: () => void) {
+	constructor(
+		session: GoalSession,
+		onContinuationDropped?: () => void,
+		continuationMode = RPC_GOAL_CONTINUATION_MODE,
+		options?: { hostDrivenContinuation?: boolean },
+	) {
 		this.#session = session;
 		this.#onContinuationDropped = onContinuationDropped;
+		this.#continuationMode = continuationMode;
+		this.#hostDrivenContinuation = options?.hostDrivenContinuation === true;
 	}
 
 	/**
@@ -108,6 +128,16 @@ export class RpcGoalController {
 	get continuationPending(): boolean {
 		// A change that is holding a goal turn may resume it when cancelled: not settled meanwhile.
 		return this.#continuationScheduled || (this.#sessionChanges > 0 && this.#heldDuringChange);
+	}
+
+	/** Whether this host drives continuation turns itself instead of the controller's idle scheduler. */
+	get hostDrivenContinuation(): boolean {
+		return this.#hostDrivenContinuation;
+	}
+
+	/** Whether a continuation turn is currently wanted (all gates open and goal active). */
+	get continuationWanted(): boolean {
+		return this.#continuationWanted();
 	}
 
 	/**
@@ -121,9 +151,45 @@ export class RpcGoalController {
 		this.#suppressContinuation = true;
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
+		this.#resolveScheduledStartWaiters(false);
 	}
 
-	get #state(): RpcGoalResult {
+	#resolveScheduledStartWaiters(started: boolean): void {
+		if (this.#scheduledStartWaiters.size === 0) return;
+		const waiters = [...this.#scheduledStartWaiters];
+		this.#scheduledStartWaiters.clear();
+		for (const resolve of waiters) resolve(started);
+	}
+
+	#resolveTurnEndWaiters(): void {
+		if (this.#turnEndWaiters.size === 0) return;
+		const waiters = [...this.#turnEndWaiters];
+		this.#turnEndWaiters.clear();
+		for (const resolve of waiters) resolve();
+	}
+
+	/**
+	 * RPC host helpers: wait for the currently scheduled continuation (if any) to be
+	 * admitted and its turn to end, or for a scheduled continuation to be dropped.
+	 * Returns true when a continuation turn ran.
+	 */
+	async waitForContinuationTurn(): Promise<boolean> {
+		while (this.#continuationScheduled) {
+			const gate = Promise.withResolvers<boolean>();
+			this.#scheduledStartWaiters.add(gate.resolve);
+			const started = await gate.promise;
+			if (!started) return false;
+		}
+		if (this.#pendingContinuationTurns === 0) return false;
+		while (this.#pendingContinuationTurns > 0) {
+			const gate = Promise.withResolvers<void>();
+			this.#turnEndWaiters.add(gate.resolve);
+			await gate.promise;
+		}
+		return true;
+	}
+
+	get #state(): GoalResult {
 		const state = this.#session.getGoalModeState();
 		return { goal: state?.goal ?? null, state: state ?? null };
 	}
@@ -157,6 +223,7 @@ export class RpcGoalController {
 		if (this.#reconcilesPending > 0) this.#changeOverlappedReconcile = true;
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
+		this.#resolveScheduledStartWaiters(false);
 		await this.#exitTask;
 	}
 
@@ -205,15 +272,15 @@ export class RpcGoalController {
 		this.#exitTask = this.#exitTask.then(exit).catch(reportControllerError);
 	}
 
-	async handle(command: RpcGoalCommand): Promise<RpcGoalResult> {
+	async handle(command: GoalCommand, options?: { scheduleContinuation?: boolean }): Promise<GoalResult> {
 		await this.settled();
 		switch (command.op) {
 			case "get":
 				return this.#state;
 			case "create":
-				return await this.#create(command);
+				return await this.#create(command, options?.scheduleContinuation !== false);
 			case "resume":
-				return await this.#resume();
+				return await this.#resume(options?.scheduleContinuation !== false);
 			case "pause":
 				await this.#session.goalRuntime.pauseGoal();
 				await this.#exit();
@@ -242,7 +309,7 @@ export class RpcGoalController {
 		}
 	}
 
-	async #create(command: RpcGoalCommand): Promise<RpcGoalResult> {
+	async #create(command: GoalCommand, scheduleContinuation: boolean): Promise<GoalResult> {
 		this.#assertCanEnter();
 		const objective = command.objective?.trim();
 		if (!objective) throw new Error("objective is required when op=create");
@@ -255,20 +322,20 @@ export class RpcGoalController {
 		if (current?.goal.status === "paused") {
 			throw new Error("Resume or drop the paused goal before creating another.");
 		}
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }));
+		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }), scheduleContinuation);
 		return this.#state;
 	}
 
-	async #resume(): Promise<RpcGoalResult> {
+	async #resume(scheduleContinuation: boolean): Promise<GoalResult> {
 		this.#assertCanEnter();
 		const current = this.#session.getGoalModeState();
 		if (current?.enabled) return this.#state;
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
-		await this.#enter(() => this.#session.goalRuntime.resumeGoal());
+		await this.#enter(() => this.#session.goalRuntime.resumeGoal(), scheduleContinuation);
 		return this.#state;
 	}
 
-	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
+	async #enter(start: () => Promise<GoalModeState>, scheduleContinuation: boolean): Promise<void> {
 		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
 		// enabled beforehand stays enabled when the goal ends.
 		const enabledTools = this.#session.getEnabledToolNames();
@@ -281,7 +348,52 @@ export class RpcGoalController {
 			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 			return;
 		}
+		if (scheduleContinuation) this.#scheduleContinuation();
+	}
+
+	/** Re-arm automatic continuation after a host operation made an active goal runnable again. */
+	continueIfActive(): void {
+		this.#resetContinuation();
 		this.#scheduleContinuation();
+	}
+
+	/**
+	 * Run one goal continuation turn under a host-owned client prompt turn.
+	 * The host awaits the turn and decides whether to continue again with
+	 * {@link continuationWanted}. Returns false when no turn was dispatched.
+	 */
+	async runHostContinuation(): Promise<boolean> {
+		if (!this.#hostDrivenContinuation) {
+			throw new Error("Host-driven continuation is not enabled for this GoalController.");
+		}
+		await this.settled();
+		if (!this.#continuationWanted()) return false;
+		const session = this.#session;
+		await session.waitForIdle();
+		if (!this.#continuationWanted()) return false;
+		const idle =
+			!session.isStreaming &&
+			!session.isRunActive &&
+			!session.hasAdmittedSubmission &&
+			session.queuedMessageCount === 0 &&
+			!session.isSessionTransitioning;
+		const prompt = idle ? session.goalRuntime.buildContinuationPrompt() : undefined;
+		if (!prompt) return false;
+		this.#pendingContinuationTurns++;
+		let dispatched = false;
+		try {
+			dispatched = await session.promptCustomMessage(
+				{ customType: "goal-continuation", content: prompt, display: false },
+				{ clientOwned: true },
+			);
+		} catch (error) {
+			reportControllerError(error);
+		}
+		if (!dispatched) {
+			this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
+			if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
+		}
+		return dispatched;
 	}
 
 	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
@@ -311,10 +423,12 @@ export class RpcGoalController {
 	}
 
 	#resetContinuation(): void {
+		const hadPendingTurn = this.#pendingContinuationTurns > 0;
 		this.#pendingContinuationTurns = 0;
 		this.#previousContinuationActivity = undefined;
 		this.#suppressContinuation = false;
 		this.#hostStopped = false;
+		if (hadPendingTurn) this.#resolveTurnEndWaiters();
 	}
 
 	/**
@@ -340,6 +454,7 @@ export class RpcGoalController {
 		// session itself keeps both across a switch, so clear them here first.
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
+		this.#resolveScheduledStartWaiters(false);
 		await this.#exitTask;
 		await this.#exit();
 		this.#session.setGoalModeState(undefined);
@@ -387,6 +502,7 @@ export class RpcGoalController {
 		if (event.type !== "agent_end") return;
 		if (this.#pendingContinuationTurns > 0) {
 			this.#pendingContinuationTurns--;
+			if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
 			const activity = goalContinuationActivity(event.messages);
 			this.#suppressContinuation = activity.length === 0 || activity === this.#previousContinuationActivity;
 			this.#previousContinuationActivity = activity;
@@ -413,7 +529,7 @@ export class RpcGoalController {
 	 */
 	#continuationWanted(): boolean {
 		const session = this.#session;
-		if (!cfgGoalContinuationModes.get(session.settings).includes(RPC_GOAL_CONTINUATION_MODE)) return false;
+		if (!cfgGoalContinuationModes.get(session.settings).includes(this.#continuationMode)) return false;
 		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
 		if (session.getPlanModeState()?.enabled) return false;
 		const state = session.getGoalModeState();
@@ -428,6 +544,7 @@ export class RpcGoalController {
 	 * an abort, disposal, pause, plan mode, or another turn starting meanwhile drops it.
 	 */
 	#scheduleContinuation(): void {
+		if (this.#hostDrivenContinuation) return;
 		if (this.#sessionChanges > 0) {
 			// Held until the change ends; a same-session change resumes it.
 			if (this.#continuationWanted()) this.#heldDuringChange = true;
@@ -442,6 +559,7 @@ export class RpcGoalController {
 			await promise;
 			await this.#session.waitForIdle();
 			if (!this.#continuationScheduled || generation !== this.#continuationGeneration) {
+				this.#resolveScheduledStartWaiters(false);
 				this.#onContinuationDropped?.();
 				return;
 			}
@@ -457,12 +575,15 @@ export class RpcGoalController {
 				!session.isSessionTransitioning;
 			const prompt = idle && this.#continuationWanted() ? session.goalRuntime.buildContinuationPrompt() : undefined;
 			if (!prompt) {
+				this.#resolveScheduledStartWaiters(false);
 				this.#onContinuationDropped?.();
 				return;
 			}
 			this.#pendingContinuationTurns++;
+			this.#resolveScheduledStartWaiters(true);
 			const unclaim = () => {
 				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
+				if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
 				// No run follows, so nothing else will end this activity stretch.
 				this.#onContinuationDropped?.();
 			};
@@ -480,6 +601,7 @@ export class RpcGoalController {
 			);
 		})().catch(error => {
 			this.#continuationScheduled = false;
+			this.#resolveScheduledStartWaiters(false);
 			this.#onContinuationDropped?.();
 			reportControllerError(error);
 		});
@@ -487,5 +609,5 @@ export class RpcGoalController {
 }
 
 function reportControllerError(error: unknown): void {
-	logger.warn("RPC goal controller failed", { error: error instanceof Error ? error.message : String(error) });
+	logger.warn("Goal controller failed", { error: error instanceof Error ? error.message : String(error) });
 }

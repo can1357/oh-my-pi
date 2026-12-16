@@ -30,6 +30,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -176,6 +178,9 @@ class FakeAgentSession {
 	queuedMessageCount = 0;
 	systemPrompt = "system";
 	disposed = false;
+	restrictToolNames = false;
+	goalModeState: GoalModeState | undefined;
+	readonly goalRuntime: GoalRuntime;
 	fastMode = false;
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
@@ -211,6 +216,41 @@ class FakeAgentSession {
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = { sessionId: this.sessionId, waitForIdle: () => this.waitForIdle() };
 		this.model = models[0];
+		this.goalRuntime = new GoalRuntime({
+			getState: () => this.goalModeState,
+			setState: state => {
+				this.goalModeState = state;
+			},
+			getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+			emit: async event => {
+				if (event.type === "goal_updated") {
+					this.emit({ type: "goal_updated", goal: event.goal, state: event.state });
+				}
+			},
+			persist: (mode, state) => {
+				if (mode === "none") this.sessionManager.appendModeChange("none");
+				else if (state) this.sessionManager.appendModeChange(mode, { goal: state.goal });
+			},
+			sendHiddenMessage: async message => {
+				this.customMessages.push({ customType: message.customType, content: message.content });
+			},
+		});
+	}
+
+	get isDisposed(): boolean {
+		return this.disposed;
+	}
+
+	get isRunActive(): boolean {
+		return this.isStreaming;
+	}
+
+	get isSessionTransitioning(): boolean {
+		return false;
+	}
+
+	get hasAdmittedSubmission(): boolean {
+		return this.isStreaming;
 	}
 
 	get settings(): Settings {
@@ -264,14 +304,15 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
-	): Promise<void> {
+		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; clientOwned?: boolean },
+	): Promise<boolean> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
 		this.isStreaming = true;
 		const reply = makeAssistantMessage("skill pong");
 		this.finishTurn(reply, [textDelta(reply, "skill pong")]);
 		this.isStreaming = false;
+		return true;
 	}
 
 	async steer(text: string, images?: unknown[]): Promise<void> {
@@ -403,6 +444,13 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
+	getGoalModeState = (): GoalModeState | undefined => this.goalModeState;
+	setGoalModeState(state: GoalModeState | undefined): void {
+		this.goalModeState = state;
+	}
+	getEnabledToolNames = (): string[] => this.getActiveToolNames();
+	async sendGoalModeContext(): Promise<void> {}
+	getTodoPhases = (): [] => [];
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};

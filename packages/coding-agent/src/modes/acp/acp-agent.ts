@@ -128,6 +128,8 @@ import {
 	cfgMcpEnableProjectConfig,
 	cfgMcpStartupTimeoutMs,
 } from "../../mcp/settings";
+import { ACP_GOAL_CONTINUATION_MODE, GoalController } from "../../goals/controller";
+import type { Goal } from "../../tools/details/goal";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -218,6 +220,8 @@ type PromptTurnState = {
 	cancelRequested: boolean;
 	settled: boolean;
 	settlementHandler: Promise<void> | undefined;
+	/** The host-driven goal continuation loop owns settlement until it exits. */
+	goalContinuationDriving: boolean;
 	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	/**
@@ -379,6 +383,19 @@ const STEERING_BLOCK_STRING_FIELDS: Record<string, string[]> = {
 	resource: [],
 };
 
+/** Goal snapshot sent to ACP clients under `session_info_update._meta["omp/goal"]`. */
+function goalSnapshot(goal: Goal | null) {
+	if (!goal || goal.status === "dropped") return null;
+	return {
+		id: goal.id,
+		objective: goal.objective,
+		status: goal.status,
+		tokenBudget: goal.tokenBudget ?? null,
+		tokensUsed: goal.tokensUsed,
+		timeUsedSeconds: goal.timeUsedSeconds,
+	};
+}
+
 /**
  * `_meta.steering.queue` of a `_session/steering` request — the omp-specific
  * opt-in routing the message to the native follow-up queue instead of the
@@ -404,6 +421,7 @@ type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
 	readonly protocolSessionId: string;
 	session: AgentSession;
+	goalController: GoalController;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
@@ -1335,6 +1353,7 @@ export class AcpAgent implements Agent {
 					cancelRequested: false,
 					settled: false,
 					settlementHandler: undefined,
+					goalContinuationDriving: false,
 					latestTerminalOutcome: undefined,
 					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
@@ -1498,6 +1517,7 @@ export class AcpAgent implements Agent {
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
 			cwd: record.session.sessionManager.getCwd(),
+			goalController: record.goalController,
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
@@ -1568,7 +1588,17 @@ export class AcpAgent implements Agent {
 					await this.#waitForPromptEventHandlers(promptTurn);
 					if (!this.#ownsSettlement(record, promptTurn)) return;
 					this.#finishPrompt(record, { stopReason: "end_turn" });
+				} else if (record.goalController.hostDrivenContinuation && record.goalController.continuationWanted) {
+					await this.#driveGoalContinuations(record, promptTurn);
 				}
+				return;
+			}
+			if (
+				builtinResult.agentInvoked === true &&
+				record.goalController.hostDrivenContinuation &&
+				record.goalController.continuationWanted
+			) {
+				await this.#driveGoalContinuations(record, promptTurn);
 				return;
 			}
 			this.#finishPrompt(record, {
@@ -1590,6 +1620,8 @@ export class AcpAgent implements Agent {
 			await this.#waitForPromptEventHandlers(promptTurn);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, { stopReason: "end_turn" });
+		} else if (record.goalController.hostDrivenContinuation && record.goalController.continuationWanted) {
+			await this.#driveGoalContinuations(record, promptTurn);
 		}
 	}
 
@@ -1650,6 +1682,7 @@ export class AcpAgent implements Agent {
 		// settle — but the client's stop is still an explicit interrupt. Abort
 		// the run with the same bound as cancel cleanup instead of silently
 		// dropping it.
+		record.goalController.stopForHostAbort();
 		const timeoutGate = Promise.withResolvers<never>();
 		const timer = setTimeout(
 			() => timeoutGate.reject(new Error("ACP cancel cleanup timed out")),
@@ -1686,6 +1719,7 @@ export class AcpAgent implements Agent {
 		// finish, bounded by the `#finishCancelledAfterHandlers` deadline.
 		if (promptTurn.cancelRequested) return Promise.resolve();
 		promptTurn.cancelRequested = true;
+		record.goalController.stopForHostAbort();
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
 		const openToolCallIds = [...record.openToolCallIds];
@@ -2091,11 +2125,13 @@ export class AcpAgent implements Agent {
 		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
+				record.goalController.observe(event);
 				this.#handleLifetimeEvent(record, event);
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
+			await record.goalController.reconcile();
 			this.#sessions.set(record.protocolSessionId, record);
 			return record;
 		} catch (error) {
@@ -2112,6 +2148,9 @@ export class AcpAgent implements Agent {
 		return {
 			protocolSessionId,
 			session,
+			goalController: new GoalController(session, undefined, ACP_GOAL_CONTINUATION_MODE, {
+				hostDrivenContinuation: true,
+			}),
 			setToolUIContext,
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
@@ -2138,6 +2177,12 @@ export class AcpAgent implements Agent {
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
 		let notification: AcpLifetimeNotification;
+		if (event.type === "goal_updated") {
+			if (record.lifetimeUpdatesReady) {
+				this.#trackLifetimeDelivery(record, "goal_updated", this.#emitGoalState(record, event.goal));
+			}
+			return;
+		}
 		if (event.type === "auto_compaction_start") {
 			notification = {
 				method: "_omp/compaction/start",
@@ -2343,6 +2388,13 @@ export class AcpAgent implements Agent {
 			await this.#flushUnreportedTurnError(record, promptTurn, event);
 			await this.#emitEndOfTurnUpdates(record, promptTurn);
 			if (!settlementOwner) return;
+			if (
+				record.goalController.hostDrivenContinuation &&
+				(promptTurn.goalContinuationDriving || record.goalController.continuationWanted)
+			) {
+				// The goal driver settles the prompt after its continuation turns.
+				return;
+			}
 			await this.#waitForAcpPromptIdle(record, promptTurn);
 			if (promptTurn.cancelRequested) return;
 			await this.#waitForPromptEventHandlers(promptTurn, promptTurn.settlementHandler);
@@ -2361,6 +2413,41 @@ export class AcpAgent implements Agent {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
+		}
+	}
+
+	/**
+	 * Run host-driven goal continuation turns under the still-open client prompt turn,
+	 * then settle it once no further continuation is wanted. Every continuation turn's
+	 * events reach the same promptTurn subscription, and its `agent_end` handlers skip
+	 * settlement while this driver owns the prompt.
+	 */
+	async #driveGoalContinuations(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		if (!record.goalController.hostDrivenContinuation || promptTurn.goalContinuationDriving) return;
+		promptTurn.goalContinuationDriving = true;
+		try {
+			while (this.#ownsSettlement(record, promptTurn) && record.goalController.continuationWanted) {
+				const continued = await record.goalController.runHostContinuation();
+				if (!continued) break;
+			}
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			await this.#waitForAcpPromptIdle(record, promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			await this.#waitForPromptEventHandlers(promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			record.liveMessageId = undefined;
+			record.liveMessageProgress = undefined;
+			const outcome = promptTurn.latestTerminalOutcome ?? "end_turn";
+			if (outcome instanceof RequestError) {
+				this.#finishPrompt(record, undefined, outcome);
+				return;
+			}
+			this.#finishPrompt(record, {
+				stopReason: outcome,
+				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+			});
+		} finally {
+			promptTurn.goalContinuationDriving = false;
 		}
 	}
 
@@ -3147,12 +3234,24 @@ export class AcpAgent implements Agent {
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
+		const goal = record.session.getGoalModeState()?.goal;
 		await this.#connection.sessionUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
 				title: record.session.sessionName,
 				updatedAt: record.session.sessionManager.getHeader()?.timestamp,
+				...(goal ? { _meta: { "omp/goal": goalSnapshot(goal) } } : {}),
+			},
+		});
+	}
+
+	async #emitGoalState(record: ManagedSessionRecord, goal: Goal | null): Promise<void> {
+		await this.#connection.sessionUpdate({
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "session_info_update",
+				_meta: { "omp/goal": goalSnapshot(goal) },
 			},
 		});
 	}
@@ -3849,6 +3948,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
+		record.goalController.stopForHostAbort();
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;

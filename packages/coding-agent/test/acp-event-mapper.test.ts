@@ -6,6 +6,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import {
 	type AcpEventMapperOptions,
@@ -127,14 +128,34 @@ class ReplayTestSession {
 	skills: [] = [];
 	extensionRunner = undefined;
 	settings = Settings.isolated();
+	goalModeState: GoalModeState | undefined;
+	goalRuntime = {
+		clearAccounting: () => {},
+		onThreadResumed: async () => undefined,
+		buildContinuationPrompt: () => undefined,
+	} as unknown as AgentSession["goalRuntime"];
+	restrictToolNames = false;
+	isRunActive = false;
+	isSessionTransitioning = false;
+	hasAdmittedSubmission = false;
 
 	constructor(cwd: string, sessionDir?: string) {
 		this.sessionManager = SessionManager.create(cwd, sessionDir);
 		this.sessionId = this.sessionManager.getSessionId();
 	}
+	get isDisposed(): boolean {
+		return false;
+	}
 	getAvailableModels = () => [TEST_MODEL];
 	getAvailableThinkingLevels = () => [];
 	getPlanModeState = () => undefined;
+	getGoalModeState = (): GoalModeState | undefined => this.goalModeState;
+	setGoalModeState = (state: GoalModeState | undefined) => {
+		this.goalModeState = state;
+	};
+	getEnabledToolNames = (): string[] => [];
+	sendGoalModeContext = async () => {};
+	getTodoPhases = () => [];
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};
 	registerSessionChangeCallback = () => () => {};

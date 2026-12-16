@@ -51,6 +51,7 @@ import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
+import { handleGoalCommand } from "./goal-command";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
@@ -388,6 +389,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "goal",
 		icon: "goal",
 		description: "Toggle goal mode (persistent autonomous objective for this session)",
+		acpDescription: "Set and manage the goal",
+		acpInputHint: "[objective|show|pause|resume|drop|clear|budget]",
 		subcommands: subcommands({
 			set: ["Set or replace the goal", "<objective>"],
 			show: "Show current goal details",
@@ -398,6 +401,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		handle: handleGoalCommand,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
