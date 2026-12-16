@@ -507,6 +507,156 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		},
 	);
 
+	it("keeps the same journal after adopting an append-only replacement during synchronous repair", async () => {
+		using dir = TempDir.createSync("omp-adopt-swap-");
+		const { file, sessionId } = await createSession(dir.path());
+		const original = await fs.readFile(file, "utf8");
+		await fs.appendFile(file, '{"type":"message"\n');
+		const storage = new FileSessionStorage();
+		const manager = await openFile(file, dir.path(), storage);
+		const { notices, errors } = watch(manager);
+		const peer = {
+			type: "message",
+			id: "peer",
+			parentId: manager.getLeafId(),
+			timestamp: "2026-01-01T00:00:00Z",
+			message: userTurn("peer addition"),
+		};
+		const replacement = dir.join("next.jsonl");
+		await fs.writeFile(replacement, original + JSON.stringify(peer) + "\n");
+		const publish = storage.writeTextSync.bind(storage);
+		storage.writeTextSync = (...args) => {
+			storage.writeTextSync = publish;
+			storage.renameSync(replacement, file);
+			publish(...args);
+		};
+		try {
+			manager.appendMessage(userTurn("local addition"));
+			manager.flushSync();
+			expect(manager.getSessionFile()).toBe(file);
+			expect(manager.getSessionId()).toBe(sessionId);
+			expect(notices).toEqual([]);
+			expect(errors).toEqual([]);
+		} finally {
+			await manager.close();
+		}
+		const resumed = await openFile(file, dir.path());
+		try {
+			expect(userTurnsOf(resumed.getEntries())).toEqual([before, "peer addition", "local addition"]);
+			expect(userTurnsOf(resumed.getBranch())).toEqual([before, "local addition"]);
+		} finally {
+			await resumed.close();
+		}
+	});
+
+	it.each(["replacement", "in-place edit"])(
+		"does not publish an older snapshot over a peer %s during conflict recovery",
+		async mode => {
+			using dir = TempDir.createSync("omp-reread-identity-");
+			const { file, sessionId } = await createSession(dir.path());
+			const storage = new FileSessionStorage();
+			const manager = await openFile(file, dir.path(), storage);
+			const first = {
+				type: "message",
+				id: "peer",
+				parentId: manager.getLeafId(),
+				timestamp: "2026-01-01T00:00:00Z",
+				message: userTurn("version one"),
+			};
+			await fs.appendFile(file, JSON.stringify(first) + "\n");
+			const read = storage.readText.bind(storage);
+			const original = await read(file);
+			const updated = original.replace("version one", "version two");
+			expect(updated).not.toBe(original);
+			storage.readText = async p => {
+				storage.readText = read;
+				const snapshot = await read(p);
+				if (mode === "replacement") {
+					await fs.writeFile(file + ".new", updated);
+					await fs.rename(file + ".new", file);
+				} else {
+					await fs.writeFile(file, updated);
+					await fs.utimes(file, 1, 1);
+				}
+				return snapshot;
+			};
+			try {
+				await manager.rewriteEntries();
+				await manager.flush();
+			} finally {
+				await manager.close();
+			}
+			expect(await read(file)).toBe(updated);
+			expect(manager.getSessionFile()).not.toBe(file);
+			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+			await expectResumedBranch(fileOf(manager), dir.path(), [before]);
+		},
+	);
+
+	it.each([
+		["rewrite", "resume", "edit"],
+		["rename", "resume", "edit"],
+		["rewrite", "resume", "touch"],
+		["rename", "resume", "touch"],
+		["rewrite", "append", "edit"],
+		["rename", "append", "edit"],
+		["rewrite", "append", "touch"],
+		["rename", "append", "touch"],
+	] as const)("checks the journal before %s after %s and a same-size %s", async (operation, previous, change) => {
+		using dir = TempDir.createSync("omp-equal-in-place-");
+		const { file, sessionId } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		if (previous === "append") {
+			manager.appendMessage(userTurn("local turn"));
+			await manager.flush();
+		}
+		const original = await fs.readFile(file, "utf8");
+		const peer = original.replace(before, "X".repeat(before.length));
+		if (change === "edit") await fs.writeFile(file, peer);
+		await fs.utimes(file, 1, 1);
+		try {
+			if (operation === "rename") await manager.setSessionName("Renamed", "user");
+			else await manager.rewriteEntries();
+		} finally {
+			await manager.close();
+		}
+		if (change === "touch") {
+			expect(manager.getSessionId()).toBe(sessionId);
+			expect(fileOf(manager)).toBe(file);
+			await expectResumedBranch(file, dir.path(), previous === "append" ? [before, "local turn"] : [before]);
+			if (operation === "rename") {
+				expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.title).toBe("Renamed");
+			}
+		} else {
+			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+			const local = await fs.readFile(fileOf(manager), "utf8");
+			expect(local).toContain(before);
+			if (previous === "append") expect(local).toContain("local turn");
+			if (operation === "rename") expect(parseSessionContent(local).titleSlot?.title).toBe("Renamed");
+		}
+	});
+
+	it("keeps intentional entry edits on the journal after a title-slot write", async () => {
+		using dir = TempDir.createSync("omp-rename-then-edit-");
+		const { file, sessionId } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		try {
+			await manager.setSessionName("First title", "user");
+			await manager.setSessionName("Confirmed title", "user");
+			const entry = manager.getEntries().find(entry => entry.type === "message");
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "intentional edit";
+			await manager.rewriteEntries();
+		} finally {
+			await manager.close();
+		}
+		expect(manager.getSessionId()).toBe(sessionId);
+		const saved = parseSessionContent(await fs.readFile(file, "utf8"));
+		expect(saved.titleSlot?.title).toBe("Confirmed title");
+		expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual(["intentional edit"]);
+	});
+
 	it("retains concurrent append-only entries before opening its writer", async () => {
 		using dir = TempDir.createSync("omp-reader-append-");
 		const { file } = await createSession(dir.path());

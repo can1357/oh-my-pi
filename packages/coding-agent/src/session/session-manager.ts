@@ -1258,7 +1258,8 @@ interface SessionManagerStateSnapshot {
 				dev: bigint;
 				entryCount: number;
 				header: SessionHeader;
-				loadedSlot?: string;
+				slot?: string;
+				verifySlot?: boolean;
 				mtimeNs?: bigint;
 				adoptedLeaf?: string | null;
 		  }
@@ -1757,9 +1758,9 @@ export class SessionManager {
 		const map = (value: string): string => remapMovePath(value, paths);
 		if (this.#sessionFile) {
 			this.#sessionFile = map(this.#sessionFile);
-			const loadedSlot = this.#publishedIdentity?.loadedSlot;
+			const verifySlot = this.#publishedIdentity?.verifySlot;
 			this.#recordJournalBaseline(this.#sessionFile);
-			if (this.#publishedIdentity) this.#publishedIdentity.loadedSlot = loadedSlot;
+			if (this.#publishedIdentity) this.#publishedIdentity.verifySlot = verifySlot;
 			this.#expectedDiskSize = this.#storage.existsSync(this.#sessionFile)
 				? this.#storage.statSync(this.#sessionFile).size
 				: null;
@@ -1889,19 +1890,19 @@ export class SessionManager {
 		}
 		if (this.#storage.hasSessionClaim?.(claim.sessionId, this.#sessionFile) === false) return "lease-lost";
 		const baseline = this.#publishedIdentity;
-		if (baseline?.loadedSlot && this.#sessionFile && this.#expectedDiskSize !== null) {
+		if (baseline?.verifySlot && baseline.slot && this.#sessionFile && this.#expectedDiskSize !== null) {
 			try {
 				const slot = peekFileSync(this.#sessionFile, SESSION_TITLE_SLOT_BYTES, bytes =>
 					new TextDecoder().decode(bytes),
 				);
-				if (slot !== baseline.loadedSlot) {
+				if (slot !== baseline.slot) {
 					const parsed = parseTitleSlotLine(slot);
-					if (!parsed || serializeTitleSlot(parsed) !== baseline.loadedSlot) return "replaced";
+					if (!parsed || serializeTitleSlot(parsed) !== baseline.slot) return "replaced";
 				}
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
-			baseline.loadedSlot = undefined;
+			baseline.verifySlot = false;
 		}
 	}
 
@@ -1943,7 +1944,11 @@ export class SessionManager {
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return false;
 		const baseline = this.#publishedIdentity?.header ?? this.#header;
 		if (!titleSlot) return !this.#hasTitleSlot && Bun.deepEquals(header, baseline);
-		if (!this.#hasTitleSlot || serializeTitleSlot(titleSlot) !== this.#titleSlotLine()) return false;
+		if (
+			!this.#hasTitleSlot ||
+			serializeTitleSlot(titleSlot) !== (this.#publishedIdentity?.slot ?? this.#titleSlotLine())
+		)
+			return false;
 		return Bun.deepEquals(header, { ...baseline, title: header.title, titleSource: header.titleSource });
 	}
 
@@ -1983,7 +1988,11 @@ export class SessionManager {
 	 * parents are entries both writers loaded), the active leaf stays this
 	 * session's, and the retried rewrite republishes them with the rest.
 	 */
-	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
+	#adoptForeignEntries(
+		foreign: readonly SessionEntry[],
+		diskSize: number,
+		identity: SessionLoadResult["sourceIdentity"],
+	): void {
 		const leaf = this.#index.leafId();
 		const retained = this.#publishedIdentity?.entryCount ?? this.#entries.length;
 		const pending = foreign.length && retained < this.#entries.length ? this.#entries.splice(retained) : undefined;
@@ -2001,7 +2010,7 @@ export class SessionManager {
 			this.#bodyRevision++;
 		}
 		this.#index.setLeaf(leaf);
-		if (this.#sessionFile) this.#recordJournalBaseline(this.#sessionFile, retained + adopted);
+		this.#recordJournalBaseline(identity, retained + adopted);
 		if (adopted && !pending && this.#publishedIdentity) this.#publishedIdentity.adoptedLeaf = leaf;
 		this.#expectedDiskSize = diskSize;
 		if (adopted > 0)
@@ -2028,8 +2037,10 @@ export class SessionManager {
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		if (!this.#storage.readTextSync) return undefined;
+		let identity: SessionLoadResult["sourceIdentity"];
 		let content: string | Buffer;
 		try {
+			identity = this.#journalIdentity(contested);
 			const text =
 				this.#storage.readTextSync === FileSessionStorage.prototype.readTextSync
 					? undefined
@@ -2043,7 +2054,7 @@ export class SessionManager {
 		const foreign = this.#foreignEntriesIn(content);
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content));
+		this.#adoptForeignEntries(foreign, Buffer.byteLength(content), identity);
 		return contested;
 	}
 
@@ -2053,8 +2064,10 @@ export class SessionManager {
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		const epoch = this.#diskEpoch;
+		let identity: SessionLoadResult["sourceIdentity"];
 		let content: string | Buffer;
 		try {
+			identity = this.#journalIdentity(contested);
 			const text =
 				this.#storage.readText === FileSessionStorage.prototype.readText
 					? undefined
@@ -2072,7 +2085,7 @@ export class SessionManager {
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content));
+		this.#adoptForeignEntries(foreign, Buffer.byteLength(content), identity);
 		return contested;
 	}
 
@@ -2434,19 +2447,27 @@ export class SessionManager {
 		return stat && { ino: stat.ino, dev: stat.dev, size: Number(stat.size), mtimeNs: stat.mtimeNs };
 	}
 
+	#matchesRetainedJournal(file: string): boolean {
+		const snapshot = this.#storage.readTextSync?.(file);
+		return snapshot !== undefined && readColdTransiently(() => this.#foreignEntriesIn(snapshot))?.length === 0;
+	}
+
 	#rewriteContinuationReason(): SessionPersistenceNotice["reason"] | undefined {
 		const reason = this.#continuationReason();
 		if (reason || this.#released || this.#sessionFileRelocating || !this.#sessionFile) return reason;
 		if (this.#expectedDiskSize === null) return;
 		const current = this.#journalIdentity(this.#sessionFile);
 		if (!current) return;
-		if (
-			(this.#publishedIdentity &&
-				current.size === this.#expectedDiskSize &&
-				(current.ino !== this.#publishedIdentity.ino || current.dev !== this.#publishedIdentity.dev)) ||
-			(this.#claimRebound() && current.size !== this.#expectedDiskSize)
-		)
-			return "replaced";
+		const baseline = this.#publishedIdentity;
+		if (current.size !== this.#expectedDiskSize) {
+			if (this.#claimRebound()) return "replaced";
+		} else if (baseline) {
+			if (current.ino !== baseline.ino || current.dev !== baseline.dev) return "replaced";
+			if (baseline.mtimeNs !== undefined && baseline.mtimeNs !== current.mtimeNs) {
+				if (!this.#matchesRetainedJournal(this.#sessionFile)) return "replaced";
+				baseline.mtimeNs = current.mtimeNs;
+			}
+		}
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 	}
 
@@ -2464,15 +2485,16 @@ export class SessionManager {
 	}
 
 	#recordJournalBaseline(
-		file: string,
+		source: string | SessionLoadResult["sourceIdentity"],
 		entryCount = this.#entries.length,
 		header = this.#publishedIdentity?.header ?? this.#header,
 	): void {
-		const identity = this.#journalIdentity(file);
+		const identity = typeof source === "string" ? this.#journalIdentity(source) : source;
 		this.#publishedIdentity = identity && {
 			ino: identity.ino,
 			dev: identity.dev,
 			mtimeNs: identity.mtimeNs,
+			slot: typeof source === "string" ? this.#titleSlotLine() : this.#publishedIdentity?.slot,
 			header: { ...header },
 			entryCount,
 		};
@@ -2499,10 +2521,10 @@ export class SessionManager {
 	#lineFor(entry: FileEntry): string {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
-	#recordDurableAppend(line: string): void {
+	#recordDurableAppend(line: string, writer: SessionStorageWriter): void {
 		if (this.#publishedIdentity) {
 			this.#publishedIdentity.entryCount = this.#entries.length;
-			this.#publishedIdentity.mtimeNs = undefined;
+			this.#publishedIdentity.mtimeNs = writer.lastAppendMtimeNs;
 		}
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
 	}
@@ -2695,13 +2717,11 @@ export class SessionManager {
 		}
 
 		const guardedPath = targetPath;
-		let expectedIdentity: { ino: bigint; dev: bigint } | null | undefined;
-		try {
-			const stat = fs.statSync(targetPath, { bigint: true });
-			expectedIdentity = { ino: stat.ino, dev: stat.dev };
-		} catch {
-			expectedIdentity = null;
-		}
+		const captureIdentity = () => {
+			if (!(this.#storage instanceof FileSessionStorage)) return null;
+			const stat = fs.statSync(guardedPath, { bigint: true, throwIfNoEntry: false });
+			return stat ? { ino: stat.ino, dev: stat.dev } : null;
+		};
 
 		if (this.#storage.hasDirectorySync?.(path.dirname(targetPath)) === false) {
 			// The journal directory is gone (a session delete took it while this
@@ -2714,6 +2734,7 @@ export class SessionManager {
 		}
 
 		try {
+			let expectedIdentity = captureIdentity();
 			const reason = observedLoss ?? this.#rewriteContinuationReason();
 			if (reason) targetPath = this.#moveOffSessionFile(reason);
 			let body = this.#serializeBody();
@@ -2740,11 +2761,7 @@ export class SessionManager {
 					const lostReason =
 						err instanceof SessionFileReplacedError ? (refused ?? this.#rewriteContinuationReason()) : undefined;
 					let identityRefused = false;
-					if (
-						err instanceof SessionFileReplacedError &&
-						targetPath === guardedPath &&
-						expectedIdentity !== undefined
-					) {
+					if (err instanceof SessionFileReplacedError && targetPath === guardedPath) {
 						try {
 							const stat = fs.statSync(targetPath, { bigint: true });
 							identityRefused =
@@ -2761,6 +2778,8 @@ export class SessionManager {
 						body = this.#serializeBody();
 						continue;
 					}
+					if (err instanceof SessionWriteConflictError && targetPath === guardedPath)
+						expectedIdentity = captureIdentity();
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
 					if (!retryPath) throw err;
 					targetPath = retryPath;
@@ -3194,7 +3213,7 @@ export class SessionManager {
 				writer.appendSync(text);
 				if (generation !== undefined && writer.bindingGeneration?.() !== generation && this.#continueOnConflict())
 					return;
-				this.#recordDurableAppend(text);
+				this.#recordDurableAppend(text, writer);
 				return;
 			} catch (error) {
 				if (this.#continueOnConflict()) return;
@@ -3236,7 +3255,7 @@ export class SessionManager {
 		const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
 		void confirmed
 			.then(() => {
-				if (current()) this.#recordDurableAppend(text);
+				if (current()) this.#recordDurableAppend(text, writer);
 			})
 			.catch(err => {
 				if (!current()) return;
@@ -3330,7 +3349,7 @@ export class SessionManager {
 							await writer.append(line);
 							if (current()) loss = this.#rewriteContinuationReason();
 							lineLanded = !loss && current();
-							if (lineLanded) this.#recordDurableAppend(line);
+							if (lineLanded) this.#recordDurableAppend(line, writer);
 						}
 					}
 					if (lineLanded && current()) {
@@ -3340,9 +3359,14 @@ export class SessionManager {
 								titleRefused = !canPublish();
 								return !titleRefused;
 							},
+							onWritten: mtimeNs => {
+								if (current() && this.#publishedIdentity) this.#publishedIdentity.mtimeNs = mtimeNs;
+							},
 						});
 						if (!titleRefused) {
 							published = true;
+							if (current() && this.#publishedIdentity)
+								this.#publishedIdentity.slot = serializeTitleSlot(update);
 							if (!this.#released && this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 							return;
 						}
@@ -4023,7 +4047,8 @@ export class SessionManager {
 			...loaded.sourceIdentity,
 			header: { ...header },
 			entryCount: this.#entries.length,
-			loadedSlot: titleSlot && serializeTitleSlot(titleSlot),
+			slot: titleSlot && serializeTitleSlot(titleSlot),
+			verifySlot: !!titleSlot,
 		};
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#expectedDiskSize = sourceSize;
@@ -4264,8 +4289,7 @@ export class SessionManager {
 		if (!current) return;
 		if (current.ino === baseline.ino && current.dev === baseline.dev && current.size === this.#expectedDiskSize) {
 			if (current.mtimeNs === baseline.mtimeNs && !this.#claimRebound()) return;
-			const snapshot = this.#storage.readTextSync?.(file);
-			if (snapshot !== undefined && readColdTransiently(() => this.#foreignEntriesIn(snapshot))?.length === 0) {
+			if (this.#matchesRetainedJournal(file)) {
 				baseline.mtimeNs = current.mtimeNs;
 				this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 				return;

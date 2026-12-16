@@ -116,6 +116,7 @@ export interface SessionStorageWriter {
 	isOpen(): boolean;
 	close(): Promise<void>;
 	getError(): Error | undefined;
+	readonly lastAppendMtimeNs?: bigint;
 	/** Broker binding generation of the writer lease, bumped on every rebind; undefined without a broker lease. */
 	bindingGeneration?(): number | undefined;
 }
@@ -259,11 +260,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(
-		path: string,
-		update: SessionTitleUpdate,
-		options?: { commitGuard?: () => boolean },
-	): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionTitleWriteOptions): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
 
@@ -364,6 +361,11 @@ export interface SessionStorage {
 	drain(): Promise<void>;
 }
 
+interface SessionTitleWriteOptions {
+	commitGuard?: () => boolean;
+	onWritten?: (mtimeNs: bigint) => void;
+}
+
 interface SessionWriterOptions {
 	flags?: "a" | "w";
 	appendExistingOnly?: boolean;
@@ -386,6 +388,7 @@ const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandl
 });
 
 class FileSessionStorageWriter implements SessionStorageWriter {
+	lastAppendMtimeNs?: bigint;
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
 	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
@@ -604,6 +607,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				if (generation !== this.#leaseGeneration) this.#assertDescriptorKeptAcrossLeaseLoss();
 				this.#leaseGeneration = generation;
 				this.#writeNow(line, this.#reopenIfReplaced());
+				this.lastAppendMtimeNs = fs.fstatSync(this.#fd, { bigint: true }).mtimeNs;
 			} else {
 				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			}
@@ -892,7 +896,7 @@ export class FileSessionStorage implements SessionStorage {
 	async updateSessionTitle(
 		fpath: string,
 		update: SessionTitleUpdate,
-		options?: { commitGuard?: () => boolean },
+		options?: SessionTitleWriteOptions,
 	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
@@ -906,6 +910,7 @@ export class FileSessionStorage implements SessionStorage {
 					if (written === 0) throw new Error("Short write");
 					offset += written;
 				}
+				options?.onWritten?.(fs.fstatSync(fd, { bigint: true }).mtimeNs);
 			} finally {
 				fs.closeSync(fd);
 			}
@@ -1682,7 +1687,7 @@ export class MemorySessionStorage implements SessionStorage {
 	async updateSessionTitle(
 		path: string,
 		update: SessionTitleUpdate,
-		options?: { commitGuard?: () => boolean },
+		options?: SessionTitleWriteOptions,
 	): Promise<void> {
 		if (options?.commitGuard && !options.commitGuard()) return;
 		const entry = this.#requireEntry(path);
