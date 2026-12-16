@@ -224,6 +224,10 @@ async function runSharedRootCase({
 		expect(await locating).toBe(path.join(latest, "Worker.md"));
 		expect((await resolving).content).toBe("revised");
 		expect((await handler.resolve(url, context)).content).toBe("revised report");
+		await Bun.write(path.join(latest, "Old.json"), JSON.stringify({ answer: "wrong directory" }));
+		await Bun.write(path.join(rootArtifactsDir, "Old.md"), "report with a separate payload");
+		await Bun.write(path.join(rootArtifactsDir, "Old.json"), JSON.stringify({ answer: "accepted" }));
+		expect((await handler.resolve(new URL("agent://Old/answer") as never, context)).content).toBe("accepted");
 	}
 	if (custom) {
 		expect(

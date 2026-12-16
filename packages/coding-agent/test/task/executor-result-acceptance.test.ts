@@ -270,38 +270,56 @@ describe("runSubprocess result acceptance", () => {
 	const runOnce = (signal?: AbortSignal) =>
 		runSubprocess({ cwd: "/tmp", agent: taskAgent, task: "do the work", index: 0, id: AGENT_ID, signal });
 
-	it("publishes both result files when a parent continuation starts during the sidecar write", async () => {
-		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
-		const next = path.join(artifactsDir, "next");
-		const harness = createHarness();
-		mockCreateAgentSession(() => {
-			registerRunning(harness.session);
-			return harness.session;
-		});
-		const data = { report: "new verdict" };
-		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
-			harness.emitTerminalYield(data);
-			return true;
-		});
-		// The old root is still current when publication starts. The copy misses
-		// both files, and the parent switches before the last write returns.
-		const persist = artifacts.writeArtifact;
-		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
-			const bytes = await persist(file, content);
-			if (file === path.join(artifactsDir, `${AGENT_ID}.json`)) {
-				parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
-			}
-			return bytes;
-		});
-
-		const result = await runSubprocess(
-			executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
-		);
-
-		expect(result.outputPath).toBe(path.join(next, `${AGENT_ID}.md`));
-		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).json()).toEqual(data);
-		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
-	});
+	it.each(["written", "unwritable", "copied markdown", "parent closed", "second continuation"])(
+		"reports a reachable result pair as the parent continues: %s",
+		async outcome => {
+			const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+			const next = path.join(artifactsDir, "next");
+			const markdown = `${AGENT_ID}.md`;
+			const sidecar = `${AGENT_ID}.json`;
+			const harness = createHarness();
+			mockCreateAgentSession(() => {
+				registerRunning(harness.session);
+				return harness.session;
+			});
+			const data = { report: "new verdict" };
+			vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+				harness.emitTerminalYield(data);
+				return true;
+			});
+			const persist = artifacts.writeArtifact;
+			vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+				if (outcome === "second continuation" && file === path.join(next, "again", markdown))
+					throw new Error("Last directory unavailable");
+				if (file === path.join(next, markdown) && outcome !== "written" && outcome !== "second continuation") {
+					if (outcome === "parent closed")
+						parent.adoptContinuation(path.join(next, "local"), null, Promise.resolve());
+					throw new Error("Continuation cannot write markdown");
+				}
+				const bytes = await persist(file, content);
+				if (outcome === "copied markdown" && file === path.join(artifactsDir, markdown)) {
+					await writeAccepted(next, content, JSON.stringify({ report: "previous verdict" }));
+				}
+				if (file === path.join(artifactsDir, sidecar)) {
+					parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+				}
+				if (outcome === "second continuation" && file === path.join(next, sidecar)) {
+					parent.adoptContinuation(path.join(next, "again", "local"), path.join(next, "again"), Promise.resolve());
+				}
+				return bytes;
+			});
+			const result = await runSubprocess(
+				executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
+			);
+			const published = outcome === "written" || outcome === "copied markdown" ? next : artifactsDir;
+			const output = path.join(published, markdown);
+			expect(result.outputPath).toBe(output);
+			expect(result.outputMeta?.charCount).toBe(result.output.length);
+			expect(AgentRegistry.global().get(AGENT_ID)?.history?.outputPath).toBe(output);
+			expect(await Bun.file(output).json()).toEqual(data);
+			expect(await Bun.file(path.join(published, sidecar)).json()).toEqual(data);
+		},
+	);
 
 	it("launch-captured result-dir: publishes a worker-created run in the continuation dir when the parent continues before delivery", async () => {
 		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);

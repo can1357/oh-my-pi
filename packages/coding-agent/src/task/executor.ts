@@ -3730,7 +3730,12 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 					if (!current) break;
 					if (dir !== current) continue;
 				}
-				await writeArtifact(candidatePath, rawOutput);
+				const copy =
+					outputPath &&
+					(await Bun.file(candidatePath)
+						.text()
+						.catch(() => undefined));
+				if (copy === undefined || copy !== rawOutput) await writeArtifact(candidatePath, rawOutput);
 			} catch (error) {
 				const current = liveResultDirectory(binding);
 				if (current && dir !== current) continue;
@@ -3744,13 +3749,15 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			// Finish the pair wherever the markdown landed, even if we must republish it in a new root.
 			await updateResultSidecar(id, path.join(dir, `${id}.json`), finalized.structuredOutput);
 			const current = resultRoot();
-			if (current && dir !== current) continue;
+			if (current && dir !== current) {
+				outputPath ??= candidatePath;
+				continue;
+			}
 			outputPath = candidatePath;
-			outputMeta = {
-				lineCount: rawOutput.split("\n").length,
-				charCount: rawOutput.length,
-			};
 			break;
+		}
+		if (outputPath) {
+			outputMeta = { lineCount: rawOutput.split("\n").length, charCount: rawOutput.length };
 		}
 	}
 

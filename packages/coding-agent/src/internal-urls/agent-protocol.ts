@@ -810,8 +810,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * of available ids gathered from the scanned dirs for the not-found message.
 	 */
 	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
-		const byId = new Map<string, string>();
-		const jsonById = new Map<string, string>();
+		const availableIds = new Set<string>();
 		let anyDirExists = false;
 		for (const dir of dirs) {
 			let files: string[];
@@ -822,27 +821,21 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				throw err;
 			}
 			anyDirExists = true;
-			for (const f of files) {
-				if (f.endsWith(".json")) {
-					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
-					continue;
-				}
-				if (!f.endsWith(".md")) continue;
-				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+			const markdown = `${id}.md`;
+			if (files.includes(markdown)) {
+				const sidecar = `${id}.json`;
+				return {
+					foundPath: path.join(dir, markdown),
+					jsonPath: files.includes(sidecar) ? path.join(dir, sidecar) : undefined,
+					anyDirExists,
+					availableIds,
+				};
+			}
+			for (const name of files) {
+				if (name.endsWith(".md")) availableIds.add(name.slice(0, -3));
 			}
 		}
-		const availableIds = new Set(byId.keys());
-		const foundPath = byId.get(id);
-		if (!foundPath) return { anyDirExists, availableIds };
-		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a first-hit sidecar
-		// from the other root would answer with a foreign agent's payload
-		// (see the `preferredDir` comment above and caller-root-ab.test.ts).
-		const sidecar = jsonById.get(id);
-		const jsonPath = sidecar && path.dirname(sidecar) === path.dirname(foundPath) ? sidecar : undefined;
-		return { foundPath, jsonPath, anyDirExists, availableIds };
+		return { anyDirExists, availableIds };
 	}
 
 	async complete(): Promise<UrlCompletion[]> {
