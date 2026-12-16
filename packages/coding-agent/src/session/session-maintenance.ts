@@ -1123,6 +1123,8 @@ export class SessionMaintenance {
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				dedupeIdentical: dedupeIdenticalResults,
+				// A reference Spotlight collapsed for the model cannot vouch for the copies it would blank.
+				modelEntries: dedupeIdenticalResults ? this.#host.sessionManager.getModelBranchView() : undefined,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
 				// Never re-write summarized-away entries; only flush the whole sent
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).

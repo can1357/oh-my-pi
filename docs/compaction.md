@@ -289,6 +289,7 @@ When a later assistant turn repeats a tool call (same tool, same input as the to
 - Results without a digest are never deduped, neither blanked nor used as the newer reference: results recorded before digests existed (a resumed session from an earlier version keeps them whole), results written outside the loop, and results whose input has no canonical form.
 - Kept: results under `MIN_DEDUPE_TOKENS` (50, like `MIN_PRUNE_TOKENS`), error results (never deduped nor used as the newer reference), protected tools (skill reads, the plan file), spill recovery reads, and duplicates issued in parallel by one assistant turn.
 - Precedence: supersede, then useless, then dedupe. A result claimed by an earlier pass gets that pass's notice and cannot serve as a dedupe reference; already-pruned notices are never results.
+- The newest copy vouches for the older ones only while the model still reads it whole: when Spotlight or shake has collapsed or rewritten it in the model's view, the older copies stay.
 
 ### Boundary and cut-point logic
 

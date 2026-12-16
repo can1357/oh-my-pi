@@ -845,4 +845,35 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(text(first[1])).toBe(STATUS_OUTPUT);
 		expect(prunedAt(first[1])).toBeUndefined();
 	});
+
+	test("a reference the model reads collapsed keeps the older copy whole", () => {
+		const first = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0);
+		const second = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
+		const entries = [...first, ...second];
+		const newer = second[1] as SessionMessageEntry;
+		const collapsed: SessionMessageEntry = {
+			...newer,
+			message: {
+				...(newer.message as ToolResultMessage),
+				content: [{ type: "text", text: "[bash call collapsed]" }],
+				collapsedStub: true,
+			},
+		};
+		const modelEntries = entries.map(entry => (entry === newer ? collapsed : entry));
+
+		expect(dedupe(entries, { modelEntries }).prunedCount).toBe(0);
+		expect(text(first[1])).toBe(STATUS_OUTPUT);
+	});
+
+	test("a reference the model reads as a projected copy with the same content still vouches", () => {
+		const first = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0);
+		const second = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
+		const entries = [...first, ...second];
+		const newer = second[1] as SessionMessageEntry;
+		const projected: SessionMessageEntry = { ...newer, message: { ...(newer.message as ToolResultMessage) } };
+		const modelEntries = entries.map(entry => (entry === newer ? projected : entry));
+
+		expect(dedupe(entries, { modelEntries }).prunedCount).toBe(1);
+		expect(text(first[1])).toBe(dedupedNotice("bash"));
+	});
 });

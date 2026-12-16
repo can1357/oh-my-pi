@@ -173,6 +173,15 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 */
 	dedupeIdentical?: boolean;
 	/**
+	 * The branch as the model reads it (model-only edits such as Spotlight
+	 * collapses applied), index-aligned with the pruned entries. When given, a
+	 * dedupe reference vouches for older copies only while its copy here still
+	 * shows the same content: a collapsed or rewritten reference cannot stand in
+	 * for the copies it would blank. Absent, the pruned entries are what the
+	 * model reads.
+	 */
+	modelEntries?: readonly SessionEntry[];
+	/**
 	 * Prune a candidate now when all messages after it total at most this many
 	 * estimated tokens and it sits within
 	 * {@link CacheLookbackConfig.cacheLookbackPositions}. Default 8 000.
@@ -495,6 +504,7 @@ function collectDuplicateResults(
 	toolCalls: SentToolCalls,
 	protectedTools: readonly ProtectedToolMatcher[],
 	exclude: ReadonlySet<ToolResultMessage>,
+	modelEntries: readonly SessionEntry[] | undefined,
 ): SupersedeCandidate[] {
 	interface Occurrence {
 		index: number;
@@ -557,12 +567,13 @@ function collectDuplicateResults(
 			}
 			group.push(occurrence);
 		}
-		for (const group of byContent.values()) {
+		for (const [identity, group] of byContent) {
 			if (group.length < 2) continue;
 			// The newest copy is the reference for every older one, and only while
 			// no later result for the same input differs from it.
 			const newest = group[group.length - 1];
 			if (newestByInput.get(`${newest.message.toolName}\0${newest.message.inputDigest}`) !== newest.index) continue;
+			if (modelEntries && !modelShowsReference(modelEntries[newest.index], newest.message, identity)) continue;
 			const newestTurn = newest.turn;
 			for (let k = group.length - 2; k >= 0; k--) {
 				const occurrence = group[k];
@@ -589,6 +600,30 @@ function collectDuplicateResults(
 		}
 	}
 	return candidates.sort((a, b) => a.index - b.index);
+}
+
+/** Whether the model's copy of a dedupe reference still shows its content (`identity`). */
+function modelShowsReference(
+	modelEntry: SessionEntry | undefined,
+	reference: ToolResultMessage,
+	identity: string,
+): boolean {
+	const seen = modelEntry && getToolResultMessage(modelEntry);
+	if (seen === reference) return true;
+	if (
+		!seen ||
+		seen.toolCallId !== reference.toolCallId ||
+		seen.prunedAt !== undefined ||
+		seen.collapsedAt !== undefined ||
+		seen.collapsedStub === true
+	) {
+		return false;
+	}
+	try {
+		return stableStringifyJson(seen.content) === identity;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -661,6 +696,7 @@ export function pruneSupersededToolResults(
 			toolCalls,
 			config.protectedTools,
 			exclude,
+			config.modelEntries,
 		)) {
 			candidates.push(candidate);
 		}
