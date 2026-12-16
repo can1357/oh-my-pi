@@ -10,6 +10,13 @@
  * {@link PtyConsoleModel} owns the screen: the runner feeds it the program's
  * output and reads `cursorAfterText()` for its input-wait heuristic; keys and
  * pastes leave through `onInput` as the bytes a terminal would send.
+ *
+ * A console with an `id` also takes `input=<id>` actions: the action's value
+ * goes to the program exactly as a paste does. The action names the console's
+ * body (whose `ref` carries the id), so a client answering a prompt from
+ * outside the pane (Tern's agent cards) cannot reach the editor or a dialog
+ * when the console closed, was minimized or was replaced first, as keys typed
+ * into the pane could. Node ids name a position, so the act carries the id.
  */
 import { type JSXNode, type KeyEvent, nativeRendering, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
@@ -42,6 +49,8 @@ const SHEET_COLS = 8;
 const FRAME_ROWS = 4;
 const KILL_ACTION = "kill";
 const MINIMIZE_ACTION = "minimize";
+/** `input=<id>`: the action's value is input for the program (a console with an id only). */
+const INPUT_ACTION = "input=";
 
 const CURSOR_KEYS: Readonly<Record<string, string>> = {
 	up: "A",
@@ -226,14 +235,18 @@ export function PtyConsole(props: {
 	readonly model: PtyConsoleModel;
 	/** Hide the sheet while the program runs on (offered while it runs, when set). */
 	readonly onMinimize?: () => void;
+	/** The console's id (the `console-N` of its job line); when set, `input=<id>` actions reach the program. */
+	readonly id?: string;
 }): JSXNode {
-	const { model, onMinimize } = props;
+	const { model, onMinimize, id } = props;
+	const inputAction = id === undefined ? undefined : `${INPUT_ACTION}${id}`;
 	// Tern's sheet names the console in its head and fixes the screen to the PTY grid.
 	const native = nativeRendering();
 	return (
 		<col
 			role={rowsRole("omp.overlay.console")}
 			gap="sm"
+			propRef={id}
 			term={(): PtyConsoleTerm => ({
 				command: model.command,
 				state: model.state(),
@@ -242,9 +255,11 @@ export function PtyConsole(props: {
 			})}
 			onKey={key => model.key(key)}
 			onPaste={paste => model.paste(paste.text)}
-			onAction={act => {
+			onAction={(act, event) => {
 				if (act === KILL_ACTION) model.kill();
 				else if (act === MINIMIZE_ACTION) onMinimize?.();
+				else if (act === inputAction && typeof event.value === "string" && event.value !== "")
+					model.paste(event.value);
 			}}
 		>
 			<row key="head" gap="sm" align="baseline" justify="between">
