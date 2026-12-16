@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -13,6 +14,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // The root arrives as argv so storage can never land in an inherited cwd such as the repo checkout.
 const root = process.argv[2];
 if (!root || root.startsWith("-")) throw new Error("fork-rpc-agent: expected the temp root as the first argument");
+// Modes that settings turn on by default arrive as a comma-separated list in the second argument.
+const defaultOn = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 process.chdir(root);
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -67,10 +70,16 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
+// Config values, not overrides: `/advisor off` must be able to turn the advisor off again.
+if (defaultOn.has("advisor")) {
+	cfgAdvisorEnabled.set(settings, true);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+}
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
-	settings: Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] }),
+	settings,
 	modelRegistry,
 	sideStreamFn: side.stream,
 });

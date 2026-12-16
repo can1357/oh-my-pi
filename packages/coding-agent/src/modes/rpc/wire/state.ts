@@ -5,9 +5,21 @@
  * are informational); decoders substitute the default when an older server
  * omits them.
  */
+import type { AdvisorRuntimeStatus } from "../../../advisor/config";
 import { absentAs, doc, type WireDefs } from "./dsl";
+import type { AdvisorStatus as WireAdvisorStatus } from "./rpc-wire.generated";
 
 const JSON_OBJECT = "Record<string, unknown>";
+
+/** Compile-time guard: the wire `AdvisorStatus` union must equal `AdvisorRuntimeStatus` both ways; a mismatch is `false`, which `Assert` rejects. */
+export type AdvisorStatusMatchesRuntime = Assert<
+	[WireAdvisorStatus] extends [AdvisorRuntimeStatus]
+		? [AdvisorRuntimeStatus] extends [WireAdvisorStatus]
+			? true
+			: false
+		: false
+>;
+type Assert<T extends true> = T;
 
 export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
@@ -101,6 +113,25 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	AdvisorStatus: doc(
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
+	),
+	AdvisorModel: doc(
+		{ provider: "string", id: "string" },
+		"The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.",
+	),
+	AdvisorInfo: doc(
+		{
+			name: "string",
+			status: "AdvisorStatus",
+			"model?": doc(
+				"AdvisorModel",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`; absent otherwise, so clients can tell whether an advisor can review.",
+			),
+		},
+		"One configured advisor: its name, runtime status, and resolved model.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -136,6 +167,17 @@ export const stateDefs = {
 		"usageLimit?": doc(
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
+		),
+		advisorEnabled: absentAs(
+			doc("boolean", "The advisor setting is on for this session, even when no advisor model resolved."),
+			false,
+		),
+		advisors: absentAs(
+			doc(
+				"AdvisorInfo[]",
+				"Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+			),
+			[],
 		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),

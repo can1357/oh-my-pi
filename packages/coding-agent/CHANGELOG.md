@@ -9,6 +9,7 @@
 
 ### Added
 
+- RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
 
 ### Changed
