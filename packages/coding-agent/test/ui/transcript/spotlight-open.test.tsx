@@ -57,25 +57,34 @@ function click(node: UiNode | undefined): void {
 	node?.handlers.onAction?.("spotlight", { type: "action", key: "", act: "spotlight", mods: [] });
 }
 
+/** Consecutive reads as the transcript groups them, in order, each settled with its trace (none: unshaped). */
+function presentReads(
+	ctx: InteractiveModeContext,
+	reads: readonly { readonly id: string; readonly path: string; readonly spotlight?: SpotlightDetails }[],
+): UiNode {
+	const group = ctx.presentReadGroup();
+	for (const { id, path } of reads) group.updateArgs({ path }, id);
+	for (const { id, spotlight } of reads) {
+		group.updateResult(
+			{ content: [{ type: "text", text: `${id} reduced` }], details: spotlight ? { spotlight } : {} },
+			false,
+			id,
+		);
+	}
+	group.seal();
+	return group.block.node;
+}
+
 /** Two consecutive reads as the transcript groups them (`a` then `b`, by `paths`), each settled with `spotlights`' trace. */
 function groupedReads(
 	ctx: InteractiveModeContext,
 	spotlights: Readonly<Record<"a" | "b", SpotlightDetails | undefined>>,
 	paths: Readonly<Record<"a" | "b", string>> = { a: "src/a.ts", b: "src/b.ts" },
 ): UiNode {
-	const reads = ctx.presentReadGroup();
-	reads.updateArgs({ path: paths.a }, "a");
-	reads.updateArgs({ path: paths.b }, "b");
-	for (const id of ["a", "b"] as const) {
-		const spotlight = spotlights[id];
-		reads.updateResult(
-			{ content: [{ type: "text", text: `${id} reduced` }], details: spotlight ? { spotlight } : {} },
-			false,
-			id,
-		);
-	}
-	reads.seal();
-	return reads.block.node;
+	return presentReads(ctx, [
+		{ id: "a", path: paths.a, spotlight: spotlights.a },
+		{ id: "b", path: paths.b, spotlight: spotlights.b },
+	]);
 }
 
 const READ_A: SpotlightDetails = { ...SHAPED, tool: "read" };
@@ -199,6 +208,41 @@ describe("grouped read Spotlight", () => {
 			{ kind: "open", spotlight: READ_B, reduced: "b reduced" },
 		]);
 		expect(text(find(node, "omp.tool.spotlight"))).toEndWith(`spotlight: saved ${formatNumber(55_000)} toks`);
+	});
+
+	it.each([
+		{
+			name: "a cost beyond the saving",
+			saved: [100, -500],
+			notice: `reshaped, +${formatNumber(400)} toks`,
+			mark: ` +${formatNumber(400)}`,
+		},
+		{
+			name: "two savings",
+			saved: [100, 500],
+			notice: `saved ${formatNumber(600)} toks`,
+			mark: ` ${formatNumber(600)}`,
+		},
+		{ name: "a cost cancelling the saving", saved: [100, -100], notice: "reshaped, +0 toks", mark: " +0" },
+	])("totals the applied reads' net savings on the notice and a row's mark: $name", ({ saved, notice, mark }) => {
+		setNativeRenderingForTest(true);
+		const ctx = createInteractiveModeContext();
+		const { original: _, ...bare } = READ_B;
+		// Two applied reads of one file share its row; a held-back read of another file would save 3K.
+		const node = presentReads(ctx, [
+			{ id: "a", path: "src/a.ts:1-5", spotlight: { ...READ_A, savedTokens: saved[0]! } },
+			{ id: "b", path: "src/a.ts:10-20", spotlight: { ...READ_B, savedTokens: saved[1]! } },
+			{ id: "c", path: "src/c.ts", spotlight: { ...bare, savedTokens: 3_000, holdout: true } },
+		]);
+
+		const notices = findAll(node, "omp.tool.spotlight");
+		expect(notices).toHaveLength(1);
+		expect(text(notices[0])).toEndWith(`spotlight: ${notice}`);
+		expect(text(notices[0])).not.toContain(formatNumber(3_000));
+		const rows = findAll(node, "omp.tool.file");
+		expect(rows).toHaveLength(2);
+		expect(text(find(rows[0]!, "omp.tool.spotlight.mark"))).toEndWith(mark);
+		expect(text(find(rows[1]!, "omp.tool.spotlight.mark"))).toBe(`${formatNumber(3_000)} held`);
 	});
 
 	it("draws no marks and no terminal rows outside a native host", () => {

@@ -890,7 +890,16 @@ export class TranscriptPresenter {
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
-				return result && !call.facts.partial() ? this.#spotlightNotice(call.id, result) : undefined;
+				const item = result && !call.facts.partial() ? spotlightItem(call.id, call.name, result) : undefined;
+				if (!item) return undefined;
+				return (
+					<SpotlightNotice
+						toolCallId={item.toolCallId}
+						spotlight={item.spotlight}
+						hidden={() => display.toolActivity() === "hidden"}
+						onOpen={() => this.#host.openSpotlight?.(item.spotlight, item.reduced)}
+					/>
+				);
 			};
 			return [<ToolBlock call={call} />, notice];
 		};
@@ -969,21 +978,6 @@ export class TranscriptPresenter {
 			pending.updateResult(change.result, false, change.id, at);
 			pending.seal();
 		}
-	}
-
-	/** The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. */
-	#spotlightNotice(toolCallId: string, result: ToolCallResult): JSXNode {
-		const spotlight = spotlightDetails(result.details);
-		if (!spotlight || !(spotlight.original || spotlight.holdout || spotlight.gated)) return undefined;
-		const reduced = result.content.map(part => part.text ?? "").join("");
-		return (
-			<SpotlightNotice
-				toolCallId={toolCallId}
-				spotlight={spotlight}
-				hidden={() => this.#host.display.toolActivity() === "hidden"}
-				onOpen={() => this.#host.openSpotlight?.(spotlight, reduced)}
-			/>
-		);
 	}
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool {
@@ -1081,30 +1075,33 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
-			// One notice for the group's shaped reads (Tern rolls it into its work fold); natively each shaped
-			// read's row (a read of several paths: its first) also carries a mark opening that read's own sheet.
+			// One inventory of the group's shaped results feeds both its one notice (Tern rolls it into its work fold)
+			// and, natively, the marks on its rows (a read of several paths: on its first), each opening that read's
+			// own sheet.
 			const openers: SpotlightOpeners = {
 				onOpen: (spotlight, reduced) => this.#host.openSpotlight?.(spotlight, reduced),
 				onChoose: items => this.#host.openSpotlightGroup?.(items),
 			};
-			const notice = (): JSXNode => {
-				const items: SpotlightGroupItem[] = [];
+			const items = computed(() => {
+				const shaped: SpotlightGroupItem[] = [];
 				for (const read of group.entries()) {
 					const item = read.result && spotlightItem(read.id, shortenPath(read.path), read.result);
-					if (item) items.push(item);
+					if (item) shaped.push(item);
 				}
 				const unattached = group.unattached();
 				if (unattached)
 					for (const [id, result] of unattached) {
 						const label = shortenPath(spotlightDetails(result.details)?.original?.path ?? id);
 						const item = spotlightItem(id, label, result);
-						if (item) items.push(item);
+						if (item) shaped.push(item);
 					}
-				return (
-					<GroupedSpotlightNotice items={items} hidden={() => display.toolActivity() === "hidden"} {...openers} />
-				);
-			};
-			return [ReadGroupBlock({ group, spotlight: () => (nativeRendering() ? openers : undefined) }), notice];
+				return shaped;
+			});
+			const notice = (): JSXNode => (
+				<GroupedSpotlightNotice items={items()} hidden={() => display.toolActivity() === "hidden"} {...openers} />
+			);
+			const spotlight = () => (nativeRendering() && items().length > 0 ? { items: items(), openers } : undefined);
+			return [ReadGroupBlock({ group, spotlight }), notice];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
 		const pending: PendingTool = {

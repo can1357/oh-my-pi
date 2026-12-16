@@ -184,19 +184,17 @@ export function spotlightItem(
 }
 
 /**
- * The totals of shaped `items`: the applied ones' savings (and net, negative when they cost more) apart from
- * what the held-back ones would save.
+ * The totals of shaped `items`: the applied ones' net savings (negative when reshaping cost more than it saved)
+ * apart from what the held-back ones would save.
  */
 function totalsOf(items: readonly SpotlightGroupItem[]): {
 	readonly applied: number;
 	readonly held: number;
-	readonly saved: number;
 	readonly net: number;
 	readonly wouldSave: number;
 } {
 	let applied = 0;
 	let held = 0;
-	let saved = 0;
 	let net = 0;
 	let wouldSave = 0;
 	for (const { spotlight } of items) {
@@ -206,11 +204,10 @@ function totalsOf(items: readonly SpotlightGroupItem[]): {
 			wouldSave += Math.max(0, saving);
 		} else {
 			applied++;
-			if (spotlight.original) saved += Math.max(0, saving);
 			net += saving;
 		}
 	}
-	return { applied, held, saved, net, wouldSave };
+	return { applied, held, net, wouldSave };
 }
 
 /** What activating shaped `items` does: open the only one with an original, or choose among several; none: nothing. */
@@ -222,34 +219,32 @@ function openerOf(items: readonly SpotlightGroupItem[], openers: SpotlightOpener
 }
 
 /**
- * The compact indicator: the star and the applied savings (`★ 1.2K`, `★ +40` when reshaping cost more), then
- * what held-back results would save, muted (`300 held`). One line, no unit: the hover card carries the words.
+ * The compact indicator: the star and the applied net savings (`★ 1.2K`, `★ +40` when reshaping cost more than it
+ * saved), then what held-back results would save, muted (`300 held`). One line, no unit: the hover card carries the
+ * words.
  */
 function compactSpans(items: readonly SpotlightGroupItem[]): TspSpan[] {
-	const { applied, held, saved, net, wouldSave } = totalsOf(items);
+	const { applied, held, net, wouldSave } = totalsOf(items);
 	const spans: TspSpan[] = [];
-	if (applied > 0) {
-		spans.push(starSpan(saved), { t: saved > 0 || net >= 0 ? ` ${formatNumber(saved)}` : ` +${formatNumber(-net)}` });
-	}
+	if (applied > 0) spans.push(starSpan(net), { t: net > 0 ? ` ${formatNumber(net)}` : ` +${formatNumber(-net)}` });
 	if (held > 0) spans.push({ t: `${applied > 0 ? " · " : ""}${formatNumber(wouldSave)} held`, s: "muted" });
 	return spans;
 }
 
 /**
- * The grouped notice line: exactly one amount, the applied savings, in a single notice's words
- * (`spotlight: saved 1.2K toks`). Held back only, no amount at all (`spotlight: held out`): the host totals the
- * numbers it reads off the line, and held-back files saved nothing. What they would save stays in the hover card
- * and the files' marks.
+ * The grouped notice line: exactly one amount, the applied results' net savings, in a single notice's words
+ * (`spotlight: saved 1.2K toks`, or `spotlight: reshaped, +40 toks` when they cost more than they saved). Held back
+ * only, no amount at all (`spotlight: held out`): the host totals the numbers it reads off the line, and held-back
+ * files saved nothing. What they would save stays in the hover card and the files' marks.
  */
 function groupSpans(items: readonly SpotlightGroupItem[]): TspSpan[] {
-	const { applied, saved, net } = totalsOf(items);
+	const { applied, net } = totalsOf(items);
 	if (applied === 0) {
 		const why = items.every(item => item.spotlight.gated) ? "kept whole for editing" : "held out";
 		return [{ t: `spotlight: ${why}` }];
 	}
-	const outcome =
-		saved > 0 || net >= 0 ? `saved ${formatNumber(saved)} toks` : `reshaped, +${formatNumber(-net)} toks`;
-	return [starSpan(saved), { t: `spotlight: ${outcome}` }];
+	const outcome = net > 0 ? `saved ${formatNumber(net)} toks` : `reshaped, +${formatNumber(-net)} toks`;
+	return [starSpan(net), { t: `spotlight: ${outcome}` }];
 }
 
 /** The hover card's totals: the notice's words, then what the held-back files would save. */
@@ -288,7 +283,7 @@ function indicatorCard(items: readonly SpotlightGroupItem[]): TspPropNode {
 
 /**
  * The one notice of a read group's shaped results (none: nothing). One result draws its own
- * {@link SpotlightNotice}; several share one line keyed by the first, carrying only the applied savings (none when
+ * {@link SpotlightNotice}; several share one line keyed by the first, carrying only the applied net savings (none when
  * every result was held back), what held-back ones would save in its hover card beside each file's outcome.
  * Activating it opens the only result with an original through `onOpen`, or hands several to `onChoose`.
  */
