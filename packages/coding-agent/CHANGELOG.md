@@ -15,12 +15,14 @@
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
+- Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp usage reset` and `/usage reset` take `<provider>/<credential id>:<credit id>` to spend exactly that saved reset, and refuse a target without one when the account holds resets that clear different limits (a full Claude reset next to a Fable-only one), or a named Claude grant that isn't the one Claude offers next ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 - Automatic Claude restores no longer spend a reset that clears more than the block needs while the account banks one, offered later, that clears only that (a full reset ahead of a Fable-only one on a Fable-only block); the session shows the command to spend it instead, and a blocked account whose reset clears only what blocks it is restored first ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 - The expiry banner's spend command for a Claude account names the expiring reset ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))

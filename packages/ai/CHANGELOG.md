@@ -5,10 +5,13 @@
 ### Added
 
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
+- Updating the managed `agy` binary deletes downloaded releases older than the previous one
 - Added `groupResetCreditsByClears`, which groups an account's spendable saved-reset credits by the limits they clear ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
+- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
 - `resets.redeem` no longer spends the Claude grant offered next when the target names no credit and the account holds grants that clear different limits; it returns `credit_choice_required` and spends nothing ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
