@@ -64,6 +64,9 @@ interface IndexEntry {
 	unconfirmed?: true;
 }
 
+type Readback = () => Promise<void>;
+type PathOperation = () => Promise<void | Readback>;
+
 interface EnqueueOptions {
 	trackDrain: boolean;
 	/**
@@ -227,6 +230,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			async () => {
 				if (commitGuard && !commitGuard()) return;
 				const entry = this.#durableEntry(path);
+				if (entry.unconfirmed) {
+					const content = await this.#retainedContent(path, entry.size);
+					if (commitGuard && !commitGuard()) return;
+					return this.#writeRetained(path, overlayTitleSlotContent(content, update), entry, {
+						mtimeMs,
+						title: update,
+					});
+				}
 				await this.#backend.updateSessionTitle(path, update, mtimeMs);
 				entry.slot.value = update;
 				entry.mtimeMs = mtimeMs;
@@ -496,6 +507,40 @@ export class IndexedSessionStorage implements SessionStorage {
 		return { mtimeMs, previous, appended };
 	}
 
+	async #writeRetained(
+		path: string,
+		content: string,
+		previous: IndexEntry,
+		{
+			mtimeMs,
+			title = previous.slot.value,
+			appended = previous,
+		}: { mtimeMs: number; title?: SessionTitleUpdate; appended?: IndexEntry },
+	): Promise<void | Readback> {
+		const confirm = () => {
+			appended.unconfirmed = undefined;
+			appended.slot.value = title;
+			appended.mtimeMs = mtimeMs;
+		};
+		try {
+			await this.#backend.writeFull(path, content, mtimeMs, title, previous.size);
+		} catch (error) {
+			return async () => {
+				const actual = await this.#backend.readFull(path).catch(() => null);
+				if (actual !== content) throw error;
+				confirm();
+			};
+		}
+		confirm();
+	}
+
+	async #retainedContent(path: string, expected: number): Promise<string> {
+		const content = await this.#backend.readFull(path);
+		const actual = content === null ? null : byteLength(content);
+		if (content === null || actual !== expected) throw new SessionWriteConflictError(path, expected, actual);
+		return content;
+	}
+
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
 		const { mtimeMs } = append;
 		this.#pushFrame(path, append);
@@ -504,7 +549,13 @@ export class IndexedSessionStorage implements SessionStorage {
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
+				const previous = append.previous;
+				if (previous?.unconfirmed) {
+					const content = await this.#retainedContent(path, previous.size);
+					return this.#writeRetained(path, content + line, previous, append);
+				}
 				await this.#backend.append(path, line, mtimeMs);
+				if (append.appended?.unconfirmed) append.appended.unconfirmed = undefined;
 			},
 			{ trackDrain: true, abortOnPredecessorFailure: true },
 		);
@@ -546,7 +597,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		return next;
 	}
 
-	#enqueuePath(path: string, task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
+	#enqueuePath(path: string, task: PathOperation, options: EnqueueOptions): Promise<void> {
 		return this.#enqueuePaths([path], task, options);
 	}
 
@@ -568,12 +619,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		else this.#pendingFrames.set(path, [frame]);
 	}
 
-	/** Remove the frame queued at `mtimeMs`; returns it with the frame queued after it, or undefined when none is. */
-	#dropFrame(path: string, mtimeMs: number): { frame: IndexAppend; next: IndexAppend | undefined } | undefined {
+	#dropFrame(
+		path: string,
+		mtimeMs: number,
+		outcome: "published" | "failed" = "published",
+	): { frame: IndexAppend; next: IndexAppend | undefined } | undefined {
 		const frames = this.#pendingFrames.get(path);
 		if (!frames) return undefined;
 		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
 		if (index < 0) return undefined;
+		if (outcome === "published") {
+			if (index + 1 === frames.length) this.#pendingFrames.delete(path);
+			else frames.splice(0, index + 1);
+			return;
+		}
 		const [frame] = frames.splice(index, 1);
 		const next = frames[index];
 		if (frames.length === 0) this.#pendingFrames.delete(path);
@@ -581,7 +640,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#rollbackFrame(path: string, mtimeMs: number): void {
-		const dropped = this.#dropFrame(path, mtimeMs);
+		const dropped = this.#dropFrame(path, mtimeMs, "failed");
 		if (!dropped) return;
 		const { frame, next } = dropped;
 		const previous =
@@ -616,7 +675,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
-	#enqueuePaths(paths: readonly string[], task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
+	#enqueuePaths(paths: readonly string[], task: PathOperation, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
 		// token (backend.append) chains on the uncaught pending op so it
@@ -629,12 +688,17 @@ export class IndexedSessionStorage implements SessionStorage {
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
 		);
 		const operation = Promise.all(previous).then(task);
-		const tracked = operation.catch(err => {
-			const error = toError(err);
-			if (options.trackDrain && !this.#firstDrainError) this.#firstDrainError = error;
-			throw error;
-		});
-		const tail = tracked.catch(() => {});
+		const tracked = operation
+			.then(readback => readback?.())
+			.catch(err => {
+				const error = toError(err);
+				if (options.trackDrain && !this.#firstDrainError) this.#firstDrainError = error;
+				throw error;
+			});
+		const tail = operation.then(
+			() => {},
+			() => {},
+		);
 		for (const path of unique) {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);

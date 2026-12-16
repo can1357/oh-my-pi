@@ -125,10 +125,11 @@ describe("SessionManager + RedisSessionStorage", () => {
 		expect(storage.existsSync(sessionFile)).toBe(true);
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 
-		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
-		await writer.append("{}\n");
-		await writer.close();
+		await expect(writer.append("{}\n")).rejects.toBeInstanceOf(SessionWriteConflictError);
+		await expect(writer.close()).rejects.toBeInstanceOf(SessionWriteConflictError);
+		await expect(storage.drain()).rejects.toBeInstanceOf(SessionWriteConflictError);
+		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.

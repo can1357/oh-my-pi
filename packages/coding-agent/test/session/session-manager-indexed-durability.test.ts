@@ -617,6 +617,214 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	it.each(["after rejection", "through a revoked title", "after replacement"])(
+		"refuses a positional append to an unverified body %s",
+		async timing => {
+			const { backend, storage, manager, sessionFile: file } = await setup(true);
+			const entered = Promise.withResolvers<void>();
+			const hold = Promise.withResolvers<void>();
+			backend.remove = async () => {
+				backend.files.delete(file);
+				entered.resolve();
+				await hold.promise;
+				throw new Error("metadata removal failed");
+			};
+			const removal = storage.unlink(file);
+			let admit = true;
+			const title =
+				timing === "through a revoked title"
+					? storage.updateSessionTitle(
+							file,
+							{ title: "Uncommitted", source: "user", updatedAt: "t1" },
+							{ commitGuard: () => admit },
+						)
+					: undefined;
+			await entered.promise;
+			admit = false;
+			if (!title) {
+				hold.resolve();
+				await expect(removal).rejects.toThrow("metadata removal failed");
+			}
+			if (timing === "after replacement") backend.files.set(file, "replacement\n");
+			const writer = storage.openWriter(file);
+			writer.appendSync!("late entry\n");
+			if (title) {
+				hold.resolve();
+				await expect(removal).rejects.toThrow("metadata removal failed");
+				await title;
+			}
+			await expect(writer.close()).rejects.toBeInstanceOf(SessionWriteConflictError);
+			await expect(storage.drain()).rejects.toBeInstanceOf(SessionWriteConflictError);
+			expect(backend.files.get(file)).toBe(timing === "after replacement" ? "replacement\n" : undefined);
+			await manager.close();
+		},
+	);
+
+	it("exposes the confirmed takeover while an earlier retained receipt is pending", async () => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		backend.remove = async () => {
+			throw new Error("removal failed");
+		};
+		await expect(storage.unlink(file)).rejects.toThrow("removal failed");
+		const checking = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const commit = backend.writeFull.bind(backend);
+		const read = backend.readFull.bind(backend);
+		const successor = backend.files.get(file)! + "newer body\n";
+		backend.writeFull = async (...args) => {
+			await commit(...args);
+			backend.writeFull = commit;
+			backend.readFull = async path => {
+				backend.readFull = read;
+				checking.resolve();
+				await release.promise;
+				return read(path);
+			};
+			throw new Error("earlier reply lost");
+		};
+		const writer = storage.openWriter(file);
+		writer.appendSync!("earlier line\n");
+		await checking.promise;
+		let confirmed: boolean;
+		const following = storage.openWriter(file);
+		const appended = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const append = backend.append.bind(backend);
+		backend.append = async (...args) => {
+			appended.resolve();
+			await finish.promise;
+			await append(...args);
+		};
+		try {
+			storage.writeTextSync(file, successor);
+			await storage.confirmWrites(file);
+			confirmed = storage.existsConfirmedSync(file);
+			following.appendSync!("next line\n");
+			await appended.promise;
+			release.resolve();
+			await expect(writer.close()).rejects.toThrow("earlier reply lost");
+		} finally {
+			release.resolve();
+			finish.resolve();
+		}
+		await following.close();
+		await expect(storage.drain()).rejects.toThrow("earlier reply lost");
+		const actual = successor + "next line\n";
+		expect(await storage.readText(file)).toBe(actual);
+		expect(storage.statSync(file).size).toBe(byteLength(actual));
+		expect(confirmed).toBe(true);
+		await manager.close();
+	});
+
+	it.each(["lands", "fails"])("settles a retained append with a lost receipt when the takeover %s", async outcome => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		backend.remove = async () => {
+			throw new Error("removal failed");
+		};
+		await expect(storage.unlink(file)).rejects.toThrow("removal failed");
+		const started = Promise.withResolvers<void>();
+		const superseded = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const commit = backend.writeFull.bind(backend);
+		const read = backend.readFull.bind(backend);
+		const original = backend.files.get(file)!;
+		const successor = original + "newer body\n";
+		backend.writeFull = async (...args) => {
+			if (args[1] === successor) {
+				try {
+					if (outcome === "fails") throw new Error("takeover failed");
+					await commit(...args);
+				} finally {
+					superseded.resolve();
+				}
+				return;
+			}
+			await commit(...args);
+			started.resolve();
+			await release.promise;
+			backend.readFull = async path => {
+				await superseded.promise;
+				return read(path);
+			};
+			throw new Error("append reply lost");
+		};
+		const writer = storage.openWriter(file);
+		writer.appendSync!("earlier line\n");
+		await started.promise;
+		storage.writeTextSync(file, successor);
+		release.resolve();
+		if (outcome === "lands") {
+			await expect(writer.close()).rejects.toThrow("append reply lost");
+			await expect(storage.drain()).rejects.toThrow("append reply lost");
+		} else {
+			await writer.close();
+			await expect(storage.drain()).rejects.toThrow("takeover failed");
+		}
+		const expected = outcome === "lands" ? successor : original + "earlier line\n";
+		expect(await storage.readText(file)).toBe(expected);
+		expect(storage.statSync(file).size).toBe(byteLength(expected));
+		expect(storage.existsConfirmedSync(file)).toBe(true);
+		await manager.close();
+	});
+
+	it.each(["title", "append"])("recovers a lost receipt for a retained %s", async operation => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		backend.remove = async () => {
+			throw new Error("removal failed");
+		};
+		await expect(storage.unlink(file)).rejects.toThrow("removal failed");
+		const persist = backend.writeFull.bind(backend);
+		backend.writeFull = async (...args) => {
+			await persist(...args);
+			backend.writeFull = persist;
+			throw new Error("reply lost");
+		};
+		const writer = storage.openWriter(file);
+		try {
+			if (operation === "title") {
+				await storage.updateSessionTitle(file, { title: "Recovered", source: "user", updatedAt: "t2" });
+			} else await writer.append("first durable line\n");
+			await writer.append("following line\n");
+			await writer.close();
+			await storage.drain();
+			const saved = backend.files.get(file)!;
+			expect(storage.statSync(file).size).toBe(byteLength(saved));
+			expect(storage.existsConfirmedSync(file)).toBe(true);
+			expect(await storage.readText(file)).toBe(saved);
+			if (operation === "title") expect(parseSessionContent(saved).titleSlot?.title).toBe("Recovered");
+			else expect(saved.split("first durable line\n")).toHaveLength(2);
+			expect(saved.endsWith("following line\n")).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it.each(["title", "append"])("rejects a removal racing an unconfirmed %s after readback", async operation => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		backend.remove = async () => {
+			throw new Error("removal failed");
+		};
+		await expect(storage.unlink(file)).rejects.toThrow("removal failed");
+		const read = backend.readFull.bind(backend);
+		backend.readFull = async path => {
+			const content = await read(path);
+			backend.files.delete(path);
+			return content;
+		};
+		if (operation === "append") {
+			const writer = storage.openWriter(file);
+			writer.appendSync!("late entry\n");
+			await expect(writer.close()).rejects.toBeInstanceOf(SessionWriteConflictError);
+			await expect(storage.drain()).rejects.toBeInstanceOf(SessionWriteConflictError);
+		} else {
+			await expect(
+				storage.updateSessionTitle(file, { title: "Renamed", source: "user", updatedAt: "t2" }),
+			).rejects.toBeInstanceOf(SessionWriteConflictError);
+		}
+		expect(backend.files.has(file)).toBe(false);
+		await manager.close();
+	});
+
 	it("rebases the append that outlives a failed removal and a pending title", async () => {
 		const { backend, storage, manager, sessionFile: file } = await setup(true);
 		const entered = Promise.withResolvers<void>();
@@ -639,6 +847,7 @@ describe("SessionManager + indexed backend durability", () => {
 		const actual = backend.files.get(file)!;
 		expect(actual).toContain("retained turn");
 		expect(storage.statSync(file).size).toBe(byteLength(actual));
+		expect(storage.existsConfirmedSync(file)).toBe(true);
 		expect(await storage.readText(file)).toBe(actual);
 		storage.writeTextSync(file, actual, { expectedSize: byteLength(actual) });
 		await manager.close();
