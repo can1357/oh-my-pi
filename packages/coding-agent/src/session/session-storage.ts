@@ -1120,24 +1120,26 @@ export class FileSessionStorage implements SessionStorage {
 	): boolean {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
+		const publish = () => {
+			if (commitGuard && !commitGuard()) return false;
+			if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) throw new SessionFileReplacedError(targetPath);
+			this.renameSync(tempPath, targetPath);
+			return true;
+		};
 		try {
 			this.renameSync(targetPath, backupPath);
 		} catch (moveAsideError) {
 			if (!isEnoent(moveAsideError)) throw toError(renameError);
-			if (commitGuard && !commitGuard()) return false;
-			this.renameSync(tempPath, targetPath);
-			return true;
+			return publish();
 		}
 		try {
-			if (commitGuard && !commitGuard()) {
-				// Ownership may have moved. Keep the backup rather than restoring over a peer journal.
+			if (!publish()) {
 				logger.warn("Kept EPERM backup after commitGuard rejection", {
 					sessionFile: targetPath,
 					backupPath,
 				});
 				return false;
 			}
-			this.renameSync(tempPath, targetPath);
 		} catch (err) {
 			try {
 				this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);

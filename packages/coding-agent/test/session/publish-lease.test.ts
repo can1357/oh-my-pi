@@ -181,6 +181,41 @@ it("refuses a synchronous publish whose guard is lost during the EPERM fallback"
 
 for (const journal of ["existing", "missing"]) {
 	for (const mode of ["sync", "async"]) {
+		it(`${mode} EPERM retry refuses a newly occupied path (${journal} journal)`, async () => {
+			using dir = TempDir.createSync("omp-eperm-peer-");
+			const file = dir.join("session.jsonl");
+			const storage = failFirstRename(file);
+			if (journal === "existing") fs.writeFileSync(file, "original\n");
+			let vacated = false;
+			const rename = storage.renameSync.bind(storage);
+			storage.renameSync = (from, to) => {
+				try {
+					rename(from, to);
+				} finally {
+					if (from === file) vacated = true;
+				}
+			};
+			const options = {
+				commitGuard: () => {
+					if (vacated && !fs.existsSync(file)) fs.writeFileSync(file, "peer\n", { flag: "wx" });
+					return true;
+				},
+			};
+			if (mode === "sync") {
+				expect(() => storage.writeTextSync(file, "replacement\n", options)).toThrow(SessionFileReplacedError);
+			} else {
+				await expect(storage.writeTextAtomic(file, "replacement\n", options)).rejects.toBeInstanceOf(
+					SessionFileReplacedError,
+				);
+			}
+			expect(fs.readFileSync(file, "utf8")).toBe("peer\n");
+			expect(fs.readdirSync(dir.path()).filter(name => name.endsWith(".tmp"))).toEqual([]);
+			if (journal === "existing") {
+				const backup = fs.readdirSync(dir.path()).find(name => name.endsWith(".bak"));
+				expect(fs.readFileSync(dir.join(backup!), "utf8")).toBe("original\n");
+			}
+		}, 15_000);
+
 		it(`${mode} EPERM publish honors a one-time guard refusal (${journal} journal)`, async () => {
 			using dir = TempDir.createSync("omp-eperm-refusal-");
 			const file = dir.join("session.jsonl");
