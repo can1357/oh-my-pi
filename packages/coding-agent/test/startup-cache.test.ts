@@ -135,7 +135,7 @@ describe("interactive mode status prediction", () => {
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");
-		expect(label).toContain("anthropic/");
+		expect(label).toContain("Anthropic/");
 	});
 
 	it("keeps a project-scoped default out of other folders' first frame", async () => {

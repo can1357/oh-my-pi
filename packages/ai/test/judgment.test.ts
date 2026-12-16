@@ -1,7 +1,7 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { describe, expect, it, spyOn } from "bun:test";
 import {
 	type Answer,
@@ -991,6 +991,73 @@ function decisionAnswers(damaged: string, team: string): Record<string, Answer> 
 		severity: { type: "score", score: 1.1, confidence: 0.7, probabilities: { "0": 0.1, "1": 0.7, "2": 0.2 } },
 	};
 }
+
+describe("NativeJudge GitHub Copilot decision models", () => {
+	// Rows keep the path-less host discovery used; each credential may name its own.
+	const copilotRoot = "https://api.githubcopilot.com";
+	const businessKey = JSON.stringify({ token: "gho_business", apiEndpoint: "https://api.business.githubcopilot.com" });
+	const systemOneAnswer = () =>
+		Response.json({ model: "microsoft-decision-1.1", answers: { urgent: { type: "noul", noul: 0.9 } } });
+
+	it.each([
+		["a plan endpoint", businessKey, "https://api.business.githubcopilot.com", "gho_business"],
+		[
+			"an enterprise domain",
+			JSON.stringify({ token: "ghu_enterprise", enterpriseUrl: "ghe.example.com" }),
+			"https://copilot-api.ghe.example.com",
+			"ghu_enterprise",
+		],
+		["a raw GitHub token", "gho_raw", copilotRoot, "gho_raw"],
+	])("posts System One for a credential with %s to its host with its GitHub token", async (_, key, host, token) => {
+		const { sent, fetch } = recorder(systemOneAnswer);
+		const microsoft = model("microsoft-decision-1-1", "typesafe", "github-copilot", copilotRoot);
+
+		const result = await createNativeJudge(microsoft, { apiKey: key, fetch }).judge(request);
+
+		expect([sent[0].url, sent[0].headers.get("authorization")]).toEqual([`${host}/v1/systemone`, `Bearer ${token}`]);
+		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+	});
+
+	it("replaces the catalog's CLI identity with COPILOT_INTEGRATION_ID", async () => {
+		const { sent, fetch } = recorder(systemOneAnswer);
+		const microsoft = model("microsoft-decision-1-1", "typesafe", "github-copilot", copilotRoot, {
+			headers: { "Copilot-Integration-Id": "copilot-developer-cli" },
+		});
+		const judge = createNativeJudge(microsoft, { apiKey: businessKey, headers: microsoft.headers, fetch });
+
+		const previous = $env.COPILOT_INTEGRATION_ID;
+		try {
+			delete $env.COPILOT_INTEGRATION_ID;
+			await judge.judge(request);
+			$env.COPILOT_INTEGRATION_ID = "copilot-chat";
+			await judge.judge(request);
+		} finally {
+			if (previous === undefined) delete $env.COPILOT_INTEGRATION_ID;
+			else $env.COPILOT_INTEGRATION_ID = previous;
+		}
+
+		expect(sent.map(call => call.headers.get("copilot-integration-id"))).toEqual([
+			"copilot-developer-cli",
+			"copilot-chat",
+		]);
+	});
+
+	it("posts OpenAI Decisions under the rule-owned `/v1` base path, after a provider override", async () => {
+		const { sent, fetch } = recorder(() =>
+			Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "urgent", probability: 0.8 }] }),
+		);
+		const luna = model("gpt-6-luna-decisions", "openai-decisions", "github-copilot", copilotRoot);
+		const proxied = { ...luna, baseUrl: "https://copilot-proxy.example" };
+
+		await createNativeJudge(luna, { apiKey: businessKey, fetch }).judge(request);
+		await createNativeJudge(proxied, { apiKey: businessKey, fetch }).judge(request);
+
+		expect(sent.map(call => call.url)).toEqual([
+			"https://api.business.githubcopilot.com/v1/decisions",
+			"https://copilot-proxy.example/v1/decisions",
+		]);
+	});
+});
 
 describe("NativeJudge OpenAI Decisions dialect", () => {
 	const visionLuna = { ...luna, input: ["text" as const, "image" as const] };

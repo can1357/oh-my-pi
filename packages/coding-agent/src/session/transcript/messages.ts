@@ -1,4 +1,12 @@
-import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	MessageAttribution,
+	TextContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
@@ -45,6 +53,47 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
 
+/** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
+export interface LiveTurn {
+	role: "user" | "assistant";
+	text: string;
+}
+
+/** `details` of a `live-delegation` message; older persisted messages carry none. */
+export interface LiveDelegationDetails {
+	/** Server item id of the delegation. */
+	delegationId: string;
+	/** Voice turns since the previous delegation, oldest first, excluding the request itself. */
+	conversation: LiveTurn[];
+	/** Set when the request arrived while the coding agent was already running: it is steered into that run. */
+	whileBusy?: boolean;
+}
+
+/** Session custom entry (outside LLM context) recording one finished voice turn: `{ role, text, delegationId? }`. */
+export const LIVE_TRANSCRIPT_ENTRY_TYPE = "live-transcript";
+
+/** The UI-only projection of a finished voice turn, never a coding-agent user or assistant message. */
+export type LiveTranscriptMessage = CustomMessage<LiveTurn["role"]> & {
+	customType: typeof LIVE_TRANSCRIPT_ENTRY_TYPE;
+	content: string;
+	display: true;
+	excludeFromContext: true;
+};
+
+export function isLiveTranscriptMessage(message: AgentMessage): message is LiveTranscriptMessage {
+	return (
+		message.role === "custom" &&
+		message.customType === LIVE_TRANSCRIPT_ENTRY_TYPE &&
+		message.display === true &&
+		message.excludeFromContext === true &&
+		typeof message.content === "string" &&
+		(message.details === "user" || message.details === "assistant")
+	);
+}
+
+/** Session custom entry (outside LLM context) recording a live call's start or end: `{ event, voice, model, error? }`. */
+export const LIVE_CALL_ENTRY_TYPE = "live-call";
+
 /**
  * Custom type of the notice telling the coding agent that the live voice session ended. LLM conversion
  * places it before the first prompt the user writes after spoken requests; nothing saves it.
@@ -72,6 +121,8 @@ export type NormalizedCustomMessagePayload<T = unknown> = Pick<CustomMessage<T>,
 /** Details persisted on a `/tan` background-dispatch breadcrumb. */
 export interface BackgroundTanDispatchDetails {
 	jobId: string;
+	/** The clone's agent id: the name its rows, its tray card and its receipt show. */
+	agentId: string;
 	work: string;
 	/** Forked clone session file, named `<agentId>.jsonl`; the Agent Hub reads its transcript. */
 	sessionFile: string;
@@ -80,15 +131,23 @@ export interface BackgroundTanDispatchDetails {
 /**
  * Details on the rows a finished `/tan` leaves in its owner's session: a
  * breadcrumb the user sees (kept out of context) and a hidden record that
- * links the clone's output for the model.
+ * links the clone's output for the model. A tangent's reply to a message the
+ * user sent it from Main leaves a breadcrumb alone.
  */
 export interface TanResultDetails {
-	jobId: string;
+	/** The `/tan` job; absent on the card of a reply to a message the user sent the tangent. */
+	jobId?: string;
 	/** The clone's agent id; `agent://` and `history://` resolve its output and transcript. */
 	agentId: string;
+	/** What it was asked: the `/tan` request, or the message the user sent it. */
 	work: string;
 	failed: boolean;
 	durationMs: number;
+	/** On the user's breadcrumb: its report (or reply) in full, or why it failed; empty when it said nothing. */
+	report?: string;
+	/** On the user's breadcrumb: what its run cost and the tokens it used, when known. */
+	cost?: number;
+	tokens?: number;
 }
 
 export interface SkillPromptDetails {
@@ -323,6 +382,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		audio?: AudioContent;
+		video?: VideoReferenceContent;
 	}>;
 	timestamp: number;
 }

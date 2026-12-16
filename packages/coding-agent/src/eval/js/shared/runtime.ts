@@ -37,7 +37,7 @@ export interface RuntimeHooks {
 	[kViewSites]?: Map<string, number>;
 	onText(chunk: string): void;
 	onDisplay(output: EvalDisplayOutput): void;
-	callTool(name: string, args: unknown): Promise<unknown>;
+	callTool(name: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
 	/**
 	 * Called by `run` right before the cell's code is evaluated, once compiling it (which may load Babel) finished;
 	 * a throw fails the run without evaluating the cell.
@@ -544,10 +544,13 @@ export class JsRuntime {
 			// This runtime needs its own console bridge, not the restored host console.
 			__omp_js_prelude_loaded__: false,
 			__omp_helpers__: this.helpers,
-			__omp_call_tool__: async (name: string, args: unknown) => {
+			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
 				if (!hooks) return undefined;
-				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks);
+				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
+				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
+				signal?.throwIfAborted();
+				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), hooks);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");

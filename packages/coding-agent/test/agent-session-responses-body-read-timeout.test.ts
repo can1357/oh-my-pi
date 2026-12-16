@@ -324,9 +324,9 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 				vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValue({ id: "x", path: base.dir.path() }),
 		],
 		[
-			"the durable history write fails (in-memory rewrite rolls back)",
+			"the durable shake delta cannot be appended",
 			({ sessionManager }) =>
-				vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("injected")),
+				vi.spyOn(sessionManager, "appendShakeDelta").mockRejectedValueOnce(new Error("injected")),
 		],
 		[
 			"cancelled while artifact reservation is pending",
@@ -343,21 +343,23 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		await harness.prompt();
 		expect(harness.requests).toHaveLength(1);
 		expect(JSON.stringify(harness.sessionManager.getBranch())).toContain("historical tool result");
+		expect(JSON.stringify(harness.sessionManager.buildSessionContext().messages)).toContain("historical tool result");
 		expectTerminalError(harness);
 	});
 
-	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
+	it("keeps the durable delta authoritative after abort before the caller resumes", async () => {
 		const harness = await createHarness();
 		const rewriteStarted = Promise.withResolvers<void>();
 		const releaseRewrite = Promise.withResolvers<void>();
-		const originalRewrite = harness.sessionManager.rewriteEntries.bind(harness.sessionManager);
-		vi.spyOn(harness.sessionManager, "rewriteEntries")
-			.mockImplementationOnce(async () => {
+		const originalAppend = harness.sessionManager.appendShakeDelta.bind(harness.sessionManager);
+		vi.spyOn(harness.sessionManager, "appendShakeDelta")
+			.mockImplementationOnce(async (...args) => {
+				const id = await originalAppend(...args);
 				rewriteStarted.resolve();
 				await releaseRewrite.promise;
-				await originalRewrite();
+				return id;
 			})
-			.mockImplementation(originalRewrite);
+			.mockImplementation(originalAppend);
 		const firstPrompt = harness.prompt();
 		await rewriteStarted.promise;
 		const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
@@ -371,7 +373,8 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		expect(active).toContain("historical fenced context");
 		const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, base.dir.path());
 		base.defer(() => reloaded.close());
-		expect(JSON.stringify(reloaded.getBranch())).toMatch(ARTIFACT_REF);
+		expect(JSON.stringify(reloaded.buildSessionContext().messages)).toMatch(ARTIFACT_REF);
+		expect(JSON.stringify(reloaded.getBranch())).toContain("historical tool result");
 
 		await harness.prompt("next");
 		expect(shaken(harness)).toEqual([false, true]);

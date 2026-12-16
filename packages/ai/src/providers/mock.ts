@@ -114,7 +114,10 @@ export interface MockResponse {
 	responseHeaders?: Readonly<Record<string, string>>;
 	/** HTTP status code paired with {@link responseHeaders}. Defaults to 200. */
 	responseStatus?: number;
-	/** Pre-set requestId surfaced via {@link ProviderResponseMetadata.requestId}. */
+	/**
+	 * Pre-set request id: surfaced as {@link ProviderResponseMetadata.requestId}
+	 * and on the reply's `requestId`, as real providers report it.
+	 */
 	responseRequestId?: string;
 }
 
@@ -380,6 +383,7 @@ async function runMock(
 		provider: model.provider,
 		model: model.id,
 		responseId: response.responseId,
+		requestId: response.responseRequestId,
 		usage: emptyUsage(),
 		stopReason: "stop",
 		timestamp: startedAt,

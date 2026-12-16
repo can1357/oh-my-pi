@@ -16,12 +16,9 @@ use uiautomation::{
 };
 use windows_sys::Win32::{
 	Foundation::{HWND, POINT},
-	UI::{
-		Input::KeyboardAndMouse::IsWindowEnabled,
-		WindowsAndMessaging::{
-			GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
-			SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
-		},
+	UI::WindowsAndMessaging::{
+		GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
+		SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
 	},
 };
 
@@ -624,6 +621,9 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
+		// A requested axis with no scroll container keeps an unsent scroll for
+		// the real wheel, even when the other axis is already at its end.
+		let mut unserved = false;
 		for (across, notches, per_notch) in axes {
 			if notches == 0 || per_notch == 0 {
 				continue;
@@ -690,6 +690,7 @@ impl Win32Ax {
 						format!("no WPF scroll container under the point for the {axis} scroll"),
 					));
 				}
+				unserved = true;
 				continue;
 			};
 			// An ineligible route still leaves the scroll to takeover. Once a
@@ -744,7 +745,7 @@ impl Win32Ax {
 				}
 			}
 		}
-		run.finish(eligible)
+		run.finish(eligible, unserved)
 	}
 }
 
@@ -930,8 +931,15 @@ impl<N: Fn() -> Instant> ScrollRun<N> {
 		DesktopError::new(code, format!("{reason}; nothing was sent"))
 	}
 
-	fn finish(&self, eligible: bool) -> CoreResult<bool> {
+	fn finish(&self, eligible: bool, unserved: bool) -> CoreResult<bool> {
 		if eligible && !self.sent {
+			if unserved {
+				return Err(self.failure(
+					ErrorCode::BackgroundUnavailable,
+					"one axis is already at its end and the other has no scroll container under the \
+					 point",
+				));
+			}
 			return Err(DesktopError::input_failed("already at the end; nothing was sent"));
 		}
 		Ok(self.sent)
@@ -1096,7 +1104,7 @@ fn pattern_error(name: &'static str) -> impl Fn(uiautomation::Error) -> DesktopE
 /// Handle for `element` carrying the `RuntimeId` that identifies it across
 /// reads, or none when the element reports none. Read as a property:
 /// `UIElement::get_runtime_id` leaks the array UI Automation returns.
-fn uia_handle(element: UIElement) -> AxHandle {
+pub(in super::super) fn uia_handle(element: UIElement) -> AxHandle {
 	let runtime_id = match element
 		.get_property_value(UIProperty::RuntimeId)
 		.and_then(|value| value.get_value())
@@ -1234,13 +1242,7 @@ impl LegacyPress {
 		if !legacy_window(root) {
 			return Err(refusal);
 		}
-		// SAFETY: IsWindowEnabled only queries the handle.
-		if unsafe { IsWindowEnabled(root) } == 0 {
-			return Err(DesktopError::input_failed(format!(
-				"window {} is disabled (behind a dialog, for instance); nothing was pressed",
-				root.expose_provenance()
-			)));
-		}
+		window::ensure_window_enabled(root, "pressed")?;
 		control::check()?;
 		control::dispatching()?;
 		self.action.do_default_action().map_err(ax_error)?;
@@ -1483,11 +1485,14 @@ impl AxBackend for Win32Ax {
 		let root = self.host_root(Self::element(handle)?).ok_or_else(|| {
 			DesktopError::ax_failed("cannot establish the native window hosting this UIA element")
 		})?;
+		let address = root.expose_provenance();
 		// SAFETY: IsWindow validates the provider-supplied native handle.
 		if unsafe { IsWindow(root) } == 0 {
-			return Err(DesktopError::window_not_found("the UIA element's window no longer exists"));
+			return Err(
+				DesktopError::window_not_found("the UIA element's window no longer exists")
+					.name_missing_window(&address.to_string()),
+			);
 		}
-		let address = root.expose_provenance();
 		windows
 			.iter()
 			.find(|window| window.id.parse::<usize>().ok() == Some(address))
@@ -1496,6 +1501,7 @@ impl AxBackend for Win32Ax {
 				DesktopError::window_not_found(
 					"the UIA element's exact native window is not an available target",
 				)
+				.name_missing_window(&address.to_string())
 			})
 	}
 
@@ -1535,6 +1541,7 @@ impl AxBackend for Win32Ax {
 			title: optional(element.get_name()),
 			value: value(element),
 			description: optional(element.get_help_text()),
+			url: None,
 			enabled: element.is_enabled().unwrap_or(false),
 			focused: element.has_keyboard_focus().unwrap_or(false),
 			bounds,
@@ -1543,7 +1550,7 @@ impl AxBackend for Win32Ax {
 			identity: None,
 			partial: false,
 			label_complete: false,
-			selected: false,
+			selected: None,
 			role_name: None,
 			unread_children: 0,
 		})
@@ -2067,7 +2074,7 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		let off_side: HWND = handle(words[3]);
 		app.window = window;
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
@@ -2082,9 +2089,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxSetValue {
 				reference: nodes[0].ref_.clone(),
 				value:     value.to_string(),
@@ -2227,6 +2235,15 @@ public static class Fixture {
 	}
 
 	#[test]
+	fn a_mixed_wpf_scroll_with_an_axis_without_a_container_falls_back_only_unsent() {
+		// One axis's container is at its end; the other requested axis has none.
+		for (sent, expected) in [(false, Err(ErrorCode::BackgroundUnavailable)), (true, Ok(true))] {
+			let run = ScrollRun { cutoff: None, now: Instant::now, sent };
+			assert_eq!(run.finish(true, true).map_err(|error| error.code), expected, "sent: {sent}");
+		}
+	}
+
+	#[test]
 	fn wpf_scroll_deadline_and_offset_readback() {
 		use std::cell::Cell;
 
@@ -2308,7 +2325,13 @@ public static class Fixture {
 					Ok(())
 				},
 			);
-			let result = result.and_then(|moved| if moved { Ok(true) } else { run.finish(true) });
+			let result = result.and_then(|moved| {
+				if moved {
+					Ok(true)
+				} else {
+					run.finish(true, false)
+				}
+			});
 			assert_eq!(result.map_err(|error| error.code), expected, "{case}");
 			assert_eq!((read_count.get(), send_count.get()), (reads, sends), "{case}");
 		}
@@ -2540,7 +2563,7 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		app.window = window;
 		app.until("other activated");
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		let target = Target::Window(window.expose_provenance().to_string());
 		// SAFETY: GetForegroundWindow has no preconditions.
@@ -2549,9 +2572,10 @@ public static class Fixture {
 			let query = AxQuery { title: Some(name.to_string()), ..AxQuery::default() };
 			let request =
 				Request::AxQuery { target: target.clone(), query, reply: flume::unbounded().0 };
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxPerform {
 				reference: nodes[0].ref_.clone(),
 				action:    "press".to_string(),

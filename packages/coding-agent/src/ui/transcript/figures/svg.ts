@@ -10,6 +10,8 @@
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { oklabDistance, relativeLuminance } from "@oh-my-pi/pi-utils";
+import { accentAtHue } from "../../theme/accent-hue";
 
 /** CSS px per terminal row. */
 export const PX_PER_ROW = 16;
@@ -112,31 +114,106 @@ export function closePartialSvg(source: string): string | null {
 const VAR_REFERENCE = /var\(\s*--([\w-]+)\s*(?:,\s*([^)]*))?\)/g;
 const ROOT_TAG = /<svg\b[^>]*>/i;
 
-/** The theme colors figure tokens (`var(--name)`) stand for. */
-export function figurePalette(theme: Theme): Record<string, string> {
-	const hex = (key: string, fallback: string): string => {
+/** Series colors (`c1`…`c6`) a figure may use. */
+const SERIES_COUNT = 6;
+/**
+ * Theme keys series colors come from, in slot order. Themes often share one
+ * value between several of these (`borderAccent` = `accent`), so a key whose
+ * color repeats an earlier pick is skipped and later keys fill the slot.
+ */
+const SERIES_KEYS = [
+	"accent",
+	"borderAccent",
+	"success",
+	"warning",
+	"error",
+	"mdLink",
+	"mdHeading",
+	"mdCode",
+	"mdListBullet",
+	"syntaxKeyword",
+	"syntaxFunction",
+	"syntaxString",
+	"syntaxNumber",
+	"syntaxType",
+	"customMessageLabel",
+] as const;
+/** OKLab distance under which two series colors read as one. */
+const SERIES_MIN_DISTANCE = 0.1;
+/** Hues, evenly spaced, that derived series colors are tried at when the theme's own colors run out. */
+const DERIVED_HUES = 24;
+
+const kPalette = Symbol("omp.figure-palette");
+
+/** The theme colors figure tokens (`var(--name)`) stand for, resolved once per theme. */
+export function figurePalette(theme: Theme): Readonly<Record<string, string>> {
+	const tagged = theme as Theme & { [kPalette]?: Readonly<Record<string, string>> };
+	tagged[kPalette] ??= resolvePalette(theme);
+	return tagged[kPalette];
+}
+
+function resolvePalette(theme: Theme): Record<string, string> {
+	const hex = (key: string): string | undefined => {
 		try {
-			return theme.has(key) ? theme.hex(key) : fallback;
+			return theme.has(key) ? theme.hex(key) : undefined;
 		} catch {
-			return fallback;
+			return undefined;
 		}
 	};
-	const fg = hex("text", theme.dark ? "#e5e5e7" : "#1a1a1a");
+	const fg = hex("text") ?? (theme.dark ? "#e5e5e7" : "#1a1a1a");
+	const accent = hex("accent") ?? fg;
+	const surface = hex("selectedBg") ?? (theme.dark ? "#2a2a2e" : "#ececec");
 	const palette: Record<string, string> = {
 		fg,
-		muted: hex("muted", fg),
-		border: hex("borderMuted", fg),
-		accent: hex("accent", fg),
-		success: hex("success", fg),
-		warning: hex("warning", fg),
-		error: hex("error", fg),
-		surface: hex("selectedBg", theme.dark ? "#2a2a2e" : "#ececec"),
+		muted: hex("muted") ?? fg,
+		border: hex("borderMuted") ?? fg,
+		accent,
+		success: hex("success") ?? fg,
+		warning: hex("warning") ?? fg,
+		error: hex("error") ?? fg,
+		surface,
 	};
-	const series = ["accent", "borderAccent", "success", "warning", "error", "mdLink"];
-	series.forEach((key, i) => {
-		palette[`c${i + 1}`] = hex(key, fg);
+	const surfaceLuminance = theme.dark ? undefined : (relativeLuminance(surface) ?? 1);
+	seriesColors(SERIES_KEYS.map(hex), accent, surfaceLuminance).forEach((color, i) => {
+		palette[`c${i + 1}`] = color;
 	});
 	return palette;
+}
+
+/**
+ * {@link SERIES_COUNT} series colors that read apart: the theme's `declared`
+ * colors in order, each kept only when clear of every color kept before it;
+ * slots left over take the accent re-applied at other hues
+ * ({@link accentAtHue}; `surfaceLuminance` set on light themes), farthest
+ * from every pick first.
+ */
+function seriesColors(
+	declared: readonly (string | undefined)[],
+	accent: string,
+	surfaceLuminance: number | undefined,
+): string[] {
+	const picked: string[] = [];
+	const nearest = (color: string): number => Math.min(...picked.map(taken => oklabDistance(color, taken)));
+	for (const color of declared) {
+		if (color && nearest(color) >= SERIES_MIN_DISTANCE) picked.push(color);
+		if (picked.length === SERIES_COUNT) return picked;
+	}
+	const derived = Array.from({ length: DERIVED_HUES }, (_, i) =>
+		accentAtHue((i * 360) / DERIVED_HUES, accent, surfaceLuminance),
+	);
+	while (picked.length < SERIES_COUNT) {
+		let best = derived[0]!;
+		let bestDistance = -1;
+		for (const color of derived) {
+			const distance = nearest(color);
+			if (distance > bestDistance) {
+				best = color;
+				bestDistance = distance;
+			}
+		}
+		picked.push(best);
+	}
+	return picked;
 }
 
 /**
