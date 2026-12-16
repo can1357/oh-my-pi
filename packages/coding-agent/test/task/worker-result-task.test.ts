@@ -27,7 +27,6 @@ import {
 	taskResult,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
-import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -44,7 +43,7 @@ const blocked = {
 };
 
 function createSession(settings: Record<string, unknown>, manager?: AsyncJobManager): ToolSession {
-	return configureTaskRoleFixture({
+	return {
 		cwd: "/tmp",
 		hasUI: false,
 		settings: Settings.isolated(settings),
@@ -52,7 +51,7 @@ function createSession(settings: Record<string, unknown>, manager?: AsyncJobMana
 		getSessionSpawns: () => "*",
 		getAgentId: () => "ParentA",
 		asyncJobManager: manager,
-	} as unknown as ToolSession);
+	} as unknown as ToolSession;
 }
 
 function firstText(result: { content: Array<{ type: string; text?: string }> }): string {
