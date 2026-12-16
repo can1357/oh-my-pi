@@ -201,11 +201,6 @@ async function runSharedRootCase({
 	}
 }
 
-/** A closed remote parent throws from the bound live read; only a shared launch root ever holds that parent. */
-async function expectThrowingParentFallback(custom: boolean) {
-	await runSharedRootCase({ shared: true, custom, throwing: true });
-}
-
 it.each([
 	[true, false],
 	[true, true],
@@ -218,7 +213,7 @@ it.each([
 it.each([false, true])(
 	"agent:// falls back to the pinned root when the bound parent sessionDir throws (custom storage: %s)",
 	async custom => {
-		await expectThrowingParentFallback(custom);
+		await runSharedRootCase({ shared: true, custom, throwing: true });
 	},
 );
 
