@@ -105,6 +105,13 @@ interface LaunchCase {
 const cases: LaunchCase[] = [
 	{ name: "bare launch", args: [], code: 2, includes: [NOT_A_TTY], stdout: "empty" },
 	{ name: "prompt runs headless", args: ["say ok"], code: 1, includes: [NO_API_KEY], excludes: [TTY_ERROR] },
+	{
+		name: "review validates the repository without a terminal",
+		args: ["review", "--base", "definitely-not-a-ref"],
+		code: 2,
+		includes: ["not a repository"],
+		excludes: [TTY_ERROR],
+	},
 	{ name: "invalid mode", args: ["--mode", "bogus"], code: 2, includes: [BAD_MODE], excludes: [TTY_ERROR] },
 	{
 		name: "extension-owned mode",

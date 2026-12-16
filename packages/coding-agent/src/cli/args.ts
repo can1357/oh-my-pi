@@ -58,6 +58,8 @@ export interface Args extends TableFlagFields {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	messages: string[];
 	fileArgs: string[];
+	/** Positional tokens in their original argv order, including `@`-prefixed files. */
+	positionalTokens?: string[];
 	/** Extension-registered flags this parse recognized — name to value. */
 	unknownFlags: Map<string, boolean | string>;
 	/**
@@ -199,6 +201,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	const result: Args = {
 		messages: [],
 		fileArgs: [],
+		positionalTokens: [],
 		unknownFlags: new Map(),
 		unrecognizedFlags: [],
 		invalidFlagValues: [],
@@ -211,6 +214,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
+			result.positionalTokens!.push(arg);
 			result.messages.push(arg);
 			continue;
 		}
@@ -264,12 +268,14 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			// Normally stripped by `extractProfileFlags`; kept for direct parseArgs callers.
 			result[arg === "--profile" ? "profile" : "alias"] = args[++i];
 		} else if (arg.startsWith("@")) {
+			result.positionalTokens!.push(arg);
 			const filePath = arg.slice(1);
 			const quote = filePath[0];
 			const quoted = filePath.length > 1 && (quote === '"' || quote === "'") && filePath.endsWith(quote);
 			result.fileArgs.push(quoted ? filePath.slice(1, -1) : filePath);
 		} else if (!arg.startsWith("-") || arg === "-") {
 			// Plain positional or lone `-` (stdin marker).
+			result.positionalTokens!.push(arg);
 			result.messages.push(arg);
 		} else if (arg === "--") {
 			sawSeparator = true;

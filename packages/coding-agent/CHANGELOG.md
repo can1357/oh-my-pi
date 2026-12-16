@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp review --base <ref> [--head <ref>]` runs a headless PR-style review of a local revision range ([#20623](https://github.com/can1357/oh-my-pi/pull/20623) by [@suzmii](https://github.com/suzmii))
+
 ### Fixed
 
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))

@@ -1345,6 +1345,7 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		freshSession?: boolean;
 	} = {},
 ): Promise<SessionManager | undefined> {
 	await normalizeSessionIdArg(parsed, cwd);
@@ -1420,8 +1421,8 @@ export async function createSessionManager(
 		);
 	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
-	// an explicit startup goal starts fresh.
-	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
+	// an explicit startup goal or single-shot review starts fresh.
+	if (parsed.goal === undefined && !options.freshSession && cfgAutoResume.get(activeSettings)) {
 		const manager = await continueRecent();
 		if (manager.getEntries().length > 0) parsed.continue = true;
 		return manager;
@@ -1792,6 +1793,9 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** Build a single-shot prompt after resolving extension flags, using positionals as command input. */
+	initialPrompt?: (parsed: Args, settings: Settings) => string;
+	freshSession?: boolean;
 }
 
 /**
@@ -1878,8 +1882,9 @@ export async function runRootCommand(
 		let cwd = getProjectDir();
 		// Classified before opening storage so database connections pick the right busy timeout.
 		const isProtocolMode = isRpcMode(mode) || mode === "acp";
-		// Protocol modes own stdin; reading it as a prompt would consume JSON-RPC frames.
-		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
+		// Protocol modes own stdin, and a subcommand supplying its own prompt must not wait for it.
+		const pipedInput =
+			isProtocolMode || deps.initialPrompt ? undefined : await logger.time("readPipedInput", readPipedInput);
 		// Without a terminal on stdin the TUI cannot run: such a launch is always headless.
 		const autoPrint =
 			(pipedInput !== undefined || process.stdin.isTTY !== true) &&
@@ -2090,6 +2095,7 @@ export async function runRootCommand(
 							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
 						{
 							nativeFlagOwnership: "preliminary",
+							freshSession: deps.freshSession,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),
@@ -2395,6 +2401,11 @@ export async function runRootCommand(
 				cfgPlanDefaultOnStartup.get(settingsInstance) && cfgPlanEnabled.get(settingsInstance),
 			);
 		}
+		const commandPrompt = deps.initialPrompt?.(initialArgs, settingsInstance);
+		if (commandPrompt !== undefined) {
+			initialArgs.messages = [];
+			initialArgs.fileArgs = [];
+		}
 		if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
 		}
@@ -2408,7 +2419,7 @@ export async function runRootCommand(
 					})
 				: undefined;
 		const {
-			initialMessage,
+			initialMessage = commandPrompt,
 			initialImages,
 			initialAudios,
 			commandStart: initialCommandStart,
