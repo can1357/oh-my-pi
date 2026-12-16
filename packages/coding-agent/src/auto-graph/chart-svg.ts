@@ -5671,6 +5671,14 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
+	if (names.length > 0 && lines.every(line => line.every(content => !content))) {
+		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
+		requireChartWidth(
+			spec.width,
+			spec.width + MIN_LABEL_COLUMN - room,
+			"this chart's category gutter and value rails",
+		);
+	}
 	return { ...column, lines, compact };
 }
 

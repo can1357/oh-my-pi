@@ -937,6 +937,26 @@ describe("chart width", () => {
 		expect(charts["signed bars"]!({ width: 1300 })).toContain(figure);
 	});
 
+	it("rejects a value-chart viewport that leaves no usable category gutter", () => {
+		const table = analyzeTable(
+			["Scenario", "Latency"],
+			[
+				["Alpha", "12345.67 ms"],
+				["Bravo", "23456.78 ms"],
+				["Charlie", "34567.89 ms"],
+				["Delta", "45678.90 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("bar");
+		const spec = buildChart(table, plan)!;
+		for (const width of [366, 720]) {
+			const svg = renderChartSvg(spec, { width });
+			for (const name of ["Alpha", "Bravo", "Charlie", "Delta"]) expect(svg).toContain(`>${name}</text>`);
+		}
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
 	it("draws the default width unless one is asked for, and keeps none past its call", () => {
 		const first = charts["grouped bars"]!();
 		expect(first).toContain('width="720" height="');
