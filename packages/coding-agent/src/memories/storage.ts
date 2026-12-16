@@ -426,7 +426,10 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
 	tx.immediate();
-	return wholeScopeMoves(db, moves.map(([from, to]) => ({ from, to })));
+	return wholeScopeMoves(
+		db,
+		moves.map(([from, to]) => ({ from, to })),
+	);
 }
 
 function ensureStage1Job(db: Database, threadId: string): void {

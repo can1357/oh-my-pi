@@ -185,11 +185,10 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
 			for (const id of ["retained", "moved"]) {
-				db.run("INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, ?, ?, 'cli')", [
-					id,
-					`/${id}.jsonl`,
-					main,
-				]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, ?, ?, 'cli')",
+					[id, `/${id}.jsonl`, main],
+				);
 			}
 		} finally {
 			closeMemoryDb(db);
