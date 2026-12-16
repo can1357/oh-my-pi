@@ -864,3 +864,89 @@ describe("chart label column", () => {
 		expect(end(name!.x, name!.content)).toBeLessThan(Number(bars[0]![1]));
 	});
 });
+
+describe("chart width", () => {
+	const grouped = analyzeTable(
+		["Category", "Process", "Memory"],
+		[
+			["running processes", "Chrome Helper (Renderer)", "812"],
+			["running processes", "Slack Helper (GPU process)", "410"],
+			["running processes", "Telegram Desktop updater", "250"],
+			["message queue handling", "Chrome Helper (Renderer)", "200"],
+			["message queue handling", "Slack Helper (GPU process)", "120"],
+		],
+	);
+	const heat = analyzeTable(
+		["Category", "Process", "Mon", "Tue", "Wed", "Thu", "Fri"],
+		[
+			["running processes", "Chrome Helper (Renderer)", "1.4", "4.0", "2.1", "4.8", "3.3"],
+			["running processes", "Slack Helper (GPU process)", "1.8", "6.2", "6.6", "5.2", "5.5"],
+			["background services", "Chrome Helper (Renderer)", "1.5", "6.1", "5.4", "1.9", "3.1"],
+		],
+	);
+	const signed = analyzeTable(
+		["Request", "Change (%)"],
+		[
+			["Fill the distal ridge notch and restore occlusal contacts", "+42.1 / +38.2 / +42.3 / +19.5%"],
+			["Align the buccal contour with the adjoining tooth", "**+64.6 / +25.8 / +32.5 / +41.4%**"],
+			["Broaden the lateral contact without changing the ridge", "-0.8 / -7.3 / -2.6 / -18.0%"],
+			["Extend the margins", "+3.0 / +3.3 / -2.5 / +1.9%"],
+		],
+	);
+	/** One chart per layout path that sizes itself to the viewport: bars, a grid and a diverging plot. */
+	const charts: Record<string, (options?: { width: number }) => string> = {
+		"grouped bars": options => renderChartSvg(buildChart(grouped, planChart(grouped)!)!, options),
+		heatmap: options => renderChartSvg(buildChart(heat, planChart(heat)!)!, options),
+		"signed bars": options => renderChartSvg(buildChart(signed, planChart(signed)!)!, options),
+	};
+
+	/** The marks that leave the viewBox: rects, outside the mask definition, and text starts. */
+	function outside(svg: string): string[] {
+		const width = Number(/viewBox="0 0 ([\d.]+) /.exec(svg)![1]);
+		const drawn = svg.replace(/<defs>.*?<\/defs>/, "");
+		const rects = [...drawn.matchAll(/<rect x="(-?[\d.]+)" y="-?[\d.]+" width="(-?[\d.]+)"/g)]
+			.filter(([, x, w]) => Number(x) < 0 || Number(w) < 0 || Number(x) + Number(w) > width + 0.01)
+			.map(([rect]) => rect);
+		const texts = [...drawn.matchAll(/<text x="(-?[\d.]+)"/g)]
+			.filter(([, x]) => Number(x) < 0 || Number(x) > width)
+			.map(([text]) => text);
+		return [...rects, ...texts];
+	}
+
+	describe.each([366, 1300])("at a viewport of %i units", width => {
+		it.each(Object.keys(charts))("lays out %s inside it with finite geometry", kind => {
+			const svg = charts[kind]!({ width });
+			expect(svg).toContain(`width="${width}" height="`);
+			expect(svg).toContain(`viewBox="0 0 ${width} `);
+			expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+			expect(outside(svg)).toEqual([]);
+		});
+	});
+
+	it("reflows names and figures for the viewport it is given", () => {
+		// At 366 the label column cannot hold the group's name; by the default width it does.
+		expect(labels(charts["grouped bars"]!({ width: 366 })).some(label => label.content === "running processes")).toBe(
+			false,
+		);
+		expect(labels(charts["grouped bars"]!()).some(label => label.content === "running processes")).toBe(true);
+		// At the default width the signed figure wraps; at 1300 it sets on one line.
+		const figure = ">+42.1 / +38.2 / +42.3 / +19.5%</text>";
+		expect(charts["signed bars"]!()).not.toContain(figure);
+		expect(charts["signed bars"]!({ width: 1300 })).toContain(figure);
+	});
+
+	it("draws the default width unless one is asked for, and keeps none past its call", () => {
+		const first = charts["grouped bars"]!();
+		expect(first).toContain('width="720" height="');
+		expect(first).toContain('viewBox="0 0 720 ');
+		expect(charts["grouped bars"]!({ width: 720 })).toBe(first);
+		expect(charts["grouped bars"]!({ width: 366 })).not.toBe(first);
+		expect(charts["grouped bars"]!()).toBe(first);
+	});
+
+	it.each([0, -5, Number.NaN, Number.POSITIVE_INFINITY])("rejects a width of %p instead of drawing", width => {
+		const first = charts["grouped bars"]!();
+		expect(() => charts["grouped bars"]!({ width })).toThrow(RangeError);
+		expect(charts["grouped bars"]!()).toBe(first);
+	});
+});

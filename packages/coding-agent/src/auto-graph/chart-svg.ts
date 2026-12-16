@@ -59,7 +59,14 @@ import {
 } from "./chart-plan";
 import { cellStatus, type Dimension, type Status } from "./table-data";
 
-const WIDTH = 720;
+/** Viewport width of a chart drawn without {@link ChartRenderOptions.width}. */
+const DEFAULT_WIDTH = 720;
+/**
+ * Viewport width of the chart being drawn. {@link renderChartSvg} sets it for the span of one render, which never
+ * awaits, and puts back what it found: a render nested in another draws at its own width and returns the outer
+ * one's, and between renders the default stands.
+ */
+let WIDTH = DEFAULT_WIDTH;
 const PAD = 12;
 const LABEL_SIZE = 13;
 const TICK_SIZE = 11;
@@ -131,7 +138,7 @@ const MAX_WRAP_ROWS = 12;
 /** Widest a category name sets on one line; a longer one wraps, or clips where names do not wrap. */
 const WIDE_LABEL_WIDTH = 260;
 /** Share of the viewport available for row labels, badges and the status matrix. */
-const MAX_LABEL_COLUMN = WIDTH / 2;
+const LABEL_COLUMN_SHARE = 1 / 2;
 /** Horizontal gap after the group name and after the label column. */
 const LABEL_GAP = 10;
 /** Longest group name in a label column; its members beside it keep {@link MAX_LABEL_CHARS}. */
@@ -192,8 +199,8 @@ const MIN_BAR_SHARE = 0.4;
 const MIN_BAR_ROOM = 16;
 /** Room for several readable ticks on a full-width horizontal value axis. */
 const MIN_VALUE_PLOT = 200;
-/** The space on both sides of a signed plot is shared by the category names and the two figure columns. */
-const SIGNED_FIGURE_WIDTH = WIDTH / 4;
+/** Most a signed plot's figure column may take on either side of the plot, as a share of the viewport. */
+const SIGNED_FIGURE_SHARE = 1 / 4;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
 const FIGURE_GAP = 18;
 /** Share of a dense grouped chart's cells at zero from which their figures drop: the stub at the baseline says it. */
@@ -261,8 +268,32 @@ interface Tier {
 	readonly high: number;
 }
 
+/** What {@link renderChartSvg} takes besides the chart. */
+export interface ChartRenderOptions {
+	/**
+	 * Width of the SVG's viewport in user units, {@link DEFAULT_WIDTH} unless given; finite and above zero. The
+	 * label column, the figure columns and the plot all lay out to it, so a narrow or a wide host gets a chart drawn
+	 * for its room.
+	 */
+	readonly width?: number;
+}
+
 /** The SVG document for `spec`, labeled for screen readers with {@link chartAlt}. */
-export function renderChartSvg(spec: ChartSpec): string {
+export function renderChartSvg(spec: ChartSpec, options: ChartRenderOptions = {}): string {
+	const width = options.width ?? DEFAULT_WIDTH;
+	if (!Number.isFinite(width) || width <= 0)
+		throw new RangeError(`Chart width must be a finite number above zero, got ${width}`);
+	const outer = WIDTH;
+	WIDTH = width;
+	try {
+		return drawDocument(spec);
+	} finally {
+		WIDTH = outer;
+	}
+}
+
+/** The document {@link renderChartSvg} returns, laid out to the {@link WIDTH} it set. */
+function drawDocument(spec: ChartSpec): string {
 	const layer = drawChart(spec);
 	const header = drawHeader(spec, layer);
 	const head = matrixHead(spec, layer.labelWidth);
@@ -612,7 +643,7 @@ function drawBars(spec: ChartSpec): Layer {
 		(pair.from.content && pair.to.content ? measure(divider, TICK_SIZE) : 0) +
 		figureRunWidth(pair.to) +
 		(pair.extra.content ? figureRunWidth(pair.extra) + measure(MOVE_GAP, TICK_SIZE) : 0);
-	const signedLimit = Math.min(SIGNED_FIGURE_WIDTH, figureBudget / 2);
+	const signedLimit = Math.min(WIDTH * SIGNED_FIGURE_SHARE, figureBudget / 2);
 	const leftRoom = diverging && values.some(value => value < 0) ? Math.min(signedLimit, signed(true) + 8) : 0;
 	const valueWidth =
 		(diverging
@@ -5361,11 +5392,11 @@ interface CategoryLayout {
 }
 
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
-function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth = MAX_LABEL_COLUMN): CategoryLayout {
+function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth = Infinity): CategoryLayout {
 	const { groups, status } = spec;
 	const badges = status?.some(Boolean) ? STATUS_WIDTH : 0;
 	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
-	const budget = Math.max(0, Math.min(MAX_LABEL_COLUMN, maxWidth) - badges - matrix);
+	const budget = Math.max(0, Math.min(WIDTH * LABEL_COLUMN_SHARE, maxWidth) - badges - matrix);
 	const gap = groups ? Math.min(LABEL_GAP, budget) : 0;
 	const scorecard = spec.kind === "scorecard";
 	const names = scorecard ? (groups ? groups.flatMap(group => group.members) : spec.categories) : undefined;
