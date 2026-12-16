@@ -609,7 +609,48 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(kill).not.toHaveBeenCalled();
 	});
 
-	it("finishes ancestry lookup under continuous job PID turnover and excludes a late wrapper", async () => {
+	it.each(["untraced", "tagged"])("reaps only safe families when the second late job PID is %s", async kind => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const service = sentinel(1, 1, "service", false);
+		const firstParent = sentinel(2, 1, "first parent");
+		const first = sentinel(3, firstParent.pid, "first job", false);
+		const parent = sentinel(4, 1, "second parent");
+		const intermediate = sentinel(5, parent.pid, "sh", false);
+		const external = sentinel(6, intermediate.pid, "second job", false);
+		const leftover = sentinel(7, 1, "unmanaged");
+		const jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service.pid]);
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+		let batches = 0;
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [firstParent, parent, leftover],
+			pids => {
+				batches++;
+				if (pids.includes(service.pid)) jobPids.push(first.pid);
+				if (pids.includes(first.pid)) jobPids.push(kind === "untraced" ? external.pid : parent.pid);
+				return [service, first, intermediate, external].filter(proc => pids.includes(proc.pid));
+			},
+			async () => {
+				await session.dispose();
+				expect(jobPids).toHaveLength(2);
+				expect(batches).toBe(2);
+				if (kind === "untraced") {
+					expect(kill).not.toHaveBeenCalled();
+				} else {
+					expect(kill).toHaveBeenCalledTimes(1);
+					expect(kill).toHaveBeenCalledWith([expect.objectContaining({ pid: leftover.pid })]);
+				}
+			},
+			[listing, kill],
+		);
+	});
+
+	it("discards the scan after one late ancestry walk under continuous job PID turnover", async () => {
 		const session = createSession();
 		const wrapper = sentinel(1, 1, "env -i wrapper", false);
 		const child = sentinel(2, wrapper.pid, "sleep 20");
@@ -631,7 +672,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			const roots = await sessionProcessesModule.listLeftoverProcesses(session.sessionId, [], [], () =>
 				published ? [nextPid++, wrapper.pid] : [nextPid++],
 			);
-			expect(roots.map(root => root.pid)).toEqual([leftover.pid]);
+			expect(batches).toBe(2);
+			expect(roots).toEqual([]);
 		} finally {
 			lookup.mockRestore();
 			listing.mockRestore();

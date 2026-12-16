@@ -92,12 +92,15 @@ export async function listLeftoverProcesses(
 				if (proc.ppid > 1 && !known.has(proc.ppid) && !attempted.has(proc.ppid)) frontier.add(proc.ppid);
 			}
 			for (const pid of excludedAfterScan()) excluded.add(pid);
-			// The candidate walk already covers their wrappers. Walk one late set of job roots
-			// too, to protect tagged parents, but never let a busy job keep reseeding the walk.
-			if (frontier.size === 0 && !tracedLateJobs) {
-				tracedLateJobs = true;
-				for (const pid of excluded) if (!known.has(pid) && !attempted.has(pid)) frontier.add(pid);
+			if (frontier.size > 0) continue;
+			// Trace one late set of job roots. Another untraced PID could belong to any
+			// tagged family, so discard the scan rather than keep chasing a busy job.
+			for (const pid of excluded) {
+				if (known.has(pid) || attempted.has(pid)) continue;
+				if (tracedLateJobs) return [];
+				frontier.add(pid);
 			}
+			tracedLateJobs = true;
 		}
 	}
 	return leftoverRoots(procs, excluded, detached, realPpids);
