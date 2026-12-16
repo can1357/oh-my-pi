@@ -1,6 +1,5 @@
 /** `mutex.guards`: tool calls that need the calling agent to hold a mutex first. */
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import commandUnreadableTemplate from "../prompts/system/coord-command-unreadable.md" with { type: "text" };
+import { prompt } from "@oh-my-pi/pi-utils";
 import mutexGuardTemplate from "../prompts/system/mutex-guard.md" with { type: "text" };
 import mutexGuardUnreachableTemplate from "../prompts/system/mutex-guard-unreachable.md" with { type: "text" };
 import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -11,24 +10,28 @@ import {
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "../tools/shell-tokenize";
-import { resolveToolCommand, toolCommandCallName } from "../tools/tool-commands";
+import { resolveToolCommand } from "../tools/tool-commands";
 import { holdLine } from "./format";
 import { CoordLink, coordLink } from "./link";
-import type { CoordMutex, CoordState } from "./protocol";
+import { commandUnreadableNotice, unreadableCoordCommand } from "./motions";
+import { type CoordMutex, type CoordState, holdGranted } from "./protocol";
 import { cfgMutexEnabled, cfgMutexGuards, type MutexGuardRule } from "./settings";
 
 /**
  * Whether `agent` of instance `pid` may use what `mutex` guards: it holds the
  * mutex, or an agent it descends from does, since a holder delegates work on
- * the resource to its own subagents.
+ * the resource to its own subagents. With `consent` the holder must have got
+ * the mutex through a motion that carried.
  */
 function holdsMutex(
 	mutex: CoordMutex | undefined,
 	pid: number,
 	agent: string,
 	registry: Pick<AgentRegistryApi, "get">,
+	consent = false,
 ): boolean {
-	if (!mutex || mutex.holder.pid !== pid) return false;
+	if (!mutex || mutex.holder.pid !== pid || !holdGranted(mutex.holder)) return false;
+	if (consent && mutex.holder.consent !== "given") return false;
 	return descendsFrom(agent, mutex.holder.agent, registry);
 }
 
@@ -45,14 +48,14 @@ export function descendsFrom(agent: string, ancestor: string, registry: Pick<Age
 /** The tool an agent takes the mutex a guard asks for with. */
 export const MUTEX_TOOL = "mutex";
 
-/** Tools that get what a guard asks for; their own calls are never guarded. */
-const UNGUARDED_COMMANDS: readonly string[] = [MUTEX_TOOL];
+/** Tools that get and answer what a guard asks for; their own calls are never guarded. */
+const UNGUARDED_COMMANDS: readonly string[] = [MUTEX_TOOL, "motion"];
 
 /**
  * The texts a guard's pattern runs over: for a bash command each of its
- * segments but those that run the `mutex` command, whose arguments name the
- * resource; for any other tool the call's arguments as JSON. A command the
- * segment extractor declines to split is matched whole.
+ * segments but those that run the `mutex` or `motion` command, whose arguments
+ * name the resource; for any other tool the call's arguments as JSON. A
+ * command the segment extractor declines to split is matched whole.
  */
 function guardSubjects(toolName: string, args: unknown): string[] {
 	if (toolName === "bash" && typeof args === "object" && args !== null && "command" in args) {
@@ -139,13 +142,14 @@ export async function mutexGuardRefusal(call: MutexGuardCall): Promise<string | 
 	const refusals: string[] = [];
 	for (const guard of guards) {
 		const mutex = state.mutexes.find(candidate => candidate.name === guard.mutex);
-		if (holdsMutex(mutex, self.pid, self.agent, call.registry)) continue;
+		if (holdsMutex(mutex, self.pid, self.agent, call.registry, guard.motion === true)) continue;
 		refusals.push(
 			prompt
 				.render(mutexGuardTemplate, {
 					mutex: guard.mutex,
 					holder: mutex ? holdLine(state, mutex.holder, self) : undefined,
 					waiters: mutex?.waiters.length || undefined,
+					motion: guard.motion === true,
 					canAcquire: call.canAcquire !== false,
 					message: guard.message,
 				})
@@ -157,22 +161,6 @@ export async function mutexGuardRefusal(call: MutexGuardCall): Promise<string | 
 	const unreadable = unreadableCoordCommand(call.toolName, call.args);
 	if (unreadable) refusals.push(commandUnreadableNotice(unreadable));
 	return refusals.join("\n\n");
-}
-
-/**
- * The `mutex` command a bash call leads with when the line cannot be split
- * into commands (a backtick, `$(`, a heredoc, grouping); undefined otherwise.
- */
-export function unreadableCoordCommand(toolName: string, args: unknown): string | undefined {
-	if (!isRecord(args) || typeof args.command !== "string") return undefined;
-	const name = toolCommandCallName({ name: toolName, arguments: { command: args.command } });
-	if (name !== "mutex") return undefined;
-	return extractFlatShellCommandSegments(args.command).length === 0 ? name : undefined;
-}
-
-/** Why a coordination command line was not taken apart, and how to write it so it is. */
-export function commandUnreadableNotice(command: string): string {
-	return prompt.render(commandUnreadableTemplate, { command }).trim();
 }
 
 /**

@@ -9,7 +9,7 @@ import { mutexListing } from "../../src/coord/format";
 import { CoordLink, setCoordLinkForTests } from "../../src/coord/link";
 import type { CoordState } from "../../src/coord/protocol";
 import { cfgMutexEnabled } from "../../src/coord/settings";
-import { mutexWidgetLines, watchCoordWidget } from "../../src/coord/widget";
+import { coordWidgetLines, watchCoordWidget } from "../../src/coord/widget";
 import { MAX_WIDGET_LINES } from "../../src/ui/dock/widgets";
 import { TRUNCATE_LENGTHS } from "../../src/utils/render-utils";
 import { LocalCoordRoom } from "../fixtures/coord-room";
@@ -22,7 +22,7 @@ const hold = (pid: number, since = 1_000) => ({ pid, agent: "Main", since });
 const stateOf = (parts: Pick<CoordState, "mutexes" | "instances">): CoordState => parts as CoordState;
 
 function widget(state: CoordState, self: number, maxLines?: number): string[] {
-	return mutexWidgetLines(state, self, plain, 5_000, maxLines);
+	return coordWidgetLines(state, self, plain, { now: 5_000, maxLines, show: { mutex: true, motion: false } });
 }
 
 describe("mutex widget", () => {

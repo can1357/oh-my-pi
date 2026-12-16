@@ -32,6 +32,7 @@ function boundSession(agentId = "Main"): AgentSession {
 		registerSessionChangeCallback: () => () => {},
 		subscribeRunState: () => () => {},
 		getAsyncJobTree: () => undefined,
+		runToolRegistryMutation: (mutation: () => Promise<unknown>) => mutation(),
 		getEnabledToolNames: () => ["bash", "mutex"],
 		getAgentId: () => agentId,
 	} as unknown as AgentSession;

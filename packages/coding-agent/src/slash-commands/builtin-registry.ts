@@ -15,6 +15,7 @@ import {
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
+	buildMotionArgumentCompletions,
 	buildMutexArgumentCompletions,
 	buildReloadArgumentCompletions,
 	buildModelRoleCompletions,
@@ -112,9 +113,11 @@ function materializeTuiBuiltinSlashCommand(
 	} else if (subcommands && runtime && cmd.name === "reload") {
 		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
-	} else if (subcommands && cmd.name === "mutex") {
+	} else if (subcommands && (cmd.name === "motion" || cmd.name === "mutex")) {
 		const options = { optional: cmd.subcommandOptional };
-		materialized.getArgumentCompletions = buildMutexArgumentCompletions(subcommands, options);
+		materialized.getArgumentCompletions = (
+			cmd.name === "motion" ? buildMotionArgumentCompletions : buildMutexArgumentCompletions
+		)(subcommands, options);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };

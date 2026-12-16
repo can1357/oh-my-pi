@@ -245,6 +245,7 @@ describe("coordination room grace", () => {
 		expect(state.state()).toEqual({
 			mutexes: [{ name: "gpu", holder: expect.objectContaining({ pid: 200 }), waiters: [] }],
 			instances: [{ pid: 200 }],
+			motions: [],
 		});
 	});
 
@@ -269,5 +270,101 @@ describe("coordination room grace", () => {
 		state.handle(100, { t: "acquire", name: "has space", agent: "main" });
 		state.handle(100, { t: "acquire", name: "", agent: "main" });
 		expect(state.busy()).toBe(false);
+	});
+});
+
+describe("coordination room voters and moves", () => {
+	const GRACE_MS = 30;
+	const QUIET = { changed() {}, tell() {} };
+
+	/** An instance with a tunnel that answers motions. */
+	function voter(state: CoordRoom, pid: number): void {
+		state.attach(pid);
+		state.handle(pid, { t: "hello", voter: true });
+	}
+
+	it("asks the voters that held nothing across a daemon re-exec when a motion is moved before they rejoin", () => {
+		vi.useFakeTimers();
+		try {
+			const before = new CoordRoom(QUIET, GRACE_MS);
+			for (const pid of [1, 2, 3]) voter(before, pid);
+			const restored = new CoordRoom(QUIET, GRACE_MS, before.snapshot());
+			before.dispose();
+			restored.attach(3);
+			restored.handle(3, { t: "hello", voter: true });
+			restored.handle(3, { t: "move", agent: "main", text: "reboot" });
+			expect(restored.state().motions).toMatchObject([{ pid: 3, voters: [1, 2] }]);
+			expect(restored.state().motions[0]?.outcome).toBeUndefined();
+
+			// Voters that never come back leave the motion once the grace period ends.
+			restored.attach(1);
+			vi.advanceTimersByTime(GRACE_MS * 2);
+			expect(restored.state().motions[0]).toMatchObject({ voters: [1] });
+			restored.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("releases the seats of an instance that stops answering motions, so the motion can carry", () => {
+		const state = new CoordRoom(QUIET, GRACE_MS);
+		for (const pid of [1, 2, 3]) voter(state, pid);
+		state.handle(1, { t: "move", agent: "main", text: "reboot" });
+		state.handle(2, { t: "vote", id: "1", vote: "aye" });
+		expect(state.state().motions[0]).toMatchObject({ voters: [2, 3] });
+		expect(state.state().motions[0]?.outcome).toBeUndefined();
+
+		state.handle(3, { t: "hello", voter: false });
+		expect(state.state().motions[0]).toMatchObject({ voters: [2], outcome: "carried" });
+		state.dispose();
+	});
+
+	it("opens one motion and refuses the other of two moves sent at once", async () => {
+		const room = new LocalCoordRoom();
+		const mover = instance(room, 100);
+		const other = instance(room, 200);
+		other.announce({ voter: true });
+		await other.ready();
+		await mover.ready();
+
+		const moves = await Promise.allSettled([
+			mover.move("main", "reboot the build host"),
+			mover.move("main", "drop the staging database"),
+		]);
+		const [opened, refused] = moves;
+		expect(opened).toMatchObject({ status: "fulfilled", value: { id: "1", text: "reboot the build host" } });
+		expect(refused.status).toBe("rejected");
+		expect((refused as PromiseRejectedResult).reason.message).toMatch(/#1 is still open/);
+		expect(mover.state?.motions).toHaveLength(1);
+	});
+
+	it("keeps one open motion per agent of an instance, and lets only that agent withdraw it", async () => {
+		const room = new LocalCoordRoom();
+		const mover = instance(room, 100);
+		const other = instance(room, 200);
+		other.announce({ voter: true });
+		await other.ready();
+		await mover.ready();
+
+		const first = await mover.move("acp:1", "reboot the build host");
+		const second = await mover.move("acp:2", "drop the staging database");
+		expect([first.id, second.id]).toEqual(["1", "2"]);
+		await expect(mover.move("acp:1", "again")).rejects.toThrow(/#1 is still open/);
+
+		await expect(mover.conclude(first.id, "withdraw", "acp:2")).rejects.toThrow(/not this agent's/);
+		expect((await mover.conclude(first.id, "withdraw", "acp:1")).outcome).toBe("withdrawn");
+		expect(mover.motion(second.id)?.outcome).toBeUndefined();
+	});
+
+	it("ignores a withdraw naming another agent of the instance", () => {
+		const state = new CoordRoom(QUIET, GRACE_MS);
+		voter(state, 1);
+		voter(state, 2);
+		state.handle(1, { t: "move", agent: "acp:1", text: "reboot" });
+		state.handle(1, { t: "withdraw", id: "1", agent: "acp:2" });
+		expect(state.state().motions[0]?.outcome).toBeUndefined();
+		state.handle(1, { t: "withdraw", id: "1", agent: "acp:1" });
+		expect(state.state().motions[0]?.outcome).toBe("withdrawn");
+		state.dispose();
 	});
 });

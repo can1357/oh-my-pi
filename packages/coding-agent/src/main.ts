@@ -2515,7 +2515,7 @@ export async function runRootCommand(
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
-		// Every session takes and releases mutexes.
+		// Every session takes and releases mutexes; only an interactive one answers motions.
 		session.addDisposer(
 			bindCoordination(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session, {
 				interactive: isInteractive,

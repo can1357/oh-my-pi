@@ -1,0 +1,1 @@
+Motion #{{id}} from {{mover}} ({{text}}) {% if outcome == "forced" %}was carried by {% if by %}the operator of {{by}}{% else %}an operator{% endif %}{% elif outcome == "carried" %}carried{% elif outcome == "failed" %}failed{% else %}was withdrawn{% endif %}.{% if proceeds %} The action goes ahead now.{% else %} The action does not go ahead.{% endif %}

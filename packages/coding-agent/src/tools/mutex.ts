@@ -2,11 +2,13 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { holdLine, mutexListing } from "../coord/format";
-import { claimPosition, CoordUnavailableError, coordLink } from "../coord/link";
-import { type CoordMutex, isMutexName } from "../coord/protocol";
-import { cfgMutexEnabled } from "../coord/settings";
+import { claimMotion, claimPosition, CoordUnavailableError, coordLink } from "../coord/link";
+import { motionReport } from "../coord/motions";
+import { type CoordMutex, holdGranted, isMutexName } from "../coord/protocol";
+import { cfgMutexEnabled, cfgMutexGuards } from "../coord/settings";
 import mutexGrantedTemplate from "../prompts/system/mutex-granted.md" with { type: "text" };
 import mutexQueuedTemplate from "../prompts/system/mutex-queued.md" with { type: "text" };
+import mutexRefusedTemplate from "../prompts/system/mutex-refused.md" with { type: "text" };
 import mutexDescription from "../prompts/tools/mutex.md" with { type: "text" };
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { ToolSession } from ".";
@@ -18,6 +20,9 @@ const mutexSchema = type({
 	op: type("'acquire' | 'release' | 'list'").describe("operation"),
 	"name?": type("string").describe("mutex name (acquire, release), e.g. `build-host`"),
 	"reason?": type("string").describe("acquire: what you will do while holding it"),
+	"motion?": type("boolean").describe(
+		"acquire: also needs every other session's aye (automatic when a guard of this mutex asks for it)",
+	),
 });
 
 export interface MutexToolDetails {
@@ -77,21 +82,24 @@ export class MutexTool implements AgentTool<typeof mutexSchema, MutexToolDetails
 					: `You had no claim on \`${name}\`.`;
 				return toolResult<MutexToolDetails>({ op: "release", name }).text(text).done();
 			}
-			const mutex = await link.acquire(name, agent, params.reason);
+			const motion =
+				params.motion === true ||
+				cfgMutexGuards.get(this.#session.settings).some(rule => rule.mutex === name && rule.motion === true);
+			const mutex = await link.acquire(name, agent, params.reason, motion);
 			const position = claimPosition(mutex, link.pid, agent);
-			if (position === 0) {
+			if (position === 0 && holdGranted(mutex.holder)) {
 				return toolResult<MutexToolDetails>({ op: "acquire", name, position })
 					.text(prompt.render(mutexGrantedTemplate, { name }).trim())
 					.done();
 			}
-			return this.#queued(name, agent, mutex, position);
+			return await this.#queued(name, agent, mutex, position);
 		} catch (error) {
 			if (error instanceof CoordUnavailableError) throw new ToolError(error.message);
 			throw error;
 		}
 	}
 
-	/** The mutex is held: wait in line as a background job, or in the call when the session runs none. */
+	/** The mutex is held or its motion is open: wait as a background job, or in the call when the session runs none. */
 	async #queued(
 		name: string,
 		agent: string,
@@ -101,33 +109,49 @@ export class MutexTool implements AgentTool<typeof mutexSchema, MutexToolDetails
 		const link = coordLink();
 		const self = { pid: link.pid, agent };
 		const granted = prompt.render(mutexGrantedTemplate, { name, waited: true }).trim();
+		const asking = claimMotion(link.state, name, link.pid, agent);
+		/** Wait for the grant; a claim lost to a motion that did not carry reports that motion's answers. */
+		const wait = async (signal?: AbortSignal): Promise<string> => {
+			try {
+				await link.granted(name, agent, signal);
+			} catch (error) {
+				if (signal?.aborted) {
+					// Cancelled: nobody takes the grant, so leave the line.
+					await link.release(name, agent).catch(() => {});
+					throw error;
+				}
+				const refused = link.state?.motions.findLast(
+					motion => motion.mutex === name && motion.pid === link.pid && motion.agent === agent,
+				);
+				if (!refused?.outcome) throw error;
+				throw new ToolError(
+					prompt
+						.render(mutexRefusedTemplate, { report: motionReport(link.state, refused, link.pid), name })
+						.trim(),
+				);
+			}
+			return granted;
+		};
 		const manager = this.#session.asyncJobManager;
 		if (!manager) {
-			await link.granted(name, agent);
-			return toolResult<MutexToolDetails>({ op: "acquire", name, position: 0 }).text(granted).done();
+			return toolResult<MutexToolDetails>({ op: "acquire", name, position: 0 })
+				.text(await wait())
+				.done();
 		}
 		let jobId: string | undefined;
 		let queued: string;
 		try {
-			jobId = manager.register(
-				"coord",
-				`mutex ${name}`,
-				async ({ signal }) => {
-					try {
-						await link.granted(name, agent, signal);
-					} catch (error) {
-						// Cancelled: nobody takes the grant, so leave the line.
-						if (signal.aborted) await link.release(name, agent).catch(() => {});
-						throw error;
-					}
-					return granted;
-				},
-				{ ownerId: agent, intent: `waiting for mutex ${name}` },
-			);
+			jobId = manager.register("coord", `mutex ${name}`, ({ signal }) => wait(signal), {
+				ownerId: agent,
+				intent: `waiting for mutex ${name}`,
+			});
 			queued = prompt
 				.render(mutexQueuedTemplate, {
 					name,
 					jobId,
+					first: position === 0,
+					motion: asking?.id ?? "",
+					asked: asking?.voters.length ?? 0,
 					holder: holdLine(link.state, mutex.holder, self),
 					ahead: position - 1,
 				})

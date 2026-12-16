@@ -1,0 +1,1 @@
+{% if settled %}Motion #{{id}} {{outcome}} at once: no other session answers motions.{% if proceeds %} Go ahead.{% endif %}{% else %}Motion #{{id}} is before {{asked}} session{% if asked != 1 %}s{% endif %}. Job {{jobId}} reports the outcome; do not act before it carries. Cancel the job to withdraw the motion.{% endif %}

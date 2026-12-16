@@ -15,6 +15,8 @@ export interface MutexGuardRule {
 	flags?: string;
 	/** What the resource is and when to give it back, appended to the refusal. */
 	message?: string;
+	/** The mutex also needs a motion: holding it takes every other interactive session's `aye`. */
+	motion?: boolean;
 }
 
 const NO_GUARDS: MutexGuardRule[] = [];
@@ -37,4 +39,17 @@ export const cfgMutexGuards = register({
 	type: "array",
 	default: NO_GUARDS,
 	merge: "prepend",
+});
+
+export const cfgMotionEnabled = register({
+	id: "motion.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Motions",
+		description:
+			"Enable the motion tool: a session announces an action that affects the others, and every other interactive omp session on this machine must answer aye, hold or nay before it goes ahead",
+	},
 });

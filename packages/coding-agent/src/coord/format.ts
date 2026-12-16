@@ -1,4 +1,5 @@
 /** How mutex holders and waiters are named to models and operators. */
+import * as path from "node:path";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { escapeHarnessTags } from "../session/harness-tags";
@@ -12,13 +13,17 @@ export function claimAge(since: number, now = Date.now()): string {
 	return ms < 60_000 ? `${Math.floor(ms / 1_000)}s` : formatDuration(ms - (ms % 1_000));
 }
 
-/** The instance `pid` as its peers address it: its session title cut to a title's length, else its pid. */
+/** What instance `pid` goes by: its session title cut to a title's length, else the directory it runs in with its pid. */
+export function instanceName(state: CoordState | undefined, pid: number): string {
+	const instance = state?.instances.find(candidate => candidate.pid === pid);
+	if (instance?.title) return truncateToWidth(escapeHarnessTags(instance.title), TRUNCATE_LENGTHS.TITLE);
+	return instance?.project ? `${path.basename(instance.project)}:${pid}` : `pid ${pid}`;
+}
+
+/** The instance `pid` as its peers address it: its name and its mesh address. */
 export function instanceLabel(state: CoordState | undefined, pid: number, selfPid: number): string {
 	if (pid === selfPid) return "this session";
-	const title = state?.instances.find(instance => instance.pid === pid)?.title;
-	return title
-		? `"${truncateToWidth(escapeHarnessTags(title), TRUNCATE_LENGTHS.TITLE)}" (agent://${pid})`
-		: `agent://${pid}`;
+	return `"${instanceName(state, pid)}" (agent://${pid})`;
 }
 
 /** Who a claim belongs to, from the point of view of `self`. */

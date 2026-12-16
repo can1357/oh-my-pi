@@ -296,7 +296,8 @@ import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { MUTEX_TOOL, mutexGuardRefusal } from "../coord/guard";
 import { coordLink } from "../coord/link";
-import { cfgMutexEnabled, cfgMutexGuards } from "../coord/settings";
+import { MOTION_TOOL, motionAnswerRefusal, motionArgvParser } from "../coord/motions";
+import { cfgMotionEnabled, cfgMutexEnabled, cfgMutexGuards } from "../coord/settings";
 import {
 	type AgentRef,
 	AgentRegistry,
@@ -7243,6 +7244,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return this.#ttsr.afterToolCall(ctx);
 	}
+	/** Why the main agent may not run the call yet: it was shown a motion and has not answered it. */
+	async #motionAnswerRefusal(ctx: BeforeToolCallContext): Promise<string | undefined> {
+		if ((this.#agentId ?? MAIN_AGENT_ID) !== MAIN_AGENT_ID || !cfgMotionEnabled.get(this.settings)) return undefined;
+		// Without the tool the session is no voter (`bindCoordination`), and nothing here could answer.
+		const motionTool = this.getEnabledToolNames().includes(MOTION_TOOL) ? this.getToolByName(MOTION_TOOL) : undefined;
+		if (!motionTool) return undefined;
+		const link = coordLink();
+		return motionAnswerRefusal({
+			state: link.state,
+			pid: link.pid,
+			toolName: ctx.tool.name,
+			args: ctx.args,
+			calls: ctx.assistantMessage.content.flatMap(block =>
+				block.type === "toolCall" ? [{ name: block.name, args: block.arguments }] : [],
+			),
+			messages: ctx.context.messages,
+			parseArgv: motionArgvParser(motionTool),
+		});
+	}
+
 	/** `mutex.guards`: why this agent may not run the call yet, when a guard it falls under names a mutex it does not hold. */
 	async #mutexGuardRefusal(ctx: BeforeToolCallContext): Promise<string | undefined> {
 		if (!cfgMutexEnabled.get(this.settings)) return undefined;
@@ -7270,7 +7291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * non-loop execution still emit there).
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
-		const guarded = await this.#mutexGuardRefusal(ctx);
+		const guarded = (await this.#motionAnswerRefusal(ctx)) ?? (await this.#mutexGuardRefusal(ctx));
 		if (guarded) return { block: true, reason: guarded };
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);

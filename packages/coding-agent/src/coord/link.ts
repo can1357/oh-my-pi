@@ -16,10 +16,14 @@ import {
 	COORD_VERSION,
 	type CoordDown,
 	type CoordHold,
+	type CoordMotion,
 	type CoordMutex,
 	type CoordState,
 	type CoordUp,
+	holdGranted,
+	type MotionVote,
 } from "./protocol";
+import { motionKey } from "./motions";
 
 /** Bound on opening and attaching the room once the daemon answered. */
 const ATTACH_TIMEOUT_MS = 10_000;
@@ -62,13 +66,42 @@ interface Attached {
 	offReconnect: () => void;
 }
 
-/** Place of `agent` of instance `pid` on `mutex`: 0 holds it, n waits behind n claims, -1 has no claim. */
+/** Place of `agent` of instance `pid` on `mutex`: 0 is first (it holds the mutex once {@link holdGranted}), n waits behind n claims, -1 has no claim. */
 export function claimPosition(mutex: CoordMutex | undefined, pid: number, agent: string): number {
 	if (!mutex) return -1;
 	const mine = (hold: CoordHold) => hold.pid === pid && hold.agent === agent;
 	if (mine(mutex.holder)) return 0;
 	const waiting = mutex.waiters.findIndex(mine);
 	return waiting < 0 ? -1 : waiting + 1;
+}
+
+/** The open motion that asks consent for the claim of `agent` of instance `pid` on `name`, if any. */
+export function claimMotion(
+	state: CoordState | undefined,
+	name: string,
+	pid: number,
+	agent: string,
+): CoordMotion | undefined {
+	const mutex = state?.mutexes.find(candidate => candidate.name === name);
+	if (!mutex || claimPosition(mutex, pid, agent) !== 0 || mutex.holder.motion === undefined) return undefined;
+	return state?.motions.find(motion => motion.id === mutex.holder.motion);
+}
+
+/**
+ * A motion as a caller means it: an id names whichever motion carries it now;
+ * a motion the caller was shown names that one only, since a restarted room
+ * numbers its motions from 1 again and reuses ids for other motions.
+ */
+export type MotionRef = string | CoordMotion;
+
+function motionRefId(ref: MotionRef): string {
+	return typeof ref === "string" ? ref : ref.id;
+}
+
+function findMotion(state: CoordState, ref: MotionRef): CoordMotion | undefined {
+	if (typeof ref === "string") return state.motions.find(motion => motion.id === ref);
+	const key = motionKey(ref);
+	return state.motions.find(motion => motion.pid === ref.pid && motionKey(motion) === key);
 }
 
 export class CoordLink {
@@ -83,6 +116,8 @@ export class CoordLink {
 	/** The last state received, kept across a gap so a change over it is still seen. */
 	#known: CoordState | undefined;
 	#hello: Extract<CoordUp, { t: "hello" }> | undefined;
+	/** `move`s sent and not yet answered by the room, by nonce. */
+	readonly #moves = new Map<string, PromiseWithResolvers<string>>();
 	#rejoin: NodeJS.Timeout | undefined;
 	#stopped = false;
 
@@ -126,8 +161,8 @@ export class CoordLink {
 		return this.#until(state => state);
 	}
 
-	/** Tell the room how to show this instance; repeated on every attach. */
-	announce(hello: { title?: string; project?: string }): void {
+	/** Tell the room how to show this instance and whether it answers motions; repeated on every attach. */
+	announce(hello: { title?: string; project?: string; voter?: boolean }): void {
 		this.#hello = { t: "hello", ...hello };
 		if (this.#attached) this.#emit(this.#attached, this.#hello);
 	}
@@ -136,17 +171,90 @@ export class CoordLink {
 		return this.#state?.mutexes.find(mutex => mutex.name === name);
 	}
 
+	/** The motion `ref` names in the current state. */
+	motion(ref: MotionRef): CoordMotion | undefined {
+		return this.#state && findMotion(this.#state, ref);
+	}
+
 	/**
 	 * Claim `name` for `agent`; resolves with the mutex once the room shows the
-	 * claim, held or waiting ({@link claimPosition}). A claim the agent already
-	 * has is kept as it is.
+	 * claim, first or waiting ({@link claimPosition}). A claim the agent already
+	 * has is kept as it is. With `motion` the claim holds the mutex only after
+	 * every other interactive instance agreed.
 	 */
-	async acquire(name: string, agent: string, reason?: string): Promise<CoordMutex> {
+	async acquire(name: string, agent: string, reason?: string, motion?: boolean): Promise<CoordMutex> {
 		const attached = await this.#attach();
-		this.#emit(attached, { t: "acquire", name, agent, ...(reason ? { reason } : {}) });
+		this.#emit(attached, { t: "acquire", name, agent, ...(reason ? { reason } : {}), ...(motion ? { motion } : {}) });
 		return this.#until(state => {
 			const mutex = state.mutexes.find(candidate => candidate.name === name);
 			return claimPosition(mutex, this.pid, agent) >= 0 ? mutex : undefined;
+		});
+	}
+
+	/**
+	 * Announce `text` as a motion of `agent`; resolves with it, already settled
+	 * when no other instance answers motions. Rejects with the room's reason
+	 * while this instance has an open motion of its own, however many moves are
+	 * in flight at once.
+	 */
+	async move(agent: string, text: string): Promise<CoordMotion> {
+		const attached = await this.#attach();
+		const nonce = crypto.randomUUID();
+		const reply = Promise.withResolvers<string>();
+		this.#moves.set(nonce, reply);
+		const timer = setTimeout(
+			() => reply.reject(new CoordUnavailableError("the room did not answer.")),
+			this.#replyMs,
+		);
+		timer.unref();
+		let id: string;
+		try {
+			this.#emit(attached, { t: "move", agent, text, nonce });
+			id = await reply.promise;
+		} finally {
+			clearTimeout(timer);
+			this.#moves.delete(nonce);
+		}
+		return this.#until(state => state.motions.find(motion => motion.id === id));
+	}
+
+	/** Answer motion `ref` for this instance; resolves with the motion once it shows the answer or settled. */
+	async vote(ref: MotionRef, vote: MotionVote, reason?: string): Promise<CoordMotion> {
+		const attached = await this.#attach();
+		const motion = this.motion(ref);
+		const id = motionRefId(ref);
+		if (!motion) throw new Error(`There is no motion #${id}.`);
+		if (motion.outcome !== undefined) throw new Error(`Motion #${id} is already ${motion.outcome}.`);
+		if (!motion.voters.includes(this.pid)) throw new Error(`Motion #${id} does not ask this session.`);
+		const sent = Date.now();
+		this.#emit(attached, { t: "vote", id, vote, ...(reason ? { reason } : {}) });
+		return this.#until(state => {
+			const now = findMotion(state, motion);
+			if (!now) return undefined;
+			const mine = now.ballots.find(ballot => ballot.pid === this.pid);
+			return now.outcome !== undefined || (mine?.vote === vote && mine.at >= sent) ? now : undefined;
+		});
+	}
+
+	/**
+	 * Take back (`withdraw`, the mover only: with `agent`, only that agent's
+	 * motion) or carry regardless (`force`, an operator) the open motion `ref`;
+	 * resolves with it settled.
+	 */
+	async conclude(ref: MotionRef, how: "withdraw" | "force", agent?: string): Promise<CoordMotion> {
+		const attached = await this.#attach();
+		const motion = this.motion(ref);
+		const id = motionRefId(ref);
+		if (!motion) throw new Error(`There is no motion #${id}.`);
+		if (motion.outcome !== undefined) throw new Error(`Motion #${id} is already ${motion.outcome}.`);
+		if (how === "withdraw" && motion.pid !== this.pid) throw new Error(`Motion #${id} is not this session's.`);
+		if (how === "withdraw" && agent !== undefined && motion.agent !== agent) {
+			throw new Error(`Motion #${id} is not this agent's.`);
+		}
+		this.#emit(attached, how === "withdraw" && agent !== undefined ? { t: how, id, agent } : { t: how, id });
+		return this.#until(state => {
+			const now = findMotion(state, motion);
+			return now?.outcome !== undefined ? now : undefined;
 		});
 	}
 
@@ -199,21 +307,38 @@ export class CoordLink {
 
 	/**
 	 * Resolves once `agent` holds `name`; rejects when its claim is gone (an
-	 * operator evicted it, or the room lost its state) or `signal` aborts.
-	 * A gap in the link is waited out.
+	 * operator evicted it, its motion failed, or the room lost its state) or
+	 * `signal` aborts. A gap in the link is waited out.
 	 */
 	granted(name: string, agent: string, signal?: AbortSignal): Promise<void> {
-		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		return this.#watch<void>(state => {
+			const mutex = state.mutexes.find(candidate => candidate.name === name);
+			const position = claimPosition(mutex, this.pid, agent);
+			if (position < 0) return { gone: new Error(`The claim on mutex "${name}" is gone.`) };
+			return position === 0 && mutex && holdGranted(mutex.holder) ? { done: undefined } : undefined;
+		}, signal);
+	}
+
+	/** Resolves with motion `ref` once it settled; rejects when the room no longer knows it (a restarted room that numbers another motion alike does not count) or `signal` aborts. */
+	settled(ref: MotionRef, signal?: AbortSignal): Promise<CoordMotion> {
+		return this.#watch<CoordMotion>(state => {
+			const motion = findMotion(state, ref);
+			if (!motion) return { gone: new Error(`Motion #${motionRefId(ref)} is gone.`) };
+			return motion.outcome === undefined ? undefined : { done: motion };
+		}, signal);
+	}
+
+	/** Follow the state until `probe` answers; a gap in the link is waited out. */
+	#watch<T>(
+		probe: (state: CoordState) => { done: T } | { gone: Error } | undefined,
+		signal?: AbortSignal,
+	): Promise<T> {
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		const check = (state: CoordState | undefined): boolean => {
-			if (!state) return false;
-			const position = claimPosition(
-				state.mutexes.find(mutex => mutex.name === name),
-				this.pid,
-				agent,
-			);
-			if (position > 0) return false;
-			if (position === 0) resolve();
-			else reject(new Error(`The claim on mutex "${name}" is gone.`));
+			const answer = state && probe(state);
+			if (!answer) return false;
+			if ("gone" in answer) reject(answer.gone);
+			else resolve(answer.done);
 			return true;
 		};
 		if (check(this.#state)) return promise;
@@ -312,7 +437,8 @@ export class CoordLink {
 				else if (down.t === "evicted") {
 					const { name, agent, by } = down;
 					for (const listener of Array.from(this.#evictionListeners)) listener({ name, agent, by });
-				}
+				} else if (down.t === "moved") this.#moves.get(down.nonce)?.resolve(down.id);
+				else if (down.t === "refused") this.#moves.get(down.nonce)?.reject(new Error(down.reason));
 			}),
 			() => this.#lost(attached),
 		);
@@ -351,6 +477,7 @@ export class CoordLink {
 	/** The tunnel closed under the link: forget the state and come back. */
 	#lost(attached: Attached): void {
 		if (!this.#detach(attached)) return;
+		for (const move of this.#moves.values()) move.reject(new CoordUnavailableError("the connection closed first."));
 		this.#publish(undefined);
 		if (this.#stopped) return;
 		clearTimeout(this.#rejoin);
