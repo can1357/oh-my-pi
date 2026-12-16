@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -196,6 +196,52 @@ describe("read tool multi-range selector", () => {
 		expect(textOutput(raw)).toBe(`first\n${part}\n`);
 		expect(raw.details?.notes?.join("\n")).toContain("local://0.log:raw:7-7,9-9,11-11");
 	});
+
+	it.each(["successful", "failed pre-scan", "failed post-scan"])(
+		"returns the rewritten third line after a resumed read with %s metadata probes",
+		async probe => {
+			const file = path.join(tmpDir, "resumed.txt");
+			const replacement = probe === "failed post-scan" ? "a\nb\nc\n0123456789gap\nwrong\n" : "a\nb\nc\n";
+			await Bun.write(file, `long first line\ngap\nold\n${"p".repeat(SNAPSHOT_MAX_BYTES)}`);
+			const closed = await fs.open(file, "r");
+			await closed.close();
+			const open = fs.open;
+			let windows = 0;
+			let reads: readonly (readonly unknown[])[] = [];
+			const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+				const handle = await open(...args);
+				if (args[0] !== file) return handle;
+				const stat = handle.stat.bind(handle);
+				const read = spyOn(handle, "read");
+				let resumed = false;
+				const metadata: { stat(): Promise<unknown> } = handle;
+				metadata.stat = async () => {
+					if (read.mock.calls.length === 0) {
+						resumed = ++windows === 2;
+						if (resumed) {
+							const before = await stat();
+							reads = read.mock.calls;
+							await Bun.write(file, replacement);
+							return probe === "failed pre-scan" ? closed.stat() : before;
+						}
+					} else if (resumed && probe === "failed post-scan") {
+						return closed.stat();
+					}
+					return stat();
+				};
+				return handle;
+			});
+			try {
+				const result = await new ReadTool(createSession(tmpDir)).execute("read", { path: `${file}:raw:1,3` });
+				expect(textOutput(result)).toBe("long first line\nc\n");
+				const positions = reads.map(call => call[3]);
+				expect(positions[0]).toBe(probe === "failed pre-scan" ? 0 : 16);
+				expect(positions).toContain(0);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
 
 	const probeName = "avoids repeated prefixes and discards stale offsets across streamed windows";
 	it(

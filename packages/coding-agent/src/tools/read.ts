@@ -567,6 +567,11 @@ function sameSeekFileIdentity(identity: SeekFileIdentity, stat: SeekFileIdentity
 }
 
 interface StreamFileLinesOptions {
+	startLine: number;
+	maxLinesToCollect: number;
+	maxBytes: number;
+	selectedLineLimit: number | null;
+	signal?: AbortSignal;
 	stopScanAfterCollect?: boolean;
 	/**
 	 * Start scanning at byte `byte`, which begins 0-indexed line `line` (`line <= startLine`).
@@ -580,17 +585,49 @@ interface StreamFileLinesOptions {
 	displayColumns?: number;
 }
 
-async function streamLinesFromFile(
-	filePath: string,
-	startLine: number,
-	maxLinesToCollect: number,
-	maxBytes: number,
-	selectedLineLimit: number | null,
-	signal?: AbortSignal,
-	options: StreamFileLinesOptions = {},
+async function probeSeekFileIdentity(handle: fs.FileHandle): Promise<SeekFileIdentity | undefined> {
+	const stat = await handle.stat().catch(() => undefined);
+	return stat?.isFile() ? stat : undefined;
+}
+
+async function streamLinesFromFile(filePath: string, options: StreamFileLinesOptions): Promise<ReadLineWindow> {
+	const handle = await fs.open(filePath, "r");
+	try {
+		const { forward, startLine } = options;
+		const candidate = options.seek ?? (forward?.next && forward.next.line <= startLine ? forward.next : undefined);
+		const identity = forward ? await probeSeekFileIdentity(handle) : candidate && (await handle.stat());
+		const seek = candidate && identity && sameSeekFileIdentity(candidate.identity, identity) ? candidate : undefined;
+		const window = await scanFileLines(handle, options, seek, forward && identity);
+		if (!forward || !identity || (!seek && !forward.next)) return window;
+
+		const after = await probeSeekFileIdentity(handle);
+		throwIfAborted(options.signal);
+		if (after && sameSeekFileIdentity(identity, after)) return window;
+
+		forward.next = undefined;
+		if (!seek) return window;
+		return await scanFileLines(handle, options);
+	} finally {
+		await handle.close();
+	}
+}
+
+async function scanFileLines(
+	fileHandle: fs.FileHandle,
+	options: StreamFileLinesOptions,
+	seek?: StreamFileLinesOptions["seek"],
+	identity?: SeekFileIdentity,
 ): Promise<ReadLineWindow> {
-	const { stopScanAfterCollect = false, forward, displayColumns = 0 } = options;
-	const seek = options.seek ?? (forward?.next && forward.next.line <= startLine ? forward.next : undefined);
+	const {
+		startLine,
+		maxLinesToCollect,
+		maxBytes,
+		selectedLineLimit,
+		signal,
+		stopScanAfterCollect = false,
+		forward,
+		displayColumns = 0,
+	} = options;
 	const bufferChunk = forward?.buffer ?? Buffer.allocUnsafe(READ_CHUNK_SIZE);
 	const checkpointLine = forward && selectedLineLimit !== null ? startLine + selectedLineLimit : undefined;
 	let next: StreamFileLinesOptions["seek"];
@@ -603,7 +640,6 @@ async function streamLinesFromFile(
 	let byteLimitLine: { index: number; byteLength: number } | undefined;
 	let doneCollecting = false;
 	let reachedEof = true;
-	let fileHandle: fs.FileHandle | null = null;
 	let currentLineLength = 0;
 	/** Copies of the current line's parts from earlier chunks. */
 	let currentLineChunks: Buffer[] = [];
@@ -735,83 +771,61 @@ async function streamLinesFromFile(
 
 	setupLineState();
 
-	try {
-		fileHandle = await fs.open(filePath, "r");
-		// Offsets from an earlier scan only hold for the same, unchanged file.
-		let identity: SeekFileIdentity | undefined;
-		if (seek || forward) {
-			const stat = await fileHandle.stat();
-			if (forward && stat.isFile()) identity = stat;
-			if (seek && !sameSeekFileIdentity(seek.identity, stat)) {
-				lineIndex = 0;
-				position = 0;
-				sawAnyByte = false;
-				endedWithNewline = false;
-				setupLineState();
+	while (true) {
+		throwIfAborted(signal);
+		const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, position);
+		position += bytesRead;
+		if (bytesRead === 0) break;
+
+		sawAnyByte = true;
+		const chunk = bufferChunk.subarray(0, bytesRead);
+		endedWithNewline = chunk[bytesRead - 1] === 0x0a;
+
+		// Once collection and selected-line accounting are both finished, the
+		// remaining scan only computes `totalFileLines` — count newlines with
+		// native indexOf instead of the per-byte JS loop (a multi-GB tail
+		// otherwise stalls the read for seconds to minutes).
+		if (doneCollecting && selectedLineLimit !== null && selectedLinesSeen >= selectedLineLimit) {
+			if (stopScanAfterCollect) {
+				reachedEof = false;
+				break;
+			}
+			let searchFrom = 0;
+			let newlineAt = chunk.indexOf(0x0a);
+			while (newlineAt !== -1) {
+				lineIndex++;
+				searchFrom = newlineAt + 1;
+				newlineAt = chunk.indexOf(0x0a, searchFrom);
+			}
+			if (searchFrom === 0) {
+				currentLineLength += chunk.length;
+			} else {
+				currentLineLength = chunk.length - searchFrom;
+			}
+			continue;
+		}
+
+		let start = 0;
+		for (let newlineAt = chunk.indexOf(0x0a); newlineAt !== -1; newlineAt = chunk.indexOf(0x0a, start)) {
+			if (newlineAt > start) {
+				appendSegment(chunk.subarray(start, newlineAt));
+			}
+			finalizeLine();
+			start = newlineAt + 1;
+			// The next range can start inside this chunk, before the read-ahead position.
+			if (lineIndex === checkpointLine && identity) {
+				const byte = position - bytesRead + start;
+				if (byte <= identity.size) next = { line: lineIndex, byte, identity };
 			}
 		}
 
-		while (true) {
-			throwIfAborted(signal);
-			const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, position);
-			position += bytesRead;
-			if (bytesRead === 0) break;
-
-			sawAnyByte = true;
-			const chunk = bufferChunk.subarray(0, bytesRead);
-			endedWithNewline = chunk[bytesRead - 1] === 0x0a;
-
-			// Once collection and selected-line accounting are both finished, the
-			// remaining scan only computes `totalFileLines` — count newlines with
-			// native indexOf instead of the per-byte JS loop (a multi-GB tail
-			// otherwise stalls the read for seconds to minutes).
-			if (doneCollecting && selectedLineLimit !== null && selectedLinesSeen >= selectedLineLimit) {
-				if (stopScanAfterCollect) {
-					reachedEof = false;
-					break;
-				}
-				let searchFrom = 0;
-				let newlineAt = chunk.indexOf(0x0a);
-				while (newlineAt !== -1) {
-					lineIndex++;
-					searchFrom = newlineAt + 1;
-					newlineAt = chunk.indexOf(0x0a, searchFrom);
-				}
-				if (searchFrom === 0) {
-					currentLineLength += chunk.length;
-				} else {
-					currentLineLength = chunk.length - searchFrom;
-				}
-				continue;
-			}
-
-			let start = 0;
-			for (let newlineAt = chunk.indexOf(0x0a); newlineAt !== -1; newlineAt = chunk.indexOf(0x0a, start)) {
-				if (newlineAt > start) {
-					appendSegment(chunk.subarray(start, newlineAt));
-				}
-				finalizeLine();
-				start = newlineAt + 1;
-				// The next range can start inside this chunk, before the read-ahead position.
-				if (lineIndex === checkpointLine && identity) {
-					const byte = position - bytesRead + start;
-					if (byte <= identity.size) next = { line: lineIndex, byte, identity };
-				}
-			}
-
-			if (start < chunk.length) {
-				appendSegment(chunk.subarray(start));
-			}
-			if (pendingSegment) {
-				// The line continues into the next read, which reuses the buffer.
-				currentLineChunks.push(Buffer.from(pendingSegment));
-				pendingSegment = undefined;
-			}
+		if (start < chunk.length) {
+			appendSegment(chunk.subarray(start));
 		}
-		if (next && !sameSeekFileIdentity(next.identity, await fileHandle.stat())) next = undefined;
-	} finally {
-		if (fileHandle) {
-			await fileHandle.close();
+		if (pendingSegment) {
+			// The line continues into the next read, which reuses the buffer.
+			currentLineChunks.push(Buffer.from(pendingSegment));
+			pendingSegment = undefined;
 		}
 	}
 
@@ -2221,7 +2235,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const displayColumns = rawSelector ? 0 : maxColumns;
 				const window = buffered
 					? collectLineWindowFromBuffer(buffered, rangeStart, maxLines, maxBytesForRead, maxLines, displayColumns)
-					: await streamLinesFromFile(absolutePath, rangeStart, maxLines, maxBytesForRead, maxLines, signal, {
+					: await streamLinesFromFile(absolutePath, {
+							startLine: rangeStart,
+							maxLinesToCollect: maxLines,
+							maxBytes: maxBytesForRead,
+							selectedLineLimit: maxLines,
+							signal,
 							stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
 							displayColumns,
 							forward,
@@ -3320,19 +3339,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 									selectedLimit,
 									displayColumns,
 								)
-							: await streamLinesFromFile(
-									absolutePath,
-									firstLine,
-									lineCount,
+							: await streamLinesFromFile(absolutePath, {
+									startLine: firstLine,
+									maxLinesToCollect: lineCount,
 									maxBytes,
-									selectedLimit,
-									undefined,
-									{
-										stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
-										seek: tailSeekTo?.(firstLine),
-										displayColumns,
-									},
-								);
+									selectedLineLimit: selectedLimit,
+									stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
+									seek: tailSeekTo?.(firstLine),
+									displayColumns,
+								});
 					let maxBytesForRead = budgetFor(startLine, maxLinesToCollect);
 
 					let lineWindow = await collectWindow(startLine, maxLinesToCollect, maxBytesForRead, selectedLineLimit);
