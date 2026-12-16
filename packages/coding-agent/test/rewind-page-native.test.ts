@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
@@ -208,13 +208,22 @@ describe("native rewind page and session reset", () => {
 		await using ui = await rewind();
 		ui.type("f");
 		const field = find(ui, ui.surface("screen")!.dock, "input")!;
+		const load = Object.getOwnPropertyDescriptor(reply, "content")!.get!;
+		let reads = 0;
+		Object.defineProperty(reply, "content", {
+			get() {
+				reads++;
+				return load.call(reply);
+			},
+		});
 		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, text: "needle", cursor: 6, len: 0 });
+		expect(reads).toBe(1);
 		const page = ui.surface("screen")!;
 		expect(textOf(ui, page.main[0]!)).toContain("Listing files.");
 		expect(textOf(ui, page.dock.at(-1)!)).toContain("2/2");
-		for (const message of messages) expect(isCold(message, "content")).toBe(true);
-		expect(isCold(reply, "providerPayload")).toBe(true);
-		expect(isCold(result, "details")).toBe(true);
+		for (const message of messages) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(reply, "providerPayload")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
 	it("filters the page to the matching turns and Escape leaves the filter, then the page", async () => {

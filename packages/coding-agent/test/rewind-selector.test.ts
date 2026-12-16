@@ -11,7 +11,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
-import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
@@ -247,8 +247,27 @@ describe("RewindSelector", () => {
 		expect(screen()).toContain("1/1");
 		press(ENTER);
 		expect(selected).toEqual(["t39"]);
-		expect(isCold(result, "content")).toBe(true);
-		expect(isCold(result, "details")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(result, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
+	});
+
+	it("reuses search text for a resident turn as the filter changes", () => {
+		const entries = makeEntries();
+		const message = entries[0]!.message;
+		let reads = 0;
+		Object.defineProperty(message, "content", {
+			get() {
+				reads++;
+				return "first prompt";
+			},
+		});
+		const { press, screen } = mount({ entries });
+		press("f", "s");
+		expect(screen()).toContain("no matches");
+		const afterSearch = reads;
+		press("econd");
+		expect(screen()).toContain("1/1");
+		expect(reads).toBe(afterSearch);
 	});
 
 	it("keeps only items containing every filter word as a whole word", () => {

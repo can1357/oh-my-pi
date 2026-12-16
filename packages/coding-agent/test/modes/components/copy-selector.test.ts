@@ -17,7 +17,7 @@ import {
 import "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CopyPickSource } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/copy-selector";
-import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -181,8 +181,8 @@ describe("copy selector", () => {
 			{ content: prompt, label: "user message" },
 		]);
 		expect(sources[2]!.entry).toBe(entries[2]!);
-		for (const { message } of entries) expect(isCold(message, "content")).toBe(true);
-		expect(isCold(result, "details")).toBe(true);
+		for (const { message } of entries) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
 	it("paints the bound expand key in the painter's symbol preset", () => {

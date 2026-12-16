@@ -49,10 +49,11 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
 import type { BranchVariantPath, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
-import { readColdTransiently } from "../../../session/cold-store";
+import { isCold, readColdTransiently } from "../../../session/cold-store";
 import {
 	isUserTurnEntry,
 	recentTranscriptEntries,
+	selectorMessages,
 	type SessionMessageEntryLike,
 	type TranscriptEntryLike,
 	userTurnLabel,
@@ -217,6 +218,7 @@ interface TurnLane {
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
 function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane {
+	const texts: string[] = [];
 	return {
 		turns: targets,
 		targets,
@@ -224,7 +226,13 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 			const target = targets[index];
 			return target !== undefined && views.blocks(target.entryId, target.messages).some(showsAnything);
 		},
-		text: index => targets[index]!.messages.map(textOf).join("\n").toLowerCase(),
+		text: index => {
+			if (texts[index] !== undefined) return texts[index];
+			const { messages } = targets[index]!;
+			const text = messages.map(textOf).join("\n").toLowerCase();
+			if (!messages.some(message => isCold(message, "content"))) texts[index] = text;
+			return text;
+		},
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
 	};
 }
@@ -335,6 +343,7 @@ function pageItems(replica: TranscriptReplica): PageItems {
 
 function pageLane(replica: TranscriptReplica): TurnLane {
 	const page = computed(() => pageItems(replica));
+	const texts: string[] = [];
 	return {
 		get turns() {
 			return page().items;
@@ -347,8 +356,19 @@ function pageLane(replica: TranscriptReplica): TurnLane {
 		},
 		text: index => {
 			const item = page().items[index];
-			const turn = item && replica.turns[item.turn];
-			return turn ? turnSearchText(turn.entries) : "";
+			if (!item) return "";
+			if (texts[item.turn] !== undefined) return texts[item.turn];
+			const { entries } = replica.turns[item.turn]!;
+			if (!entries.some(entry => entry.type === "message" && isCold(entry.message, "content"))) {
+				return (texts[item.turn] = turnSearchText(entries));
+			}
+			// Only the opening message contributes both whole-turn text and inner blocks.
+			// Share its transient read for this query without caching a stowed turn.
+			const first = entries[0];
+			if (first?.type !== "message" || !isCold(first.message, "content")) return turnSearchText(entries);
+			const snapshot = entries.slice();
+			snapshot[0] = { ...first, message: selectorMessages()(first.message) };
+			return turnSearchText(snapshot);
 		},
 		holds: (index, entryId) => {
 			const item = page().items[index];

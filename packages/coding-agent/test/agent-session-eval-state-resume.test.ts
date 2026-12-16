@@ -86,9 +86,9 @@ it("finds an eval call before the kept point on resume without retaining the old
 		true,
 	);
 	const entry = manager.getEntry(id);
-	if (entry?.type !== "message") throw new Error("Missing compacted reply");
+	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing compacted reply");
 	expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeDefined();
-	expect((entry.message as typeof reply).content).toEqual(reply.content);
+	expect(entry.message.content).toEqual(reply.content);
 });
 
 // #15736: each process resuming `eval` history must resend the previous process's request as a prefix, or the prompt
