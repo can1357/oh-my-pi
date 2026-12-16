@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -278,20 +279,29 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 		const reading = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const readText = storage.readText.bind(storage);
-		vi.spyOn(storage, "readText").mockImplementation(async filePath => {
-			if (filePath === sessionFile) {
-				reading.resolve();
-				await release.promise;
-			}
-			return readText(filePath);
-		});
-		const switching = h.session.switchSession(sessionFile);
-		await reading.promise;
-		// Workers are suspended before the transcript is reread.
-		const suspendedBeforeRead = suspend.mock.calls.length;
-		release.resolve();
-		expect(await switching).toBe(true);
+		const originalVisit = sessionLoader.visitSessionFileForResume;
+		const visitSpy = vi
+			.spyOn(sessionLoader, "visitSessionFileForResume")
+			.mockImplementation(async (filePath, visit, options) => {
+				if (path.resolve(filePath) === path.resolve(sessionFile)) {
+					reading.resolve();
+					await release.promise;
+				}
+				return originalVisit(filePath, visit, options);
+			});
+		let switched: boolean;
+		let suspendedBeforeRead: number;
+		try {
+			const switching = h.session.switchSession(sessionFile);
+			await reading.promise;
+			// Workers are suspended before the transcript is reread.
+			suspendedBeforeRead = suspend.mock.calls.length;
+			release.resolve();
+			switched = await switching;
+		} finally {
+			visitSpy.mockRestore();
+		}
+		expect(switched).toBe(true);
 		expect(suspendedBeforeRead).toBe(1);
 
 		expect(h.mode.vibeModeEnabled).toBe(true);

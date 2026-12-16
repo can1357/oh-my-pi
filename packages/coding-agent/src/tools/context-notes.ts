@@ -11,6 +11,7 @@ import {
 	MAX_CONTEXT_NOTES_BYTES,
 } from "../session/context-notes";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+import type { SessionEntry } from "../session/session-entries";
 import type { ToolSession } from ".";
 import { ToolError, throwIfAborted } from "./tool-errors";
 
@@ -27,6 +28,28 @@ interface ContextNotesToolDetails {
 }
 
 type ExperimentalContextSessionManager = NonNullable<ToolSession["sessionManager"]>;
+
+/**
+ * The branch entries {@link getContextNotes} decides on, reset markers and notebook revisions, matched on
+ * metadata where the journal can, so the branch's other payloads are not read.
+ */
+function notebookEntries(manager: ExperimentalContextSessionManager): readonly SessionEntry[] {
+	return manager.getBranchMatching
+		? manager.getBranchMatching(
+				metadata => metadata.type === "reset_boundary" || metadata.customType === CONTEXT_NOTES_ENTRY_TYPE,
+			)
+		: manager.getBranch();
+}
+
+function branchLeafId(manager: ExperimentalContextSessionManager): string | null | undefined {
+	return manager.getLeafId ? manager.getLeafId() : manager.getBranch().at(-1)?.id;
+}
+
+function leafOnBranch(manager: ExperimentalContextSessionManager, leafId: string): boolean {
+	return manager.getBranchMatching
+		? manager.getBranchMatching(metadata => metadata.id === leafId).length > 0
+		: manager.getBranch().some(entry => entry.id === leafId);
+}
 
 /** The session journal when experimental context management may use it, else why not. */
 function resolveExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager | string {
@@ -81,7 +104,7 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 		const manager = getExperimentalContextSession(this.session);
 		throwIfAborted(signal);
 		if (params.text === undefined) {
-			const notes = getContextNotes(manager.getBranch());
+			const notes = getContextNotes(notebookEntries(manager));
 			return {
 				content: [{ type: "text", text: notes?.text ?? "No context notes are stored for this session branch." }],
 				details: notes ? { entryId: notes.entryId, text: notes.text } : { entryId: undefined, text: "" },
@@ -101,15 +124,16 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 		if (navigationRevision === undefined) {
 			throw new ToolError("Saving experimental context notes requires a journal that tracks branch navigation.");
 		}
-		const branchLeafId = manager.getBranch().at(-1)?.id;
+		const leafId = branchLeafId(manager);
 		await manager.ensureOnDisk();
 		throwIfAborted(signal);
 		// Re-resolving also rejects a disposed session or a journal that changed owner while saving.
 		if (
 			getExperimentalContextSession(this.session) !== manager ||
 			this.session.getSessionId?.() !== ownerId ||
+			manager.getSessionId?.() !== ownerId ||
 			manager.branchNavigationRevision !== navigationRevision ||
-			(branchLeafId !== undefined && !manager.getBranch().some(entry => entry.id === branchLeafId))
+			(leafId != null && !leafOnBranch(manager, leafId))
 		) {
 			throw new ToolError("Experimental context notes were not saved because the session branch changed.");
 		}

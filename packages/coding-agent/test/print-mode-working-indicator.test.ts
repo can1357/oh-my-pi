@@ -30,6 +30,7 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 			getHeader: () => undefined,
 			buildSessionContext: () => ({ messages: [] }),
 			getEntries: () => [],
+			hasEntryType: () => false,
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
 			appendModeChange: (mode: string, data?: Record<string, unknown>) => {

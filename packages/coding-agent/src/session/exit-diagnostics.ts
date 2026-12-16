@@ -167,6 +167,8 @@ export interface InterruptedTurnOptions {
 	 * crash, SIGKILL or power loss records none): `omp --restore` says so.
 	 */
 	assumeExit?: boolean;
+	/** Consume a newest-first branch, stopping once its exit, tail and model are known. */
+	newestFirst?: boolean;
 }
 
 /** A turn its process left unfinished: the branch's last message and when the process ended. */
@@ -217,40 +219,93 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
  * results that close an aborted or failed turn leave nothing unfinished.
  */
 function findUnfinishedTurn(
-	entries: readonly SessionEntry[],
+	entries: Iterable<SessionEntry>,
 	options?: InterruptedTurnOptions,
 ): UnfinishedTurn | undefined {
 	let exitIndex = -1;
 	let exit: SessionExitData | undefined;
-	for (let index = entries.length - 1; index >= 0; index--) {
-		if (entries[index]!.type === "reset_boundary") break;
-		const candidate = readSessionExit(entries[index]!);
-		if (!candidate) continue;
-		exitIndex = index;
-		exit = candidate;
-		break;
+	let tailIndex = -1;
+	let tail: AgentMessage | undefined;
+	let snapshotIndex = -1;
+	let snapshot: AgentMessage | undefined;
+	let customPrompt = false;
+	let lastFinished = false;
+	let sawReset = false;
+	let previousAssistant: AssistantMessage | undefined;
+	const newestFirst = options?.newestFirst;
+	let index = 0;
+	for (const entry of entries) {
+		if (entry.type === "reset_boundary") {
+			if (newestFirst) {
+				sawReset = true;
+				break;
+			}
+			exitIndex = -1;
+			exit = undefined;
+			tailIndex = -1;
+			tail = undefined;
+			snapshotIndex = -1;
+			snapshot = undefined;
+			customPrompt = false;
+			lastFinished = false;
+			sawReset = true;
+			previousAssistant = undefined;
+			index++;
+			continue;
+		}
+		const candidate = readSessionExit(entry);
+		if (candidate && (!newestFirst || !exit)) {
+			exitIndex = index;
+			exit = candidate;
+			if (newestFirst && !tail && !snapshot && exit.kind === "normal" && !exit.pendingToolCalls?.length) {
+				return undefined;
+			}
+		}
+		if (entry.type === "custom_message") {
+			if ((!newestFirst || !tail) && entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) {
+				customPrompt = true;
+			}
+		} else if (entry.type === "message") {
+			if (isEvalStateContext(entry.message)) {
+				if (!newestFirst || (!tail && !snapshot)) {
+					snapshotIndex = index;
+					snapshot = entry.message;
+				}
+			} else if (!newestFirst || !tail) {
+				tailIndex = index;
+				tail = entry.message;
+				if (!newestFirst) {
+					snapshotIndex = -1;
+					snapshot = undefined;
+					customPrompt = false;
+					sawReset = false;
+				}
+				lastFinished = entry.message.role === "assistant" && entry.message.stopReason === "stop";
+				if (newestFirst && snapshotIndex < 0) {
+					// Any exit not seen yet is older than this tail and cannot close it.
+					if (!exit && !options?.assumeExit) return undefined;
+					if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
+				}
+			}
+			if (entry.message.role === "assistant" && (!newestFirst || !previousAssistant)) {
+				previousAssistant = entry.message;
+			}
+		}
+		if (newestFirst && tail && previousAssistant && snapshotIndex < 0) break;
+		index++;
 	}
-
-	const tailIndex = findTailIndex(entries);
-	const tailEntry = tailIndex >= 0 ? entries[tailIndex] : undefined;
-	const tail: AgentMessage | undefined = tailEntry?.type === "message" ? tailEntry.message : undefined;
+	if (snapshotIndex >= 0 && (customPrompt || (!sawReset && !lastFinished))) {
+		tailIndex = snapshotIndex;
+		tail = snapshot;
+	}
 	if (!tail) return undefined;
-	if (!exit || tailIndex > exitIndex) {
+	if (!exit || (newestFirst ? tailIndex < exitIndex : tailIndex > exitIndex)) {
 		if (!options?.assumeExit) return undefined;
 		exit = { reason: "restore", kind: "process_exit", recordedAt: new Date().toISOString() };
 	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
 		return undefined;
 	}
 	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
-
-	let previousAssistant: AssistantMessage | undefined;
-	for (let index = tailIndex; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		previousAssistant = entry.message;
-		break;
-	}
 	if (
 		tail.role === "toolResult" &&
 		(previousAssistant?.stopReason === "error" || previousAssistant?.stopReason === "aborted")
@@ -324,7 +379,7 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
  * ({@link findUnfinishedTurn}; with `assumeExit`, also when no exit was recorded).
  */
 export function createInterruptedTurnAbortMessage(
-	entries: readonly SessionEntry[],
+	entries: Iterable<SessionEntry>,
 	fallbackModel?: AssistantModelMetadata,
 	options?: InterruptedTurnOptions,
 ): AssistantMessage | undefined {
@@ -354,41 +409,42 @@ export function createInterruptedTurnAbortMessage(
 	};
 }
 
-/**
- * Whether a persisted process exit follows the branch's last message: the
- * branch's writer is gone, so resume recovery owns its interrupted tail.
- */
-export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.type === "message" || entry.type === "reset_boundary") return false;
-		if (readSessionExit(entry)) return true;
+/** Whether a persisted process exit follows the branch's last message. */
+export function sessionExitFollowsLastMessage(entries: Iterable<SessionEntry>): boolean {
+	let follows = false;
+	for (const entry of entries) {
+		if (entry.type === "message" || entry.type === "reset_boundary") follows = false;
+		else if (readSessionExit(entry)) follows = true;
 	}
-	return false;
+	return follows;
 }
 
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
-	entries: readonly SessionEntry[],
+	entries: Iterable<SessionEntry>,
 	context: "process-exit" | "fork" = "process-exit",
 ): ToolResultMessage[] {
 	let tail: AgentMessage | undefined;
 	let assistant: AssistantMessage | undefined;
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry?.type === "reset_boundary") break;
-		if (entry?.type !== "message") continue;
-		tail ??= entry.message;
-		if (entry.message.role === "assistant") {
-			assistant = entry.message;
-			break;
+	const pending = new Map<string, PendingToolCallRecord>();
+	for (const entry of entries) {
+		if (entry.type === "reset_boundary") {
+			tail = undefined;
+			assistant = undefined;
+			pending.clear();
+			continue;
+		}
+		if (entry.type === "message") {
+			tail = entry.message;
+			if (entry.message.role === "assistant") assistant = entry.message;
+			applyMessageEntry(pending, entry.message);
+		} else {
+			const marker = readToolExecutionStart(entry);
+			if (marker) applyToolExecutionStart(pending, marker);
 		}
 	}
 	if (!assistant || (context !== "fork" && tail?.role !== "assistant" && tail?.role !== "toolResult")) return [];
-	const pendingById = new Map<string, PendingToolCallDiagnostic>();
-	for (const call of collectPendingToolCalls(entries)) {
-		if (call.toolCallId) pendingById.set(call.toolCallId, call);
-	}
+	const pendingById = pending;
 	const results: ToolResultMessage[] = [];
 	for (const call of assistant.content) {
 		if (call.type !== "toolCall" || !pendingById.has(call.id)) continue;
@@ -536,15 +592,33 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 	appendAssistantToolCalls(pending, message);
 }
 
-/** Finds tool calls left pending at the end of a session branch. */
-export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
+/**
+ * Finds tool calls left pending at the end of a session branch. With newest-first
+ * input, only the suffix through the last assistant is needed: it resets pending
+ * calls, and replaying that suffix preserves marker/result order and diagnostics.
+ */
+export function collectPendingToolCalls(
+	entries: Iterable<SessionEntry>,
+	options?: { newestFirst?: boolean },
+): PendingToolCallDiagnostic[] {
+	let list: readonly SessionEntry[];
+	if (options?.newestFirst) {
+		const tail: SessionEntry[] = [];
+		for (const entry of entries) {
+			tail.push(entry);
+			if (entry.type === "message" && entry.message.role === "assistant") break;
+		}
+		list = tail.reverse();
+	} else {
+		list = Array.isArray(entries) ? entries : [...entries];
+	}
 	const pending = new Map<string, PendingToolCallRecord>();
 	// Every assistant message replaces the pending set, so the scan starts at the last one
 	// (or after the last /clear boundary): reading an earlier message's content would load
 	// stowed history back from the cold store.
-	let start = entries.length - 1;
+	let start = list.length - 1;
 	while (start >= 0) {
-		const entry = entries[start]!;
+		const entry = list[start]!;
 		if (entry.type === "reset_boundary") {
 			start++;
 			break;
@@ -554,8 +628,8 @@ export function collectPendingToolCalls(entries: readonly SessionEntry[]): Pendi
 		}
 		start--;
 	}
-	for (let index = Math.max(start, 0); index < entries.length; index++) {
-		const entry = entries[index];
+	for (let index = Math.max(start, 0); index < list.length; index++) {
+		const entry = list[index]!;
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;
@@ -585,8 +659,11 @@ function formatPendingToolCall(call: PendingToolCallDiagnostic): string {
 }
 
 /** Builds the resume warning shown when a prior branch ended mid-tool-call. */
-export function describePendingToolCalls(entries: readonly SessionEntry[]): string | undefined {
-	const pending = collectPendingToolCalls(entries);
+export function describePendingToolCalls(
+	entries: Iterable<SessionEntry>,
+	options?: { newestFirst?: boolean },
+): string | undefined {
+	const pending = collectPendingToolCalls(entries, options);
 	if (pending.length === 0) return undefined;
 	const formatted = pending.map(formatPendingToolCall).join(", ");
 	const noun = pending.length === 1 ? "tool call" : "tool calls";

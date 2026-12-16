@@ -577,7 +577,7 @@ import {
 	SessionAdvisors,
 	type SessionAdvisorsHost,
 } from "./session-advisors";
-import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import type { SessionContext, SessionContextEntryMetadata, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
@@ -981,23 +981,34 @@ function cacheModelKey(provider: string, modelId: string): string {
 }
 
 /**
- * A branch view folded up to `scanned`. The session manager extends its
- * memoized view in place on append and hands out a new array otherwise, so a
- * later read of the same array folds only the appended entries.
+ * The branch of one session file folded up to `leafId`, at `graphRevision` and `updateSequence`.
+ * While they hold, a later read folds only the entries appended after that leaf; anchoring on ids,
+ * not on a branch array, holds no payload.
  */
 interface BranchPromptCacheScan {
-	branch: readonly SessionEntry[];
-	scanned: number;
+	sessionFile: string | undefined;
+	graphRevision: number;
+	updateSequence: number;
+	leafId: string | null;
 	observation: BranchPromptCacheObservation | undefined;
 	/** Newest observation per model ({@link cacheModelKey}), for models other than the current one. */
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
-	const { branch } = scan;
-	for (let index = scan.scanned; index < branch.length; index++) {
-		const entry = branch[index]!;
+/** The entries {@link scanBranchPromptCache} folds, by their payload-free metadata. */
+function foldsIntoPromptCacheScan(metadata: SessionContextEntryMetadata): boolean {
+	return (
+		metadata.type === "compaction" ||
+		(metadata.type === "custom" && metadata.customType === SHAKE_DELTA_TYPE) ||
+		metadata.type === "reset_boundary" ||
+		metadata.type === "model_usage" ||
+		metadata.messageRole === "assistant"
+	);
+}
+
+/** Folds `entries`, in path order, into what the newest reply that read or wrote the prompt cache left. */
+function scanBranchPromptCache(scan: BranchPromptCacheScan, entries: Iterable<SessionEntry>): void {
+	for (const entry of entries) {
 		const observation = scan.observation;
 		// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
 		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
@@ -1026,7 +1037,6 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
 	}
-	scan.scanned = branch.length;
 }
 
 type AgentContinueSkipReason =
@@ -1227,6 +1237,31 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 		default:
 			return true;
 	}
+}
+
+/**
+ * The persistence keys of the message entries on one session file's branch up
+ * to `leafId`, at `graphRevision`, with the edits announced up to
+ * `updateSequence`. A key an edit replaced stays: a message that has it only
+ * takes the slow content check.
+ */
+interface PersistedMessageKeys {
+	sessionFile: string | undefined;
+	graphRevision: number;
+	leafId: string | null;
+	updateSequence: number;
+	keys: Set<string>;
+	keysAreExact: boolean;
+}
+
+/** Add the persistence key of each message entry in `entries` to `keys`. */
+function addPersistedMessageKeys(keys: Set<string>, entries: Iterable<SessionEntry>): Set<string> {
+	for (const entry of entries) {
+		if (entry.type !== "message") continue;
+		const key = sessionMessagePersistenceKey(entry.message);
+		if (key !== undefined) keys.add(key);
+	}
+	return keys;
 }
 
 /** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
@@ -1592,9 +1627,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
 	#replySettled = false;
-	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
+	/** {@link #persistedHeadFor}'s last answer, anchored on graph coordinates so no branch entries are held. */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
+		| {
+				sessionFile: string | undefined;
+				graphRevision: number;
+				updateSequence: number;
+				leafId: string | null;
+				key: string;
+				head: PersistedHead | undefined;
+		  }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -1623,7 +1665,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
+	#persistedMessageKeys: PersistedMessageKeys | undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
 	// Custom commands (TypeScript slash commands)
@@ -1840,7 +1882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
-	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
+	/** {@link #branchPromptCacheObservation}'s fold of the current branch. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
@@ -2871,7 +2913,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
-			entries: () => this.sessionManager.getEntriesView(),
+			entries: () =>
+				Array.from(
+					this.sessionManager.iterateEntries("custom", {
+						matching: metadata => metadata.customType === SCHEDULED_PROMPTS_CUSTOM_TYPE,
+					}),
+				),
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
@@ -5151,12 +5198,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
-		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranch());
-		if (
-			pendingToolCalls.length === 0 &&
-			!this.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
-		) {
-			return;
+		const pendingToolCalls = collectPendingToolCalls(
+			this.sessionManager.iterateBranch(undefined, { newestFirst: true }),
+			{
+				newestFirst: true,
+			},
+		);
+		if (pendingToolCalls.length === 0) {
+			let hasAssistant = false;
+			for (const entry of this.sessionManager.iterateBranch("message", { newestFirst: true })) {
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					hasAssistant = true;
+					break;
+				}
+			}
+			if (!hasAssistant) return;
 		}
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
@@ -5458,9 +5514,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * Coherency is anchor-based, not invalidation-based: every branch mutation
 	 * (rewind, branch switch, new session, custom-entry append) changes the
-	 * session manager's leaf id or session file, so `#ensurePersistedMessageKeys`
-	 * detects staleness itself and rebuilds. No mutation call site has to
-	 * remember to invalidate anything.
+	 * session manager's leaf id or session file, and every rewrite of its entry
+	 * graph (a durable discard, a rolled-back batch) its graph revision, so
+	 * `#ensurePersistedMessageKeys` detects staleness itself. While the graph is
+	 * unchanged and the anchor's leaf is still on the branch, only the entries
+	 * appended after it are read; otherwise the set is rebuilt. No mutation
+	 * call site has to remember to invalidate anything.
 	 *
 	 * Pre-#3629 the equivalent was `sessionManager.getBranch()` called twice
 	 * per turn message, each call rebuilding the path via O(n²) `unshift` and
@@ -5469,31 +5528,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `ui.loop-blocked` warnings in the bug report.
 	 */
 	#indexPersistedMessageKeys(): Set<string> {
-		return this.#ensurePersistedMessageKeys();
-	}
-
-	#persistedMessageKeysAnchor(): string {
-		return `${this.sessionManager.getSessionFile() ?? ""}\u0000${this.sessionManager.getLeafId() ?? ""}`;
-	}
-
-	#ensurePersistedMessageKeys(): Set<string> {
-		const anchor = this.#persistedMessageKeysAnchor();
-		let cache = this.#persistedMessageKeys;
-		if (cache === undefined || cache.anchor !== anchor) {
-			cache = { anchor, keys: this.#buildPersistedMessageKeySet() };
-			this.#persistedMessageKeys = cache;
+		this.#ensurePersistedMessageKeys();
+		const cache = this.#persistedMessageKeys!;
+		if (!cache.keysAreExact) {
+			// Ordinary duplicate checks validate key hits against current entries,
+			// but the mid-run planner requires exact logical membership after edits.
+			cache.keys = addPersistedMessageKeys(new Set(), this.sessionManager.iterateBranch("message"));
+			cache.keysAreExact = true;
 		}
 		return cache.keys;
 	}
 
-	#buildPersistedMessageKeySet(): Set<string> {
-		const keys = new Set<string>();
-		for (const entry of this.sessionManager.getBranchView()) {
-			if (entry.type !== "message") continue;
-			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
+	#persistedMessageKeysAreCurrent(cache: PersistedMessageKeys): boolean {
+		return (
+			cache.sessionFile === this.sessionManager.getSessionFile() &&
+			cache.graphRevision === this.sessionManager.graphRevision &&
+			cache.leafId === this.sessionManager.getLeafId() &&
+			cache.updateSequence === this.sessionManager.updateSequence
+		);
+	}
+
+	#ensurePersistedMessageKeys(): Set<string> {
+		const sessionFile = this.sessionManager.getSessionFile();
+		const graphRevision = this.sessionManager.graphRevision;
+		const leafId = this.sessionManager.getLeafId();
+		const updateSequence = this.sessionManager.updateSequence;
+		let cache = this.#persistedMessageKeys;
+		if (cache && (cache.sessionFile !== sessionFile || cache.graphRevision !== graphRevision)) cache = undefined;
+		if (cache && cache.leafId !== leafId) {
+			// Appends since (tool starts, custom entries, model changes) only add
+			// keys; a rewind or branch switch leaves the anchor's leaf behind.
+			const appended = this.sessionManager.iterateBranchAfter(cache.leafId, "message");
+			if (appended) {
+				addPersistedMessageKeys(cache.keys, appended);
+				cache.leafId = leafId;
+			} else {
+				cache = undefined;
+			}
 		}
-		return keys;
+		if (cache && cache.updateSequence !== updateSequence) {
+			// An edited message can carry another key (a retimed or re-attributed message).
+			addPersistedMessageKeys(
+				cache.keys,
+				this.sessionManager.iterateBranchUpdatedAfter(cache.updateSequence, "message"),
+			);
+			cache.updateSequence = updateSequence;
+			cache.keysAreExact = false;
+		}
+		if (!cache) {
+			cache = {
+				sessionFile,
+				graphRevision,
+				leafId,
+				updateSequence,
+				keys: addPersistedMessageKeys(new Set(), this.sessionManager.iterateBranch("message")),
+				keysAreExact: true,
+			};
+			this.#persistedMessageKeys = cache;
+		}
+		return cache.keys;
 	}
 
 	/**
@@ -5517,9 +5610,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (key === undefined) return false;
 		const keys = this.#ensurePersistedMessageKeys();
 		if (!keys.has(key)) return false;
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
+		// A re-persisted message is almost always the newest with its key, and
+		// only a message of its role (a reply with its timestamp) can share it.
+		const sharesKey = (metadata: SessionContextEntryMetadata) =>
+			metadata.messageRole === message.role &&
+			(message.role !== "assistant" || metadata.assistantTimestamp === message.timestamp);
+		for (const entry of this.sessionManager.iterateBranch("message", { newestFirst: true, matching: sharesKey })) {
 			if (entry.type !== "message") continue;
 			if (sessionMessagePersistenceKey(entry.message) !== key) continue;
 			if (!sameMessageContent(entry.message, message)) continue;
@@ -5545,7 +5641,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| FileMentionMessage,
 	): string {
 		const cache = this.#persistedMessageKeys;
-		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
+		const wasFresh = cache !== undefined && this.#persistedMessageKeysAreCurrent(cache);
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -5553,7 +5649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const key = sessionMessagePersistenceKey(message);
 		if (wasFresh && cache && key) {
 			cache.keys.add(key);
-			cache.anchor = this.#persistedMessageKeysAnchor();
+			cache.leafId = this.sessionManager.getLeafId();
 		}
 		return entryId;
 	}
@@ -6267,10 +6363,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// checkpoint; locate the toolResult's own entry by identity since the
 					// transient reminder entry follows it (last-entry would branch-cut the
 					// reminder instead of leaving it on the active path).
-					const entries = this.sessionManager.getEntries();
 					let checkpointEntryId: string | null = null;
-					for (let i = entries.length - 1; i >= 0; i--) {
-						const entry = entries[i];
+					for (const entry of this.sessionManager.iterateEntries("message", { newestFirst: true })) {
 						if (entry.type === "message" && entry.message === event.message) {
 							checkpointEntryId = entry.id;
 							break;
@@ -7701,22 +7795,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The branch's newest reply that used the prompt cache, with what followed it
-	 * (the latest warm refresh, a compaction).
+	 * (the latest warm refresh, a compaction). Each entry is folded once while
+	 * the branch only grows; entries the fold ignores are not read.
 	 */
 	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
 		return this.#branchPromptCacheScanned().observation;
 	}
 
-	/** The branch folded into per-model cache observations; each entry is folded once per branch view. */
+	/** The branch folded into per-model cache observations; each entry is folded once while the branch only grows. */
 	#branchPromptCacheScanned(): BranchPromptCacheScan {
-		const branch = this.sessionManager.getBranchView();
-		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map() };
-			this.#branchPromptCacheScan = scan;
+		const sessionManager = this.sessionManager;
+		const sessionFile = sessionManager.getSessionFile();
+		const graphRevision = sessionManager.graphRevision;
+		const updateSequence = sessionManager.updateSequence;
+		const leafId = sessionManager.getLeafId();
+		const scan = this.#branchPromptCacheScan;
+		const options = { matching: foldsIntoPromptCacheScan };
+		if (
+			scan &&
+			scan.sessionFile === sessionFile &&
+			scan.graphRevision === graphRevision &&
+			scan.updateSequence === updateSequence
+		) {
+			if (scan.leafId === leafId) return scan;
+			const appended = sessionManager.iterateBranchAfter(scan.leafId, undefined, options);
+			if (appended) {
+				scanBranchPromptCache(scan, appended);
+				scan.leafId = leafId;
+				return scan;
+			}
 		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
-		return scan;
+		const fresh: BranchPromptCacheScan = {
+			sessionFile,
+			graphRevision,
+			updateSequence,
+			leafId,
+			observation: undefined,
+			byModel: new Map(),
+		};
+		this.#branchPromptCacheScan = fresh;
+		scanBranchPromptCache(fresh, sessionManager.iterateBranch(undefined, options));
+		return fresh;
 	}
 
 	/**
@@ -7769,12 +7888,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
-		const branch = this.sessionManager.getBranchView();
+		const sessionManager = this.sessionManager;
+		const sessionFile = sessionManager.getSessionFile();
+		const graphRevision = sessionManager.graphRevision;
+		const updateSequence = sessionManager.updateSequence;
+		const leafId = sessionManager.getLeafId();
 		const memo = this.#persistedHeadMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
+		if (
+			memo &&
+			memo.sessionFile === sessionFile &&
+			memo.graphRevision === graphRevision &&
+			memo.updateSequence === updateSequence &&
+			memo.leafId === leafId &&
+			memo.key === key
+		) {
+			return memo.head;
+		}
 		let head: PersistedHead | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
+		const candidates = sessionManager.iterateBranch(undefined, {
+			newestFirst: true,
+			matching: metadata => metadata.type === "reset_boundary" || metadata.customType === COMMITTED_HEAD_CUSTOM_TYPE,
+		});
+		for (const entry of candidates) {
 			if (entry.type === "reset_boundary") break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
@@ -7783,7 +7918,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				break;
 			}
 		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
+		this.#persistedHeadMemo = { sessionFile, graphRevision, updateSequence, leafId, key, head };
 		return head;
 	}
 
@@ -9316,7 +9451,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
 		if (!cached || cached.sessionFile !== sessionFile) {
-			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
+			cached = {
+				sessionFile,
+				init: extractSessionInit(
+					this.sessionManager.getBranchMatching(metadata => metadata.type === "session_init"),
+				),
+			};
 			this.#sessionInit = cached;
 		}
 		const { init } = cached;
@@ -10054,9 +10194,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+		let historyHasEval = false;
+		for (const entry of this.sessionManager.iterateBranch("message")) {
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if (
+				message.role === "pythonExecution" ||
+				(message.role === "toolResult" && message.toolName === "eval") ||
+				(message.role === "assistant" &&
+					message.content.some(block => block.type === "toolCall" && block.name === "eval"))
+			) {
+				historyHasEval = true;
+				break;
+			}
+		}
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
@@ -10408,11 +10559,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		const branch = this.sessionManager.getBranchView();
-		// /clear cancels checkpoints as well as clearing messages, including on resume.
-		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-		for (let i = start; i < branch.length; i++) {
-			const entry = branch[i]!;
+		for (const entry of this.sessionManager.iterateBranch()) {
+			// /clear cancels checkpoints as well as clearing messages, including on resume.
+			if (entry.type === "reset_boundary") {
+				completed = undefined;
+				pending = undefined;
+				messageCount = 0;
+				continue;
+			}
 			if (entry.type === "message") messageCount++;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
@@ -16462,7 +16616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a model, or with nothing left unfinished.
 	 */
 	async restoreInterruptedTurn(continuing: ContinuingSubagents = {}): Promise<boolean> {
-		const branch = this.sessionManager.getBranch();
+		const branch = this.sessionManager.getContextBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
 		if (!model) return false;
@@ -17458,11 +17612,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const model = this.model;
 			if (model) {
-				const interruptedTurnAbort = createInterruptedTurnAbortMessage(this.sessionManager.getBranch(), {
-					api: model.api,
-					provider: model.provider,
-					model: model.id,
-				});
+				const interruptedTurnAbort = createInterruptedTurnAbortMessage(
+					this.sessionManager.iterateBranch(undefined, { newestFirst: true }),
+					{ api: model.api, provider: model.provider, model: model.id },
+					{ newestFirst: true },
+				);
 				if (interruptedTurnAbort) {
 					this.sessionManager.appendMessage(interruptedTurnAbort);
 					sessionContext = this.buildDisplaySessionContext();
@@ -17470,10 +17624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
-			const hasServiceTierEntry = this.sessionManager
-				.getBranch()
-				.some(entry => entry.type === "service_tier_change");
+			const hasThinkingEntry = [...this.sessionManager.iterateBranch("thinking_level_change")].length > 0;
+			const hasServiceTierEntry = [...this.sessionManager.iterateBranch("service_tier_change")].length > 0;
 			const defaultThinkingLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
 			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
 			// Restore the thinking selector. Each change persists the configured
@@ -18503,10 +18655,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Get all user messages from session for branch selector.
 	 */
 	getUserMessagesForBranching(): Array<{ entryId: string; text: string }> {
-		const entries = this.sessionManager.getEntries();
 		const result: Array<{ entryId: string; text: string }> = [];
 
-		for (const entry of entries) {
+		for (const entry of this.sessionManager.iterateEntries("message")) {
 			if (entry.type !== "message") continue;
 			if (entry.message.role !== "user") continue;
 

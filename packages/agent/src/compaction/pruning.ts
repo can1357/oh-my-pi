@@ -33,6 +33,11 @@ export interface CacheLookbackConfig {
 	 * messages) as sent. Default {@link defaultConvertToLlm}.
 	 */
 	convertToLlm?: ConvertToLlm;
+	/**
+	 * Resolve a tool call before the compaction boundary on demand when a kept
+	 * `toolResult` lacks its paired call inside the kept suffix.
+	 */
+	resolvePrefixToolCall?: (id: string) => AgentToolCall | undefined;
 }
 
 export interface PruneConfig extends CacheLookbackConfig {
@@ -320,17 +325,29 @@ class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
 	readonly #start: number;
 	readonly #sent: Map<string, AgentToolCall>;
+	readonly #resolvePrefix?: (id: string) => AgentToolCall | undefined;
 	#prefix: Map<string, AgentToolCall> | undefined;
 
-	constructor(entries: readonly SessionEntry[], start: number) {
+	constructor(
+		entries: readonly SessionEntry[],
+		start: number,
+		resolvePrefix?: (id: string) => AgentToolCall | undefined,
+	) {
 		this.#entries = entries;
 		this.#start = start;
+		this.#resolvePrefix = resolvePrefix;
 		this.#sent = collectToolCallsById(entries, start);
 	}
 
 	get(id: string): AgentToolCall | undefined {
 		const call = this.#sent.get(id);
-		if (call !== undefined || this.#start === 0) return call;
+		if (call !== undefined) return call;
+		if (this.#resolvePrefix) {
+			const resolved = this.#resolvePrefix(id);
+			if (resolved !== undefined) this.#sent.set(id, resolved);
+			return resolved;
+		}
+		if (this.#start === 0) return undefined;
 		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
 		return this.#prefix.get(id);
 	}
@@ -455,7 +472,7 @@ export function pruneSupersededToolResults(
 	config: SupersedePruneConfig,
 ): PruneResult {
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.resolvePrefixToolCall);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,
@@ -546,7 +563,7 @@ export function pruneToolOutputs(
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.resolvePrefixToolCall);
 	const supersededMessages = config.supersedeKey
 		? new Set(
 				collectSupersededResults(

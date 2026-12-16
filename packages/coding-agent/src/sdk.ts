@@ -283,7 +283,7 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import { getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
@@ -2557,16 +2557,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
 	// rebuilding runtime context. The helper is idempotent once that record exists.
-	let existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
-	const interruptedTurnAbort = createInterruptedTurnAbortMessage(existingBranch);
+	const interruptedTurnAbort = createInterruptedTurnAbortMessage(
+		sessionManager.iterateBranch(undefined, { newestFirst: true }),
+		undefined,
+		{ newestFirst: true },
+	);
 	if (interruptedTurnAbort) {
-		for (const result of createInterruptedToolResults(existingBranch)) sessionManager.appendMessage(result);
+		for (const result of createInterruptedToolResults(sessionManager.iterateBranch()))
+			sessionManager.appendMessage(result);
 		sessionManager.appendMessage(interruptedTurnAbort);
-		existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
 	}
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
-	await secrets.load(existingBranch, options.inheritedNamedSecrets);
-	const hasExistingSession = existingBranch.length > 0;
+	await secrets.load(
+		secrets.enabled
+			? sessionManager.getBranchMatching(
+					metadata =>
+						(metadata.type === "message" && metadata.messageRole === "user") ||
+						metadata.type === "custom_message",
+				)
+			: [],
+		options.inheritedNamedSecrets,
+	);
+	let hasExistingSession = false;
+	for (const _entry of sessionManager.iterateBranch()) {
+		hasExistingSession = true;
+		break;
+	}
 	// The host session's model preset decides its role models before any of them resolve.
 	const recordedModelPreset = sessionManager.getModelPreset();
 	let sessionModelPreset: SessionModelPreset | undefined;
@@ -2574,8 +2590,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		sessionModelPreset = startupSessionModelPreset(settings, recordedModelPreset, options.modelPreset);
 		settings.setSessionModelPreset(sessionModelPreset);
 	}
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
-	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
+	const hasThinkingEntry = [...sessionManager.iterateBranch("thinking_level_change")].length > 0;
+	const hasServiceTierEntry = [...sessionManager.iterateBranch("service_tier_change")].length > 0;
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
@@ -4286,15 +4302,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// has selected its final model, use that model to terminate the
 		// interrupted turn before the live agent consumes the restored context.
 		if (model) {
-			const selectedModelAbort = createInterruptedTurnAbortMessage(existingBranch, {
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-			});
+			const selectedModelAbort = createInterruptedTurnAbortMessage(
+				sessionManager.iterateBranch(undefined, { newestFirst: true }),
+				{ api: model.api, provider: model.provider, model: model.id },
+				{ newestFirst: true },
+			);
 			if (selectedModelAbort) {
-				for (const result of createInterruptedToolResults(existingBranch)) sessionManager.appendMessage(result);
+				for (const result of createInterruptedToolResults(sessionManager.iterateBranch()))
+					sessionManager.appendMessage(result);
 				sessionManager.appendMessage(selectedModelAbort);
-				existingBranch = logger.time("getRecoveredUserTailBranch", () => sessionManager.getBranch());
 				existingSession = logger.time("loadRecoveredUserTailContext", () => sessionManager.buildSessionContext());
 			}
 		}
@@ -5865,10 +5881,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// payload budget, standing on the newest compaction. Rebuild only when that model sizes the archive
 			// differently or cannot replay that compaction.
 			const frameBudget = frameDataBytesBudget(model);
-			const branch = sessionManager.getBranch();
 			const restored =
 				frameBudget === DEFAULT_FRAME_DATA_BYTES_BUDGET &&
-				getReadableCompactionEntry(branch, model) === getReadableCompactionEntry(branch, undefined)
+				sessionManager.getReadableCompactionEntry(model)?.id === sessionManager.getLatestCompactionEntry()?.id
 					? existingSession
 					: sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model });
 			agent.replaceMessages(restored.messages);

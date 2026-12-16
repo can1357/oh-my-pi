@@ -14,6 +14,7 @@ import {
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
+export { V2_RETAINED_MESSAGE_TOKEN_BUDGET };
 import {
 	coerceServiceTierByFamily,
 	type Model,
@@ -223,13 +224,10 @@ export function getRestorableSessionModels(
 	return [roleModel, defaultModel];
 }
 
-export function getLatestCompactionEntry(entries: readonly SessionEntry[]): CompactionEntry | null {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		if (entries[i].type === "compaction") {
-			return entries[i] as CompactionEntry;
-		}
-	}
-	return null;
+export function getLatestCompactionEntry(entries: Iterable<SessionEntry>): CompactionEntry | null {
+	let latest: CompactionEntry | null = null;
+	for (const entry of entries) if (entry.type === "compaction") latest = entry;
+	return latest;
 }
 
 export interface BuildSessionContextOptions {
@@ -439,6 +437,251 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/**
+ * Whether `model` reads `boundary`, the compaction a context selection starts from. A model that
+ * cannot replay it reads the history behind it instead (see {@link getReadableCompactionEntry}).
+ */
+export function readsCompactionBoundary(boundary: CompactionEntry | undefined, model: Model): boolean {
+	return !boundary || canReplayRemoteCompaction(boundary.preserveData, model);
+}
+
+/** Models with one key replay the same compactions: it holds what {@link canReplayRemoteCompaction} reads. */
+export function compactionReplayKey(model: Model): string {
+	return `${model.provider}\u0000${model.api}`;
+}
+
+/** Payload-free facts needed to select the model/display dependency closure. */
+export interface SessionContextEntryMetadata {
+	id: string;
+	parentId: string | null;
+	type: SessionEntry["type"];
+	timestampMs: number;
+	messageRole?: string;
+	toolName?: string;
+	userRequest?: boolean;
+	userTurn?: boolean;
+	customType?: string;
+	assistantProvider?: string;
+	assistantTimestamp?: number;
+	activeLeafId?: string | null;
+}
+
+export function sessionContextEntryMetadata(entry: SessionEntry): SessionContextEntryMetadata {
+	return {
+		id: entry.id,
+		parentId: entry.parentId,
+		type: entry.type,
+		timestampMs: new Date(entry.timestamp).getTime(),
+		messageRole: entry.type === "message" ? entry.message.role : undefined,
+		toolName: entry.type === "message" && entry.message.role === "toolResult" ? entry.message.toolName : undefined,
+		userRequest: isRolloverRequestEntry(entry),
+		userTurn: isUserRequestEntry(entry),
+		customType: entry.type === "custom" ? entry.customType : undefined,
+		assistantProvider:
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.provider : undefined,
+		assistantTimestamp:
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.timestamp : undefined,
+		activeLeafId: entry.activeLeafId,
+	};
+}
+
+/** Extract trimmed user-written prompt text from a session entry, if any. */
+function entryUserWrittenText(entry: SessionEntry): string | undefined {
+	const message =
+		entry.type === "message"
+			? entry.message
+			: entry.type === "custom_message"
+				? customMessageEntryMessage(entry)
+				: undefined;
+	return message ? userWrittenText(message)?.trim() || undefined : undefined;
+}
+
+/** Select the retained user prompts before a snapcompact compaction's kept span without reading non-prompt history. */
+function selectRetainedSnapcompactPrompts(
+	path: readonly SessionContextEntryMetadata[],
+	startIdx: number,
+	endIdx: number,
+	read: (id: string) => SessionEntry,
+	compaction: CompactionEntry,
+	options: BuildSessionContextOptions | undefined,
+	selected: Set<string>,
+): void {
+	if (options?.transcript || !snapcompact.getPreservedArchive(compaction.preserveData)) return;
+	const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+	const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+	let remaining = savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget);
+	for (let i = startIdx; i < endIdx; i++) {
+		if (!path[i].userTurn) continue;
+		const entry = read(path[i].id);
+		const text = entryUserWrittenText(entry);
+		if (!text) continue;
+		if (remaining <= 0) break;
+		selected.add(entry.id);
+		remaining -= Math.ceil(text.length / 4);
+	}
+}
+
+/** Select leaf-to-root payloads before reading them; replay uses the canonical builder below. */
+export function selectSessionContextEntriesFromLeafPath(
+	path: readonly SessionContextEntryMetadata[],
+	read: (id: string) => SessionEntry,
+	options?: BuildSessionContextOptions,
+): SessionEntry[] {
+	if (options?.transcript && !options.collapseCompactedHistory) return path.map(entry => read(entry.id));
+	// The model-context boundary is the newest compaction the reading model can replay, as in
+	// buildSessionContextFromLeafPath; an unreadable one re-expands the history behind it.
+	const readable = (index: number): boolean => {
+		if (!options?.model || options.transcript) return true;
+		const compaction = read(path[index].id);
+		return compaction.type !== "compaction" || readsCompactionBoundary(compaction, options.model);
+	};
+	let compactionIdx = -1;
+	let resetIdx = -1;
+	for (let i = 0; i < path.length; i++) {
+		if (compactionIdx < 0 && path[i].type === "compaction" && readable(i)) compactionIdx = i;
+		if (resetIdx < 0 && path[i].type === "reset_boundary") resetIdx = i;
+	}
+	const selected = new Set<string>();
+	const selectRange = (start: number, end: number) => {
+		for (let i = start; i < end; i++) selected.add(path[i].id);
+	};
+	const resetEnd = resetIdx < 0 ? path.length : resetIdx;
+	if (resetIdx >= 0 && (compactionIdx < 0 || resetIdx < compactionIdx)) {
+		selectRange(0, resetIdx + 1);
+	} else if (compactionIdx >= 0) {
+		const compaction = read(path[compactionIdx].id) as CompactionEntry;
+		selectRange(0, compactionIdx + 1);
+		const keptIdx = path.findIndex((entry, i) => i > compactionIdx && entry.id === compaction.firstKeptEntryId);
+		const snapshotIdx = compaction.providerReplayThroughEntryId
+			? path.findIndex((entry, i) => i > compactionIdx && entry.id === compaction.providerReplayThroughEntryId)
+			: -1;
+		const remote = getOpenAiRemoteCompactionPayload(compaction);
+		const anthropic = getAnthropicCompactionPayload(compaction.preserveData);
+		const replaced = Boolean(remote && !options?.transcript);
+		if (!replaced) {
+			if (keptIdx >= 0) selectRange(compactionIdx + 1, keptIdx + 1);
+			else if (anthropic && compaction.firstKeptEntryId === "" && snapshotIdx >= 0)
+				selectRange(compactionIdx + 1, snapshotIdx + 1);
+		} else if (snapshotIdx >= 0) selectRange(compactionIdx + 1, snapshotIdx + 1);
+		// Active model-call usage includes metadata immediately before the kept
+		// message, up to (but not through) the previous transcript boundary.
+		if (keptIdx >= 0) {
+			for (let i = keptIdx + 1; i < path.length; i++) {
+				const entry = path[i];
+				if (["message", "custom_message", "branch_summary", "compaction", "reset_boundary"].includes(entry.type))
+					break;
+				if (entry.type === "model_usage") selected.add(entry.id);
+			}
+		}
+		const preKeptStart = (keptIdx >= 0 ? keptIdx : compactionIdx) + 1;
+		selectRetainedSnapcompactPrompts(path, preKeptStart, resetEnd, read, compaction, options, selected);
+		if (
+			!options?.transcript &&
+			!replaced &&
+			isRecord(compaction.details) &&
+			compaction.details.kind === "experimental-context-rollover"
+		) {
+			const retainedBoundary = keptIdx >= 0 ? keptIdx : compactionIdx;
+			for (let i = compactionIdx + 1; i < resetEnd; i++) {
+				if (!path[i].userRequest) continue;
+				const entry = read(path[i].id);
+				if (!isRolloverRequestEntry(entry)) continue;
+				const interjection = isRolloverInterjection(entry);
+				if (i > retainedBoundary) selected.add(entry.id);
+				if (!interjection) break;
+			}
+		}
+		if (!options?.transcript) {
+			const voiceStart =
+				replaced && snapshotIdx >= 0 ? snapshotIdx + 1 : (keptIdx >= 0 ? keptIdx : compactionIdx) + 1;
+			for (let i = voiceStart; i < resetEnd; i++) {
+				if (path[i].type !== "custom_message" && path[i].messageRole !== "custom") continue;
+				const entry = read(path[i].id);
+				const message =
+					entry.type === "message"
+						? entry.message
+						: entry.type === "custom_message"
+							? customMessageEntryMessage(entry)
+							: undefined;
+				if (message && liveVoiceScopeChange(message) !== undefined) {
+					selected.add(entry.id);
+					break;
+				}
+			}
+		}
+	} else selectRange(0, path.length);
+	for (let i = 0; i < resetEnd; i++) {
+		if (path[i].customType === SHAKE_DELTA_TYPE) selected.add(path[i].id);
+	}
+	// Settings precede the emission boundary. Keep one legacy model-inference
+	// assistant, the newest the canonical builder infers from (not a synthetic
+	// error), only when no explicit default model has superseded it.
+	let explicitDefault = false;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (
+			["thinking_level_change", "model_change", "service_tier_change", "ttsr_injection", "mode_change"].includes(
+				entry.type,
+			)
+		) {
+			selected.add(entry.id);
+			if (entry.type === "model_change" && isExplicitDefaultModelChange(read(entry.id))) explicitDefault = true;
+		}
+	}
+	if (!explicitDefault) {
+		for (const entry of path) {
+			if (entry.messageRole !== "assistant") continue;
+			const reply = read(entry.id);
+			if (reply.type === "message" && reply.message.role === "assistant" && reply.message.model === "<synthetic>")
+				continue;
+			selected.add(entry.id);
+			break;
+		}
+	}
+	// The notebook may live before a compaction, but never before a reset.
+	for (let i = 0; i < (resetIdx < 0 ? path.length : resetIdx); i++) {
+		if (path[i].customType !== CONTEXT_NOTES_ENTRY_TYPE) continue;
+		const entry = read(path[i].id);
+		if (getContextNotes([entry])) {
+			selected.add(entry.id);
+			break;
+		}
+	}
+	// Keep the latest reset marker even when a later compaction wins, so notes
+	// and rollover request attribution retain their original lower bound.
+	if (resetIdx >= 0) selected.add(path[resetIdx].id);
+	return path.filter(entry => selected.has(entry.id)).map(entry => read(entry.id));
+}
+
+/** A model change that names the default model, superseding the model inferred from an assistant. */
+export function isExplicitDefaultModelChange(entry: SessionEntry): boolean {
+	return entry.type === "model_change" && Boolean(entry.model) && (entry.role ?? "default") === "default";
+}
+
+/**
+ * Whether appending `entry` at the leaf only adds it to both selections of
+ * {@link selectSessionContextEntriesFromLeafPath}, so a memoized selection can
+ * be extended in place. Every entry from the leaf back to the newest boundary
+ * is selected, so the new leaf always is; it changes what else is selected
+ * only when it is a boundary, a model change, a notebook, or (while
+ * `inferredModel`: no explicit default model change is on the path) a newer
+ * assistant to infer the model from. Keep this in step with that function.
+ */
+export function leafAppendExtendsContextSelection(entry: SessionEntry, inferredModel: boolean): boolean {
+	switch (entry.type) {
+		case "compaction":
+		case "reset_boundary":
+		case "model_change":
+			return false;
+		case "custom":
+			return entry.customType !== CONTEXT_NOTES_ENTRY_TYPE;
+		case "message":
+			return !inferredModel || entry.message.role !== "assistant";
+		default:
+			return true;
+	}
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -492,6 +735,14 @@ export function buildSessionContext(
 		path.push(current);
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
+	return buildSessionContextFromLeafPath(path, options);
+}
+
+/** Build an already-selected leaf-to-root path, reversing it in place without re-walking historical parents. */
+export function buildSessionContextFromLeafPath(
+	path: SessionEntry[],
+	options?: BuildSessionContextOptions,
+): SessionContext {
 	path.reverse();
 	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
 }

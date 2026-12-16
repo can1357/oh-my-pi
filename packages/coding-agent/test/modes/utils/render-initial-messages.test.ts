@@ -5,6 +5,7 @@
  * scrollback-clearing repaint (`clearTerminalHistory`).
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
@@ -21,6 +22,7 @@ import {
 	type StrippedToolCallsMarker,
 	type TranscriptSessionContextOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import {
@@ -443,8 +445,8 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	])("replay convergence $name", async ({ lengthAt, passes }) => {
 		const harness = makeRenderCtx(transcriptWith());
 		let call = 0;
-		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
-			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
+		spyOn(harness.ctx.viewSession.sessionManager, "getEntryCount").mockImplementation(
+			() => lengthAt(call++) as never,
 		);
 		await harness.helpers.renderInitialMessages();
 		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);
@@ -598,6 +600,74 @@ describe("UiHelpers.renderInitialMessages — hidden tool activity", () => {
 
 		hidden.showTools();
 		expect(hidden.text()).toContain("TODO_WARNING_MARKER");
+	});
+});
+
+describe("UiHelpers.renderInitialMessages — compacted history", () => {
+	it("replays a reopened compacted session without reading the entries before its compaction", async () => {
+		using dir = TempDir.createSync("@pi-render-initial-compacted-");
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const header = { type: "session", version: 3, id: "render-compacted", timestamp, cwd: dir.path() };
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "old",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "old request", timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: "kept",
+				parentId: "old",
+				timestamp,
+				message: { role: "user", content: "kept request", timestamp: 2 },
+			},
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "kept",
+				timestamp,
+				firstKeptEntryId: "kept",
+				summary: "summary",
+				tokensBefore: 1000,
+			},
+			{
+				type: "message",
+				id: "tail",
+				parentId: "c1",
+				timestamp,
+				message: { role: "user", content: "tail request", timestamp: 3 },
+			},
+		];
+		const file = path.join(dir.path(), "session.jsonl");
+		await Bun.write(file, `${[header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		const session = await SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
+		try {
+			// Blank the entry before the compaction in the journal, so reading it back fails.
+			const fd = fs.openSync(file, "r+");
+			try {
+				let offset = Buffer.byteLength(`${JSON.stringify(header)}\n`);
+				for (const entry of entries) {
+					const length = Buffer.byteLength(JSON.stringify(entry));
+					if (entry.id === "old") fs.writeSync(fd, Buffer.alloc(length, " "), 0, length, offset);
+					offset += length + 1;
+				}
+			} finally {
+				fs.closeSync(fd);
+			}
+			Bun.gc(true);
+			const transcript = session.buildSessionContext({ transcript: true, collapseCompactedHistory: true });
+			const { ctx } = makeRenderCtx(transcript, { sessionManager: session });
+
+			await new UiHelpers(ctx).renderInitialMessages();
+
+			const rendered = renderTranscript(ctx).join("\n");
+			expect(rendered).toContain("tail request");
+			expect(rendered).not.toContain("old request");
+		} finally {
+			await session.close();
+		}
 	});
 });
 
