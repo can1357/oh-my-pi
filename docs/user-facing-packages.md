@@ -76,7 +76,8 @@ Sources: [`packages/browser-relay/README.md`](../packages/browser-relay/README.m
 - Package: private `@oh-my-pi/browser-relay`; user command: `omp browser-relay`.
 - Setup: run `omp browser-relay install`; it stages `~/.omp/browser-relay/extension`, registers the
   native host, and writes Chrome's own unpacked-install record into the last-used profile (restarting
-  Chrome if needed). `--no-chrome` prints the manual load steps. Opt in per call with `app: "relay"` —
+  Chrome if needed); `browser.relayBrowser` picks another Chromium browser, such as Brave or Helium.
+  `--no-chrome` prints the manual load steps. Opt in per call with `app: "relay"` —
   or set `browser.relay`, which makes the relay the profile-wide default across projects (scope
   details in the package README).
 - Behavior: the extension's native host serves the relay on an OS-assigned loopback port while Chrome runs. Sidebar chats use their own native messaging connection.

@@ -39,7 +39,7 @@ async function forkFixture(tempDir: TempDir) {
 async function withSession(
 	tempDir: TempDir,
 	options: CreateAgentSessionOptions,
-	check: (session: AgentSession) => void,
+	check: (session: AgentSession) => void | Promise<void>,
 ): Promise<void> {
 	const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
 	authStorage.keys.setRuntime("openai", "test-key");
@@ -53,7 +53,7 @@ async function withSession(
 			agentDir: tempDir.path(),
 			authStorage,
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -63,7 +63,7 @@ async function withSession(
 			enableMCP: false,
 			enableLsp: false,
 		}));
-		check(session);
+		await check(session);
 	} finally {
 		await session?.dispose();
 		authStorage.close();
@@ -80,7 +80,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("creates an agent whose prompt-cache key can differ from provider request lineage", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-sdk-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-sdk-");
 		const options = {
 			providerSessionId: "provider-lineage",
 			providerPromptCacheKey: "cache-affinity",
@@ -93,7 +93,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		await withSession(tempDir, { cwd, sessionManager: manager }, session => {
 			expect(manager.getSessionId()).not.toBe(PARENT_ID);
@@ -107,8 +107,9 @@ describe("provider prompt-cache key session affinity", () => {
 		["thinking", { thinkingLevel: ThinkingLevel.High }],
 		["system", { customSystemPrompt: "Use a different provider prompt." }],
 		["tools", { toolNames: ["read"] }],
+		["yield", { requireYieldTool: true }],
 	])("does not auto-inherit parent prompt-cache affinity when fork startup changes %s", async (_name, extra) => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		await withSession(tempDir, { ...extra, cwd, sessionManager: manager }, session => {
 			expect(session.agent.promptCacheKey).toBeUndefined();
@@ -116,7 +117,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("does not pre-pin parent prompt-cache affinity when a scoped model selects the startup route", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-scoped-model-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-scoped-model-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		const authStorage = await AuthStorage.create(tempDir.join("scoped-auth.db"));
 		authStorage.keys.setRuntime(OPENAI_TEST_MODEL.provider, "test-key");
@@ -133,5 +134,51 @@ describe("provider prompt-cache key session affinity", () => {
 		} finally {
 			authStorage.close();
 		}
+	});
+
+	it("does not pre-pin parent prompt-cache affinity when --output-schema adds the yield tool", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-output-schema-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		const authStorage = await AuthStorage.create(tempDir.join("schema-auth.db"));
+		try {
+			const options = await buildSessionOptions(
+				parseArgs(["--cwd", cwd]),
+				[],
+				manager,
+				new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				undefined,
+				undefined,
+				{ type: "object" },
+			);
+			expect(options.providerPromptCacheKey).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("keeps the parent prompt-cache key across a forced rebuild that reproduces the wire bytes", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-rebuild-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { cwd, sessionManager: manager }, async session => {
+			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
+			// The first apply records the applied signature; the second is the rebuild under test.
+			for (let rebuild = 0; rebuild < 2; rebuild++) {
+				await session.proposeHeadRefresh();
+			}
+			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
+			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
+		});
+	});
+
+	it("drops the parent prompt-cache key from the header once a model switch diverges the prefix", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-diverge-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { cwd, sessionManager: manager }, async session => {
+			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
+			await session.setModel(getBundledModel("openai", "gpt-4o"));
+			expect(session.agent.promptCacheKey).toBeUndefined();
+			expect(manager.getHeader()?.providerPromptCacheKey).toBeUndefined();
+		});
 	});
 });

@@ -21,14 +21,12 @@ import type { GlMrApi } from "../tools/gl-types";
 import { formatMrView, getOrFetchMr } from "../tools/gl-view";
 import {
 	assertGitlabHostTrustedForEnvToken,
-	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
 	getOrFetchMrDiff,
-	isGitlabHostSegment,
 	resolveDefaultGitlabProjectMemoized,
 } from "../tools/glab-mr";
 import { formatFreshnessNote } from "../tools/github-cache";
-import { gitlab } from "../utils/gitlab";
+import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
@@ -225,12 +223,12 @@ async function resolveMrProject(
 async function fetchAndRenderMrList(
 	url: InternalUrl,
 	parsed: ParsedMrListUrl,
-	context: ResolveContext | undefined,
+	cwd: string,
+	signal: AbortSignal | undefined,
 ): Promise<InternalResource> {
-	const cwd = resolveCwd(context);
-	const project = await resolveMrProject(parsed.project, cwd, context?.signal, "mr://");
+	const project = await resolveMrProject(parsed.project, cwd, signal, "mr://");
 	const ref = parseCanonicalGitlabProject(project);
-	await assertGitlabHostTrustedForEnvToken(ref.host, cwd, context?.signal);
+	await assertGitlabHostTrustedForEnvToken(ref.host, cwd, signal);
 	const items = await glabApiJson<GlMrApi[]>(
 		cwd,
 		ref.host,
@@ -247,7 +245,7 @@ async function fetchAndRenderMrList(
 				source_branch: parsed.sourceBranch,
 			},
 		},
-		context?.signal,
+		signal,
 	);
 	const header = `# Merge Requests in ${project} (${parsed.state}, up to ${parsed.limit})`;
 	const body = items.length === 0 ? "_No matches._" : items.map(item => formatMrListItem(project, item)).join("\n\n");
@@ -282,10 +280,10 @@ export class MrProtocolHandler implements ProtocolHandler {
 			throw new Error("aborted");
 		}
 		const parsed = parseMrUrl(url);
-		const cwd = resolveCwd(context);
+		const cwd = resolveCwd(context, parsed.project);
 
 		if (parsed.kind === "list") {
-			return fetchAndRenderMrList(url, parsed, context);
+			return fetchAndRenderMrList(url, parsed, cwd, context?.signal);
 		}
 
 		if (parsed.kind === "single") {

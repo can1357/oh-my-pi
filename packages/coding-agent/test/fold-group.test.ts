@@ -446,6 +446,7 @@ describe("fold group lifecycle", () => {
 			contentInHistory: (node: UiNode) => node === row.node,
 			replayHistory: () => replays++,
 			redescribe: () => {},
+			renew: () => {},
 		};
 		ctx.shell.transcript.attach(host);
 		Object.defineProperty(ctx.shell, "host", { value: host, configurable: true });
@@ -456,6 +457,26 @@ describe("fold group lifecycle", () => {
 		} finally {
 			ctx.shell.transcript.attach(undefined);
 		}
+	});
+
+	it("a span parked for a focus switch comes back folded, and a dropped park takes its members", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const one = bash(ctx, "one");
+		bash(ctx, "two");
+		ctx.presentMessage(prompt("second"));
+		ctx.collapseOlderToolActivity();
+		const transcript = ctx.shell.transcript;
+		transcript.stage();
+		transcript.commit({ parkExcept: new Set() });
+		transcript.unpark();
+		expect(foldRows(ctx)).toHaveLength(1);
+		expect(drawn(ctx, one)).toBe(false);
+
+		transcript.stage();
+		transcript.commit({ parkExcept: new Set() });
+		transcript.dropParked();
+		expect(one.block.node.disposed).toBe(true);
 	});
 });
 

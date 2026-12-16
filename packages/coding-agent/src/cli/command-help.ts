@@ -32,7 +32,8 @@ export const benchHelp = {
 
 /** Root help description for managing omp's Chrome extension and relay. */
 export const browserRelayHelp = {
-	description: "Install or sync the omp Chrome extension; its native host serves the browser relay",
+	description:
+		"Install or sync the omp Chrome extension (its native host serves the browser relay), or restart Chrome without its debugging infobar",
 } satisfies CommandMetadata;
 
 export const cleanseHelp = {
@@ -147,6 +148,11 @@ export const renderHelp = {
 	description: "Draw a session's entire thread through the production transcript pipeline (with repaint timing)",
 } satisfies CommandMetadata;
 
+export const renderSystemHelp = {
+	description:
+		"Print the system prompt a fresh session in the current directory sends: settings, skills, rules, context files, extensions and MCP tools included",
+} satisfies CommandMetadata;
+
 export const sayHelp = {
 	description: "Synthesize text with the local TTS engine and play it through the speakers",
 } satisfies CommandMetadata;
@@ -158,8 +164,7 @@ export const secretsHelp = {
 } satisfies CommandMetadata;
 
 export const sessionHelp = {
-	description:
-		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
+	description: "Transfer, import, or check ownership of saved sessions",
 } satisfies CommandMetadata;
 
 export const shareHelp = {
@@ -194,6 +199,10 @@ export function nativeShellHelp(name: keyof typeof NATIVE_SHELL_DESCRIPTIONS) {
 
 export const skillHelp = {
 	description: "Install, search, publish, and manage skills on the Skillshare registry (skills.omp.sh)",
+} satisfies CommandMetadata;
+export const spotHelp = {
+	description:
+		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
 } satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;

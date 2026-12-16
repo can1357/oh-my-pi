@@ -4,7 +4,7 @@
  * synchronized output), the scrollback strategy, the live geometry and the
  * environment the detection read.
  */
-import { DEFAULT_CELL } from "@oh-my-pi/pi-tui/driver/images/fit";
+import { DEFAULT_CELL, layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import type { ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 
 /** Terminal capabilities, geometry, and detection environment. */
@@ -14,6 +14,8 @@ export interface TerminalStateInfo {
 	rows: number;
 	cellWidthPx: number;
 	cellHeightPx: number;
+	/** The cell images are laid out in (width to one decimal), when the terminal displays a differently shaped cell than it reports. */
+	shownCell: { w: number; h: number } | null;
 	trueColor: boolean;
 	imageProtocol: string;
 	notifyProtocol: string;
@@ -45,6 +47,8 @@ export function collectTerminalState(
 		rows: driver.rows,
 		cellWidthPx: cell.w,
 		cellHeightPx: cell.h,
+		shownCell:
+			caps.cellAspect === null ? null : { w: Math.round(layoutCell(cell, caps.cellAspect).w * 10) / 10, h: cell.h },
 		trueColor: caps.truecolor,
 		imageProtocol: caps.images === null ? "none" : IMAGE_PROTOCOL_NAMES[caps.images],
 		notifyProtocol: NOTIFY_PROTOCOL_NAMES[identity.notify],
@@ -73,7 +77,7 @@ export function formatTerminalState(info: TerminalStateInfo): string {
 		"Terminal State",
 		"━━━━━━━━━━━━━━",
 		`Detected:     ${info.detectedId}`,
-		`Geometry:     ${info.columns}x${info.rows} cells · cell ${info.cellWidthPx}x${info.cellHeightPx}px`,
+		`Geometry:     ${info.columns}x${info.rows} cells · cell ${info.cellWidthPx}x${info.cellHeightPx}px${info.shownCell ? ` (shown as ${info.shownCell.w}x${info.shownCell.h})` : ""}`,
 		info.multiplexer ? `Multiplexer:  ${info.multiplexer}` : "Multiplexer:  none",
 		"",
 		"Subprotocols",

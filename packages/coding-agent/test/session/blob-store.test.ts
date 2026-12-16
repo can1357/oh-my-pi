@@ -10,7 +10,7 @@ describe("BlobStore", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("creates the store on demand, never republishes same content, refreshes stale mtimes, repairs torn blobs", async () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-dedupe-");
+		using tempDir = TempDir.createSync("omp-blob-store-dedupe-");
 		const store = new blobs.BlobStore(path.join(tempDir.path(), "blobs"));
 		const { path: blobPath } = store.putSync(data);
 		expect(fs.readFileSync(blobPath)).toEqual(data);
@@ -37,7 +37,7 @@ describe("BlobStore", () => {
 	});
 
 	it("never leaves a partial blob at its hash path when a write is interrupted", () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-interrupted-");
+		using tempDir = TempDir.createSync("omp-blob-store-interrupted-");
 		const realWriteFileSync = fs.writeFileSync;
 		vi.spyOn(fs, "writeFileSync").mockImplementationOnce(
 			(file: fs.PathOrFileDescriptor, written: string | NodeJS.ArrayBufferView) => {
@@ -51,7 +51,7 @@ describe("BlobStore", () => {
 	});
 
 	it("writes a copied display sidecar once without hardlinks and repairs it when torn", () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-sidecar-copy-");
+		using tempDir = TempDir.createSync("omp-blob-store-sidecar-copy-");
 		const store = new blobs.BlobStore(tempDir.path());
 		vi.spyOn(fs, "linkSync").mockImplementation(() => {
 			throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
@@ -64,5 +64,43 @@ describe("BlobStore", () => {
 		fs.truncateSync(displayPath, 3);
 		store.putSync(data, { extension: "png" });
 		expect(fs.readFileSync(displayPath)).toEqual(data);
+	});
+});
+
+describe("terminalBlobFiles", () => {
+	const hash = (bytes: Uint8Array) => new Bun.SHA256().update(bytes).digest("hex");
+
+	it("resolves a stored blob to its canonical path and persists bytes not stored yet", async () => {
+		using tempDir = TempDir.createSync("omp-blob-files-");
+		const store = new blobs.BlobStore(path.join(tempDir.path(), "blobs"));
+		const files = blobs.terminalBlobFiles(store);
+		const stored = store.putSync(data);
+		expect(await files.file(stored.hash, data, "image/png")).toBe(fs.realpathSync(stored.path));
+
+		const fresh = Buffer.from("fresh-bytes");
+		const freshPath = await files.file(hash(fresh), fresh, "image/png");
+		expect(freshPath).toBe(fs.realpathSync(path.join(store.dir, hash(fresh))));
+		expect(fs.readFileSync(freshPath!)).toEqual(fresh);
+		expect(fs.readFileSync(`${freshPath}.png`)).toEqual(fresh);
+	});
+
+	it("reads a noted source file while it keeps its size and mtime, else persists the bytes", async () => {
+		using tempDir = TempDir.createSync("omp-blob-files-source-");
+		const store = new blobs.BlobStore(path.join(tempDir.path(), "blobs"));
+		const files = blobs.terminalBlobFiles(store);
+		const bytes = Buffer.from("source-image-bytes");
+		const source = path.join(tempDir.path(), "shot.png");
+		fs.writeFileSync(source, bytes);
+		blobs.noteBlobSourceFile(bytes, source, fs.statSync(source));
+		expect(await files.file(hash(bytes), bytes, "image/png")).toBe(fs.realpathSync(source));
+		expect(fs.existsSync(path.join(store.dir, hash(bytes)))).toBe(false);
+
+		// Same size, other content: the mtime gives it away.
+		fs.writeFileSync(source, Buffer.from("SOURCE-IMAGE-BYTES"));
+		const later = new Date(Date.now() + 5_000);
+		fs.utimesSync(source, later, later);
+		const resolved = await files.file(hash(bytes), bytes, "image/png");
+		expect(resolved).toBe(fs.realpathSync(path.join(store.dir, hash(bytes))));
+		expect(fs.readFileSync(resolved!)).toEqual(bytes);
 	});
 });

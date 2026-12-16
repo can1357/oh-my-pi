@@ -421,7 +421,13 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const body = buildBody(model, bodyWidth, theme);
 	const maxOffset = Math.max(0, body.lines.length - regionRows);
 	const offset = maxOffset > 0 ? Math.round(model.progress * maxOffset) : 0;
-	const bodyLine = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
+	const scrolled = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
+	// While the body has focus, the row the annotation cursor is on is drawn, the top row included, so a note's target is always visible.
+	const walked = model.focus === "body" ? model.cursorRow({ maxOffset, regionRows, body }) - offset : -1;
+	const bodyLine = (row: number): string => {
+		const line = scrolled(row);
+		return row === walked ? theme.bg("selectedBg", padTo(line, bodyWidth)) : line;
+	};
 
 	const frame = reviewBox(theme, width, TITLE, sidebarWidth, bodyWidth);
 	const rows = [frame.top];

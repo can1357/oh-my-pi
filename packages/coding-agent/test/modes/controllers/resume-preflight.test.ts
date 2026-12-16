@@ -58,6 +58,8 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		},
 		settings,
 		prepareSessionSwitch: vi.fn(async () => {}),
+		unfocusSession: vi.fn(async () => {}),
+		eventController: { resetTranscriptAnchors: vi.fn() },
 		resetObserverRegistry: vi.fn(() => {
 			state.resets.push(state.file);
 		}),

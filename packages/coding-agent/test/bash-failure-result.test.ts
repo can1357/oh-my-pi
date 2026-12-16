@@ -22,9 +22,6 @@ function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 		skills: [],
 		getSessionFile: () => null,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,
@@ -213,10 +210,11 @@ describe("BashTool execution results", () => {
 					errexit: false,
 					exited: false,
 					outputIncomplete: false,
+					jobs: [],
 					minimized: { filter: "lint", text, originalText, inputBytes, outputBytes },
 				};
 			});
-			using temp = TempDir.createSync("@bash-minimized-meta-");
+			using temp = TempDir.createSync("bash-minimized-meta-");
 			const session = makeSession();
 			let nextId = 1;
 			if (allocate)
@@ -285,7 +283,7 @@ describe("BashTool skill:// paths", () => {
 	it.each(["local cwd", "escaping symlink", "escaping cwd"] as const)(
 		"keeps plugin-contained access for %s",
 		async scenario => {
-			using temp = TempDir.createSync("@bash-skill-");
+			using temp = TempDir.createSync("bash-skill-");
 			const root = await fs.realpath(temp.path());
 			const containRoot = path.join(root, "plugin");
 			const baseDir = scenario === "escaping cwd" ? root : path.join(containRoot, "skills", "docs");

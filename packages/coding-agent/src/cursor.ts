@@ -55,6 +55,7 @@ import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
+	isInternalUrlPath,
 	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
@@ -99,7 +100,7 @@ interface CursorExecBridgeOptions {
 	 * granted `edit` at all.
 	 *
 	 * `PiEditExecArgs` is that mode's schema verbatim, and the session's own
-	 * `edit` may be in any mode — `hashline` by default — whose schema rejects
+	 * `edit` may be in a mode whose schema rejects
 	 * `old_string`/`new_string` outright. {@link tools} therefore cannot be trusted
 	 * for this one frame: a session that starts on another provider keeps its
 	 * configured instance in the map (only Cursor sessions move `edit` out), and
@@ -263,7 +264,12 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	id: string,
+	name: string,
+	resolvedName: string,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -272,6 +278,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 	return {
 		context: base && {
 			...base,
+			cursorToolCall: { id, name, resolvedName },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -379,7 +386,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -413,16 +420,19 @@ async function materializeEdit(
 	content: string,
 ): Promise<ToolResultMessage> {
 	const cwd = options.getCwd?.() ?? options.cwd;
-	const absolutePath = resolveToCwd(pathArg, cwd);
+	const internalUrl = isInternalUrlPath(pathArg);
+	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	try {
-		before = await fs.promises.readFile(absolutePath, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) before = "";
+	if (absolutePath !== undefined) {
+		try {
+			before = await fs.promises.readFile(absolutePath, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) before = "";
+		}
 	}
 	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
-	if (!written.isError) {
+	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
 			typeof written.details === "object" && written.details !== null ? written.details : undefined;
 		const resolvedPath =
@@ -876,7 +886,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -1216,9 +1226,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				grouped.delete(phase.name);
 			}
 			for (const [name, tasks] of grouped) next.push({ name, tasks });
-			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
-				phases = undefined;
-			} else {
+			if (origin !== "read" || !Bun.deepEquals(next, existing)) {
 				commitPhases(next);
 				phases = next;
 			}

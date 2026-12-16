@@ -24,7 +24,13 @@ describe("DesktopSession", () => {
 			for (const permission of ["capturePermission", "inputPermission", "axPermission"] as const) {
 				expect(PERMISSION_STATES).toContain(capabilities[permission]);
 			}
-			expect(typeof capabilities.displayCount).toBe("number");
+			// Wayland learns its monitor from the first capture; every other
+			// backend counts its displays from the start.
+			if (capabilities.backend === "wayland") {
+				expect("displayCount" in capabilities).toBe(false);
+			} else {
+				expect(typeof capabilities.displayCount).toBe("number");
+			}
 		} finally {
 			await session.close();
 		}

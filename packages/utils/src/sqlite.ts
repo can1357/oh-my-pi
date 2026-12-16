@@ -272,15 +272,31 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			}
 		}
 	} catch (error) {
+		let restored = true;
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
 			} catch (rollbackError) {
+				restored = false;
 				logger.error("SQLite quarantine rollback failed; original preserved at backup path", {
 					path: `${dbPath}${suffix}`,
 					backupPath: `${backupPath}${suffix}`,
 					error: String(rollbackError),
 				});
+			}
+		}
+		// Every original is back in place, so the copies are redundant; a caller that retries the
+		// quarantine would otherwise leave one full copy of the store per failed attempt.
+		if (restored) {
+			for (const suffix of preserved) {
+				try {
+					fs.unlinkSync(`${backupPath}${suffix}`);
+				} catch (cleanupError) {
+					logger.warn("SQLite quarantine copy could not be removed", {
+						backupPath: `${backupPath}${suffix}`,
+						error: String(cleanupError),
+					});
+				}
 			}
 		}
 		throw error;
@@ -413,12 +429,71 @@ export function openSqliteDatabaseSync<T>(
 export function annotateSqliteError(error: unknown, dbPath: string): Error {
 	const annotated = toError(error);
 	annotated.message = `Database "${dbPath}": ${annotated.message}`;
+	if (isSqliteBusyError(annotated)) {
+		annotated.message +=
+			". Another connection kept the database locked; close other omp sessions (especially ones started before an update) and try again";
+	}
 	return annotated;
 }
 
 /** Checkpoints committed WAL frames without waiting for concurrent readers. */
 export function checkpointWal(db: Database): void {
 	db.run("PRAGMA wal_checkpoint(PASSIVE)");
+}
+
+/** Options for {@link openSqliteReader}. */
+export interface SqliteReaderOptions {
+	/**
+	 * Refuse writes on the connection with `PRAGMA query_only` (default true). Disable it only for
+	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
+	 */
+	queryOnly?: boolean;
+}
+
+/**
+ * Open an existing database to read it, including another program's live store. Read-only while its
+ * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
+ * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
+ * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
+ * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
+ * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
+ * open (Windows then refuses to delete it).
+ */
+export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+	const openReadWrite = () =>
+		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
+	if (walSidecarsMissing(filePath)) return openReadWrite();
+	try {
+		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
+	} catch (error) {
+		if (!isSqliteCantOpenError(error)) throw error;
+	}
+	return openReadWrite();
+}
+
+/** True for a WAL-mode database (file format bytes 18-19) missing either sidecar. */
+function walSidecarsMissing(filePath: string): boolean {
+	const formatVersions = new Uint8Array(2);
+	const fd = fs.openSync(filePath, "r");
+	try {
+		fs.readSync(fd, formatVersions, 0, 2, 18);
+	} finally {
+		fs.closeSync(fd);
+	}
+	if (formatVersions[0] !== 2 && formatVersions[1] !== 2) return false;
+	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
+}
+
+function configureSqliteReader(db: Database, queryOnly: boolean): Database {
+	try {
+		if (queryOnly) db.run("PRAGMA query_only = ON");
+		db.run("PRAGMA busy_timeout = 3000");
+		db.query("SELECT name FROM sqlite_master LIMIT 1").get();
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
 }
 
 /**
@@ -794,6 +869,13 @@ export function isSqliteBusyError(err: unknown): boolean {
 /** The base `SQLITE_READONLY` that `PRAGMA query_only` gives a statement that would write. */
 function isSqliteReadOnlyError(err: unknown): boolean {
 	return err !== null && typeof err === "object" && "code" in err && err.code === "SQLITE_READONLY";
+}
+
+/** SQLite's cannot-open result-code family: base `SQLITE_CANTOPEN` and its extended variants. */
+function isSqliteCantOpenError(err: unknown): boolean {
+	if (err === null || typeof err !== "object" || !("code" in err)) return false;
+	const code = err.code;
+	return typeof code === "string" && code.startsWith("SQLITE_CANTOPEN");
 }
 
 /**

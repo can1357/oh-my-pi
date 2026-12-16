@@ -106,7 +106,7 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 		case "opencode-go":
 			return "https://opencode.ai/inference/go/v1";
 		case "opencode-zen":
-			return "https://opencode.ai/zen/v1";
+			return "https://opencode.ai/inference/v1";
 		case "vllm":
 			return "http://127.0.0.1:8000/v1";
 		default:
@@ -276,8 +276,10 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// scoped-v2: rows cached before `reasoning_effort_levels` was read.
 			// scoped-v3: rows cached with `/model_group/info`'s defaulted
 			// `supports_function_calling: false` as `supportsTools: false` (#21061).
+			// scoped-v4: rich rows that borrowed another provider's reasoning-effort
+			// pin from a bundled or models.dev reference.
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
-			return `litellm:scoped-v3:${Bun.hash(scope).toString(36)}`;
+			return `litellm:scoped-v4:${Bun.hash(scope).toString(36)}`;
 		}
 		case "gmi-cloud":
 		case "siliconflow":

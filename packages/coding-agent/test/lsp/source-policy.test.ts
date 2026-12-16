@@ -1,6 +1,7 @@
 // `lsp.projectConfig` / `lsp.localBinaries` (#18204): a project must not be able to
 // define servers or supply their binaries once the user opts out.
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { configCache, getConfig, loadConfig, resolveCommand } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -16,7 +17,7 @@ describe("LSP source policy", () => {
 	});
 
 	async function project(command: string): Promise<string> {
-		tempDir = TempDir.createSync("@omp-lsp-source-policy-");
+		tempDir = TempDir.createSync("omp-lsp-source-policy-");
 		const root = tempDir.path();
 		const server = { command, fileTypes: [".xyz"], rootMarkers: ["package.json"] };
 		await Bun.write(path.join(root, "lsp.json"), JSON.stringify({ servers: { "cwd-ls": server } }));
@@ -70,4 +71,26 @@ describe("LSP source policy", () => {
 
 		expect(resolveCommand(pathLike, root)).toBeNull();
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"reloading the config finds a server installed on PATH since the last load",
+		async () => {
+			const command = "omp-test-installed-later-ls";
+			const root = await project(command);
+			const binDir = path.join(root, "global-bin");
+			fs.mkdirSync(binDir);
+			const originalPath = process.env.PATH;
+			process.env.PATH = [binDir, originalPath].join(path.delimiter);
+			try {
+				expect(loadConfig(root).unresolved?.["cwd-ls"]).toBeDefined();
+
+				const installed = path.join(binDir, command);
+				await Bun.write(installed, "#!/bin/sh\n");
+				fs.chmodSync(installed, 0o755);
+				expect(loadConfig(root).servers["cwd-ls"]?.resolvedCommand).toBe(installed);
+			} finally {
+				process.env.PATH = originalPath;
+			}
+		},
+	);
 });

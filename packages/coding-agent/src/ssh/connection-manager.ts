@@ -781,10 +781,11 @@ export async function invalidateHostMetadata(hostNames: Iterable<string>): Promi
 async function closeConnectionInternal(host: SSHConnectionTarget): Promise<void> {
 	const owner = await resolveControlPathOwner(host);
 	// Configured sockets may have been replaced by a user's master since the
-	// last check. Never exit a socket that omp doesn't own.
+	// last check. Never stop a socket that omp doesn't own.
 	if (owner !== "omp") return;
 	const target = buildSshTarget(host.username, host.host);
-	await runSshSync(["-O", "exit", ...buildCommonArgs(host, owner), target]);
+	// Other omp processes may still have active channels on this master
+	await runSshSync(["-O", "stop", ...buildCommonArgs(host, owner), target]);
 }
 
 export async function closeConnection(hostName: string): Promise<void> {

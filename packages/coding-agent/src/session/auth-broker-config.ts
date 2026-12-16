@@ -46,7 +46,12 @@ import { resolveConfigValue } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
 
-import { cfgAuthAccountPolicies, cfgOperatorUnpausedProviders } from "../config/model-settings";
+import {
+	cfgAuthAccountPolicies,
+	cfgOperatorUnpausedProviders,
+	cfgUsageRefreshInterval,
+	usageRefreshIntervalMs,
+} from "../config/model-settings";
 import { cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
@@ -183,6 +188,7 @@ const cfgAuthStorageSettings = combine({
 	accountPolicies: cfgAuthAccountPolicies,
 	usageReservePct: cfgRetryUsageReservePct,
 	unpausedProviders: cfgOperatorUnpausedProviders,
+	usageRefreshInterval: cfgUsageRefreshInterval,
 });
 
 /**
@@ -309,12 +315,16 @@ export function createAuthStorageSettingsSync(
 	const stopLayers = initialSettings ? root?.onLayersChange(queueBrokerCheck) : undefined;
 	if (!sameBrokerSettings(observedSettings, initialSettings)) queueBrokerCheck();
 
+	authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
 	const stopPolicies = cfgAuthStorageSettings.listen(settings, (next, previous) => {
 		const policiesChanged =
 			next.usageReservePct !== previous.usageReservePct ||
 			!Bun.deepEquals(next.accountPolicies, previous.accountPolicies);
 		const unpausedChanged = !Bun.deepEquals(next.unpausedProviders, previous.unpausedProviders);
 		const unpausedAdded = next.unpausedProviders.filter(provider => !previous.unpausedProviders.includes(provider));
+		if (next.usageRefreshInterval !== previous.usageRefreshInterval) {
+			authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
+		}
 		pending = pending.then(async () => {
 			if (policiesChanged) await applyPolicies();
 			if (unpausedChanged) await applyUnpaused(unpausedAdded);

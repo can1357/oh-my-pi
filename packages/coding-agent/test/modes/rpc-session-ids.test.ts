@@ -10,7 +10,7 @@ const UNKNOWN_ID = "019ea530-5e55-7000-8000-00000000b0ff";
 const MODEL = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
 
 it("a host names sessions with its own ids and switches between them by id", async () => {
-	using dir = TempDir.createSync("@omp-rpc-session-ids-");
+	using dir = TempDir.createSync("omp-rpc-session-ids-");
 	const directory = dir.path();
 	const client = new RpcClient({
 		command: [process.execPath, path.join(import.meta.dir, "..", "fixtures", "fork-rpc-agent.ts"), directory],

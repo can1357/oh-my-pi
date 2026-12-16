@@ -34,7 +34,7 @@ describe("collab guest extension turn guard", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-guest-ext-turn-guard-");
+		tempDir = TempDir.createSync("pi-guest-ext-turn-guard-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 	});
 

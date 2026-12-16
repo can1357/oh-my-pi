@@ -27,17 +27,27 @@ const TARGET = 0.6;
 const NO_ROOM = "could not leave room under the compaction trigger";
 const KEPT_ARCHIVE = "keeping its archive because no later summarizing compaction method is usable";
 const FILLER = "the quick brown fox jumps over the lazy dog. ";
+const CJK_FILLER = "请帮我检查这个函数为什么返回错误的结果并修复它。";
+/** Snapcompact draws with installed fonts; a host without a CJK font (a bare CI image) cannot render CJK frames. */
+const CJK_DRAWABLE = (await snapcompact.scanRenderability(CJK_FILLER)).isSafe;
 /** A 1M window less the default reserve. */
 const WINDOW_FIT = 1_000_000 - 16_384;
 const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
 const OPUS_200K = pinnedModel("anthropic", "claude-opus-5-5");
 const SMALL_TRIGGER = { "compaction.thresholdTokens": 12_000 };
+// Reads an archive's text in place of its frames (catalog `snapcompact-text-archive`).
+const DEEPSEEK = pinnedModel("opencode-go", "deepseek-v4.1-flash", 1_000_000);
 
 const harness = useSnapcompactSessions();
 
 /** What the frame cap charges per frame of `model`'s shape. */
 function framePrice(model: Model): number {
 	return snapcompact.plannedFrameTokens(snapcompact.resolveShape(model));
+}
+
+/** What the frame cap charges per frame of `model`'s shape for a reader of its text: the text a frame holds. */
+function textPrice(model: Model): number {
+	return Math.ceil((snapcompact.geometry(snapcompact.resolveShape(model)).capacity * 1.15) / 4);
 }
 
 function payloadCap(model: Model): number {
@@ -58,10 +68,15 @@ function expectOnlySummarized(session: AgentSession): void {
 	expect(latestArchive(session)).toBeUndefined();
 }
 
-/** A session whose discarded history needs `turns × ~2.6k` chars of archive; `live` loads it into the agent. */
-function createSession(model: Model, overrides: Record<string, unknown>, turns = 64, live = false) {
+/** A session whose discarded history needs `turns × ~2.6k` chars of archive (of `filler`); `live` loads it into the agent. */
+function createSession(
+	model: Model,
+	overrides: Record<string, unknown>,
+	turns = 64,
+	live = false,
+	filler = FILLER.repeat(64),
+) {
 	const sessionManager = SessionManager.inMemory();
-	const filler = FILLER.repeat(64);
 	for (let i = 0; i < turns; i++) {
 		const timestamp = Date.now() - (turns - i) * 1000;
 		sessionManager.appendMessage({
@@ -246,6 +261,16 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(atPrice.frames).toBeLessThan(payloadCap(verified));
 	});
 
+	it("divides the room by the text a frame holds for a reader of the archive's text", async () => {
+		// The room for two frames' worth of text; priced as images, the payload cap would decide.
+		const thresholdTokens = 40_000;
+		const { frames, session } = await planFrames(DEEPSEEK, { "compaction.thresholdTokens": thresholdTokens });
+		const fixed = fixedTokens(session, DEEPSEEK);
+		const room = Math.min(SHARE * (thresholdTokens - fixed), TARGET * thresholdTokens - fixed);
+		expect(frames).toBe(Math.floor(room / textPrice(DEEPSEEK)));
+		expect(frames).toBeLessThan(Math.min(Math.floor(room / framePrice(DEEPSEEK)), payloadCap(DEEPSEEK)));
+	});
+
 	it("commits a manual archive with no room under the trigger, but hands an automatic one to the next method", async () => {
 		// Manual `/compact` keeps only its reduction and window-fit checks: a one-frame archive above a tiny trigger lands.
 		const manual = createSession(OPUS, SMALL_TRIGGER).session;
@@ -307,6 +332,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 			const settings = {
 				...SMALL_TRIGGER,
 				"compaction.methodOrder": ["snapcompact"],
+				"compaction.idleMethodOrder": ["snapcompact"],
 				"contextPromotion.enabled": false,
 			};
 			const { session, noticed } = createSession(OPUS_200K, settings, turns, true);
@@ -370,6 +396,36 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(latestArchive(session)?.frames.length).toBe(last);
 		expectInTargetBand(session);
 	});
+
+	it.each(
+		[
+			{ name: "English", filler: undefined },
+			// CJK tokenizes at several times the chars-per-token estimate, so the cut-back measures the text per frame:
+			// priced at ~4 chars a token the overshoot would cut a 30-frame render to one.
+			{ name: "CJK", filler: CJK_FILLER.repeat(40) },
+		].filter(row => CJK_DRAWABLE || row.filler === undefined),
+	)(
+		"cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots: $name",
+		async ({ filler }) => {
+			const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500, false, filler);
+			const compact = snapcompact.compact;
+			const calls: number[] = [];
+			vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
+				calls.push(options?.maxFrames ?? -1);
+				return compact(preparation, calls.length === 1 ? { ...options, maxFrames: 30 } : options);
+			});
+
+			await session.compact(undefined, { mode: "snapcompact" });
+
+			// Measured as the text it reads, the overshoot is cut back under the target...
+			expect(calls.length).toBeGreaterThanOrEqual(2);
+			expect(compactions(session).at(-1)?.tokensAfter).toBeLessThanOrEqual(TARGET * 100_000);
+			// ...at the text each frame holds, so it keeps the frames the plan fit, not one.
+			const [planned = 0] = calls;
+			expect(planned).toBeGreaterThan(1);
+			expect(latestArchive(session)?.frames.length).toBeGreaterThanOrEqual(planned);
+		},
+	);
 
 	it("lands a real archive under the target, priced as the trigger counts it", async () => {
 		const { session } = createSession(OPUS, { "compaction.thresholdTokens": 100_000 }, 500);

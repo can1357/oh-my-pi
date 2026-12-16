@@ -103,6 +103,18 @@ describe("agentLoop with owned in-band tool calls", () => {
 		expect(JSON.stringify(wireTools?.[0].parameters)).not.toContain("the message to echo");
 	});
 
+	it("keeps the pruning read with the request's model when it flips during the context transforms", async () => {
+		let prune = false;
+		const { captured } = await runEcho([], {
+			getPruneToolDescriptions: () => prune,
+			transformContext: async messages => {
+				prune = true;
+				return messages;
+			},
+		});
+		expect(captured[0]?.tools?.[0].description).toBe("Echo a message back");
+	});
+
 	it("keeps in-band tool descriptions for owned dialects even when pruneToolDescriptions is set", async () => {
 		const run = await runEcho([], { dialect: "glm", pruneToolDescriptions: true });
 		expect(run.captured[0]?.tools).toBeUndefined();

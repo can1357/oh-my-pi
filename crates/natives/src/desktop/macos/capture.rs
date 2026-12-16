@@ -1,3 +1,4 @@
+mod scoped;
 mod screen_capture_kit;
 
 use std::{
@@ -9,7 +10,6 @@ use std::{
 };
 
 use image::{Rgba, RgbaImage, imageops::FilterType};
-use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
 	CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint,
 	CGRect, CGSize,
@@ -21,6 +21,7 @@ use objc2_core_graphics::{
 	kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 	kCGWindowSharingState,
 };
+pub(super) use scoped::{sample_window, validate_isolated_window, validate_presented_window};
 use screen_capture_kit::{CaptureRequest, CaptureTarget};
 
 use super::{
@@ -29,7 +30,7 @@ use super::{
 		frame::{FrameGeometry, MAX_COMPOSITE_PIXELS, compose},
 		types::{DesktopDisplay, DesktopWindow, DisplaySelector, Target},
 	},
-	ax, permission, window_order,
+	ax, permission, skylight, window_order,
 };
 
 const MIN_WINDOW_EDGE: u32 = 16;
@@ -45,12 +46,36 @@ pub(super) fn capture_permission() -> bool {
 	unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+fn active_displays() -> CoreResult<impl ExactSizeIterator<Item = u32>> {
+	// A single bounded Quartz snapshot (no count/fill race).
+	let mut ids = [0; 16];
+	let mut count = 0;
+	// SAFETY: the live output array has `ids.len()` entries.
+	let error = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+	if error != CGError::Success || count as usize > ids.len() {
+		return Err(DesktopError::capture_failed(format!(
+			"Quartz monitor enumeration failed: {error:?}"
+		)));
+	}
+	Ok(ids.into_iter().take(count as usize))
+}
+
 fn require_capture_permission() -> CoreResult<()> {
 	capture_permission().ok_or_else(|| permission::denied(permission::screen_recording_pane()))
 }
 
+/// Whether display captures, ordinary and exact, leave this process's
+/// annotation overlays out of their pixels.
+pub(in crate::desktop) fn display_capture_excludes_overlay() -> bool {
+	screen_capture_kit::excludes_overlays()
+}
+
 pub(super) fn capture_available() -> bool {
 	screen_capture_kit::available()
+}
+
+pub(super) fn window_capture_isolated() -> bool {
+	screen_capture_kit::strict_window_uses_quartz() || screen_capture_kit::available()
 }
 
 type CreateDisplayInfoFn = unsafe extern "C" fn(display_id: u32) -> *const CFDictionary;
@@ -124,26 +149,9 @@ impl MacCapture {
 	#[allow(clippy::unused_self, reason = "keeps discovery on the backend capture object")]
 	pub(super) fn displays(&self) -> CoreResult<Vec<DesktopDisplay>> {
 		require_capture_permission()?;
-		// Keep the existing 16-display snapshot limit. One call avoids a
-		// count/fill race when monitors are connected or disconnected.
-		let mut active_displays = [0; 16];
-		let mut display_count = 0;
-		// SAFETY: The output array holds `max_displays` display IDs and the
-		// count points to a live u32 for the duration of this synchronous call.
-		let error = unsafe {
-			CGGetActiveDisplayList(
-				active_displays.len() as u32,
-				active_displays.as_mut_ptr(),
-				&mut display_count,
-			)
-		};
-		if error != CGError::Success {
-			return Err(DesktopError::capture_failed(format!(
-				"Quartz monitor enumeration failed: CGGetActiveDisplayList failed: {error:?}"
-			)));
-		}
-		let mut displays = Vec::with_capacity(display_count as usize);
-		for &display_id in &active_displays[..display_count as usize] {
+		let active = active_displays()?;
+		let mut displays = Vec::with_capacity(active.len());
+		for display_id in active {
 			let id = display_id.to_string();
 			let bounds = CGDisplayBounds(display_id);
 			let x = bounds.origin.x as i32;
@@ -220,12 +228,14 @@ impl MacCapture {
 		let window_id = id
 			.parse::<u32>()
 			.map_err(|_| DesktopError::invalid_target(format!("invalid macOS window id '{id}'")))?;
-		let capture = screen_capture_kit::capture(vec![CaptureRequest {
-			target: CaptureTarget::Window(window_id),
-			bounds: capture_bounds(window.x, window.y, window.width, window.height),
-		}])?
-		.pop()
-		.ok_or_else(|| DesktopError::capture_failed("native window capture returned no image"))?;
+		let bounds = capture_bounds(window.x, window.y, window.width, window.height);
+		let related = window
+			.pid
+			.map_or_default(|pid| transient_windows(window_id, pid, bounds));
+		let capture = screen_capture_kit::capture_window(
+			CaptureRequest { target: CaptureTarget::Window(window_id), bounds },
+			&related,
+		)?;
 		(window.x, window.y, window.width, window.height) = logical_bounds(capture.bounds)?;
 		let geometry =
 			FrameGeometry::for_window(&window, capture.image.width(), capture.image.height());
@@ -380,9 +390,9 @@ fn window_snapshot(target: Option<u32>, owner: Option<u32>) -> CoreResult<Vec<De
 	// SAFETY: CoreGraphics returns an immutable array of dictionaries whose
 	// documented window keys are CFStrings and whose values are CFTypes.
 	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
-	let active_pid = NSWorkspace::sharedWorkspace()
-		.frontmostApplication()
-		.and_then(|app| u32::try_from(app.processIdentifier()).ok());
+	// `NSWorkspace.frontmostApplication` is updated only by an AppKit run loop,
+	// which this process does not run, so it would name an app left long ago.
+	let active_pid = skylight::front_pid().and_then(|pid| u32::try_from(pid).ok());
 	let capture_granted = capture_permission();
 	let mut result = Vec::with_capacity(snapshot.len());
 	let mut active = Vec::new();
@@ -493,6 +503,80 @@ fn normal_windows<T, C: FromIterator<T>>(
 /// included.
 const POP_UP_MENU_LAYER: i64 = 101;
 
+/// Window levels of the transient surfaces an application opens over its own
+/// windows: floating panels, tooltips and open menus. Overlays, dragging
+/// images and the cursor stack higher.
+const TRANSIENT_LAYERS: std::ops::RangeInclusive<i64> = 1..=POP_UP_MENU_LAYER;
+
+/// The helper's limit on related surfaces per window screenshot.
+const MAX_RELATED: usize = 64;
+
+/// One on-screen Quartz record considered by [`related_surfaces`].
+#[derive(Clone, Copy)]
+struct Surface {
+	id:    u32,
+	pid:   i64,
+	layer: i64,
+	frame: CGRect,
+}
+
+/// Ids of `owner`'s transient surfaces among `surfaces` that overlap the
+/// window `target` at `frame`: an open context menu, a pop-up button's list, a
+/// tooltip. They are separate windows, so a window-only screenshot would hide
+/// the menu the model just opened (Sky's window state carries the window's
+/// related transient UI too). Other applications' windows never qualify.
+fn related_surfaces(
+	target: u32,
+	owner: i64,
+	frame: CGRect,
+	surfaces: impl IntoIterator<Item = Surface>,
+) -> Vec<u32> {
+	let overlaps = |other: CGRect| {
+		frame.origin.x < other.origin.x + other.size.width
+			&& other.origin.x < frame.origin.x + frame.size.width
+			&& frame.origin.y < other.origin.y + other.size.height
+			&& other.origin.y < frame.origin.y + frame.size.height
+	};
+	surfaces
+		.into_iter()
+		.filter(|s| {
+			s.id != target
+				&& s.pid == owner
+				&& TRANSIENT_LAYERS.contains(&s.layer)
+				&& overlaps(s.frame)
+		})
+		.map(|s| s.id)
+		.take(MAX_RELATED)
+		.collect()
+}
+
+/// [`related_surfaces`] of window `id` among the on-screen windows in front
+/// of it; empty when the list cannot be read. Owner, level and bounds need no
+/// Screen Recording permission.
+fn transient_windows(id: u32, pid: u32, frame: CGRect) -> Vec<u32> {
+	let Some(snapshot) =
+		CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenAboveWindow, id)
+	else {
+		return Vec::new();
+	};
+	// SAFETY: CoreGraphics returns an immutable array of dictionaries whose
+	// documented window keys are CFStrings and whose values are CFTypes.
+	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
+	// SAFETY: This copy-rule snapshot remains alive and is never mutated; the
+	// CoreGraphics key constants are process-lived.
+	let surfaces = unsafe { snapshot.iter_unchecked() }.filter_map(|dictionary| unsafe {
+		let bounds = window_value(dictionary, kCGWindowBounds)?.downcast_ref::<CFDictionary>()?;
+		let mut frame = CGRect::default();
+		CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut frame).then_some(Surface {
+			id: u32::try_from(window_number(dictionary, kCGWindowNumber)?).ok()?,
+			pid: window_number(dictionary, kCGWindowOwnerPID)?,
+			layer: window_number(dictionary, kCGWindowLayer)?,
+			frame,
+		})
+	});
+	related_surfaces(id, i64::from(pid), frame, surfaces)
+}
+
 /// Ids of the on-screen menu windows `pid` shows, such as an open context
 /// menu, or `None` when the window list cannot be read. Owner and level need
 /// no Screen Recording permission.
@@ -577,6 +661,18 @@ fn read_window<T>(id: u32, read: impl FnOnce(&WindowDictionary) -> Option<T>) ->
 		return None;
 	}
 	read(dictionary)
+}
+
+/// Unlike the capturable window roster, a private annotation needs neither
+/// the sharing state nor the screen-recording preflight.
+pub(super) fn canvas_window(id: &str) -> CoreResult<DesktopWindow> {
+	scoped::unlocked_console("canvas basis")?;
+	id.parse()
+		.ok()
+		.and_then(|wid| read_window(wid, window_metadata))
+		.map(|(_, window)| window)
+		.filter(|w| w.id == id)
+		.ok_or_else(|| DesktopError::window_not_found(format!("canvas window '{id}' was not found")))
 }
 
 pub(super) fn window_owner_pid(id: u32) -> Option<libc::pid_t> {
@@ -753,7 +849,9 @@ mod tests {
 		kCGWindowNumber, kCGWindowOwnerName, kCGWindowSharingState,
 	};
 
-	use super::{WindowDictionary, key_window, listed, shared, window_metadata};
+	use super::{
+		Surface, WindowDictionary, key_window, listed, related_surfaces, shared, window_metadata,
+	};
 
 	struct Record {
 		onscreen: bool,
@@ -854,5 +952,22 @@ mod tests {
 	#[test]
 	fn key_window_marks_nothing_when_the_focused_window_is_not_listed() {
 		assert_eq!(key_window(&[41, 42], Some(99)), None);
+	}
+
+	#[test]
+	fn window_screenshot_keeps_only_its_owners_transient_surfaces_over_it() {
+		let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+		let window = rect(100., 100., 800., 600.);
+		let surface = |id, pid, layer, frame| Surface { id, pid, layer, frame };
+		let related = related_surfaces(7, 42, window, [
+			surface(7, 42, 101, window),                        // the window itself
+			surface(10, 42, 101, rect(300., 200., 200., 240.)), // its open context menu
+			surface(11, 42, 3, rect(850., 650., 120., 20.)),    // tooltip across the corner
+			surface(12, 43, 101, rect(300., 200., 200., 240.)), // another app's menu
+			surface(13, 42, 0, rect(150., 150., 400., 300.)),   // its other document window
+			surface(14, 42, 101, rect(900., 100., 200., 240.)), // menu touching the edge only
+			surface(15, 42, 2_147_483_630, window),             // cursor level
+		]);
+		assert_eq!(related, [10, 11]);
 	}
 }

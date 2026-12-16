@@ -82,7 +82,7 @@ beforeEach(() => {
 	originalProject = getProjectDir();
 	originalInteractiveHost = isInteractiveHost();
 	originalIsTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	tempDir = TempDir.createSync("@omp-resume-missing-cwd-");
+	tempDir = TempDir.createSync("omp-resume-missing-cwd-");
 	root = fs.realpathSync(tempDir.path());
 	setAgentDir(path.join(root, "agent"));
 	answer = "n";

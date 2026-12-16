@@ -3,7 +3,10 @@
 use std::collections::BTreeSet;
 
 use super::{
-	format::HL_FILE_HASH_EXAMPLES,
+	format::{
+		HL_CUT_KEYWORD, HL_FILE_HASH_EXAMPLES, HL_GAP_AFTER, HL_GAP_BEFORE, HL_HEADER_COLON,
+		HL_PAYLOAD_REPLACE, HL_PUT_KEYWORD,
+	},
 	messages::{anchored_context_lines, format_context_rows, json_quote},
 };
 use crate::{
@@ -29,6 +32,10 @@ pub struct MismatchDetails {
 	/// removed. The row is an untouched neighbour, shown but not marked.
 	pub removed_anchors:    Vec<(u32, u32)>,
 	pub hash_recognized:    bool,
+	/// Whether `anchor_lines` were mapped from the tagged version's text to the
+	/// current file. False when the store holds no text for the tag (never
+	/// issued, or evicted), so the rows sit at the numbers the edit wrote.
+	pub anchors_relocated:  bool,
 	/// Absolute paths this session has already issued `expected_file_hash` for.
 	/// Non-empty when `hash_recognized` is false and the tag belongs to a
 	/// different file in the same session — e.g. a worktree lane that pasted a
@@ -105,15 +112,26 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 		details.file_lines.len(),
 	);
 	let context = format_context_rows(&display_lines, &details.anchor_lines, &details.file_lines);
+	// A tag this session also issued for another file (often the same rows in
+	// a sibling checkout) must not be resent here: that is the wrong-tree
+	// write the unknown-tag reply's origin lines guard against.
+	let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
 	let mut lines = if details.hash_recognized {
 		let mut lines = vec![
 			format!("Edit rejected{path}: file changed between read and edit."),
-			format!(
-				"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in this \
-				 session modified this file, copy the [path#newhash] header from that edit's \
-				 response; otherwise re-read the file with `read` to refresh the tag before retrying.",
-				details.expected_file_hash, details.actual_file_hash
-			),
+			if details.anchors_relocated {
+				format!(
+					"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in \
+					 this session modified this file, copy the [path#newhash] header from that edit's \
+					 response; otherwise re-read the file with `read` to refresh the tag before \
+					 retrying.",
+					details.expected_file_hash, details.actual_file_hash
+				)
+			} else {
+				// Unrelocated rows may not be the ones the edit meant, so the
+				// advice is the unknown-tag reply's: check them before resending.
+				current_tag_advice(&details.actual_file_hash, offer_resend)
+			},
 		];
 		if !details.moved_anchors.is_empty() {
 			lines.push(format!(
@@ -154,10 +172,6 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 				details.expected_file_hash
 			));
 		}
-		// A tag issued for another file (often the same rows in a sibling
-		// checkout) must not be resent here: that is the wrong-tree write the
-		// origin lines above guard against.
-		let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
 		lines.push(current_tag_advice(&details.actual_file_hash, offer_resend));
 		lines
 	};
@@ -257,13 +271,21 @@ fn current_tag_advice(actual_file_hash: &str, offer_resend: bool) -> String {
 
 /// Diagnostic for input whose only content is a section header.
 ///
-/// With no ops to apply, it names the file's current tag to put them under. No
-/// rows are shown, so ops on rows the model has not seen still hit the
-/// seen-line guard.
+/// With no ops to apply, it names the file's current tag to put them under and
+/// the op forms that go there. No rows are shown, so ops on rows the model has
+/// not seen still hit the seen-line guard.
 pub fn format_header_only_message(path: &str, actual_file_hash: &str) -> String {
+	let put = HL_PUT_KEYWORD;
+	let cut = HL_CUT_KEYWORD;
+	let colon = HL_HEADER_COLON;
+	let (before, after) = (HL_GAP_BEFORE, HL_GAP_AFTER);
+	let payload = HL_PAYLOAD_REPLACE;
 	format!(
 		"Edit rejected for {path}: no ops follow the header; put them under this file's current \
-		 tag, #{actual_file_hash}."
+		 tag, #{actual_file_hash}. Each op goes on its own line below the header: `{put} \
+		 N.=M{colon}` replaces lines N-M and `{put} {before}N{colon}` or `{put} {after}N{colon}` \
+		 inserts before or after line N, each followed by `{payload}`-prefixed body rows; `{cut} \
+		 N.=M` deletes lines N-M."
 	)
 }
 

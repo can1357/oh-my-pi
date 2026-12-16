@@ -4,7 +4,6 @@ import { callMCP } from "../../../mcp/json-rpc";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import {
-	PARALLEL_BETA_HEADER,
 	PARALLEL_SEARCH_URL,
 	ParallelApiError,
 	type ParallelSearchResult,
@@ -20,14 +19,16 @@ import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout 
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 40;
-const PARALLEL_MCP_URL = "https://search.parallel.ai/mcp";
+/** GA caps excerpts across all results; the beta cap was 10k chars per result, so keep that for the default count. */
+const MAX_EXCERPT_CHARS_TOTAL = DEFAULT_NUM_RESULTS * 10_000;
+const PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp";
 
 /** Query-string caps for Parallel: natural-language objective, no field operators. */
 const PARALLEL_QUERY_SYNTAX = { phrases: true, negation: true, or: true } as const;
 /** Public MCP accepts search operators in search_queries instead of REST source_policy. */
 const PARALLEL_MCP_QUERY_SYNTAX = { ...PARALLEL_QUERY_SYNTAX, site: true, dateRange: true } as const;
 
-/** Parallel `source_policy` (beta Search API): bare-host allow/deny lists + freshness floor. */
+/** Parallel `source_policy`: bare-host allow/deny lists + freshness floor. */
 interface ParallelSourcePolicy {
 	include_domains?: string[];
 	exclude_domains?: string[];
@@ -181,16 +182,13 @@ async function searchWithAuthStorage(
 					Accept: "application/json",
 					"Content-Type": "application/json",
 					"x-api-key": key,
-					"parallel-beta": PARALLEL_BETA_HEADER,
 				},
 				body: JSON.stringify({
 					objective,
 					search_queries: queries,
 					mode: "fast",
-					excerpts: {
-						max_chars_per_result: 10_000,
-					},
-					...(sourcePolicy && { source_policy: sourcePolicy }),
+					max_chars_total: MAX_EXCERPT_CHARS_TOTAL,
+					...(sourcePolicy && { advanced_settings: { source_policy: sourcePolicy } }),
 				}),
 				signal: withHardTimeout(params.signal, params.timeoutMs),
 			});

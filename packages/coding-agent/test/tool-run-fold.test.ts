@@ -151,6 +151,7 @@ function attachTerminal(ctx: InteractiveModeContext) {
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
 		redescribe: () => {},
+		renew: () => {},
 	});
 	return {
 		term,

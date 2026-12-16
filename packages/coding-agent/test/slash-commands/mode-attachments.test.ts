@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { draftComposer } from "../helpers/input-harness";
@@ -15,6 +16,7 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const handlers = {
 		handlePlanModeCommand: handler(),
 		handleVibeModeCommand: handler(),
+		handlePreciseModeCommand: handler(),
 		handleGoalModeCommand: handler(),
 		handleGuidedGoalCommand: handler(),
 	};
@@ -23,8 +25,11 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const showError = vi.fn();
 	const ctx = {
 		composer: editor,
+		settings: Settings.isolated(),
+		isGuidedGoalInterviewActive: () => false,
 		planModeEnabled: false,
 		vibeModeEnabled: false,
+		preciseModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
 		skillCommands: new Map(),
@@ -139,6 +144,7 @@ describe("mode command attachments", () => {
 	it.each([
 		["/plan", "handlePlanModeCommand"],
 		["/vibe", "handleVibeModeCommand"],
+		["/precise", "handlePreciseModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 		["/guided-goal", "handleGuidedGoalCommand"],
 	] as const)("restores a failed %s beside a later draft, remapping its image markers", async (command, handler) => {

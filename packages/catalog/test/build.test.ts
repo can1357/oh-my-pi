@@ -174,6 +174,11 @@ describe("buildModel", () => {
 		["Stealth: Claude Opus 4.6 (20% off)", "Claude Opus 4.6"],
 		["NousResearch: Hermes 2 Pro (retires Jun 5)", "Hermes 2 Pro"],
 		["Z.ai: GLM 5", "GLM 5"],
+		// Brand casing is canonical whatever the upstream spelling; letters on either side block it.
+		["Glm 5.3", "GLM 5.3"],
+		["zai-org/glm-4.6v", "zai-org/GLM-4.6v"],
+		["Glmx 1", "Glmx 1"],
+		["Minimax M2.5", "MiniMax M2.5"],
 		// Variant tags that map to distinct wire ids stay.
 		["Trinity Large Preview (free)", "Trinity Large Preview (free)"],
 		["Grok 4.1 Fast (Non-Reasoning)", "Grok 4.1 Fast (Non-Reasoning)"],
@@ -429,13 +434,31 @@ describe("resolved compat detection", () => {
 		],
 		[chatSpec({ baseUrl: "https://proxy.example/mistral.ai/v1" }), { requiresAssistantAfterToolResult: true }],
 		// Gemini 4 answers user text after a function response with MALFORMED_RESPONSE; 3.x does not.
-		[routerSpec({ id: "google/gemini-4-neon" }), { foldUserAfterToolResult: true, reasoningOpaqueReplay: false }],
+		// OpenRouter's Gemini translator fuzzy-parses raw string tool outputs unless wrapped as JSON objects;
+		// Gemma and non-Gemini OpenRouter models, and non-OpenRouter Gemini hosts, stay unwrapped.
+		[
+			routerSpec({ id: "google/gemini-4-neon" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: true, reasoningOpaqueReplay: false },
+		],
 		[
 			chatSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
-			{ foldUserAfterToolResult: true, reasoningOpaqueReplay: true },
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false, reasoningOpaqueReplay: true },
 		],
-		[respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }), { foldUserAfterToolResult: true }],
-		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false }],
+		[
+			respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false },
+		],
+		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false, wrapToolResultJson: true }],
+		[
+			chatSpec({
+				provider: "openrouter",
+				id: "google/gemini-2.5-flash-lite",
+				baseUrl: "https://openrouter.ai/api/v1",
+			}),
+			{ wrapToolResultJson: true },
+		],
+		[routerSpec({ id: "google/gemma-3-12b-it" }), { wrapToolResultJson: false }],
+		[routerSpec({ id: "openai/gpt-5" }), { wrapToolResultJson: false }],
 		// vLLM's Llama 3 templates reject multi-call assistant turns; Llama 4 takes parallel calls.
 		[routerSpec({ id: "meta-llama/llama-3.1-8b-instruct" }), { splitToolCalls: true }],
 		[chatSpec({ id: "llama3.3:70b", baseUrl: "http://localhost:8000/v1" }), { splitToolCalls: true }],
@@ -515,7 +538,12 @@ describe("resolved compat detection", () => {
 		[grok("grok-build"), effortOmitted],
 		[grok("grok-code-fast-1", "xai"), effortOmitted],
 		[{ ...grok("grok-build"), compat: { supportsReasoningEffort: true } }, { supportsReasoningEffort: true }],
-		[{ ...grok("grok-build"), ...hosts.openai }, { supportsReasoningEffort: true }],
+		// The dial is Grok lineage: a relay or custom gateway inherits it.
+		[{ ...grok("grok-code-fast-1"), ...hosts.openrouter }, effortOmitted],
+		[
+			{ ...grok("x-ai/grok-4.6"), provider: "my-gateway", baseUrl: GATEWAY },
+			{ reasoningEffortMap: { minimal: "low" } },
+		],
 	];
 
 	const label = ({ api, provider, id, baseUrl, reasoning, compat }: ModelSpec) =>

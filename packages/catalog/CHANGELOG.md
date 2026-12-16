@@ -2,6 +2,173 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- Amazon Bedrock now discovers models and cross-region inference profiles available in your AWS region, including those released after this version, using your Bedrock API key or AWS credentials.
+- Added the `streamFunctionCallArguments` compatibility flag for on-request streaming of tool-call arguments on Gemini 3+ through Vertex AI (except Gemini 3.1 Flash-Lite) and the Gemini Interactions API.
+- Added the `drop-unparsed-tool-calls` compatibility flag. It is enabled for Gemini so replayed conversations omit tool calls whose arguments could not be parsed.
+- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go, enabling `additional_tools` input items.
+
+### Fixed
+
+- Model IDs with omitted version dots, such as Venice’s `openai-gpt-55` and `claude-opus-45`, now resolve to the correct model families and versions, restoring the expected reasoning effort options, image sizing, tokenizer selection, and delegation behavior.
+- Fixed requests to Bedrock Mantle models by using Anthropic Messages for Claude, Responses for Grok, Gemma 4, and OpenAI GPT-5 and GPT-6, and Chat Completions for other models.
+- Bedrock Mantle now shows model names, prices, and context limits, and hides models unavailable to your account. Models with unknown prices are shown as unpriced rather than free.
+- Amazon Bedrock cross-region inference profiles now use consistent region labels in their display names, including US and global profiles.
+- Standardized capitalization of GLM, DeepSeek, and MiniMax model names across providers.
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
+- Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
+- Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
+- Added GitHub Copilot decision models (`github-copilot/gpt-6-luna-decisions`, `github-copilot/microsoft-decision-1-1`) as judges, discovered from the account's model list ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Gemini 4 Hydrogen now draws snapcompact frames at 1568px on every provider, recovering recall it lost at 2048px ([#22549](https://github.com/can1357/oh-my-pi/pull/22549) by [@will-bogusz](https://github.com/will-bogusz))
+- Gemini 4 cache writes on the Gemini API (and Neon and Hydrogen on Vertex) are priced at 1.25x input from 2027-01-12; recorded usage costs still exclude this premium because Google reports no cache-write token count ([#22670](https://github.com/can1357/oh-my-pi/pull/22670) by [@zhaob1n](https://github.com/zhaob1n))
+
+### Fixed
+
+- GPT-6.3 Astra can now reuse cached system prompts through third-party Responses proxies ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
+- `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
+- Snapcompact keeps more history on Codex GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol when the available context limits the archive ([#22642](https://github.com/can1357/oh-my-pi/pull/22642) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Removed
+
+- Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, using `CORAL_SUBSCRIPTION_KEY` or `CORALBRICKS_SUBSCRIPTION_KEY`; the plan allows one request at a time ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
+- Google AI Ultra Gemini 4 Carbon now uses snapcompact frames for large `read` results on the direct Google Interactions endpoint when `snapcompact.toolResults` is enabled ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text, improving recall of compacted conversation history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz)).
+- Gemini snapcompact archives that overflow at 2048 px now keep their middle frames readable, while smaller frames retain their denser layout ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz)).
+- The model picker and frontier chart now show the correct intelligence scores for DeepSeek Flash aliases, Verda’s DeepSeek-V4.1-Flash-1017, Kimi Code’s K3.1 Pro, TEE model variants, and Vertex AI’s open MaaS models. Shared model IDs no longer pick up another provider’s score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
+
+### Fixed
+
+- Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.
+- Added Nano Banana 3 image generation through Google (`google/gemini-nano-banana-3`), OpenRouter (`openrouter/google/gemini-nano-banana-3`), and Antigravity CLI (`antigravity-cli/gemini-nano-banana-3`).
+- Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go catalog.
+
+### Changed
+
+- The `/login` menu now lists Google first, with Google AI Ultra sign-in ahead of Gemini API key setup.
+- Nano Banana 3 replaces Nano Banana Pro as the default Gemini image model, including for OpenCode Go’s `gemini-4-argon` and `gemini-4-argon-contributor` models.
+- Restored 2048-pixel snapcompact frames for Devin’s Gemini 4 Carbon and Hydrogen, matching other Gemini 4 models.
+
+### Fixed
+
+- Muse Ember 1.1 can now recover from reworded thinking loops before exhausting its output budget ([#22357](https://github.com/can1357/oh-my-pi/pull/22357) by [@kaiserproger](https://github.com/kaiserproger))
+- Muse Ember models on OpenCode Go and Zen now use the Responses API with the `minimal` to `max` reasoning effort ladder, preventing early stops on multi-turn tool calls ([#22339](https://github.com/can1357/oh-my-pi/pull/22339) by [@beefsack](https://github.com/beefsack))
+- Fixed HTTP 400 validation errors on tool calls from OpenCode Go’s SubQ Savant 1.4 by switching it to the Responses API ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash)).
+- The free SubQ Savant 1.4 model on OpenCode Go now supports `low`, `high`, and `max` reasoning effort, with `high` as the default. Selecting `max` no longer silently uses a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev)).
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
+- Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
+- Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed the thinking levels offered for local Qwen4 models on llama.cpp, LM Studio, and vLLM-compatible engines: `low`, `high`, and `xhigh` are now available instead of the previous options that included the unsupported `medium` level ([#22030](https://github.com/can1357/oh-my-pi/issues/22030)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed Claude models behind a LiteLLM proxy getting no prompt caching: requests now carry Anthropic `cache_control` breakpoints, which the proxy forwards ([#19927](https://github.com/can1357/oh-my-pi/pull/19927) by [@cassfij](https://github.com/cassfij))
+
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- QwenCloud Token Plan's `qwen4-max` now shows its context window, max output, image input and thinking levels, and `glm-5.3`, `glm-5.4` and `deepseek-v4.1-flash` show their limits ([#21899](https://github.com/can1357/oh-my-pi/pull/21899) by [@qazz92](https://github.com/qazz92))
+- Fixed `compat.signingEndpoint: true` in `models.yml` still sending another model's thinking to the endpoint as unsigned `thinking` blocks ([#21933](https://github.com/can1357/oh-my-pi/issues/21933))
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added the `snapcompact-frame-size` catalog rule and moved snapcompact's remaining per-model frame shapes into `snapcompact-variant` and `snapcompact-frame-size` rules, so a model line or host sets its frames in KDL ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+- Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Devin's Gemini 4 Carbon and Hydrogen now get 1568px snapcompact frames instead of Gemini's 2048px, which they read back more exactly ([#21623](https://github.com/can1357/oh-my-pi/pull/21623) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))
+- Grok and Xiaomi MiMo get their reasoning-effort handling on every host, custom gateways included: Grok models without an effort dial (grok-4, grok-4-fast, grok-4.1-fast, grok-4.20, grok-code-fast, grok-build) no longer send `reasoning_effort`, and `minimal`/`xhigh` map to the levels each model serves
+- Venice's `xiaomi-mimo-*` models are recognized as MiMo
+- Models listed under a bare id (e.g. OpenCode Go's `deepseek-v4.1-flash`) show the intelligence score of their dated snapshot (`deepseek-v4.1-flash-1017`) when it is the only snapshot of that model
+- Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
+- Added `from="<instant>"` to the auth `disabled "<reason>"` rule: a provider can be scheduled to turn off at a set time (for announced shutdowns), including in sessions already running
+
+## [19.4.4] - 2026-12-04
+
+### Added
+
+- Auth rules can declare a second registered OAuth callback port with `fallback-port` on `callback`, tried when `port` is in use; `openai-codex` sets 1457 ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Yolo-Auto turns off on 2026-12-18 (service shutdown): it leaves `/login` and its keys stop resolving
+- Inception turns off after 2026-12-28, when its Mercury API shuts down
+- OpenCode Zen is now listed as OpenCode Console (its new name), and its requests go to the current `https://opencode.ai/inference` endpoint instead of the legacy `/zen` one
+- Umans is now listed as Umans AI: its flat Coding Plans ended and keys are pay-per-token
+- GitHub Copilot defaults to GPT-6.1 Sol; GPT-5.5 was retired from Copilot
+- Meta Model API defaults to Muse Spark 1.3, which Meta recommends for new work
+
+### Fixed
+
+- Grok and Xiaomi MiMo get their reasoning-effort handling on every host, custom gateways included: Grok models without an effort dial (grok-4, grok-4-fast, grok-4.1-fast, grok-4.20, grok-code-fast, grok-build) no longer send `reasoning_effort`, and `minimal`/`xhigh` map to the levels each model serves
+- Venice's `xiaomi-mimo-*` models are recognized as MiMo
+- Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
+- Added `from="<instant>"` to the auth `disabled "<reason>"` rule: a provider can be scheduled to turn off at a set time (for announced shutdowns), including in sessions already running
+
+### Removed
+
+- Removed models their providers retired from the bundled catalog: GitHub Copilot's GPT-5.5, GPT-5.4, GPT-5.4 mini, GPT-5 mini, GPT-5.6 Terra, Grok 4.5, Claude Opus 5, Claude Opus 4.7, Gemini 3.5/3.6/3.7 Flash and Kimi K2.7 Code; eight Workers AI models on Cloudflare AI Gateway (stopped 2026-11-20); Xiaomi MiMo-V2.5 and MiMo-V2.5-Pro
+
+## [19.4.3] - 2026-12-04
+
 ### Added
 
 - Added `MiniMax-M4` across `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn` with official pricing ($0.80 input, $3.10 output, $0.05 cache read; China PAYG equivalent on `minimax-cn` and `minimax-code-cn`), 1M context window, 262,144-token output cap, native image input, `low`–`max` adaptive thinking effort (defaulting to `max`), and MiniMax tokenizer support ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).

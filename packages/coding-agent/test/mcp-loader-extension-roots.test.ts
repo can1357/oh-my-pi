@@ -11,7 +11,7 @@ import "@oh-my-pi/pi-coding-agent/discovery";
 import { beginSettingsTest, restoreEnvValue, restoreSettingsTestState } from "./helpers/settings-test-state";
 
 test("discovers MCP servers from session-provided extension roots", async () => {
-	using dir = TempDir.createSync("@omp-mcp-loader-");
+	using dir = TempDir.createSync("omp-mcp-loader-");
 	const state = beginSettingsTest();
 	clearClaudePluginRootsCache();
 	clearFsCache();

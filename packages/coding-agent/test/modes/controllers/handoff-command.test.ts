@@ -16,13 +16,13 @@ beforeAll(() => initTheme());
 afterEach(() => resetSettingsForTest());
 
 /** The background run's working row in the empty status row. */
-const IDLE_ROW = "Compacting context in the background…";
+const IDLE_ROW = "Handing off in the background…";
 /** The background run's HUD row beside a turn that holds the status row. */
-const HUD_ROW = "Compacting context in the background (";
+const HUD_ROW = "Handing off in the background (";
 
 /** An interactive session after one answered prompt: its next turn waits on `liveResponse`, a handoff summary on `handoffResponse`. */
 async function startHarness() {
-	const dir = TempDir.createSync("@pi-background-handoff-");
+	const dir = TempDir.createSync("pi-background-handoff-");
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: dir.path() });
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
@@ -106,7 +106,7 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 	h.handoffResponse.resolve({ content: ["## Goal\nPreserve the report constraints"] });
 	h.liveResponse.resolve({ content: ["The report finished without interruption"] });
 	await livePrompt;
-	await h.shows("Compaction complete", "The report finished without interruption");
+	await h.shows("Handed off", "The report finished without interruption");
 	expect(h.manager.getBranch().findLast(entry => entry.type === "compaction")).toMatchObject({ method: "handoff" });
 });
 
@@ -128,6 +128,6 @@ it("shows an idle /handoff in the status row and steps beside a turn that starts
 	expect(h.screen()).not.toContain(HUD_ROW);
 
 	h.handoffResponse.resolve({ content: ["## Goal\nFinish the report"] });
-	await h.shows("Compaction complete");
-	expect(h.screen()).not.toContain("Compacting context in the background");
+	await h.shows("Handed off");
+	expect(h.screen()).not.toContain("Handing off in the background");
 });

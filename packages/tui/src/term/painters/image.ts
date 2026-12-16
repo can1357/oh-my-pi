@@ -13,7 +13,7 @@ import type { ImageRows } from "../../driver/images/store";
 import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
-import { type Block, definePainter, type PaintContext } from "../paint";
+import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
 
 const kBase64 = Symbol("pi-tui.image.base64");
 
@@ -80,7 +80,14 @@ export function pictureRows(
 	// Natural size when it fits; else the caps (the store scales to fit both, either way).
 	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
 	return cx.images.rows(
-		{ key: picture.blob, data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h },
+		{
+			key: picture.blob,
+			blob: picture.blob,
+			data: base64Of(entry),
+			mime: entry.mime,
+			widthPx: picture.w,
+			heightPx: picture.h,
+		},
 		{
 			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
 			fallback,
@@ -94,6 +101,7 @@ export function pictureRows(
  * text shown when it cannot be drawn.
  */
 export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
+	if (cx.height === 0) return EMPTY_BLOCK;
 	return { rows: pictureRows(picture, cx, { label })?.rows ?? [truncate(label, cx.width)] };
 }
 
@@ -104,6 +112,7 @@ export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageR
 
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
 export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
+	if (cx.height === 0) return EMPTY_BLOCK;
 	return { rows: imageRows(node, cx, label)?.rows ?? [truncate(label, cx.width)] };
 }
 

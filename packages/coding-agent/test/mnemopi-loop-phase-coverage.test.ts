@@ -6,17 +6,13 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { extendRecallWithLegacyBanks, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import * as content from "@oh-my-pi/pi-coding-agent/hindsight/content";
-import {
-	loadMnemopi,
-	loadMnemopiCore,
-	MnemopiSessionState,
-	setMnemopiSessionState,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, TempDir } from "@oh-my-pi/pi-utils";
 import { memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
 
-// State construction uses the same preloaded, synchronous facade as memory-tools.test.ts.
+// Main still resolves bank paths and clips recall previews with the preloaded modules.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 
 const SESSION_ID = "loop-phase-session";
@@ -163,7 +159,7 @@ beforeEach(() => {
 	expect(violations).toHaveLength(1);
 	violations = [];
 	monitoredExecutions = 0;
-	root = TempDir.createSync("@mnemopi-agent-loop-phase-");
+	root = TempDir.createSync("mnemopi-agent-loop-phase-");
 });
 
 afterEach(async () => {
@@ -184,29 +180,19 @@ afterEach(async () => {
 	}
 });
 
-it("labels every SQLite statement across scoped session memory flows", async () => {
+// The store worker owns every bank connection, so a large or locked store cannot stall the TUI (#22061).
+it("runs no SQLite on the main thread across scoped session memory flows", async () => {
 	const entries = Array.from({ length: 5 }, (_, index) => ({
 		type: "message",
 		message: { role: "user", content: `espresso launch checklist turn ${index + 1}` },
 	}));
 	let visibleTurns = 1;
-	const activeCwd = path.resolve("/work/project-alpha");
-	const legacyBank = "legacy-label-probe";
-	const legacyBankDir = root!.join("banks", legacyBank);
-	await fs.mkdir(legacyBankDir, { recursive: true });
-	{
-		using db = new Database(path.join(legacyBankDir, "mnemopi.db"), { create: true });
-		db.exec("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, metadata_json TEXT)");
-		db.run("INSERT INTO working_memory (id, content, metadata_json) VALUES (?, ?, ?)", [
-			"legacy-row",
-			"legacy espresso checklist",
-			JSON.stringify({ cwd: activeCwd }),
-		]);
-	}
 	expect(currentLoopPhase()).toBeUndefined();
 	checking = true;
 	try {
 		state = registerMnemopiState(() => entries.slice(0, visibleTurns));
+		await state.opened();
+		await state.promoteEligibleWorkingMemory();
 		await state.maybeRetainOnAgentEnd([] as never); // Gate turn.
 		expect(state.lastRetainedTurn).toBe(0);
 		visibleTurns = 2;
@@ -219,10 +205,10 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		const remember = (text: string) => state!.rememberScoped(text, { source: "test", scope: "bank", extract: false });
 		const wiki = "espresso launch checklist lives in the ops wiki";
 		const preference = "The user prefers espresso while preparing the launch checklist";
-		const updateId = remember(wiki);
-		const invalidateId = remember("espresso checklist has an obsolete rotation");
-		const forgetId = remember("espresso checklist has a temporary note");
-		state.rememberScoped(
+		const updateId = await remember(wiki);
+		const invalidateId = await remember("espresso checklist has an obsolete rotation");
+		const forgetId = await remember("espresso checklist has a temporary note");
+		await state.rememberScoped(
 			preference,
 			{ source: "test", scope: "global", extract: false },
 			state.getGlobalRetainTarget(),
@@ -236,24 +222,15 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		const recalled = await state.recallResultsScoped("project alpha espresso launch checklist");
 		expect(recalled.map(result => result.content)).toEqual(expect.arrayContaining([wiki, preference]));
 		expect(state.formatScopedRecallWithIds(recalled)).toContain(updateId);
-		expect(state.formatContextScoped(recalled)).toContain("espresso");
-		expect(state.formatContextScoped(recalled, "json")).toContain("espresso");
-		expect(state.getScopedMemory(updateId)?.row.content).toContain("ops wiki");
-		expect(state.editScopedMemory("update", updateId, { content: "espresso checklist moved" })).toMatchObject({
+		expect(await state.formatContextScoped(recalled)).toContain("espresso");
+		expect(await state.formatContextScoped(recalled, "json")).toContain("espresso");
+		expect((await state.getScopedMemory(updateId))?.row.content).toContain("ops wiki");
+		expect(await state.getScopedStats()).toHaveLength(2);
+		expect(await state.editScopedMemory("update", updateId, { content: "espresso checklist moved" })).toMatchObject({
 			status: "updated",
 		});
-		expect(state.editScopedMemory("invalidate", invalidateId)).toMatchObject({ status: "invalidated" });
-		expect(state.editScopedMemory("forget", forgetId)).toMatchObject({ status: "deleted" });
-
-		const beforeDiagnostics = monitoredExecutions;
-		const diagnostics = await mnemopiBackend.diagnose?.(root!.path(), activeCwd, state.session);
-		expect(diagnostics).toContain("project-alpha");
-		expect(monitoredExecutions).toBeGreaterThan(beforeDiagnostics);
-		const beforeLegacyProbe = monitoredExecutions;
-		expect(extendRecallWithLegacyBanks(["project-alpha", "default"], state.config.dbPath, activeCwd)).toContain(
-			legacyBank,
-		);
-		expect(monitoredExecutions).toBeGreaterThan(beforeLegacyProbe);
+		expect(await state.editScopedMemory("invalidate", invalidateId)).toMatchObject({ status: "invalidated" });
+		expect(await state.editScopedMemory("forget", forgetId)).toMatchObject({ status: "deleted" });
 
 		visibleTurns = 4;
 		await state.consolidate({ full: true, retain: true });
@@ -269,7 +246,41 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 	} finally {
 		checking = false;
 	}
-	expect(monitoredExecutions).toBeGreaterThan(0);
+	expect(currentLoopPhase()).toBeUndefined();
+	expect(violations).toEqual([]);
+	expect(monitoredExecutions).toBe(0);
+});
+
+it("labels the SQLite statements diagnostics and legacy-bank discovery run on the main thread", async () => {
+	const activeCwd = path.resolve("/work/project-alpha");
+	const legacyBank = "legacy-label-probe";
+	const legacyBankDir = root!.join("banks", legacyBank);
+	await fs.mkdir(legacyBankDir, { recursive: true });
+	{
+		using db = new Database(path.join(legacyBankDir, "mnemopi.db"), { create: true });
+		db.exec("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, metadata_json TEXT)");
+		db.run("INSERT INTO working_memory (id, content, metadata_json) VALUES (?, ?, ?)", [
+			"legacy-row",
+			"legacy espresso checklist",
+			JSON.stringify({ cwd: activeCwd }),
+		]);
+	}
+	state = registerMnemopiState(() => []);
+	await state.rememberScoped("espresso launch checklist lives in the ops wiki", { source: "test", extract: false });
+	expect(currentLoopPhase()).toBeUndefined();
+	checking = true;
+	try {
+		const diagnostics = await mnemopiBackend.diagnose?.(root!.path(), activeCwd, state.session);
+		expect(diagnostics).toContain("project-alpha");
+		const afterDiagnostics = monitoredExecutions;
+		expect(afterDiagnostics).toBeGreaterThan(0);
+		expect(extendRecallWithLegacyBanks(["project-alpha", "default"], state.config.dbPath, activeCwd)).toContain(
+			legacyBank,
+		);
+		expect(monitoredExecutions).toBeGreaterThan(afterDiagnostics);
+	} finally {
+		checking = false;
+	}
 	expect(currentLoopPhase()).toBeUndefined();
 	expect(violations).toEqual([]);
 });

@@ -175,7 +175,7 @@ describe("edit on a remote handler-written URL", () => {
 	});
 
 	function setup(shared?: Remote) {
-		const dir = TempDir.createSync("@omp-edit-remote-");
+		const dir = TempDir.createSync("omp-edit-remote-");
 		dirs.push(dir);
 		const remote: Remote = shared ?? { files: new Map(), io: [] };
 		if (!shared) registerRemote(remote);
@@ -185,7 +185,8 @@ describe("edit on a remote handler-written URL", () => {
 			getSessionFile: () => path.join(dir.path(), "session.jsonl"),
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => path.join(dir.path(), "artifacts"),
-			settings: Settings.isolated(),
+			// Reads tag remote files and number their lines only in hashline display mode.
+			settings: Settings.isolated({ "edit.mode": "hashline" }),
 		} as unknown as ToolSession;
 		const read = async (target: string) => text(await new ReadTool(session).execute("read", { path: target }));
 		const edit = (mode: EditMode) => new EditTool(session, mode);
@@ -271,15 +272,20 @@ describe("edit on a remote handler-written URL", () => {
 		expect(await Bun.file(local).text()).toBe("two\n");
 	});
 
-	it.each(["json", "custom"] as const)(
-		"renders the local sections of an atomic apply_patch batch whose remote file has no mirror (%s wire)",
-		async wire => {
+	it.each([
+		{ wire: "json", indent: "" },
+		{ wire: "custom", indent: "" },
+		// The parser trims an entry header, so an indented remote section is stripped the same way.
+		{ wire: "json", indent: "  " },
+	] as const)(
+		"renders the local sections of an atomic apply_patch batch whose remote file has no mirror ($wire wire, indent '$indent')",
+		async ({ wire, indent }) => {
 			const { remote, edit, unique, local } = setup();
 			await Bun.write(local, "one\n");
 			remote.files.set(`/tmp/${unique}.txt`, "alpha\n");
 			const args = {
 				input: patch(
-					`*** Update File: remotetest://host/tmp/${unique}.txt`,
+					`${indent}*** Update File: remotetest://host/tmp/${unique}.txt`,
 					"@@",
 					"-alpha",
 					"+beta",
@@ -303,6 +309,38 @@ describe("edit on a remote handler-written URL", () => {
 			expect(await Bun.file(local).text()).toBe("two\n");
 		},
 	);
+
+	it("keeps a deferred remote section whole when its context quotes the End Patch marker", async () => {
+		const { remote, edit, unique, local } = setup();
+		await Bun.write(local, "one\n");
+		const url = `remotetest://host/tmp/${unique}.txt`;
+		remote.files.set(`/tmp/${unique}.txt`, "*** End Patch\nalpha\n");
+		const args = {
+			input: patch(
+				`*** Update File: ${local}`,
+				"@@",
+				"-one",
+				"+two",
+				`*** Update File: ${url}`,
+				"@@",
+				" *** End Patch",
+				"-alpha",
+				"+beta",
+			),
+		};
+		const tool = edit("apply_patch");
+		const previews = await streamPreview(tool, "end-context", args);
+		expect(remote.io).toEqual([]);
+		expect(previews).toHaveLength(2);
+		expect(previews.find(file => file.diff !== undefined)?.diff).toContain("two");
+		const deferred = previews.find(file => file.path === url);
+		expect([deferred?.notice, deferred?.error]).toEqual([DEFERRED, undefined]);
+		expect(streamingAborts(previews)).toBe(0);
+
+		expect((await tool.execute("end-context", args)).isError).not.toBe(true);
+		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe("*** End Patch\nbeta\n");
+		expect(await Bun.file(local).text()).toBe("two\n");
+	});
 
 	it("still emits the approval preview when recomputing an atomic patch never reports", async () => {
 		const { remote, read, edit, unique } = setup();
@@ -387,6 +425,91 @@ describe("edit on a remote handler-written URL", () => {
 		expect(remote.io).toEqual([]);
 		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe(initial);
 		expect(await Bun.file(local).text()).toBe("one\n");
+	});
+
+	it.each([
+		// The parser trims an entry header.
+		{ id: "indented", heredoc: false, lead: [], header: (url: string) => `  *** Add File: ${url}` },
+		// Only `\r\n` is normalized; the parser trims a stray `\r` off the path.
+		{ id: "stray-cr", heredoc: false, lead: [], header: (url: string) => `*** Add File: ${url}\r ` },
+		// An indented header is a context line only inside an update, not after an add.
+		{
+			id: "after-add",
+			heredoc: false,
+			lead: ["*** Add File: fresh.txt", "+fresh"],
+			header: (url: string) => `  *** Add File: ${url}`,
+		},
+		// The parser drops the wrapper; under mode apply_patch the payload is one either way.
+		{
+			id: "heredoc",
+			heredoc: true,
+			lead: [],
+			header: (url: string) => `*** Add File: ${url}`,
+		},
+	])("refuses a remote create behind an unusual header ($id)", async ({ id, heredoc, lead, header }) => {
+		const { remote, edit, unique, local } = setup();
+		await Bun.write(local, "one\n");
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		remote.files.set(path, "alpha\n");
+		const args = {
+			input: patch(...lead, header(url), "+new", `*** Update File: ${local}`, "@@", "-one", "+two"),
+		};
+		if (heredoc) args.input = `<<EOF\n${args.input}\nEOF`;
+		const tool = edit("apply_patch");
+		const refusal = `remotetest:// files can only be updated in place, so edit cannot create it`;
+		const previews = await streamPreview(tool, id, args);
+		expect(previews.some(file => file.error?.includes(refusal))).toBe(true);
+
+		const result = await tool.execute(id, args);
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain(refusal);
+		expect(remote.io).toEqual([]);
+		expect(remote.files.get(path)).toBe("alpha\n");
+		expect(await Bun.file(local).text()).toBe("one\n");
+	});
+
+	it("updates a remote file whose update context quotes an Add File header for the same URL", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		remote.files.set(path, `*** Add File: ${url}\n`);
+		const args = { input: patch(`*** Update File: ${url}`, "@@", ` *** Add File: ${url}`, "+tail") };
+		const tool = edit("apply_patch");
+		const previews = await streamPreview(tool, "context-header", args);
+		expect(previews.map(file => file.notice)).toEqual([DEFERRED]);
+		expect((await tool.execute("context-header", args)).isError).not.toBe(true);
+		expect(remote.files.get(path)).toBe(`*** Add File: ${url}\ntail\n`);
+	});
+
+	it("updates a remote file when its raw replacement quotes an Add File header for the same URL", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		const literal = `*** Add File: ${url}\n*** Edit File: ${url}.old\n@@:open ${url}.quoted`;
+		remote.files.set(path, "before\n");
+		const args = {
+			input: `@@:open ${JSON.stringify(url)}\n@@:find\nbefore\n@@:rep\n*** Add File: ${url}\n*** Edit File: ${url}.old\n\\@@:open ${url}.quoted`,
+		};
+		const tool = edit("sloppy");
+		const previews = await streamPreview(tool, "raw-remote", args);
+		expect(previews.map(file => file.notice)).toEqual([DEFERRED]);
+		await tool.execute("raw-remote", args);
+		expect(remote.files.get(path)).toBe(`${literal}\n`);
+	});
+	it("never resolves remote paths smuggled under a retired sloppy opener", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		remote.files.set(path, "before\n");
+		const args = {
+			input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter`,
+		};
+		const tool = edit("sloppy");
+		expect(tool.matcherPaths(args)).toBeUndefined();
+		expect((await tool.execute("retired", args)).isError).toBe(true);
+		expect(remote.io).toEqual([]);
+		expect(remote.files.get(path)).toBe("before\n");
 	});
 
 	it("never previews against a mirror read for a URL that resolved to another destination", async () => {

@@ -4,6 +4,14 @@ provider "openai-codex" {
 	default-model "gpt-5.5"
 	env "OPENAI_CODEX_OAUTH_TOKEN"
 	dynamic-models-authoritative #true
+	// Desktop voice draws down the included budget; the credit rate applies only to paid credit usage.
+	// https://developers.openai.com/codex/pricing#how-much-does-voice-cost
+	models "gpt-live-1.1-codex" {
+		voice-duration-rates {
+			usd-per-minute 0.05
+			credits-per-minute 1.25
+		}
+	}
 	// Codex `/models` `display_name` is a title-cased slug (`GPT-6.1-Sol`,
 	// `GPT-5.6-Luna`) while the generator names bundled rows from the shared
 	// reference (`GPT-6.1 Sol`); without this the composer chip flips spelling
@@ -13,6 +21,11 @@ provider "openai-codex" {
 		image "openai-codex-responses"
 	}
 	web-search "codex"
+	// Persistent is an opt-in mode, not a higher depth or the off setting.
+	// Only rows offering it keep this mapping in their resolved thinking policy.
+	thinking-effort-map {
+		persistent "disabled"
+	}
 
 	// Policy budgets: the Codex backend documents no request-size or image
 	// limit, and requests with several thousand images fail mid-stream at
@@ -29,6 +42,12 @@ provider "openai-codex" {
 	prompt-cache-persistent #true
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
+		model "gpt-6.3-astra" name="GPT-6.3 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=272000 max-tokens=128000
+		}
 		// Label only: the Codex backend ignores `tool.model` and runs gpt-image-2-codex.
 		model "gpt-image-2" name="GPT Image 2" {
 			reasoning #false
@@ -184,6 +203,27 @@ provider "openai-codex" {
 		}
 		max-context-window 922000
 	}
+	// GPT-6.3 Astra keeps GPT-6.2 Astra's credit rates (200/10/1,000 credits per
+	// 1M = $8/$0.40/$40) and its 922K max input of 1.05M total
+	// (https://learn.chatgpt.com/docs/pricing, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		thinking-efforts "low" "medium" "high" "xhigh" "max" "persistent"
+		cost-patch {
+			input 8.0
+			output 40.0
+			cache-read 0.4
+			cache-write 0
+		}
+		max-context-window 922000
+	}
+	// GPT-6.3 Astra included usage bills Fast at 2x and offers no Ultrafast
+	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		service-tier-cost {
+			flex 0.5
+			priority 2
+		}
+	}
 	// GPT-6.2 included usage bills Fast at 2x and Ultrafast at 6x Standard
 	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-11-17).
 	models "gpt-6.2-astra" "gpt-6.2-astra-wm" "gpt-6.2-sol" "gpt-6.2-sol-wm" {
@@ -194,6 +234,27 @@ provider "openai-codex" {
 		}
 	}
 	class "openai" {
+		// residue: a revision range would also verify unmeasured siblings.
+		// The -wm routes serve the same models, but their image billing was not measured.
+		// verified: Codex billed these readers at the GPT-5.6 patch rate.
+		models "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6.3-astra" {
+			image-tokenization {
+				regime "openai-patch"
+				verified #true
+				multiplier 1.2
+				auto "original"
+				low {
+					max-edge 512
+				}
+				high {
+					max-edge 2048
+					patch-budget 2500
+				}
+				original {
+					max-edge 65535
+				}
+			}
+		}
 		revision ">=5.3 <5.7" {
 			thinking-mode "effort"
 		}

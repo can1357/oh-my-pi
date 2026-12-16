@@ -275,6 +275,69 @@ describe("ModelHub", () => {
 		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
 	});
 
+	describe("frontier chart in the native preview", () => {
+		const scored = (provider: string, id: string, int: number, price: number): Model => ({
+			...makeModel(provider, id),
+			int,
+			cost: { input: price, output: price, cacheRead: 0, cacheWrite: 0 },
+		});
+		/** The hub over `models` in a native shell `cols` wide, `prov/smart-one` holding the default role. */
+		const open = async (models: Model[], cols: number) => {
+			const ui = await nativeShell(undefined, { cols });
+			const ctx = {
+				shell: ui.shell,
+				session: {
+					model: models[0],
+					modelRegistry: makeRegistry(() => models),
+					scopedModels: [],
+					effectiveServiceTier: () => undefined,
+					refreshScopedModels: async () => {},
+				},
+				settings: Settings.isolated({ modelRoles: { default: "prov/smart-one" } }),
+				showStatus: () => {},
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showModelSelector();
+			return ui;
+		};
+		const pair = (provider: string) => [scored(provider, "smart-one", 60, 3), scored(provider, "cheap-one", 30, 0.2)];
+
+		test("a wide terminal leads All models' preview with the chart, the role holder in the Assigned group", async () => {
+			await using ui = await open(pair("prov"), 160);
+			const points = ui.node("chart").p.points as { id: string; group?: string }[];
+			expect(points.find(point => point.id === "prov/smart-one")?.group).toBe("Assigned");
+			// Another scope (a provider) shows the model facts alone.
+			const picker = ui.node("picker");
+			const provider = (picker.p as TspPickerProps).scopes!.find(scope => scope.id === "provider:prov")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: provider.id });
+			expect((ui.node("picker").p as TspPickerProps).scope).toBe("provider:prov");
+			expect(() => ui.node("chart")).toThrow("No chart");
+		});
+
+		test("a narrow terminal leaves the chart out", async () => {
+			await using ui = await open(pair("prov"), 100);
+			ui.node("picker"); // The hub is up, so the missing chart is the width gate, not a closed hub.
+			expect(() => ui.node("chart")).toThrow("No chart");
+		});
+
+		test("clicking a point whose preferred route the query hides selects the model's listed route", async () => {
+			await using ui = await open([...pair("prov"), ...pair("prov-b")], 160);
+			ui.type("prov-b");
+			const chart = ui.node("chart");
+			const picker = ui.node("picker");
+			const order = (picker.p as TspPickerProps).order!;
+			const other = order.find(id => typeof id === "string" && id !== "prov-b/smart-one") as string;
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: other });
+			expect(ui.node("picker").p.selected).toBe(other);
+			const point = (chart.p.points as { id: string }[]).find(p => p.id.endsWith("/smart-one"))!;
+			expect(point.id).toBe("prov/smart-one");
+			ui.send({ ev: "select", sf: ui.sf, id: chart.id, item: point.id });
+			expect(ui.node("picker").p.selected).toBe("prov-b/smart-one");
+		});
+	});
+
 	test("phone-sized widths keep scopes visible and shrink a wide provider sidebar so model rows stay readable", () => {
 		const { hub } = createHub([makeModel("github-copilot-enterprise", "phone-model")]);
 		const frame = lines(hub, 36);
@@ -398,6 +461,16 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
 		});
 
+		test("on a model preset, thinking-only edits keep the session's model and pick no scope", () => {
+			const settings = Settings.isolated({ modelRoleStorage: "project" });
+			settings.setModelRole("default", "openai/gpt-5.5");
+			cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: "openai/gpt-5.6" } });
+			settings.setSessionModelPreset({ preset: "p" });
+			const { hub, onAssign } = createHub([GPT_55, GPT_56], { scoped: true, settings });
+			press(hub, UP, ENTER, "t", RIGHT, ENTER); // DEFAULT row: thinking inherit → off.
+			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "default", scope: undefined });
+		});
+
 		test("x clears a configured role back to auto-selection", () => {
 			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
 			// Emulate the controller: clearing deletes the persisted role.
@@ -424,9 +497,9 @@ describe("ModelHub", () => {
 		test("while searching, the hop skips Roles and providers without matches", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "other")]);
 			press(hub, ..."z-ai", LEFT, DOWN); // sidebar focus; DOWN skips custom-provider (0 matches)
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, UP, UP); // back to All models, then past Roles, wrapping to the last provider with matches
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 		});
 
 		test("keeps focus on a surviving provider when the focused entry vanishes on refresh", async () => {
@@ -497,7 +570,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(screen(hub)).toContain("prov-a");
-			expect(screen(hub).includes("lm-studio")).toBe(visible);
+			expect(screen(hub).includes("LM Studio")).toBe(visible);
 		});
 
 		test.each([true, false])("open-time refresh re-probes a hidden local once (up: %p)", async up => {
@@ -512,7 +585,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(refreshIfStale).toHaveBeenCalledTimes(1);
-			expect(screen(hub).includes("lm-studio")).toBe(up);
+			expect(screen(hub).includes("LM Studio")).toBe(up);
 			expect(screen(hub).includes("local-model")).toBe(up);
 		});
 
@@ -604,14 +677,15 @@ describe("ModelHub", () => {
 		});
 
 		test("ctrl+←/→ and p/P switch between saved model presets from the Roles view", () => {
-			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			const settings = Settings.isolated();
 			const presets: Record<string, string> = { alpha: "test/model-a", beta: "test/model-b", gamma: "test/model-c" };
 			for (const name in presets) {
 				cfgModelPresets.setEntry(settings, name, { modelRoles: { default: presets[name] } });
 			}
-			// Mirror the controller: applying a preset writes its roles; "beta" is refused and writes nothing.
+			settings.setSessionModelPreset({ preset: "alpha" });
+			// Mirror the controller: applying a preset puts the session on it; "beta" is refused and changes nothing.
 			const onSwitchPreset = vi.fn((name: string) => {
-				if (name !== "beta") settings.setModelRole("default", presets[name]);
+				if (name !== "beta") settings.setSessionModelPreset({ preset: name });
 			});
 			const { hub } = createHub([MODEL_A, MODEL_B, MODEL_C], {
 				scoped: true,
@@ -656,7 +730,8 @@ describe("ModelHub", () => {
 		// no reasoning surface (STT: first chip dictation) completes without a strip (#13111).
 		test.each([
 			[GPT_55, ["inherit", "xhigh"], ["max"]],
-			[GPT_56, ["xhigh", "max"], []],
+			[GPT_56, ["xhigh", "max"], ["persistent"]],
+			[bundled("openai-codex", "gpt-6.3-astra"), ["max", "persistent"], ["ultra"]],
 			[bundled("xai", "grok-code-fast-1"), ["inherit", "off", "auto"], ["high"]],
 			[STT, [], ["inherit", "auto"]],
 		])("thinking strip for %#  follows the model's ladder", (model, shown, hidden) => {
@@ -757,7 +832,7 @@ describe("ModelHub", () => {
 		});
 
 		test("overlay tombstones do not hide stored scoped default assignments", async () => {
-			await using root = await TempDir.create("@omp-model-hub-");
+			await using root = await TempDir.create("omp-model-hub-");
 			const roles = "modelRoles:\n  default: test/claude-haiku-4.5\n  smol: test/claude-haiku-4.5\n";
 			await Bun.write(root.join("agent", "config.yml"), `modelRoleStorage: project\n${roles}`);
 			await Bun.write(root.join("project", ".omp", "config.yml"), roles);
@@ -1013,7 +1088,7 @@ describe("ModelHub", () => {
 		test("search inside a provider scope keeps that provider's model (#4522) until it loses every match", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "glm-5.2")]);
 			press(hub, DOWN, DOWN); // All models → custom-provider → openrouter
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, ..."glm-5.2", ENTER);
 			expect(footer(hub)).toContain("z-ai/glm-5.2 →");
 			press(hub, ESC, ..."-missing"); // close the strip; the scope then falls back to All models
@@ -1052,7 +1127,7 @@ describe("ModelHub", () => {
 				registry: { getAvailable: () => [] },
 			});
 			press(hub, DOWN); // All models → locked anthropic (separator skipped)
-			expectText(screen(hub), ["anthropic has no credentials configured", "claude-locked-test"]);
+			expectText(screen(hub), ["Anthropic has no credentials configured", "claude-locked-test"]);
 			press(hub, ENTER);
 			expect(onLoginRequest).toHaveBeenCalledWith("anthropic");
 			expect(screen(hub)).not.toContain("All available models");

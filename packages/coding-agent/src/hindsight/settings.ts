@@ -5,6 +5,7 @@
 import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
 function parseEnvInteger(raw: string): number | undefined {
@@ -184,6 +185,12 @@ export const cfgHindsightRetainOverlapTurns = register({
 });
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
+
+export const cfgHindsightConversationTags = register({
+	id: "hindsight.conversationTags",
+	type: "array",
+	default: HINDSIGHT_CONVERSATION_TAGS_DEFAULT,
+});
 
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",

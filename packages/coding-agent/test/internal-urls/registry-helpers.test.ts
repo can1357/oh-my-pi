@@ -31,7 +31,7 @@ describe("hasResolvableTranscript", () => {
 	});
 
 	it("reports a retained session as resolvable only while its file exists", async () => {
-		await using dir = TempDir.createSync("@registry-helpers-");
+		await using dir = TempDir.createSync("registry-helpers-");
 		const sessionFile = dir.join("parked.jsonl");
 		AgentRegistry.global().register({
 			id: "Parked",
@@ -47,7 +47,7 @@ describe("hasResolvableTranscript", () => {
 	});
 
 	it("finds unregistered agents only in registered artifacts dirs", async () => {
-		await using dir = TempDir.createSync("@registry-helpers-");
+		await using dir = TempDir.createSync("registry-helpers-");
 		await Bun.write(dir.join("DiskOnly.jsonl"), "{}\n");
 		expect(await hasResolvableTranscript("DiskOnly")).toBe(false);
 		registerArtifactsDir(dir.path());

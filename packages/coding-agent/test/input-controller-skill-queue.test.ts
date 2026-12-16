@@ -42,7 +42,7 @@ let tempDir: TempDir;
 let skillCommands: Map<string, Skill>;
 
 beforeEach(async () => {
-	tempDir = TempDir.createSync("@pi-skill-queue-stub-");
+	tempDir = TempDir.createSync("pi-skill-queue-stub-");
 	const filePath = path.join(tempDir.path(), "test-skill.md");
 	await Bun.write(filePath, "---\nname: test-skill\n---\nDo the thing.\n");
 	skillCommands = new Map([
@@ -297,7 +297,7 @@ class RealSession {
 	) {}
 
 	static async create(): Promise<RealSession> {
-		const dir = TempDir.createSync("@pi-skill-queue-real-");
+		const dir = TempDir.createSync("pi-skill-queue-real-");
 		const authStorage = await AuthStorage.create(path.join(dir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");

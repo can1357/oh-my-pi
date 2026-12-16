@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	isEnoent,
 	isRecord,
@@ -960,9 +961,13 @@ export async function realPathOf(filePath: string): Promise<string> {
  * references there), nested worktrees and checkouts included. Only servers that
  * accept `workspace/didChangeWorkspaceFolders` get one.
  */
-async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
+async function workspaceFolderToAdd(
+	client: LspClient,
+	filePath: string,
+	canonical = false,
+): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return foreignCheckout(client, filePath);
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
 }
 
 /**
@@ -990,10 +995,69 @@ async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Pr
 	return checkout;
 }
 
+/**
+ * The object store a git checkout reads: the one it borrows through `objects/info/alternates`
+ * (an isolated copy such as an ovnfs checkout), else its common dir's own. Linked worktrees
+ * share a common dir, so every checkout of one repository names the same store.
+ */
+async function gitObjectStore(dir: string): Promise<string | undefined> {
+	const commonDir = vcs.gitInfo(dir)?.commonDir;
+	if (!commonDir) return undefined;
+	const objects = path.join(commonDir, "objects");
+	let alternates = "";
+	try {
+		alternates = await Bun.file(path.join(objects, "info", "alternates")).text();
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const borrowed = alternates
+		.split("\n")
+		.map(line => line.trim())
+		.find(line => line.length > 0 && !line.startsWith("#"));
+	return realPathOf(borrowed ? path.resolve(objects, borrowed) : objects);
+}
+
+/**
+ * Root for a client serving `filePath` in place of `client`: the checkout holding the file when
+ * `client`'s server cannot be told about it ({@link unservedCheckout}) and it is another checkout
+ * of the repository holding the client's root (a linked worktree, or a copy borrowing its objects).
+ * Where the client's root is a subdirectory of its checkout, the same subdirectory of the other
+ * checkout, when it holds the file. Unrelated checkouts get none: no server is started for them.
+ */
+async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
+	const checkout = await unservedCheckout(client, filePath);
+	if (!checkout) return undefined;
+	const cwd = await realPathOf(client.cwd);
+	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
+	if (!ownStore || ownStore !== otherStore) return undefined;
+	const ownRoot = await findRepoRoot(cwd);
+	const mirrored = ownRoot ? path.join(checkout, path.relative(ownRoot, cwd)) : checkout;
+	return isPathInsideWorkspace(await realPathOf(filePath), mirrored) ? mirrored : checkout;
+}
+
+/**
+ * The client for `config` to serve `filePath` with: the one rooted at `cwd`, or one rooted at the
+ * file's checkout when that is another checkout of the same repository the server cannot load
+ * ({@link siblingCheckoutRoot}). The checkout's client is idle-reaped like any other.
+ */
+export async function getClientForFile(
+	config: ServerConfig,
+	cwd: string,
+	filePath: string,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	const client = await getOrCreateClient(config, cwd, undefined, signal);
+	const root = await siblingCheckoutRoot(client, filePath);
+	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+}
+
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
 	const resolved = await realPathOf(filePath);
-	return resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+	if (resolved === filePath) return filePath;
+	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
+	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
+	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**
@@ -1007,11 +1071,12 @@ export async function ensureWorkspaceFolders(
 	client: LspClient,
 	filePaths: readonly string[],
 	signal?: AbortSignal,
+	options?: { canonical?: boolean },
 ): Promise<void> {
 	const wanted = new Set<string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
-		const folder = await workspaceFolderToAdd(client, filePath);
+		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
 		if (folder) wanted.add(folder);
 	}
 	if (wanted.size === 0) return;
@@ -1665,6 +1730,21 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 }
 
 /**
+ * Environment that activates the Python virtual environment in `dir` (`.venv` or
+ * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
+ * interpreter they find on PATH; pyright does not look for a project venv on its own.
+ */
+async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
+	for (const name of [".venv", "venv"]) {
+		const venv = path.join(dir, name);
+		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
+		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+		return { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) };
+	}
+	return undefined;
+}
+
+/**
  * Get or create an LSP client for the given server configuration and working directory.
  * @param config - Server configuration
  * @param cwd - Working directory
@@ -1741,9 +1821,12 @@ export async function getOrCreateClient(
 			: (config.initOptions ?? {});
 
 		// Wrap with lspmux if available and supported
-		const { command, args, env } = isLspmuxSupported(baseCommand)
+		const wrapped = isLspmuxSupported(baseCommand)
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
+		const { command, args } = wrapped;
+		const venvEnv = await virtualEnvOverlay(cwd);
+		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back

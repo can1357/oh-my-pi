@@ -2,7 +2,8 @@
  * Wire model of agent sessions homed on another thread.
  *
  * A worker's `SessionPublisher` pushes a {@link PublishedSessionState} (plus the
- * message list and, while watched, the event stream) to the main thread, where
+ * message list, every provider request's facts and, while watched, the event
+ * stream) to the main thread, where
  * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it,
  * deriving on main what reads main-owned data (see {@link PublishedSessionState}).
  * Workers reach sessions homed elsewhere through `PeerAgentSession`, which
@@ -26,6 +27,8 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
 import type { AsyncJobManagerApi } from "../async";
+import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { PendingWake } from "../session/owner-wake";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -57,7 +60,9 @@ import type {
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
+import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -202,10 +207,15 @@ export interface SessionMirrorState {
  * What a worker's publisher keeps main's mirror of one session current with:
  * {@link SessionMirrorState} minus what main derives from its own data, so a
  * flush never reads main synchronously. The mirror adds the subagent tree's AI
- * credits to `ownSessionStats` from main's registry, and evaluates a main-owned
- * extension-root provider on main.
+ * credits to `ownSessionStats` from main's registry, and reads main-owned wake
+ * sources and extension roots on main.
  */
-export interface PublishedSessionState extends Omit<SessionMirrorState, "sessionStats" | "effectiveExtensionRoots"> {
+export interface PublishedSessionState extends Omit<
+	SessionMirrorState,
+	"sessionStats" | "effectiveExtensionRoots" | "hasPendingWake"
+> {
+	/** Locally decided, or which of main's wake sources can make the session act again. */
+	pendingWake: PendingWake;
 	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */
 	ownSessionStats: SessionStats;
 	/**
@@ -281,6 +291,7 @@ export interface SessionViewState {
 	/** Tool calls emitted by the current run (kept live by a mid-turn transcript rebuild). */
 	runToolCallIds: string[];
 	systemPrompt: string[];
+	activeRepoRoot?: string;
 	skills: Skill[];
 	/** TTSR rules; null when the session has no TTSR manager. */
 	rules: Rule[] | null;
@@ -292,6 +303,7 @@ export interface SessionViewState {
 	contextUsageRevision: number;
 	contextUsage: ContextUsage | undefined;
 	isRetrying: boolean;
+	isRetryRequestInFlight: boolean;
 	retryAttempt: number;
 	isTtsrAbortPending: boolean;
 	hasInterruptibleInput: boolean;
@@ -330,6 +342,8 @@ export interface SessionOpened {
 	readonly modelRegistry: ModelRegistry | null;
 	/** Main async job manager the session registers jobs with; null when it has none or a worker-local one. */
 	readonly asyncJobManager: AsyncJobManagerApi | null;
+	/** Main agent registry, when the worker session has a proxy for it. */
+	readonly agentRegistry: AgentRegistryApi | null;
 }
 
 /** Abort options of `AgentSessionHandle.abort`. */
@@ -355,6 +369,7 @@ export type SessionHostProtocol = {
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
+	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -385,12 +400,21 @@ export type SessionHostProtocol = {
 		RoleModelCycleResult | undefined
 	>;
 	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
-	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
+	fetchUsageReports: RpcMethod<[signal?: AbortSignal, background?: boolean], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
+	/** Fail the session's live request as a stream stall (the mirror's F5 / Abort & retry). */
+	restartRequest: RpcMethod<[], void>;
+	/** Forward the session's raw SSE capture to `sink` until the returned callable stops it. */
+	watchRawSse: RpcMethod<[sink: (delta: RawSseDebugDelta) => void], () => void>;
+	/** The session's captured raw SSE stream as text. */
+	rawSseText: RpcMethod<[], string>;
 };
+
+/** One event and the meter update to apply before exposing it to main's subscribers. */
+export type SessionEventFrame = [event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined];
 
 /**
  * Remote-object protocol (kind `"agent-session-bridge"`) a worker speaks to
@@ -403,10 +427,11 @@ export type SessionBridgeProtocol = {
 	patch: RpcMethod<[key: string, patch: Partial<PublishedSessionState>], void>;
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
-	event: RpcMethod<
-		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
-		void
-	>;
+	event: RpcMethod<[key: string, ...event: SessionEventFrame], void>;
+	/** A burst of stream updates in emission order, each with its own meter delta. */
+	streamEvents: RpcMethod<[key: string, events: SessionEventFrame[]], void>;
+	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */
+	request: RpcMethod<[key: string, state: RequestTraceState], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
 	/**
 	 * Watch started: the full view state, what main's entry list (kept across
@@ -439,6 +464,7 @@ export type SessionBridgeProtocol = {
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
+	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 

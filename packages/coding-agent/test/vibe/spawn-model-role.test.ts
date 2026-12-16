@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import type { VibeCli } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
@@ -67,6 +71,65 @@ describe("vibe worker spawn options", () => {
 		);
 
 		expect(options.oauthAccountPools).toEqual({ anthropic: ["email:a@example.com|org:org-a"] });
+	});
+
+	it("stores, restores, and retains workers using the parent journal's storage", async () => {
+		using dir = TempDir.createSync("omp-vibe-storage-");
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+			const parent = vibeParent(jobs, {
+				cwd: dir.path(),
+				getSessionId: () => manager.getSessionId(),
+				getSessionFile: () => manager.getSessionFile() ?? null,
+				sessionManager: manager,
+			});
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const childFile = path.resolve(options.artifactsDir!, `${options.id}.jsonl`);
+				await options.sessionStorage?.writeText(
+					childFile,
+					`${JSON.stringify({ type: "session", id: options.id, cwd: dir.path() })}\n` +
+						`${JSON.stringify({ type: "session_init", id: "init", systemPrompt: ["worker"] })}\n`,
+				);
+				AgentRegistry.global().register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					parentId: options.parentAgentId,
+					session: null,
+					sessionFile: childFile,
+					sessionStorage: options.sessionStorage,
+					status: "parked",
+				});
+				return finishedVibeRun(options);
+			});
+
+			const { id } = await VibeSessionRegistry.global().spawn(parent, {
+				cli: "good",
+				name: "Worker",
+				prompt: "work",
+			});
+			await jobs.waitForAll();
+
+			VibeSessionRegistry.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			const restored = VibeSessionRegistry.global();
+			expect(await restored.rehydrate(parent)).toBe(1);
+			expect(AgentRegistry.global().get(id)?.status).toBe("parked");
+
+			// Without a live ref, kill can retain the transcript only by finding its persisted init.
+			AgentRegistry.resetGlobalForTests();
+			await restored.kill(parent, id);
+			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
+
+			VibeSessionRegistry.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			expect(await VibeSessionRegistry.global().rehydrate(parent)).toBe(0);
+			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
+		} finally {
+			await manager.close();
+		}
 	});
 
 	it.each([

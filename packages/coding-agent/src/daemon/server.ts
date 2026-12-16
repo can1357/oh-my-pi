@@ -8,7 +8,8 @@ import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
-import { isSameProcess, processStartTime } from "./children";
+import { processStartTime } from "./children";
+import { liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
 import {
@@ -47,8 +48,6 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
-/** A handover record older than this is stale even when its pid is alive. */
-const HANDOVER_MAX_AGE_MS = 60_000;
 
 /** Daemon side of one tunnelled connection. */
 class ConnectionTunnel implements ModuleTunnel {
@@ -420,9 +419,18 @@ class Daemon {
 
 	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
 		const hello = state.hello;
-		if (!hello || hello.client.exe.length === 0) return { reexec: false };
-		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
-		if (this.#touch && !this.#touch.stopIfIdle()) return { reexec: false };
+		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
+		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		if (this.#units.blocksUpgrade()) return { reexec: false, reason: "busy" };
+		if (this.#touch && !this.#touch.stopIfIdle()) {
+			// Open routes belong to running tool steps; the client asks again once they may have closed.
+			logger.warn("Daemon upgrade deferred: touch routes are open", {
+				build: daemonBuildId(),
+				client: hello.client.build,
+				clientPid: hello.client.pid,
+			});
+			return { reexec: false, reason: "busy" };
+		}
 		this.#closing = true;
 		return { reexec: true };
 	}
@@ -437,6 +445,13 @@ class Daemon {
 		}
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
+		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
+		// Written before any connection closes: clients that see this record wait for this pid instead of
+		// launching replacements.
+		await Bun.write(
+			daemonHandoverPath(),
+			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
+		);
 		await this.#units.prepareReexec();
 		await this.#closeTransport();
 		const [command, ...rest] = hello.client.exe;
@@ -447,11 +462,6 @@ class Daemon {
 			if (value !== undefined) env[name] = value;
 		}
 		env[DAEMON_RESUME_ENV] = "1";
-		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
-		await Bun.write(
-			daemonHandoverPath(),
-			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
-		);
 		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
 		await this.#units.pauseOutput();
 		// Last await.
@@ -504,27 +514,6 @@ class Daemon {
 	}
 }
 
-interface Handover {
-	pid: number;
-	startedAt?: number;
-	at: number;
-}
-
-async function readHandover(): Promise<Handover | undefined> {
-	try {
-		const value: unknown = await Bun.file(daemonHandoverPath()).json();
-		if (!isRecord(value) || typeof value.pid !== "number" || typeof value.at !== "number") return undefined;
-		return {
-			pid: value.pid,
-			startedAt: typeof value.startedAt === "number" ? value.startedAt : undefined,
-			at: value.at,
-		};
-	} catch (error) {
-		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: errorMessage(error) });
-		return undefined;
-	}
-}
-
 /**
  * Take the single-instance lock, retrying for `retryMs`. Returns undefined when
  * another daemon holds it, or when a live daemon released it only to re-exec
@@ -535,13 +524,8 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
-			const handover = await readHandover();
-			const yieldTo =
-				handover !== undefined &&
-				handover.pid !== process.pid &&
-				Date.now() - handover.at < HANDOVER_MAX_AGE_MS &&
-				isSameProcess(handover.pid, handover.startedAt);
-			if (!yieldTo) {
+			const handover = await liveHandover();
+			if (handover === undefined || handover.pid === process.pid) {
 				await fs.rm(daemonHandoverPath(), { force: true });
 				return lock;
 			}

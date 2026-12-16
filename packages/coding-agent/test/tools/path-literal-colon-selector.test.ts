@@ -29,7 +29,7 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
 let temp: TempDir;
 let session: ToolSession;
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-colon-path-");
+	temp = TempDir.createSync("omp-colon-path-");
 	session = {
 		cwd: temp.path(),
 		hasUI: false,

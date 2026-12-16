@@ -64,6 +64,8 @@ export interface ToolView {
 	readonly body?: JSXNode;
 	/** Tone override; otherwise derived from the call status. */
 	readonly tone?: TspTone;
+	/** The call ran out its time with nothing to show (the `tool` node's `expired`). */
+	readonly expired?: boolean;
 	/** Body clamp while collapsed. */
 	readonly preview?: TspPreview | { readonly tail: number } | "none" | "children";
 	/** Starts expanded whatever the transcript's expand state. */

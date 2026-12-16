@@ -32,7 +32,7 @@ describe("flushCompactionQueue failure", () => {
 	const authStorages: AuthStorage[] = [];
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-compaction-flush-failure-");
+		tempDir = TempDir.createSync("pi-compaction-flush-failure-");
 	});
 
 	afterEach(async () => {

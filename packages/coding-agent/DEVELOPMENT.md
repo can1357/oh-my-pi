@@ -26,6 +26,11 @@ Type checks use Bun's built-in checker (`bun check --no-script`); the explicit
 flag bypasses each package's `check` script. Stable TypeScript is retained only
 for publishing declarations and JavaScript, which `bun check` does not emit.
 Use `bun run check` for the full typecheck/lint gate.
+Run `bun install --frozen-lockfile` at the repo root (without `--ignore-scripts`)
+after pulling lockfile changes or in a new worktree — including copy-on-write
+clones, which inherit stale `node_modules/` from the source checkout — before
+treating `oxfmt`, `oxlint`, or `check:types` failures on untouched files as
+pre-existing.
 
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers, run
 `bun run gen:export-viewer`. It writes the content-addressed JS to `export-assets/` and

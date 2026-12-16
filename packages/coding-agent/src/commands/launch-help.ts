@@ -77,6 +77,7 @@ export const launchHelp = {
 		}),
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
+		"from-agy": Flags.boolean({ description: "Import an Antigravity CLI (agy) session into OMP" }),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
 		"session-id": Flags.string({
 			description: "Open the session with this ID (a lowercase UUID), or start one under it",
@@ -133,6 +134,10 @@ export const launchHelp = {
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
+		skill: Flags.string({
+			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
+			multiple: true,
+		}),
 		"only-mcp": Flags.string({
 			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
 		}),
@@ -162,6 +167,15 @@ export const launchHelp = {
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
+		"output-schema": Flags.string({
+			description:
+				"Headless runs only: end the run with a yield whose data matches this schema (JTD or JSON Schema), inline JSON or a file path; adds the yield tool, also under --no-tools",
+		}),
+		"output-schema-mode": Flags.string({
+			options: ["strict", "permissive"],
+			description:
+				"With --output-schema: strict (default) fails a result that violates the schema (exit 4); permissive accepts data the yield tool let through after its retries, and warns",
+		}),
 		"warn-cost": Flags.string({
 			description: "Warn once when the session's spend, subagents included, reaches this many USD",
 		}),

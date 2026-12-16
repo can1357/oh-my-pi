@@ -3,7 +3,7 @@
 use clap::Parser;
 
 use crate::{
-	host::{ProcContext, Process},
+	host::{LossyString, ProcContext, Process},
 	proc_match,
 };
 
@@ -11,7 +11,7 @@ use crate::{
 #[derive(Parser)]
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct PidwaitCommand {
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 

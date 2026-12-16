@@ -6,6 +6,8 @@ import { toolSession } from "../helpers/ucodingagen7";
 const filler = "Page content that a reader must not silently replace with a site-wide alternate. ".repeat(6);
 const markdown = "text/markdown";
 const feed = "application/rss+xml";
+const codeExamples =
+	"    first();\n\n\n    second();\n\n\n````js\nthird();\n```\n\n\nfourth();\n````\n\n\n<pre>last\n\n\nline</pre>\n\n\nDone.";
 const response = (body: string, type = "text/html") => new Response(body, { headers: { "content-type": type } });
 const link = (type: string, href: string) => `<link rel="alternate" type="${type}" href="${href}">`;
 const html = (title: string, ...alternates: string[]) =>
@@ -28,6 +30,7 @@ beforeAll(() => {
 			"/pricing/": () => html("PRICING_BODY", link(markdown, "/llms.txt"), link(markdown, "/llms.md")),
 			"/guide/": () => html("GUIDE_BODY", link(markdown, "/guide/index.txt")),
 			"/guide/index.txt": () => response(`# GUIDE_MARKDOWN\n\n${filler}`, markdown),
+			"/examples.md": () => response(codeExamples, markdown),
 			"/llms.txt": () => response(`# SITE_WIDE_LLMS_TXT\n\n${filler}`, "text/plain"),
 			"/llms.md": () => response(`# SITE_WIDE_LLMS_MD\n\n${filler}`, markdown),
 			"/blog/rss.xml": () => rss("BLOG"),
@@ -72,6 +75,13 @@ it("uses a page-specific markdown alternate even though its extension is .txt", 
 	expect(result.details).toMatchObject({ method: "alternate-markdown", finalUrl: url });
 	expect(result.content).toContain("GUIDE_MARKDOWN");
 	expect(result.output).toContain(`URL: ${url}`);
+});
+
+it("compacts prose without changing blank lines inside Markdown source blocks", async () => {
+	const result = await read("/examples.md");
+	expect(result.content).toBe(
+		"    first();\n\n\n    second();\n\n````js\nthird();\n```\n\n\nfourth();\n````\n\n<pre>last\n\n\nline</pre>\n\nDone.",
+	);
 });
 
 it("falls back to the page-specific feed if the original page renders no content", async () => {

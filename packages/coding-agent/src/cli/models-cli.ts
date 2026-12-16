@@ -5,6 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -12,6 +13,7 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
@@ -163,11 +165,15 @@ export function renderProviderModels(
 			: available.filter(
 					model =>
 						`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
-						model.name.toLowerCase().includes(needle),
+						model.name.toLowerCase().includes(needle) ||
+						providerDisplayName(model.provider).toLowerCase().includes(needle),
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
-	const configWarning = "Warning: models.yml validation failed — custom providers disabled";
+	const configWarning =
+		configError?.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
+			? "Warning: models.yml validation failed — the entries named below were skipped"
+			: "Warning: models.yml validation failed — custom providers disabled";
 
 	if (json) {
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
@@ -192,7 +198,7 @@ export function renderProviderModels(
 	for (const [provider, models] of Map.groupBy(sorted, model => model.provider)) {
 		if (!firstProvider) writeLine();
 		firstProvider = false;
-		writeLine(`${chalk.bold.cyan(provider)} ${chalk.dim(`(${models.length})`)}`);
+		writeLine(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`(${models.length})`)}`);
 		const rows = models.map(model => [
 			model.id,
 			formatLimit(model.contextWindow),

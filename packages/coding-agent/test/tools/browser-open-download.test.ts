@@ -43,7 +43,6 @@ describe("browser open during first-use Chromium download", () => {
 			const session: ToolSession = toolSession(process.cwd(), {
 				settings: Settings.isolated({
 					"browser.webkit": false,
-					"async.enabled": false,
 					"browser.cmux": false,
 					"browser.tern": false,
 				}),
