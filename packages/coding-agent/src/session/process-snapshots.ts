@@ -66,3 +66,9 @@ function publish(released?: ProcessSnapshots): void {
 	const rules = getActiveRules();
 	if (rules !== newest.rules && (!released || rules === released.rules)) setActiveRules(newest.rules);
 }
+
+/** Drops every outstanding hold without publishing, so a test that left a session undisposed cannot leak its hold. */
+export function resetProcessSnapshotsForTests(): void {
+	holds.length = 0;
+	unheld = undefined;
+}

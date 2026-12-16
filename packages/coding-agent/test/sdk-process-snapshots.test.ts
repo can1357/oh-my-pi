@@ -17,6 +17,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { resetProcessSnapshotsForTests } from "@oh-my-pi/pi-coding-agent/session/process-snapshots";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, removeSyncWithRetries, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -77,6 +78,8 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
+		// An earlier test file in the same process may have left a session undisposed.
+		resetProcessSnapshotsForTests();
 		// Keep the developer's own skills out of the sessions that discover theirs.
 		const home = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-snapshots-home-${Snowflake.next()}-`));
 		tempDirs.push(home);
@@ -101,6 +104,7 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 			restoreDirs?.();
 			if (originalClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
 			else process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
+			resetProcessSnapshotsForTests();
 			resetActiveSkillsForTests();
 			resetActiveRulesForTests();
 			for (const tempDir of tempDirs.splice(0)) removeSyncWithRetries(tempDir);
