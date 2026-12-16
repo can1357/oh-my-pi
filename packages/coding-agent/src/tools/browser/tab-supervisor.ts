@@ -26,7 +26,6 @@ import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget }
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-import { cfgComputerEnabled } from "../settings";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -1408,7 +1407,8 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
 		excludeWebP: webpExclusionForModel(model),
 		screenshotLimits: model && screenshotLimits(model),
-		computerWindows: cfgComputerEnabled.get(opts.session.settings),
+		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
+		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);

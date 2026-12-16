@@ -1,6 +1,6 @@
 import { logger, slugify } from "@oh-my-pi/pi-utils";
 import { collapseVariants, type EffortVariantFamily } from "../compat/collapse";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS } from "../effort";
 import type { DevinCompat, FetchImpl, ModelCost, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { DEVIN_DEFAULT_BASE_URL, devinDiscoveryMetadata } from "../wire/devin";
@@ -257,7 +257,7 @@ function collectDevinFamilyLane(lanes: Map<string, DevinFamilyLane>, config: Cli
 function devinDynamicFamilies(lanes: Iterable<DevinFamilyLane>): EffortVariantFamily[] {
 	const families: EffortVariantFamily[] = [];
 	for (const lane of lanes) {
-		const efforts = THINKING_EFFORTS.filter(effort => lane.routing[effort] !== undefined);
+		const efforts = STANDARD_EFFORTS.filter(effort => lane.routing[effort] !== undefined);
 		if (efforts.length === 0) continue;
 		const defaultMember = lane.defaultMember;
 		const members =
@@ -489,7 +489,7 @@ function normalizeDevinModels(
 	// on that wire uid and effort. Other lanes (a no-thinking `off` default) keep
 	// the family's own default.
 	const accountFamily = collapsed.find(spec => spec.isProviderDefault && spec.thinking?.effortRouting);
-	const accountEffort = THINKING_EFFORTS.find(
+	const accountEffort = STANDARD_EFFORTS.find(
 		effort => accountFamily?.thinking?.effortRouting?.[effort] === accountDefaultUid,
 	);
 	if (accountFamily?.thinking && accountEffort !== undefined) {
@@ -502,7 +502,7 @@ function normalizeDevinModels(
 
 /** Logical-id suffix of a fast lane, from family metadata (`Fast Mode`) and the static families alike. */
 const DEVIN_FAST_LANE_SUFFIX = "-fast";
-const DEVIN_ROUTE_LEVELS: readonly (Effort | "off")[] = ["off", ...THINKING_EFFORTS];
+const DEVIN_ROUTE_LEVELS: readonly (Effort | "off")[] = ["off", ...STANDARD_EFFORTS];
 
 /**
  * Fold each `<id>-fast` lane into `<id>` as its {@link ModelSpec.priorityLane},

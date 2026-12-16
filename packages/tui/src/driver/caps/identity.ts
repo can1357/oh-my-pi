@@ -170,6 +170,18 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 	return PROGRAM_IDS[program.toLowerCase()] ?? null;
 }
 
+/** Options of {@link detectTerminalId}. */
+export interface DetectTerminalIdOptions {
+	/** Terminal names of the attached tmux clients (see `mux/tmux.ts`). */
+	readonly tmuxClientNames?: readonly string[];
+	/**
+	 * `TERM_PROGRAM` names the emulator whose shell launched this one, not the
+	 * one that owns the PTY (a Tern pane that left the TSP `hello` unanswered):
+	 * like an unrecognized name, it leaves the other emulator markers untrusted.
+	 */
+	readonly inheritedProgram?: boolean;
+}
+
 /**
  * Detect the emulator from `env`. Kitty and Alacritty set no `TERM_PROGRAM` of
  * their own, so one started from another emulator's shell still carries that
@@ -183,10 +195,10 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
  * the attached tmux client (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and
  * finally the `COLORTERM` true-color fallback.
  */
-export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = []): TerminalId {
+export function detectTerminalId(env: Env, options: DetectTerminalIdOptions = {}): TerminalId {
 	if (env.KITTY_WINDOW_ID && env.TERM === "xterm-kitty") return "kitty";
 	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
-	const program = terminalIdFromProgram(env.TERM_PROGRAM);
+	const program = options.inheritedProgram ? null : terminalIdFromProgram(env.TERM_PROGRAM);
 	if (program) return program;
 	if (!env.TERM_PROGRAM || classifyMultiplexer(env) !== null) {
 		if (env.KITTY_WINDOW_ID) return "kitty";
@@ -199,7 +211,7 @@ export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = 
 	if (isWindowsTerminal(env)) return "windowsTerminal";
 	// iTerm2 forwards LC_TERMINAL over SSH; inside a multiplexer its OSC 1337 has no passthrough.
 	if (env.LC_TERMINAL?.toLowerCase() === "iterm2" && !insideMultiplexer(env)) return "iterm2";
-	for (const name of tmuxClientNames) {
+	for (const name of options.tmuxClientNames ?? []) {
 		const id = terminalIdFromProgram(name);
 		if (id) return id;
 	}

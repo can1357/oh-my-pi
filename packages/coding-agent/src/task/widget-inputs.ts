@@ -14,6 +14,7 @@ import {
 	type JobWidgetInputs,
 	TOOL_CALL_MARK,
 } from "../job-widgets/types";
+import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 import type { SubagentToolResult } from "./executor";
 
 /** Label of the `tools` source (`TOOLS_SOURCE_ID` in `job-widgets/types`), for the widget author. */
@@ -72,7 +73,12 @@ export function createTaskWidgetInputs(options: TaskWidgetInputsOptions): JobWid
 			const tools = options.tools();
 			if (tools) sources.push(tools);
 			const live = new Set<string>();
-			for (const job of manager.getAllJobs({ ownerId: agentId })) {
+			// On a worker, only jobs registered there carry widget inputs: with none, skip main's job list.
+			const jobs =
+				manager instanceof RemoteAsyncJobManager && !manager.hasLocalWidgetInputs()
+					? []
+					: manager.getAllJobs({ ownerId: agentId });
+			for (const job of jobs) {
 				const inputs = job.widgetInputs;
 				if (!inputs) continue;
 				for (const source of inputs.sources()) {

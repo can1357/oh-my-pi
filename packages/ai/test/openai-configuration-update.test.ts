@@ -7,6 +7,7 @@ import {
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
@@ -164,6 +165,39 @@ describe("openai-codex configuration_update", () => {
 			item.type === "configuration_update" ? [item] : item.role === "user" ? ["user"] : [],
 		);
 
+	it("replays persistent as disabled between ordinary efforts without changing the baseline", async () => {
+		const model = createCodexModel("gpt-6.3-astra", {
+			compat: { supportsConfigurationUpdate: true },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const session = {
+			apiKey: "token",
+			sessionId: "persistent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		};
+		const history: Context["messages"] = [firstUser];
+		await buildTransformedCodexRequestBody(model, turnContext(history), { ...session, reasoning: "high" });
+		history.push(firstAssistant, secondUser);
+		const persistent = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...session,
+			reasoning: "persistent",
+		});
+		expect(persistent.reasoning?.effort).toBe("high");
+		expect(shape(persistent.input)).toEqual(["user", update("disabled"), "user"]);
+
+		history.push(secondAssistant, { role: "user", content: "three", timestamp: 5 });
+		const resumed = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...session,
+			reasoning: "high",
+		});
+		expect(resumed.reasoning?.effort).toBe("high");
+		expect(shape(resumed.input)).toEqual(["user", update("disabled"), "user", update("high"), "user"]);
+	});
+
 	it("plans side requests against a copy of the parent's updates", async () => {
 		const model = createCodexModel("gpt-6-astra");
 		const providerSessionState = new Map<string, ProviderSessionState>();
@@ -199,6 +233,35 @@ describe("openai-codex configuration_update", () => {
 		expect(shape(minimized.input)).toEqual(["user", update("medium"), "user", update("low"), "user"]);
 		// Neither side request recorded its effort in the parent's state.
 		expect(shape(parentNext.input)).toEqual(["user", update("medium"), "user", "user"]);
+	});
+
+	it("reads the parent's updates from its own provider state when the side request keeps a separate one", async () => {
+		const model = createCodexModel("gpt-6-astra");
+		const parentState = new Map<string, ProviderSessionState>();
+		const parent = { apiKey: "token", sessionId: "astra-parent", providerSessionState: parentState };
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...parent, reasoning: "high" });
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser, firstAssistant, secondUser]), {
+			...parent,
+			reasoning: "medium",
+		});
+		const sidePrompt = { role: "user" as const, content: "side", timestamp: 5 };
+		const history = [firstUser, firstAssistant, secondUser, secondAssistant, sidePrompt];
+		const side = {
+			apiKey: "token",
+			sessionId: "capture",
+			parentSessionId: "astra-parent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			reasoning: "medium" as const,
+		};
+		const detached = await buildTransformedCodexRequestBody(model, turnContext(history), side);
+		const linked = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...side,
+			parentProviderSessionState: parentState,
+		});
+		// Without the parent's state the request baselines at its own effort, diverging from the cached prefix.
+		expect(detached.reasoning?.effort).toBe("medium");
+		expect(linked.reasoning?.effort).toBe("high");
+		expect(shape(linked.input)).toEqual(["user", update("medium"), "user", "user"]);
 	});
 
 	it("keeps a minimized side request at the requested effort when the parent has no baseline", async () => {

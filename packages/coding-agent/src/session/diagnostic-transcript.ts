@@ -25,6 +25,7 @@ export function diagnosticTranscriptMessage(message: AgentMessage): AgentMessage
 			tokensBefore: message.tokensBefore,
 			tokensAfter: message.tokensAfter,
 			method: message.method,
+			idle: message.idle,
 			timestamp: message.timestamp,
 		};
 	}

@@ -5,6 +5,7 @@ import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentLoopConfig, AgentMessage, AgentTool, SoftToolRequirement } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, Model, ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createHarmonyMitigationModel, createUserMessage } from "./helpers";
 
 const convertToLlm = (messages: AgentMessage[]): Message[] =>
@@ -219,6 +220,25 @@ describe("agentLoop soft tool requirement", () => {
 			errorFromAgentLoop: true,
 		});
 		expect(h.runs.peek).toBe(0);
+	});
+
+	it("bounds retries without forcing tool choice on a model that rejects it", async () => {
+		const h = softResolveHarness();
+		const mock = createMockModel({ handler: { content: ["I'll get to it later."] } });
+		const model = getBundledModel("anthropic", "claude-opus-5-5")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["sys"], tools: h.tools, messages: [] },
+			streamFn: mock.stream,
+			getToolChoice: h.getToolChoice,
+		});
+
+		await agent.prompt("go");
+
+		expect(mock.calls.map(call => call.options?.toolChoice)).toEqual([undefined, undefined, undefined, undefined]);
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("was not satisfied after 3 retries"),
+		});
 	});
 
 	it("leaves tool_choice untouched when no requirement is pending", async () => {

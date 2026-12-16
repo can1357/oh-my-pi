@@ -47,7 +47,7 @@ use x11rb::{
 };
 
 use super::{
-	input::button_detail,
+	input::{button_detail, scroll_notches},
 	keymap::{self, KeyStep, Keymap},
 	text_mapping::TextMapping,
 	uinput::{UInputDevice, X_KEYCODE_OFFSET},
@@ -255,21 +255,22 @@ impl Mpx {
 		let before_probe = query_devices(&conn)?;
 		// Prove hotplug before touching the hierarchy: a pair once added stays,
 		// so a server that never binds the slave must not get one.
-		let pointer_name = format!("{name} uinput pointer");
-		let mut pointer = UInputDevice::pointer(&pointer_name)?;
-		let mut pointer_slave =
-			wait_for_slave(&conn, &pointer_name, DeviceType::SLAVE_POINTER, None)?;
+		let probe_name = format!("{name}{}", pointer_suffix(false));
+		let mut pointer = UInputDevice::pointer(&probe_name)?;
+		let mut pointer_slave = wait_for_slave(&conn, &probe_name, DeviceType::SLAVE_POINTER)?;
+		let mut pointer_name = probe_name.as_str();
 		let (master_pointer, master_keyboard) =
 			claim_pair(&conn, holder, &name, owner.as_ref(), root, park)?;
 		// muffin and GDK look up the master of a slave when they process the
 		// slave's enable event, and crash on a master whose own add event they
 		// have not processed yet. A pair not listed before the probe was
 		// plugged, added by this session or by another meanwhile, gets a
-		// pointer plugged after it. The probe stays plugged on the core
-		// pointer until the session ends: the server gives a freed device id
-		// to the next device plugged, which would put the probe's pending
-		// enable event on a slave of the pair.
+		// pointer plugged after it, named apart from the probe. The probe
+		// stays plugged on the core pointer until the session ends: the server
+		// gives a freed device id to the next device plugged, which would put
+		// the probe's pending enable event on a slave of the pair.
 		let mut probe = None;
+		let fresh_name = format!("{name}{}", pointer_suffix(true));
 		let attached = if before_probe.iter().any(|info| {
 			info.deviceid == master_pointer
 				&& info.type_ == DeviceType::MASTER_POINTER
@@ -277,14 +278,19 @@ impl Mpx {
 		}) {
 			Ok(())
 		} else {
-			UInputDevice::pointer(&pointer_name).and_then(|fresh| {
+			UInputDevice::pointer(&fresh_name).and_then(|fresh| {
 				probe = Some(std::mem::replace(&mut pointer, fresh));
-				pointer_slave = wait_for_slave(
-					&conn,
-					&pointer_name,
-					DeviceType::SLAVE_POINTER,
-					Some(pointer_slave),
-				)?;
+				let slave = wait_for_slave(&conn, &fresh_name, DeviceType::SLAVE_POINTER)?;
+				// A udev `change` re-adds the probe, and its freed id can go to
+				// the fresh pointer: the case the probe is kept plugged for.
+				if slave == pointer_slave {
+					return Err(DesktopError::input_busy(
+						"omp's virtual pointer was re-registered with the X server during setup and its \
+						 device id went to the next pointer plugged",
+					));
+				}
+				pointer_slave = slave;
+				pointer_name = &fresh_name;
 				Ok(())
 			})
 		}
@@ -304,7 +310,7 @@ impl Mpx {
 			drop(probe);
 			release_pair(&conn, holder, root, park, master_pointer, master_keyboard, &[(
 				pointer_slave,
-				&pointer_name,
+				pointer_name,
 			)]);
 			return Err(error);
 		}
@@ -414,7 +420,8 @@ impl Mpx {
 		})
 	}
 
-	/// Wheel detents over `(x, y)`; `dy > 0` scrolls down and `dx > 0` right,
+	/// Wheel detents over `(x, y)` for a scroll by `(dx, dy)` pixels
+	/// ([`scroll_notches`]); `dy > 0` scrolls down and `dx > 0` right,
 	/// matching X buttons 5 and 7. libinput turns the detents into the XI2
 	/// smooth-scroll events GTK reads.
 	pub(super) fn scroll(
@@ -424,7 +431,7 @@ impl Mpx {
 		dx: f64,
 		dy: f64,
 	) -> CoreResult<()> {
-		let detents = wheel_detents(dx, dy);
+		let detents = wheel_detents(dx, dy)?;
 		self.gesture(target, Modifiers::default(), &[], None, true, |this| {
 			this.warp(x, y)?;
 			let Some((&(horizontal, value), earlier)) = detents.split_last() else {
@@ -843,7 +850,7 @@ impl Mpx {
 			pointer.then_some(Route {
 				slave:  self.pointer_slave,
 				master: self.master_pointer,
-				suffix: " uinput pointer",
+				suffix: pointer_suffix(self.probe.is_some()),
 				device: "pointer",
 			}),
 			self.keyboard.as_ref().map(|keyboard| Route {
@@ -1000,7 +1007,7 @@ impl Mpx {
 	fn create_keyboard(&self) -> CoreResult<VirtualKeyboard> {
 		let device_name = format!("{} uinput keyboard", self.name);
 		let device = UInputDevice::keyboard(&device_name)?;
-		let slave = wait_for_slave(&self.conn, &device_name, DeviceType::SLAVE_KEYBOARD, None)?;
+		let slave = wait_for_slave(&self.conn, &device_name, DeviceType::SLAVE_KEYBOARD)?;
 		attach(&self.conn, slave, self.master_keyboard)?;
 		select_raw(
 			&self.conn,
@@ -1111,7 +1118,7 @@ impl Drop for Mpx {
 		// park and free the pair only once the server has dropped them, so a late
 		// motion or release never lands at the park corner or under the next
 		// holder.
-		let pointer_name = format!("{} uinput pointer", self.name);
+		let pointer_name = format!("{}{}", self.name, pointer_suffix(self.probe.is_some()));
 		let keyboard_name = format!("{} uinput keyboard", self.name);
 		let mut slaves = vec![(self.pointer_slave, pointer_name.as_str())];
 		if let Some(mut keyboard) = self.keyboard.take() {
@@ -1183,15 +1190,17 @@ fn relative_steps(path: &[(i16, i16)]) -> Vec<(i32, i32)> {
 	steps
 }
 
-/// One `(horizontal, evdev value)` per wheel detent. evdev `REL_WHEEL` is
-/// positive up and `REL_HWHEEL` positive right.
-fn wheel_detents(dx: f64, dy: f64) -> Vec<(bool, i32)> {
-	let vertical = dy.abs().round() as usize;
-	let horizontal = dx.abs().round() as usize;
-	let mut detents = Vec::with_capacity(vertical + horizontal);
-	detents.extend(std::iter::repeat_n((false, if dy > 0.0 { -1 } else { 1 }), vertical));
-	detents.extend(std::iter::repeat_n((true, if dx > 0.0 { 1 } else { -1 }), horizontal));
+/// One `(horizontal, evdev value)` per wheel detent of a scroll by `(dx, dy)`
+/// pixels. evdev `REL_WHEEL` is positive up and `REL_HWHEEL` positive right.
+fn wheel_detents(dx: f64, dy: f64) -> CoreResult<Vec<(bool, i32)>> {
+	let (horizontal, vertical) = scroll_notches(dx, dy)?;
+	let mut detents =
+		Vec::with_capacity((vertical.unsigned_abs() + horizontal.unsigned_abs()) as usize);
 	detents
+		.extend(std::iter::repeat_n((false, -vertical.signum()), vertical.unsigned_abs() as usize));
+	detents
+		.extend(std::iter::repeat_n((true, horizontal.signum()), horizontal.unsigned_abs() as usize));
+	Ok(detents)
 }
 
 fn hierarchy_len(payload_bytes: usize) -> u16 {
@@ -1244,14 +1253,20 @@ fn find_masters(conn: &RustConnection, name: &str) -> CoreResult<(u16, u16)> {
 	}
 }
 
+/// The name of the session's pointer after the session's own: a pointer
+/// plugged after the probe (see [`Mpx::create`]) is named apart from it, so a
+/// probe the server re-adds under a freed id is never taken for it.
+const fn pointer_suffix(replugged: bool) -> &'static str {
+	if replugged {
+		" uinput routed"
+	} else {
+		" uinput pointer"
+	}
+}
+
 /// Polls until the server hot-added the uinput device `name` as a slave
-/// (attached to the core master, or floating), other than `other`.
-fn wait_for_slave(
-	conn: &RustConnection,
-	name: &str,
-	type_: DeviceType,
-	other: Option<u16>,
-) -> CoreResult<u16> {
+/// (attached to the core master, or floating).
+fn wait_for_slave(conn: &RustConnection, name: &str, type_: DeviceType) -> CoreResult<u16> {
 	let deadline = Instant::now() + SLAVE_BIND_TIMEOUT;
 	loop {
 		control::check()?;
@@ -1260,7 +1275,6 @@ fn wait_for_slave(
 			.find(|info| {
 				info.name == name.as_bytes()
 					&& (info.type_ == type_ || info.type_ == DeviceType::FLOATING_SLAVE)
-					&& Some(info.deviceid) != other
 			})
 			.map(|info| info.deviceid)
 		{
@@ -2203,6 +2217,18 @@ mod tests {
 			"a later device under the freed id"
 		);
 		assert_eq!(seat_of(None, "OMP MPX v2.a", &route), Seat::Gone);
+		let pointer =
+			Route { slave: 12, master: 20, suffix: pointer_suffix(true), device: "pointer" };
+		let probe = format!("OMP MPX v2.a{}", pointer_suffix(false));
+		assert_eq!(
+			seat_of(
+				Some(&info(20, DeviceType::SLAVE_POINTER, true, &probe)),
+				"OMP MPX v2.a",
+				&pointer
+			),
+			Seat::Gone,
+			"the session's probe under the id of the pointer plugged after it"
+		);
 	}
 
 	/// Two override-redirect windows selecting XI2 key and button presses of
@@ -2620,13 +2646,20 @@ mod tests {
 	}
 
 	#[test]
-	fn wheel_detents_follow_x_button_directions() {
+	fn wheel_detents_follow_x_button_directions_in_pixels() {
 		// X: dy > 0 is button 5 (down) = REL_WHEEL -1; dx > 0 is button 7
-		// (right) = REL_HWHEEL +1.
-		assert_eq!(wheel_detents(0.0, 2.0), vec![(false, -1), (false, -1)]);
-		assert_eq!(wheel_detents(0.0, -1.0), vec![(false, 1)]);
-		assert_eq!(wheel_detents(1.0, 0.0), vec![(true, 1)]);
-		assert_eq!(wheel_detents(-1.0, 0.0), vec![(true, -1)]);
-		assert!(wheel_detents(0.2, -0.4).is_empty());
+		// (right) = REL_HWHEEL +1. One detent per 100 px, at least one.
+		assert_eq!(wheel_detents(0.0, 200.0).unwrap(), vec![(false, -1), (false, -1)]);
+		assert_eq!(wheel_detents(0.0, -100.0).unwrap(), vec![(false, 1)]);
+		assert_eq!(wheel_detents(1.0, 0.0).unwrap(), vec![(true, 1)]);
+		assert_eq!(wheel_detents(-149.0, 0.0).unwrap(), vec![(true, -1)]);
+		assert!(wheel_detents(0.0, 0.0).unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_oversized_scroll_is_refused_before_any_detent() {
+		assert_eq!(wheel_detents(0.0, 27_300.0).unwrap().len(), 273);
+		assert!(wheel_detents(0.0, 27_400.0).is_err());
+		assert!(wheel_detents(f64::INFINITY, 0.0).is_err());
 	}
 }

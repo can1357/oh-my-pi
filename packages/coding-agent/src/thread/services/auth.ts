@@ -155,6 +155,8 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 	const view: UsageProvider = {
 		id: provider.id,
 		cacheVersion: provider.cacheVersion,
+		onDemandOnly: provider.onDemandOnly,
+		minRefreshIntervalMs: provider.minRefreshIntervalMs,
 		validatesCredentials: provider.validatesCredentials,
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
@@ -276,6 +278,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"usage.reports": (storage, options) =>
 			storage.usage.reports({
 				provider: options?.provider,
+				background: options?.background,
 				signal: options?.signal,
 				baseUrlResolver: tableResolver(options?.baseUrls),
 			}),
@@ -349,19 +352,26 @@ function hookOptions(wire: WireSlowModeHookOptions): AnthropicSlowModeHookOption
 	};
 }
 
-const serveSlowModeLane: RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> = {
-	isActive: (lane, now) => lane.isActive(now),
-	activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
-	allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
-	wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
-	status: (lane, now, lowPriority) => lane.status(now, lowPriority),
-	availability: (lane, now) => lane.availability(now),
-	accept: (lane, now) => lane.accept(now),
-	stop: (lane, reason, now) => lane.stop(reason, now),
-	reset: lane => lane.reset(),
-	observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
-	onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
-};
+function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> {
+	return {
+		isActive: (lane, now) => lane.isActive(now),
+		activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
+		allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
+		wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
+		status: (lane, now, lowPriority) => lane.status(now, lowPriority),
+		availability: (lane, now) => lane.availability(now),
+		accept: (lane, now) => lane.accept(now),
+		stop: (lane, reason, now) => lane.stop(reason, now),
+		reset: lane => lane.reset(),
+		observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
+		onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
+		onStatusChange: (lane, listener) =>
+			trackWorkerSubscription(
+				state.subscriptions,
+				lane.onStatusChange(() => settleQuietly(listener())),
+			),
+	};
+}
 
 /** Main-side implementation of {@link ModelRegistryProtocol} for one worker. */
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
@@ -488,7 +498,7 @@ export const authService: ThreadService = {
 		link.exportClass<AnthropicSlowModeController, SlowModeLaneProtocol>(
 			SLOW_MODE_LANE_KIND,
 			(value): value is AnthropicSlowModeController => value instanceof AnthropicSlowModeController,
-			serveSlowModeLane,
+			serveSlowModeLane(peerState(link)),
 		);
 	},
 
