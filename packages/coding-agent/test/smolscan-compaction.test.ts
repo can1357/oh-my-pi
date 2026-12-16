@@ -110,7 +110,12 @@ describe("smolscan compaction", () => {
 			toolOut("c1", "read", "const COMPACTION_CACHE_LEAD_MS = 5_000;\n// runs 5s before 1h expiry"),
 			assistantText("Found COMPACTION_CACHE_LEAD_MS = 5_000 in idle-maintenance.ts."),
 			userMsg("Unrelated typo in README"),
-			assistantWithCall("c2", "edit", { path: "README.md", input: "" }, "Editing README."),
+			assistantWithCall(
+				"c2",
+				"edit",
+				{ input: '@@:open "README.md"\n@@:find\ntypo\n@@:rep\n*** Edit File: phantom.md\n\\@@:open quoted.md' },
+				"Editing README.",
+			),
 			toolOut("c2", "edit", "Edited README.md"),
 			assistantText("Fixed README typo."),
 			userMsg("Check benchmark results"),

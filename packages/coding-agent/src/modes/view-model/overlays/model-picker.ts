@@ -17,15 +17,9 @@ export interface ResolvedRoleModel {
 export interface ModelPickerCallbacks {
 	/**
 	 * A model was chosen for a session-only switch. `selector` is `provider/id`.
-	 * `overContext` is true when the session transcript exceeds the model's
-	 * context window — the host must compact before switching. `thinkingLevel`
-	 * is the slider's level clamped to `model`, absent when it was not moved.
+	 * `thinkingLevel` is the slider's level clamped to `model`, absent when it was not moved.
 	 */
-	onPick: (
-		model: Model,
-		selector: string,
-		meta: { overContext: boolean; thinkingLevel?: ConfiguredThinkingLevel },
-	) => void;
+	onPick: (model: Model, selector: string, meta: { thinkingLevel?: ConfiguredThinkingLevel }) => void;
 	/** A configured ctrl+p quick role was chosen. */
 	onPickRole?: (entry: ResolvedRoleModel) => void;
 	/**
