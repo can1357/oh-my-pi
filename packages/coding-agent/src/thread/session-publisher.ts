@@ -76,6 +76,7 @@ import {
 	SESSION_STATE_READERS as read,
 	type SessionBridgeClient,
 	type SessionEntriesDelta,
+	type SessionEventFrame,
 	type SessionHostProtocol,
 	type SessionQueuedEntry,
 	type SessionRunState,
@@ -91,6 +92,9 @@ import {
 /** Cadence of the mirrored request's counters; milestones push immediately. */
 const REQUEST_TICK_MS = 1_000;
 
+/** Bound one burst even if a provider emits a long uninterrupted sequence of deltas. */
+const STREAM_BATCH_LIMIT = 32;
+
 /** Full state of a local session, as published to main (see {@link PublishedSessionState}). */
 export function captureSessionState(session: AgentSession): PublishedSessionState {
 	const extensionRoots = session.extensionRootsProvider;
@@ -98,7 +102,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
-		hasPendingWake: read.hasPendingWake(session),
+		pendingWake: session.pendingWake,
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),
 		streamMessage: read.streamMessage(session),
@@ -213,6 +217,8 @@ export class SessionPublisher {
 	#ratePending = 0;
 	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
 	#streamBase: AgentMessage | undefined;
+	#streamEvents: SessionEventFrame[] | undefined;
+	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
@@ -232,6 +238,7 @@ export class SessionPublisher {
 		this.#publishedSource = session.messages;
 		this.#published = [...this.#publishedSource];
 		const jobs = session.asyncJobManager;
+		const registry = session.agentRegistry;
 		bridge.remote.notify("opened", {
 			key: this.#key,
 			agentId: session.getAgentId(),
@@ -240,6 +247,7 @@ export class SessionPublisher {
 			messages: toWireData(this.#published),
 			modelRegistry: isRpcProxy(session.modelRegistry) ? session.modelRegistry : null,
 			asyncJobManager: jobs && isRpcProxy(jobs) ? jobs : null,
+			agentRegistry: registry && isRpcProxy(registry) ? registry : null,
 		});
 		this.#gate = {
 			claim: (_queue, candidates) => this.#claimQueued(candidates),
@@ -264,6 +272,7 @@ export class SessionPublisher {
 	flush(): void {
 		this.#scheduled = false;
 		if (this.#closed) return;
+		this.#flushStreamEvents();
 		try {
 			this.#publishMessages();
 			if (this.#watched && this.#view) this.#publishEntries();
@@ -286,6 +295,7 @@ export class SessionPublisher {
 
 	/** Start or stop forwarding the full event stream and the view state. */
 	watch(on: boolean): void {
+		this.#flushStreamEvents();
 		this.#watched = on;
 		if (on) {
 			this.flush();
@@ -340,6 +350,7 @@ export class SessionPublisher {
 
 	#publishRequest(trace: RequestTrace): void {
 		if (this.#closed) return;
+		this.#flushStreamEvents();
 		const state: RequestTraceState = trace.capture();
 		try {
 			this.#bridge.remote.notify("request", this.#key, state);
@@ -395,18 +406,50 @@ export class SessionPublisher {
 			return;
 		}
 		if (!tick || this.#scheduled) this.flush();
+		if (event.type === "message_update") {
+			try {
+				const frame: SessionEventFrame = [this.#wireEvent(event), this.#tokenRateUpdate(event)];
+				if (this.#streamEvents) {
+					this.#streamEvents.push(frame);
+					if (this.#streamEvents.length === STREAM_BATCH_LIMIT) this.#flushStreamEvents();
+				} else {
+					this.#streamEvents = [frame];
+					// Drain in the next event-loop turn, after this turn's stream-iterator microtasks.
+					this.#streamImmediate = setImmediate(() => this.#flushStreamEvents());
+				}
+			} catch (error) {
+				this.#flushStreamEvents();
+				this.#eventFailed(event.type, error);
+			}
+			return;
+		}
+		this.#flushStreamEvents();
 		try {
 			this.#bridge.remote.notify("event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
 		} catch (error) {
-			// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
-			this.#rateRevision = -1;
-			this.#streamBase = undefined;
-			logger.warn("SessionPublisher failed to forward an event", {
-				key: this.#key,
-				type: event.type,
-				error: String(error),
-			});
+			this.#eventFailed(event.type, error);
 		}
+	}
+
+	#flushStreamEvents(): void {
+		const events = this.#streamEvents;
+		if (!events) return;
+		this.#streamEvents = undefined;
+		clearImmediate(this.#streamImmediate);
+		this.#streamImmediate = undefined;
+		try {
+			if (events.length === 1) this.#bridge.remote.notify("event", this.#key, ...events[0]!);
+			else this.#bridge.remote.notify("streamEvents", this.#key, events);
+		} catch (error) {
+			this.#eventFailed("message_update", error);
+		}
+	}
+
+	#eventFailed(type: AgentSessionEvent["type"], error: unknown): void {
+		// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
+		this.#rateRevision = -1;
+		this.#streamBase = undefined;
+		logger.warn("SessionPublisher failed to forward an event", { key: this.#key, type, error: String(error) });
 	}
 
 	/** `event` as forwarded: a streamed update patches the message main received last. */
@@ -447,6 +490,7 @@ export class SessionPublisher {
 			const id = publishedQueuedMessageId(message);
 			if (id !== undefined) ids.push(id);
 		}
+		if (ids.length > 0) this.#flushStreamEvents();
 		const restored = new Set(ids.length > 0 ? this.#bridge.remote.callSync("claimQueued", this.#key, ids) : []);
 		const dropped = new Set<AgentMessage>();
 		for (let i = 0; i < candidates.length && restored.size > 0; i++) {
@@ -681,6 +725,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
+	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>

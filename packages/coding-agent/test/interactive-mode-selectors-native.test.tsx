@@ -130,6 +130,18 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(h.mode.shell.transcript.blocks().length).toBeGreaterThan(blocks);
 	});
 
+	it("/debug closes once a click on the folded composer takes the keys back: a menu, not a question", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showDebugSelector();
+		overComposer(ui);
+
+		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("editor", "input").id });
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
+		ui.type("x");
+		expect(ui.node("editor", "input").p.text).toBe("x");
+	});
+
 	it("a click on the folded composer gives it the keys under a dialog, which stays; the dialog takes them back", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		const picked = h.mode.showHookSelector("Pick a fruit", ["Apple", "Banana"]);

@@ -407,6 +407,7 @@ export class AppFrame {
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
+					editPaste={() => this.shell.native()}
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon

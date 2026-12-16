@@ -1553,6 +1553,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	get viewSession(): AgentViewSession {
 		return this.#focusController.target ?? this.session;
 	}
+	commandSession(): AgentSession | undefined {
+		const session = this.viewSession;
+		if (isLocalAgentSession(session)) return session;
+		this.showWarning("That command is unavailable for a subagent running on a worker thread");
+		return undefined;
+	}
 	get assistantImagesVisible(): boolean {
 		return this.#display.showImages();
 	}
@@ -4288,6 +4294,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			includeLiveTranscript: true,
 		});
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running

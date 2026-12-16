@@ -286,14 +286,23 @@ describe("cards", () => {
 
 describe("file:line chips", () => {
 	it.each([
-		["see foo.ts:42 now", "see [F]\u00a0foo.ts:42 now"],
-		["`./a/b.rs:3:7`", "[F]\u00a0./a/b.rs:3:7"],
-		["(src/x.ts:4-9)", "([F]\u00a0src/x.ts:4-9)"],
-		["`view/file/disk.rs:108,234`", "[F]\u00a0view/file/disk.rs:108,234"],
-		["see a.rs:3-5,9, then", "see [F]\u00a0a.rs:3-5,9, then"],
-		["Fixed foo.ts:42.", "Fixed [F]\u00a0foo.ts:42."],
+		["see foo.ts:42 now", "see ts\u00a0foo.ts:42 now"],
+		["`./a/b.rs:3:7`", "rs\u00a0./a/b.rs:3:7"],
+		["(src/x.ts:4-9)", "(ts\u00a0src/x.ts:4-9)"],
+		["`view/file/disk.rs:108,234`", "rs\u00a0view/file/disk.rs:108,234"],
+		["see a.rs:3-5,9, then", "see rs\u00a0a.rs:3-5,9, then"],
+		["Fixed foo.ts:42.", "Fixed ts\u00a0foo.ts:42."],
+		["src/cache.custom:2", "[F]\u00a0src/cache.custom:2"],
 	])("chips %s", (source, expected) => {
 		expect(rows(source, 80)).toEqual([expected]);
+	});
+
+	it("draws the Rust glyph from the active preset", () => {
+		const location = "crates/term/src/surface/wire.rs:133";
+		const render = (symbolPreset: "nerd" | "unicode") =>
+			rows(`\`${location}\``, 80, { theme: loadThemeSync("dark", { symbolPreset }) });
+		expect(render("nerd")).toEqual([`\u00a0${location}`]);
+		expect(render("unicode")).toEqual([`🦀\u00a0${location}`]);
 	});
 
 	it.each([
@@ -307,7 +316,7 @@ describe("file:line chips", () => {
 		"www.example.com/a.ts:3",
 		"```\nfoo.ts:42\n```",
 	])("leaves %s without a chip", source => {
-		expect(rows(source, 80).join("\n")).not.toContain("[F]");
+		expect(rows(source, 80).join("\n")).not.toContain("\u00a0");
 	});
 
 	it.each([
@@ -334,8 +343,8 @@ describe("file:line chips", () => {
 		// At 26 cells the second glyph fits on the first row and its label does not: it used to be left there alone.
 		const drawn = renderMarkdown("Chips: src/a.ts:915, src/b.ts:633,", 26, { theme: loadThemeSync("dark") });
 		expect(plainRows(drawn).map(row => row.trimEnd())).toEqual([
-			"Chips: 📄\u00a0src/a.ts:915,",
-			"📄\u00a0src/b.ts:633,",
+			"Chips: 🟦\u00a0src/a.ts:915,",
+			"🟦\u00a0src/b.ts:633,",
 		]);
 	});
 

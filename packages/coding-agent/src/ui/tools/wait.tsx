@@ -6,8 +6,9 @@
  * jobs  3 done  1 failed` (or `5 jobs settled`, `2 running agents — no
  * jobs`) over one wrapping row of job tiles (running first, then failed,
  * cancelled, done; longest first) and a row per agent outside job control.
- * A single job instead lends its name to the disclosure and its output to
- * the body, without a tile. A wait cut short by a message says so; a wait with nothing to show says
+ * A single job other than a subagent instead lends its name to the disclosure and its output to
+ * the body, without a tile; a subagent keeps its tile, which opens its chat. A wait cut short by a
+ * message says so; a wait with nothing to show says
  * why, unless it just ran out its time (`expired`): its card has no body and
  * the head strikes its icon through. A click on a command or eval job's tile
  * shows its output under the tiles in a run box (live while the job runs, its
@@ -181,7 +182,7 @@ function JobConsole(props: {
 }): JSXNode {
 	const { job, run, live, outputOnly } = props;
 	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
-	const output = (job.type === "task" ? unwrapTaskResult(run.output) : run.output).trimEnd();
+	const output = run.output.trimEnd();
 	return (
 		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
 			{!outputOnly && run.step && (
@@ -315,7 +316,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 	const context = (state.renderContext ?? {}) as WaitContext;
 	const term = { look: "wait", spinning, wait: jobsTerm(result) };
 	const single = jobs.length === 1 && agents.length === 0 ? jobs[0] : undefined;
-	if (single) {
+	if (single && single.type !== "task") {
 		return {
 			label: tileTitle(jobTile(single, live)),
 			tone,

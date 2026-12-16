@@ -10,7 +10,15 @@ import {
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	logger,
+	prompt,
+	stringProperty,
+	structuredCloneJSON,
+	untilAborted,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -539,6 +547,8 @@ interface RenderedHead {
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
 export interface PersistedHeadData {
+	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
+	readonly version?: string;
 	readonly modelKey: string;
 	readonly systemPrompt: string[];
 	readonly wire: WireTools | undefined;
@@ -568,9 +578,11 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			parameterHashes[name] = hash;
 		}
 	}
+	const version = typeof data.version === "string" ? data.version : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
+			version,
 			modelKey: data.modelKey,
 			systemPrompt,
 			wire: undefined,
@@ -591,6 +603,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	// Written by this module from `Agent.commitWireTools()`; the specs are replayed verbatim, not interpreted.
 	const restored = wire as unknown as WireTools;
 	return {
+		version,
 		modelKey: data.modelKey,
 		systemPrompt,
 		wire: restored,
@@ -1961,7 +1974,8 @@ export class SessionTools {
 			// A model change not yet reconciled (a model-dependent tool reconciling first): the incoming
 			// model's kept head decides, so a still-warm one is not overwritten.
 			if (head) return this.#host.headFoldAllowed(key, head.foldedAtSeq);
-			return !this.#host.persistedHead(model) || this.#host.headFoldAllowed(key, this.#restartSeq);
+			const persisted = this.#host.persistedHead(model);
+			return !persisted || this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted));
 		}
 		// A head no request has sent can be replaced for free.
 		return !head || !this.#headSent(head) || this.#host.headFoldAllowed(key, head.foldedAtSeq);
@@ -2016,7 +2030,8 @@ export class SessionTools {
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
+			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2116,9 +2131,19 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#restartSeq, parameterHashes: restored.parameterHashes },
+			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
 		);
 		this.#headDrift = true;
+	}
+
+	/**
+	 * The fold sequence a persisted head counts as folded at: the restart, so a fold needs a forced event
+	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
+	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
+	 * this version renders different bytes, and an identical render keeps its cache.
+	 */
+	#persistedFoldedAtSeq(persisted: PersistedHead): number {
+		return persisted.version === VERSION ? this.#restartSeq : this.#restartSeq - 1;
 	}
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
@@ -2272,7 +2297,7 @@ export class SessionTools {
 			}
 		} else {
 			const persisted = this.#host.persistedHead(model);
-			if (persisted && !this.#host.headFoldAllowed(key, this.#restartSeq)) {
+			if (persisted && !this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))) {
 				this.#adoptPersistedHead(persisted);
 				return;
 			}
@@ -2885,6 +2910,14 @@ export class SessionTools {
 		});
 	}
 
+	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */
+	rediscoverSkills(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			await this.#rediscoverSkills();
+			this.#host.notifyCommandMetadataChanged();
+		});
+	}
+
 	async #rediscoverSkills(): Promise<void> {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
@@ -3125,8 +3158,10 @@ export class SessionTools {
 	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */
 	#carries(model: Model): boolean {
 		if (!carriesToolChanges(model) || this.#carryRefused.has(`${model.provider}\0${model.id}`)) return false;
-		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it.
-		return this.#heads.get(wireModelKey(model))?.wire?.dialect === undefined;
+		const wire = this.#heads.get(wireModelKey(model))?.wire;
+		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it. Pruned
+		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed.
+		return wire?.dialect === undefined && wire?.pruned !== true;
 	}
 
 	/**
