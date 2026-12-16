@@ -532,10 +532,23 @@ describe("resolveAgentModelPatterns", () => {
 		const select = (requestModel: string, settingsOverride: string) =>
 			resolveAgentModelSelection({ requestModel, settingsOverride, agentModel: ["@definition"], settings });
 
-		expect(select("", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: "override" });
-		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition" });
+		expect(select("", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: "override", explicit: true });
+		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition", explicit: true });
 		// An explicit selector carries no role identity, even when a role names the same model.
-		expect(select("openai/gpt-4o", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
+		expect(select("openai/gpt-4o", "@override")).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: undefined,
+			explicit: true,
+		});
+	});
+
+	test("marks selections inherited from the active session model as not explicit", () => {
+		const settings = roles({ default: SONNET });
+		expect(resolveAgentModelSelection({ activeModelPattern: "openai/gpt-4o", settings })).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: undefined,
+			explicit: false,
+		});
 	});
 
 	test.each<[string, string | undefined, Roles, string[]]>([
