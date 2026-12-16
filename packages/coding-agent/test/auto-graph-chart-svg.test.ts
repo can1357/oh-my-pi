@@ -1149,6 +1149,24 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
 	});
 
+	it("rejects a heatmap viewport that leaves no usable row-label gutter", () => {
+		const services = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
+		const values = [1234, 5678, 2345, 6789, 3456, 7890, 4567, 8765, 5432, 1987];
+		const table = analyzeTable(
+			["Service", ...Array.from({ length: 10 }, (_, at) => `M${at + 1}`)],
+			services.map((service, row) => [
+				service,
+				...values.map((_, at) => String(values[(at + row) % values.length])),
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("heatmap");
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec);
+		for (const service of services) expect(svg).toContain(`>${service}</text>`);
+		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+	});
+
 	it("fits heatmap figures inside their columns at a narrow viewport", () => {
 		const table = analyzeTable(
 			["Service", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
@@ -1249,6 +1267,49 @@ describe("chart width", () => {
 			},
 		};
 		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("fits small-multiple headings to their measured panel width", () => {
+		const table = analyzeTable(
+			["Metric", "Build A", "Build B", "Build C"],
+			[
+				["Startup latency", "1 ms", "2 ms", "3 ms"],
+				["Maximum memory utilization", "1 MiB", "2 MiB", "3 MiB"],
+				["Peak RSS", "2 MiB", "3 MiB", "1 MiB"],
+				["Disk footprint", "3 MiB", "1 MiB", "2 MiB"],
+				["Compile time", "2 ms", "3 ms", "1 ms"],
+				["Request p95", "3 ms", "1 ms", "2 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: true });
+		const spec = buildChart(table, plan)!;
+		const full = "Maximum memory utilization";
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const advances: Record<string, number> = {
+			M: 0.87,
+			x: 0.82,
+			i: 0.28,
+			m: 0.98,
+			" ": 0.32,
+			e: 0.62,
+			r: 0.53,
+			y: 0.6,
+			t: 0.4,
+			l: 0.28,
+			"…": 0.7,
+		};
+		for (const viewport of [320, 366]) {
+			const svg = renderChartSvg(spec, { width: viewport });
+			const heading = [...svg.matchAll(/<text ([^>]*)>(Maximum[^<]*)<\/text>/g)]
+				.filter(([, attrs]) => attrs!.includes('font-weight="600"') && attrs!.includes('font-size="11"'))
+				.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+				.at(0);
+			expect(heading).toBeDefined();
+			const width = [...heading!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11 * 1.25;
+			expect(heading!.x + width).toBeLessThanOrEqual(viewport);
+			expect(heading!.content.endsWith("…")).toBe(true);
+		}
 	});
 
 	it("reflows small-multiple panels for a narrow viewport so bars stay proportional", () => {

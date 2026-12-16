@@ -135,6 +135,8 @@ const MAX_WRAP_ROWS = 12;
 const WIDE_LABEL_WIDTH = 260;
 /** Share of the viewport available for row labels, badges and the status matrix. */
 const LABEL_COLUMN_SHARE = 1 / 2;
+/** Narrowest category column that still holds a short clipped name. */
+const MIN_LABEL_COLUMN = 4 * LABEL_SIZE * ADVANCE;
 /** Horizontal gap after the group name and after the label column. */
 const LABEL_GAP = 10;
 /** Longest group name in a label column; its members beside it keep {@link MAX_LABEL_CHARS}. */
@@ -3033,8 +3035,8 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		: spec.width - 2 * PAD - 10 - series.length * (MIN_BAR_ROOM + FIGURE_GAP + MIN_GRID_FIGURE_ROOM);
 	requireChartWidth(
 		spec.width,
-		spec.width - labelLimit,
-		heat ? "this heatmap's series columns" : "this small-multiples chart's bars and figures",
+		spec.width - labelLimit + (heat ? MIN_LABEL_COLUMN : 0),
+		heat ? "this heatmap's row labels and series columns" : "this small-multiples chart's bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
 	const left = PAD + layout.width + 10;
@@ -3508,7 +3510,13 @@ function drawPanels(spec: RenderSpec): Layer {
 	series.forEach((entry, index) => {
 		const x = PAD + (index % across) * (panelWidth + gap);
 		const y = top + Math.floor(index / across) * panelHeight;
-		parts.push(text(x, y + 6, clip(entry.name, titleChars), { size: TICK_SIZE, fill: "fg", weight: 600 }));
+		parts.push(
+			text(x, y + 6, fitText(entry.name, panelWidth / SEMIBOLD_WIDTH, TICK_SIZE), {
+				size: TICK_SIZE,
+				fill: "fg",
+				weight: 600,
+			}),
+		);
 		const textWidth = panelText[index]!;
 		const barSpace = Math.max(0, panelWidth - textWidth - 6 - (entry.best === undefined ? 0 : BEST_WIDTH));
 		const scale = panelScale(
@@ -5616,7 +5624,7 @@ function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth 
 		}
 	}
 	const memberOffset = headWidth + gap;
-	const width = Math.min(budget, Math.max(4 * LABEL_SIZE * ADVANCE, memberOffset + widest)) + badges + matrix;
+	const width = Math.min(budget, Math.max(MIN_LABEL_COLUMN, memberOffset + widest)) + badges + matrix;
 	return { width, lines, heads, badges, memberOffset };
 }
 
