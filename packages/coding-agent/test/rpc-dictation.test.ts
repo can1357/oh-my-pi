@@ -295,18 +295,6 @@ describe("RpcDictationBridge", () => {
 		expect(next.state).toBe("recording");
 	});
 
-	test("cancel overtakes a pending start: the start fails and the slot is released", async () => {
-		const controller = new FakeController();
-		controller.pendingStart = true;
-		const { bridge, frames } = harness(controller);
-		const rejected = bridge.start("pending").catch((error: unknown) => error);
-		bridge.cancel();
-		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
-		expect(controller.disposed).toBe(true);
-		expect(bridge.active).toBe(false);
-		expect(frames).toEqual([state("pending", "starting"), end("pending", "")]);
-	});
-
 	test("rejects malformed or oversized capture IDs without opening a capture", async () => {
 		const { bridge, frames } = harness(new FakeController());
 		for (const id of ["", "   ", "x".repeat(129), undefined]) {
@@ -818,5 +806,22 @@ describe("dictation over RPC", () => {
 		expect(replies.get("cancel")).toMatchObject(ok());
 		expect(h.ends("slow")).toEqual([end("slow", "")]);
 		expect(await h.stoppedState()).toEqual({ state: "idle" });
+		// The cancelled start released the slot: a subsequent capture starts, then is stopped while still opening.
+		await h.send({ id: "restart", ...start("next") });
+		const nextStart = await h.until(
+			frame =>
+				(frame.type === "dictation_state" && frame.captureId === "next") ||
+				(frame.type === "response" && frame.id === "restart"),
+		);
+		expect(nextStart).toMatchObject(state("next", "starting"));
+		await h.send({ id: "stop-next", ...STOP });
+		const nextReplies = new Map<unknown, Frame>();
+		while (nextReplies.size < 2) {
+			const frame = await h.receive();
+			if (frame.type === "response") nextReplies.set(frame.id, frame);
+		}
+		expect(nextReplies.get("restart")).toMatchObject({ success: false, error: expect.stringContaining("cancelled") });
+		expect(nextReplies.get("stop-next")).toMatchObject(ok({ text: "" }));
+		expect(h.ends("next")).toEqual([end("next", "")]);
 	}, 60_000);
 });
