@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { editSessionModelRole } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
