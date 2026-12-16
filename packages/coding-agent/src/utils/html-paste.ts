@@ -189,8 +189,30 @@ function displayStartsLine(value: string): boolean | undefined {
 	return undefined;
 }
 
-/** In preformatted text, the winning recognized display declaration overrides the tag's line behavior. */
-function startsLine(node: TurndownNode): boolean {
+/**
+ * Whether a CSS-wide `display` keyword starts a line on `node`; undefined for other values.
+ * Without stylesheets, `revert` and `revert-layer` fall back to the tag's default display.
+ */
+function cssWideStartsLine(value: string, node: TurndownNode, parentStartsLine: boolean): boolean | undefined {
+	switch (value) {
+		case "initial":
+		case "unset":
+			return false;
+		case "revert":
+		case "revert-layer":
+			return LINE_ELEMENTS[node.nodeName] === true;
+		case "inherit":
+			return parentStartsLine;
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * In preformatted text, the winning recognized display declaration overrides the tag's line behavior.
+ * `parentStartsLine` is the parent's resolved behavior, which `display: inherit` takes.
+ */
+function startsLine(node: TurndownNode, parentStartsLine: boolean): boolean {
 	let block = LINE_ELEMENTS[node.nodeName] === true;
 	const style = node.getAttribute("style");
 	if (!style) return block;
@@ -201,7 +223,7 @@ function startsLine(node: TurndownNode): boolean {
 		const priority = IMPORTANT.exec(declaration);
 		if (important && !priority) continue;
 		const value = (priority ? declaration.slice(0, priority.index).trimEnd() : declaration).toLowerCase();
-		const display = displayStartsLine(value);
+		const display = cssWideStartsLine(value, node, parentStartsLine) ?? displayStartsLine(value);
 		if (display === undefined) continue;
 		block = display;
 		// Later recognized declarations win at equal priority.
@@ -221,7 +243,7 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 		atLineStart = text.endsWith("\n");
 	}
 
-	function walk(parent: TurndownNode): void {
+	function walk(parent: TurndownNode, parentStartsLine: boolean): void {
 		for (const child of Array.from(parent.childNodes)) {
 			if (child.nodeType === 3) {
 				append(child.textContent ?? "");
@@ -235,20 +257,32 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 						? image(child, images)
 						: (child.getAttribute("alt") ?? ""),
 				);
-			} else if (startsLine(child)) {
+			} else if (startsLine(child, parentStartsLine)) {
 				if (!atLineStart) append("\n");
 				const before = out.length;
-				walk(child);
+				walk(child, true);
 				// Preserve empty lines, but don't double a closing <br>.
 				if (out.length === before || !atLineStart) append("\n");
 			} else {
-				walk(child);
+				walk(child, false);
 			}
 		}
 	}
 
-	walk(node);
+	walk(node, resolvedStartsLine(node));
 	return out;
+}
+
+/** The line behavior of `node` resolved from its outermost element ancestor down, each style in the chain parsed once. */
+function resolvedStartsLine(node: TurndownNode): boolean {
+	if (node.nodeType !== 1) return false;
+	const chain: TurndownNode[] = [];
+	for (let element: TurndownNode | null = node; element?.nodeType === 1; element = element.parentNode) {
+		chain.push(element);
+	}
+	let block = false;
+	for (let index = chain.length - 1; index >= 0; index--) block = startsLine(chain[index], block);
+	return block;
 }
 
 /** A slot for `img`'s `data:` image, appended to `images`; its `alt` when the URL holds no image. */

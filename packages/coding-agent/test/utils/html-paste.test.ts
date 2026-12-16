@@ -93,8 +93,40 @@ describe("htmlToPaste", () => {
 		["display:inline!important;display:block!important", "first\nsecond\nlast"],
 		["display:block;display:inline", "firstsecondlast"],
 		["display:INLINE ! IMPORTANT;display:block", "firstsecondlast"],
+		["display:inline;display:revert", "first\nsecond\nlast"],
+		["display:inline;display:revert-layer", "first\nsecond\nlast"],
+		["display:inline;display:inherit", "first\nsecond\nlast"],
+		["display:block;display:initial", "firstsecondlast"],
+		["display:block;display:unset", "firstsecondlast"],
+		["display:inline!important;display:revert", "firstsecondlast"],
 	])("uses the effective line break for %s", (style, text) => {
 		const html = `<div style="white-space:pre">first<div style="${style}">second</div>last</div>`;
 		expect(htmlToPaste(html)).toEqual([text]);
+	});
+
+	it.each([
+		['<pre>first<div style="display:inline;display:revert">second</div>last</pre>', "first\nsecond\nlast"],
+		['<pre>first<span style="display:block;display:revert">second</span>last</pre>', "firstsecondlast"],
+		['<pre>a<span style="display:inline">b<div style="display:inherit">c</div></span>d</pre>', "abcd"],
+		[
+			'<pre>a<div style="display:inherit"><div style="display:inherit">b</div></div>' +
+				'<span style="display:inline"><div style="display:inherit"><div style="display:inherit">c</div></div></span>d</pre>',
+			"a\nb\ncd",
+		],
+		['<p>x</p><div style="white-space:pre;display:inline">a<div style="display:inherit">b</div>c</div>', "x\n\nabc"],
+		[
+			'<p>x</p><div style="white-space:pre">a<div style="display:inline;display:inherit">b</div>c</div>',
+			"x\n\na\nb\nc",
+		],
+	])("resolves CSS-wide display keywords in %s", (html, text) => {
+		expect(htmlToPaste(html)).toEqual([text]);
+	});
+
+	it("resolves deeply nested repeated inherit declarations", () => {
+		// Deep enough that resolving each declaration through its ancestors exceeds the test timeout.
+		const depth = 16;
+		const open = '<div style="display:inherit;display:inherit;display:inherit">'.repeat(depth);
+		const html = `<pre>a<span style="display:inline">${open}b${"</div>".repeat(depth)}</span>c</pre>`;
+		expect(htmlToPaste(html)).toEqual(["abc"]);
 	});
 });
