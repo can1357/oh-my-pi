@@ -2723,7 +2723,12 @@ export class SessionManager {
 	}
 
 	#shouldHaveSessionFile(): boolean {
-		return this.#forceFileCreation || this.#fileIsCurrent || this.#historyContainsAssistantMessage();
+		return (
+			this.#forceFileCreation ||
+			this.#fileIsCurrent ||
+			this.#unpublishedRefusedRewrite ||
+			this.#historyContainsAssistantMessage()
+		);
 	}
 
 	/** Refresh the tracked live-journal identity after an own rewrite replaced the source or destination inode. */
