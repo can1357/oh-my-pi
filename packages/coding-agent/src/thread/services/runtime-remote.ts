@@ -13,7 +13,7 @@ import { ProjectMoveWriter } from "../../session/project-move-writer";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
-import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
+import { type RemoteObject, remoteClass, RpcClosedError, type RpcMethod } from "../rpc";
 import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
 
 /** Remote-object kind of a session tree's cost gate. */
@@ -248,8 +248,13 @@ export class RemoteArtifactManager
 	}
 
 	get sessionDir(): string | null {
-		const dir = this.#remote.callSync("sessionDir");
-		return dir === null ? null : remapMovePath(dir, this.#projectPaths);
+		try {
+			const dir = this.#remote.callSync("sessionDir");
+			return dir === null ? null : remapMovePath(dir, this.#projectPaths);
+		} catch (error) {
+			if (error instanceof RpcClosedError) return null;
+			throw error;
+		}
 	}
 
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {

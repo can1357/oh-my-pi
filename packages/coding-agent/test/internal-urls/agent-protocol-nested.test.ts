@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
+import { RpcClosedError } from "../../src/thread/rpc";
+import { RemoteArtifactManager } from "../../src/thread/services/runtime-remote";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { sessionResolveContext } from "../../src/internal-urls/context";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
@@ -114,10 +116,22 @@ async function runSharedRootCase({
 	const foreignStorage = new SubclassedFileStorage();
 	const initial = shared ? rootArtifactsDir : dir.join("custom");
 	const parent = new ArtifactManager(path.join(initial, "local"), initial);
+	const disconnected = new RemoteArtifactManager({
+		id: 1,
+		callSync() {
+			throw RpcClosedError.forLink("parent");
+		},
+		call() {
+			throw RpcClosedError.forLink("parent");
+		},
+		notify() {
+			throw RpcClosedError.forLink("parent");
+		},
+	});
 	let parentClosed = false;
 	const reader = fakeSession({ extra: { setIrcWakeTurnObserver: () => {} } }).session;
 	reader.sessionManager.getArtifactManager = () => parent;
-	reader.sessionManager.getArtifactsDir = () => (parentClosed ? rootArtifactsDir : parent.sessionDir);
+	reader.sessionManager.getArtifactsDir = () => (parentClosed ? disconnected : parent).sessionDir;
 	if (custom) reader.sessionManager.getStorage = () => storage;
 	registry.register({
 		id: "Reader",
@@ -161,7 +175,7 @@ async function runSharedRootCase({
 		taskDepth: 1,
 		getSessionFile: () => transcript,
 		getAgentSession: () => reader,
-		getArtifactsDir: () => (parentClosed ? rootArtifactsDir : parent.sessionDir),
+		getArtifactsDir: () => reader.sessionManager.getArtifactsDir(),
 		getArtifactManager: () => parent,
 		getSessionSpawns: () => "*",
 	});
