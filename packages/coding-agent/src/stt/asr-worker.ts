@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { errorMessage, getTinyModelsCacheDir, Serial } from "@oh-my-pi/pi-utils";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -265,15 +265,7 @@ function getSttRuntimeDir(): string {
 }
 
 /** Serializes pipeline loads so a cache-only warm's temporary env flags cannot affect a normal load. */
-let pipelineLoadQueue: Promise<void> = Promise.resolve();
-function enqueuePipelineLoad<T>(work: () => Promise<T>): Promise<T> {
-	const run = pipelineLoadQueue.then(work, work);
-	pipelineLoadQueue = run.then(
-		() => undefined,
-		() => undefined,
-	);
-	return run;
-}
+const pipelineLoads = new Serial();
 
 async function loadPipelineOnDevice(
 	transformers: TransformersRuntime,
@@ -284,7 +276,7 @@ async function loadPipelineOnDevice(
 	device: TinyModelDevice,
 	cacheOnly: boolean,
 ): Promise<WhisperPipeline> {
-	return enqueuePipelineLoad(async () => {
+	return pipelineLoads.run(async () => {
 		const env = cacheOnly ? transformers.env : undefined;
 		const previousLocal = env?.allowLocalModels;
 		const previousRemote = env?.allowRemoteModels;

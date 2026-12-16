@@ -1,5 +1,5 @@
 import * as os from "node:os";
-import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, Serial } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../daemon/build";
 import { daemonClient } from "../daemon/client";
 import {
@@ -100,7 +100,7 @@ interface Connection {
 	kept: boolean;
 	writer: FrameWriter;
 	/** Sends and keep-policy alignment run in call order on this connection. */
-	sendQueue: Promise<void>;
+	serial: Serial;
 }
 
 /** How often a host holding the process alive rechecks whether any work is still in flight. */
@@ -176,12 +176,14 @@ export class ModelWorkerHost<
 				this.#holdWhileBusy();
 				void connection.then(
 					open => {
-						void this.#enqueue(open, async () => {
-							await this.#alignKeep(open);
-							open.writer.write(encodeMessage(message));
-						}).catch(error => {
-							logger.debug(`${this.#options.name}: worker send failed`, { error: errorMessage(error) });
-						});
+						void open.serial
+							.run(async () => {
+								await this.#alignKeep(open);
+								open.writer.write(encodeMessage(message));
+							})
+							.catch(error => {
+								logger.debug(`${this.#options.name}: worker send failed`, { error: errorMessage(error) });
+							});
 					},
 					() => {
 						// Connection failure already settled every request.
@@ -217,7 +219,7 @@ export class ModelWorkerHost<
 		if (connection) {
 			try {
 				const open = await connection;
-				await this.#enqueue(open, () => this.#alignKeep(open));
+				await open.serial.run(() => this.#alignKeep(open));
 			} catch {
 				// Never connected; nothing to align.
 			}
@@ -225,15 +227,6 @@ export class ModelWorkerHost<
 		}
 		const last = this.#lastUnit;
 		if (last) await this.#callKeep(last.daemon, last.unitId, keepLoaded);
-	}
-
-	#enqueue(open: Connection, step: () => Promise<void>): Promise<void> {
-		const run = open.sendQueue.then(step, step);
-		open.sendQueue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
 	}
 
 	/** Register a pending request. */
@@ -325,8 +318,6 @@ export class ModelWorkerHost<
 			await this.#dispose(await connection);
 		} catch {
 			// Never connected, or the daemon is already gone.
-		} finally {
-			this.#unwatchDaemon();
 		}
 	}
 
@@ -403,6 +394,9 @@ export class ModelWorkerHost<
 
 	async #open(key: string, env: Record<string, string>, generation: number): Promise<Connection> {
 		const daemon = await daemonClient();
+		if (generation !== this.#generation) {
+			throw new Error(`${this.#options.name} worker connection superseded`);
+		}
 		this.#watchDaemonReconnect(daemon);
 		const capability = this.#speechVersion(daemon);
 		const replaceIf = await this.#shouldReplace(daemon, key, capability);
@@ -422,6 +416,10 @@ export class ModelWorkerHost<
 			policy: this.#options.smoke ? { idleMs: 0 } : undefined,
 			replaceIf,
 		});
+		if (generation !== this.#generation) {
+			if (lease) void daemon.release(lease).catch(() => {});
+			throw new Error(`${this.#options.name} worker connection superseded`);
+		}
 		let tunnel: DaemonTunnel;
 		try {
 			tunnel = await daemon.attach(unit.id);
@@ -457,7 +455,7 @@ export class ModelWorkerHost<
 			capability,
 			kept: capability >= SPEECH_MODULE_VERSION ? unit.policy.hold === "persist" : keepLoaded,
 			writer: new FrameWriter(tunnel),
-			sendQueue: Promise.resolve(),
+			serial: new Serial(),
 		};
 		this.#lastUnit = { daemon, unitId: unit.id };
 		await this.#alignKeep(open);
