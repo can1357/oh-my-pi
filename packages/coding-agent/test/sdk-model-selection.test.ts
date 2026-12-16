@@ -438,7 +438,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
 	});
 
-	test("does not select an out-of-scope subagent model registered after preflight", async () => {
+	test("fails rather than substituting the parent for an out-of-scope subagent model registered after preflight", async () => {
 		// Separate provider so the forbidden selector is a distinct exact model: with `runtime-provider`
 		// alone the fuzzy matcher would rebind it onto the allowed fallback and prove nothing.
 		const outOfScopeExtension: ExtensionFactory = pi => {
@@ -450,13 +450,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 		};
 		const { session, modelFallbackMessage } = await deferred("runtime-blocked-provider/runtime-model", {
-			extensions: [outOfScopeExtension],
+			extensions: [providerExtension, outOfScopeExtension],
 			taskDepth: 1,
 			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
-			modelPatternParentFallback: "runtime-blocked-provider/runtime-model",
+			// The parent's model is inside the scope: substituting it would run an excluded selection.
+			modelPatternParentFallback: RUNTIME_FALLBACK,
 		});
 		expect(session.model).toBeUndefined();
-		expect(modelFallbackMessage).toContain("not found");
+		expect(modelFallbackMessage).toContain("outside enabledModels");
 	});
 
 	test.each(["blocked", "allowed"])(

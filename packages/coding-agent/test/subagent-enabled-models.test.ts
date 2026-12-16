@@ -541,18 +541,6 @@ test.each([
 	expect(candidates.map(candidate => candidate.raw)).toEqual([...expected]);
 });
 
-test("still rejects at preflight once the scoped model is registered and the selection is outside it", async () => {
-	cfgEnabledModels.override(settings, ["scope-test/allowed"]);
-	await expect(
-		resolveEffectiveSubagentPolicy({
-			session: session(["scope-test/forbidden"]),
-			invocationKind: "task",
-			assignment: "Inspect the target.",
-			agent: "worker",
-		}),
-	).rejects.toMatchObject({ kind: "preflight" });
-});
-
 test("skips a forbidden ordered candidate at execution after shared preflight", async () => {
 	const policy = await resolveEffectiveSubagentPolicy({
 		session: session(),

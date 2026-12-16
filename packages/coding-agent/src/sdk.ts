@@ -4101,12 +4101,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				// A selector the catalog resolves outside the enabledModels scope is an exclusion, not a
+				// missing model: the child fails rather than running on its parent's model instead.
+				const scopeExcluded =
+					enabledPatterns.length > 0 &&
+					expandedModelPatterns.some(
+						({ pattern }) =>
+							parseModelPattern(
+								pattern,
+								modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+								matchPreferences,
+							).model !== undefined,
+					);
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
-				const parentFallback = options.modelPatternParentFallback
-					? parseModelPattern(options.modelPatternParentFallback, availableModels, matchPreferences)
-					: undefined;
-				if (parentFallback?.model) {
+				const parentFallback =
+					options.modelPatternParentFallback && !scopeExcluded
+						? parseModelPattern(options.modelPatternParentFallback, availableModels, matchPreferences)
+						: undefined;
+				if (scopeExcluded) {
+					modelFallbackMessage = `Model ${requested} is outside enabledModels`;
+				} else if (parentFallback?.model) {
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
