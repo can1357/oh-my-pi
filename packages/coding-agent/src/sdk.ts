@@ -64,13 +64,7 @@ import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
-import {
-	MAIN_AGENT_RULE_NAME,
-	type Rule,
-	ruleCapability,
-	setActiveRules,
-	SUB_AGENT_RULE_NAME,
-} from "./capability/rule";
+import { MAIN_AGENT_RULE_NAME, type Rule, ruleCapability, SUB_AGENT_RULE_NAME } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
@@ -174,7 +168,6 @@ import {
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
@@ -240,6 +233,7 @@ import {
 	type Prewalk,
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+import { holdProcessSnapshots, type ProcessSnapshotHold } from "./session/process-snapshots";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
 import {
@@ -2856,6 +2850,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	let processSnapshots: ProcessSnapshotHold | undefined;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -3278,19 +3273,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions install the active snapshots; subagents inherit them.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
 		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
-			// Include TTSR rules so `rule://<name>` can resolve them too. They are
-			// registered with the manager and bucketed out before rulebook/always,
-			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
-			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
@@ -4936,9 +4924,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (!options.parentTaskPrefix) {
-					setActiveRules(nextActiveRules);
-				}
+				processSnapshots?.setRules(nextActiveRules);
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const memoryInstructions = memoryBackend
@@ -5292,6 +5278,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A reused parked ref remains parked until the new AgentSession is fully
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
+
+		// Installed only once this session holds its id, so a startup that fails or is refused before here leaves
+		// the current lists in place. Subagents inherit their parent's lists.
+		if (!options.parentTaskPrefix) {
+			processSnapshots = holdProcessSnapshots({
+				skills,
+				// Include TTSR rules so `rule://<name>` can resolve them too. They are
+				// registered with the manager and bucketed out before rulebook/always,
+				// so without this a TTSR-only rule (e.g. a triggered builtin) is not
+				// addressable and `rule://` reports "Available: none".
+				rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+			});
+		}
 
 		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
 		// namespace methods (same rule as `SessionTools` applies on every later change).
@@ -6241,6 +6240,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			secrets,
 			agentId: resolvedAgentId,
 			agentKind,
+			publishSkills: processSnapshots?.setSkills,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
@@ -6770,6 +6770,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				processSnapshots?.release();
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -7261,6 +7262,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		// Released here rather than through `startupCleanup`, so the lists go back before the dispose below awaits.
+		processSnapshots?.release();
 		try {
 			if (hasSession) {
 				await session.dispose();

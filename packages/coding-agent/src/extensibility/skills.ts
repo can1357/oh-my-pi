@@ -260,7 +260,7 @@ export function getActiveSkills(): readonly Skill[] {
 	return activeSkills;
 }
 
-/** Replace the active skill snapshot. Called once per top-level session. */
+/** Replace the active skill snapshot. Sessions publish theirs through `holdProcessSnapshots` (session/process-snapshots). */
 export function setActiveSkills(value: readonly Skill[]): void {
 	activeSkills = value;
 }

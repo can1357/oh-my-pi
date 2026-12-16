@@ -441,6 +441,11 @@ export interface AgentSessionConfig {
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/**
+	 * Publishes this session's later skill lists as the process-wide `skill://` list (its process-snapshot hold's
+	 * `setSkills`); absent for a session created with `parentTaskPrefix`.
+	 */
+	publishSkills?: (skills: readonly Skill[]) => void;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */

@@ -47,7 +47,6 @@ const host: SessionToolsHost = {
 	modelRegistry: {} as never,
 	extensionRunner: () => undefined,
 	clientBridge: () => undefined,
-	agentKind: () => "main",
 	isDisposed: () => false,
 	isStreaming: () => false,
 	steeringArrivalSignal: () => new AbortController().signal,
