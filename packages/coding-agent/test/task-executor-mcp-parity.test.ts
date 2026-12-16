@@ -97,7 +97,7 @@ function toolWithCalls(definition = STRICT_TOOL) {
 	return { tool: new MCPTool(createCapturedConnection(calls), definition), calls };
 }
 
-it.each(["direct", "proxy"])("strips harness fields and empty placeholders on the %s path", async route => {
+it.each(["direct", "proxy"])("strips harness fields but preserves valid empty strings on the %s path", async route => {
 	const { tool, calls } = toolWithCalls();
 	const target = route === "proxy" ? source(tool).proxy : tool;
 	await target.execute!(
@@ -107,7 +107,9 @@ it.each(["direct", "proxy"])("strips harness fields and empty placeholders on th
 		unusedContext,
 		undefined,
 	);
-	expect(calls).toEqual([{ method: "tools/call", params: { name: "comment", arguments: { body: "x" } } }]);
+	expect(calls).toEqual([
+		{ method: "tools/call", params: { name: "comment", arguments: { body: "x", optional: "" } } },
+	]);
 });
 
 it("keeps the intent field through the proxy when the server declares it", async () => {

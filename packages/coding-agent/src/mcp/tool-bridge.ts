@@ -8,7 +8,7 @@ import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "..
 import type { MCPProgress } from "../tools/mcp-progress";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
+import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
@@ -117,10 +117,14 @@ function normalizeToolArgs(value: unknown): MCPToolArgs {
 	return value as MCPToolArgs;
 }
 
-function isUnusedOptionalPlaceholder(value: unknown): boolean {
+function isUnusedOptionalPlaceholder(
+	value: unknown,
+	propertySchema: unknown,
+	inputSchema: MCPToolDefinition["inputSchema"],
+): boolean {
 	return (
 		value === undefined ||
-		value === "" ||
+		(value === "" && !isJsonSchemaValueValid(propertySchema, value, inputSchema)) ||
 		(typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0)
 	);
 }
@@ -132,9 +136,8 @@ function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinitio
 	let cleaned: MCPToolArgs | undefined;
 	const required = new Set(inputSchema.required ?? []);
 	for (const [key, value] of Object.entries(args)) {
-		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value)) {
-			continue;
-		}
+		if (required.has(key) || !Object.hasOwn(properties, key)) continue;
+		if (!isUnusedOptionalPlaceholder(value, properties[key], inputSchema)) continue;
 		cleaned ??= { ...args };
 		delete cleaned[key];
 	}
@@ -216,9 +219,9 @@ async function resolveOutboundUrlArgs(
 
 /**
  * Normalize raw tool params into the outbound `tools/call` arguments: strip
- * the harness intent field, drop optional empty placeholders the server
- * declares but doesn't require, then translate file-backed internal URLs to paths
- * external MCP servers can read.
+ * the harness intent field, drop optional placeholders while preserving empty
+ * strings accepted by the server schema, then resolve file-backed internal URLs
+ * to paths external MCP servers can read.
  */
 async function prepareOutboundArgs(
 	params: unknown,

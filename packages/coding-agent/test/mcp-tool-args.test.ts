@@ -20,13 +20,14 @@ const searchSchema: MCPToolDefinition["inputSchema"] = {
 	properties: {
 		symbol: { type: "string" },
 		language: { type: "string" },
-		file: { type: "string" },
+		file: { $ref: "#/$defs/nonEmptyPath" },
 		line: { type: "number" },
 		column: { type: "number" },
 		filters: { type: "object" },
 		exact: { type: "boolean" },
 	},
 	required: ["symbol", "language"],
+	$defs: { nonEmptyPath: { type: "string", minLength: 1 } },
 };
 
 function createCapturedConnection(calls: CapturedRequest[]): MCPServerConnection {
