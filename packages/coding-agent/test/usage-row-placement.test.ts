@@ -8,8 +8,9 @@ import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { STEP_SUMMARY_PURPOSE } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
+import { STEP_SUMMARY_MARKER } from "@oh-my-pi/pi-coding-agent/utils/caption";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { STEP_SUMMARY_MARKER } from "../src/ui/overlays/panels/usage-row";
+import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -24,6 +25,11 @@ const SECOND_USAGE_TS = new Date(2026, 0, 2, 3, 4, 6).getTime();
 const SECOND_USAGE_TS_LABEL = "2026-01-02 03:04:06";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
+
+/** Whether `text` holds a request usage row: the turn footer also counts tokens, so its line is skipped. */
+function hasUsageRow(text: string): boolean {
+	return text.split("\n").some(line => line.includes(USAGE_LABEL) && !line.includes("this turn"));
+}
 
 function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS): Assistant {
 	const message = createAssistantMessage("done");
@@ -46,7 +52,9 @@ function readTurn(id = "r1", path = "src/foo.ts", input = USAGE_INPUT, timestamp
 
 function replay(messages: AgentMessage[], showTokenUsage = true) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "display.showTokenUsage": showTokenUsage }),
+		settings: Settings.isolated({
+			"display.usage.items": showTokenUsage ? [...USAGE_ITEMS] : [...DEFAULT_USAGE_ITEMS],
+		}),
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
@@ -71,7 +79,7 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		const blocks = replay([...readTurn(), ...readTurn("r2", "src/bar.ts", 2121, SECOND_USAGE_TS)]);
 		const groups = blocks.filter(text => text.includes("src/foo.ts"));
 		expect(groups).toHaveLength(1);
-		expect(blocks.filter(text => text.includes(USAGE_LABEL))).toEqual(groups);
+		expect(blocks.filter(hasUsageRow)).toEqual(groups);
 		const lines = groups[0]!.split("\n");
 		const fooIndex = lines.findIndex(line => line.includes("src/foo.ts"));
 		const firstUsageIndex = lines.findIndex(line => line.includes(USAGE_TS_LABEL));
@@ -84,7 +92,7 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 
 	it("renders no usage row when showTokenUsage is off", () => {
 		const blocks = replay(readTurn(), false);
-		expect(blocks.some(text => text.includes(USAGE_LABEL))).toBe(false);
+		expect(blocks.some(hasUsageRow)).toBe(false);
 		// Last block is the read group, not a usage row.
 		expect(blocks.at(-1)).toContain("src/foo.ts");
 	});
@@ -93,7 +101,7 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		const blocks = replay([assistant([{ type: "text", text: "done" }])]);
 		expect(blocks[0]).toContain("done");
 		expect(blocks.at(-1)).toContain(USAGE_TS_LABEL);
-		expect(blocks.at(-1)).toContain(USAGE_LABEL);
+		expect(hasUsageRow(blocks.at(-1) ?? "")).toBe(true);
 		expect(blocks.at(-1)).not.toContain("done");
 	});
 });
@@ -129,14 +137,14 @@ describe("UiHelpers.renderSessionContext step captions", () => {
 		const ctx = createInteractiveModeContext({
 			sessionManager,
 			settings: Settings.isolated({
-				"display.showTokenUsage": true,
+				"display.usage.items": [...USAGE_ITEMS],
 				"display.stepSummaries": stepSummaries,
 			}),
 		});
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 		helpers.renderSessionContext({ messages: bashTurn } as SessionContext);
-		return blockTexts(ctx).find(text => text.includes(USAGE_LABEL));
+		return blockTexts(ctx).find(hasUsageRow);
 	}
 
 	it("shows the caption saved for a step on its rebuilt usage row", () => {

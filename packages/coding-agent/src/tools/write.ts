@@ -629,11 +629,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
-		// Coordination writes and replies touch no files, so neither file gate applies to them.
+		// Coordination writes touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
-			policy?.scope === "coordination" ||
-			policy?.scope === "reply" ||
-			(target !== undefined && policy?.cancels?.(target.url) === true);
+			policy?.scope === "coordination" || (target !== undefined && policy?.cancels?.(target.url) === true);
 		const emitWriteProgress = (byteLength: number, displayPath: string, resolvedPath?: string) =>
 			onUpdate?.({
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
@@ -813,7 +811,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				// Key the header and executable bit on the verified post-write content so a drifted
 				// write (client format-on-save) still hands back a tag that matches the disk.
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
-				return fileResult(bridgeWrite.text, cleanBytes, madeExecutable);
+				const bridgeBytes =
+					bridgeWrite.text === cleanContent ? cleanBytes : Buffer.byteLength(bridgeWrite.text, "utf8");
+				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable);
 			}
 
 			const { writethrough, deferred } = this.#lspWritethrough();

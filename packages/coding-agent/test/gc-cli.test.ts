@@ -186,8 +186,8 @@ const hasErrorStartingWith = (result: GcResult, prefix: string) =>
 	result.archive?.errors.some(error => error.startsWith(prefix));
 
 /** Runs `run` while another writer holds `id`'s session ownership lease. */
-async function withLease<T>(id: string, file: string, run: () => Promise<T>): Promise<T> {
-	const release = new FileSessionStorage().claimSession(id, file);
+async function withLease<T>(id: string, file: string, run: () => Promise<T>, agentDir = root): Promise<T> {
+	const release = new FileSessionStorage(getSessionsDir(agentDir)).claimSession(id, file);
 	if (!release) throw new Error("Expected to claim the session lease");
 	try {
 		return await run();
@@ -1388,8 +1388,11 @@ describe("runGcCommand stale state", () => {
 		// `--continue` in this terminal reopens the replica it last switched to.
 		await writeAged(getTerminalSessionsDir(agentDir), "tty-guest", `${root}\n${resumed}\n`);
 		// A live guest writing its replica holds the session's ownership lease.
-		const result = await withLease(heldId, held, () =>
-			gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+		const result = await withLease(
+			heldId,
+			held,
+			() => gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+			agentDir,
 		);
 
 		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });

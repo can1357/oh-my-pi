@@ -14,10 +14,8 @@
  * one framed card (or inline row for a delete or a plain move) per file,
  * with the raw diff text the old renderer drew.
  */
-import { editInspect } from "@oh-my-pi/pi-natives";
 import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
 import { normalizeEditMode } from "../../edit/settings";
@@ -26,7 +24,8 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
-	inspectionFileEntries,
+	displayInputFileEntries,
+	getPatchInputMode,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -46,8 +45,10 @@ import {
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
+	FileSection,
 	fileNames,
 	pendingLinkPath,
+	statsMeta,
 } from "./file-common";
 import { registerToolPresenter } from "./registry";
 
@@ -169,9 +170,18 @@ function payloadOf(args: EditArgs): string | undefined {
 	return str(args.input) ?? str(args._input);
 }
 
+/**
+ * The grammar a call's payload is in: an `*** Begin Patch` payload is apply_patch whatever the live edit mode (an
+ * imported Codex patch, or a call made before the mode changed); any other payload is the live mode's.
+ */
+function payloadMode(args: EditArgs, mode: EditMode | undefined): EditMode | undefined {
+	const input = payloadOf(args);
+	return input !== undefined && getPatchInputMode(input) === "apply_patch" ? "apply_patch" : mode;
+}
+
 /** A magic payload: mode `replace` (whose own schema has no `input`) with an `input` string. */
 function magicPayload(args: EditArgs, mode: EditMode | undefined): string | undefined {
-	return mode === "replace" ? payloadOf(args) : undefined;
+	return payloadMode(args, mode) === "replace" ? payloadOf(args) : undefined;
 }
 
 interface MagicChange {
@@ -242,7 +252,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
+			inspected = { mode, input, entries: displayInputFileEntries(mode, input) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -268,13 +278,15 @@ function distinctPaths(paths: readonly (string | undefined)[]): string[] {
 	return [...new Set(paths.filter((path): path is string => Boolean(path)))];
 }
 
-function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefined): CallFacts {
-	const magic = magicPayload(args, mode);
+function callFacts(args: EditArgs, state: ToolViewState, liveMode: EditMode | undefined): CallFacts {
+	const magic = magicPayload(args, liveMode);
 	if (magic !== undefined) {
 		const files = magicChanges(magic);
 		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
 	}
 	const input = payloadOf(args);
+	let mode = payloadMode(args, liveMode);
+	if (mode === undefined && input !== undefined) mode = getPatchInputMode(input);
 	const hashline = mode === "hashline" && input !== undefined ? hashlineEntries(input) : undefined;
 	let sloppy: FileEntry[] | undefined;
 	if (mode === "sloppy" && input !== undefined) {
@@ -322,11 +334,6 @@ function operationTitle(op: Operation | undefined): string {
 	return op === "create" ? "Create" : op === "delete" ? "Delete" : "Edit";
 }
 
-function statsMeta(added: number, removed: number): string | undefined {
-	const parts = [added > 0 ? `+${added}` : undefined, removed > 0 ? `−${removed}` : undefined].filter(Boolean);
-	return parts.length > 0 ? parts.join(" ") : undefined;
-}
-
 function shownPath(raw: string): string {
 	return displayPath(sanitizeText(raw));
 }
@@ -339,6 +346,8 @@ interface HeadFacts {
 	readonly line?: number;
 	readonly href?: string;
 	readonly rename?: string;
+	/** A plain move (the terminal's inline `Move` row): titled `Move`. */
+	readonly moved?: boolean;
 	readonly added: number;
 	readonly removed: number;
 	readonly diagnostics?: readonly (FileDiagnostics | undefined)[];
@@ -354,7 +363,7 @@ function editHead(facts: HeadFacts): ToolHead {
 	].filter((part): part is string => part !== undefined);
 	const badge = facts.diagnostics && diagnosticsBadge(facts.diagnostics);
 	return {
-		title: multi ? "Edit" : operationTitle(facts.op),
+		title: multi ? "Edit" : facts.moved ? "Move" : operationTitle(facts.op),
 		target: files
 			? fileNames(files.map(shownPath))
 			: facts.path
@@ -367,27 +376,9 @@ function editHead(facts: HeadFacts): ToolHead {
 	};
 }
 
-/** A file's diff: hunks for Tern, the compact text for the terminal. */
-function DiffNode(props: { readonly diff: string; readonly path: string }): JSXNode {
-	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} />;
-}
-
-/** A file's section in a multi-file view: path and its `+a −r` head. */
-function FileSection(props: {
-	readonly path: string;
-	readonly added?: number;
-	readonly removed?: number;
-	readonly error?: boolean;
-	readonly children?: JSXNode;
-}): JSXNode {
-	const head: TspSpan[] = [{ s: "path", t: shownPath(props.path) }];
-	if (props.added) head.push({ s: "ins", t: ` +${props.added}` });
-	if (props.removed) head.push({ s: "del", t: ` −${props.removed}` });
-	return (
-		<section key={props.path} head={head} role="omp.tool.edit.file" tone={props.error ? "error" : undefined}>
-			{props.children}
-		</section>
-	);
+/** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
+function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
+	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
 }
 
 function contextOf(state: ToolViewState, defaultMode: EditMode | undefined): EditContext & { mode?: EditMode } {
@@ -555,7 +546,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 					) : preview.notice ? (
 						<NoteText message={preview.notice} />
 					) : (
-						<DiffNode diff={preview.diff ?? ""} path={preview.path} />
+						<DiffNode diff={preview.diff ?? ""} path={preview.path} stream={spinning} />
 					)}
 				</FileSection>,
 			);
@@ -570,7 +561,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		const text = diff ?? str(args.newText) ?? str(args.new_string) ?? str(args.patch);
 		if (previewDiff || (diff && args.op)) {
 			diffText = previewDiff ?? diff ?? "";
-			body.push(<DiffNode diff={diffText} path={facts.rawPath} />);
+			body.push(<DiffNode diff={diffText} path={facts.rawPath} stream={spinning} />);
 		} else if (text) {
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (context.editDiffPreview) {
@@ -580,7 +571,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			else if (preview.diff) {
 				diffText = preview.diff;
 				line = preview.firstChangedLine;
-				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} />);
+				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} stream={spinning} />);
 			}
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
@@ -590,6 +581,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			files: facts.paths,
 			line,
 			rename: facts.rename,
+			moved: card.kind === "inline" && facts.op !== "delete",
 			...stats,
 		});
 	}
@@ -622,7 +614,11 @@ function fileParts(
 	args?: EditArgs,
 ): FileParts {
 	const details = result.details;
-	const isError = Boolean(result.isError ?? (details && "isError" in details ? details.isError : false));
+	// Rejected operations beside applied ones: error-styled, but the diff landed.
+	const rejected = details?.rejected ? sanitizeText(details.rejected) : undefined;
+	const isError =
+		rejected !== undefined || Boolean(result.isError ?? (details && "isError" in details ? details.isError : false));
+	const failed = isError && rejected === undefined;
 	const first = args?.edits?.[0];
 	const mode = context.editMode;
 	const hashlineFirst =
@@ -642,10 +638,10 @@ function fileParts(
 	// Details that only class a failure leave the streamed preview to locate it.
 	const preview = details && !("errorKind" in details && details.errorKind) ? undefined : context.editDiffPreview;
 	const previewDiff = preview && !preview.error ? preview.diff : undefined;
-	const diffText = isError ? undefined : details?.diff || previewDiff;
+	const diffText = failed ? undefined : details?.diff || previewDiff;
 	const line =
 		(preview && !preview.error ? preview.firstChangedLine : undefined) ||
-		(details && !isError ? details.firstChangedLine : undefined);
+		(details && !failed ? details.firstChangedLine : undefined);
 	const shown = shownPath(detailPath ?? rawPath);
 	const diagnostics = details?.diagnostics as FileDiagnostics | undefined;
 	// The head shows the argument paths but links the files the edit resolved
@@ -662,7 +658,7 @@ function fileParts(
 			: undefined;
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
-	if (isError) {
+	if (failed) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
 		errorText =
 			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
@@ -672,6 +668,7 @@ function fileParts(
 	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
+	if (rejected) body.push(<ErrorText message={rejected} />);
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
@@ -697,8 +694,8 @@ function fileParts(
 	} else {
 		const parts: EditBodyPart[] = [];
 		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
-		const headerDiff = isError ? undefined : details?.diff || previewDiff;
-		if (isError) {
+		const headerDiff = failed ? undefined : details?.diff || previewDiff;
+		if (failed) {
 			if (errorText) parts.push({ k: "error", text: errorText });
 		} else if (details?.diff) parts.push({ k: "diff", diff: details.diff, path: rawPath });
 		else if (diffNotice) parts.push({ k: "note", text: diffNotice });
@@ -711,6 +708,7 @@ function fileParts(
 			if (preview.error) parts.push({ k: "error", text: preview.error });
 			else if (preview.diff) parts.push({ k: "diff", diff: preview.diff, path: rawPath });
 		}
+		if (rejected) parts.push({ k: "error", text: rejected });
 		if (diagnostics) parts.push({ k: "diagnostics", diagnostics });
 		card = {
 			kind: "card",
@@ -730,6 +728,7 @@ function fileParts(
 			path: sanitizeText(rawPath),
 			line,
 			rename: rename === undefined ? undefined : sanitizeText(rename),
+			moved: inline && op !== "delete",
 			href: fileHref(detailPath),
 			...stats,
 		},
@@ -756,8 +755,10 @@ function resultView(
 		let removed = 0;
 		const cards: EditCard[] = [];
 		const done: string[] = [];
+		let failed = false;
 		const body: JSXNode[] = perFile.map(file => {
 			const parts = fileParts({ content: [], details: file, isError: file.isError }, state, context);
+			failed ||= parts.isError;
 			added += parts.head.added;
 			removed += parts.head.removed;
 			done.push(parts.head.path);
@@ -783,7 +784,7 @@ function resultView(
 				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
 			}),
 			body,
-			tone: perFile.some(file => file.isError) ? "error" : undefined,
+			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
 			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
 		};
@@ -820,7 +821,7 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
  * The payload grammar a call to `toolName` streams, which the host threads to
  * the call as `editMode`: apply_patch's own, the `edit` tool's `mode` getter
  * (`undefined` for a bridge edit tool without one), none for other tools.
- * Without it a hashline, sloppy or magic payload's target path stays unknown
+ * Without it a hashline or magic payload's target path stays unknown
  * until the result arrives.
  */
 export function toolEditMode(toolName: string, tool: unknown): EditMode | undefined {
