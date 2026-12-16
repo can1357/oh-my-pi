@@ -382,7 +382,7 @@ describe("wait", () => {
 		const manager = quietManager();
 		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
 		const other = runningJob(manager, "other");
-		// The worker's copy of `first` turns settled once the wait has read the open waves, as if it settled in between.
+		// The worker's copy of `first` reads settled once `other` settles, while `last` still runs.
 		let settledCopy = false;
 		const rows = new Proxy(manager, {
 			get(target, key) {
@@ -390,16 +390,13 @@ describe("wait", () => {
 					return (id: string) => {
 						const job = target.getJob(id);
 						if (!job) return undefined;
+						if (target.getJob(other.id)?.status === "completed") settledCopy = true;
 						return id === first.id && settledCopy
 							? { ...job, status: "completed", resultText: "first done", endTime: Date.now() }
 							: { ...job };
 					};
 				if (key === "getAllJobs")
-					return (filter?: AsyncJobFilter) => {
-						const jobs = target.getAllJobs(filter).map(job => ({ ...job }));
-						if (target.getJob(other.id)?.status === "completed") settledCopy = true;
-						return jobs;
-					};
+					return (filter?: AsyncJobFilter) => target.getAllJobs(filter).map(job => ({ ...job }));
 				const value = Reflect.get(target, key, target);
 				return typeof value === "function" ? value.bind(target) : value;
 			},
@@ -479,6 +476,32 @@ describe("wait", () => {
 			[last.id, "completed"],
 		]);
 		parked.release();
+	});
+
+	test("a blocking wait reports a wave whose last member settles between its open-wave read and the final snapshot", async () => {
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		first.resolve("first done");
+		last.resolve("last done");
+		await manager.waitForAll();
+		// The worker's listings lag behind its per-id reads: they keep `last` running after it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getJob") return (id: string) => target.getJob(id) && { ...target.getJob(id)! };
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job => (job.id === last.id ? { ...job, status: "running", endTime: undefined } : { ...job }));
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await withTimeout(new WaitTool(session(rows)).execute("wait", {}), 5_000, "the wait never ended");
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[first.id, "completed"],
+			[last.id, "completed"],
+		]);
 	});
 
 	test("a wait reading worker-style row snapshots reports a wave that settles during it, with no retention", async () => {

@@ -72,13 +72,14 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
 }
 
 /**
- * Settled jobs among `jobs` (one owner's rows) whose completion was accepted but has not
+ * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members held while
  * a job of their wave is still running (see {@link AsyncJob.deliveryGroup}).
  */
-export function undeliveredJobs(manager: AsyncJobManagerApi, jobs: readonly AsyncJob[]): AsyncJob[] {
+export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
+	const jobs = manager.getAllJobs({ ownerId });
 	const open = openWaves(jobs);
 	return jobs.filter(
 		job =>
@@ -380,10 +381,11 @@ export interface JobResultOptions {
 	heldAtEntry?: ReadonlySet<string>;
 	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
 	/**
-	 * `wake: "all"` waves still open for this report (see {@link openWaves}). A member of one stays held: it is
-	 * left out even when the final snapshot, read after the caller's own filter, already shows it settled.
+	 * Hold members of `wake: "all"` waves still open (see {@link openWaves}): a settled member stays out of the
+	 * report while another member of its wave reads running. Both are judged from the report's own final snapshot,
+	 * so a worker's row copies cannot hold a wave that the snapshot already shows closed.
 	 */
-	openWaves?: ReadonlySet<string>;
+	holdOpenWaves?: boolean;
 }
 
 /**
@@ -459,8 +461,16 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const open = options.openWaves;
-	const jobResults = snapshotJobs(session, uniqueJobs).filter(
+	const snapshots = snapshotJobs(session, uniqueJobs);
+	const open = options.holdOpenWaves
+		? new Set(
+				snapshots.flatMap((snapshot, index) => {
+					const group = uniqueJobs[index]!.deliveryGroup;
+					return snapshot.status === "running" && group !== undefined ? [group] : [];
+				}),
+			)
+		: undefined;
+	const jobResults = snapshots.filter(
 		(snapshot, index) =>
 			snapshot.status === "running" ||
 			!open ||
