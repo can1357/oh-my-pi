@@ -54,6 +54,7 @@
 
 ### Fixed
 
+- Fixed Z.ai Coding Plan sign-in failing with `Z.ai api key copy failed: 接口不存在` after Z.ai retired its key-copy endpoint; sign-in now uses Z.ai's short-lived project tokens, which renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz))
 - Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
