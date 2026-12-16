@@ -14,7 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "fake-loopback-login";
 const PASTE_REQUIRED_PROVIDER = "fake-paste-required-login";
@@ -47,6 +47,7 @@ describe("omp login host mode", () => {
 	let terminal: { stdin: FakeStdin; rawModes: boolean[] };
 	let openPath: Mock<typeof openModule.openPath>;
 	let abortLogin: AbortController;
+	let restoreDirs: (() => void) | undefined;
 
 	const plain = () => stripVTControlCharacters(stdout);
 	const lines = () => plain().split(/\r?\n/);
@@ -95,6 +96,7 @@ describe("omp login host mode", () => {
 	}
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		tempDir = TempDir.createSync("omp-login-host-");
 		setAgentDir(tempDir.path());
 		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
@@ -150,8 +152,12 @@ describe("omp login host mode", () => {
 		vi.restoreAllMocks();
 		process.exitCode = 0;
 		authStorage.close();
-		__resetDirsFromEnvForTests();
-		tempDir.removeSync();
+		try {
+			restoreDirs?.();
+		} finally {
+			restoreDirs = undefined;
+			tempDir.removeSync();
+		}
 	});
 
 	// Failure mode: a browser on another machine finishes on a loopback address only this host can see, and
