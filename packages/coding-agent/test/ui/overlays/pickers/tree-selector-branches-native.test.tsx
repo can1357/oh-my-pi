@@ -1,5 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test, vi } from "bun:test";
+import type { ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { ColdStore } from "../../../../src/session/cold-store";
@@ -46,12 +47,12 @@ test("the tree labels, searches and previews stowed turns without restoring them
 	using dir = TempDir.createSync("omp-tree-");
 	const store = ColdStore.open(dir.path())!;
 	const body = "x".repeat(4096);
-	const user = { role: "user", content: `save this ${body}`, timestamp: 1 };
+	const user: UserMessage = { role: "user", content: `save this ${body}`, timestamp: 1 };
 	const assistant = assistantMessage(
 		[{ type: "toolCall", id: "write1", name: "write", arguments: { path: "notes.txt", content: body } }],
 		{ stopReason: "toolUse", providerPayload: { type: "openaiResponsesHistory", items: [{ id: body }] } },
 	);
-	const result = {
+	const result: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId: "write1",
 		toolName: "write",
