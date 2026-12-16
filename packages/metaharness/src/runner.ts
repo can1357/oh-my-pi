@@ -82,6 +82,8 @@ export interface Config {
 	gatewayToken: string;
 	providers: string[];
 	gateway: boolean;
+	/** Enable omp's Spotlight experiment, ranked through the auth gateway's `/v1/spotlight`. */
+	spotlight: boolean;
 	webSearch: boolean;
 	allowHosts: string[];
 	timeoutMultiplier: number | null;
@@ -127,6 +129,7 @@ function defaultConfig(): Config {
 		gatewayToken: "no-auth",
 		providers: [],
 		gateway: true,
+		spotlight: false,
 		webSearch: false,
 		allowHosts: [],
 		timeoutMultiplier: null,
@@ -165,7 +168,7 @@ Model / agent:
       --tools <a,b,c>            omp tool allowlist; enables the find tool when listed
       --setting <key=value>      omp setting for the container config, e.g. edit.mode=sloppy (repeatable; JSON values)
       --env <KEY[=VALUE]>        Forward env into omp container (repeatable).
-                                 KEY alone forwards host value; host PI_* auto-forwarded.
+                                 KEY alone forwards the host value; nothing else from the host env is forwarded.
 
 Dataset / scale:
   -l, --tasks <N>                Max tasks (default 20)
@@ -181,6 +184,8 @@ Gateway (auth, no keys in container; providers the gateway doesn't serve but
       --gateway-token <tok>      Default "no-auth" (gateway runs --no-auth)
       --providers <csv>          Providers to route (default: model provider + anthropic,openai-codex)
       --no-gateway               Pass host provider API keys into containers instead
+      --spotlight                Enable omp's Spotlight experiment, ranked through the gateway's
+                                 /v1/spotlight with the host's stencil.so login (needs the gateway)
       --web-search               Enable omp web_search (off by default; can't auth via gateway)
       --allow-host <host>        harbor --allow-agent-host (repeatable)
 
@@ -334,6 +339,9 @@ export function parseArgs(argv: string[]): Config {
 			case "--no-gateway":
 				cfg.gateway = false;
 				break;
+			case "--spotlight":
+				cfg.spotlight = true;
+				break;
 			case "--web-search":
 				cfg.webSearch = true;
 				break;
@@ -402,6 +410,10 @@ export function parseArgs(argv: string[]): Config {
 		}
 	}
 	if (cfg.models.length === 0) cfg.models = ["anthropic/claude-sonnet-4-6"];
+	if (cfg.spotlight) {
+		if (!cfg.gateway) throw new Error("--spotlight needs the auth gateway (drop --no-gateway)");
+		if (cfg.agent !== "omp") throw new Error("--spotlight needs --agent omp");
+	}
 	if (cfg.envType === "apple-container") {
 		if (cfg.hostNetwork) throw new Error("--host-network is docker-only (compose overlay)");
 		// host.docker.internal doesn't exist on vmnet; containers reach the host at the bridge address.
@@ -1433,32 +1445,24 @@ export function buildResumeArgs(cfg: Config, jobDir: string): string[] {
 	return a;
 }
 
-const FORWARD_ENV_DENYLIST = new Set([
-	"PI_CODING_AGENT_DIR",
-	"PI_CONFIG_DIR",
-	"PI_PROFILE",
-	"PI_PACKAGE_DIR",
-	"PI_SESSION_FILE",
-	"PI_ARTIFACTS_DIR",
-	"PI_TOOL_BRIDGE_URL",
-	"PI_TOOL_BRIDGE_TOKEN",
-	"PI_TOOL_BRIDGE_SESSION",
-	"PI_EVAL_LOCAL_ROOTS",
-]);
+/** Container-facing Spotlight endpoint: the auth gateway's `/v1/spotlight` route. */
+function gatewaySpotlightUrl(cfg: Config): string {
+	return `${cfg.gatewayUrl.replace(/\/+$/, "")}/v1/spotlight`;
+}
+
+/** omp settings `--spotlight` adds to the container config: the experiment on, ranked through the gateway. */
+function spotlightSettings(cfg: Config): Record<string, unknown> {
+	return cfg.spotlight ? { "spotlight.experiment.enabled": true, "spotlight.url": gatewaySpotlightUrl(cfg) } : {};
+}
 
 /**
- * Env vars injected into the in-container omp run: every host `PI_*` knob (minus
- * container-hostile dir/profile/session keys) plus explicit `--env` entries,
- * which always win and bypass the denylist.
+ * Env vars injected into the in-container omp run: the explicit `--env` entries
+ * only (host env, including omp's `.env`-loaded `PI_*` values, never leaks in).
+ * `--spotlight` adds the gateway token as `STENCIL_API_KEY` so the gateway's
+ * Spotlight route accepts the container; an explicit `--env` still wins.
  */
 export function collectForwardEnv(cfg: Config): Record<string, string> {
-	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(process.env)) {
-		if (v === undefined || !k.startsWith("PI_") || FORWARD_ENV_DENYLIST.has(k)) continue;
-		out[k] = v;
-	}
-	for (const [k, v] of Object.entries(cfg.env)) out[k] = v;
-	return out;
+	return cfg.spotlight ? { STENCIL_API_KEY: cfg.gatewayToken, ...cfg.env } : { ...cfg.env };
 }
 
 export function buildHarborEnv(
@@ -1500,7 +1504,7 @@ export function buildHarborEnv(
 	if (cfg.thinking) env.OMP_BENCH_THINKING = cfg.thinking;
 	if (cfg.agentArgs.length > 0) env.OMP_BENCH_AGENT_ARGS = JSON.stringify(cfg.agentArgs);
 	if (cfg.tools) env.OMP_BENCH_TOOLS = cfg.tools.join(",");
-	env.OMP_BENCH_SETTINGS = JSON.stringify({ ...BENCH_SETTINGS, ...cfg.settings });
+	env.OMP_BENCH_SETTINGS = JSON.stringify({ ...BENCH_SETTINGS, ...spotlightSettings(cfg), ...cfg.settings });
 	if (cfg.webSearch) env.OMP_BENCH_WEB_SEARCH = "1";
 	env.OMP_BENCH_GATEWAY = cfg.gateway ? "1" : "0";
 	if (cfg.gateway) {

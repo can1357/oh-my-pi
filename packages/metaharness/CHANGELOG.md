@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Harbor runs can use providers defined only in the host's `models.yml` (for example a custom fal or SGLang endpoint) without exposing their credentials to task containers. OAuth providers and per-model `headers` or `baseUrl` overrides are rejected at startup.
+- `metaharness harbor --spotlight` enables omp's Spotlight experiment in task containers, ranked through the auth gateway with the host's stencil.so login; `--resume` keeps it.
+- Harbor runs whose enforced agent timeout differs from the task's (for example under a timeout multiplier) now tell the agent the real wall-clock limit.
+
+### Changed
+
+- Harbor runs now fail at startup when the auth gateway is unreachable instead of warning and continuing.
+
+### Fixed
+
+- `--install source` runs under `DOCKER_DEFAULT_PLATFORM=linux/amd64` now mount the x64 Bun and dependencies the emulated task containers need, instead of the daemon's native arm64 ones.
+- Harbor runs no longer forward the host's `PI_*` environment (including secrets and prompt overrides loaded from omp's `.env` files) into task containers; only `--env` values are passed.
+- Harbor runs work again after the repository's Bun requirement became `>=1.4.4`: the source-mount dependency build no longer fails with an invalid image tag, and published/local installs no longer install Bun 1.4.0 inside task containers.
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

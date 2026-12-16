@@ -331,8 +331,9 @@ class OmpLocal(BaseInstalledAgent):
         # Extra settings for the container config.yml: {"edit.mode": "sloppy", ...}.
         raw_settings = _env("OMP_BENCH_SETTINGS")
         self._settings: dict[str, object] = json.loads(raw_settings) if raw_settings else {}
-        # Extra env (PI_* dialect knobs, explicit --env) the runner forwards into
-        # the in-container omp run, JSON-encoded in OMP_BENCH_FORWARD_ENV.
+        # Extra env the runner forwards into the in-container omp run (explicit
+        # --env, plus STENCIL_API_KEY under --spotlight), JSON-encoded in
+        # OMP_BENCH_FORWARD_ENV.
         self._forward_env = self._parse_forward_env()
         # Source-mount paths (defaults must match the runner's compose overlay).
         self._source_dir = _env("OMP_BENCH_SOURCE_DIR", "/opt/omp/src")
@@ -710,7 +711,7 @@ class OmpLocal(BaseInstalledAgent):
         run = " ".join(parts) + f" < /dev/null > /logs/agent/{_OUTPUT_FILENAME} 2>&1"
         # Exec env for the omp run: the service grace first, then direct-auth
         # (no-gateway) mode's selected providers' keys (via exec env, never
-        # argv); forwarded PI_* / --env knobs apply last so an explicit --env
+        # argv); the runner's forwarded env applies last so an explicit --env
         # always wins.
         run_env: dict[str, str] = dict(_SERVICE_GRACE_ENV)
         if not self._gateway_on:
