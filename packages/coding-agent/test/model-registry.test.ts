@@ -1575,7 +1575,12 @@ describe("ModelRegistry", () => {
 		let restoreProxyEnv: () => void;
 
 		beforeEach(() => {
-			restoreProxyEnv = clearEnv(["PI_PROXY", "PI_PROXY_DEEPINFRA", "PI_PROXY_DISCOVERY_PROVIDER"]);
+			restoreProxyEnv = clearEnv([
+				"PI_PROXY",
+				"PI_PROXY_ANTHROPIC",
+				"PI_PROXY_DEEPINFRA",
+				"PI_PROXY_DISCOVERY_PROVIDER",
+			]);
 			__resetProxyCache();
 		});
 
@@ -1618,6 +1623,19 @@ describe("ModelRegistry", () => {
 			);
 			await registry.refreshProvider("discovery-provider", "online");
 			expect(calls).toContainEqual({ url: "https://discovery.example.com/v1/models", proxy: PROVIDER_PROXY });
+		});
+
+		test("keeps shared catalog requests off PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_ANTHROPIC = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("anthropic", "sk-ant-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("anthropic", "online");
+			const catalog = calls.filter(call => new URL(call.url).hostname === "catalog.stencil.so");
+			const listing = calls.filter(call => new URL(call.url).hostname === "api.anthropic.com");
+			expect(catalog.length).toBeGreaterThan(0);
+			expect(catalog.map(call => call.proxy)).toEqual(catalog.map(() => undefined));
+			expect(listing.length).toBeGreaterThan(0);
+			expect(listing.map(call => call.proxy)).toEqual(listing.map(() => PROVIDER_PROXY));
 		});
 
 		test("leaves discovery unproxied when no proxy is set for the provider", async () => {

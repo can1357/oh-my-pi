@@ -638,6 +638,12 @@ export interface ProviderConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** Fetch for the shared models.dev catalog; defaults to `fetch`. Kept apart so a provider-scoped proxy stays off it. */
+	catalogFetch?: FetchImpl;
+}
+
+function catalogFetchOf(config: ProviderConfig | undefined): FetchImpl | undefined {
+	return config?.catalogFetch ?? config?.fetch;
 }
 type SimpleProviderConfig = ProviderConfig & { headers?: SimpleProviderDiscoveryHeaders };
 
@@ -729,7 +735,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		...((!requireApiKey || apiKey) && {
 			fetchDynamicModels: skipPublishedEffortLadders
 				? fetchModels
-				: async () => applyPublishedEffortLadders(await fetchModels(), providerId, config?.fetch),
+				: async () => applyPublishedEffortLadders(await fetchModels(), providerId, catalogFetchOf(config)),
 		}),
 	};
 }
@@ -1520,7 +1526,7 @@ function createSiliconFlowModelManagerOptions(
 				});
 				const modelsDevReferences = createModelsDevReferenceMap<"openai-completions">(
 					await withOpenAICompatibleDiscoveryTimeout(5_000, signal =>
-						loadModelsDevModels([descriptor], config?.fetch, signal),
+						loadModelsDevModels([descriptor], catalogFetchOf(config), signal),
 					),
 				);
 				return fetchOpenAICompatibleModels({
@@ -1631,7 +1637,7 @@ async function fetchFireworksServerlessModels(
 	config?: ProviderConfig,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
 	// Both loaders share one in-flight models.dev request.
-	const fetch = config?.fetch;
+	const fetch = catalogFetchOf(config);
 	const [modelsDevReferences, fireworksRows] = await Promise.all([
 		loadModelsDevReferences<"openai-completions">(fetch),
 		loadModelsDevModels(FIREWORKS_MODELS_DEV_DESCRIPTORS, fetch),
@@ -2177,7 +2183,7 @@ function openCodeModelManagerOptions(
 			...(providerId === "opencode-zen" ? OPENCODE_ZEN_CACHE_MIGRATION_MODEL_IDS : []),
 		],
 		modelsDev: {
-			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
+			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(catalogFetchOf(config)),
 			map: payload => {
 				if (!isRecord(payload)) return [];
 				return mapModelsDevToModels(payload, OPENCODE_MODELS_DEV_DESCRIPTORS)
@@ -4407,7 +4413,7 @@ export function litellmModelManagerOptions(config?: ProviderConfig): ModelManage
 		cacheProviderId: resolveModelCacheProviderId("litellm", { apiKey, baseUrl }),
 		// Authenticated /v1/models is the selectable roster; management endpoints only add metadata for those ids.
 		fetchDynamicModels: async () => {
-			const modelsDevReferences = await loadModelsDevReferences<Api>(config?.fetch);
+			const modelsDevReferences = await loadModelsDevReferences<Api>(catalogFetchOf(config));
 			const resolveReference = createReferenceResolver(modelsDevReferences);
 			const scopedModels = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
@@ -4964,12 +4970,12 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 	return {
 		providerId: "anthropic",
 		modelsDev: {
-			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
+			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(catalogFetchOf(config)),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),
 		},
 		...(apiKey && {
 			fetchDynamicModels: async () => {
-				const modelsDevModels = await fetchWellKnownModels(config?.fetch)
+				const modelsDevModels = await fetchWellKnownModels(catalogFetchOf(config))
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
