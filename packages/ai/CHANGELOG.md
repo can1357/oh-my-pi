@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Repeated invalid tool call rejections from gateways now classify as transient so the session can retry the same model before falling back.
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

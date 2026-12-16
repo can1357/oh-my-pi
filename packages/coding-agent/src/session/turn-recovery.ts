@@ -135,6 +135,7 @@ const UNEXPECTED_STOP_MAX_RETRIES = 3;
 const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
+const INVALID_TOOL_CALL_SAME_MODEL_RETRIES = 1;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
@@ -2088,6 +2089,7 @@ export class TurnRecovery {
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
+		const invalidToolCallLoop = AIError.isInvalidToolCallLoop(message);
 
 		// Credential rotation and classifier fallbacks are safe only before
 		// committed text, images, tool calls, or server tools. Thinking-only
@@ -2100,10 +2102,12 @@ export class TurnRecovery {
 		const replaySafeUnexecutedTools =
 			(this.isClassifierRefusal(message) ||
 				AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
+				invalidToolCallLoop ||
 				AIError.retriable(id)) &&
 			this.#unexecutedToolCallsReplaySafe(message);
 		if (this.#hasReplayUnsafeOutput(message) && !replaySafeUnexecutedTools) return false;
 		if (AIError.is(id, AIError.Flag.AccountPolicy) || this.isClassifierRefusal(message)) return true;
+		if (invalidToolCallLoop) return true;
 		// Admitted only so the retry handler can walk the fallback chain; it treats the
 		// flag as this model's spent budget and never replays the same model.
 		if (AIError.is(id, AIError.Flag.RetriesExhausted)) return true;
@@ -3272,10 +3276,16 @@ export class TurnRecovery {
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
-		const retryBudgetExhausted =
+		const baseRetryBudgetExhausted =
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
+		const invalidToolCallLoop = AIError.isInvalidToolCallLoop({ errorMessage });
+		const invalidToolCallQuickRetry =
+			invalidToolCallLoop && !baseRetryBudgetExhausted && this.#retryAttempt <= INVALID_TOOL_CALL_SAME_MODEL_RETRIES;
+		const invalidToolCallRetriesExhausted =
+			invalidToolCallLoop && !invalidToolCallQuickRetry && !baseRetryBudgetExhausted;
+		const retryBudgetExhausted = baseRetryBudgetExhausted || invalidToolCallRetriesExhausted;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -3284,7 +3294,10 @@ export class TurnRecovery {
 			requestProvider !== model.provider;
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
-			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
+			((classifierRefusal ||
+				invalidToolCallLoop ||
+				AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
+				AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
@@ -3641,6 +3654,7 @@ export class TurnRecovery {
 				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
 				!staleUsageLimit &&
 				!thinkingLoop &&
+				!invalidToolCallQuickRetry &&
 				!sameModelSteerReplay &&
 				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
@@ -3696,6 +3710,8 @@ export class TurnRecovery {
 			}
 			if (switchedModel) {
 				delayMs = 0;
+			} else if (invalidToolCallQuickRetry) {
+				delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, 1);
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}

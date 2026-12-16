@@ -4261,6 +4261,68 @@ describe("AgentSession retry fallback", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered on the same model." }]);
 	});
 
+	const INVALID_TOOL_CALL_LOOP_ERROR =
+		"The model produced an invalid tool call for this conversation repeatedly. Retrying the same request will likely fail again; shorten or restructure the conversation, or try another model.";
+
+	it("quick-retries the same model before falling back on repeated invalid tool call errors", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: {
+				"retry.baseDelayMs": 0,
+				"retry.maxRetries": 4,
+				"retry.modelFallback": true,
+			},
+			respond: model =>
+				sel(model) === SONNET
+					? errorStream(model, { errorMessage: INVALID_TOOL_CALL_LOOP_ERROR, errorId: 0 })
+					: textStream(model, "Recovered on the fallback model."),
+		});
+		const order: string[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "auto_retry_start" ||
+				event.type === "retry_fallback_applied" ||
+				event.type === "auto_retry_end"
+			) {
+				order.push(event.type);
+			}
+		});
+
+		await turn(session, "Handle a repeated invalid tool call");
+
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(order).toEqual(["auto_retry_start", "retry_fallback_applied", "auto_retry_start", "auto_retry_end"]);
+		const retries = events("auto_retry_start");
+		expect(retries).toHaveLength(2);
+		expect(retries[0]).toMatchObject({ attempt: 1, errorMessage: INVALID_TOOL_CALL_LOOP_ERROR });
+		expect(AIError.isInvalidToolCallLoop({ errorMessage: INVALID_TOOL_CALL_LOOP_ERROR })).toBe(true);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(SONNET, MINI, "default", INVALID_TOOL_CALL_LOOP_ERROR),
+		]);
+		expect(sel(session.model!)).toBe(MINI);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered on the fallback model." }]);
+	});
+
+	it("surfaces repeated invalid tool call errors after one same-model retry without a fallback chain", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested, events } = h.fallback({
+			settings: {
+				"retry.baseDelayMs": 0,
+				"retry.maxRetries": 5,
+				"retry.modelFallback": true,
+			},
+			respond: model => errorStream(model, { errorMessage: INVALID_TOOL_CALL_LOOP_ERROR, errorId: 0 }),
+		});
+
+		await turn(session, "Handle a repeated invalid tool call without a fallback chain");
+
+		expect(requested).toEqual([SONNET, SONNET]);
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(events("auto_retry_end")).toMatchObject([{ success: false, attempt: 1 }]);
+		expect(lastAssistant(session).stopReason).toBe("error");
+	});
+
 	// A chain entry that is a different selector string for the request already failing is not a
 	// switch: the retry budget must still bound attempts (it used to reset on every failure).
 	const GLM_5 = "openrouter/z-ai/glm-5.2";
