@@ -142,6 +142,10 @@ class FakeDictationController implements RpcDictationController {
 		if (this.state !== "recording") return;
 		this.state = "transcribing";
 		this.#callbacks?.onStateChange("transcribing");
+		if (process.env.RPC_GATED_DICTATION_STOP) {
+			const release = path.join(cwd, "dictation-stop-release");
+			while (!(await Bun.file(release).exists())) await Bun.sleep(5);
+		}
 		if (process.env.RPC_FAIL_DICTATION) {
 			this.state = "idle";
 			this.#callbacks?.onStateChange("idle");
