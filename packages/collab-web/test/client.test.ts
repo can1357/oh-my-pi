@@ -263,6 +263,17 @@ it("surfaces notices for live errors and failed retries before ending on bye", (
 	expect(snap()).toMatchObject({ phase: "ended", endedReason: "host left" });
 });
 
+it("asks the host for a bounded recent tail snapshot when sending hello", () => {
+	const { sent } = captureSent();
+	const { apply } = guest(false);
+	apply(REJOIN);
+	const hello = sent.find(frame => frame.t === "hello");
+	expect(hello).toMatchObject({ t: "hello", snapshot: { mode: "tail" } });
+	if (hello?.t !== "hello") throw new Error("expected hello frame");
+	expect(hello.snapshot?.limit).toBeGreaterThan(0);
+	expect(hello.snapshot?.maxBytes).toBeGreaterThan(0);
+});
+
 it("rejoins at most three times, ignoring repeats while awaiting a welcome", () => {
 	const { hellos } = captureSent();
 	const { apply, snap, welcome } = guest();

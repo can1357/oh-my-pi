@@ -1,6 +1,10 @@
 import { expect, it } from "bun:test";
+import { renderToString } from "katex";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type FrozenMarkdownPrefix, Markdown, renderStreamingMarkdown } from "../src/components/transcript/Markdown";
+import { registerKatexRenderer } from "../src/components/transcript/math";
+
+registerKatexRenderer(renderToString);
 
 function render(text: string): string {
 	return renderToStaticMarkup(<Markdown text={text} />);

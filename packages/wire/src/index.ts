@@ -408,6 +408,13 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * Ask the host for a bounded recent tail of the session instead of
+			 * the full transcript. The web client uses this so large sessions
+			 * open quickly on mobile; TUI guests omit it and keep the full
+			 * replica snapshot. The host clamps both limits.
+			 */
+			snapshot?: { mode: "tail"; limit?: number; maxBytes?: number };
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }

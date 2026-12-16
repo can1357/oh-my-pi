@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Web guests request a bounded recent transcript tail and load KaTeX on demand, so large sessions open much faster on mobile. Thanks to @joesphan.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

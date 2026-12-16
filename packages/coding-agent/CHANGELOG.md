@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Collab web guests now receive only a bounded recent transcript tail at join, so large sessions open quickly on mobile instead of transferring the full history. Thanks to @joesphan.
+
 ### Added
 
 - Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.

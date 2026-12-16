@@ -86,6 +86,8 @@ export interface GuestSnapshot {
 }
 
 const MAX_NOTICES = 50;
+/** Recent tail the browser asks for at join; the transcript only mounts the last 100 rows anyway. */
+const SNAPSHOT_TAIL = { mode: "tail", limit: 200, maxBytes: 128 * 1024 } as const;
 const TRANSCRIPT_TIMEOUT_MS = 10_000;
 /** Mirrors the TUI guest's WELCOME_TIMEOUT_MS: a host that never answers hello ends the join. */
 const WELCOME_TIMEOUT_MS = 30_000;
@@ -294,7 +296,13 @@ export class GuestClient {
 	}
 
 	#handleOpen(): void {
-		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#socket.send({
+			t: "hello",
+			proto: COLLAB_PROTO,
+			name: this.#name,
+			writeToken: this.#writeToken,
+			snapshot: SNAPSHOT_TAIL,
+		});
 		// Before the first welcome, connect()'s timer already covers this hello.
 		if (this.#welcomed) this.#armRejoinTimer();
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
@@ -316,7 +324,13 @@ export class GuestClient {
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
 		this.#phase = "reconnecting";
-		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#socket.send({
+			t: "hello",
+			proto: COLLAB_PROTO,
+			name: this.#name,
+			writeToken: this.#writeToken,
+			snapshot: SNAPSHOT_TAIL,
+		});
 		this.#armRejoinTimer();
 		this.#commit();
 	}
