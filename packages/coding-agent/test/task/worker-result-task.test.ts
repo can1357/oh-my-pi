@@ -116,6 +116,15 @@ describe("task workerResult request validation", () => {
 		expect(run).not.toHaveBeenCalled();
 	});
 
+	it("accepts a JSON-string schema that only mentions the reserved key in its text", async () => {
+		const schema = JSON.stringify({ type: "object", description: "not an x-omp-worker-result report" });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("Plain"));
+		const tool = await TaskTool.create(createSession({ "task.batch": false, "task.structured": true }));
+		const result = await tool.execute("tc-mention", { ...base, outputSchema: schema } as TaskParams);
+		expect(firstText(result)).not.toContain("reserved");
+		expect(run).toHaveBeenCalled();
+	});
+
 	it("refuses the whole call by the bad item's label without dispatching its siblings", async () => {
 		const run = vi.spyOn(executorModule, "runSubprocess");
 		const tool = await TaskTool.create(createSession({ "task.batch": true }));
