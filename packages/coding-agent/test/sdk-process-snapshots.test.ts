@@ -572,4 +572,21 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 
 		expect(await lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
 	});
+
+	it("keeps the host's lists while a helper session that binds no process state runs", async () => {
+		await open("host");
+		const fromHost = { skills: ["host-skill"], rules: ["host-rule"] };
+		// The agents hub's agent generator brings an empty skill list; a `/security` scan discovers its own.
+		const generator = await open("generator", { bindProcessState: false, skills: [] });
+		const scan = await open("scan", { bindProcessState: false, skills: undefined });
+		expect(await unscoped()).toEqual(fromHost);
+
+		await scan.proposeHeadRefresh();
+		await scan.refreshSkills();
+		expect(await unscoped()).toEqual(fromHost);
+
+		await end(generator);
+		await end(scan);
+		expect(await unscoped()).toEqual(fromHost);
+	});
 });

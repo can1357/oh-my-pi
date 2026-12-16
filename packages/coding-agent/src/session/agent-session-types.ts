@@ -443,7 +443,7 @@ export interface AgentSessionConfig {
 	agentKind?: "main" | "sub";
 	/**
 	 * Publishes this session's later skill lists as the process-wide `skill://` list (its process-snapshot hold's
-	 * `setSkills`); absent for a session created with `parentTaskPrefix`.
+	 * `setSkills`); absent for a session created with `bindProcessState: false`, `parentTaskPrefix` or `taskDepth`.
 	 */
 	publishSkills?: (skills: readonly Skill[]) => void;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */

@@ -152,7 +152,7 @@ export interface SessionToolsHost {
 	clientBridge(): ClientBridge | undefined;
 	/**
 	 * Publishes the session's later skill lists as the process-wide `skill://` list; absent for a session created with
-	 * `parentTaskPrefix`.
+	 * `bindProcessState: false`, `parentTaskPrefix` or `taskDepth`.
 	 */
 	readonly publishSkills?: (skills: readonly Skill[]) => void;
 	isDisposed(): boolean;
