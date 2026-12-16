@@ -162,7 +162,7 @@ describe("attachment band", () => {
 				const caps = signal(capabilities("sixel"));
 				const images = new TerminalImages({ capabilities: caps });
 				const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
-				const paint = () => paintNode(env, band, 30).rows.slice(2, 6);
+				const paint = (width = 30) => paintNode(env, band, width).rows.slice(2, 6);
 				const preview = async () => {
 					paint();
 					await images.whenEncoded();
@@ -179,6 +179,8 @@ describe("attachment band", () => {
 					return Array.from(pixels.subarray(at, at + 4));
 				};
 				expect(await preview()).toEqual([0, 0, 0, 255]);
+				// Two 14-column cards need the gap too. The second raster would draw past the edge.
+				expect(paint(29).map(visibleWidth)).toEqual([14, 14, 14, 14]);
 				caps.set({ ...caps(), background: { r: 51, g: 102, b: 153 } });
 				expect(await preview()).toEqual([51, 102, 153, 255]);
 				caps.set(capabilities("iterm"));

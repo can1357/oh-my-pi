@@ -137,7 +137,7 @@ function paintChips(node: UiNode, cx: PaintContext): Block {
 		if (x + INNER_COLS + 2 > cx.width) break;
 		const drawn = paintCard(card, cx);
 		for (let r = 0; r < rows.length; r++) rows[r] += (x > 0 ? " ".repeat(CARD_GAP) : "") + drawn[r];
-		x += (x > 0 ? CARD_GAP : 0) + INNER_COLS + 2;
+		x += INNER_COLS + 2 + CARD_GAP;
 	}
 	return x === 0 ? EMPTY_BLOCK : { rows: ["", ...rows] };
 }
