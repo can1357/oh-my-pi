@@ -789,6 +789,80 @@ describe("session leases after a daemon restart", () => {
 		expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [] });
 	}, 30_000);
 
+	it.each(["title", "entry"])(
+		"keeps a queued %s edit with an immediate append after reclaim",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-queued-edit-");
+			const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+			try {
+				const { file, id, entryId } = await openJournal(manager);
+				await manager.rewriteEntries();
+				await daemon.restart();
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				if (kind === "entry") entry.message.content = "revised";
+				const saving =
+					kind === "entry" ? manager.rewriteEntries() : manager.setSessionName("Revised title", "user");
+				manager.appendMessage({ role: "user", content: "local", timestamp: 2 });
+				await saving;
+				await manager.flush();
+				expect(manager.getSessionFile()).toBe(file);
+				const body = await Bun.file(file).text();
+				expect(journal(body)).toEqual({
+					id,
+					continuationOf: undefined,
+					turns: [kind === "entry" ? "revised" : "before", "local"],
+				});
+				if (kind === "title") expect(parseSessionContent(body).titleSlot?.title).toBe("Revised title");
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
+	it.each(["same entry", "different entry", "incomplete tail"])(
+		"reconciles an in-place peer edit before appending on a retained writer after restart (%s)",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-retained-writer-");
+			const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+			const { file, id, entryId, original } = await openJournal(manager);
+			const edited = original.replace("before", "after!");
+			const otherId = (entryId[0] === "a" ? "b" : "a") + entryId.slice(1);
+			let peerBody = edited;
+			if (kind === "different entry") peerBody = edited.replace(`"id":"${entryId}"`, `"id":"${otherId}"`);
+			if (kind === "incomplete tail") peerBody = `${original}{"type":"message"`;
+			try {
+				const peer = await daemon.restart();
+				await expectPeerCanClaim(peer, `session:${id}`, () => fs.promises.writeFile(file, peerBody));
+				manager.appendMessage({ role: "user", content: "local", timestamp: 2 });
+				manager.flushSync();
+				if (kind !== "same entry") expect(await Bun.file(file).text()).toBe(peerBody);
+				await manager.rewriteEntries();
+			} finally {
+				await manager.close();
+			}
+			const saved = manager.getSessionFile()!;
+			if (kind === "same entry") {
+				expect(saved).toBe(file);
+				expect(journal(await Bun.file(file).text())).toEqual({
+					id,
+					continuationOf: undefined,
+					turns: ["after!", "local"],
+				});
+			} else {
+				expect(await Bun.file(file).text()).toBe(peerBody);
+				expect(journal(await Bun.file(saved).text())).toMatchObject({
+					continuationOf: id,
+					turns: ["before", "local"],
+				});
+			}
+		},
+		30_000,
+	);
+
 	it("reclaims the publish lease before appending through an already-open managed writer", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-publish-reclaim-");

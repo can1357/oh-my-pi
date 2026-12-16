@@ -2051,7 +2051,7 @@ export class SessionManager {
 			this.#expectedDiskSize = null;
 			return contested;
 		}
-		const foreign = this.#foreignEntriesIn(content);
+		const foreign = readColdTransiently(() => this.#foreignEntriesIn(content));
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content), identity);
@@ -2081,7 +2081,7 @@ export class SessionManager {
 			return contested;
 		}
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		const foreign = this.#foreignEntriesIn(content);
+		const foreign = readColdTransiently(() => this.#foreignEntriesIn(content));
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
@@ -3133,7 +3133,7 @@ export class SessionManager {
 		return true;
 	}
 
-	#reconcileReopenedJournal(pending: readonly SessionEntry[]): boolean {
+	#reconcileAppendHistory(pending: readonly SessionEntry[]): boolean {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.readTextSync) return false;
 		const content = this.#storage.readTextSync(file);
@@ -3166,7 +3166,7 @@ export class SessionManager {
 		this.#entries = history;
 		this.#index.rebuild(history);
 		this.#bodyRevision++;
-		this.#cold = undefined;
+		this.#stowColdEntries();
 		this.#expectedDiskSize = Buffer.byteLength(content, "utf8");
 		return true;
 	}
@@ -3194,17 +3194,24 @@ export class SessionManager {
 				}
 				const generation = writer.bindingGeneration?.();
 				if (generation !== undefined && this.#continueOnConflict()) return;
-				if (opening && this.#publishedIdentity && this.#sessionFile) {
+				const rebound = this.#claimRebound();
+				const baseline = this.#publishedIdentity;
+				if ((opening || rebound) && baseline && this.#sessionFile) {
+					if (rebound && baseline.entryCount !== this.#entries.length - entries.length) {
+						this.#rewriteSynchronously();
+						return;
+					}
 					const current = this.#journalIdentity(this.#sessionFile);
 					unreconciled ||=
-						this.#claimRebound() ||
-						current?.size !== this.#expectedDiskSize ||
-						current?.mtimeNs !== this.#publishedIdentity.mtimeNs ||
-						current?.ino !== this.#publishedIdentity.ino ||
-						current.dev !== this.#publishedIdentity.dev;
+						current !== undefined &&
+						(rebound ||
+							current.size !== this.#expectedDiskSize ||
+							current.mtimeNs !== baseline.mtimeNs ||
+							current.ino !== baseline.ino ||
+							current.dev !== baseline.dev);
 				}
 				if (unreconciled) {
-					if (!this.#reconcileReopenedJournal(entries)) {
+					if (!readColdTransiently(() => this.#reconcileAppendHistory(entries))) {
 						this.#continueOnConflict("replaced");
 						return;
 					}
@@ -5879,6 +5886,7 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#storage.isSessionClaimLost?.(this.#sessionId) || this.#claimRebound()) this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
 		// Readers that edited the journal in place may have loaded stowed fields.
 		this.#stowColdEntries();
