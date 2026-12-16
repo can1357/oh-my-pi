@@ -4876,7 +4876,10 @@ export class SessionMaintenance {
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
-		const compactionJournal = this.#journalCompaction(method);
+		// The caller's `onUsage` observer is the ledger sink for local and
+		// remote attempts alike; the legacy journal would record each attempt
+		// a second time. Keep it only for a caller without an observer.
+		const compactionJournal = options?.onUsage ? undefined : this.#journalCompaction(method);
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
 				? compactionJournal
@@ -7472,7 +7475,6 @@ export class SessionMaintenance {
 				let compactResult: CompactionResult | undefined;
 				let lastError: unknown;
 				let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
-				const journal = this.#journalCompaction(method);
 				codexCompaction = createCodexCompactionContext({
 					trigger: "auto",
 					reason: "context_limit",
@@ -7534,7 +7536,7 @@ export class SessionMaintenance {
 									// The session's side transport, as manual compaction uses: the live turns'
 									// per-request settings (thinking budgets, Kimi format, offline mode, credential
 									// redaction), so a native request re-issuing the turn matches its cached prefix.
-									// Wrapped so every provider attempt is journaled.
+									// The `onUsage` observer below bills every attempt.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
 										const stream = await this.#host.sideStreamFn(
 											requestModel,
@@ -7542,10 +7544,8 @@ export class SessionMaintenance {
 											requestOptions,
 										);
 										const message = await stream.result();
-										journal?.(message);
 										return message;
 									},
-									onRemoteUsage: journal,
 									onUsage: usageObserver,
 								},
 							);

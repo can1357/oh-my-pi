@@ -29,7 +29,6 @@ import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
-import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
 
 function createHandoffFileName(date = new Date()): string {
@@ -54,7 +53,7 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
-	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
+	/** Sees every provider attempt's response, billed or failed. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
 
@@ -120,10 +119,6 @@ export class SessionHandoff {
 			};
 			markSideRequestStart(handoffPrompt);
 			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
-			const journal = journalCompletion(this.#host.sessionManager, {
-				purpose: "compaction:handoff",
-				usageOnly: true,
-			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
@@ -150,7 +145,6 @@ export class SessionHandoff {
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
 							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
-							journal?.(message);
 							onAttempt?.(message);
 							return message;
 						},

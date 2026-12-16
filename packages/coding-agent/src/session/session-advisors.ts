@@ -16,7 +16,6 @@ import {
 	type CompactionRequestUsage,
 	type CompactionResult,
 	compact,
-	COMPACTION_USAGE_PURPOSES,
 	compactionContextTokens,
 	createCompactionSummaryMessage,
 	estimateTranscriptTokens,
@@ -2895,9 +2894,9 @@ export class SessionAdvisors {
 		// Instrument the advisor's overflow-compaction one-shot like the primary
 		// compaction path so the advisor model's maintenance call also emits spans.
 		const telemetry = resolveTelemetry(agent.telemetry, advisorProviderSessionId);
-		// Billed to the advisor's own ledger only (see the `onUsage` /
-		// `onRemoteUsage` handlers below): journaling into the primary
-		// transcript as well would count the same spend in both ledgers.
+		// Billed to the advisor's own ledger only (see the `onUsage` handler
+		// below): journaling into the primary transcript as well would count
+		// the same spend in both ledgers.
 		const recordAdvisorCompactionUsage = (usage: CompactionRequestUsage): void => {
 			advisor.recorder.recordUsage(usage);
 			this.#recordAdvisorUsageCost(advisor, usage);
@@ -2967,16 +2966,6 @@ export class SessionAdvisors {
 						// advisor call — and only there: the primary transcript
 						// must not journal it too.
 						onUsage: recordAdvisorCompactionUsage,
-						onRemoteUsage: message =>
-							recordAdvisorCompactionUsage({
-								purpose: COMPACTION_USAGE_PURPOSES.remote,
-								api: message.api,
-								provider: message.provider,
-								model: message.model,
-								usage: message.usage,
-								stopReason: message.stopReason,
-								errorMessage: message.errorMessage,
-							}),
 					},
 				);
 				break;

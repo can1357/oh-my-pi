@@ -664,9 +664,9 @@ describe("AgentSession advisor context maintenance", () => {
 
 	it("bills advisor overflow compaction to the advisor ledger only", async () => {
 		// The advisor's compaction bypasses its Agent, so both the local
-		// (`onUsage`) and remote (`onRemoteUsage`) spend must land in the
-		// advisor ledger alone. Journaling into the primary transcript too
-		// counted the same spend in both ledgers.
+		// summary and the remote request spend (both reported through
+		// `onUsage`) must land in the advisor ledger alone. Journaling into
+		// the primary transcript too counted the same spend in both ledgers.
 		const { advisor, advisorMock, modelRegistry } = createHarness();
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		advisor.state.messages.push(
@@ -691,9 +691,8 @@ describe("AgentSession advisor context maintenance", () => {
 					},
 					stopReason: "stop",
 				});
-				options?.onRemoteUsage?.({
-					role: "assistant",
-					content: [],
+				options?.onUsage?.({
+					purpose: "compaction:remote",
 					api: "openai-codex-responses",
 					provider: "openai",
 					model: "gpt-5-compact",
@@ -706,7 +705,6 @@ describe("AgentSession advisor context maintenance", () => {
 						cost: { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, total: 3 },
 					},
 					stopReason: "stop",
-					timestamp: Date.now(),
 				});
 				return { summary: "advisor summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 42 };
 			},
