@@ -134,13 +134,15 @@ try {
 }
 `;
 
+type LeasePeer = Pick<Bun.Subprocess, "exited" | "kill">;
+
 class PeerClaimStorage extends FileSessionStorage {
 	armed = false;
 	daemonPid = 0;
 	peerId = "";
 	peerBody = "";
 	readyPath = "";
-	child: { kill(): void } | undefined;
+	child: LeasePeer | undefined;
 
 	override writeLinesSync(...args: Parameters<FileSessionStorage["writeLinesSync"]>) {
 		if (this.armed) {
@@ -194,13 +196,17 @@ async function replaceOpenJournal(daemon: IsolatedDaemon, storage: FileSessionSt
 function launchPeer(
 	peer: { daemonPid: number; peerId: string; peerBody: string; readyPath: string },
 	file: string,
-): { kill(): void } {
+): LeasePeer {
 	const { daemonPid, peerId, peerBody, readyPath } = peer;
 	if (daemonPid <= 0) throw new Error("Expected a running test daemon before takeover");
 	return launchClaimant(readyPath, `session:${peerId}`, String(daemonPid), peerId, file, peerBody);
 }
 
-function launchClaimant(readyPath: string, key: string, ...replacement: [] | [string, string, string, string]) {
+function launchClaimant(
+	readyPath: string,
+	key: string,
+	...replacement: [] | [string, string, string, string]
+): LeasePeer {
 	const failure = readyPath + ".failed";
 	const child = Bun.spawn([process.execPath, "-e", PEER_SCRIPT, readyPath, key, ...replacement], {
 		env: process.env,
@@ -226,7 +232,7 @@ class PeerGuardStorage extends FileSessionStorage {
 	peerId = "";
 	peerBody = "";
 	readyPath = "";
-	child: { kill(): void } | undefined;
+	child: LeasePeer | undefined;
 	override async writeTextAtomic(...args: Parameters<FileSessionStorage["writeTextAtomic"]>) {
 		const options = args[2];
 		if (!this.armed || !options?.commitGuard) return super.writeTextAtomic(...args);
@@ -250,7 +256,7 @@ class PeerOpenStorage extends FileSessionStorage {
 	peerId = "";
 	peerBody = "";
 	readyPath = "";
-	child: { kill(): void } | undefined;
+	child: LeasePeer | undefined;
 
 	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
 		if (this.armed) {
@@ -541,7 +547,7 @@ describe("session leases after a daemon restart", () => {
 		const root = await fs.promises.realpath(dir.path());
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(root, root, storage);
-		let peer: ReturnType<typeof launchClaimant> | undefined;
+		let peer: LeasePeer | undefined;
 		try {
 			const { file, id, original, target } = await prepareMove(manager, root);
 			const update = storage.updateSessionOwner.bind(storage);
