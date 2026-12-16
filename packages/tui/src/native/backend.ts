@@ -587,10 +587,16 @@ export class NativeBackend {
 			case "features":
 			case "visible":
 			case "checkout":
+			case "audio-endpoints":
+			case "live-levels":
+			case "live-ended":
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;
-		const resolved = this.#reconciler!.resolve(event);
+		const reconciler = this.#reconciler!;
+		// An outside action can rebuild a keyed row before its click arrives in the same read.
+		if (reconciler.awaitsRebind(event.id)) this.flush();
+		const resolved = reconciler.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });
 			return;
@@ -612,7 +618,6 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const reconciler = this.#reconciler!;
 		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on

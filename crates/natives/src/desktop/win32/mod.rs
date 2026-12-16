@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "windows", test))]
 mod activity;
 #[cfg(target_os = "windows")]
-mod ax;
+pub(super) mod ax;
 #[cfg(target_os = "windows")]
 mod capture;
 pub mod delivery;
@@ -19,6 +19,8 @@ mod session;
 pub(super) use session::screen_state;
 #[cfg(any(target_os = "windows", test))]
 mod value_write;
+#[cfg(target_os = "windows")]
+pub(crate) mod wgc;
 #[cfg(target_os = "windows")]
 mod window;
 
@@ -67,6 +69,13 @@ impl Win32Backend {
 
 #[cfg(target_os = "windows")]
 impl Backend for Win32Backend {
+	fn gesture_route(
+		&mut self,
+		window: &DesktopWindow,
+	) -> CoreResult<Box<dyn crate::desktop::gesture::Route>> {
+		input::gesture_route(window)
+	}
+
 	fn capabilities(&mut self) -> DesktopCapabilities {
 		let display_count =
 			capture::displays().map_or(0, |displays| displays.len().min(u32::MAX as usize) as u32);
@@ -124,6 +133,33 @@ impl Backend for Win32Backend {
 		capture::windows()
 	}
 
+	fn canvas_logical_size(&mut self, w: &DesktopWindow) -> CoreResult<(u32, u32)> {
+		use windows_sys::Win32::{
+			Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+			UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+		};
+
+		let id = w
+			.id
+			.parse::<u32>()
+			.map_err(|_| DesktopError::invalid_target("invalid HWND"))?;
+		let hwnd = std::ptr::with_exposed_provenance_mut(id as usize);
+		let (mut x, mut y) = (0, 0);
+		// SAFETY: Win32 validates both opaque handles. The worker is already
+		// per-monitor DPI aware; both DPI outputs are writable.
+		unsafe {
+			let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+			if monitor.is_null() || GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) < 0 {
+				return Err(DesktopError::window_unavailable("cannot resolve the canvas window's DPI"));
+			}
+		}
+		Ok((geometry::logical_edge(w.width, x)?, geometry::logical_edge(w.height, y)?))
+	}
+
+	fn validate_canvas_presentation_window(&mut self, w: &DesktopWindow) -> CoreResult<()> {
+		wgc::validate_presentation_window(w)
+	}
+
 	fn capture(
 		&mut self,
 		target: &Target,
@@ -132,6 +168,40 @@ impl Backend for Win32Backend {
 	) -> CoreResult<(RgbaImage, FrameGeometry)> {
 		let explicit = target.display_selector();
 		capture::capture(selector.or(explicit.as_ref()).unwrap_or(&self.display), target)
+	}
+
+	fn window_capture_isolated(&self) -> bool {
+		wgc::supported()
+	}
+
+	fn validate_isolated_window(
+		&mut self,
+		window: &DesktopWindow,
+		frame: &FrameGeometry,
+	) -> CoreResult<()> {
+		wgc::validate(window, frame)
+	}
+
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		caps: &CaptureCaps,
+		base: Option<&FrameGeometry>,
+		owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, super::observation::Acquisition)> {
+		if let Target::Window(id) = target {
+			let window = owner.filter(|window| &window.id == id).ok_or_else(|| {
+				DesktopError::window_unavailable("missing verified Win32 window owner")
+			})?;
+			return wgc::capture(window, base, check);
+		}
+		check()?;
+		let (image, frame) =
+			self.capture(target, caps, base.and_then(FrameGeometry::capture_selector).as_ref())?;
+		let acquired = super::observation::Acquisition::now();
+		check()?;
+		Ok((image, frame, acquired))
 	}
 
 	fn pointer(
@@ -1010,7 +1080,7 @@ public static class Pager {
 		const ACROSS: usize = 4;
 		const NATIVE_WHEELS: usize = 5;
 		let mut list = WpfList::open();
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		let target = Target::Window(list.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;
@@ -1141,7 +1211,7 @@ public static class Pager {
 		const FIRST: usize = 1;
 		const SECOND: usize = 2;
 		let mut pager = WpfList::launch(WPF_PAGER);
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		let target = Target::Window(pager.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;

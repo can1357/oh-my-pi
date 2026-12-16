@@ -7,6 +7,7 @@ import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compact
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { assistantMsg, userMsg } from "./utilities";
@@ -37,6 +38,8 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		registry,
 		sessionManager,
 		messages: [],
+		// Compaction requests go through the session's side transport; the soft-summary tests stub `completeSimple`.
+		config: { sideStreamFn: completeSimpleSideStream },
 		settings: {
 			"compaction.enabled": true,
 			"retry.enabled": true,

@@ -376,10 +376,12 @@ export interface TurnRecoveryHost {
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
-	 * Rebuilds the model-dependent base system prompt after a swap. Retry fallback passes
-	 * `retryFallback`, which rebuilds only for an edit-mode change so the cached prompt survives.
+	 * Makes the new model's request head current after a swap: its kept head while its cache is
+	 * warm (a return from a fallback hop), else a fold for it.
 	 */
-	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
+	reconcileHead(): Promise<void>;
+	/** A forced head-fold event (account failover): held head changes fold at the next request. */
+	forceHeadFold(): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
@@ -403,7 +405,8 @@ export interface TurnRecoveryHost {
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
-	withBashBranchTransition<T>(operation: () => T): T;
+	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
+	withBranchTransition<T>(operation: () => T): T;
 	preciseModeEnabled?(): boolean;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
@@ -522,6 +525,16 @@ export class TurnRecovery {
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
 	/**
+	 * Identity of the model an explicit pick moved the session to, until a turn
+	 * settles; anchored like {@link #lastServed}. It never moves attribution:
+	 * {@link servingModel} adds it as `picked` while the session still runs it.
+	 */
+	#picked: { identity: string; sessionId: string } | undefined;
+	/** Memoized {@link servingModel} answer carrying {@link #picked}. */
+	#pickedCache:
+		| { base: ServingModel; model: Model; level: ThinkingLevel | undefined; value: ServingModel }
+		| undefined;
+	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
 	 * from {@link #activeRetryFallback} because the Fireworks Fast degrade swaps
@@ -617,7 +630,9 @@ export class TurnRecovery {
 	 */
 	get servingModel(): ServingModel | undefined {
 		const served = this.#lastServed;
-		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) return served.attribution;
+		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) {
+			return this.#withPick(served.attribution);
+		}
 		const model = this.#host.model();
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
@@ -639,6 +654,49 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * An explicit selection (model selector, `/switch`, `agent://<id>/model`) landed on the
+	 * current model. Until it answers, {@link servingModel} still names the model that served
+	 * and carries the pick as `picked`.
+	 */
+	notePickedModel(): void {
+		const model = this.#host.model();
+		this.#picked = model && {
+			identity: formatModelStringWithRouting(model),
+			sessionId: this.#host.sessionManager.getSessionId(),
+		};
+		this.#pickedCache = undefined;
+	}
+
+	/**
+	 * `base` with the pending pick, while the session still runs the picked model and it is
+	 * not the one that served. A fallback or automatic swap since the pick moved the session
+	 * off it, so nothing picked is pending then.
+	 */
+	#withPick(base: ServingModel): ServingModel {
+		const picked = this.#picked;
+		const model = this.#host.model();
+		if (!picked || !model || picked.sessionId !== this.#host.sessionManager.getSessionId()) return base;
+		// Polled per streaming event and per render: format only when an input changed.
+		const level = this.#host.thinkingLevel();
+		const cached = this.#pickedCache;
+		if (cached && cached.base === base && cached.model === model && cached.level === level) return cached.value;
+		const identity = formatModelStringWithRouting(model);
+		const value: ServingModel =
+			identity !== picked.identity || identity === base.modelIdentity
+				? base
+				: {
+						...base,
+						picked: {
+							selector: formatRetryFallbackSelector(model, level),
+							modelIdentity: identity,
+							thinkingLevel: level,
+						},
+					};
+		this.#pickedCache = { base, model, level, value };
+		return value;
+	}
+
+	/**
 	 * Carries attribution onto a new session id that continues this conversation.
 	 *
 	 * The session-id anchor assumes a new id means an unrelated transcript, which
@@ -655,6 +713,9 @@ export class TurnRecovery {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		if (this.#lastServed?.sessionId === previousSessionId) {
 			this.#lastServed = { ...this.#lastServed, sessionId };
+		}
+		if (this.#picked?.sessionId === previousSessionId) {
+			this.#picked = { ...this.#picked, sessionId };
 		}
 		if (this.#fallbackRoutedFor === previousSessionId) {
 			this.#fallbackRoutedFor = sessionId;
@@ -757,6 +818,9 @@ export class TurnRecovery {
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
 			};
+			// The pick answered, or a later swap served instead: attribution is current again.
+			this.#picked = undefined;
+			this.#pickedCache = undefined;
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
@@ -1825,7 +1889,7 @@ export class TurnRecovery {
 				(entry): entry is CustomMessageEntry =>
 					entry.type === "custom_message" && entry.excludeFromContext === true,
 			);
-		this.#host.withBashBranchTransition(() => {
+		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
 			} else {
@@ -2699,7 +2763,6 @@ export class TurnRecovery {
 		// can be re-synced once the swap commits — `edit.modelVariants` and other
 		// model-dependent prompt policy would otherwise stay pinned to the
 		// chain-head model after an auto-fallback (issue #11983).
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Mark routing BEFORE the swap: `setModelWithProviderSessionReset` moves the
 		// model and fans `model_changed` out to subscribers synchronously, and a
 		// listener reading attribution in that window must already see the incoming
@@ -2740,7 +2803,7 @@ export class TurnRecovery {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -2887,6 +2950,7 @@ export class TurnRecovery {
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
+				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
 					cause: failedTurnFallbackCause(failedMessage),
@@ -2899,7 +2963,8 @@ export class TurnRecovery {
 					this.#host.resolveActiveEditMode() === previousEditMode &&
 					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
 					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
+					tools.every((tool, index) => tool === previousTools[index]) &&
+					Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
 				if (
 					applied &&
 					options?.pinFallback === true &&
@@ -3028,7 +3093,6 @@ export class TurnRecovery {
 		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
 		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// A capability degrade is fallback routing too, even though it arms no
 		// chain: the base model must not be reported as the configured primary.
 		this.#markFallbackRouted();
@@ -3038,7 +3102,7 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -3103,7 +3167,6 @@ export class TurnRecovery {
 		const thinkingToApply =
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
@@ -3113,9 +3176,8 @@ export class TurnRecovery {
 		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
 		this.#host.setThinkingLevel(thinkingToApply);
-		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
-		// while on the fallback rendered the fallback's policy, which the primary must not keep.
-		await this.#host.syncAfterModelChange(previousEditMode);
+		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
+		await this.#host.reconcileHead();
 		return true;
 	}
 
@@ -3436,6 +3498,8 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
+		// Another account's prompt cache starts cold: the retry may fold held head changes for free.
+		if (switchedCredential) await this.#host.forceHeadFold();
 		// A thinking-loop failure is not a provider failure: the model looped even
 		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`
 		// (or parking the selector on a cooldown) would swap a healthy planning
@@ -4070,7 +4134,13 @@ export class TurnRecovery {
 		// A restored session omits the failed turn (and its synthetic results)
 		// from provider context, so — mirroring retry() — the persisted display
 		// transcript decides whether a retryable tool-call tail exists.
-		return abortedToolCallTail(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages);
+		return abortedToolCallTail(this.#retryTranscript());
+	}
+
+	/** A failed turn may be absent from provider context, but one before /clear is not retryable. */
+	#retryTranscript(): AgentMessage[] {
+		return this.#host.sessionManager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages;
 	}
 	/**
 	 * Manually retry the last failed assistant turn.
@@ -4126,8 +4196,7 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
@@ -4185,7 +4254,7 @@ export class TurnRecovery {
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
-			this.#host.withBashBranchTransition(() => {
+			this.#host.withBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
