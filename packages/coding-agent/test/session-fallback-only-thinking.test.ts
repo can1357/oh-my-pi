@@ -376,6 +376,87 @@ describe("fallback-only thinking entries", () => {
 		}
 	});
 
+	test("keeps a restored selector across a fallback-owned receipt and a later model-only switch", async () => {
+		freshDir();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(`${PRIMARY}:high`);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const settings = Settings.isolated({
+			defaultThinkingLevel: Effort.Medium,
+			modelRoles: { default: PRIMARY },
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+		});
+		const options = sessionOptions(sessionManager, settings);
+		const primary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const fallback = options.modelRegistry.find("openai-codex", "gpt-5.6-sol");
+		const other = options.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+		if (!primary || !fallback || !other) throw new Error("Expected bundled fallback test models");
+		options.authStorage.keys.setRuntime("openai-codex", "test-key");
+		cfgRetryFallbackChains.set(settings, { default: [`${fallback.provider}/${fallback.id}:low`] });
+
+		const mock = createMockModel();
+		let primaryAttempts = 0;
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: primary,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+				thinkingLevel: Effort.High,
+			},
+			streamFn: (model, context, streamOptions) => {
+				if (model.provider === primary.provider && model.id === primary.id && primaryAttempts === 0) {
+					primaryAttempts += 1;
+					mock.push({ throw: "rate limit exceeded retry-after-ms=60000" });
+				} else {
+					mock.push({ content: [`ok:${model.provider}/${model.id}`] });
+				}
+				return mock.stream(model, context, streamOptions);
+			},
+		});
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: options.modelRegistry,
+			thinkingLevel: Effort.High,
+			thinkingLevelFromRestoredSelector: true,
+		});
+		let target: string;
+		try {
+			expect(live.configuredThinkingLevel()).toBe(Effort.High);
+			await live.prompt("Trigger the low-effort fallback");
+			await live.waitForIdle();
+			expect(live.model?.id).toBe(fallback.id);
+			expect(live.configuredThinkingLevel()).toBe(Effort.Low);
+
+			// The fallback receipt is not a saved choice, so the restored selector still
+			// owns the durable switch: the unchanged low effort must be recorded.
+			await live.setModelTemporary(other);
+			expect(live.configuredThinkingLevel()).toBe(Effort.Low);
+			expect(sessionManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.Low);
+			target = await writeTranscript(sessionManager);
+		} finally {
+			await live.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-restored-selector"));
+		expect(reopenedManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.Low);
+		const { session: reopened } = await createAgentSession(
+			sessionOptions(
+				reopenedManager,
+				Settings.isolated({ defaultThinkingLevel: Effort.Medium, modelRoles: { default: PRIMARY } }),
+			),
+		);
+		try {
+			expect(reopened.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
 	test("persists an unchanged effort explicitly picked after a live fallback", async () => {
 		freshDir();
 		const sessionManager = SessionManager.inMemory(tempDir);
@@ -649,6 +730,42 @@ describe("fallback-only thinking entries", () => {
 			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	test("an explicit model override that keeps the saved selector still resumes its effort", async () => {
+		freshDir();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(`${PRIMARY}:high`);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const target = await writeTranscript(sessionManager);
+		const settings = () => Settings.isolated({ defaultThinkingLevel: Effort.Low, modelRoles: { default: PRIMARY } });
+		const activeOptions = sessionOptions(
+			SessionManager.create(tempDir, path.join(tempDir, "active-explicit-selector")),
+			settings(),
+		);
+		const { session } = await createAgentSession(activeOptions);
+		try {
+			const primary = activeOptions.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			if (!primary) throw new Error("Expected bundled claude-sonnet-4-5");
+			await expect(session.switchSession(target, { model: primary })).resolves.toBe(true);
+			expect(session.model?.id).toBe(primary.id);
+			// The override replaces no selector, so the saved high suffix still owns
+			// the effort instead of the configured low default.
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+			await session.sessionManager.flush();
+		} finally {
+			await session.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-explicit-selector"));
+		const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager, settings()));
+		try {
+			expect(reopened.configuredThinkingLevel()).toBe(Effort.High);
+		} finally {
+			await reopened.dispose();
 		}
 	});
 

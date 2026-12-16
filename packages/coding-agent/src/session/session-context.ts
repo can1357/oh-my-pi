@@ -513,7 +513,7 @@ export function resolveSessionThinking(path: readonly SessionEntry[]): {
  * A suffix on the restored model selector wins; otherwise a new session's
  * policy applies (explicit role suffix or preset effort, then the model's
  * default level, then the configured default). An explicit model override
- * skips the restored selector and the default role suffix.
+ * skips a selector it replaces and the default role suffix.
  */
 export function thinkingLevelWithoutSavedChoice(
 	model: Model | undefined,

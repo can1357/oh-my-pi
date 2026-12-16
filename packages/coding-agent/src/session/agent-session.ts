@@ -17395,8 +17395,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.getLastModelChangeRole(),
 			);
 			let targetModel = explicitModel;
-			let restoredSelectorLevel: ConfiguredThinkingLevel | undefined;
 			let modelFallbackWarning: string | undefined;
+			// A saved selector whose model an explicit override keeps in place is not
+			// replaced by the switch, so its thinking suffix still applies; only a
+			// selector the switch actually replaces drops it.
+			const keptSelector =
+				explicitModel && targetModelStrings.length > 0
+					? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])
+					: undefined;
+			let restoredSelectorLevel: ConfiguredThinkingLevel | undefined =
+				keptSelector && routedModelsAreEqual(keptSelector.model, explicitModel)
+					? keptSelector.thinkingLevel
+					: undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
 				const restoredSessionModel = await this.#resolveSessionModel(targetModelStrings);
 				targetModel = restoredSessionModel?.model;
@@ -17482,7 +17492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? defaultThinkingLevel
 					: thinkingLevelWithoutSavedChoice(
 							targetModel ?? this.model,
-							explicitModel ? undefined : restoredSelectorLevel,
+							restoredSelectorLevel,
 							(explicitModel
 								? undefined
 								: explicitDefaultRoleThinking(this.settings, this.getAvailableModels())) ??

@@ -688,7 +688,9 @@ export class ModelControls {
 		retryFallback = false,
 	): void {
 		this.#host.sessionManager.appendThinkingLevelChange(level, configured, { retryFallback });
-		this.#restoredSelectorPending = false;
+		// A fallback hop's entry is not a saved choice (see resolveSessionThinking), so
+		// the restored selector still owns the next durable model-only switch.
+		if (!retryFallback) this.#restoredSelectorPending = false;
 	}
 
 	/**
