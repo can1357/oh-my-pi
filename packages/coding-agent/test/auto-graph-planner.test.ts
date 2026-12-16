@@ -222,6 +222,10 @@ describe("local guess", () => {
 		const yearFirst = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `2026 ${quarter} Revenue`);
 		expect(lines(["Region", ...yearFirst], sales)).toBe(true);
 		expect(lines(["Region", yearFirst[0]!, yearFirst[2]!, yearFirst[1]!, yearFirst[3]!], sales)).toBe(false);
+		const weeks = ["Week 1 2026", "Week 2 2026", "Week 3 2026", "Week 4 2026"].map(week => `${week} Revenue`);
+		expect(lines(["Region", ...weeks], sales)).toBe(true);
+		const crossed = ["Week 1 2025", "Week 2 2026", "Week 3 2025", "Week 4 2026"].map(week => `${week} Revenue`);
+		expect(lines(["Region", ...crossed], sales)).toBe(false);
 		const months = ["Jan", "Feb", "Mar", "Apr", "May"];
 		const blankMarch = [
 			["North", "100", "120", "", "200", "220"],

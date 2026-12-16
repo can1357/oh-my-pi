@@ -614,8 +614,14 @@ function stepPosition(header: string, kind: string, leap: boolean): number | str
 	// Both read `Q3`/`H2` at the start of the step (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
 	if (kind === "quarter" || kind === "half")
 		return 12 * (year ?? 0) + (kind === "quarter" ? 3 : 6) * (Number(step[1]) - 1);
-	const run = /\d+(?:\.\d+)?/.exec(header);
-	return run ? Number(run[0]) : undefined;
+	// A run's number counts within the year the header writes besides it (`Week 2 2026`, not the `2000` of `N=2000`),
+	// so that year places it first: steps of two years stay in order, and a run crossing a year draws an uneven gap
+	// rather than a false neighbor.
+	const label = SEQUENCE_LABEL.exec(step)?.[0];
+	const run = label && /\d+(?:\.\d+)?/.exec(label);
+	if (!run) return undefined;
+	const besides = STEP_YEAR.exec(step.slice(label.length));
+	return 1000 * (besides ? Number(besides[1] ?? `20${besides[2]}`) : 0) + Number(run[0]);
 }
 
 /** How step position `a` ({@link stepPosition}) falls against `b`: negative before it, positive after it. */
