@@ -5,6 +5,7 @@
 ### Added
 
 - After an update that changes a default, omp now asks once whether to try the new one or keep the previous one, and says why it changed. The first is `steeringTarget` (`steer` → `aside`). Settings you set yourself are left alone.
+- Added `/login aesoteric` and `AESOTERIC_API_KEY` for Aesoteric's OpenAI-compatible API ([#22762](https://github.com/can1357/oh-my-pi/pull/22762) by [@vvsotnikov](https://github.com/vvsotnikov)).
 
 ## [19.8.12] - 2026-12-23
 
