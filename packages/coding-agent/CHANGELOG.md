@@ -8,6 +8,7 @@
 ### Changed
 
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
+- `omp --help` lists `HOPSCOTCH_API_KEY` for the Hopscotch provider ([#23168](https://github.com/can1357/oh-my-pi/pull/23168) by [@robpalumbowow](https://github.com/robpalumbowow))
 
 ### Fixed
 
