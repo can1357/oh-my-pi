@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+- `splitBtwInject` and `BtwInjectParts` moved from `@oh-my-pi/pi-coding-agent/session/btw-history-model` to `@oh-my-pi/pi-coding-agent/session/btw-inject`, which imports nothing native or Bun-only, so RPC hosts can bundle it ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
