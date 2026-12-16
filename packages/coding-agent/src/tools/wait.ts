@@ -498,15 +498,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		// One fresh read: a worker's rows are copies, so the open waves must come from the rows that found these
-		// results, and a member listed as running may still read settled on its refetch.
-		const owned = manager?.getAllJobs({ ownerId: senderId }) ?? [];
-		const undelivered = manager ? undeliveredJobs(manager, owned) : [];
+		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
-				openWaves: openWaves(owned),
+				holdOpenWaves: true,
 			});
 		}
 		// Nothing settled to return: service state decides what is left to wait for.
@@ -561,7 +558,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		return this.#blockUntilWake({
 			jobs,
 			waited,
-			ownerId: senderId,
 			manager,
 			messaging,
 			serviceRunning,
@@ -582,7 +578,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		jobs: AsyncJob[];
 		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
-		ownerId: string | undefined;
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
@@ -599,7 +594,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const {
 			jobs,
 			waited,
-			ownerId,
 			manager,
 			messaging,
 			serviceRunning,
@@ -812,23 +806,21 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				throwIfAborted(signal);
 			}
 			if (manager && waited.length > 0) {
-				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read.
+				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
+				// every member of the waves it covers, so the report can tell which of them are still open.
 				const current = watchedJobs();
-				// A member that settled while its wave is still open stays held for the rest of it.
-				const open = openWaves(manager.getAllJobs({ ownerId }));
-				const liveJobs = current.filter(
-					job => job.status === "running" || job.deliveryGroup === undefined || !open.has(job.deliveryGroup),
-				);
-				const result = buildJobResult(this.session, manager, "wait", liveJobs, [], [], {
+				const result = buildJobResult(this.session, manager, "wait", current, [], [], {
 					startedAtMs,
 					settledAtEntry,
 					heldAtEntry,
-					openWaves: open,
+					holdOpenWaves: true,
 					elapsedTails:
 						wake === "timeout" && elapsedTails
 							? new Map(elapsedTails.jobs.map(row => [row.jobId, row]))
 							: undefined,
 				});
+				const reported = new Set(result.details?.jobs?.map(job => job.id));
+				const liveJobs = current.filter(job => reported.has(job.id));
 				if (wake === "timeout" && span && (result.useless || result.details?.hasNewOutput)) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
