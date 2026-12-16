@@ -334,7 +334,9 @@ describe("AgentSession owner-routed async delivery", () => {
 		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
 		await spilling.promise;
 		// One macrotask turn lets the sibling finish formatting under the watch (no wall-clock delay).
-		await new Promise<void>(resolve => setImmediate(resolve));
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
 		// The wait ends without consuming either result.
 		manager.unwatchJobs(["Small"]);
 		spill.resolve();
@@ -345,6 +347,42 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(messages).toHaveLength(1);
 		expect(textOf(messages[0]!.content)).toContain("LARGE-RESULT");
 		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
+	});
+
+	it("settles a wave sibling's delivery when a batch-level manager read throws", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		const isDeliverySuppressed = manager.isDeliverySuppressed.bind(manager);
+		let failNext = false;
+		let failed = false;
+		vi.spyOn(manager, "isDeliverySuppressed").mockImplementation(jobId => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("rpc timed out");
+			}
+			return isDeliverySuppressed(jobId);
+		});
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			const path = await allocate();
+			// The batch's first read after every member formatted fails once, as a worker RPC timing out would.
+			if (!failed) failNext = failed = true;
+			return path;
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		await manager.waitForOwnerJobs("Lead");
+
+		expect(await manager.drainDeliveries({ filter: { ownerId: "Lead" }, timeoutMs: 2_000 })).toBe(true);
+		expect(failed).toBe(true);
+		await session.waitForRunEnd();
+		const text = asyncResultMessages()
+			.map(message => textOf(message.content))
+			.join("\n");
+		expect(text).toContain("LARGE-RESULT");
+		expect(text).toContain("SMALL-RESULT");
 	});
 
 	it("delivers a reused job id's new wave result after its earlier wave sibling was consumed mid-batch", async () => {

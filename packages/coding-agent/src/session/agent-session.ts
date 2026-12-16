@@ -4925,47 +4925,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
 			}),
 		);
-		// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
-		// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
-		// or comes back when the watch ends, and the next batch collects them together.
-		const deferred = members.some(
-			member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
-		);
-		for (const [index, settled] of entries.entries()) {
-			const { resolve, reject } = receipts[index]!;
-			if (settled.status === "rejected") {
-				reject(settled.reason);
-				continue;
+		// Receipts before `next` are settled or handed to the yield queue.
+		let next = 0;
+		try {
+			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
+			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
+			// or comes back when the watch ends, and the next batch collects them together.
+			const deferred = members.some(
+				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+			);
+			for (; next < entries.length; next++) {
+				const settled = entries[next]!;
+				const index = next;
+				const { resolve, reject } = receipts[index]!;
+				if (settled.status === "rejected") {
+					reject(settled.reason);
+					continue;
+				}
+				const entry = settled.value;
+				if (deferred) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				if (!entry) {
+					resolve();
+					continue;
+				}
+				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
+				if (manager.isDeliverySuppressed(entry.jobId)) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				const generation = members[index]!.generation;
+				this.#waveQueued.set(entry.jobId, generation);
+				this.yieldQueue
+					.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+					.finally(() => {
+						if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+					})
+					.then(resolve, reject);
 			}
-			const entry = settled.value;
-			if (deferred) {
-				reject(new Error(yieldQueueStaleMessage("async-result")));
-				continue;
+			// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
+			for (const member of members) {
+				const claim = this.#waveClaims.get(member.id);
+				if (claim?.generation !== member.generation) continue;
+				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+					this.#waveClaims.delete(member.id);
 			}
-			if (!entry) {
-				resolve();
-				continue;
+		} catch (error) {
+			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
+			// claim, so each of those members' deliveries retries instead of awaiting a batch that never finishes.
+			for (let index = next; index < members.length; index++) {
+				const receipt = receipts[index]!;
+				receipt.reject(error);
+				const memberId = members[index]!.id;
+				if (this.#waveClaims.get(memberId)?.receipt === receipt.promise) this.#waveClaims.delete(memberId);
 			}
-			// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
-			if (manager.isDeliverySuppressed(entry.jobId)) {
-				reject(new Error(yieldQueueStaleMessage("async-result")));
-				continue;
-			}
-			const generation = members[index]!.generation;
-			this.#waveQueued.set(entry.jobId, generation);
-			this.yieldQueue
-				.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
-				.finally(() => {
-					if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
-				})
-				.then(resolve, reject);
-		}
-		// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
-		for (const member of members) {
-			const claim = this.#waveClaims.get(member.id);
-			if (claim?.generation !== member.generation) continue;
-			if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
-				this.#waveClaims.delete(member.id);
 		}
 		return receipts[members.indexOf(job)]!.promise;
 	}
