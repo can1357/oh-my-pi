@@ -3997,6 +3997,11 @@ export class SessionManager {
 			if (!isEnoent(err)) throw err;
 		}
 		if (sessionPath === this.#sessionFile) {
+			this.#expectedDiskSize = null;
+			this.#publishedIdentity = undefined;
+			this.#forceFileCreation = false;
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = false;
 			this.#unpublishedRefusedRewrite = false;
 			this.#clearDiskError();
 		}
@@ -4674,7 +4679,7 @@ export class SessionManager {
 			this.#writer?.flushSync?.();
 			const writerError = this.#writer?.getError();
 			if (writerError) throw writerError;
-		} else {
+		} else if (this.#rewriteRequired || this.#expectedDiskSize !== null || this.#forceFileCreation) {
 			this.#rewriteSynchronously();
 		}
 		this.#drainArtifactCopiesSync();

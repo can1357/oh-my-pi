@@ -575,6 +575,8 @@ describe("continuation artifacts", () => {
 			if (!dropping) throw new Error("Drop did not start");
 			await dropping;
 			expect(fs.existsSync(file)).toBe(false);
+			manager.flushSync();
+			expect(fs.existsSync(file)).toBe(false);
 			await manager.newSession({ drop: true });
 			expect(manager.getSessionId()).not.toBe(id);
 		} finally {
