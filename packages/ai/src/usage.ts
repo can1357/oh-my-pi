@@ -6,6 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
+import type { UsagePace } from "./usage/pace";
 export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -84,6 +85,8 @@ export interface UsageLimit {
 	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
 	modelUsages?: UsageModelShare[];
 	notes?: string[];
+	/** Linear pace projection; providers leave it unset, display layers attach it via `enrichReportWithPace`. */
+	pace?: UsagePace;
 }
 
 /**

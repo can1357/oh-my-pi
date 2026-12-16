@@ -793,6 +793,14 @@ describe("formatUsageBreakdown", () => {
 		}
 	});
 
+	it("marks expected usage on the bar and prints the pace under the limit", () => {
+		const base = makeLimit("anthropic:5h", 0.6, { label: "5 Hour", window: "5h" });
+		const fiveHour: UsageLimit = { ...base, window: { ...base.window!, resetsAt: NOW + 3 * HOUR } };
+		const text = breakdown([makeReport("anthropic", "pace@example.test", [fiveHour])], [], { now: NOW });
+		expect(limitRows(text, true)[0]).toContain(`${"█".repeat(11)}┃${"█".repeat(5)}${"░".repeat(11)}`);
+		expect(text).toContain("pace: 20% ahead (expected 40%) · runs out in 1h20m");
+	});
+
 	it("renders saved reset expiry state for future and expired credits", () => {
 		const banked = (provider: string, email: string, resetCredits: UsageReport["resetCredits"]): UsageReport => ({
 			...makeReport(provider, email),
