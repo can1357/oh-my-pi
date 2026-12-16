@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+
+### Fixed
+
+- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

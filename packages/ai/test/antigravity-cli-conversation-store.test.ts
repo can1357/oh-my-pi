@@ -4,9 +4,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	appendLedger,
 	conversationStorePath,
 	forkConversation,
 	readConversationCheckpoint,
+	readLedger,
 } from "../src/providers/antigravity-cli/conversation-store";
 
 const digest = "a".repeat(64);
@@ -60,7 +62,7 @@ describe("agy conversation store after agy exits", () => {
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
 		exitAgy(state);
 
-		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
+		const forkId = forkConversation(state.dir, state.id, state.dir, { checkpoint, digest });
 
 		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
 		try {
@@ -72,5 +74,29 @@ describe("agy conversation store after agy exits", () => {
 		} finally {
 			fork.close();
 		}
+	});
+});
+
+describe("agy conversation ledger", () => {
+	const entry = (digest: string) => ({ digest, role: "user" as const });
+
+	it("keeps reading records appended after a torn one", () => {
+		const state = liveStore();
+		exitAgy(state);
+		appendLedger(state.dir, state.id, { entries: [entry("a")] }, 0);
+		// An append interrupted mid-write, then a full re-record after it.
+		fs.appendFileSync(`${state.file}.ledger`, '{"at":1,"entries":[{"digest":"x"');
+		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")] }, 0);
+		appendLedger(
+			state.dir,
+			state.id,
+			{ entries: [entry("a"), entry("b"), entry("c")], pendingToolCallId: "call" },
+			2,
+		);
+
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("a"), entry("b"), entry("c")],
+			pendingToolCallId: "call",
+		});
 	});
 });
