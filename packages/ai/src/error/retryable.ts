@@ -5,6 +5,7 @@ import {
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
 	Flag,
 	is,
+	isPromptPolicyRefusalError,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
@@ -53,7 +54,8 @@ function isTransientTransportMessage(message: string): boolean {
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (isUsageLimit(error)) return false;
+	// An explicit prompt-policy refusal fails identically on every replay, whatever 5xx carried it.
+	if (isUsageLimit(error) || isPromptPolicyRefusalError(error)) return false;
 	if (
 		"errorId" in error &&
 		typeof error.errorId === "number" &&

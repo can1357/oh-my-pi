@@ -264,6 +264,41 @@ export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_R
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
+ * An explicit provider refusal of the prompt or its content: OpenAI's usage-policy
+ * flag, Codex's cybersecurity content flag, and the two coded prompt blocks.
+ * A bare `Request blocked.` is also used for transport and chain-reset errors.
+ */
+const PROMPT_POLICY_REFUSAL_PATTERN =
+	/\byour prompt was flagged as potentially violating our usage policy\b|\bthis content was flagged for possible cybersecurity risk\b|\bRequest blocked\.\s*\(code=(?:invalid_request_error|invalid_response)(?:\)|, )/i;
+/**
+ * Kinds an explicit prompt-policy refusal overrides. The provider refuses the same
+ * prompt on every credential, transport and attempt, so neither a transport status
+ * (a gateway's 502 or 403), a nested `response.failed`, nor an account marker riding
+ * along (`cyber_policy`) may make it retryable, rotatable or an auth failure.
+ */
+const PROMPT_POLICY_OVERRIDDEN_KINDS =
+	Flag.Transient | Flag.Timeout | Flag.UsageLimit | Flag.AccountPolicy | Flag.AuthFailed;
+
+/** Whether error text carries an explicit provider refusal of the prompt or its content. */
+export function isPromptPolicyRefusal(text: string | undefined): boolean {
+	return text !== undefined && PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+}
+
+/**
+ * {@link isPromptPolicyRefusal} over an error's message (or a failed assistant
+ * message's error text) and its cause chain.
+ */
+export function isPromptPolicyRefusalError(error: unknown, depth = 0): boolean {
+	if (depth > 6) return false;
+	if (typeof error === "string") return isPromptPolicyRefusal(error);
+	if (!error || typeof error !== "object") return false;
+	for (const field of ["message", "errorMessage", "errorClassificationMessage"] as const) {
+		const text = (error as Record<string, unknown>)[field];
+		if (typeof text === "string" && isPromptPolicyRefusal(text)) return true;
+	}
+	return "cause" in error && isPromptPolicyRefusalError(error.cause, depth + 1);
+}
+/**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
  * "Using your Google AI plan in third-party apps requires an active Google AI
  * Pro or Google AI Ultra subscription", and the copy `google-interactions`
@@ -820,6 +855,9 @@ function classifyText(
 		if (matchesStrictToolsRejection(cleanMessage, statusClean)) kinds |= Flag.Grammar;
 		if (matchesFastModeUnsupported(cleanMessage, statusClean)) kinds |= Flag.FastModeUnsupported;
 		if (matchesCacheControlRejection(cleanMessage, statusClean)) kinds |= Flag.CacheControlUnsupported;
+		if (isPromptPolicyRefusal(errorMessage)) {
+			kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
+		}
 	}
 	// Status-only 413: infer PayloadRejected unless prior classification carries token-context evidence (#9235).
 	const statusEvidence = errorStatus ?? (errorMessage ? status({ message: errorMessage }) : undefined);
@@ -843,6 +881,7 @@ export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
+	let promptPolicy = false;
 	let link: unknown = error;
 	// A terminal 4xx on an outer link governs its own cause diagnostics: a
 	// wrapped truncation or transport phrase is describing why the deterministic
@@ -951,12 +990,16 @@ export function classify(error: unknown, api?: Api): number {
 		const linkStatus = status(link);
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
 		kinds |= textId & KIND_MASK;
+		if (isPromptPolicyRefusal(linkMessage)) promptPolicy = true;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 		if (governingStatus === undefined) governingStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	// An explicit prompt-policy refusal on any link outranks the transport status
+	// and account markers the other links carry.
+	if (promptPolicy) kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
 }
 
@@ -1275,6 +1318,9 @@ export function classifyMessage(message: {
 		// because the same prompt reproduces the same malformed output, so the agent-level
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
+	}
+	if (isPromptPolicyRefusal(classificationMessage)) {
+		kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
 	}
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

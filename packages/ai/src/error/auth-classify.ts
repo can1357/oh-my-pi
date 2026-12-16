@@ -9,6 +9,7 @@ import {
 	isClientAccessDisabledMessage,
 	isOAuthExpiry,
 	isOpenCodeFreeTierGateMessage,
+	isPromptPolicyRefusalError,
 	isUsageLimit,
 	status,
 } from "./flags";
@@ -103,6 +104,9 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  */
 export function isAuthRetryableError(error: unknown): boolean {
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
+	// An explicit prompt-policy refusal is refused on every credential, whatever
+	// 403 or account marker rides along: neither refresh nor rotation may resend it.
+	if (isPromptPolicyRefusalError(error)) return false;
 	const { status, message } = upstreamFailure(error);
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.

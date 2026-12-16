@@ -32,6 +32,7 @@ import {
 	json,
 	noStoreErrorResponse,
 	resolveClientIdentity,
+	withGatewayRetryVerdict,
 } from "../http";
 
 export async function handleSystemOne(
@@ -123,6 +124,9 @@ export async function handleSystemOne(
 				? { status: 422, type: "invalid_request_error", message }
 				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
-		return noStoreErrorResponse(classified.status, classified.type, classified.message);
+		return withGatewayRetryVerdict(
+			noStoreErrorResponse(classified.status, classified.type, classified.message),
+			classified,
+		);
 	}
 }

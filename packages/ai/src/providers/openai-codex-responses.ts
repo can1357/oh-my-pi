@@ -4323,6 +4323,9 @@ async function openCodexSseEventStream(
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 			fetch: fetchAttempt,
+			// A 5xx (e.g. a relaying gateway's 502) carrying an explicit prompt-policy
+			// refusal fails identically on every attempt.
+			shouldRetryResponse: (_response, bodyText) => !AIError.isPromptPolicyRefusal(bodyText),
 			timeout: false,
 		});
 	} catch (error) {
@@ -4879,6 +4882,10 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	if (event instanceof type.errors) {
 		return false;
 	}
+	// An explicit prompt-policy refusal stays terminal even under a retryable code
+	// (`server_error`) or wording; judged on the formatted text so a bare
+	// `Request blocked.` counts only inside Codex's own envelope.
+	if (AIError.isPromptPolicyRefusal(formatCodexFailure(rawEvent) ?? undefined)) return false;
 	const error = event.error ?? event.response?.error;
 	const code = error?.code ?? error?.type ?? event.code;
 	if (code && CODEX_RETRYABLE_EVENT_CODES.has(code.toLowerCase())) {

@@ -70,6 +70,7 @@ import {
 	readBearerToken,
 	resolveClientIdentity,
 	withCors,
+	withGatewayRetryVerdict,
 } from "./http";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
@@ -410,8 +411,13 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				if (message.stopReason === "aborted") {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
+				// An explicit prompt-policy refusal answers 400 with `x-should-retry: false`, so
+				// neither the client nor a relaying proxy replays it as a 502.
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
+				return withGatewayRetryVerdict(
+					wire.errorResponse(classified.status, classified.type, errorMessage),
+					classified,
+				);
 			}
 			return json(
 				200,
@@ -422,7 +428,10 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return withGatewayRetryVerdict(
+				wire.errorResponse(classified.status, classified.type, classified.message),
+				classified,
+			);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
@@ -448,7 +457,10 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return withGatewayRetryVerdict(
+				wire.errorResponse(classified.status, classified.type, classified.message),
+				classified,
+			);
 		}
 		if (controller.signal.aborted) return aborted();
 		void events

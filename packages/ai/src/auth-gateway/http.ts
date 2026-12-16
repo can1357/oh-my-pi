@@ -8,6 +8,7 @@ import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import * as os from "node:os";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
+import type { GatewayErrorClassification } from "../error/gateway";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
@@ -40,6 +41,16 @@ export function codedErrorResponse(status: number, type: string, message: string
 /** Error body of the pi-native and SystemOne routes: `{ error: { type, message } }`. */
 export function noStoreErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { type, message } }), { status, headers: NO_STORE_JSON_HEADERS });
+}
+
+/**
+ * Stamps `x-should-retry: false` on a classified upstream failure no client or
+ * relaying proxy may replay (an explicit prompt-policy refusal), the verdict
+ * OpenAI-style clients honour before their status-based retry.
+ */
+export function withGatewayRetryVerdict(response: Response, classified: GatewayErrorClassification): Response {
+	if (classified.shouldRetry === false) response.headers.set("x-should-retry", "false");
+	return response;
 }
 
 /**

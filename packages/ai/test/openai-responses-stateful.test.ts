@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -316,6 +317,23 @@ describe("openai-responses stateful chaining", () => {
 		expect(sent.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
 		expect(JSON.stringify(sent[2]?.input)).toContain("First question");
 		expect(JSON.stringify(sent[2]?.input)).toContain("Second question");
+	});
+
+	it("never replays the full transcript after an explicit prompt-policy refusal of the chained request", async () => {
+		const refusal =
+			"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.";
+		const { sent, converse, run } = harness({
+			reasoning: "low",
+			respond: rejectChained(400, "invalid_prompt", refusal),
+		});
+		const messages = await converse(["First question"]);
+		messages.push({ role: "user", content: "Second question", timestamp: 2000 });
+		const result = await run({ systemPrompt: [...systemPrompt], messages });
+
+		expect(sent.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(result.stopReason).toBe("error");
+		expect(result.stopDetails).toEqual({ type: "refusal", category: "provider_policy" });
+		expect(AIError.is(result.errorId, AIError.Flag.ContentBlocked)).toBe(true);
 	});
 
 	it("disables chaining for the session after repeated stale failures and stops forcing store", async () => {

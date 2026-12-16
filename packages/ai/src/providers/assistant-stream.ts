@@ -46,6 +46,8 @@ export function applyFinalizeResult(output: AssistantMessage, result: FinalizeRe
 	output.errorId = result.id;
 	output.errorMessage = result.message;
 	if (result.modelScoped) output.errorModelScoped = true;
+	// Stop details the provider already reported stay authoritative.
+	if (result.stopDetails && !output.stopDetails) output.stopDetails = result.stopDetails;
 }
 
 /**
