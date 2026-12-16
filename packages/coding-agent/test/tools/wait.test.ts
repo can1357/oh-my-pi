@@ -444,6 +444,36 @@ describe("wait", () => {
 		parked.release();
 	});
 
+	test("a wait returning an unrelated undelivered result reports a held member with its sibling that settles on refetch", async () => {
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = manager.register("bash", "other", async () => "other done", { ownerId: "Main" });
+		await parked.entered;
+		first.resolve("first done");
+		last.resolve("last done");
+		await manager.waitForAll();
+		// The worker's listings still read `last` as running (`first` held with it); its per-id refetch sees it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job => (job.id === last.id ? { ...job, status: "running", endTime: undefined } : { ...job }));
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await new WaitTool(session(rows)).execute("wait", {});
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[other, "completed"],
+			[first.id, "completed"],
+			[last.id, "completed"],
+		]);
+		parked.release();
+	});
+
 	test("a wait returns a wave whose last member settles between its reads of the worker-style rows", async () => {
 		const manager = quietManager();
 		const parked = parkDeliveries(manager);
