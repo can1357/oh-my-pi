@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Read-only agents now retain native `write` strictly as an `agent://` reply transport (with their own ID and `# Peers` roster in subagent prompts), preserved across runtime tool reconciliation, `/tan` cloning, persisted reconstruction, and hidden extension overrides of `write`, while keeping filesystem writes, other internal URLs, and `edit` blocked; `restrictToolNames` sessions receive no synthetic write, and an explicit runtime `write` grant lifts the restriction ([#16524](https://github.com/can1357/oh-my-pi/pull/16524) by [@Komzpa](https://github.com/Komzpa)).
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 

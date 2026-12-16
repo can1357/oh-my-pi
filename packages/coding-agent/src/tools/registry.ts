@@ -85,7 +85,7 @@ import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
 import { isMountableAsToolCommand, resolveToolCommand, type ToolCommandState } from "./tool-commands";
 import { YieldTool } from "./yield";
-import { specialToolApplies } from "./special-tools";
+import { specialToolApplies, SPECIAL_TOOL_NAMES } from "./special-tools";
 import {
 	cfgAskEnabled,
 	cfgAstEditEnabled,
@@ -110,7 +110,9 @@ import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { isReadOnlyToolNames } from "../task/read-only-policy";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -413,6 +415,15 @@ export interface ToolSession {
 	toolRegistry?: Map<string, Tool>;
 	/** Tool command presentation state backed by {@link toolRegistry}: which tools run as bash commands. */
 	toolCommands?: ToolCommandState;
+	/**
+	 * Set when this session's `write` tool was granted only as the `agent://`
+	 * message transport: peer messages (and `agent://all` broadcasts for main
+	 * sessions) proceed, every other target is rejected (enforced by WriteTool).
+	 * Granted by {@link createTools} to read-only agents (explicit tool list a
+	 * non-empty subset of READ_ONLY_TOOL_NAMES) so they can reply to the lead
+	 * and peers without any other write capability.
+	 */
+	agentOnlyWrite?: boolean;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistryApi;
 	/** Idle→parked→revive lifecycle owner; lets explicit cancellation stop a non-job-backed agent registration. Default: AgentLifecycleManager.global(). */
@@ -963,6 +974,12 @@ export async function createTools(
 ): Promise<Tool[]> {
 	const restrictToolNames = session.restrictToolNames === true;
 	const { requestedTools, names } = await buildBuiltinToolPlan(session, toolNames, options?.resolveAutoFind);
+	// createTools may be called more than once for the same ToolSession. A later
+	// explicit (or full-set) write request is a real grant and must upgrade any
+	// agent-only reply transport left by an earlier read-only call.
+	if (requestedTools === undefined || requestedTools.includes("write")) {
+		session.agentOnlyWrite = undefined;
+	}
 	const allTools: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
 	const baseEntries = names.map(name => [name, allTools[name]] as const);
 
@@ -994,6 +1011,36 @@ export async function createTools(
 			tools.push(wrapped);
 			toolRegistry.set(wrapped.name, wrapped);
 			builtInNames.add(wrapped.name);
+		}
+	}
+
+	// A read-only agent's explicit tool list (non-empty subset of
+	// READ_ONLY_TOOL_NAMES) gets `write` only as the agent:// message transport
+	// so it can reply to the lead and peers: `write agent://<id>` messages
+	// proceed (WriteTool's agent-only gate), every other write stays rejected.
+	// Classified on the caller's declared list (`toolNames`), not on
+	// `requestedTools`: buildBuiltinToolPlan appends read-tier conveniences
+	// (e.g. `think` under externalThinking) that are not in READ_ONLY_TOOL_NAMES.
+	// Restricted sessions own an exact capability list and never get the grant.
+	let agentOnlyWriteAdded = false;
+	if (requestedTools !== undefined && !restrictToolNames) {
+		const declaredTools =
+			toolNames === undefined
+				? undefined
+				: normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+		// Without peer messaging `agent://` writes are rejected, so there is nothing to grant.
+		const messagingAvailable = session.enableIrc !== false && isSessionIrcEnabled(session);
+		const agentOnly = !requestedTools.includes("write") && isReadOnlyToolNames(declaredTools) && messagingAvailable;
+		session.agentOnlyWrite = agentOnly ? true : undefined;
+		if (agentOnly && !tools.some(tool => tool.name === "write")) {
+			const writeTool = await logger.time("createTools:write:agent-transport", BUILTIN_TOOLS.write, session);
+			if (writeTool) {
+				const wrapped = wrapToolWithMetaNotice(writeTool);
+				tools.push(wrapped);
+				toolRegistry.set(wrapped.name, wrapped);
+				builtInNames.add(wrapped.name);
+				agentOnlyWriteAdded = true;
+			}
 		}
 	}
 
@@ -1030,7 +1077,7 @@ export async function createTools(
 			presentedSpecialTool = true;
 		}
 	}
-	if (toolCommandsEnabled || presentedSpecialTool) {
+	if (toolCommandsEnabled || presentedSpecialTool || agentOnlyWriteAdded) {
 		const finalActiveNames = new Set(tools.map(tool => tool.name));
 		if (session.setActiveToolNames) session.setActiveToolNames(finalActiveNames);
 		else session.isToolActive = name => finalActiveNames.has(name);

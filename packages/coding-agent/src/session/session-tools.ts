@@ -251,9 +251,17 @@ interface SessionToolsOptions {
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
 	 * Re-resolves settings-gated tools against live settings, mutating the shared
-	 * registry; `isBuiltIn` reports this session's built-in provenance.
+	 * registry; `isBuiltIn` reports this session's built-in provenance, and
+	 * `isRuntimeSelected` reports tools explicitly selected by a runtime caller.
 	 */
-	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
+	reconcileSettingsGatedTools?: (
+		isBuiltIn: (name: string) => boolean,
+		isRuntimeSelected?: (name: string) => boolean,
+	) => Promise<SettingsGatedToolDelta>;
+	/** True when `write` is only the agent:// reply transport of a read-only agent. */
+	isAgentOnlyWrite?: () => boolean;
+	/** Switches the registered write tool between agent-only reply transport and full access. */
+	setAgentOnlyWrite?: (enabled: boolean) => void;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
@@ -776,6 +784,8 @@ export class SessionTools {
 		localProtocolOptions: this.#host.localProtocolOptions(),
 	});
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
+	#isAgentOnlyWrite: SessionToolsOptions["isAgentOnlyWrite"];
+	#setAgentOnlyWrite: SessionToolsOptions["setAgentOnlyWrite"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
@@ -837,6 +847,8 @@ export class SessionTools {
 		}
 		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
+		this.#isAgentOnlyWrite = options.isAgentOnlyWrite;
+		this.#setAgentOnlyWrite = options.setAgentOnlyWrite;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
@@ -1253,6 +1265,11 @@ export class SessionTools {
 	/** Whether the edit tool is registered. */
 	get hasEditTool(): boolean {
 		return this.#toolRegistry.has("edit");
+	}
+
+	/** True when `write` is only the agent:// reply transport of a read-only agent. */
+	get isAgentOnlyWrite(): boolean {
+		return this.#isAgentOnlyWrite?.() === true;
 	}
 
 	/**
@@ -1855,6 +1872,19 @@ export class SessionTools {
 				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
 				tools.push(this.#wrapToolForAcpPermission(special));
 				validToolNames.push(name);
+			}
+		}
+		// Retain the native agent:// reply transport across ordinary tool toggles
+		// when the caller did not explicitly replace it with a full write grant.
+		if (
+			this.#isAgentOnlyWrite?.() === true &&
+			this.#builtInToolNames.has("write") &&
+			!validToolNames.includes("write")
+		) {
+			const writeTool = this.#toolRegistry.get("write");
+			if (writeTool) {
+				tools.push(this.#wrapToolForAcpPermission(writeTool));
+				validToolNames.push("write");
 			}
 		}
 
@@ -2933,10 +2963,17 @@ export class SessionTools {
 	/** Selects enabled tools, ignoring names absent from the registry. */
 	setActiveToolsByName(toolNames: string[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			await this.#applyToolPresentation(
-				normalizeToolNames(toolNames),
-				this.#toolCommands?.mountedNames ?? new Set(),
-			);
+			const normalized = normalizeToolNames(toolNames);
+			// An explicit runtime `write` selection lifts the read-only agent://
+			// restriction; roll it back if applying the new presentation fails.
+			const liftAgentOnlyWrite = this.#isAgentOnlyWrite?.() === true && normalized.includes("write");
+			if (liftAgentOnlyWrite) this.#setAgentOnlyWrite?.(false);
+			try {
+				await this.#applyToolPresentation(normalized, this.#toolCommands?.mountedNames ?? new Set());
+			} catch (error) {
+				if (liftAgentOnlyWrite) this.#setAgentOnlyWrite?.(true);
+				throw error;
+			}
 		});
 	}
 
@@ -3108,7 +3145,10 @@ export class SessionTools {
 			// Sampled before the delta: it still carries names mounted under the
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
-			const delta = await reconcile(name => this.#builtInToolNames.has(name));
+			const delta = await reconcile(
+				name => this.#builtInToolNames.has(name),
+				name => this.#runtimeSelectedToolNames?.has(name) === true,
+			);
 			for (const name of delta.removed) {
 				enabled.delete(name);
 				this.#builtInToolNames.delete(name);

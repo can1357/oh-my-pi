@@ -57,6 +57,7 @@ interface CloneOptions {
 	lastStopReason?: "stop" | "error";
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
+	isAgentOnlyWrite?: boolean;
 	mountedToolNames?: string[];
 	/** Todo list the fork inherited from the parent. */
 	todoPhases?: unknown[];
@@ -78,6 +79,9 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => overrides.mountedToolNames ?? []),
+		get isAgentOnlyWrite(): boolean {
+			return overrides.isAgentOnlyWrite === true;
+		},
 		setActiveToolPresentation: vi.fn(async () => {}),
 		subscribe: vi.fn((next: (event: TanSessionEvent) => void) => {
 			listeners.add(next);
@@ -129,6 +133,7 @@ interface ContextOptions {
 	parentPromptCacheKey?: string;
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
+	isAgentOnlyWrite?: boolean;
 	preparedExtensions?: unknown;
 	effectiveExtensionRoots?: unknown;
 	extensionPaths?: unknown;
@@ -162,6 +167,9 @@ function createContext(overrides: ContextOptions = {}) {
 		systemPrompt: ["system prompt"],
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
+		get isAgentOnlyWrite(): boolean {
+			return overrides.isAgentOnlyWrite === true;
+		},
 		getMountedToolCommandNames: vi.fn(() => []),
 		modelRegistry: { authStorage: { marker: "auth" } },
 		preparedExtensions: overrides.preparedExtensions,
@@ -621,6 +629,25 @@ describe("TanCommandController", () => {
 		expect(appendSessionInit).toHaveBeenCalledWith(
 			expect.objectContaining({ tools: enabledToolNames, mountedTools: ["ast_grep"] }),
 		);
+	});
+
+	it("strips the synthetic write reply transport from a read-only parent's snapshot", async () => {
+		const enabledToolNames = ["read", "grep", "write", "yield"];
+		const appendSessionInit = vi.fn();
+		const tan = await dispatch("reconcile read-only transport", {
+			context: { activeToolNames: enabledToolNames, enabledToolNames, isAgentOnlyWrite: true },
+			clone: {
+				sessionManager: { appendSessionInit },
+				activeToolNames: enabledToolNames,
+				enabledToolNames,
+				isAgentOnlyWrite: true,
+			},
+		});
+		await tan.run();
+		// The clone must NOT inherit the parent's restricted reply transport as a
+		// full write grant; it re-derives its own transport from its tool list.
+		expect(tan.created()?.toolNames).toEqual(["read", "grep", "yield"]);
+		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: ["read", "grep", "yield"] }));
 	});
 
 	describe("assignment todo", () => {

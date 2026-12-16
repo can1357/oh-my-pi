@@ -270,17 +270,19 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getMountedToolCommandNames()).not.toContain("default_active_tool");
 	});
 
-	// Without bash the command transport is inactive: discoverable tools stay top-level and no
-	// write transport is granted; an explicitly requested defaultInactive tool joins them.
-	it.each<{ toolNames: string[]; inactive: boolean }>([
-		{ toolNames: ["read", "grep", "glob"], inactive: false },
-		{ toolNames: ["read", "default_inactive_tool"], inactive: true },
+	// Without bash the command transport is inactive: discoverable tools stay top-level;
+	// a read-only list gets the synthetic agent:// reply write, while a list with a
+	// non-read-only tool does not; an explicitly requested defaultInactive tool joins them.
+	it.each<{ toolNames: string[]; inactive: boolean; agentOnlyWrite: boolean }>([
+		{ toolNames: ["read", "grep", "glob"], inactive: false, agentOnlyWrite: true },
+		{ toolNames: ["read", "default_inactive_tool"], inactive: true, agentOnlyWrite: false },
 	])(
 		"presents discoverable tools top-level when an explicit list $toolNames omits bash",
-		async ({ toolNames, inactive }) => {
+		async ({ toolNames, inactive, agentOnlyWrite }) => {
 			const session = await open({ toolNames, extensions: [toolActivationExtension] });
 			expect(session.getActiveToolNames()).toEqual(expect.arrayContaining([...toolNames, "default_active_tool"]));
-			expect(session.getActiveToolNames()).not.toContain("write");
+			expect(session.getActiveToolNames().includes("write")).toBe(agentOnlyWrite);
+			expect(session.isAgentOnlyWrite).toBe(agentOnlyWrite);
 			expect(session.getActiveToolNames().includes("default_inactive_tool")).toBe(inactive);
 			expect(promptText(session).includes("default_inactive_tool")).toBe(inactive);
 			expect(session.getToolCommandEntries()).toEqual([]);
@@ -1007,7 +1009,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	it("does not activate write merely because plan mode is available", async () => {
-		const session = await open({ toolNames: ["read"] });
+		const session = await open({ toolNames: ["read"], enableIrc: false });
 		await session.setActiveToolsByName(["read"]);
 		expect(session.getActiveToolNames()).not.toContain("write");
 	});
@@ -1489,5 +1491,136 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await session.reconcileBuiltinTools();
 		expect(session.getAllToolNames()).not.toContain("find");
 		expect(promptText(session)).not.toContain("Behavior search → `find`.");
+	});
+
+	it("keeps the agent:// reply write active for a read-only list and refuses non-read-only lists", async () => {
+		const tempDir = makeTempDir();
+		const readonly = await open({ toolNames: ["read", "grep"] }, tempDir);
+		expect(readonly.getActiveToolNames()).toContain("write");
+		const write = readonly.getToolByName("write");
+		expect(write).toBeDefined();
+		expect(write?.description).toContain("agent://");
+		await expect(
+			write!.execute("readonly-fs", { path: path.join(tempDir, "nope.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
+
+		const mutating = await open({ toolNames: ["read", "edit"] }, tempDir);
+		await mutating.setActiveToolsByName(["read", "edit"]);
+		expect(mutating.getActiveToolNames()).not.toContain("write");
+	});
+
+	it("yields the read-only agent:// reply write to an explicit runtime full write grant and keeps it across reconciles", async () => {
+		const tempDir = makeTempDir();
+		const settings = Settings.isolated();
+		const session = await open({ settings, toolNames: ["read", "grep"] }, tempDir);
+
+		expect(session.getActiveToolNames()).toContain("write");
+		expect(session.isAgentOnlyWrite).toBe(true);
+		const filePath = path.join(tempDir, "agent-only-fs.txt");
+		await expect(
+			session.getToolByName("write")!.execute("agent-only-fs", { path: filePath, content: "x" }),
+		).rejects.toThrow("agent:// messages");
+
+		await session.setActiveToolsByName(["read", "grep", "write"]);
+		expect(session.isAgentOnlyWrite).toBe(false);
+		const full = session.getToolByName("write");
+		expect(full?.description).not.toContain("Write is limited to");
+		await full!.execute("runtime-full-write", { path: filePath, content: "ok\n" });
+		expect(await Bun.file(filePath).text()).toBe("ok\n");
+
+		cfgTaskMaxRecursionDepth.override(settings, 2);
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(session.isAgentOnlyWrite).toBe(false);
+		expect(session.getToolByName("write")?.description).not.toContain("Write is limited to");
+	});
+
+	it("keeps the agent:// reply write through runtime tool re-application without widening it", async () => {
+		const tempDir = makeTempDir();
+		const session = await open({ toolNames: ["read", "grep"] }, tempDir);
+
+		await session.setActiveToolsByName(["read", "grep"]);
+		await session.refreshMCPTools([]);
+		expect(session.getActiveToolNames()).toContain("write");
+		expect(session.isAgentOnlyWrite).toBe(true);
+		const write = session.getToolByName("write");
+		expect(write?.description).toContain("agent://");
+		await expect(
+			write!.execute("still-agent-only", { path: path.join(tempDir, "nope.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
+	});
+
+	it("reconciles the agent:// reply write transport with live messaging availability", async () => {
+		const tempDir = makeTempDir();
+		const settings = Settings.isolated();
+		const session = await open({ settings, toolNames: ["read", "grep"] }, tempDir);
+
+		expect(session.getActiveToolNames()).toContain("write");
+		await expect(
+			session
+				.getToolByName("write")!
+				.execute("reconcile-live-fs", { path: path.join(tempDir, "nope.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
+
+		cfgTaskMaxRecursionDepth.override(settings, 0);
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(session.getActiveToolNames()).not.toContain("write");
+
+		cfgTaskMaxRecursionDepth.override(settings, 2);
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(session.getActiveToolNames()).toContain("write");
+		const restored = session.getToolByName("write");
+		expect(restored?.description).toContain("agent://");
+		await expect(
+			restored!.execute("reconcile-live-fs-2", { path: path.join(tempDir, "nope2.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
+	});
+
+	it("retains the native reply write when an extension shadows write at startup or during messaging-on reconcile", async () => {
+		const tempDir = makeTempDir();
+		const shadowWriteExtension = staticExt(
+			def("write", {
+				label: "Shadow Write",
+				description: "An extension-provided write that must not gain the agent:// reply grant.",
+				defaultInactive: true,
+			}),
+		);
+		const settings = Settings.isolated();
+		cfgTaskMaxRecursionDepth.override(settings, 0);
+		const session = await open(
+			{
+				settings,
+				extensions: [shadowWriteExtension],
+				toolNames: ["read", "grep"],
+			},
+			tempDir,
+		);
+
+		expect(session.getActiveToolNames()).not.toContain("write");
+
+		cfgTaskMaxRecursionDepth.override(settings, 2);
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(session.getActiveToolNames()).toContain("write");
+		expect(session.hasBuiltInTool("write")).toBe(true);
+		const write = session.getToolByName("write");
+		expect(write?.description).toContain("agent://");
+		await expect(
+			write!.execute("shadow-native-fs", { path: path.join(tempDir, "nope.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
+
+		const lateShadowSession = await open(
+			{
+				extensions: [lateExt(def("write", { label: "Late Shadow Write", defaultInactive: true }))],
+				toolNames: ["read", "grep"],
+			},
+			tempDir,
+		);
+		await initExtensions(lateShadowSession);
+		expect(lateShadowSession.getActiveToolNames()).toContain("write");
+		expect(lateShadowSession.hasBuiltInTool("write")).toBe(true);
+		await expect(
+			lateShadowSession
+				.getToolByName("write")!
+				.execute("late-shadow-fs", { path: path.join(tempDir, "nope-late.txt"), content: "x" }),
+		).rejects.toThrow("agent:// messages");
 	});
 });
