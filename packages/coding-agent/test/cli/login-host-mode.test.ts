@@ -17,6 +17,7 @@ import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
 import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "fake-loopback-login";
+const LAUNCH_CALLBACK_PROVIDER = "fake-launch-callback-login";
 const PASTE_REQUIRED_PROVIDER = "fake-paste-required-login";
 const AUTH_URL = "https://auth.example.test/authorize";
 const HOUR = 3_600_000;
@@ -134,6 +135,15 @@ describe("omp login host mode", () => {
 				new LoopbackFlow({ ...callbacks, signal: abortLogin.signal }, { preferredPort: 0 }).login(),
 		});
 		registerOAuthProvider({
+			id: LAUNCH_CALLBACK_PROVIDER,
+			name: "Fake Launch Callback",
+			login: callbacks =>
+				new LoopbackFlow(
+					{ ...callbacks, signal: abortLogin.signal },
+					{ preferredPort: 0, callbackPath: "/launch" },
+				).login(),
+		});
+		registerOAuthProvider({
 			id: PASTE_REQUIRED_PROVIDER,
 			name: "Fake Paste Required",
 			login: async callbacks => {
@@ -147,6 +157,7 @@ describe("omp login host mode", () => {
 	afterEach(() => {
 		abortLogin.abort("test done");
 		unregisterOAuthProvider(PROVIDER);
+		unregisterOAuthProvider(LAUNCH_CALLBACK_PROVIDER);
 		unregisterOAuthProvider(PASTE_REQUIRED_PROVIDER);
 		for (const restore of undo.reverse()) restore();
 		vi.restoreAllMocks();
@@ -232,6 +243,28 @@ describe("omp login host mode", () => {
 			}
 		});
 	}
+
+	// The `/launch` callback occupies the shortcut route, so launchUrl is undefined even though the
+	// loopback server can still finish the login after stdin closes.
+	it("keeps waiting for a `/launch` callback after stdin EOF", async () => {
+		expect(PASTE_CODE_LOGIN_PROVIDERS.has(LAUNCH_CALLBACK_PROVIDER)).toBe(false);
+		const { stdin } = terminal;
+		const done = runLoginCommand(LAUNCH_CALLBACK_PROVIDER);
+		await outputShows(MANUAL_REDIRECT_PROMPT);
+		const { redirectUri, state } = signInRequest();
+		expect(new URL(redirectUri).pathname).toBe("/launch");
+		const ended = once(stdin, "end");
+		stdin.end();
+		await ended;
+		const response = await fetch(`${redirectUri}?code=launch-callback-after-eof&state=${state}`);
+		expect(response.status).toBe(200);
+		await done;
+
+		expect(authStorage.credentials.list(LAUNCH_CALLBACK_PROVIDER).map(row => row.credential)).toMatchObject([
+			{ access: "access-launch-callback-after-eof" },
+		]);
+		expect(process.exitCode).toBe(0);
+	});
 
 	// Failure mode: a custom flow that requires the pasted code has no loopback callback to finish after EOF,
 	// so stdin closing must fail the login instead of leaving it waiting for the flow's own timeout.

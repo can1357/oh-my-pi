@@ -219,10 +219,10 @@ export async function runTerminalOAuthLogin(
 				})
 			: undefined;
 	return storage.oauth.login(provider, {
-		onAuth({ url, launchUrl, instructions }) {
-			// OAuthCallbackFlow advertises a loopback launch URL only while its callback server is live;
-			// custom paste-only flows (e.g. antigravity-cli) call onAuth without one.
-			if (launchUrl !== undefined) loopbackCallback = true;
+		onAuth({ url, launchUrl, hasLoopbackCallback, instructions }) {
+			// A callback on `/launch` has no separate launch shortcut; custom
+			// paste-only flows (e.g. antigravity-cli) have neither.
+			loopbackCallback = hasLoopbackCallback === true;
 			process.stdout.write("\nOpen this URL in your browser:\n");
 			// Full URL first so the CLI works from any machine, including SSH
 			// sessions where a `launchUrl` (loopback `/launch` on the OMP
