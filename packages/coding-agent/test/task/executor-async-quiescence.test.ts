@@ -1,10 +1,11 @@
 /**
  * Quiescence barrier fresh-yield contract (PR #6119 review): a terminal
  * `yield` recorded while an owner background job can still wake the run parks
- * the run instead of terminating it, and an async-result delivered after that
- * yield supersedes it — the run only completes on a yield that postdates
- * every delivered result. A model that never refreshes its yield must fail
- * the run rather than surface the stale payload as a clean success.
+ * the run instead of terminating it, and an async-result of a job that holds the
+ * run, delivered after that yield, supersedes it — the run only completes on a
+ * yield that postdates every such result. A passive (observe-only) job's result is
+ * only noted. A model that never refreshes a superseded yield must fail the run
+ * rather than surface the stale payload as a clean success.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -43,6 +44,13 @@ interface AsyncSessionOptions {
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
+	/**
+	 * The delivered result names its job: passive (observe-only) when true, holding the run when false. A passive
+	 * job never holds the run, so pair `true` with `childAgent`: the result lands while the child agent finishes.
+	 */
+	passive?: boolean;
+	/** A job still running when the run is held open: passive (`holdsRun: false`) or holding the run. */
+	runningJob?: { holdsRun: boolean };
 }
 
 /**
@@ -63,9 +71,11 @@ function createAsyncSession(
 	let abortCount = 0;
 	let runEndWaitCount = 0;
 	let pendingAsync = options.observeOnly !== true;
-	let runningJobs: Array<{ id: string; label?: string }> = options.childAgent
-		? []
-		: [{ id: "job-1", label: "background build" }];
+	let runningJobs: Array<{ id: string; label?: string; holdsRun?: boolean }> = options.runningJob
+		? [{ id: "job-1", label: "background build", holdsRun: options.runningJob.holdsRun }]
+		: options.childAgent
+			? []
+			: [{ id: "job-1", label: "background build" }];
 	let toolCallSeq = 0;
 
 	const emitTerminalYield = (data: unknown) => emit(yieldEnd(data, `yield-${++toolCallSeq}`));
@@ -83,6 +93,9 @@ function createAsyncSession(
 				content: "<system-notice>Background job job-1 has completed.\nexit 1: build FAILED</system-notice>",
 				display: true,
 				attribution: "agent",
+				...(options.passive === undefined
+					? {}
+					: { details: { jobs: [{ jobId: "job-1", ...(options.passive ? { holdsRun: false } : {}) }] } }),
 				timestamp: Date.now(),
 			},
 		} as AgentSessionEvent);
@@ -130,7 +143,11 @@ function createAsyncSession(
 		get wakeSources() {
 			if (!pendingAsync) return undefined;
 			const agents = options.childAgent ? [options.childAgent] : [];
-			return { jobs: runningJobs.map(job => job.id), agents, queued: false };
+			return {
+				jobs: runningJobs.filter(job => job.holdsRun !== false).map(job => job.id),
+				agents,
+				queued: false,
+			};
 		},
 		getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [] }),
 		handOffBashJobs: (ownerId: string) => {
@@ -143,8 +160,10 @@ function createAsyncSession(
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
 			// A child agent that finishes without messaging back ends the run as is.
-			if (options.childAgent) pendingAsync = false;
-			else harness.finishJob();
+			if (options.childAgent) {
+				if (options.passive) harness.finishJob();
+				pendingAsync = false;
+			} else harness.finishJob();
 		},
 		abort: async () => {
 			abortCount += 1;
@@ -216,6 +235,41 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(result.output).toContain("Build failed; job-1 delivered its result.");
 	});
 
+	it("still supersedes a yield with the result of a job that holds the run", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
+				if (promptIndex > 2) h.emitTerminalYield({ report: "FRESH: build failed, see job-1" });
+			},
+			{ passive: false },
+		);
+
+		const result = await runChild(harness, "quiescence-holding-result");
+
+		expect(harness.prompts).toHaveLength(3);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("FRESH: build failed");
+		expect(result.output).not.toContain("STALE");
+	});
+
+	it("keeps a yield when the only result delivered is a passive job's", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "FIRST: build started" });
+			},
+			{ childAgent: "peer", passive: true },
+		);
+
+		const result = await runChild(harness, "quiescence-passive-result");
+
+		// The result landed while the run ended, after the yield, but never held the run: no reminder demands a
+		// fresh yield.
+		expect(harness.runEndWaits()).toBe(1);
+		expect(harness.prompts).toHaveLength(1);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("FIRST: build started");
+	});
+
 	it("fails the run when the model never refreshes the superseded yield", async () => {
 		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
 			if (promptIndex === 1) {
@@ -233,6 +287,23 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(result.exitCode).toBe(1);
 		expect(result.error).toContain("refreshed yield");
 		expect(result.output).toContain("STALE: build passing");
+	});
+
+	it.each([
+		["a passive job", false, 1],
+		["a job that holds the run", true, 2],
+	])("sends the async-pending notice only for jobs that hold the run: %s", async (_name, holdsRun, promptCount) => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: child reviewed" });
+			},
+			{ childAgent: "Child", runningJob: { holdsRun } },
+		);
+		await runChild(harness, `async-pending-notice-${holdsRun}`);
+
+		// The child agent keeps the run open either way; only the holding job is worth a notice.
+		expect(harness.prompts).toHaveLength(promptCount);
+		expect(harness.prompts.slice(1).every(text => text.includes("job-1"))).toBe(true);
 	});
 
 	it("holds a yield until a live child agent that can wake the run is done", async () => {

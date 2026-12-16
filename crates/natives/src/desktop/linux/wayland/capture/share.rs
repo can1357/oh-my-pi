@@ -70,11 +70,56 @@ impl Shares {
 	pub(in crate::desktop::linux::wayland) fn capture(
 		&mut self,
 		pw: pipewire::Loaded,
-	) -> CoreResult<(RgbaImage, PortalGeometry)> {
+	) -> CoreResult<(RgbaImage, PortalGeometry, Option<Instant>)> {
 		match self {
 			Self::PerCapture => super::capture(pw),
 			Self::Kept(share) => share.capture(pw),
 		}
+	}
+
+	pub(in crate::desktop::linux::wayland) fn generation(&self) -> Option<u64> {
+		match self {
+			Self::Kept(share) => share.live.as_ref()?.generation(),
+			Self::PerCapture => None,
+		}
+	}
+
+	/// Read only the source already selected, never `capture_with`,
+	/// `geometry_with` or `open`: even a byte-identical replacement may
+	/// describe a different monitor.
+	pub(in crate::desktop::linux::wayland) fn pinned(
+		&self,
+		generation: u64,
+		pixels: bool,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(Option<RgbaImage>, PortalGeometry, Option<Instant>)> {
+		let lost = || {
+			DesktopError::unsupported(
+				"the selected Wayland monitor share expired, changed, or cannot be pinned",
+			)
+		};
+		let Self::Kept(share) = self else {
+			return Err(lost());
+		};
+		let live = share
+			.live
+			.as_ref()
+			.filter(|l| l.generation() == Some(generation))
+			.ok_or_else(lost)?;
+		let guard = || {
+			check()?;
+			if live.generation() == Some(generation) {
+				Ok(())
+			} else {
+				Err(lost())
+			}
+		};
+		let frame = live
+			.request_checked(pixels, true, &guard)?
+			.ok_or_else(lost)?;
+		guard()?;
+		let geometry = PortalGeometry::new(live.position, live.size, frame.width, frame.height);
+		Ok((frame.image, geometry, frame.received))
 	}
 
 	pub(in crate::desktop::linux::wayland) fn geometry(
@@ -90,17 +135,22 @@ impl Shares {
 
 /// What the stream callbacks share with the stream thread.
 struct Listener {
-	pw:     &'static PipeWire,
-	stream: *mut pipewire::Stream,
-	format: Option<pipewire::VideoFormat>,
+	pw:          &'static PipeWire,
+	stream:      *mut pipewire::Stream,
+	format:      Option<pipewire::VideoFormat>,
 	/// The newest buffer the producer sent, kept dequeued until a newer one
 	/// arrives or the stream removes it, so the frame is at hand on a still
 	/// screen without copying each one. Null before the first frame.
-	held:   *mut pipewire::Buffer,
+	held:        *mut pipewire::Buffer,
+	/// Monotonic time of the buffer's dequeue, not when a consumer copies it.
+	received:    Option<Instant>,
+	/// A paused or renegotiated stream cannot authorize reuse of an old
+	/// held frame, even if the node later resumes with the same dimensions.
+	interrupted: bool,
 	/// Frames received since the stream opened.
-	frames: u64,
+	frames:      u64,
 	/// Why the stream stopped, once it has.
-	ended:  Option<String>,
+	ended:       Option<String>,
 }
 
 static STREAM_EVENTS: StreamEvents = StreamEvents::new(on_param_changed, on_process)
@@ -121,6 +171,9 @@ unsafe extern "C" fn on_state_changed(
 	// SAFETY: `data` is the stream's live `Listener`, and PipeWire calls back
 	// only from inside `pipewire::iterate`, while nothing else borrows it.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
+	if old == pipewire::PW_STREAM_STATE_STREAMING && state != old {
+		listener.interrupted = true;
+	}
 	let stopped = state == pipewire::PW_STREAM_STATE_ERROR
 		|| (state == pipewire::PW_STREAM_STATE_UNCONNECTED
 			&& old != pipewire::PW_STREAM_STATE_UNCONNECTED);
@@ -154,6 +207,7 @@ unsafe extern "C" fn on_remove_buffer(data: *mut c_void, buffer: *mut pipewire::
 	// A format change or disconnect frees the buffers, the held one included.
 	if listener.held == buffer {
 		listener.held = ptr::null_mut();
+		listener.received = None;
 	}
 }
 
@@ -174,6 +228,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 			unsafe { (pw.pw_stream_queue_buffer)(listener.stream, listener.held) };
 		}
 		listener.held = buffer;
+		listener.received = Some(Instant::now());
 		listener.frames += 1;
 	}
 }
@@ -185,6 +240,8 @@ trait Feed {
 	fn pump(&mut self, wait: Duration) -> Result<(), String>;
 	/// Frames received since the stream opened.
 	fn frames(&self) -> u64;
+	/// Whether a producer that was streaming subsequently paused.
+	fn interrupted(&self) -> bool;
 	/// The negotiated frame size, once known.
 	fn extent(&self) -> Option<(u32, u32)>;
 	/// The newest frame in RGBA, once one arrived.
@@ -211,6 +268,8 @@ impl PipeWireFeed {
 				stream,
 				format: None,
 				held: ptr::null_mut(),
+				received: None,
+				interrupted: false,
 				frames: 0,
 				ended: None,
 			},
@@ -236,6 +295,10 @@ impl Feed for PipeWireFeed {
 
 	fn frames(&self) -> u64 {
 		self.listener().frames
+	}
+
+	fn interrupted(&self) -> bool {
+		self.listener().interrupted
 	}
 
 	fn extent(&self) -> Option<(u32, u32)> {
@@ -265,9 +328,10 @@ impl Feed for PipeWireFeed {
 					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
 				})
 				.map(|image| CapturedFrame {
-					image:  Some(image),
-					width:  format.width,
-					height: format.height,
+					received: listener.received,
+					image:    Some(image),
+					width:    format.width,
+					height:   format.height,
 				})
 				.map_err(DesktopError::capture_failed),
 		})
@@ -278,6 +342,7 @@ impl Feed for PipeWireFeed {
 /// only the frame size, which validating coordinates needs.
 struct FrameRequest {
 	pixels: bool,
+	strict: bool,
 	reply:  flume::Sender<CoreResult<CapturedFrame>>,
 }
 
@@ -346,10 +411,24 @@ fn serve(
 
 /// The answer to `pending` at `now`, or `None` while it should wait.
 fn answer(feed: &impl Feed, pending: &Pending, now: Instant) -> Option<CoreResult<CapturedFrame>> {
+	if pending.request.strict {
+		if feed.interrupted() {
+			return Some(Err(DesktopError::unsupported(
+				"the bound PipeWire source stopped streaming",
+			)));
+		}
+		if feed.extent().is_some_and(|(w, h)| {
+			u64::from(w) * u64::from(h) > crate::desktop::feed::MAX_SOURCE_PIXELS
+		}) {
+			return Some(Err(DesktopError::unsupported(
+				"Wayland portal stream exceeds the native raw source cap",
+			)));
+		}
+	}
 	let waited = now.saturating_duration_since(pending.asked);
 	if !pending.request.pixels {
 		if let Some((width, height)) = feed.extent() {
-			return Some(Ok(CapturedFrame { image: None, width, height }));
+			return Some(Ok(CapturedFrame { received: None, image: None, width, height }));
 		}
 	} else if (feed.frames() > pending.seen || (feed.frames() > 0 && waited >= NEWER_FRAME_WAIT))
 		&& let Some(image) = feed.image()
@@ -368,6 +447,7 @@ fn ended(why: &str) -> DesktopError {
 
 /// An open `ScreenCast` stream and the thread reading it.
 struct Live {
+	pin:      Option<super::pinned::Pin>,
 	requests: flume::Sender<FrameRequest>,
 	position: Option<(i32, i32)>,
 	size:     Option<(i32, i32)>,
@@ -380,8 +460,8 @@ impl Live {
 	/// it returns.
 	fn open(pw: &'static PipeWire) -> CoreResult<Self> {
 		let runtime = portal::portal_runtime()?;
-		let ScreenCast { node, fd, position, size, session } = runtime.block_on(open_screencast())?;
-		let session = Arc::new(session);
+		let ScreenCast { node, fd, position, size, session, pin } =
+			runtime.block_on(open_screencast(true))?;
 		let close = move |session: &Session<Screencast>| {
 			let _ = runtime.block_on(async {
 				tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
@@ -407,7 +487,7 @@ impl Live {
 				}
 			});
 		match spawned {
-			Ok(thread) => Ok(Self { requests, position, size, thread: Some(thread) }),
+			Ok(thread) => Ok(Self { requests, position, size, thread: Some(thread), pin }),
 			Err(err) => {
 				close(&session);
 				Err(DesktopError::internal(format!("ScreenCast stream thread: {err}")))
@@ -419,14 +499,35 @@ impl Live {
 		self.requests.is_disconnected()
 	}
 
+	fn generation(&self) -> Option<u64> {
+		if self.closed() {
+			return None;
+		}
+		self.pin.as_ref()?.generation()
+	}
+
 	/// The stream's answer, or `None` when it closed before answering.
 	fn request(&self, pixels: bool) -> CoreResult<Option<CapturedFrame>> {
+		self.request_checked(pixels, false, &control::check)
+	}
+
+	fn request_checked(
+		&self,
+		pixels: bool,
+		strict: bool,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<Option<CapturedFrame>> {
+		check()?;
 		let (reply, answer) = flume::bounded(1);
-		if self.requests.send(FrameRequest { pixels, reply }).is_err() {
+		if self
+			.requests
+			.send(FrameRequest { pixels, strict, reply })
+			.is_err()
+		{
 			return Ok(None);
 		}
 		loop {
-			control::check()?;
+			check()?;
 			match answer.recv_timeout(TURN) {
 				Ok(frame) => return frame.map(Some),
 				Err(flume::RecvTimeoutError::Timeout) => {},
@@ -457,14 +558,17 @@ pub(in crate::desktop::linux::wayland) struct KeptShare {
 }
 
 impl KeptShare {
-	fn capture(&mut self, pw: pipewire::Loaded) -> CoreResult<(RgbaImage, PortalGeometry)> {
+	fn capture(
+		&mut self,
+		pw: pipewire::Loaded,
+	) -> CoreResult<(RgbaImage, PortalGeometry, Option<Instant>)> {
 		control::check()?;
 		let pw = loaded(pw)?;
 		let (frame, geometry) = self.capture_with(|| Live::open(pw))?;
 		let image = frame
 			.image
 			.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
-		Ok((image, geometry))
+		Ok((image, geometry, frame.received))
 	}
 
 	fn geometry(&mut self, pw: pipewire::Loaded) -> CoreResult<PortalGeometry> {
@@ -592,19 +696,21 @@ mod tests {
 	/// A stream that takes one step of `script` per turn, each turn taking the
 	/// wait it is given on `clock`, and ends when the script does.
 	struct Scripted {
-		script: VecDeque<Step>,
-		frames: u64,
-		held:   bool,
-		clock:  Rc<Cell<Instant>>,
+		interrupted: bool,
+		script:      VecDeque<Step>,
+		frames:      u64,
+		held:        bool,
+		clock:       Rc<Cell<Instant>>,
 	}
 
 	impl Scripted {
 		fn new(script: impl IntoIterator<Item = Step>) -> Self {
 			Self {
-				script: script.into_iter().collect(),
-				frames: 0,
-				held:   false,
-				clock:  Rc::new(Cell::new(Instant::now())),
+				interrupted: false,
+				script:      script.into_iter().collect(),
+				frames:      0,
+				held:        false,
+				clock:       Rc::new(Cell::new(Instant::now())),
 			}
 		}
 
@@ -634,6 +740,10 @@ mod tests {
 			self.frames
 		}
 
+		fn interrupted(&self) -> bool {
+			self.interrupted
+		}
+
 		fn extent(&self) -> Option<(u32, u32)> {
 			Some((1, 1))
 		}
@@ -643,8 +753,35 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_paused_producer_cannot_publish_its_cached_frame_as_a_scoped_frame() {
+		let mut feed = Scripted::new([Step::Frame]);
+		feed.pump(TURN).unwrap();
+		feed.interrupted = true;
+		let mut request = Pending {
+			request: FrameRequest { pixels: true, strict: true, reply: flume::bounded(1).0 },
+			seen:    feed.frames(),
+			asked:   feed.clock.get(),
+		};
+		let now = request.asked + NEWER_FRAME_WAIT;
+		assert!(answer(&feed, &request, now).unwrap().is_err());
+		request.request.strict = false;
+		assert!(
+			answer(&feed, &request, now)
+				.unwrap()
+				.unwrap()
+				.image
+				.is_some()
+		);
+	}
+
 	fn frame() -> CapturedFrame {
-		CapturedFrame { image: Some(RgbaImage::new(1, 1)), width: 1, height: 1 }
+		CapturedFrame {
+			received: Some(Instant::now()),
+			image:    Some(RgbaImage::new(1, 1)),
+			width:    1,
+			height:   1,
+		}
 	}
 
 	fn quiet(turns: Duration) -> impl Iterator<Item = Step> {
@@ -653,7 +790,9 @@ mod tests {
 
 	fn ask(requests: &flume::Sender<FrameRequest>) -> flume::Receiver<CoreResult<CapturedFrame>> {
 		let (reply, answer) = flume::bounded(1);
-		requests.send(FrameRequest { pixels: true, reply }).unwrap();
+		requests
+			.send(FrameRequest { pixels: true, strict: false, reply })
+			.unwrap();
 		answer
 	}
 
@@ -665,7 +804,26 @@ mod tests {
 				let _ = request.reply.send(reply(request.pixels));
 			}
 		});
-		Live { requests, position: Some(position), size: Some((1, 1)), thread: Some(thread) }
+		Live {
+			requests,
+			position: Some(position),
+			size: Some((1, 1)),
+			thread: Some(thread),
+			pin: Some(super::super::pinned::Pin::fixture()),
+		}
+	}
+
+	#[test]
+	fn stale_share_generation_never_authorizes_an_identical_replacement_or_per_capture() {
+		let old = answering((0, 0));
+		let generation = old.generation().unwrap();
+		drop(old);
+		let replacement = Shares::Kept(KeptShare {
+			live: Some(replying((0, 0), |_| panic!("must not request replacement pixels"))),
+		});
+		for shares in [replacement, Shares::PerCapture, Shares::Kept(KeptShare::default())] {
+			assert!(shares.pinned(generation, true, &|| Ok(())).is_err());
+		}
 	}
 
 	fn answering(position: (i32, i32)) -> Live {
@@ -678,7 +836,7 @@ mod tests {
 			if pixels {
 				Err(DesktopError::capture_failed("PipeWire frame timed out"))
 			} else {
-				Ok(CapturedFrame { image: None, width: 1, height: 1 })
+				Ok(CapturedFrame { received: None, image: None, width: 1, height: 1 })
 			}
 		})
 	}
@@ -743,8 +901,9 @@ mod tests {
 		}
 		drop(inbox);
 
-		let mut share =
-			KeptShare { live: Some(Live { requests, position: None, size: None, thread: None }) };
+		let mut share = KeptShare {
+			live: Some(Live { requests, position: None, size: None, thread: None, pin: None }),
+		};
 		let opened = Cell::new(0);
 		let (captured, _) = share
 			.capture_with(|| {
