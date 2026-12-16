@@ -104,6 +104,8 @@ export interface Usage {
 	aiu?: Record<string, unknown>;
 	/** The model reports AI credits and this call's billing frame never arrived. */
 	aiuMissing?: boolean;
+	/** The provider omitted the cache-read count. Zero is not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
 	tokensMissing?: boolean;
 }

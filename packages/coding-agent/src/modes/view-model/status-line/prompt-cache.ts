@@ -1,6 +1,6 @@
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sanitizeStatusText } from "../chrome/shared";
-import type { PromptCacheColdReason, PromptCacheStatus, PromptCacheWarming } from "./host";
+import type { PromptCacheColdReason, PromptCacheReport, PromptCacheStatus, PromptCacheWarming } from "./host";
 
 /** One `label: value` line of the prompt-cache details. */
 export interface PromptCacheDetailRow {
@@ -98,48 +98,103 @@ function cachedReads(status: PromptCacheStatus): number {
 	return Math.min(status.cachedTokens, status.nextTokens);
 }
 
+/** `read ~300K of ~310K from cache`; a miss reads a plain `0`, which is exact. */
+function reportText({ cachedTokens, promptTokens }: PromptCacheReport): string {
+	const read = cachedTokens === 0 ? "0" : `~${formatNumber(cachedTokens)}`;
+	return `read ${read} of ~${formatNumber(promptTokens)} from cache`;
+}
+
+/** The three states of the `cache` marker. */
+export type PromptCacheLook = "cached" | "uncached" | "unverified";
+
+/** Whether `status` is decided by a known invalidation or a tracked lifetime rather than the last reply's report. */
+function knownState(status: PromptCacheStatus): boolean {
+	return status.reason !== undefined || status.expiresAt !== undefined;
+}
+
+/** Show known invalidations and tracked expiry first; otherwise show the last reply's cache read, if reported. */
+export function promptCacheLook(status: PromptCacheStatus): PromptCacheLook {
+	if (knownState(status)) return status.state === "warm" ? "cached" : "uncached";
+	if (!status.lastReply) return "unverified";
+	return status.lastReply.cachedTokens > 0 ? "cached" : "uncached";
+}
+
 /** The hover card's cache state and next-message estimate, without relative times that could go stale. */
 export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): readonly [string, string] {
-	if (status.state === "cold") {
+	if (status.state === "cold" && knownState(status)) {
 		const why = status.reason ? ` — ${coldReasonText(status.reason)}` : "";
 		return [`Not cached${why}`, `Next message ${resendText(status)}`];
 	}
+	// Without a tracked lifetime or a known invalidation only the next reply says what it read.
+	if (status.expiresAt === undefined) {
+		const head = status.lastReply
+			? `Last reply ${reportText(status.lastReply)}`
+			: "Cache unverified — no cache count for the last reply";
+		return [head, `Next message sends ~${formatNumber(status.nextTokens)}; cache reads unknown until it replies`];
+	}
 	const cached = status.inferred ? "Likely cached" : "Cached";
-	const until = status.expiresAt === undefined ? ", no expiry" : ` until ${when(status.expiresAt, nowMs)}`;
-	return [`${cached}${until}`, `Next message reads ~${formatNumber(cachedReads(status))} from cache`];
+	return [
+		`${cached} until ${when(status.expiresAt, nowMs)}`,
+		`Next message reads ~${formatNumber(cachedReads(status))} from cache`,
+	];
 }
 
 /** The `/session` rows, in display order; times say how long ago or ahead of `nowMs` they are. */
 export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): PromptCacheDetailRow[] {
+	const { expiresAt, ttlMs, lastReply } = status;
+	const untracked = expiresAt === undefined;
 	const tier: PromptCacheDetailRow = {
 		label: "Tier",
-		value: status.ttlMs === undefined ? "no expiry" : formatDuration(status.ttlMs),
+		value: ttlMs === undefined ? "untracked" : formatDuration(ttlMs),
 	};
 	const warming: PromptCacheDetailRow[] = status.warming
 		? [{ label: "Warming", value: warmingText(status.warming, nowMs) }]
 		: [];
-	if (status.state === "cold") {
+	// Without a tracked lifetime the last reply is the only evidence, so it is always listed.
+	const lastReplyRows: PromptCacheDetailRow[] = lastReply
+		? [
+				{
+					label: "Last reply",
+					value: reportText(lastReply),
+					...(untracked && lastReply.cachedTokens === 0 ? { tone: "warning" as const } : {}),
+				},
+			]
+		: untracked
+			? [{ label: "Last reply", value: "cache count unavailable" }]
+			: [];
+	if (status.state === "cold" && knownState(status)) {
 		return [
 			{ label: "State", value: "Not cached", tone: "warning" },
 			...(status.reason
 				? [{ label: "Why not cached", value: coldReasonText(status.reason, nowMs), tone: "warning" as const }]
 				: []),
+			...lastReplyRows,
 			tier,
 			...warming,
 			{ label: "Next message", value: `${resendText(status)} uncached` },
 		];
 	}
-	const { expiresAt } = status;
+	if (untracked) {
+		const look = promptCacheLook(status);
+		return [
+			look === "uncached"
+				? { label: "State", value: "Not cached on last reply", tone: "warning" }
+				: { label: "State", value: look === "cached" ? "Cached on last reply" : "Unverified" },
+			...lastReplyRows,
+			{ label: "Expires", value: "unknown; only replies show what the provider kept" },
+			tier,
+			...warming,
+			{
+				label: "Next message",
+				value: `sends ~${formatNumber(status.nextTokens)}; cache reads unknown until it replies`,
+			},
+		];
+	}
 	const reads = cachedReads(status);
 	return [
 		{ label: "State", value: status.inferred ? "Likely cached" : "Cached" },
-		{
-			label: "Expires",
-			value:
-				expiresAt === undefined
-					? "never (the provider keeps it)"
-					: `${when(expiresAt, nowMs)}${relative(expiresAt, nowMs)}`,
-		},
+		...lastReplyRows,
+		{ label: "Expires", value: `${when(expiresAt, nowMs)}${relative(expiresAt, nowMs)}` },
 		tier,
 		...warming,
 		{

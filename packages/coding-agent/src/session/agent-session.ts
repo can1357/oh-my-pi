@@ -600,7 +600,7 @@ import { computeOwnerWake, hasOwnerWake, type OwnerWake, type PendingWake, reads
 import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
-import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
+import type { PromptCacheReport, PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
@@ -982,6 +982,12 @@ function cacheModelKey(provider: string, modelId: string): string {
 	return `${provider}\u0000${modelId}`;
 }
 
+/** The model a reply was requested from: a server-side fallback retags the reply with the served one. */
+function requestedModelId(reply: AssistantMessage): string {
+	const fallback = reply.content.find(block => block.type === "fallback");
+	return fallback?.type === "fallback" ? fallback.from.model : reply.model;
+}
+
 /**
  * A branch view folded up to `scanned`. The session manager extends its
  * memoized view in place on append and hands out a new array otherwise, so a
@@ -993,6 +999,8 @@ interface BranchPromptCacheScan {
 	observation: BranchPromptCacheObservation | undefined;
 	/** Newest observation per model ({@link cacheModelKey}), for models other than the current one. */
 	byModel: Map<string, BranchPromptCacheObservation>;
+	/** The branch's newest reply since the last `/clear`, whether or not it used the cache. */
+	lastReply: AssistantMessage | undefined;
 }
 
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
@@ -1010,6 +1018,7 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		if (entry.type === "reset_boundary") {
 			scan.observation = undefined;
 			scan.byModel.clear();
+			scan.lastReply = undefined;
 			continue;
 		}
 		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
@@ -1024,6 +1033,7 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
+		scan.lastReply = reply;
 		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
 		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
@@ -7611,7 +7621,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * What the next request finds in the prompt cache at `nowMs`. Undefined
-	 * without a warmer (side sessions) or a reply that used the cache.
+	 * without a warmer (side sessions) or a reply that used the cache, except
+	 * under a model whose cache lifetime omp does not track, where the newest
+	 * reply's report alone is a cold status without a reason.
 	 * `nextTokens` is the next request's context size when the caller already
 	 * counted it (the status line); otherwise it is counted here.
 	 */
@@ -7628,12 +7640,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const entry: ObservedPromptCacheEntry | undefined = live
 			? { ...confirmed, change, inferred: false }
 			: this.#inferredPromptCacheEntry();
-		if (!entry) return undefined;
+		// A miss on the current model can leave the previous model's cache entry in place.
+		if (!entry || entry.change?.kind === "model") {
+			const reported = this.#reportedPromptCacheStatus(nextTokens);
+			if (reported || !entry) return reported;
+		}
 		return promptCacheStatus(entry, {
 			nowMs,
 			warming: live ? view?.warming : undefined,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
+			lastReply: this.#lastPromptCacheReport(entry.model)?.report,
 		});
+	}
+
+	/**
+	 * Without an entry for the current model, display its last report without confirming a warm prefix.
+	 * The idle gate treats cold without a reason as no status.
+	 */
+	#reportedPromptCacheStatus(nextTokens: number | undefined): PromptCacheStatus | undefined {
+		const model = this.model;
+		if (!model) return undefined;
+		const observation = this.#lastPromptCacheReport(model);
+		if (!observation) return undefined;
+		return {
+			state: "cold",
+			inferred: true,
+			tier: resolvePromptCacheTier(model, undefined, false) ?? "short",
+			touchedAt: observation.timestamp,
+			cachedTokens: 0,
+			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
+			lastReply: observation.report,
+		};
+	}
+
+	/**
+	 * A failed response can still report billable usage. Show that read without treating it as cache confirmation.
+	 */
+	#lastPromptCacheReport(model: Model): { timestamp: number; report?: PromptCacheReport } | undefined {
+		if (!isPromptCachePersistent(model)) return undefined;
+		const reply = this.#branchPromptCacheScanned().lastReply;
+		if (!reply || reply.provider !== model.provider || requestedModelId(reply) !== model.id) return undefined;
+		const promptTokens = promptTokensOf(reply.usage);
+		if (!promptTokens) return undefined;
+		if (reply.usage.cacheReadMissing) return { timestamp: reply.timestamp };
+		return { timestamp: reply.timestamp, report: { cachedTokens: reply.usage.cacheRead, promptTokens } };
 	}
 
 	/**
@@ -7649,11 +7699,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!observed) return undefined;
 		const { reply } = observed;
 		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const fallback = reply.content.find(block => block.type === "fallback");
-		const model = this.#modelRegistry.find(
-			reply.provider,
-			fallback?.type === "fallback" ? fallback.from.model : reply.model,
-		);
+		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
 		if (!model) return undefined;
 		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
@@ -7714,7 +7760,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map() };
+			scan = { branch, scanned: 0, observation: undefined, byModel: new Map(), lastReply: undefined };
 			this.#branchPromptCacheScan = scan;
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);

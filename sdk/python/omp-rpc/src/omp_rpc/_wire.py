@@ -295,6 +295,8 @@ class Usage(TypedDict):
     aiu: NotRequired[JsonObject]
     aiuMissing: NotRequired[bool]
     """The model reports AI credits and this call's billing frame never arrived."""
+    cacheReadMissing: NotRequired[bool]
+    """The provider omitted the cache-read count. Zero is not an observed miss."""
     tokensMissing: NotRequired[bool]
     """The provider reported no token counts: they and `cost` are unknown, not zero."""
 

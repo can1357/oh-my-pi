@@ -996,6 +996,17 @@ describe("openai-codex streaming", () => {
 		}
 	});
 
+	it("distinguishes an omitted Codex cache counter from an explicit miss without changing input accounting", async () => {
+		const usage = { input_tokens: 1200, output_tokens: 1, total_tokens: 1201 };
+		const omitted = await runCodexSseEvents([completed({ usage })]);
+		const miss = await runCodexSseEvents([
+			completed({ usage: { ...usage, input_tokens_details: { cached_tokens: 0 } } }),
+		]);
+		expect(omitted.result.usage).toMatchObject({ input: 1200, cacheRead: 0, cacheReadMissing: true });
+		expect(miss.result.usage).toMatchObject({ input: 1200, cacheRead: 0 });
+		expect(miss.result.usage.cacheReadMissing).toBeUndefined();
+	});
+
 	it("separates websocket terminal orchestration usage from prompt cache buckets", async () => {
 		installScriptedWebSocket(socket =>
 			socket.sendJson({
