@@ -235,6 +235,44 @@ describe("RpcDictationBridge", () => {
 		return { bridge, frames };
 	}
 
+	test("cancel fails once a stop has started, leaving the flush and its transcript intact", async () => {
+		const { bridge, frames, controller } = harness(new FakeController());
+		const flush = Promise.withResolvers<void>();
+		controller.flushGate = flush.promise;
+		await bridge.start("flushing");
+		controller.target.commitVolatileText("keep me");
+		const stopping = bridge.stop();
+		expect(() => bridge.cancel()).toThrow("A dictation stop has already started");
+		// Cancel changed nothing: the stop still owns the capture and finishes with its text.
+		expect(bridge.active).toBe(true);
+		expect(frames.filter(frame => frame.type === "dictation_end")).toHaveLength(0);
+		flush.resolve();
+		expect(await stopping).toEqual({ text: "keep me" });
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("flushing", "keep me"));
+	});
+
+	test("a retry after failed microphone cleanup releases the capture only once disposal succeeds", async () => {
+		const controller = new FakeController();
+		let cleanupFails = true;
+		vi.spyOn(controller, "dispose").mockImplementation(() => {
+			if (cleanupFails) throw new Error("microphone cleanup failed");
+			controller.disposed = true;
+		});
+		const { bridge, frames } = harness(controller);
+		await bridge.start("retry");
+		controller.target.commitVolatileText("dropped");
+		expect(() => bridge.cancel()).toThrow("microphone cleanup failed");
+		expect(() => bridge.cancel()).toThrow("microphone cleanup failed");
+		// The slot stays reserved and no terminal frame is fabricated while cleanup keeps failing.
+		expect(bridge.active).toBe(true);
+		expect(frames.filter(frame => frame.type === "dictation_end")).toHaveLength(0);
+		cleanupFails = false;
+		bridge.cancel();
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("retry", ""));
+	});
+
 	test("cancel ends a capture without transcribing it, drops its text and frees the slot", async () => {
 		const dropped = new FakeController();
 		const next = new FakeController();
@@ -369,6 +407,49 @@ describe("RpcDictationBridge", () => {
 		expect(frames).toEqual([state("pending", "starting"), end("pending", "")]);
 	});
 
+	test("cancel closes a buffered cloud recording without uploading its audio", async () => {
+		const transcribe = vi
+			.spyOn(transcription, "transcribeAudio")
+			.mockRejectedValue(new Error("unexpected cloud transcription"));
+		const micStop = vi.fn();
+		let audio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		const { bridge, frames } = sttHarness("openai", "whisper-1", "cloud-key", async callback => {
+			audio = callback;
+			return { stop: micStop };
+		});
+		await bridge.start("cancel-cloud");
+		audio?.(null, new Float32Array([0.1, -0.1]));
+		bridge.cancel();
+		expect(micStop).toHaveBeenCalledTimes(1);
+		expect(transcribe).not.toHaveBeenCalled();
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("cancel-cloud", ""));
+	});
+
+	test("cancel fails while a buffered cloud upload is underway and the upload still finishes", async () => {
+		const result = Promise.withResolvers<transcription.TranscriptionResult>();
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockReturnValue(result.promise);
+		const micStop = vi.fn();
+		let audio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		const { bridge, frames } = sttHarness("openai", "whisper-1", "cloud-key", async callback => {
+			audio = callback;
+			return { stop: micStop };
+		});
+		await bridge.start("cloud-race");
+		audio?.(null, new Float32Array([0.1, -0.1]));
+		const stopping = bridge.stop();
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		expect(() => bridge.cancel()).toThrow("A dictation stop has already started");
+		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		result.resolve({
+			text: "transcribed anyway",
+			usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
+		});
+		expect(await stopping).toEqual({ text: "transcribed anyway" });
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("cloud-race", "transcribed anyway"));
+	});
+
 	test("uses the configured cloud STT engine and never submits a spoken submit trigger", async () => {
 		const result = Promise.withResolvers<transcription.TranscriptionResult>();
 		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockReturnValue(result.promise);
@@ -404,7 +485,9 @@ type Frame = Record<string, unknown>;
 const LIVE_AGENT = path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts");
 
 /** Spawns the live RPC agent fixture; `await using` kills it and removes its directory. */
-async function rpcHarness(options: { slow?: boolean; fail?: boolean; failDispose?: boolean; disabled?: boolean } = {}) {
+async function rpcHarness(
+	options: { slow?: boolean; fail?: boolean; failDispose?: boolean; gatedStop?: boolean; disabled?: boolean } = {},
+) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-dictation-"));
 	const child = Bun.spawn([process.execPath, LIVE_AGENT], {
 		cwd: dir,
@@ -415,6 +498,7 @@ async function rpcHarness(options: { slow?: boolean; fail?: boolean; failDispose
 			RPC_SLOW_DICTATION: options.slow ? "1" : "",
 			RPC_FAIL_DICTATION: options.fail ? "1" : "",
 			RPC_FAIL_DICTATION_DISPOSE: options.failDispose ? "1" : "",
+			RPC_GATED_DICTATION_STOP: options.gatedStop ? "1" : "",
 			RPC_DISABLE_DICTATION: options.disabled ? "1" : "",
 		},
 		stdin: "pipe",
@@ -621,6 +705,32 @@ describe("dictation over RPC", () => {
 		expect(await h.command("stop", STOP)).toMatchObject(ok({ text: "" }));
 		expect(await h.command("restart", start("next"))).toMatchObject(ok());
 		expect(await h.command("stop-next", STOP)).toMatchObject(ok({ text: "hello world" }));
+	}, 60_000);
+
+	test("cancel fails while a session change is already flushing dictation, and the flush still finishes", async () => {
+		await using h = await rpcHarness({ gatedStop: true });
+		await h.command("start", start("flushing"));
+		const before = await h.sessionId();
+		await h.send({ id: "change", type: "prompt", message: "/dictation-new-session" });
+		await h.until(frame => frame.type === "dictation_state" && frame.state === "transcribing");
+		expect(await h.command("cancel", CANCEL)).toMatchObject(failed("A dictation stop has already started"));
+		await Bun.write(path.join(h.dir, "dictation-stop-release"), "");
+		const result = await h.until(frame => frame.type === "prompt_result" && frame.id === "change");
+		expect(result).toMatchObject({ status: "completed", agentInvoked: false });
+		expect(h.ends("flushing")).toEqual([end("flushing", "hello world")]);
+		expect(await h.sessionId()).not.toBe(before);
+		expect(await h.stoppedState()).toEqual({ state: "idle" });
+	}, 60_000);
+
+	test("cancel fails while microphone cleanup keeps failing and never acknowledges a retry", async () => {
+		await using h = await rpcHarness({ failDispose: true });
+		await h.command("start", start("stuck-cancel"));
+		expect(await h.command("cancel", CANCEL)).toMatchObject(failed("microphone cleanup failed"));
+		expect(await h.command("cancel-again", CANCEL)).toMatchObject(failed("microphone cleanup failed"));
+		expect(h.ends("stuck-cancel")).toEqual([]);
+		// The slot stays reserved until cleanup succeeds.
+		expect(await h.command("blocked", start("next"))).toMatchObject(failed());
+		expect(await h.command("blocked-live", { type: "live_start" })).toMatchObject(failed());
 	}, 60_000);
 
 	test("a failed microphone cleanup still vetoes a session change", async () => {

@@ -1012,7 +1012,9 @@ export class RpcClient {
 	/**
 	 * End the dictation capture without transcribing it: the audio and the draft so far are dropped and
 	 * onDictation() receives an empty terminal frame. Cancels a pending dictationStart(), which then rejects;
-	 * resolves with no capture active. Like dictationStop() it runs in command order.
+	 * resolves with no capture active. Like dictationStop() it runs in command order. Fails if a stop has
+	 * already started for the capture (for example, a session change flushing dictation): that stop finishes
+	 * normally with its transcript.
 	 */
 	async dictationCancel(): Promise<void> {
 		const response = await this.#send({ type: "dictation_cancel" });

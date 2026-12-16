@@ -234,7 +234,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "dictation_cancel",
-		doc: "Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active.",
+		doc: "Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active, and fails when a stop has already started for the capture.",
 	},
 
 	{

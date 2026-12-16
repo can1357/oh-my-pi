@@ -9069,7 +9069,7 @@ func (c Commands) DictationStop(ctx context.Context) (string, error) {
 	return out.Text, err
 }
 
-// DictationCancel sends "dictation_cancel": Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active.
+// DictationCancel sends "dictation_cancel": Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active, and fails when a stop has already started for the capture.
 func (c Commands) DictationCancel(ctx context.Context) error {
 	return c.call(ctx, "dictation_cancel", nil, 0, nil)
 }

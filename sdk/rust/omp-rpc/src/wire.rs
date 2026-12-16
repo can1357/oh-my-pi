@@ -7448,7 +7448,7 @@ impl Command for DictationStopCommand {
 	}
 }
 
-/// Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active.
+/// Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active, and fails when a stop has already started for the capture.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DictationCancelCommand {}
 
