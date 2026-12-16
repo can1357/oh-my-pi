@@ -11,6 +11,7 @@ pub(crate) mod type_ahead;
 use std::{
 	collections::VecDeque,
 	ffi::c_void,
+	fmt,
 	hash::{DefaultHasher, Hash, Hasher},
 	mem,
 	ops::Range,
@@ -25,7 +26,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
 	CFArray, CFBoolean, CFDate, CFIndex, CFNull, CFNumber, CFNumberType, CFRange, CFRetained,
-	CFString, CFTimeZone, CFType, CFURL, CGPoint, CGSize, Type,
+	CFString, CFTimeZone, CFType, CFURL, CGPoint, CGRect, CGSize, Type,
 };
 use objc2_foundation::ns_string;
 pub(super) use selection::select_dragged;
@@ -1194,6 +1195,7 @@ impl AxBackend for MacAx {
 				DesktopError::window_not_found(format!(
 					"AX element's window {wid} is not an available window of process {pid}"
 				))
+				.name_missing_window(&wid.to_string())
 			})
 	}
 
@@ -3689,11 +3691,9 @@ fn supported_action<'a>(available: &'a [String], action: &str) -> Option<&'a Str
 /// Renders an AX attribute value as stable, agent-readable text for
 /// [`AxProps::value`] and `attributes()`.
 ///
-/// Numbers print as numbers (checkbox/radio state, slider position), a date
-/// as the local ISO-8601 time the control shows and `setValue` takes back, and
-/// an element reference (a radio group's selected button) prints as that
-/// element's title or description, so snapshots never carry CF debug text
-/// whose pointer addresses change between otherwise identical reads.
+/// Numbers print as numbers, dates as the local ISO-8601 time that `setValue`
+/// takes back, and element references as titles or descriptions. Boxed
+/// `AXValue` ranges, geometry and error codes are JSON objects encoded as text.
 fn stringify_value(value: &CFType) -> String {
 	if let Some(string) = value.downcast_ref::<CFString>() {
 		return string.to_string();
@@ -3723,7 +3723,73 @@ fn stringify_value(value: &CFType) -> String {
 	if let Some(url) = value.downcast_ref::<CFURL>() {
 		return url.string().to_string();
 	}
+	if let Some(value) = value.downcast_ref::<AXValue>() {
+		return stringify_ax_value(value).unwrap_or_else(|| "<unreadable AXValue>".to_string());
+	}
 	format!("{value:?}")
+}
+
+fn stringify_ax_value(value: &AXValue) -> Option<String> {
+	// SAFETY: Reading the type of a live AXValue has no preconditions.
+	let kind = unsafe { value.r#type() };
+	match kind {
+		AXValueType::CFRange => {
+			let mut range = CFRange { location: 0, length: 0 };
+			// SAFETY: The output points to a live CFRange matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut range).cast()) }
+				.then(|| format!(r#"{{"location":{},"length":{}}}"#, range.location, range.length))
+		},
+		AXValueType::CGPoint => {
+			let mut point = CGPoint::ZERO;
+			// SAFETY: The output points to a live CGPoint matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut point).cast()) }.then(|| {
+				format!(r#"{{"x":{},"y":{}}}"#, json_coordinate(point.x), json_coordinate(point.y))
+			})
+		},
+		AXValueType::CGSize => {
+			let mut size = CGSize::ZERO;
+			// SAFETY: The output points to a live CGSize matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut size).cast()) }.then(|| {
+				format!(
+					r#"{{"width":{},"height":{}}}"#,
+					json_coordinate(size.width),
+					json_coordinate(size.height)
+				)
+			})
+		},
+		AXValueType::CGRect => {
+			let mut rect = CGRect::ZERO;
+			// SAFETY: The output points to a live CGRect matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut rect).cast()) }.then(|| {
+				format!(
+					r#"{{"x":{},"y":{},"width":{},"height":{}}}"#,
+					json_coordinate(rect.origin.x),
+					json_coordinate(rect.origin.y),
+					json_coordinate(rect.size.width),
+					json_coordinate(rect.size.height)
+				)
+			})
+		},
+		AXValueType::AXError => {
+			let mut error = AXError::Failure;
+			// SAFETY: The output points to a live AXError matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut error).cast()) }
+				.then(|| format!(r#"{{"error":{}}}"#, error.0))
+		},
+		_ => None,
+	}
+}
+
+/// JSON has no non-finite numbers. Use float debug formatting for finite
+/// coordinates to keep scientific notation for large and small magnitudes.
+fn json_coordinate(number: f64) -> impl fmt::Display {
+	fmt::from_fn(move |f| {
+		if number.is_finite() {
+			fmt::Debug::fmt(&number, f)
+		} else {
+			f.write_str("null")
+		}
+	})
 }
 
 /// Formats a `CFNumber` at its stored precision: `Float32` values read back
@@ -3775,8 +3841,10 @@ mod tests {
 
 	use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 	use objc2_core_foundation::{
-		CFArray, CFNumber, CFRetained, CFString, CFType, CFURL, Type, kCFNull,
+		CFArray, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
+		Type, kCFNull,
 	};
+	use serde_json::{Value, json};
 
 	use super::{
 		AX_TIMEOUT_SECONDS, AttachedCandidate, AxWindowRecord, CHILDREN, DESCRIPTION, ENABLED,
@@ -5111,6 +5179,53 @@ mod tests {
 			not_settable(Some(&CFNumber::new_i32(1)), &actions(&["AXPress"])).message,
 			"AXValue is not settable; no typing fallback was attempted"
 		);
+	}
+
+	#[test]
+	fn boxed_ax_attributes_render_as_json() {
+		let mut range = CFRange { location: 2, length: 34 };
+		let mut point = CGPoint::new(-12.5, 0.25);
+		let mut size = CGSize::new(4.5, 21.25);
+		let mut rect = CGRect::new(CGPoint::new(-1.5, 2.25), CGSize::new(8.5, 9.75));
+		let mut non_finite = CGPoint::new(f64::INFINITY, f64::NAN);
+		let mut error = AXError::NoValue;
+		let cases = [
+			(
+				AXValueType::CFRange,
+				NonNull::from(&mut range).cast(),
+				json!({ "location": 2, "length": 34 }),
+			),
+			(AXValueType::CGPoint, NonNull::from(&mut point).cast(), json!({ "x": -12.5, "y": 0.25 })),
+			(
+				AXValueType::CGSize,
+				NonNull::from(&mut size).cast(),
+				json!({ "width": 4.5, "height": 21.25 }),
+			),
+			(
+				AXValueType::CGRect,
+				NonNull::from(&mut rect).cast(),
+				json!({ "x": -1.5, "y": 2.25, "width": 8.5, "height": 9.75 }),
+			),
+			(
+				AXValueType::CGPoint,
+				NonNull::from(&mut non_finite).cast(),
+				json!({ "x": null, "y": null }),
+			),
+			(
+				AXValueType::AXError,
+				NonNull::from(&mut error).cast(),
+				json!({ "error": AXError::NoValue.0 }),
+			),
+		];
+		for (kind, payload, expected) in cases {
+			// SAFETY: Each row's pointer targets a live value matching its kind.
+			let value = unsafe { AXValue::new(kind, payload) }.unwrap();
+			let rendered = stringify_value(&value);
+			let decoded = serde_json::from_str::<Value>(&rendered).unwrap_or_else(|error| {
+				panic!("{kind:?} rendered as invalid JSON {rendered:?}: {error}")
+			});
+			assert_eq!(decoded, expected, "{kind:?}");
+		}
 	}
 
 	#[test]
