@@ -51,6 +51,14 @@ export interface PromptCacheWarming {
 	reason?: string;
 }
 
+/** The provider's usage report on a reply: what it read from the prompt cache, 0 on a miss. */
+export interface PromptCacheReport {
+	/** Prompt tokens the provider reported reading from the cache. */
+	cachedTokens: number;
+	/** Prompt tokens the reply sent: input, cache read and cache write. */
+	promptTokens: number;
+}
+
 /** What the next request finds in the prompt cache: the `cache` segment's marker and its details. */
 export interface PromptCacheStatus {
 	/** `cold`: the next request rewrites the cached prefix. */
@@ -63,7 +71,7 @@ export interface PromptCacheStatus {
 	tier: "short" | "long";
 	/** Send time of the last request that read or wrote the entry. */
 	touchedAt: number;
-	/** Lifetime after the last touch; undefined when the provider never expires the entry. */
+	/** Lifetime after the last touch; undefined when omp tracks none for the provider (`prompt-cache-persistent`). */
 	ttlMs?: number;
 	/** When the entry lapses: its lifetime after the last touch, or later while a keepalive holds it. Undefined with `ttlMs`. */
 	expiresAt?: number;
@@ -71,6 +79,8 @@ export interface PromptCacheStatus {
 	cachedTokens: number;
 	/** Estimated prompt tokens of the next request. */
 	nextTokens: number;
+	/** The branch's newest reply's report, when that reply came from the entry's model and reported its prompt. */
+	lastReply?: PromptCacheReport;
 	/** Absent when the entry was inferred. */
 	warming?: PromptCacheWarming;
 }
