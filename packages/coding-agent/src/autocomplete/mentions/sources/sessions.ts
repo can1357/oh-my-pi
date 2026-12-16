@@ -22,7 +22,6 @@ import {
 	type MatchTier,
 	type MentionItem,
 	type MentionQuery,
-	type MentionPart,
 	type MentionSourceResult,
 	rankedSourceResult,
 } from "../types";
@@ -129,8 +128,11 @@ function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 	};
 }
 
-/** Past conversation matches for Chat, ranked by match strength and recency. */
-export class HistoryMentions implements MentionPart {
+/**
+ * Past conversation matches for Chat, ranked by match strength and recency. Queries take
+ * `skip`, the session ids Chat already lists as live peers, so a session shows once.
+ */
+export class HistoryMentions {
 	readonly #host: SessionsMentionHost;
 	#snapshot: SessionSnapshot | undefined;
 	#inflight: { cwd: string; promise: Promise<SessionSnapshot | undefined> } | undefined;
@@ -192,9 +194,15 @@ export class HistoryMentions implements MentionPart {
 		return promise;
 	}
 
-	#querySnapshot(q: MentionQuery, snap: SessionSnapshot, loading: boolean): MentionSourceResult {
+	#querySnapshot(
+		q: MentionQuery,
+		snap: SessionSnapshot,
+		loading: boolean,
+		skip: ReadonlySet<string>,
+	): MentionSourceResult {
 		const currentId = this.#host.getCurrentSessionId?.();
-		const entries = currentId ? snap.entries.filter(e => e.id !== currentId) : snap.entries;
+		const entries =
+			currentId || skip.size > 0 ? snap.entries.filter(e => e.id !== currentId && !skip.has(e.id)) : snap.entries;
 		const explicit = q.syntaxLock === "chat";
 		if (entries.length === 0 && !explicit && !loading) {
 			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
@@ -252,13 +260,13 @@ export class HistoryMentions implements MentionPart {
 		});
 	}
 
-	querySync(q: MentionQuery): MentionSourceResult {
+	querySync(q: MentionQuery, skip: ReadonlySet<string>): MentionSourceResult {
 		const cwd = this.#host.getCwd();
 		const explicit = q.syntaxLock === "chat";
 		const fresh = this.#isFresh(cwd);
 		if (!fresh) void this.#refresh(cwd);
 		if (this.#snapshot?.cwd === cwd) {
-			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit);
+			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit, skip);
 		}
 		return {
 			category: "chat",
@@ -270,11 +278,15 @@ export class HistoryMentions implements MentionPart {
 		};
 	}
 
-	async queryAsync(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
+	async queryAsync(
+		q: MentionQuery,
+		signal: AbortSignal,
+		skip: ReadonlySet<string>,
+	): Promise<MentionSourceResult | null> {
 		const cwd = this.#host.getCwd();
 		if (signal.aborted) return null;
 		const snap = this.#isFresh(cwd) ? this.#snapshot : await this.#refresh(cwd);
 		if (signal.aborted || !snap) return null;
-		return this.#querySnapshot(q, snap, false);
+		return this.#querySnapshot(q, snap, false, skip);
 	}
 }

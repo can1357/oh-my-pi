@@ -85,8 +85,8 @@ describe("OAuth selector", () => {
 				source: id => (linked && id === subscription ? { kind: "oauth", concrete: true } : undefined),
 			},
 		};
-		const connected = spyOn(authRules, "providerConnectedName").mockImplementation(id =>
-			id === subscription ? connectedName : undefined,
+		const connected = spyOn(authRules, "providerDisplayName").mockImplementation(id =>
+			id === subscription ? connectedName : id,
 		);
 		const selected: string[] = [];
 		let cancelled = false;
