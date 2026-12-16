@@ -371,11 +371,23 @@ function sbplString(value: string): string {
 	return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+/** `dir` and each directory above it, up to but excluding the root. */
+function ancestorDirs(dir: string): string[] {
+	const dirs: string[] = [];
+	for (let current = path.dirname(dir); current !== path.dirname(current); current = path.dirname(current)) {
+		dirs.push(current);
+	}
+	return dirs;
+}
+
 /**
  * macOS profile: no network, no process creation besides Lean itself, no writes outside the
- * scratch directory, and no reads from the home directory except the toolchain.
+ * scratch directory, and reads only from an allowlist: the toolchain, the scratch directory, the
+ * system libraries, and the devices Lean opens. Lean resolves its own path at startup, so it may
+ * list the root and stat (not read or list) the directories above the toolchain.
  */
-function sandboxExecProfile(lean: string, toolchain: string, scratch: string, home: string | undefined): string {
+function sandboxExecProfile(lean: string, toolchain: string, scratch: string): string {
+	const ancestors = ancestorDirs(toolchain).map(dir => `(literal ${sbplString(dir)})`);
 	return [
 		"(version 1)",
 		"(allow default)",
@@ -385,8 +397,10 @@ function sandboxExecProfile(lean: string, toolchain: string, scratch: string, ho
 		`(allow process-exec* (literal ${sbplString(lean)}))`,
 		"(deny file-write*)",
 		`(allow file-write* (subpath ${sbplString(scratch)}) (literal "/dev/null"))`,
-		...(home ? [`(deny file-read* (subpath ${sbplString(home)}))`] : []),
-		`(allow file-read* (subpath ${sbplString(toolchain)}) (subpath ${sbplString(scratch)}))`,
+		"(deny file-read*)",
+		`(allow file-read* (subpath ${sbplString(toolchain)}) (subpath ${sbplString(scratch)}) (subpath "/usr/lib") (subpath "/System/Library") (literal "/dev/null") (literal "/dev/urandom"))`,
+		'(allow file-read-data (literal "/"))',
+		`(allow file-read-metadata (literal "/") ${ancestors.join(" ")})`,
 	].join("\n");
 }
 
@@ -488,14 +502,13 @@ async function prepareRun(sandbox: LeanSandbox, toolchain: string | undefined): 
 	const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-lean-")));
 	const realToolchain = await fs.realpath(toolchain);
 	const lean = path.join(realToolchain, "bin", "lean");
-	const home = process.env.HOME ? await fs.realpath(process.env.HOME).catch(() => undefined) : undefined;
 	return {
 		label: "sandbox-exec",
 		env: { PATH: "/usr/bin:/bin", HOME: scratch, TMPDIR: scratch },
 		cwd: scratch,
 		cleanup: () => fs.rm(scratch, { recursive: true, force: true }).catch(() => {}),
 		abandon: async () => {},
-		argv: [sandbox.sandboxExec, "-p", sandboxExecProfile(lean, realToolchain, scratch, home), lean, ...leanArgs],
+		argv: [sandbox.sandboxExec, "-p", sandboxExecProfile(lean, realToolchain, scratch), lean, ...leanArgs],
 	};
 }
 

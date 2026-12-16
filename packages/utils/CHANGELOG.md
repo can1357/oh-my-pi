@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `getLeanToolchainDir()` returns the managed Lean 4 toolchain cache directory (`~/.omp/cache/lean4`) ([#23200](https://github.com/can1357/oh-my-pi/pull/23200) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed

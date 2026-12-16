@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLeanToolchainDir, withFileLock } from "@oh-my-pi/pi-utils";
-import { openArchive } from "@oh-my-pi/pi-utils/ar";
+import { type ByteSource, fileByteSource, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { withDownload } from "./downloads/activity";
 import { downloadFile } from "./downloads/file";
 
@@ -59,27 +59,58 @@ const ARCHIVE_LIMITS = { maxMemberSize: 1024 ** 3, maxStreamSize: 16 * 1024 ** 3
 const KEEP =
 	/^(?:bin\/lean|lib\/lean\/lib(?!Lake)[^/]+\.(?:so|dylib)|lib\/lean\/Init(?:\/.+)?\.olean(?:\.private|\.server)?)$/;
 
-async function verifyChecksum(file: string, expected: string): Promise<void> {
+async function verifyChecksum(file: string, expected: string, signal: AbortSignal | undefined): Promise<void> {
 	const hasher = new Bun.CryptoHasher("sha256");
-	for await (const chunk of Bun.file(file).stream()) hasher.update(chunk);
+	for await (const chunk of Bun.file(file).stream()) {
+		signal?.throwIfAborted();
+		hasher.update(chunk);
+	}
+	signal?.throwIfAborted();
 	const actual = hasher.digest("hex");
 	if (actual !== expected.toLowerCase()) {
 		throw new Error(`Lean toolchain download checksum mismatch: expected ${expected}, got ${actual}.`);
 	}
 }
 
-async function extractToolchain(archive: string, name: string, dest: string): Promise<void> {
-	const reader = await openArchive({ path: archive, format: "tar.zst" }, { limits: ARCHIVE_LIMITS });
-	const prefix = `${name}/`;
-	// Index order is archive order, so members stream out in a single forward pass.
-	for (const entry of reader.indexEntries()) {
-		if (entry.isDirectory || !entry.path.startsWith(prefix)) continue;
-		const relative = entry.path.slice(prefix.length);
-		if (!KEEP.test(relative)) continue;
-		if (entry.storage?.type !== "member") throw new Error(`Lean toolchain archive links ${relative}`);
-		const output = path.join(dest, relative);
-		await Bun.write(output, (await reader.readFile(entry.path)).bytes);
-		await fs.chmod(output, relative === "bin/lean" ? 0o555 : 0o444);
+/** A byte source that fails its next read once `signal` aborts, so indexing and decompression stop promptly. */
+function abortableSource(source: ByteSource, signal: AbortSignal | undefined): ByteSource {
+	if (!signal) return source;
+	return {
+		size: source.size,
+		read(start, end) {
+			signal.throwIfAborted();
+			return source.read(start, end);
+		},
+	};
+}
+
+async function extractToolchain(
+	archive: string,
+	name: string,
+	dest: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	try {
+		const reader = await openArchive(
+			{ source: abortableSource(fileByteSource(archive), signal), format: "tar.zst", path: archive },
+			{ limits: ARCHIVE_LIMITS },
+		);
+		const prefix = `${name}/`;
+		// Index order is archive order, so members stream out in a single forward pass.
+		for (const entry of reader.indexEntries()) {
+			signal?.throwIfAborted();
+			if (entry.isDirectory || !entry.path.startsWith(prefix)) continue;
+			const relative = entry.path.slice(prefix.length);
+			if (!KEEP.test(relative)) continue;
+			if (entry.storage?.type !== "member") throw new Error(`Lean toolchain archive links ${relative}`);
+			const output = path.join(dest, relative);
+			await Bun.write(output, (await reader.readFile(entry.path)).bytes);
+			await fs.chmod(output, relative === "bin/lean" ? 0o555 : 0o444);
+		}
+	} catch (error) {
+		// The archive reader rewraps source errors; surface the cancellation itself.
+		signal?.throwIfAborted();
+		throw error;
 	}
 	for (const required of ["bin/lean", "lib/lean/Init.olean"]) {
 		if (!(await Bun.file(path.join(dest, required)).exists())) {
@@ -124,12 +155,15 @@ export async function ensureLeanToolchain(options: EnsureLeanToolchainOptions = 
 						onProgress: (loaded, total) => tracker.update({ loaded, total }),
 					});
 					tracker.update({ detail: "verifying checksum" });
-					await verifyChecksum(archive, release.sha256);
+					await verifyChecksum(archive, release.sha256, options.signal);
 					tracker.update({ detail: "extracting" });
-					await extractToolchain(archive, release.name, staged);
+					await extractToolchain(archive, release.name, staged, options.signal);
 				});
+				// A cancelled install publishes nothing: the staged tree is dropped with `work`.
+				options.signal?.throwIfAborted();
 				// The marker lands before the rename, so the install directory appears complete or not at all.
 				await Bun.write(path.join(staged, READY_MARKER), `${release.sha256}\n`);
+				options.signal?.throwIfAborted();
 				await fs.rm(installDir, { recursive: true, force: true });
 				await fs.rename(staged, installDir);
 				return installDir;

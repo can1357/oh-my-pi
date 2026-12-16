@@ -199,6 +199,36 @@ describe("checkLeanProof local sandboxes", () => {
 		expect(run.some(arg => arg === "--bind" || arg === "--share-net" || arg === "--dev-bind")).toBe(false);
 		expect(run.slice(-4)).toEqual(["/lean/bin/lean", "--json", "--stdin", "--memory=2048"]);
 	});
+
+	it("runs the managed toolchain under sandbox-exec reading only allowlisted paths", async () => {
+		const fake = fakeDocker("ok");
+		fs.mkdirSync(path.join(dir, "toolchain"));
+		const toolchain = fs.realpathSync(path.join(dir, "toolchain"));
+		await checkLeanProof(TOY, undefined, {
+			sandbox: { kind: "sandbox-exec", sandboxExec: fake.sandbox.docker },
+			toolchain,
+		});
+
+		const [run] = fake.calls();
+		const lean = path.join(toolchain, "bin", "lean");
+		expect(run[0]).toBe("-p");
+		expect(run.slice(2)).toEqual([lean, "--json", "--stdin", "--memory=2048"]);
+		const rules = run[1].split("\n");
+		const reads = rules.filter(rule => rule.includes("file-read"));
+		const scratch = /\(allow file-write\* \(subpath "([^"]+)"\)/.exec(run[1])?.[1];
+		expect(scratch).toStartWith("/");
+		const ancestors: string[] = [];
+		for (let up = path.dirname(toolchain); up !== "/"; up = path.dirname(up)) ancestors.push(`(literal "${up}")`);
+		// Nothing else, home included, is readable; only the toolchain's ancestors may be stat'ed.
+		expect(reads).toEqual([
+			"(deny file-read*)",
+			`(allow file-read* (subpath "${toolchain}") (subpath "${scratch}") (subpath "/usr/lib") (subpath "/System/Library") (literal "/dev/null") (literal "/dev/urandom"))`,
+			'(allow file-read-data (literal "/"))',
+			`(allow file-read-metadata (literal "/") ${ancestors.join(" ")})`,
+		]);
+		expect(rules).toContain("(deny network*)");
+		expect(rules).toContain(`(allow process-exec* (literal "${lean}"))`);
+	});
 });
 
 describe("Lean sandbox detection", () => {
