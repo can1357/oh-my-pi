@@ -4,6 +4,8 @@ import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
 export interface UsageAccountIdentity {
 	provider: string;
 	type: "api_key" | "oauth";
+	/** Token-free identity key when the caller has one (e.g. inventory rows). */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	projectId?: string;

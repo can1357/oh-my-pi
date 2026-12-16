@@ -645,7 +645,9 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
 	// Do not display tombstone if there is an active account for the same provider
-	// matching the same identity (email, accountId, or org).
+	// matching the same stored identity. Siblings that share an email but differ in
+	// org or account id (two Anthropic workspaces, two Codex workspaces) are not a
+	// re-login that restored the disabled row.
 	const summaryEmail = summary.email?.toLowerCase();
 	const summaryAccountId = summary.accountId?.toLowerCase();
 	const summaryOrgId = summary.orgId?.toLowerCase();
@@ -658,6 +660,9 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 
 	const matchesActive = activeAccounts.some(account => {
 		if (account.provider !== summary.provider || account.type !== "oauth") return false;
+		if (summary.identityKey != null && account.identityKey != null) {
+			return summary.identityKey === account.identityKey;
+		}
 
 		const accountEmail = account.email?.toLowerCase();
 		const accountAccountId = account.accountId?.toLowerCase();
@@ -665,9 +670,11 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 
 		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
 
-		// If email or accountId match, it's the same identity
-		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
+		// Conflicting stored identifiers are different credentials, not a restored row.
+		if (summaryAccountId && accountAccountId && summaryAccountId !== accountAccountId) return false;
+		if (summaryOrgId && accountOrgId && summaryOrgId !== accountOrgId) return false;
 		if (summaryAccountId && accountAccountId && summaryAccountId === accountAccountId) return true;
+		if (summaryEmail && accountEmail) return summaryEmail === accountEmail;
 
 		// Fallback: if orgId matches and neither email nor accountId contradicts
 		if (summaryOrgId && accountOrgId && summaryOrgId === accountOrgId) return true;
@@ -1430,23 +1437,25 @@ interface UsageAccountRow {
 	enterpriseUrl?: string;
 	orgId?: string;
 	orgName?: string;
-	/** Present on a disabled tombstone: the captured cause and when the row was disabled. */
-	disabled?: { cause: string; atMs?: number };
+	/** Present on a disabled tombstone: a controlled reason code (never raw provider diagnostics) and when the row was disabled. */
+	disabled?: { cause: DisabledCauseCode; atMs?: number };
 	/** Epoch ms the latest active block lifts, while the credential is blocked. */
 	blockedUntilMs?: number;
 }
 
-/**
- * Every stored credential this process sees (after any broker account pool),
- * including the identity key that `task.agentAccountPools`,
- * `sessions.restrict`, and broker account pools match, plus the disabled
- * tombstones `omp usage` surfaces. Only identity, ids, and routing state leave
- * each credential; tokens never do.
- */
-async function collectUsageAccounts(
-	authStorage: AuthStorage,
-	provider: string | undefined,
-): Promise<UsageAccountRow[]> {
+type DisabledCauseCode = "oauth_refresh_failed" | "oauth_token_invalidated" | "duplicate_credential" | "disabled";
+
+/** Controlled reason code for a disabled tombstone; raw provider diagnostics may echo credential material. */
+function disabledCauseCode(cause: string): DisabledCauseCode {
+	const normalized = cause.trim().toLowerCase();
+	if (normalized.startsWith("oauth refresh failed")) return "oauth_refresh_failed";
+	if (normalized.startsWith("upstream reported invalidated oauth token")) return "oauth_token_invalidated";
+	if (normalized.startsWith("deduplicated duplicate credential")) return "duplicate_credential";
+	return "disabled";
+}
+
+/** Active stored credentials this process sees, with their token-free identity fields. */
+function collectLiveUsageAccounts(authStorage: AuthStorage, provider: string | undefined): UsageAccountRow[] {
 	const rows: UsageAccountRow[] = [];
 	for (const { id, provider: rowProvider, credential } of authStorage.credentials.list(provider)) {
 		const row: UsageAccountRow = {
@@ -1465,6 +1474,11 @@ async function collectUsageAccounts(
 		}
 		rows.push(row);
 	}
+	return rows;
+}
+
+/** Add the latest active block lift per live account; only the JSON inventory reports blocks. */
+function annotateBlockedUntil(authStorage: AuthStorage, rows: UsageAccountRow[]): void {
 	const blockedUntil = new Map<number, number>();
 	for (const block of authStorage.blocks.list(rows.map(row => row.credentialId))) {
 		const current = blockedUntil.get(block.credentialId);
@@ -1476,12 +1490,18 @@ async function collectUsageAccounts(
 		const until = blockedUntil.get(row.credentialId);
 		if (until !== undefined) row.blockedUntilMs = until;
 	}
-	let disabled: DisabledCredentialSummary[] = [];
-	try {
-		disabled = await authStorage.credentials.listDisabled(provider);
-	} catch {
-		// A broker predating the tombstone endpoint has none; live rows still list.
-	}
+}
+
+/** Every stored credential this process sees: live rows with block state plus actionable disabled tombstones. */
+async function collectUsageInventory(
+	authStorage: AuthStorage,
+	provider: string | undefined,
+): Promise<UsageAccountRow[]> {
+	const rows = collectLiveUsageAccounts(authStorage, provider);
+	annotateBlockedUntil(authStorage, rows);
+	// An old broker maps its 404 to []; unexpected read failures must fail the
+	// inventory instead of silently presenting it as complete.
+	const disabled = await authStorage.credentials.listDisabled(provider);
 	for (const summary of actionableDisables(disabled, rows)) {
 		const row: UsageAccountRow = {
 			provider: summary.provider,
@@ -1489,7 +1509,7 @@ async function collectUsageAccounts(
 			type: summary.type,
 			identityKey: summary.identityKey ?? null,
 			disabled: {
-				cause: summary.cause,
+				cause: disabledCauseCode(summary.cause),
 				...(summary.disabledAtMs !== undefined ? { atMs: summary.disabledAtMs } : {}),
 			},
 		};
@@ -1502,7 +1522,7 @@ async function collectUsageAccounts(
 	return rows;
 }
 
-/** Render {@link collectUsageAccounts} OAuth rows grouped under their provider, one key per line. */
+/** Render {@link collectLiveUsageAccounts} OAuth rows grouped under their provider, one key per line. */
 function formatOAuthIdentityKeys(rows: readonly UsageAccountRow[]): string {
 	const width = Math.max(...rows.map(row => row.identityKey?.length ?? 0));
 	const lines: string[] = [];
@@ -1816,12 +1836,14 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			} catch {
 				// Stale identities beat no output.
 			}
-			const rows = await collectUsageAccounts(authStorage, cmd.provider?.toLowerCase());
 			if (cmd.json) {
+				const rows = await collectUsageInventory(authStorage, cmd.provider?.toLowerCase());
 				process.stdout.write(`${JSON.stringify({ accounts: rows }, null, 2)}\n`);
 				return;
 			}
-			const oauthRows = rows.filter(row => row.type === "oauth" && row.disabled === undefined);
+			// Text lists only live OAuth keys, so it never waits on tombstone or block reads.
+			const rows = collectLiveUsageAccounts(authStorage, cmd.provider?.toLowerCase());
+			const oauthRows = rows.filter(row => row.type === "oauth");
 			if (oauthRows.length === 0) {
 				const scope = cmd.provider ? ` for provider "${cmd.provider}"` : "";
 				process.stderr.write(
@@ -1974,13 +1996,17 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			}
 			let disabledForJson = disabled;
 			if (redaction) {
-				disabledForJson = disabledForJson.map(summary => ({
-					...summary,
-					email: maskIdentity(redaction, summary.email),
-					accountId: maskIdentity(redaction, summary.accountId),
-					orgId: maskIdentity(redaction, summary.orgId),
-					orgName: maskIdentity(redaction, summary.orgName),
-				}));
+				disabledForJson = disabledForJson.map(summary => {
+					// The identity key embeds the masked identity fields, so omit it from the redacted view.
+					const { identityKey: _identityKey, ...rest } = summary;
+					return {
+						...rest,
+						email: maskIdentity(redaction, summary.email),
+						accountId: maskIdentity(redaction, summary.accountId),
+						orgId: maskIdentity(redaction, summary.orgId),
+						orgName: maskIdentity(redaction, summary.orgName),
+					};
+				});
 			}
 			const payload = {
 				generatedAt: nowMs,

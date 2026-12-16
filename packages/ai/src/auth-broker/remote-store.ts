@@ -107,11 +107,21 @@ function isCredentialInAccountPool(
 	entry: Pick<SnapshotEntry, "provider" | "credential" | "identityKey">,
 	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
 ): boolean {
-	const rule = providerPoolRule(accountPool, entry.provider);
+	return isCredentialVisibleInAccountPool(entry.provider, entry.credential.type, entry.identityKey, accountPool);
+}
+
+/** Visibility of one credential or tombstone under the client account pool; an unverifiable OAuth identity stays hidden under a restricted list. */
+function isCredentialVisibleInAccountPool(
+	provider: string,
+	credentialType: "oauth" | "api_key",
+	identityKey: string | null | undefined,
+	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
+): boolean {
+	const rule = providerPoolRule(accountPool, provider);
 	if (!rule) return true;
-	if (entry.credential.type !== "oauth") return rule.apiKeys;
+	if (credentialType !== "oauth") return rule.apiKeys;
 	if (!rule.accounts) return true;
-	return entry.identityKey !== null && rule.accounts.has(entry.identityKey);
+	return identityKey != null && rule.accounts.has(identityKey);
 }
 
 /**
@@ -787,9 +797,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Broker-backed disabled tombstones; empty against brokers predating the endpoint. */
-	listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
+	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		this.#noteActivity();
-		return this.#client.listDisabledCredentials(provider, signal);
+		const disabled = await this.#client.listDisabledCredentials(provider, signal);
+		if (!this.#accountPool) return disabled;
+		return disabled.filter(summary =>
+			isCredentialVisibleInAccountPool(summary.provider, summary.type, summary.identityKey, this.#accountPool),
+		);
 	}
 
 	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {
