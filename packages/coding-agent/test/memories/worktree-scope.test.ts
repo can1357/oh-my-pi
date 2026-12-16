@@ -25,12 +25,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
 import { isSqliteBusyError, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
+import { expectedScopeKey } from "../helpers/memory-scope";
 import { initBareRepository, initRepository, linkWorktree } from "../helpers/worktree-layout";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
-
-/** The key `normalizeScopeCwd` gives a path that keeps its own scope: win32 also folds the separators and the casing. */
-const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.replaceAll("/", "\\").toLowerCase() : cwd);
 
 /**
  * The scope of `cwd`, which has to be its own scope: thread rows and job keys are normalized again wherever they are
@@ -138,14 +136,14 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 	});
 
 	it("maps a linked worktree and every folder in it onto the primary checkout", () => {
-		expect(scopeOf(worktree)).toBe(keyOf(main));
-		expect(scopeOf(path.join(worktree, web))).toBe(keyOf(path.join(main, web)));
+		expect(scopeOf(worktree)).toBe(expectedScopeKey(main));
+		expect(scopeOf(path.join(worktree, web))).toBe(expectedScopeKey(path.join(main, web)));
 	});
 
 	it("maps a worktree reached through a link to its parent folder", () => {
 		const parentLink = path.join(root, "worktrees-link");
 		fs.symlinkSync(path.dirname(worktree), parentLink, "junction");
-		expect(scopeOf(path.join(parentLink, path.basename(worktree), web))).toBe(keyOf(path.join(main, web)));
+		expect(scopeOf(path.join(parentLink, path.basename(worktree), web))).toBe(expectedScopeKey(path.join(main, web)));
 	});
 
 	it("keeps a cwd that is not inside a linked worktree as it is", () => {
@@ -164,7 +162,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.symlinkSync(path.join(main, web), link, "junction");
 
 		for (const cwd of [trailing, path.join(main, web), link, submodule, unrelated, worktree]) {
-			expect(scopeOf(cwd)).toBe(keyOf(cwd));
+			expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 		}
 	});
 
@@ -213,7 +211,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			for (const platform of ["linux", "darwin"] as const) {
 				for (let index = 0; index < folders.length; index++) {
 					expect(normalizeScopeCwd(path.join(worktreeDocs, folders[index]), platform)).toBe(
-						keyOf(path.join(main, "docs", folders[index])),
+						expectedScopeKey(path.join(main, "docs", folders[index])),
 					);
 				}
 			}
@@ -230,7 +228,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			for (let index = 0; index < folders.length; index++) {
 				const scope = normalizeScopeCwd(path.join(worktreeDocs, folders[index]), "darwin");
 				expect(normalizeScopeCwd(scope, "darwin")).toBe(scope);
-				expect(scope).toBe(keyOf(path.join(main, expected[index])));
+				expect(scope).toBe(expectedScopeKey(path.join(main, expected[index])));
 			}
 		} finally {
 			caseInsensitive.mockRestore();
@@ -266,7 +264,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 	it("keeps the cwd of a worktree folder reached through a link", () => {
 		const link = path.join(root, "worktree-web-link");
 		fs.symlinkSync(path.join(worktree, web), link, "junction");
-		expect(scopeOf(link)).toBe(keyOf(link));
+		expect(scopeOf(link)).toBe(expectedScopeKey(link));
 	});
 
 	it("keeps the cwd of a directory the repository does not list as a worktree", () => {
@@ -289,7 +287,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.writeFileSync(path.join(jjWorkspace, ".jj", "repo"), path.relative(path.join(jjWorkspace, ".jj"), jjRepo));
 
 		for (const cwd of [pointsAtPrimary, copy, moved, jjWorkspace]) {
-			expect(scopeOf(cwd)).toBe(keyOf(cwd));
+			expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 		}
 	});
 
@@ -303,7 +301,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			fs.mkdirSync(path.join(alias, "src"), { recursive: true });
 			fs.symlinkSync(path.join(worktree, ".git"), path.join(alias, ".git"));
 
-			for (const cwd of [alias, path.join(alias, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+			for (const cwd of [alias, path.join(alias, "src")]) expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 		},
 	);
 
@@ -312,8 +310,8 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const link = path.join(root, "feature-x-link");
 		fs.symlinkSync(worktree, link, "junction");
 
-		expect(scopeOf(link)).toBe(keyOf(main));
-		expect(scopeOf(path.join(link, web))).toBe(keyOf(path.join(main, web)));
+		expect(scopeOf(link)).toBe(expectedScopeKey(main));
+		expect(scopeOf(path.join(link, web))).toBe(expectedScopeKey(path.join(main, web)));
 	});
 
 	// A path is read as spelled and as resolved through its links, and re-rooted only when both name the repository the cwd claims. The
@@ -334,7 +332,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			const link = path.join(worktree, "service");
 			fs.symlinkSync(target, link, "junction");
 
-			for (const cwd of [link, path.join(link, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+			for (const cwd of [link, path.join(link, "sub")]) expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 		});
 
 		it("keeps the cwd of a worktree folder where the primary checkout keeps a link into a jj workspace", () => {
@@ -346,7 +344,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			const folder = path.join(worktree, "service");
 			fs.mkdirSync(path.join(folder, "sub"), { recursive: true });
 
-			for (const cwd of [folder, path.join(folder, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+			for (const cwd of [folder, path.join(folder, "sub")]) expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 		});
 
 		it("maps a link to another folder of the same worktree like the folder it is spelled as", () => {
@@ -354,7 +352,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			const link = path.join(worktree, "web-link");
 			fs.symlinkSync(path.join(worktree, web), link, "junction");
 
-			expect(scopeOf(link)).toBe(keyOf(path.join(main, "web-link")));
+			expect(scopeOf(link)).toBe(expectedScopeKey(path.join(main, "web-link")));
 		});
 	});
 
@@ -424,18 +422,20 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 
 					// A session in the other checkout's folder of that name, or below it, keeps its own path.
 					for (const cwd of [path.join(layout.other, "nested"), path.join(layout.other, "nested", "sub")]) {
-						expect(scopeOf(cwd)).toBe(keyOf(cwd));
+						expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 					}
 					// A session in the repository kept here, or below it, is the repository's: its own path, or the primary
 					// checkout's folder for a worktree of the holder's repository.
 					for (const cwd of [nested, path.join(nested, "sub")]) {
-						expect(scopeOf(cwd)).toBe(keyOf(maps ? path.join(layout.primary, path.relative(nested, cwd)) : cwd));
+						expect(scopeOf(cwd)).toBe(
+							expectedScopeKey(maps ? path.join(layout.primary, path.relative(nested, cwd)) : cwd),
+						);
 					}
 					if (kind === "a bare repository") {
 						// The checkouts of a bare repository map onto its directory, wherever it is kept.
 						const checkout = path.join(root, "worktrees", "nested-checkout");
 						linkWorktree(nested, checkout);
-						expect(scopeOf(checkout)).toBe(keyOf(nested));
+						expect(scopeOf(checkout)).toBe(expectedScopeKey(nested));
 					}
 				});
 			}
@@ -449,7 +449,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.writeFileSync(path.join(broken, ".git"), Buffer.from([0xff, 0xfe, 0x00, 0x80]));
 		const agentDir = temp.join("agent");
 
-		expect(scopeOf(broken)).toBe(keyOf(broken));
+		expect(scopeOf(broken)).toBe(expectedScopeKey(broken));
 		const memoryRoot = getMemoryRoot(agentDir, broken);
 		fs.rmSync(path.join(broken, ".git"));
 		expect(memoryRoot).toBe(getMemoryRoot(agentDir, broken));
@@ -461,8 +461,8 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				{ id: "in-worktree", updatedAt: 1001, rolloutPath: "/worktree.jsonl", cwd: worktree, sourceKind: "cli" },
 			]);
 			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
-				{ id: "in-broken", cwd: keyOf(broken) },
-				{ id: "in-worktree", cwd: keyOf(main) },
+				{ id: "in-broken", cwd: expectedScopeKey(broken) },
+				{ id: "in-worktree", cwd: expectedScopeKey(main) },
 			]);
 		} finally {
 			closeMemoryDb(db);
@@ -480,7 +480,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.rmSync(gone, { recursive: true });
 		fs.rmSync(path.join(other, ".git", "worktrees", "service"), { recursive: true });
 
-		for (const cwd of [gone, path.join(gone, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+		for (const cwd of [gone, path.join(gone, "src")]) expect(scopeOf(cwd)).toBe(expectedScopeKey(cwd));
 
 		const db = openMemoryDb(":memory:");
 		try {
@@ -492,7 +492,9 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				"INSERT INTO stage1_outputs VALUES ('in-service', 1000, 'service memory', 'service summary', null, 999)",
 			);
 
-			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "in-service", cwd: keyOf(gone) }]);
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([
+				{ id: "in-service", cwd: expectedScopeKey(gone) },
+			]);
 			// This repository's memory does not take it in.
 			expect(listStage1OutputsForGlobal(db, 100, path.join(main, "service"))).toEqual([]);
 		} finally {
@@ -515,10 +517,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.mkdirSync(path.join(second, "src"));
 		fs.mkdirSync(path.join(inside, "src"));
 
-		expect(scopeOf(first)).toBe(keyOf(bare));
-		expect(scopeOf(inside)).toBe(keyOf(bare));
-		expect(scopeOf(path.join(second, "src"))).toBe(keyOf(path.join(bare, "src")));
-		expect(scopeOf(path.join(inside, "src"))).toBe(keyOf(path.join(bare, "src")));
+		expect(scopeOf(first)).toBe(expectedScopeKey(bare));
+		expect(scopeOf(inside)).toBe(expectedScopeKey(bare));
+		expect(scopeOf(path.join(second, "src"))).toBe(expectedScopeKey(path.join(bare, "src")));
+		expect(scopeOf(path.join(inside, "src"))).toBe(expectedScopeKey(path.join(bare, "src")));
 	});
 
 	it("maps the worktrees of a bare repository kept in a jj workspace onto the repository", () => {
@@ -531,8 +533,8 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		linkWorktree(bare, checkout);
 		fs.mkdirSync(path.join(checkout, "src"));
 
-		expect(scopeOf(checkout)).toBe(keyOf(bare));
-		expect(scopeOf(path.join(checkout, "src"))).toBe(keyOf(path.join(bare, "src")));
+		expect(scopeOf(checkout)).toBe(expectedScopeKey(bare));
+		expect(scopeOf(path.join(checkout, "src"))).toBe(expectedScopeKey(path.join(bare, "src")));
 	});
 
 	it("consolidates the sessions of a bare repository's checkout kept inside another repository's linked worktree", () => {
@@ -605,9 +607,9 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			startup();
 
 			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
-				{ id: "extracted", cwd: keyOf(main) },
-				{ id: "in-main", cwd: keyOf(main) },
-				{ id: "waiting", cwd: keyOf(main) },
+				{ id: "extracted", cwd: expectedScopeKey(main) },
+				{ id: "in-main", cwd: expectedScopeKey(main) },
+				{ id: "waiting", cwd: expectedScopeKey(main) },
 			]);
 			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory)).toEqual(["worktree memory"]);
 			// Nothing moved, so there is nothing to consolidate again.
@@ -636,8 +638,8 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			]);
 
 			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
-				{ id: "moved", cwd: keyOf(elsewhere) },
-				{ id: "moved-in", cwd: keyOf(path.join(main, "only-here")) },
+				{ id: "moved", cwd: expectedScopeKey(elsewhere) },
+				{ id: "moved-in", cwd: expectedScopeKey(path.join(main, "only-here")) },
 			]);
 			// They have no output, so no consolidation has anything new to do for them.
 			expect(claimKind(db, elsewhere, 6000)).toBe("skipped_not_dirty");
@@ -715,7 +717,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				enqueueGlobalWatermark(db, 1001, cwd, { forceDirtyWhenNotAdvanced: true });
 			}
 			expect(db.query("SELECT job_key FROM jobs WHERE kind = 'memory_consolidate_global'").all()).toEqual([
-				{ job_key: `global:${keyOf(main)}` },
+				{ job_key: `global:${expectedScopeKey(main)}` },
 			]);
 		} finally {
 			closeMemoryDb(db);
@@ -837,7 +839,9 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				{ id: "in-worktree", updatedAt: 1000, rolloutPath: "/w.jsonl", cwd: worktree, sourceKind: "cli" },
 			]);
 
-			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "in-worktree", cwd: keyOf(main) }]);
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([
+				{ id: "in-worktree", cwd: expectedScopeKey(main) },
+			]);
 			// The upsert held the write lock when it looked the thread up, so the other session had to wait.
 			expect(otherWrite()).toBe("refused");
 		} finally {
@@ -889,11 +893,11 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			// The worktree's rows follow it onto the primary checkout; a plain checkout, a directory that is gone and an
 			// unrelated folder keep their filing (win32 also folds the key of each).
 			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
-				{ id: "in-main", cwd: keyOf(main) },
-				{ id: "in-notes", cwd: keyOf(notes) },
-				{ id: "in-removed", cwd: keyOf(removed) },
-				{ id: "in-subfolder", cwd: keyOf(path.join(main, web)) },
-				{ id: "in-worktree", cwd: keyOf(main) },
+				{ id: "in-main", cwd: expectedScopeKey(main) },
+				{ id: "in-notes", cwd: expectedScopeKey(notes) },
+				{ id: "in-removed", cwd: expectedScopeKey(removed) },
+				{ id: "in-subfolder", cwd: expectedScopeKey(path.join(main, web)) },
+				{ id: "in-worktree", cwd: expectedScopeKey(main) },
 			]);
 		} finally {
 			closeMemoryDb(db);
@@ -906,8 +910,8 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const other = openMemoryDb(file);
 		try {
 			for (const [id, cwd] of [
-				["in-main", keyOf(main)],
-				["in-removed", keyOf(path.join(root, "worktrees", "removed"))],
+				["in-main", expectedScopeKey(main)],
+				["in-removed", expectedScopeKey(path.join(root, "worktrees", "removed"))],
 			]) {
 				db.run("INSERT INTO threads VALUES (?, 1000, '/t.jsonl', ?, 'cli')", [id, cwd]);
 			}
@@ -934,7 +938,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			rekeyStoredThreads(db);
 
 			expect(db.query("SELECT id, cwd FROM threads WHERE id = 'in-worktree'").all()).toEqual([
-				{ id: "in-worktree", cwd: keyOf(main) },
+				{ id: "in-worktree", cwd: expectedScopeKey(main) },
 			]);
 			expect(otherWrite()).toBe("refused");
 		} finally {

@@ -9,11 +9,9 @@ import { getMemoryRoot, startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent
 import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
+import { expectedScopeKey } from "../helpers/memory-scope";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import { initRepository, linkWorktree } from "../helpers/worktree-layout";
-
-/** The key an unchanged path gets: win32 also folds the separators and the casing. */
-const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.replaceAll("/", "\\").toLowerCase() : cwd);
 
 function answer(payload: object): AssistantMessage {
 	return {
@@ -159,7 +157,9 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(complete).toHaveBeenCalledTimes(extracted ? 1 : 2);
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
-			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "thread-w", cwd: keyOf(main) }]);
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([
+				{ id: "thread-w", cwd: expectedScopeKey(main) },
+			]);
 			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.threadId)).toEqual(["thread-w"]);
 		} finally {
 			closeMemoryDb(db);
