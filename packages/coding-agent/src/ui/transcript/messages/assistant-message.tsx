@@ -714,18 +714,31 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				if (act.startsWith(CODE_COPY_ACT_PREFIX)) {
 					if (!model.onAction) return;
 					const payload = act.slice(CODE_COPY_ACT_PREFIX.length);
-					const hash = payload.split(":")[0]!;
+					const colon = payload.indexOf(":");
+					const hash = colon === -1 ? payload : payload.slice(0, colon);
+					const parsedOcc = colon === -1 ? 0 : Number.parseInt(payload.slice(colon + 1), 10);
+					const occ = Number.isFinite(parsedOcc) && parsedOcc >= 0 ? parsedOcc : 0;
 					const sources: string[] = [];
 					for (const part of parts().values()) {
 						if (part.kind === "text") sources.push(part.source);
 					}
+					let seen = 0;
+					let fallback: string | undefined;
 					for (const source of sources) {
-						const match = extractFencedCodeBlocks(source, { includeQuotes: true }).find(b => b.hash === hash);
-						if (match) {
-							model.onAction("copy-code", match.code);
-							markCodeCopied(payload);
-							return;
+						for (const block of extractFencedCodeBlocks(source, { includeQuotes: true })) {
+							if (block.hash !== hash) continue;
+							if (fallback === undefined) fallback = block.code;
+							if (seen === occ) {
+								model.onAction("copy-code", block.code);
+								markCodeCopied(payload);
+								return;
+							}
+							seen++;
 						}
+					}
+					if (fallback !== undefined) {
+						model.onAction("copy-code", fallback);
+						markCodeCopied(payload);
 					}
 					return;
 				}

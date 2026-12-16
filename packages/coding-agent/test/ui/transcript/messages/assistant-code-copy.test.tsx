@@ -152,4 +152,52 @@ describe("assistant message clickable code-block copy button", () => {
 			dispose();
 		}
 	});
+
+	test("resolves code-copy hits by occurrence when two blocks share a normalized hash but differ in raw tabs", () => {
+		const actions: Array<{ act: string; copyText?: string }> = [];
+		const markdown = ["```makefile", "   echo first", "```", "", "```makefile", "\techo first", "```"].join("\n");
+
+		let rootNode!: UiNode;
+		const dispose = createRoot(stop => {
+			const built = AssistantMessageBlock({
+				model: {
+					message: makeAssistantMessage(markdown),
+					finalized: true,
+					onAction: (act, copyText) => actions.push({ act, copyText }),
+				},
+			});
+			if (!isUiNode(built)) throw new Error("expected UiNode");
+			rootNode = built;
+			return stop;
+		});
+
+		try {
+			const env = staticEnvironment(theme);
+			const block = paintNode(env, rootNode, 60);
+			const copyHits = (block.hits ?? []).filter(hit => hit.act?.startsWith(CODE_COPY_ACT_PREFIX));
+			expect(copyHits).toHaveLength(2);
+			expect(copyHits[0]!.act!.endsWith(":0")).toBe(true);
+			expect(copyHits[1]!.act!.endsWith(":1")).toBe(true);
+
+			rootNode.handlers.onAction?.(copyHits[1]!.act!, {
+				type: "action",
+				key: "",
+				act: copyHits[1]!.act!,
+				mods: [],
+			});
+			rootNode.handlers.onAction?.(copyHits[0]!.act!, {
+				type: "action",
+				key: "",
+				act: copyHits[0]!.act!,
+				mods: [],
+			});
+
+			expect(actions).toEqual([
+				{ act: "copy-code", copyText: "\techo first" },
+				{ act: "copy-code", copyText: "   echo first" },
+			]);
+		} finally {
+			dispose();
+		}
+	});
 });
