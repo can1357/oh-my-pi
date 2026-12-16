@@ -229,7 +229,8 @@ export function detectLeanSandbox(host: LeanSandboxHost = realHost): LeanSandbox
 	if (image) {
 		const pinned = resolveImage(image);
 		const docker = host.which("docker");
-		if (!docker) throw new Error(`Lean proof check unavailable: ${LEAN4_IMAGE_ENV} is set but docker is not on PATH.`);
+		if (!docker)
+			throw new Error(`Lean proof check unavailable: ${LEAN4_IMAGE_ENV} is set but docker is not on PATH.`);
 		return { kind: "docker", docker, image: pinned };
 	}
 	if (host.platform === "linux") {

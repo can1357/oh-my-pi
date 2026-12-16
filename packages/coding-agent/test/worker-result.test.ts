@@ -55,7 +55,7 @@ describe("explicit worker results", () => {
 		["empty evidence item", { ...report, evidence: ["ok", " "] }],
 		["executable action object", { ...report, requestedActions: [{ command: "deploy" }] }],
 		["forged authorization", { ...report, approved: true }],
-		["undeclared proof", { ...report, status: "completed", leanProof: { proof: "by trivial" } }],
+		["undeclared proof", { ...report, status: "completed" as const, leanProof: { proof: "by trivial" } }],
 	] as const)("rejects %s instead of guessing intent", async (_label, payload) => {
 		await expect(validateWorkerResult(payload, STATUS)).rejects.toThrow("Invalid worker result");
 	});
@@ -75,7 +75,7 @@ describe("lean4 worker results", () => {
 
 	test("checks the worker's proof against the parent's statement, never one the worker supplies", async () => {
 		const check = vi.spyOn(leanProof, "checkLeanProof").mockResolvedValue(undefined);
-		const done = { ...report, status: "completed", leanProof: { proof: "by intro n; rfl" } };
+		const done = { ...report, status: "completed" as const, leanProof: { proof: "by intro n; rfl" } };
 		expect(await validateWorkerResult(done, LEAN)).toEqual(done);
 		expect(check).toHaveBeenCalledWith({ statement: STATEMENT, proof: "by intro n; rfl" }, undefined);
 
@@ -91,7 +91,7 @@ describe("lean4 worker results", () => {
 		await expect(validateWorkerResult({ ...report, leanProof: { proof: "trivial" } }, LEAN)).rejects.toThrow(
 			"Invalid worker result",
 		);
-		const done = { ...report, status: "completed" };
+		const done = { ...report, status: "completed" as const };
 		await expect(validateWorkerResult(done, LEAN)).rejects.toThrow("Invalid worker result");
 		await expect(validateWorkerResult({ ...done, leanProof: { proof: " " } }, LEAN)).rejects.toThrow(
 			"Invalid worker result",
@@ -101,7 +101,7 @@ describe("lean4 worker results", () => {
 
 	test("a failed proof check rejects the report", async () => {
 		vi.spyOn(leanProof, "checkLeanProof").mockRejectedValue(new Error("Lean proof rejected: type mismatch"));
-		const done = { ...report, status: "completed", leanProof: { proof: "rfl" } };
+		const done = { ...report, status: "completed" as const, leanProof: { proof: "rfl" } };
 		await expect(validateWorkerResult(done, LEAN)).rejects.toThrow("type mismatch");
 	});
 });

@@ -102,7 +102,9 @@ describe("managed Lean toolchain", () => {
 	] as const)("pins an official release for %s/%s", (platform, arch, asset) => {
 		const pinned = leanToolchainRelease(platform, arch);
 		expect(pinned?.url).toMatch(
-			new RegExp(`^https://github\\.com/leanprover/lean4/releases/download/v[\\d.]+/lean-[\\d.]+-${asset}\\.tar\\.zst$`),
+			new RegExp(
+				`^https://github\\.com/leanprover/lean4/releases/download/v[\\d.]+/lean-[\\d.]+-${asset}\\.tar\\.zst$`,
+			),
 		);
 		expect(pinned?.sha256).toMatch(/^[0-9a-f]{64}$/);
 	});

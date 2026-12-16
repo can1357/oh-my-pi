@@ -56,7 +56,8 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const ARCHIVE_LIMITS = { maxMemberSize: 1024 ** 3, maxStreamSize: 16 * 1024 ** 3 };
 // Core Lean needs only the frontend, its shared libraries and the `Init` prelude. Std, Lean, Lake,
 // sources and the native compiler toolchain are left out, which keeps the cache near 650 MB.
-const KEEP = /^(?:bin\/lean|lib\/lean\/lib(?!Lake)[^/]+\.(?:so|dylib)|lib\/lean\/Init(?:\/.+)?\.olean(?:\.private|\.server)?)$/;
+const KEEP =
+	/^(?:bin\/lean|lib\/lean\/lib(?!Lake)[^/]+\.(?:so|dylib)|lib\/lean\/Init(?:\/.+)?\.olean(?:\.private|\.server)?)$/;
 
 async function verifyChecksum(file: string, expected: string): Promise<void> {
 	const hasher = new Bun.CryptoHasher("sha256");

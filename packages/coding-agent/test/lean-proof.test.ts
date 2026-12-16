@@ -143,7 +143,7 @@ describe("checkLeanProof sandbox invocation", () => {
 		]) {
 			expect(run).toContain(flag);
 		}
-		expect(run.slice(-3)).toEqual([IMAGE, "--json", "--stdin"]);
+		expect(run.slice(-4)).toEqual([IMAGE, "--json", "--stdin", "--memory=2048"]);
 		expect(run.some(arg => /^(?:-v|--volume|--mount|--privileged|--env|-e|--env-file)\b/.test(arg))).toBe(false);
 
 		const source = fake.stdin();
@@ -187,7 +187,13 @@ describe("checkLeanProof local sandboxes", () => {
 		await checkLeanProof(TOY, undefined, { sandbox: { kind: "bwrap", bwrap: fake.sandbox.docker }, toolchain });
 
 		const [run] = fake.calls();
-		expect(run.slice(0, 5)).toEqual(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop"]);
+		expect(run.slice(0, 5)).toEqual([
+			"--unshare-all",
+			"--die-with-parent",
+			"--new-session",
+			"--clearenv",
+			"--cap-drop",
+		]);
 		const bind = run.indexOf(toolchain);
 		expect(run[bind - 1]).toBe("--ro-bind");
 		expect(run.some(arg => arg === "--bind" || arg === "--share-net" || arg === "--dev-bind")).toBe(false);
