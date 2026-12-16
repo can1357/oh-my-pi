@@ -91,15 +91,16 @@ describe("memory startup takes in the threads an older version filed under a wor
 	}
 
 	/** One startup of a session in the main checkout; resolves once its pipeline has run. */
-	async function startInMain(): Promise<void> {
-		const sessionDir = path.join(agentDir, "sessions", "main");
+	async function startIn(checkout = main, overrides: Record<string, unknown> = {}): Promise<void> {
+		const sessionDir = path.join(agentDir, "sessions", checkout === main ? "main" : "worktree");
 		const sessionFile = path.join(sessionDir, "current-session.jsonl");
 		fs.mkdirSync(sessionDir, { recursive: true });
-		fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: main })}\n`);
+		fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: checkout })}\n`);
 		const settings = Settings.isolated({
 			"memory.backend": "local",
 			"memories.minRolloutIdleHours": 0,
 			"memories.phase2HeartbeatSeconds": 1,
+			...overrides,
 		});
 		const model = { provider: "openai", id: "test-model", name: "test-model", contextWindow: 32_000 } as Model;
 		const modelRegistry = {
@@ -114,7 +115,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 				getSessionFile: () => sessionFile,
 				getSessionDir: () => sessionDir,
 				getSessionId: () => "current-thread",
-				getCwd: () => main,
+				getCwd: () => checkout,
 				getBranch: () => [],
 				appendCustomEntry: () => "",
 			},
@@ -164,16 +165,111 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 		initRepository(path.join(synthetic, ".git"));
 		const complete = vi.spyOn(ai, "completeSimple");
+		const exists = vi.spyOn(fs, "existsSync");
 
-		await startInMain();
+		await startIn();
 
 		expect(complete).not.toHaveBeenCalled();
+		expect(exists.mock.calls.filter(([file]) => String(file).endsWith("learned.md"))).toEqual([]);
 		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain(
 			"Lesson from A's worktree",
 		);
 		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
 			"Lesson from A's worktree",
 		);
+	});
+
+	it("keeps project lessons in place when only one session moves to another repository", async () => {
+		const other = path.join(path.dirname(main), "b-app");
+		initRepository(path.join(other, ".git"));
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const id of ["retained", "moved"]) {
+				db.run("INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, ?, ?, 'cli')", [
+					id,
+					`/${id}.jsonl`,
+					main,
+				]);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+		const moved = path.join(agentDir, "sessions", "main", "moved.jsonl");
+		fs.mkdirSync(path.dirname(moved), { recursive: true });
+		fs.writeFileSync(moved, `${JSON.stringify({ type: "session", id: "moved", cwd: other })}\n`);
+		await saveLearnedLesson(agentDir, main, { content: "A project lesson" });
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, main, settings)).toContain("A project lesson");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, other, settings)) ?? "").not.toContain(
+			"A project lesson",
+		);
+	});
+
+	it("migrates a legacy worktree lesson on the thread's first normalized insertion", async () => {
+		fs.rmSync(path.join(worktree, ".git"));
+		const legacyRoot = getMemoryRoot(agentDir, worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Legacy worktree lesson" });
+		linkWorktree(path.join(main, ".git"), worktree);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES ('thread-w', 2000000000, 'Worktree raw memory', 'Worktree summary', 'worktree', 2000000000)",
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(worktree, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, main, settings)).toContain("Legacy worktree lesson");
+		expect(fs.existsSync(path.join(legacyRoot, "learned.md"))).toBe(false);
+	});
+
+	it("keeps newest-first chronology when merging lesson files", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		fs.writeFileSync(
+			rollout,
+			[
+				{ type: "session", id: "thread-w", cwd: worktree },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		const synthetic = path.join(main, "service");
+		const sourceRoot = getMemoryRoot(agentDir, synthetic);
+		fs.mkdirSync(sourceRoot, { recursive: true });
+		const sourceLessons = Array.from({ length: 100 }, (_, index) => `- Source lesson ${99 - index}`);
+		fs.writeFileSync(path.join(sourceRoot, "learned.md"), `${sourceLessons.join("\n")}\n`);
+		initRepository(path.join(synthetic, ".git"));
+		const targetRoot = getMemoryRoot(agentDir, worktree);
+		fs.mkdirSync(targetRoot, { recursive: true });
+		fs.writeFileSync(path.join(targetRoot, "learned.md"), "- Existing target lesson\n");
+
+		await startIn();
+
+		await saveLearnedLesson(agentDir, worktree, { content: "Newest overall" });
+		const merged = fs.readFileSync(path.join(targetRoot, "learned.md"), "utf8");
+		const lessons = merged.split("\n").filter(line => line.startsWith("- "));
+		expect(lessons.slice(0, 2)).toEqual(["- Newest overall", "- Source lesson 99"]);
+		expect(merged).toContain("Source lesson 99");
+		expect(merged).not.toContain("Source lesson 0\n");
 	});
 
 	it.each([
@@ -199,7 +295,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		}
 		complete.mockResolvedValueOnce(phase2);
 
-		await startInMain();
+		await startIn();
 
 		// Extraction (when it was due) and the consolidation of the main checkout, which has the thread's output to read.
 		expect(complete).toHaveBeenCalledTimes(extracted ? 1 : 2);

@@ -347,7 +347,13 @@ WHERE t.id = ?
 				before && before.cwd !== filedUnder
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
-			if (before && before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder });
+			if (before) {
+				if (before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder });
+			} else if (row.cwd !== filedUnder) {
+				// The first normalized insertion also carries artifacts left by an older version
+				// under the worktree's own scope, even though there is no stored row to move from it.
+				scopeMoves.push({ from: row.cwd, to: filedUnder });
+			}
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
 			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
 				markMovedOutputAtKey(db, before.cwd, `global:${before.cwd}`, before.sourceUpdatedAt);
@@ -361,7 +367,14 @@ WHERE t.id = ?
 	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
 	// since the read (SQLITE_BUSY_SNAPSHOT). IMMEDIATE takes the write lock first and waits for it like any other write.
 	tx.immediate(threads);
-	return scopeMoves;
+	return wholeScopeMoves(db, scopeMoves);
+}
+
+/** Only scope-wide migrations transfer project-level captures; one session's `/move` leaves them with the sessions that stay. */
+function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
+	if (moves.length === 0) return moves;
+	const retained = db.prepare("SELECT 1 AS ok FROM threads WHERE cwd = ? LIMIT 1");
+	return moves.filter(move => !retained.get(move.from));
 }
 
 /**
@@ -413,7 +426,7 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
 	tx.immediate();
-	return moves.map(([from, to]) => ({ from, to }));
+	return wholeScopeMoves(db, moves.map(([from, to]) => ({ from, to })));
 }
 
 function ensureStage1Job(db: Database, threadId: string): void {

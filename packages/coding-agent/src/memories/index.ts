@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import * as fsNode from "node:fs";
+import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -1655,6 +1655,15 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 	await Bun.write(filePath, `${out.join("\n")}\n`);
 }
 
+async function readTextIfPresent(filePath: string): Promise<string | undefined> {
+	try {
+		return await Bun.file(filePath).text();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
 /** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
 async function migrateLearnedLessons(agentDir: string, moves: MemoryScopeMove[]): Promise<void> {
 	const seen = new Set<string>();
@@ -1668,29 +1677,30 @@ async function migrateLearnedLessons(agentDir: string, moves: MemoryScopeMove[])
 		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
 		const target = path.join(targetRoot, LEARNED_LESSONS_FILE);
 		try {
-			if (!fsNode.existsSync(source)) continue;
 			// Both writers and migration hold the same per-file locks. Take them in path order so two
 			// processes moving lessons in opposite directions cannot deadlock.
 			const [first, second] = [source, target].sort();
 			await fs.mkdir(path.dirname(target), { recursive: true });
 			await withFileLock(first, () =>
 				withFileLock(second, async () => {
-					if (!fsNode.existsSync(source)) return;
-					if (!fsNode.existsSync(target)) {
+					const sourceText = await readTextIfPresent(source);
+					if (sourceText === undefined) return;
+					const targetText = await readTextIfPresent(target);
+					if (targetText === undefined) {
 						await fs.rename(source, target);
 						return;
 					}
-					const lines = (await Bun.file(source).text()).split("\n");
-					for (const line of lines) {
+					const lines = sourceText.split("\n");
+					for (const line of lines.toReversed()) {
 						if (line.trimStart().startsWith("- ")) await appendLearnedLine(target, line);
 					}
 					// Preserve hand-written prose too. Managed lesson lines go through the normal dedupe/cap path.
-					const targetText = await Bun.file(target).text();
-					const targetLines = new Set(targetText.split("\n"));
+					const mergedTargetText = await Bun.file(target).text();
+					const targetLines = new Set(mergedTargetText.split("\n"));
 					const prose = lines.filter(
 						line => line.trim() && !line.trimStart().startsWith("- ") && !targetLines.has(line),
 					);
-					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${targetText}`);
+					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${mergedTargetText}`);
 					await fs.rm(source);
 				}),
 			);
