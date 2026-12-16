@@ -21,6 +21,7 @@ import {
 	type RemoteOAuthCredential,
 	type StoredAuthCredential,
 	type StoredCredentialBlock,
+	type StoredCredentialPause,
 } from "../auth/types";
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
@@ -31,6 +32,7 @@ import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } 
 import { compareCredentialBlockSnapshots } from "./protocol";
 import type {
 	CredentialBlockSnapshot,
+	CredentialPauseSnapshot,
 	RefresherSchedule,
 	SnapshotEntry,
 	SnapshotResponse,
@@ -181,18 +183,22 @@ function snapshotBlocksChanged(previous: readonly SnapshotEntry[], next: readonl
 function credentialEntryWithBlocks(
 	entry: AuthCredentialSnapshotEntry,
 	blocks: readonly CredentialBlockSnapshot[] | undefined,
+	pause?: CredentialPauseSnapshot,
 ): SnapshotEntry {
 	const incoming: SnapshotEntry = { ...entry, rotatesInMs: null };
 	if (blocks && blocks.length > 0) incoming.blocks = [...blocks].sort(compareCredentialBlockSnapshots);
+	if (pause) incoming.pause = pause;
 	return incoming;
 }
 
 /**
  * Change-detection hash of one row's routable credential material (provider +
- * credential; the id is the map key). Used only for equality, never persisted.
+ * credential + pause state; the id is the map key). Used only for equality, never persisted.
  */
 function credentialContentHash(entry: SnapshotEntry): number | bigint {
-	return Bun.hash(`${entry.provider}\u0000${JSON.stringify(entry.credential)}`);
+	return Bun.hash(
+		`${entry.provider}\u0000${JSON.stringify(entry.credential)}\u0000${JSON.stringify(entry.pause ?? null)}`,
+	);
 }
 
 function emptySnapshot(): SnapshotResponse {
@@ -845,6 +851,30 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return blocks;
 	}
 
+	getCredentialPause(credentialId: number): StoredCredentialPause | undefined {
+		this.#noteActivity();
+		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		const pause = entry?.pause;
+		if (!pause) return undefined;
+		if (pause.untilMs !== null && pause.untilMs <= Date.now()) return undefined;
+		return { credentialId: entry.id, ...pause };
+	}
+
+	listCredentialPauses(credentialIds?: readonly number[]): StoredCredentialPause[] {
+		this.#noteActivity();
+		const nowMs = Date.now();
+		const ids = credentialIds !== undefined ? new Set(credentialIds) : undefined;
+		const pauses: StoredCredentialPause[] = [];
+		for (const entry of this.#snapshot.credentials) {
+			if (ids !== undefined && !ids.has(entry.id)) continue;
+			const pause = entry.pause;
+			if (!pause || (pause.untilMs !== null && pause.untilMs <= nowMs)) continue;
+			pauses.push({ credentialId: entry.id, ...pause });
+		}
+		pauses.sort((a, b) => a.credentialId - b.credentialId);
+		return pauses;
+	}
+
 	upsertCredentialBlock(block: StoredCredentialBlock): void {
 		this.#noteActivity();
 		this.#upsertSnapshotBlock(block);
@@ -1111,6 +1141,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// `provider`. Drop our existing rows for the same provider and splice in
 		// the fresh set — preserving every other provider's rows in place.
 		const existingBlocks = new Map<number, readonly CredentialBlockSnapshot[] | undefined>();
+		const existingPauses = new Map<number, CredentialPauseSnapshot | undefined>();
 		const others: SnapshotEntry[] = [];
 		for (const entry of this.#snapshot.credentials) {
 			if (entry.provider !== provider) {
@@ -1119,10 +1150,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 			this.#dirtyCredentialIds.add(entry.id);
 			if (entry.blocks !== undefined) existingBlocks.set(entry.id, entry.blocks);
+			if (entry.pause !== undefined) existingPauses.set(entry.id, entry.pause);
 		}
 		const incoming = entries
 			.filter(entry => isCredentialInAccountPool(entry, this.#accountPool))
-			.map(entry => credentialEntryWithBlocks(entry, existingBlocks.get(entry.id)));
+			.map(entry => credentialEntryWithBlocks(entry, existingBlocks.get(entry.id), existingPauses.get(entry.id)));
 		for (const entry of incoming) this.#dirtyCredentialIds.add(entry.id);
 		this.#snapshot = { ...this.#snapshot, credentials: [...others, ...incoming] };
 	}
@@ -1133,7 +1165,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const index = this.#snapshot.credentials.findIndex(candidate => candidate.id === entry.id);
 		const existingBlocks = index === -1 ? undefined : this.#snapshot.credentials[index]?.blocks;
-		const incoming = credentialEntryWithBlocks(entry, existingBlocks);
+		const existingPause = index === -1 ? undefined : this.#snapshot.credentials[index]?.pause;
+		const incoming = credentialEntryWithBlocks(entry, existingBlocks, existingPause);
+
 		this.#dirtyCredentialIds.add(entry.id);
 		if (index === -1) {
 			this.#snapshot = { ...this.#snapshot, credentials: [...this.#snapshot.credentials, incoming] };

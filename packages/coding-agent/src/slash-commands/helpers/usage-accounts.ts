@@ -1,7 +1,15 @@
-import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	type AuthStorage,
+	isPauseActive,
+	isPauseScheduled,
+	type StoredCredentialPause,
+	type UsageReport,
+} from "@oh-my-pi/pi-ai";
 
 /** Identity slice of a stored credential, for "every account" coverage. */
 export interface UsageAccountIdentity {
+	/** SQLite row id of the credential, when known. */
+	credentialId?: number;
 	provider: string;
 	type: "api_key" | "oauth";
 	email?: string;
@@ -19,6 +27,8 @@ export interface UsageAccountIdentity {
 	expires?: number;
 	/** HTTP status (401/403) of this credential's latest rejected usage fetch; a re-login restores usage. */
 	usageAuthRejected?: number;
+	/** Active or scheduled routing pause on this credential. */
+	pause?: StoredCredentialPause;
 }
 
 /** Re-login hint for an account whose usage fetch the provider rejected as unauthorized. */
@@ -29,9 +39,16 @@ export function usageAuthRejectedHint(account: UsageAccountIdentity): string | u
 
 /** Flatten every stored credential (OAuth and API key) into identity rows for unreported-account detection. */
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
+	const nowMs = Date.now();
 	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
+		const storedPause = authStorage.pauses.get(id);
+		const pause =
+			storedPause && (isPauseActive(storedPause, nowMs) || isPauseScheduled(storedPause, nowMs))
+				? storedPause
+				: undefined;
 		return {
+			credentialId: id,
 			provider,
 			type: credential.type,
 			...(credential.type === "oauth" && {
@@ -46,6 +63,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 				expires: credential.expires,
 			}),
 			...(usageAuthRejected !== undefined && { usageAuthRejected }),
+			...(pause !== undefined && { pause }),
 		};
 	});
 }

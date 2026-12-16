@@ -63,6 +63,10 @@ export interface AuthAccountPolicy {
 	readonly priority?: number;
 	/** Protected remaining quota percentage for this account. */
 	readonly reservePct?: number;
+	/** Hard-skip this account once remaining quota drops to or below this percentage, even on last-resort routing. */
+	readonly hardReservePct?: number;
+	/** When false, hard-skip this account once included quota is exhausted instead of spilling into pay-as-you-go extra usage. */
+	readonly allowExtraUsage?: boolean;
 	/** Remaining quota percentage, above the reserve, at which this account takes back lower-priority warm pins. */
 	readonly reclaimAbovePct?: number;
 }
@@ -110,6 +114,22 @@ export interface StoredCredentialBlock {
 	blockedUntilMs: number;
 	/** Last row update timestamp in epoch milliseconds, when provided by the backing store. */
 	updatedAtMs?: number;
+}
+
+/** One persisted routing pause for a stored credential (keeps the login and token refresh active). */
+export interface StoredCredentialPause {
+	/** SQLite row id of the credential (`auth_credentials.id`). */
+	credentialId: number;
+	/** Epoch ms when the pause takes effect (`0` = immediately; future = scheduled). */
+	startsAtMs: number;
+	/** Epoch ms when the pause auto-resumes, or `null` for manual resume. */
+	untilMs: number | null;
+	/** When set (0-100), pause only while remaining quota is at or below this percentage. */
+	belowRemainingPct?: number | null;
+	/** Human-readable reason shown in `omp usage` and pool-exhaustion errors. */
+	reason: string;
+	/** Last row update timestamp in epoch milliseconds. */
+	updatedAtMs: number;
 }
 
 /**
@@ -1639,4 +1659,18 @@ export interface BlocksApi {
 	delete(credentialId: number, providerKey: string, blockScope: string): void;
 	/** Delete all persisted blocks for a credential. */
 	deleteAll(credentialId: number): void;
+}
+
+/** Persisted credential routing pause operations. */
+export interface PausesApi {
+	/** Read the stored pause for one credential row, or undefined when none is stored. */
+	get(credentialId: number): StoredCredentialPause | undefined;
+	/** List stored pauses (all, or limited to `credentialIds`). */
+	list(credentialIds?: readonly number[]): StoredCredentialPause[];
+	/** Persist or replace a credential pause and notify live consumers. */
+	set(pause: Omit<StoredCredentialPause, "updatedAtMs">): StoredCredentialPause;
+	/** Clear a stored credential pause. Returns true if a pause row was removed. */
+	clear(credentialId: number): boolean;
+	/** Prune pauses whose `untilMs` has already passed. */
+	cleanExpired(nowMs?: number): number;
 }

@@ -16,6 +16,7 @@ import type {
 	OAuthRefreshReason,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	StoredCredentialPause,
 } from "./types";
 
 /** Owner and timestamp that fence a durable credential refresh lease. */
@@ -116,6 +117,20 @@ export interface CredentialBlockStore {
 	cleanExpiredCredentialBlocks(nowMs: number): void;
 	/** List non-expired blocks for broker snapshots. */
 	listCredentialBlocks(credentialIds: readonly number[]): StoredCredentialBlock[];
+}
+
+/** Durable routing pauses for stored credentials (keeps the credential active for usage probes and OAuth refresh). */
+export interface CredentialPauseStore {
+	/** Read the stored pause for one credential row, or undefined when none is stored. */
+	getCredentialPause(credentialId: number): StoredCredentialPause | undefined;
+	/** List stored pauses (all, or limited to `credentialIds`). */
+	listCredentialPauses(credentialIds?: readonly number[]): StoredCredentialPause[];
+	/** Persist or replace a pause row for a credential. */
+	upsertCredentialPause(pause: Omit<StoredCredentialPause, "updatedAtMs">): StoredCredentialPause;
+	/** Clear a pause row for a credential. Returns true if a row was deleted. */
+	deleteCredentialPause(credentialId: number): boolean;
+	/** Prune pauses whose `untilMs` has already passed (`until_ms <= nowMs`). */
+	cleanExpiredCredentialPauses(nowMs: number): number;
 }
 
 /** Durable fencing for a single OAuth refresh owner. */
@@ -278,6 +293,7 @@ export interface AuthCredentialStore
 		CredentialRowStore,
 		CredentialCacheStore,
 		Partial<CredentialBlockStore>,
+		Partial<CredentialPauseStore>,
 		Partial<CredentialRefreshLeaseStore>,
 		Partial<UsageLedgerStore>,
 		Partial<CredentialUpstream> {}

@@ -15,17 +15,22 @@ import {
 	CredentialRekeyError,
 	isSameOAuthAccount,
 	matchesReplacementCredential,
+	matchesUsageAccount,
+	nextUsageResetAtMs,
 	type OAuthCredential,
 	REMOTE_REFRESH_SENTINEL,
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
+	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
+import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { authHelp as commandHelp } from "../cli/command-help";
+import { Settings } from "../config/settings";
+import { discoverAuthStorage } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 
 /** Format version of the `omp auth export` document. */
@@ -214,19 +219,193 @@ async function runKey(value: string | undefined): Promise<void> {
 	}
 }
 
+const DURATION_PART_RE = /(\d+)\s*(d|h|m|s)/gi;
+const DURATION_UNIT_MS: Record<string, number> = {
+	s: 1_000,
+	m: 60_000,
+	h: 3_600_000,
+	d: 86_400_000,
+};
+
+/** Parse a compact relative duration such as `30m`, `2h`, `1d12h`, or `90s` into milliseconds. */
+export function parsePauseDurationMs(input: string): number | undefined {
+	const trimmed = input.trim();
+	if (trimmed.length === 0) return undefined;
+	DURATION_PART_RE.lastIndex = 0;
+	let totalMs = 0;
+	let consumed = "";
+	for (const match of trimmed.matchAll(DURATION_PART_RE)) {
+		const amount = Number(match[1]);
+		const unit = match[2]!.toLowerCase();
+		const unitMs = DURATION_UNIT_MS[unit];
+		if (!Number.isSafeInteger(amount) || amount <= 0 || unitMs === undefined) return undefined;
+		totalMs += amount * unitMs;
+		consumed += match[0];
+	}
+	if (totalMs <= 0 || consumed.replace(/\s+/g, "") !== trimmed.replace(/\s+/g, "")) return undefined;
+	return totalMs;
+}
+
+/** Parse a remaining-usage percentage threshold such as `20` or `20%` (0 to 100 inclusive). */
+export function parsePausePercent(input: string): number | undefined {
+	const cleaned = input.trim().replace(/%$/, "").trim();
+	if (cleaned.length === 0) return undefined;
+	const value = Number(cleaned);
+	if (!Number.isFinite(value) || value < 0 || value > 100) return undefined;
+	return value;
+}
+
+/** Parse `--until` as either a relative duration (`2h`) or an ISO/date timestamp after `nowMs`. */
+export function parsePauseUntilMs(input: string, nowMs: number): number | undefined {
+	const durationMs = parsePauseDurationMs(input);
+	if (durationMs !== undefined) return nowMs + durationMs;
+	const parsed = Date.parse(input.trim());
+	if (!Number.isFinite(parsed)) return undefined;
+	return parsed;
+}
+
+/** Human-readable label for a stored credential row (never includes secret bytes). */
+export function formatCredentialAccountLabel(row: StoredAuthCredential): string {
+	if (row.credential.type === "oauth") {
+		const base =
+			row.credential.email ?? row.credential.accountId ?? row.credential.projectId ?? `credential #${row.id}`;
+		return row.credential.orgName ? `${base} (${row.credential.orgName})` : base;
+	}
+	return `api_key #${row.id}`;
+}
+
+function credentialSearchFields(row: StoredAuthCredential): string[] {
+	if (row.credential.type !== "oauth") return [String(row.id)];
+	return [
+		row.credential.email,
+		row.credential.accountId,
+		row.credential.projectId,
+		row.credential.orgId,
+		row.credential.orgName,
+	].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+}
+
+/**
+ * Resolve one stored credential row for `provider` from an id, exact identifier,
+ * or unique prefix/substring match. Throws with the candidate list on 0 or >1 matches.
+ */
+export function resolveStoredAccountTarget(
+	rows: readonly StoredAuthCredential[],
+	selector: string,
+	provider: string,
+): StoredAuthCredential {
+	const query = selector.trim();
+	if (rows.length === 0) {
+		throw new Error(`No stored credentials found for provider "${provider}".`);
+	}
+	const available = rows.map(row => `#${row.id} ${formatCredentialAccountLabel(row)}`).join(", ");
+	const byId = rows.find(row => String(row.id) === query);
+	if (byId) return byId;
+
+	const needle = query.toLowerCase();
+	const exact = rows.filter(row => credentialSearchFields(row).some(field => field.toLowerCase() === needle));
+	if (exact.length === 1) return exact[0]!;
+	if (exact.length > 1) {
+		throw new Error(
+			`Account selector "${selector}" matches multiple ${provider} credentials (${exact.map(row => `#${row.id} ${formatCredentialAccountLabel(row)}`).join(", ")}). Use the credential id instead.`,
+		);
+	}
+
+	const prefix = rows.filter(row => credentialSearchFields(row).some(field => field.toLowerCase().startsWith(needle)));
+	if (prefix.length === 1) return prefix[0]!;
+	if (prefix.length > 1) {
+		throw new Error(
+			`Account selector "${selector}" is ambiguous for ${provider} (${prefix.map(row => `#${row.id} ${formatCredentialAccountLabel(row)}`).join(", ")}). Use a longer prefix or credential id.`,
+		);
+	}
+
+	const partial = rows.filter(row => credentialSearchFields(row).some(field => field.toLowerCase().includes(needle)));
+	if (partial.length === 1) return partial[0]!;
+	if (partial.length > 1) {
+		throw new Error(
+			`Account selector "${selector}" is ambiguous for ${provider} (${partial.map(row => `#${row.id} ${formatCredentialAccountLabel(row)}`).join(", ")}). Use a longer match or credential id.`,
+		);
+	}
+
+	throw new Error(`No ${provider} account matching "${selector}". Available: ${available}`);
+}
+
+function parseProviderAndAccount(
+	first: string | undefined,
+	second: string | undefined,
+	usage: string,
+): { provider: string; account: string } {
+	if (!first) throw new CliUsageError(`Missing provider and account. Usage: ${usage}`);
+	if (second) return { provider: first.trim().toLowerCase(), account: second.trim() };
+	const slash = first.indexOf("/");
+	if (slash > 0 && slash < first.length - 1) {
+		return {
+			provider: first.slice(0, slash).trim().toLowerCase(),
+			account: first.slice(slash + 1).trim(),
+		};
+	}
+	throw new CliUsageError(`Missing account selector. Usage: ${usage}`);
+}
+
+async function resolveResetDeadlineMs(provider: string, row: StoredAuthCredential, nowMs: number): Promise<number> {
+	if (row.credential.type !== "oauth") {
+		throw new Error(
+			`--until reset requires an OAuth account with a usage endpoint (credential #${row.id} is an API key).`,
+		);
+	}
+	const settings = await Settings.loadReadOnly();
+	const authStorage = await discoverAuthStorage(undefined, { settings });
+	try {
+		const reports = (await authStorage.usage.reports({ provider })) ?? [];
+		const matched = reports.find(report => matchesUsageAccount(report, { ...row.credential, provider }));
+		if (!matched) {
+			throw new Error(
+				`Could not fetch a live usage report for ${formatCredentialAccountLabel(row)} (${provider}) to resolve --until reset.`,
+			);
+		}
+		const resetAtMs = nextUsageResetAtMs(matched.limits, nowMs);
+		if (resetAtMs === undefined) {
+			throw new Error(
+				`Usage report for ${formatCredentialAccountLabel(row)} (${provider}) did not include a future window reset time.`,
+			);
+		}
+		return resetAtMs;
+	} finally {
+		authStorage.close();
+	}
+}
+
 export default class Auth extends Command {
 	static description = commandHelp.description;
 
 	static args = {
 		action: Args.string({
-			description: "export, import, or key",
+			description: "export, import, key, pause, or resume",
 			required: true,
-			options: ["export", "import", "key"],
+			options: ["export", "import", "key", "pause", "resume"],
 		}),
-		file: Args.string({
-			description:
-				"File written by `omp auth export`, or - for stdin (import); a new master key, or - for stdin (key)",
+		target: Args.string({
+			description: "File or - (import); master key or - (key); provider id or <provider>/<account> (pause, resume)",
 			required: false,
+		}),
+		account: Args.string({
+			description: "Account email, id, or unique prefix (pause, resume)",
+			required: false,
+		}),
+	};
+
+	static flags = {
+		in: Flags.string({
+			description: "Delay before starting a pause, e.g. 30m or 2h (pause only)",
+		}),
+		until: Flags.string({
+			description: "Auto-resume time: 'reset', a duration (e.g. 6h), or an ISO timestamp (pause only)",
+		}),
+		below: Flags.string({
+			description: "Pause only when remaining usage drops to or below this percentage, e.g. 20 or 20% (pause only)",
+		}),
+		reason: Flags.string({
+			description: "Reason recorded on the pause and shown in `omp usage` (pause only)",
 		}),
 	};
 
@@ -236,15 +415,31 @@ export default class Auth extends Command {
 		"# Copy credentials to another machine over SSH\n  omp auth export | ssh host omp auth import -",
 		"# Print the master key that encrypts this machine's agent.db (keep it secret)\n  omp auth key",
 		"# Give another machine the same master key, re-encrypting its stored credentials\n  omp auth key | ssh host omp auth key -",
+		"# Pause an account until resumed manually (keeps login and token refresh active)\n  omp auth pause anthropic account-a@example.com",
+		"# Pause an account once remaining quota drops to 20% or below\n  omp auth pause anthropic account-a@example.com --below 20",
+		"# Schedule a pause to start in 2 hours\n  omp auth pause anthropic account-a@example.com --in 2h",
+		"# Pause until the account's current usage window resets\n  omp auth pause anthropic account-a@example.com --until reset",
+		"# Resume a paused account immediately\n  omp auth resume anthropic account-a@example.com",
 	];
 
 	async run(): Promise<void> {
-		const { args, argv } = await this.parse(Auth);
+		const { args, flags, argv } = await this.parse(Auth);
 		const action = args.action;
+		if (
+			action !== "pause" &&
+			(flags.in !== undefined ||
+				flags.until !== undefined ||
+				flags.below !== undefined ||
+				flags.reason !== undefined)
+		) {
+			throw new CliUsageError(
+				"Flags --in, --until, --below, and --reason are only supported with `omp auth pause`.",
+			);
+		}
 		if (action === "export" && argv.length > 1) {
 			throw new CliUsageError(`Unexpected argument "${argv[1]}". Usage: omp auth export`);
 		}
-		if (action === "import" && !args.file) {
+		if (action === "import" && !args.target) {
 			throw new CliUsageError("Missing credential file. Usage: omp auth import <file|->");
 		}
 		if (action === "import" && argv.length > 2) {
@@ -255,7 +450,7 @@ export default class Auth extends Command {
 		}
 		// The master key protects this machine's agent.db, broker or not.
 		if (action === "key") {
-			await runKey(args.file);
+			await runKey(args.target);
 			return;
 		}
 
@@ -267,6 +462,103 @@ export default class Auth extends Command {
 			);
 			process.exitCode = 1;
 			return;
+		}
+
+		if (action === "pause" || action === "resume") {
+			const usageStr =
+				action === "pause"
+					? "omp auth pause <provider> <account> [--below <pct>] [--in <duration>] [--until <reset|duration|timestamp>] [--reason <text>]"
+					: "omp auth resume <provider> <account>";
+			const { provider, account } = parseProviderAndAccount(args.target, args.account, usageStr);
+			const store = await openLocalAuthCredentialStore();
+			try {
+				const rows = store.listAuthCredentials(provider);
+				const target = resolveStoredAccountTarget(rows, account, provider);
+				const label = formatCredentialAccountLabel(target);
+				if (action === "resume") {
+					const removed = store.deleteCredentialPause(target.id);
+					process.stdout.write(
+						removed
+							? `Resumed ${provider} account ${label} (#${target.id}).\n`
+							: `${provider} account ${label} (#${target.id}) was not paused.\n`,
+					);
+					return;
+				}
+
+				const nowMs = Date.now();
+				let startsAtMs = 0;
+				if (flags.in !== undefined) {
+					const delayMs = parsePauseDurationMs(flags.in);
+					if (delayMs === undefined) {
+						throw new CliUsageError(
+							`Invalid --in duration "${flags.in}". Expected a duration such as 30m, 2h, or 1d12h.`,
+						);
+					}
+					startsAtMs = nowMs + delayMs;
+				}
+
+				let untilMs: number | null = null;
+				if (flags.until !== undefined) {
+					if (flags.until.trim().toLowerCase() === "reset") {
+						untilMs = await resolveResetDeadlineMs(provider, target, nowMs);
+					} else {
+						const parsed = parsePauseUntilMs(flags.until, nowMs);
+						if (parsed === undefined || parsed <= nowMs) {
+							throw new CliUsageError(
+								`Invalid --until value "${flags.until}". Expected 'reset', a positive duration (e.g. 6h), or a future ISO timestamp.`,
+							);
+						}
+						untilMs = parsed;
+					}
+				}
+
+				if (untilMs !== null && startsAtMs > 0 && untilMs <= startsAtMs) {
+					throw new CliUsageError("--until must be later than --in.");
+				}
+
+				let belowRemainingPct: number | null = null;
+				if (flags.below !== undefined) {
+					const parsedPct = parsePausePercent(flags.below);
+					if (parsedPct === undefined) {
+						throw new CliUsageError(
+							`Invalid --below percentage "${flags.below}". Expected a number between 0 and 100 (e.g. 20 or 20%).`,
+						);
+					}
+					belowRemainingPct = parsedPct;
+				}
+
+				const reason =
+					flags.reason?.trim() ||
+					(belowRemainingPct !== null ? `pause below ${belowRemainingPct}% remaining` : "paused by user");
+				store.upsertCredentialPause({
+					credentialId: target.id,
+					startsAtMs,
+					untilMs,
+					belowRemainingPct,
+					reason,
+				});
+
+				const thresholdDesc = belowRemainingPct !== null ? ` when remaining <= ${belowRemainingPct}%` : "";
+				const startDesc =
+					startsAtMs > nowMs
+						? `starting in ${formatDuration(startsAtMs - nowMs)} (${new Date(startsAtMs).toISOString()})`
+						: "immediately";
+				const untilDesc =
+					untilMs !== null
+						? ` until ${new Date(untilMs).toISOString()} (${formatDuration(untilMs - nowMs)})`
+						: " (until resumed manually)";
+				process.stdout.write(
+					`Paused ${provider} account ${label} (#${target.id})${thresholdDesc} ${startDesc}${untilDesc}.\n`,
+				);
+				return;
+			} catch (error) {
+				if (error instanceof CliUsageError) throw error;
+				process.stderr.write(`${chalk.red(`error: ${error instanceof Error ? error.message : String(error)}`)}\n`);
+				process.exitCode = 1;
+				return;
+			} finally {
+				store.close();
+			}
 		}
 
 		if (action === "export") {
@@ -287,7 +579,7 @@ export default class Auth extends Command {
 			return;
 		}
 
-		const file = args.file ?? "";
+		const file = args.target ?? "";
 		let text: string;
 		try {
 			text = file === "-" ? await Bun.stdin.text() : await Bun.file(file).text();

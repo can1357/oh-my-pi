@@ -254,4 +254,63 @@ describe("logins an auth broker stores but does not serve", () => {
 		// Served, yet not from agent.db: the broker holds it.
 		expect(await readAgentDb(UNSERVED)).toEqual([]);
 	});
+
+	test("propagates broker-host credential pauses to RemoteAuthCredentialStore and HybridAuthCredentialStore clients", async () => {
+		await brokerStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "broker-token-a",
+				refresh: "broker-refresh-a",
+				expires: Date.now() + 3_600_000,
+				email: "account-a@example.com",
+				accountId: "acct-a",
+			},
+			{
+				type: "oauth",
+				access: "broker-token-b",
+				refresh: "broker-refresh-b",
+				expires: Date.now() + 3_600_000,
+				email: "account-b@example.com",
+				accountId: "acct-b",
+			},
+		]);
+		const rowA = brokerStorage.credentials
+			.snapshot()
+			.credentials.find(
+				entry => entry.credential.type === "oauth" && entry.credential.email === "account-a@example.com",
+			)!;
+		brokerStorage.pauses.set({
+			credentialId: rowA.id,
+			startsAtMs: 0,
+			untilMs: null,
+			reason: "paused on broker host",
+		});
+
+		const client = await openClient();
+		try {
+			// Both credentials remain present for usage probing and token refresh, while row A carries its pause.
+			expect(client.credentials.list("anthropic")).toHaveLength(2);
+			expect(client.pauses.get(rowA.id)).toMatchObject({
+				credentialId: rowA.id,
+				reason: "paused on broker host",
+			});
+			expect(client.pauses.list().map(pause => pause.credentialId)).toContain(rowA.id);
+
+			// Routing skips the broker-paused account and serves the unpaused sibling.
+			for (let i = 0; i < 6; i += 1) {
+				expect(await client.keys.get("anthropic", `broker-sess-${i}`)).toBe("broker-token-b");
+			}
+		} finally {
+			client.close();
+		}
+
+		// Clearing the pause on the broker host removes it from subsequent snapshots.
+		brokerStorage.pauses.clear(rowA.id);
+		const resumedClient = await openClient();
+		try {
+			expect(resumedClient.pauses.get(rowA.id)).toBeUndefined();
+		} finally {
+			resumedClient.close();
+		}
+	});
 });

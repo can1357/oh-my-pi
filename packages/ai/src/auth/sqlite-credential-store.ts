@@ -36,6 +36,7 @@ import type {
 	OAuthCredential,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	StoredCredentialPause,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -544,6 +545,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#deleteExpiredCredentialBlocksStmt: Statement;
 	/** Wall-clock time of the last expired-block sweep; throttles read-path sweeps. */
 	#lastCredentialBlockSweepMs = Number.NEGATIVE_INFINITY;
+	#getCredentialPauseStmt: Statement;
+	#listAllCredentialPausesStmt: Statement;
+	#listCredentialPausesByIdsStmt: Statement;
+	#upsertCredentialPauseStmt: Statement;
+	#deleteCredentialPauseStmt: Statement;
+	#deleteExpiredCredentialPausesStmt: Statement;
 	#acquireCredentialRefreshLeaseStmt: Statement;
 	#getCredentialRefreshLeaseStmt: Statement;
 	#getCredentialRefreshLeaseHolderStmt: Statement;
@@ -640,6 +647,32 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#deleteExpiredCredentialBlocksStmt = prepare(
 				"DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?",
+			);
+			this.#getCredentialPauseStmt = prepare(
+				"SELECT credential_id, starts_at_ms, until_ms, below_remaining_pct, reason, updated_at FROM auth_credential_pauses WHERE credential_id = ?",
+			);
+			this.#listAllCredentialPausesStmt = prepare(
+				"SELECT credential_id, starts_at_ms, until_ms, below_remaining_pct, reason, updated_at FROM auth_credential_pauses ORDER BY credential_id ASC",
+			);
+			this.#listCredentialPausesByIdsStmt = prepare(
+				`SELECT p.credential_id, p.starts_at_ms, p.until_ms, p.below_remaining_pct, p.reason, p.updated_at
+			FROM json_each(?) AS ids
+			JOIN auth_credential_pauses AS p ON p.credential_id = ids.value
+			ORDER BY ids.key ASC`,
+			);
+			this.#upsertCredentialPauseStmt = prepare(
+				`INSERT INTO auth_credential_pauses (credential_id, starts_at_ms, until_ms, below_remaining_pct, reason, updated_at)
+			VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH})
+			ON CONFLICT(credential_id) DO UPDATE SET
+				starts_at_ms = excluded.starts_at_ms,
+				until_ms = excluded.until_ms,
+				below_remaining_pct = excluded.below_remaining_pct,
+				reason = excluded.reason,
+				updated_at = excluded.updated_at`,
+			);
+			this.#deleteCredentialPauseStmt = prepare("DELETE FROM auth_credential_pauses WHERE credential_id = ?");
+			this.#deleteExpiredCredentialPausesStmt = prepare(
+				"DELETE FROM auth_credential_pauses WHERE until_ms IS NOT NULL AND until_ms <= ?",
 			);
 			this.#acquireCredentialRefreshLeaseStmt = prepare(
 				`INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at)
@@ -1174,6 +1207,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (!this.#authCredentialsTableExists()) {
 			this.#createAuthCredentialsTable();
 			this.#createAuthCredentialBlocksTable();
+			this.#createAuthCredentialPausesTable();
 			this.#createAuthCredentialRefreshLeasesTable();
 			this.#createAuthCredentialBlockCompatibilityObjects();
 			this.#createAuthChangeTrackingObjects();
@@ -1195,6 +1229,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 		this.#createAuthCredentialIndexes();
 		this.#createAuthCredentialBlocksTable();
+		this.#createAuthCredentialPausesTable();
 		this.#createAuthCredentialRefreshLeasesTable();
 		if (schemaVersion <= AUTH_SCHEMA_VERSION) {
 			this.#createAuthCredentialBlockCompatibilityObjects();
@@ -1299,6 +1334,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		`);
 	}
 
+	#createAuthCredentialPausesTable(): void {
+		this.#db.run(`
+			CREATE TABLE IF NOT EXISTS auth_credential_pauses (
+				credential_id INTEGER PRIMARY KEY,
+				starts_at_ms INTEGER NOT NULL DEFAULT 0,
+				until_ms INTEGER DEFAULT NULL,
+				below_remaining_pct REAL DEFAULT NULL,
+				reason TEXT NOT NULL DEFAULT 'paused by user',
+				updated_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_auth_credential_pauses_until ON auth_credential_pauses(until_ms) WHERE until_ms IS NOT NULL;
+		`);
+	}
+
 	#createAuthChangeTrackingObjects(): void {
 		this.#db.run(`
 			CREATE TABLE IF NOT EXISTS auth_change_revision (
@@ -1310,7 +1359,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (this.#db.query("SELECT 1 FROM auth_change_revision WHERE id = 1").get() === null) {
 			this.#db.run("INSERT INTO auth_change_revision (id, revision) VALUES (1, 0)");
 		}
-		for (const table of ["auth_credentials", "auth_credential_blocks"] as const) {
+		for (const table of ["auth_credentials", "auth_credential_blocks", "auth_credential_pauses"] as const) {
 			for (const event of ["INSERT", "UPDATE", "DELETE"] as const) {
 				this.#db.run(`
 					CREATE TRIGGER IF NOT EXISTS auth_change_revision_${table}_${event.toLowerCase()}
@@ -1332,7 +1381,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			INSERT OR IGNORE INTO auth_local_change_revision (id, revision) VALUES (1, 0);
 		`);
-		for (const table of ["auth_credentials", "auth_credential_blocks"] as const) {
+		for (const table of ["auth_credentials", "auth_credential_blocks", "auth_credential_pauses"] as const) {
 			for (const event of ["INSERT", "UPDATE", "DELETE"] as const) {
 				this.#db.run(`
 					CREATE TEMP TRIGGER IF NOT EXISTS auth_local_change_revision_${table}_${event.toLowerCase()}
@@ -2230,6 +2279,93 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		for (const key of this.#credentialBlockReconcileAfter.keys()) {
 			if (key.startsWith(`${credentialId}\0`)) this.#credentialBlockReconcileAfter.delete(key);
 		}
+	}
+
+	#toStoredCredentialPause(row: {
+		credential_id: number;
+		starts_at_ms: number;
+		until_ms: number | null;
+		below_remaining_pct: number | null;
+		reason: string;
+		updated_at: number;
+	}): StoredCredentialPause {
+		return {
+			credentialId: row.credential_id,
+			startsAtMs: row.starts_at_ms,
+			untilMs: row.until_ms,
+			...(row.below_remaining_pct !== null ? { belowRemainingPct: row.below_remaining_pct } : {}),
+			reason: row.reason,
+			updatedAtMs: row.updated_at * 1000,
+		};
+	}
+
+	getCredentialPause(credentialId: number): StoredCredentialPause | undefined {
+		const row = this.#getCredentialPauseStmt.get(credentialId) as
+			| {
+					credential_id: number;
+					starts_at_ms: number;
+					until_ms: number | null;
+					below_remaining_pct: number | null;
+					reason: string;
+					updated_at: number;
+			  }
+			| undefined;
+		return row ? this.#toStoredCredentialPause(row) : undefined;
+	}
+
+	listCredentialPauses(credentialIds?: readonly number[]): StoredCredentialPause[] {
+		const rows = (
+			credentialIds === undefined
+				? this.#listAllCredentialPausesStmt.all()
+				: credentialIds.length === 0
+					? []
+					: this.#listCredentialPausesByIdsStmt.all(JSON.stringify(credentialIds))
+		) as Array<{
+			credential_id: number;
+			starts_at_ms: number;
+			until_ms: number | null;
+			below_remaining_pct: number | null;
+			reason: string;
+			updated_at: number;
+		}>;
+		return rows.map(row => this.#toStoredCredentialPause(row));
+	}
+
+	upsertCredentialPause(pause: Omit<StoredCredentialPause, "updatedAtMs">): StoredCredentialPause {
+		const reason = pause.reason.trim() || "paused by user";
+		const startsAtMs = Math.max(0, Math.trunc(pause.startsAtMs));
+		const untilMs = pause.untilMs === null ? null : Math.trunc(pause.untilMs);
+		const belowRemainingPct =
+			pause.belowRemainingPct === undefined || pause.belowRemainingPct === null
+				? null
+				: Math.max(0, Math.min(100, pause.belowRemainingPct));
+		const nowMs = Date.now();
+		this.#db
+			.transaction(() => {
+				this.#deleteExpiredCredentialPausesStmt.run(nowMs);
+				this.#upsertCredentialPauseStmt.run(pause.credentialId, startsAtMs, untilMs, belowRemainingPct, reason);
+			})
+			.immediate();
+		return (
+			this.getCredentialPause(pause.credentialId) ?? {
+				credentialId: pause.credentialId,
+				startsAtMs,
+				untilMs,
+				...(belowRemainingPct !== null ? { belowRemainingPct } : {}),
+				reason,
+				updatedAtMs: nowMs,
+			}
+		);
+	}
+
+	deleteCredentialPause(credentialId: number): boolean {
+		const result = this.#deleteCredentialPauseStmt.run(credentialId);
+		return result.changes > 0;
+	}
+
+	cleanExpiredCredentialPauses(nowMs: number): number {
+		const result = this.#deleteExpiredCredentialPausesStmt.run(nowMs);
+		return result.changes;
 	}
 
 	cleanExpiredCredentialBlocks(nowMs: number): void {

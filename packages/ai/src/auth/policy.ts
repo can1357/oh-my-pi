@@ -96,8 +96,17 @@ export class AccountPolicies {
 			) {
 				throw new AIError.ConfigurationError(`${path}.reservePct must be a finite number between 0 and 100`);
 			}
+			if (
+				policy.hardReservePct !== undefined &&
+				(!Number.isFinite(policy.hardReservePct) || policy.hardReservePct < 0 || policy.hardReservePct > 100)
+			) {
+				throw new AIError.ConfigurationError(`${path}.hardReservePct must be a finite number between 0 and 100`);
+			}
+			if (policy.allowExtraUsage !== undefined && typeof policy.allowExtraUsage !== "boolean") {
+				throw new AIError.ConfigurationError(`${path}.allowExtraUsage must be a boolean`);
+			}
 			if (policy.reclaimAbovePct !== undefined) {
-				const reservePct = policy.reservePct ?? defaultReservePct;
+				const reservePct = Math.max(policy.reservePct ?? defaultReservePct, policy.hardReservePct ?? 0);
 				if (
 					!Number.isFinite(policy.reclaimAbovePct) ||
 					policy.reclaimAbovePct <= reservePct ||
@@ -113,7 +122,7 @@ export class AccountPolicies {
 
 	validateUsageCapability(provider: string, canFetchUsage: boolean): void {
 		if (canFetchUsage) return;
-		for (const field of ["reservePct", "reclaimAbovePct"] as const) {
+		for (const field of ["reservePct", "hardReservePct", "allowExtraUsage", "reclaimAbovePct"] as const) {
 			const policyIndex = this.#accountPolicies.findIndex(
 				policy => policy.provider === provider && policy[field] !== undefined,
 			);

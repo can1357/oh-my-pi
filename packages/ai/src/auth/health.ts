@@ -1,3 +1,4 @@
+import { getEnvApiKey } from "../env-api-key";
 import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
@@ -15,6 +16,12 @@ import type { SessionAffinity } from "./affinity";
 import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
+import {
+	type CredentialPauses,
+	evaluateAccountPause,
+	hasActiveThresholdPause,
+	isUnconditionalPauseActive,
+} from "./pauses";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
 import { mergeRefreshedCredential, type OAuthRefresher } from "./refresh";
@@ -42,6 +49,7 @@ export interface CredentialHealthDeps {
 	keys: KeyCascade;
 	policies: AccountPolicies;
 	blocks: CredentialBlocks;
+	pauses: CredentialPauses;
 	affinity: SessionAffinity;
 	usage: UsageService;
 	refresher: OAuthRefresher;
@@ -113,12 +121,20 @@ export class CredentialHealth implements HealthApi {
 			index,
 		}));
 		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
-		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
+		const apiKeyPool = stored.filter(
+			({ entry }) =>
+				entry.credential.type === "api_key" && !this.#deps.keys.isKeylessFallback(provider, entry.credential),
+		);
 		const loginApiKeyPool = apiKeyPool.filter(
 			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
 		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
-		if (pool.length === 0) return { state: "unknown", accounts: [] };
+		const nonLoginApiKeyPool = apiKeyPool.filter(
+			({ entry }) => entry.credential.type === "api_key" && entry.credential.source !== "login",
+		);
+		const fullPool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		if (fullPool.length === 0) return { state: "unknown", accounts: [] };
+		const nowMs = Date.now();
+		const restricted = this.#deps.affinity.isRestricted(provider, options.sessionId);
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
 			sessionCredential?.type === origin.kind
@@ -129,7 +145,6 @@ export class CredentialHealth implements HealthApi {
 			modelId: options.modelId,
 		};
 		const planGate = strategy?.planGate?.(rankingContext);
-		const planEligibilityByCredential = new Map<number, boolean | undefined>();
 		const blockScope = strategy?.blockScope?.(rankingContext);
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const reserveFraction = Number.isFinite(options.reserveFraction)
@@ -143,96 +158,194 @@ export class CredentialHealth implements HealthApi {
 				? reserveFraction
 				: Math.max(0, Math.min(1, configured / 100));
 		};
-		const nowMs = Date.now();
-		let accounts = await Promise.all(
-			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
-				const credentialType = entry.credential.type;
-				const providerKey = providerTypeKey(provider, credentialType);
-				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
-				// A block under a scope the strategy can vouch for must still read
-				// its report: the refresh that read starts reconciles the block, or
-				// the credential idles until the clock runs out even after quota
-				// is restored.
-				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
+
+		const evaluatePool = async (
+			entries: readonly { entry: StoredCredential; index: number }[],
+			poolOpts: { markSelected: boolean; applyPlanGate: boolean },
+		): Promise<ModelUsageHealth & { allPaused: boolean }> => {
+			const activeEntries = entries.filter(
+				({ entry }) => !isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs),
+			);
+			if (activeEntries.length === 0) {
+				return { state: "depleted", accounts: [], allPaused: true };
+			}
+			const planEligibilityByCredential = new Map<number, boolean | undefined>();
+			const pausedIds = new Set<number>();
+			let accounts = await Promise.all(
+				activeEntries.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
+					const credentialType = entry.credential.type;
+					const providerKey = providerTypeKey(provider, credentialType);
+					let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+					// A block under a scope the strategy can vouch for must still read
+					// its report: the refresh that read starts reconciles the block, or
+					// the credential idles until the clock runs out even after quota
+					// is restored.
+					if (
+						blockedUntil !== undefined &&
+						!this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)
+					) {
+						return {
+							credentialId: entry.id,
+							credentialType,
+							state: "depleted",
+							resetsAt: blockedUntil,
+						};
+					}
+
+					let report: UsageReport | null;
+					try {
+						report = await raceSignal(
+							this.#deps.usage.known(provider, entry.credential, options),
+							options.signal,
+							"usage fetch aborted",
+						);
+					} catch (error) {
+						if (options.signal?.aborted) throw error;
+						report = null;
+					}
+					if (poolOpts.applyPlanGate && planGate) {
+						planEligibilityByCredential.set(entry.id, planGate(report));
+					}
+
+					if (this.#deps.blocks.supportsHealing(provider)) {
+						blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+					}
+					if (blockedUntil !== undefined) {
+						return {
+							credentialId: entry.id,
+							credentialType,
+							state: "depleted",
+							resetsAt: blockedUntil,
+						};
+					}
+					if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
+
+					const pauseVerdict = evaluateAccountPause({
+						pause: this.#deps.pauses.get(entry.id),
+						policy:
+							entry.credential.type === "oauth"
+								? this.#deps.policies.forCredential(provider, entry.credential)
+								: undefined,
+						usage: report,
+						strategy,
+						rankingContext,
+						nowMs,
+					});
+					if (pauseVerdict) {
+						pausedIds.add(entry.id);
+						return {
+							credentialId: entry.id,
+							credentialType,
+							state: "depleted",
+							...(pauseVerdict.untilMs !== null ? { resetsAt: pauseVerdict.untilMs } : {}),
+						};
+					}
+
+					// `known` already dropped limits whose window reset after the report was fetched.
+
+					const limits = reserveUsageLimits(strategy, report, rankingContext);
+					if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
+					const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
+					if (activeExhausted.length > 0) {
+						const futureResets = activeExhausted
+							.map(limit => limit.window?.resetsAt)
+							.filter((resetsAt): resetsAt is number => resetsAt !== undefined && resetsAt > nowMs);
+						return {
+							credentialId: entry.id,
+							credentialType,
+							state: "depleted",
+							resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
+						};
+					}
+
+					const usedFractions = limits
+						.map(resolveUsedFraction)
+						.filter((fraction): fraction is number => fraction !== undefined);
+					if (usedFractions.length === 0) {
+						return { credentialId: entry.id, credentialType, state: "unknown" };
+					}
+					const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
 					return {
 						credentialId: entry.id,
 						credentialType,
-						state: "depleted",
-						resetsAt: blockedUntil,
+						state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
+						remainingFraction,
 					};
-				}
+				}),
+			);
+			const allPaused = pausedIds.size === activeEntries.length;
+			if (poolOpts.applyPlanGate && planGate) {
+				accounts = accounts.filter(account => planEligibilityByCredential.get(account.credentialId) !== false);
+			}
+			if (poolOpts.markSelected && selectedCredentialId !== undefined) {
+				const selectedAccount = accounts.find(account => account.credentialId === selectedCredentialId);
+				if (selectedAccount) selectedAccount.selected = true;
+			}
+			const state: ModelUsageHealth["state"] = accounts.some(account => account.state === "healthy")
+				? "healthy"
+				: accounts.some(account => account.state === "unknown")
+					? "unknown"
+					: accounts.some(account => account.state === "reserve")
+						? "reserve"
+						: "depleted";
+			return { state, accounts, allPaused };
+		};
 
-				let report: UsageReport | null;
-				try {
-					report = await raceSignal(
-						this.#deps.usage.known(provider, entry.credential, options),
-						options.signal,
-						"usage fetch aborted",
-					);
-				} catch (error) {
-					if (options.signal?.aborted) throw error;
-					report = null;
-				}
-				if (planGate) {
-					planEligibilityByCredential.set(entry.id, planGate(report));
-				}
-
-				if (this.#deps.blocks.supportsHealing(provider)) {
-					blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
-				}
-				if (blockedUntil !== undefined) {
-					return {
-						credentialId: entry.id,
-						credentialType,
-						state: "depleted",
-						resetsAt: blockedUntil,
-					};
-				}
-				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
-
-				// `known` already dropped limits whose window reset after the report was fetched.
-				const limits = reserveUsageLimits(strategy, report, rankingContext);
-				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
-				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
-				if (activeExhausted.length > 0) {
-					const futureResets = activeExhausted
-						.map(limit => limit.window?.resetsAt)
-						.filter((resetsAt): resetsAt is number => resetsAt !== undefined && resetsAt > nowMs);
-					return {
-						credentialId: entry.id,
-						credentialType,
-						state: "depleted",
-						resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
-					};
-				}
-
-				const usedFractions = limits
-					.map(resolveUsedFraction)
-					.filter((fraction): fraction is number => fraction !== undefined);
-				if (usedFractions.length === 0) {
-					return { credentialId: entry.id, credentialType, state: "unknown" };
-				}
-				const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
-				return {
-					credentialId: entry.id,
-					credentialType,
-					state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
-					remainingFraction,
-				};
-			}),
-		);
-		if (planGate) {
-			accounts = accounts.filter(account => planEligibilityByCredential.get(account.credentialId) !== false);
+		const primary = await evaluatePool(fullPool, {
+			markSelected: true,
+			applyPlanGate: origin.kind === "oauth",
+		});
+		if (!primary.allPaused || restricted) {
+			return { state: primary.state, accounts: primary.accounts };
 		}
-		if (selectedCredentialId !== undefined) {
-			const selectedAccount = accounts.find(account => account.credentialId === selectedCredentialId);
-			if (selectedAccount) selectedAccount.selected = true;
-		}
 
-		if (accounts.some(account => account.state === "healthy")) return { state: "healthy", accounts };
-		if (accounts.some(account => account.state === "unknown")) return { state: "unknown", accounts };
-		if (accounts.some(account => account.state === "reserve")) return { state: "reserve", accounts };
-		return { state: "depleted", accounts };
+		// When every account in the primary stratum is paused for an unrestricted
+		// session, KeyCascade falls back to login API keys, config fallback, env,
+		// and stored API keys. Mirror those fallback strata before declaring depletion.
+		if (origin.kind === "oauth" && loginApiKeyPool.length > 0) {
+			const hasUnpausedLoginKey = loginApiKeyPool.some(
+				({ entry }) => !isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs),
+			);
+			if (hasUnpausedLoginKey) {
+				if (strategy === undefined) return { state: "unknown", accounts: primary.accounts };
+				const fallback = await evaluatePool(loginApiKeyPool, { markSelected: false, applyPlanGate: false });
+				if (!fallback.allPaused) {
+					return { state: fallback.state, accounts: fallback.accounts };
+				}
+			}
+		}
+		if (this.#deps.overrides.fallbackKey(provider) !== undefined || getEnvApiKey(provider) !== undefined) {
+			return { state: "unknown", accounts: primary.accounts };
+		}
+		for (const { entry } of nonLoginApiKeyPool) {
+			const pause = this.#deps.pauses.get(entry.id);
+			if (isUnconditionalPauseActive(pause, nowMs)) continue;
+			if (!hasActiveThresholdPause(pause, nowMs)) {
+				return { state: "unknown", accounts: primary.accounts };
+			}
+			let report: UsageReport | null;
+			try {
+				report = await raceSignal(
+					this.#deps.usage.known(provider, entry.credential, options),
+					options.signal,
+					"usage fetch aborted",
+				);
+			} catch (error) {
+				if (options.signal?.aborted) throw error;
+				report = null;
+			}
+			const verdict = evaluateAccountPause({
+				pause,
+				usage: report,
+				strategy,
+				rankingContext,
+				nowMs,
+			});
+			if (!verdict) {
+				return { state: "unknown", accounts: primary.accounts };
+			}
+		}
+		return { state: "depleted", accounts: primary.accounts };
 	}
 	/**
 	 * Probe each stored credential against its provider's auth-verifying usage

@@ -568,6 +568,7 @@ export class KeyCascade implements KeysApi {
 		// rethrown only when none can, so callers retry instead of reporting a missing key.
 		let oauthResolved: OAuthResolutionResult | undefined;
 		let oauthRefreshFailure: AIError.OAuthRefreshUnavailableError | undefined;
+		let oauthPausedFailure: AIError.MissingApiKeyError | undefined;
 		// A tier-preferring resolve may still hand the request to an API key, so
 		// the session pin is recorded once the choice is final.
 		const tierPreferring = options?.serviceTier !== undefined;
@@ -580,8 +581,15 @@ export class KeyCascade implements KeysApi {
 				tierPreferring ? { ...options, recordAffinity: false } : options,
 			);
 		} catch (error) {
-			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
-			oauthRefreshFailure = error;
+			if (error instanceof AIError.OAuthRefreshUnavailableError) {
+				oauthRefreshFailure = error;
+			} else if (error instanceof AIError.MissingApiKeyError && !restricted) {
+				// Let login/fallback/env/stored API keys serve when OAuth accounts are paused;
+				// rethrow below if no later source provides a key.
+				oauthPausedFailure = error;
+			} else {
+				throw error;
+			}
 		}
 		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
@@ -643,6 +651,7 @@ export class KeyCascade implements KeysApi {
 		);
 		if (storedApiKey) return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, storedApiKey);
 		if (oauthRefreshFailure) throw oauthRefreshFailure;
+		if (oauthPausedFailure) throw oauthPausedFailure;
 		return undefined;
 	}
 

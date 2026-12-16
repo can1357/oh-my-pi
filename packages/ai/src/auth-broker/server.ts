@@ -23,6 +23,7 @@ import type {
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
 	CredentialDisableResponse,
+	CredentialPauseSnapshot,
 	CredentialRefreshResponse,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
@@ -471,15 +472,33 @@ class SnapshotSource {
 		const rows = this.#currentRows();
 		const serverNowMs = Date.now();
 		const { wire, nextSweepAt } = resolveRefresherSchedule(this.#refresher, serverNowMs);
+		const credentialIds = rows.credentials.map(entry => entry.id);
 		const blocksByCredentialId = buildCredentialBlockGroups(
-			this.#storage.blocks.list(rows.credentials.map(entry => entry.id)),
+			this.#storage.blocks.list(credentialIds),
 			serverNowMs,
 			clientSupportsCodexMeterBlockScopes,
 		);
+		const pausesByCredentialId = new Map<number, CredentialPauseSnapshot>();
+		for (const pause of this.#storage.pauses.list(credentialIds)) {
+			if (pause.untilMs !== null && pause.untilMs <= serverNowMs) continue;
+			pausesByCredentialId.set(pause.credentialId, {
+				startsAtMs: pause.startsAtMs,
+				untilMs: pause.untilMs,
+				...(pause.belowRemainingPct !== undefined ? { belowRemainingPct: pause.belowRemainingPct } : {}),
+				reason: pause.reason,
+				updatedAtMs: pause.updatedAtMs,
+			});
+		}
 		const credentials: SnapshotEntry[] = rows.credentials.map(entry => {
 			const blocks = blocksByCredentialId.get(entry.id);
+			const pause = pausesByCredentialId.get(entry.id);
 			const rotatesInMs = computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs);
-			return blocks && blocks.length > 0 ? { ...entry, rotatesInMs, blocks } : { ...entry, rotatesInMs };
+			return {
+				...entry,
+				rotatesInMs,
+				...(blocks && blocks.length > 0 ? { blocks } : {}),
+				...(pause ? { pause } : {}),
+			};
 		});
 		return {
 			generation: rows.generation,
@@ -564,6 +583,7 @@ function fingerprintEntry(entry: SnapshotEntry): string {
 		entry.rotatesInMs,
 		entry.credential,
 		entry.blocks ?? [],
+		entry.pause ?? null,
 	]);
 }
 

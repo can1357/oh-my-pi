@@ -31,6 +31,7 @@ import { BlockStoreHealth, CredentialBlocks } from "./auth/blocks";
 import { KeyCascade, KeyOverrides } from "./auth/cascade";
 import { CredentialHealth } from "./auth/health";
 import { OAuthAccounts } from "./auth/oauth";
+import { CredentialPauses } from "./auth/pauses";
 import { AccountPolicies } from "./auth/policy";
 import { CredentialPool } from "./auth/pool";
 import { OAuthRefresher } from "./auth/refresh";
@@ -50,6 +51,7 @@ import type {
 	KeysApi,
 	LimitsApi,
 	OAuthApi,
+	PausesApi,
 	ResetsApi,
 	SessionsApi,
 	UsageApi,
@@ -60,6 +62,16 @@ import type { UsageLogger } from "./usage";
 import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
+export {
+	type AccountPauseVerdict,
+	evaluateAccountPause,
+	hasHardPausePolicy,
+	isPauseActive,
+	isPauseScheduled,
+	nextUsageResetAtMs,
+} from "./auth/pauses";
+export { matchesUsageAccount } from "./auth/usage-report";
+export { defaultRankingStrategy } from "./usage/registry";
 export {
 	CredentialRekeyError,
 	isSameOAuthAccount,
@@ -84,6 +96,7 @@ interface AuthStorageModules {
 	limits: RateLimits;
 	resets: ResetCredits;
 	blocks: CredentialBlocks;
+	pauses: CredentialPauses;
 }
 
 /**
@@ -115,6 +128,8 @@ export interface AuthStorageBackend {
 	readonly resets: ResetsApi;
 	/** Persisted rate-limit blocks (auth-broker server seam). */
 	readonly blocks: BlocksApi;
+	/** Persisted credential routing pauses. */
+	readonly pauses: PausesApi;
 	/** See {@link AuthStorage.setAccountPolicies}. */
 	setAccountPolicies(config: AuthAccountPolicyConfig): void;
 	/** See {@link AuthStorage.replaceStore}. */
@@ -185,6 +200,10 @@ export class AuthStorage {
 	/** Persisted rate-limit blocks (auth-broker server seam). */
 	get blocks(): BlocksApi {
 		return this.#backend.blocks;
+	}
+	/** Persisted credential routing pauses. */
+	get pauses(): PausesApi {
+		return this.#backend.pauses;
 	}
 
 	/**
@@ -293,6 +312,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	get blocks(): BlocksApi {
 		return this.#modules.blocks;
 	}
+	get pauses(): PausesApi {
+		return this.#modules.pauses;
+	}
 
 	setAccountPolicies(config: AuthAccountPolicyConfig): void {
 		const pool = this.#modules.pool;
@@ -339,6 +361,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		// override's `cacheVersion` separates its rows from other processes sharing the store.
 		const usageCache = new UsageCache(store, pool, provider => usage.providerFor(provider));
 		const blocks = new CredentialBlocks({ store, pool, health: blockHealth, usageCache, strategies });
+		const pauses = new CredentialPauses({ store, pool });
 		const refresher = new OAuthRefresher({
 			store,
 			pool,
@@ -372,6 +395,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			pool,
 			policies,
 			blocks,
+			pauses,
 			affinity,
 			usage,
 			refresher,
@@ -405,7 +429,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				keys,
 				policies,
 				blocks,
+				pauses,
 				affinity,
+
 				usage,
 				refresher,
 				overrides,
@@ -414,6 +440,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			limits,
 			resets: new ResetCredits({ store, pool, oauth, usage, usageCache, blocks }),
 			blocks,
+			pauses,
 		};
 	}
 

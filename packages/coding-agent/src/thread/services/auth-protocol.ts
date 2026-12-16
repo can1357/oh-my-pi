@@ -68,6 +68,7 @@ import type {
 	ServiceTier,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	StoredCredentialPause,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 	UsageLimitMarkResult,
@@ -305,6 +306,12 @@ export type AuthStorageProtocol = {
 	"blocks.upsert": RpcMethod<[block: StoredCredentialBlock], void>;
 	"blocks.delete": RpcMethod<[credentialId: number, providerKey: string, blockScope: string], void>;
 	"blocks.deleteAll": RpcMethod<[credentialId: number], void>;
+
+	"pauses.get": RpcMethod<[credentialId: number], StoredCredentialPause | undefined>;
+	"pauses.list": RpcMethod<[credentialIds?: readonly number[]], StoredCredentialPause[]>;
+	"pauses.set": RpcMethod<[pause: Omit<StoredCredentialPause, "updatedAtMs">], StoredCredentialPause>;
+	"pauses.clear": RpcMethod<[credentialId: number], boolean>;
+	"pauses.cleanExpired": RpcMethod<[nowMs?: number], number>;
 
 	setAccountPolicies: RpcMethod<[config: AuthAccountPolicyConfig], void>;
 };

@@ -16,6 +16,14 @@ import {
 	serviceTierBlockScope,
 	type CredentialBlocks,
 } from "./blocks";
+import {
+	type AccountPauseVerdict,
+	type CredentialPauses,
+	evaluateAccountPause,
+	hasActiveThresholdPause,
+	hasHardPausePolicy,
+	isUnconditionalPauseActive,
+} from "./pauses";
 import type { AccountPolicies } from "./policy";
 import { authCredentialEquals, type CredentialPool } from "./pool";
 import {
@@ -93,8 +101,12 @@ export type TryOAuthOptions = {
 	blockScopes?: readonly string[];
 	/** When false, a definitive failure of THIS credential returns undefined instead of falling back to the ranked/round-robin selector (target-only resolution). */
 	allowFallback?: boolean;
+	/** When true, bypass routing pauses and hard policies for target-only management access (e.g. quota-reset redemption). */
+	ignorePauses?: boolean;
 	/** Receives a non-definitive refresh failure that left this credential unusable; the caller filters for retryable ones. */
 	onTransientRefreshFailure?: (error: unknown) => void;
+	/** Receives a pause verdict when a candidate is excluded by an active pause or hard policy condition. */
+	onPaused?: (credentialId: number | undefined, credential: OAuthCredential, verdict: AccountPauseVerdict) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
 };
@@ -105,6 +117,7 @@ export interface CredentialSelectorDeps {
 	pool: CredentialPool;
 	policies: AccountPolicies;
 	blocks: CredentialBlocks;
+	pauses: CredentialPauses;
 	affinity: SessionAffinity;
 	usage: UsageService;
 	refresher: OAuthRefresher;
@@ -199,20 +212,24 @@ export class CredentialSelector {
 		sessionId?: string,
 		filter?: (credential: AuthCredential) => boolean,
 	): { credential: Extract<AuthCredential, { type: T }>; index: number } | undefined {
-		const credentials = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
+		const nowMs = Date.now();
+		const poolEntries = this.#deps.pool.entries(provider);
+		const credentials = poolEntries
+			.map((entry, index) => ({ credential: entry.credential, id: entry.id, index }))
 			.filter(
 				(
 					entry,
 				): entry is {
 					credential: Extract<AuthCredential, { type: T }>;
+					id: number;
 					index: number;
 				} => {
 					if (entry.credential.type !== type) return false;
+					if (isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs)) return false;
 					return filter?.(entry.credential) ?? true;
 				},
-			);
+			)
+			.map(({ credential, index }) => ({ credential, index }));
 
 		if (credentials.length === 0) return undefined;
 		if (credentials.length === 1) return credentials[0];
@@ -302,21 +319,51 @@ export class CredentialSelector {
 		options: AuthApiKeyOptions | undefined,
 		filter?: (credential: ApiKeyCredential) => boolean,
 	): Promise<ApiKeySelection | undefined> {
-		const credentials = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
-			.filter((entry): entry is ApiKeySelection => {
+		const nowMs = Date.now();
+		const entries = this.#deps.pool
+			.entries(provider)
+			.map((entry, index) => ({ credential: entry.credential, id: entry.id, index }))
+			.filter((entry): entry is { credential: ApiKeyCredential; id: number; index: number } => {
 				if (entry.credential.type !== "api_key") return false;
+				if (isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs)) return false;
 				return filter?.(entry.credential) ?? true;
 			});
 
-		if (credentials.length === 0) return undefined;
+		if (entries.length === 0) return undefined;
+
+		const strategy = this.#deps.strategies(provider);
+		const rankingContext: CredentialRankingContext = {
+			modelId: options?.modelId,
+		};
+		let eligibleEntries = entries;
+		if (entries.some(entry => hasActiveThresholdPause(this.#deps.pauses.get(entry.id), nowMs))) {
+			const checked = await Promise.all(
+				entries.map(async entry => {
+					const pause = this.#deps.pauses.get(entry.id);
+					if (!hasActiveThresholdPause(pause, nowMs)) return entry;
+					const usage = await this.#deps.usage.known(provider, entry.credential, options);
+					const verdict = evaluateAccountPause({
+						pause,
+						usage,
+						strategy,
+						rankingContext,
+						nowMs: Date.now(),
+					});
+					return verdict ? undefined : entry;
+				}),
+			);
+			eligibleEntries = checked.filter(
+				(entry): entry is { credential: ApiKeyCredential; id: number; index: number } => entry !== undefined,
+			);
+			if (eligibleEntries.length === 0) return undefined;
+		}
+
+		const credentials = eligibleEntries.map(({ credential, index }) => ({ credential, index }));
 		if (credentials.length === 1) return credentials[0];
 
 		const providerKey = providerTypeKey(provider, "api_key");
 		const order = this.#getCredentialOrder(providerKey, sessionId, credentials.length);
 		const fallback = credentials[order[0]];
-		const strategy = this.#deps.strategies(provider);
 		if (!strategy) {
 			for (const idx of order) {
 				const candidate = credentials[idx];
@@ -326,10 +373,6 @@ export class CredentialSelector {
 			}
 			return fallback;
 		}
-
-		const rankingContext: CredentialRankingContext = {
-			modelId: options?.modelId,
-		};
 		const blockScope = strategy.blockScope?.(rankingContext);
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const pinned = this.#pinnedApiKeySelection(provider, sessionId, credentials, providerKey, strategy, blockScopes);
@@ -595,6 +638,7 @@ export class CredentialSelector {
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
 		credentials: OAuthSelection[];
+		credentialIds: readonly number[];
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
@@ -632,6 +676,18 @@ export class CredentialSelector {
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			const policy = this.#deps.policies.forCredential(args.provider, selection.credential);
+			const credId = args.credentialIds[selection.index];
+			const pause = credId !== undefined ? this.#deps.pauses.get(credId) : undefined;
+			const pauseVerdict = evaluateAccountPause({
+				pause,
+				policy,
+				usage,
+				strategy,
+				rankingContext: args.rankingContext,
+				nowMs,
+			});
+			const effectiveBlocked = blocked || pauseVerdict !== undefined;
+			const effectiveBlockedUntil = blockedUntil ?? pauseVerdict?.untilMs ?? undefined;
 			const reservePct = policy?.reservePct ?? args.defaultReservePct;
 			const reserveFraction =
 				reservePct === undefined || !Number.isFinite(reservePct)
@@ -644,8 +700,8 @@ export class CredentialSelector {
 				selection,
 				usage,
 				usageChecked,
-				blocked,
-				blockedUntil,
+				blocked: effectiveBlocked,
+				blockedUntil: effectiveBlockedUntil,
 				inReserve:
 					reserveFraction !== undefined &&
 					remainingFraction !== undefined &&
@@ -698,23 +754,58 @@ export class CredentialSelector {
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthResolutionResult | undefined> {
 		await this.#deps.pool.adoptExternalChanges();
-		const stored = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
-			.filter((entry): entry is { credential: OAuthCredential; index: number } => entry.credential.type === "oauth");
+		const nowMs = Date.now();
+		const poolEntries = this.#deps.pool.entries(provider);
+		const stored = poolEntries
+			.map((entry, index) => ({ credential: entry.credential, id: entry.id, index }))
+			.filter(
+				(entry): entry is { credential: OAuthCredential; id: number; index: number } =>
+					entry.credential.type === "oauth",
+			);
 		this.#deps.policies.validateFor(
 			provider,
 			stored.map(entry => entry.credential),
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const allowed = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
 
-		if (credentials.length === 0) return undefined;
+		if (allowed.length === 0) return undefined;
+		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
+
+		// Imperatively paused accounts stay in the credential pool for `omp usage`
+		// and token refresh, but are hard-excluded from routing (both strict and
+		// last-resort). When every allowed account is paused, fail closed with the
+		// pause reasons instead of falling through.
+		const pausedVerdicts = new Map<number, { credential: OAuthCredential; verdict: AccountPauseVerdict }>();
+		const recordPausedVerdict = (
+			credentialId: number | undefined,
+			credential: OAuthCredential,
+			verdict: AccountPauseVerdict,
+		): void => {
+			if (credentialId !== undefined && !pausedVerdicts.has(credentialId)) {
+				pausedVerdicts.set(credentialId, { credential, verdict });
+			}
+		};
+		const credentials: OAuthSelection[] = [];
+		for (const entry of allowed) {
+			const pause = this.#deps.pauses.get(entry.id);
+			if (isUnconditionalPauseActive(pause, nowMs) && pause) {
+				recordPausedVerdict(entry.id, entry.credential, {
+					kind: "manual",
+					reason: pause.reason,
+					untilMs: pause.untilMs,
+				});
+				continue;
+			}
+			credentials.push({ credential: entry.credential, index: entry.index });
+		}
+		if (credentials.length === 0) {
+			throw new AIError.MissingApiKeyError(provider, this.#describePausedPoolExhaustion(provider, pausedVerdicts));
+		}
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
-		const credentialIds = this.#deps.pool.entries(provider).map(entry => entry.id);
-		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
+		const credentialIds = poolEntries.map(entry => entry.id);
 
 		const providerKey = providerTypeKey(provider, "oauth");
 		const order = this.#getCredentialOrder(providerKey, sessionId, credentials.length);
@@ -747,11 +838,16 @@ export class CredentialSelector {
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
 		);
+		const hasHardPolicy = credentials.some(({ credential, index }) => {
+			if (hasHardPausePolicy(this.#deps.policies.forCredential(provider, credential))) return true;
+			const id = credentialIds[index];
+			return id !== undefined && hasActiveThresholdPause(this.#deps.pauses.get(id), nowMs);
+		});
 		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
 			provider,
 			credentials,
 			strategy,
-			hasPlanRequirement || tier?.gate !== undefined,
+			hasPlanRequirement || tier?.gate !== undefined || hasHardPolicy,
 		);
 		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
@@ -776,22 +872,45 @@ export class CredentialSelector {
 			sessionPreferredCanRefreshOrUse &&
 			!this.#deps.blocks.isBlocked(provider, providerKey, sessionPreferredIndex, blockScopes);
 		const sessionPinIsExplicit = sessionCredential?.type === "oauth" && sessionCredential.explicit === true;
+		const sessionPreferredPolicy = sessionPreferredCredential
+			? this.#deps.policies.forCredential(provider, sessionPreferredCredential)
+			: undefined;
+		const sessionPreferredId = sessionPreferredIndex !== undefined ? credentialIds[sessionPreferredIndex] : undefined;
+		const sessionPreferredPause =
+			sessionPreferredId !== undefined ? this.#deps.pauses.get(sessionPreferredId) : undefined;
+		const sessionPreferredHasHardPolicy =
+			hasHardPausePolicy(sessionPreferredPolicy) || hasActiveThresholdPause(sessionPreferredPause, nowMs);
 		const rankDespitePin =
 			!sessionPreferredIsAvailable ||
 			!sessionPreferredIsWarm ||
 			hasPlanRequirement ||
-			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit);
+			((policyReserveEnabled || tierDiscriminates || sessionPreferredHasHardPolicy) && !sessionPinIsExplicit);
 		// A warm automatic pin whose allowance is spent keeps serving on paid overage
 		// (Codex credits) and is never blocked, so check it and rank when spent: a
 		// sibling with renewable allowance left must take over (#13889). tryOAuth
 		// reads this same report for the pin, so it is handed on below.
 		const sessionPreferredUsage =
-			checkUsage && !rankDespitePin && !sessionPinIsExplicit && sessionPreferredCredential
+			checkUsage &&
+			!rankDespitePin &&
+			(!sessionPinIsExplicit || sessionPreferredHasHardPolicy) &&
+			sessionPreferredCredential
 				? await this.#deps.usage.known(provider, sessionPreferredCredential, options)
 				: undefined;
+		const sessionPreferredHardPaused =
+			sessionPreferredUsage !== undefined &&
+			sessionPreferredHasHardPolicy &&
+			evaluateAccountPause({
+				pause: sessionPreferredPause,
+				policy: sessionPreferredPolicy,
+				usage: sessionPreferredUsage,
+				strategy,
+				rankingContext,
+				nowMs: Date.now(),
+			}) !== undefined;
 		const shouldRank =
 			checkUsage &&
 			(rankDespitePin ||
+				sessionPreferredHardPaused ||
 				(sessionPreferredUsage !== undefined &&
 					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
@@ -827,6 +946,7 @@ export class CredentialSelector {
 					tier,
 					order: rankingOrder,
 					credentials,
+					credentialIds,
 					options,
 					strategy,
 					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
@@ -1143,6 +1263,7 @@ export class CredentialSelector {
 					blockScope,
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
+					onPaused: recordPausedVerdict,
 					sessionBasis: sessionCredential,
 				});
 				if (!resolved) continue;
@@ -1160,7 +1281,23 @@ export class CredentialSelector {
 		if (transientRefreshFailure !== undefined) {
 			throw new AIError.OAuthRefreshUnavailableError(provider, transientRefreshFailure);
 		}
+		if (allowed.every(entry => pausedVerdicts.has(entry.id))) {
+			throw new AIError.MissingApiKeyError(provider, this.#describePausedPoolExhaustion(provider, pausedVerdicts));
+		}
 		return undefined;
+	}
+
+	#describePausedPoolExhaustion(
+		provider: string,
+		verdicts: ReadonlyMap<number, { credential: OAuthCredential; verdict: AccountPauseVerdict }>,
+	): string {
+		const parts: string[] = [];
+		for (const { credential, verdict } of verdicts.values()) {
+			const label = credential.email ?? credential.accountId ?? credential.projectId ?? "account";
+			const untilSuffix = verdict.untilMs !== null ? `, resumes at ${new Date(verdict.untilMs).toISOString()}` : "";
+			parts.push(`${label} (${verdict.reason}${untilSuffix})`);
+		}
+		return `All ${provider} accounts are paused: ${parts.join("; ")}`;
 	}
 
 	#syncOAuthSelectionFromStore(
@@ -1247,6 +1384,7 @@ export class CredentialSelector {
 			blockScope,
 			blockScopes,
 			allowFallback = true,
+			ignorePauses = false,
 		} = usageOptions;
 		if (
 			!allowBlocked &&
@@ -1269,31 +1407,69 @@ export class CredentialSelector {
 		// usage/refresh awaits below can shift positional indices, so every later
 		// refresh / persist / CAS-disable addresses the row by this stable id.
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
+		const effectiveRankingContext = rankingContext ?? {
+			modelId: options?.modelId,
+			serviceTier: options?.serviceTier,
+		};
+		const activePause = !ignorePauses && credentialId !== undefined ? this.#deps.pauses.get(credentialId) : undefined;
+		if (!ignorePauses) {
+			const manualPauseVerdict = evaluateAccountPause({
+				pause: activePause,
+				usage: null,
+				rankingContext: effectiveRankingContext,
+				nowMs: Date.now(),
+			});
+			if (manualPauseVerdict) {
+				usageOptions.onPaused?.(credentialId, selection.credential, manualPauseVerdict);
+				return undefined;
+			}
+		}
 
+		const accountPolicy = this.#deps.policies.forCredential(provider, selection.credential);
+		const needsHardPolicyUsage =
+			!ignorePauses && (hasHardPausePolicy(accountPolicy) || hasActiveThresholdPause(activePause, Date.now()));
 		const planGate = providedPlanGate ?? this.#deps.strategies(provider)?.planGate?.({ modelId: options?.modelId });
 		const hasPlanRequirement = planGate !== undefined;
 		const applyPlanFilter = enforcePlanRequirement ?? hasPlanRequirement;
 		let usage: UsageReport | null = null;
 		let usageChecked = false;
-		// A usage report disqualifies the credential when it fails the plan gate or, once checked,
-		// exhausts its scoped limits (which also blocks the credential until they reset).
-		const rejectsUsage = (report: UsageReport | null): boolean =>
-			(applyPlanFilter && planGate?.(report) !== true) ||
-			(checkUsage &&
-				!allowBlocked &&
-				report !== null &&
-				strategy !== undefined &&
-				rankingContext !== undefined &&
-				this.#blockIfUsageExhausted(
-					provider,
-					providerKey,
-					selection.index,
-					scopedUsageLimits(strategy, report, rankingContext),
-					blockScope,
-					Date.now(),
-				) !== undefined);
+		// A usage report disqualifies the credential when it trips a hard pause condition
+		// (even on last-resort passes), fails the plan gate, or exhausts its scoped limits.
+		const rejectsUsage = (report: UsageReport | null, credential: OAuthCredential): boolean => {
+			if (!ignorePauses) {
+				const hardVerdict = evaluateAccountPause({
+					pause: activePause,
+					policy: this.#deps.policies.forCredential(provider, credential),
+					usage: report,
+					strategy,
+					rankingContext: effectiveRankingContext,
+					nowMs: Date.now(),
+				});
+				if (hardVerdict) {
+					usageOptions.onPaused?.(credentialId, credential, hardVerdict);
+					return true;
+				}
+			}
 
-		if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
+			return (
+				(applyPlanFilter && planGate?.(report) !== true) ||
+				(checkUsage &&
+					!allowBlocked &&
+					report !== null &&
+					strategy !== undefined &&
+					rankingContext !== undefined &&
+					this.#blockIfUsageExhausted(
+						provider,
+						providerKey,
+						selection.index,
+						scopedUsageLimits(strategy, report, rankingContext),
+						blockScope,
+						Date.now(),
+					) !== undefined)
+			);
+		};
+
+		if ((checkUsage && !allowBlocked) || hasPlanRequirement || needsHardPolicyUsage) {
 			if (usagePrechecked) {
 				usage = prefetchedUsage;
 				usageChecked = true;
@@ -1301,7 +1477,7 @@ export class CredentialSelector {
 				usage = await this.#deps.usage.known(provider, selection.credential, options);
 				usageChecked = true;
 			}
-			if (rejectsUsage(usage)) return undefined;
+			if (rejectsUsage(usage, selection.credential)) return undefined;
 		}
 
 		try {
@@ -1332,13 +1508,16 @@ export class CredentialSelector {
 				const rowId = this.#deps.pool.entries(provider)[selection.index]?.id;
 				if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
 			}
-			if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
+			const updatedNeedsHardPolicyUsage =
+				hasHardPausePolicy(this.#deps.policies.forCredential(provider, updated)) ||
+				hasActiveThresholdPause(activePause, Date.now());
+			if ((checkUsage && !allowBlocked) || hasPlanRequirement || updatedNeedsHardPolicyUsage) {
 				const sameAccount = selection.credential.accountId === updated.accountId;
 				if (!usageChecked || !sameAccount) {
 					usage = await this.#deps.usage.known(provider, updated, options);
 					usageChecked = true;
 				}
-				if (rejectsUsage(usage)) return undefined;
+				if (rejectsUsage(usage, updated)) return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {

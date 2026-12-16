@@ -178,6 +178,8 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 				key !== "account" &&
 				key !== "priority" &&
 				key !== "reservePct" &&
+				key !== "hardReservePct" &&
+				key !== "allowExtraUsage" &&
 				key !== "reclaimAbovePct",
 		);
 		if (unknownPolicyFields.length > 0) {
@@ -228,6 +230,18 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			throw new AIError.ConfigurationError(`${path}.reservePct must be between 0 and 100`);
 		}
 		if (
+			policy.hardReservePct !== undefined &&
+			(typeof policy.hardReservePct !== "number" ||
+				!Number.isFinite(policy.hardReservePct) ||
+				policy.hardReservePct < 0 ||
+				policy.hardReservePct > 100)
+		) {
+			throw new AIError.ConfigurationError(`${path}.hardReservePct must be between 0 and 100`);
+		}
+		if (policy.allowExtraUsage !== undefined && typeof policy.allowExtraUsage !== "boolean") {
+			throw new AIError.ConfigurationError(`${path}.allowExtraUsage must be a boolean`);
+		}
+		if (
 			policy.reclaimAbovePct !== undefined &&
 			(typeof policy.reclaimAbovePct !== "number" || !Number.isFinite(policy.reclaimAbovePct))
 		) {
@@ -244,6 +258,8 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			},
 			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
 			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
+			...(typeof policy.hardReservePct === "number" ? { hardReservePct: policy.hardReservePct } : {}),
+			...(typeof policy.allowExtraUsage === "boolean" ? { allowExtraUsage: policy.allowExtraUsage } : {}),
 			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),
 		};
 	});

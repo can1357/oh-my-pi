@@ -32,6 +32,7 @@ import type {
 	OAuthLoginController,
 	OAuthLoginIdentity,
 	OAuthProviderId,
+	PausesApi,
 	Provider,
 	RedeemResetCreditOptions,
 	ResetCreditAccountStatus,
@@ -537,6 +538,13 @@ class RemoteBlocks
 	)
 	implements BlocksApi {}
 
+class RemotePauses
+	extends remoteClass<AuthStorageProtocol>()(
+		{ get: "callSync", list: "callSync", set: "callSync", clear: "callSync", cleanExpired: "callSync" },
+		"pauses.",
+	)
+	implements PausesApi {}
+
 /**
  * Backend of a worker thread's `AuthStorage`: every namespace runs on the main
  * thread's instance, so pins, restrictions, refresh single-flight, round-robin,
@@ -556,6 +564,7 @@ export class RemoteAuthStorageBackend
 	readonly limits: LimitsApi;
 	readonly resets: ResetsApi;
 	readonly blocks: BlocksApi;
+	readonly pauses: PausesApi;
 
 	constructor(remote: AuthRemote) {
 		super(remote);
@@ -569,6 +578,7 @@ export class RemoteAuthStorageBackend
 		this.limits = new RemoteLimits(remote);
 		this.resets = new RemoteResets(remote, availability);
 		this.blocks = new RemoteBlocks(remote);
+		this.pauses = new RemotePauses(remote);
 	}
 
 	async replaceStore(store: AuthCredentialStore): Promise<void> {
