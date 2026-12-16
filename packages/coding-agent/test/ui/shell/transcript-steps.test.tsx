@@ -166,6 +166,43 @@ describe("native step groups", () => {
 		});
 	});
 
+	it("keeps a completed wait card's warning visible in a folded step", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		transcript.append(() => <tool name="wait" title="Build" status="done" tone="warning" />);
+		answer(transcript);
+		const step = ui.surface().main[0]!;
+		expect(step.p).toMatchObject({ role: "omp.step", collapsed: true, tone: "warning" });
+		expect(JSON.stringify(ui.tree(step.id))).toContain('"t":"warning"');
+	});
+
+	it.each([
+		[1500, "1m1s"],
+		[32000, "1m31s"],
+		[62000, "2m1s"],
+	] as const)(
+		"counts only the non-overlapping part of a streamed tool starting at %d",
+		async (startedAt, expected) => {
+			await using ui = await nativeShell();
+			const { shell } = ui;
+			shell.transcript.groupSteps.set(true);
+			shell.transcript.append(() => (
+				<tool name="bash" status="done" title="Build" term={{ startedAt }} took={60000} />
+			));
+			presentUsageRow(
+				{ shell, present: (draw, options) => shell.transcript.append(draw, options) },
+				{
+					usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+					items: new Set(["request.input"]),
+					timestamp: 1000,
+					durationMs: 61000,
+				},
+			);
+			expect(JSON.stringify(ui.tree(ui.surface().main[0]!.id))).toContain(expected);
+		},
+	);
+
 	it("times overlapping calls by their span and calls without timestamps by their longest duration", async () => {
 		await using ui = await nativeShell();
 		const { transcript } = ui.shell;

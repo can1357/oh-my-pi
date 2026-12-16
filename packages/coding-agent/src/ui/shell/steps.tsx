@@ -76,6 +76,7 @@ function heading(step: Step) {
 	let thinkingMs = 0;
 	let attachedMs: number | undefined;
 	let failed = 0;
+	let warning = false;
 	let exit: number | undefined;
 	let live = false;
 	let earliest = Infinity;
@@ -119,7 +120,7 @@ function heading(step: Step) {
 			if (tool.status === "error" || tool.tone === "error" || tool.exit) {
 				failed++;
 				if (tool.exit) exit = tool.exit;
-			}
+			} else if (tool.tone === "warning") warning = true;
 			const changes = tool.term?.lineChanges;
 			if (changes) {
 				added += changes.added;
@@ -136,6 +137,7 @@ function heading(step: Step) {
 		activity.push({ s: style, t: text.replaceAll(" ", "\u00a0") });
 	};
 	if (failed) add(failed > 1 ? `${failed} failed` : exit ? `exit ${exit}` : "failed", "error");
+	else if (warning) add("warning", "warning");
 	for (const [label, count] of counts) add(count > 1 ? `${label} ×${count}` : label);
 	if (thoughts) add(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
 	const diff: TspSpan[] = [];
@@ -143,8 +145,15 @@ function heading(step: Step) {
 	if (removed) diff.push({ s: "del", t: `${added ? "\u00a0" : ""}−${removed}` });
 	const caption = step.usage?.caption();
 	// Both standalone and attached request times already include thinking.
-	const elapsed = (step.usage?.request.durationMs ?? attachedMs ?? thinkingMs) + Math.max(longest, latest - earliest);
-	return { summary: caption || intent || fallback, caption, activity, diff, elapsed, live, failed };
+	const request = step.usage?.request;
+	const duration = request?.durationMs ?? attachedMs ?? thinkingMs;
+	// A streaming provider can run tools inside the response interval.
+	const overlap =
+		request?.timestamp !== undefined && request.durationMs !== undefined
+			? Math.max(0, Math.min(latest, request.timestamp + duration) - Math.max(earliest, request.timestamp))
+			: 0;
+	const elapsed = duration + Math.max(longest, latest - earliest) - overlap;
+	return { summary: caption || intent || fallback, caption, activity, diff, elapsed, live, failed, warning };
 }
 
 function members(step: Step): JSXNode {
@@ -183,7 +192,7 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 					const current = step.peek();
 					if (folded && current.reveal) step.set({ ...current, reveal: undefined });
 				}}
-				tone={() => (head().failed ? "error" : undefined)}
+				tone={() => (head().failed ? "error" : head().warning ? "warning" : undefined)}
 			>
 				<row key="head" role="omp.step.head" gap="md" align="baseline">
 					<text
@@ -295,6 +304,10 @@ export class NativeSteps {
 		const out: TranscriptBlock[] = [];
 		let start = 0;
 		let tools = false;
+		const ownsChange = (id: string, end: number) => {
+			for (let i = end - 1; i >= start; i--) if (blocks[i]!.stepCallId === id) return true;
+			return false;
+		};
 		const flush = (end: number, usage?: StepUsage): void => {
 			if (tools) {
 				const lead = blocks[start]!;
@@ -335,8 +348,20 @@ export class NativeSteps {
 		for (let i = 0; i < blocks.length; i++) {
 			const block = blocks[i]!;
 			const type = block.usage ? undefined : this.#kind(block);
-			if (type === "tool") tools = true;
-			else if (type === "reply") {
+			if (type === "tool") {
+				// A late background result can arrive during an unrelated request, even without a usage row.
+				if (block.stepChangeFor !== undefined && !ownsChange(block.stepChangeFor, i)) {
+					flush(i);
+					start = i;
+					tools = true;
+					while (blocks[i + 1]?.stepChangeFor === block.stepChangeFor && this.#kind(blocks[i + 1]!) === "tool")
+						i++;
+					flush(i + 1);
+					start = i + 1;
+					continue;
+				}
+				tools = true;
+			} else if (type === "reply") {
 				if (tools) {
 					flush(i);
 					start = i;
@@ -348,9 +373,7 @@ export class NativeSteps {
 					const boundary = i;
 					while (tools && blocks[i + 1]?.stepChangeFor !== undefined) {
 						const change = blocks[i + 1]!;
-						let origin = boundary - 1;
-						while (origin >= start && blocks[origin]!.stepCallId !== change.stepChangeFor) origin--;
-						if (origin < start || this.#kind(change) !== "tool") break;
+						if (!ownsChange(change.stepChangeFor!, boundary) || this.#kind(change) !== "tool") break;
 						i++;
 					}
 					flush(i + 1, block.usage);

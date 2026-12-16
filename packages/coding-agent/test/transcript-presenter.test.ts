@@ -235,20 +235,31 @@ describe("extension transcript presenters", () => {
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
 
-	it("keeps a different job's late file card outside the current request", async () => {
-		mode.shell.transcript.groupSteps.set(true);
-		const card = mode.presentToolCall({ name: "bash", id: "current", args: {}, tool: undefined, cwd: "/tmp" });
-		card.updateResult({ content: [] }, false, "current");
-		card.seal();
-		presentUsageRow(mode, { usage: { ...USAGE, input: 10 }, items: new Set(["request.input"]), durationMs: 500 });
-		mode.presentFileChanges("older", "eval", {
-			changes: [{ tool: "write", args: { path: "late.ts", content: "new\n" } }],
-		});
-		await using ui = await nativeShell(mode.shell);
-		const steps = ui.surface().main.filter(node => node.p.role === "omp.step");
-		expect(steps).toHaveLength(2);
-		expect(JSON.stringify(ui.tree(steps[1]!.id))).toContain("late.ts");
-	});
+	it.each([true, false])(
+		"keeps a different job's late file card outside the current request (usage row: %s)",
+		async withUsage => {
+			mode.shell.transcript.groupSteps.set(true);
+			const card = mode.presentToolCall({ name: "bash", id: "current", args: {}, tool: undefined, cwd: "/tmp" });
+			card.updateResult({ content: [] }, false, "current");
+			card.seal();
+			if (withUsage)
+				presentUsageRow(mode, {
+					usage: { ...USAGE, input: 10 },
+					items: new Set(["request.input"]),
+					durationMs: 500,
+				});
+			mode.presentFileChanges("older", "eval", {
+				changes: [{ tool: "write", args: { path: "late.ts", content: "new\n" } }],
+			});
+			const next = mode.presentToolCall({ name: "bash", id: "next", args: {}, tool: undefined, cwd: "/tmp" });
+			next.updateResult({ content: [] }, false, "next");
+			next.seal();
+			await using ui = await nativeShell(mode.shell);
+			const steps = ui.surface().main.filter(node => node.p.role === "omp.step");
+			expect(steps).toHaveLength(3);
+			expect(JSON.stringify(ui.tree(steps[1]!.id))).toContain("late.ts");
+		},
+	);
 
 	it.each(["bash", "eval"])("keeps %s file changes and their totals with the request across usage", async name => {
 		const { transcript } = mode.shell;
