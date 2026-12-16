@@ -748,8 +748,16 @@ describe("tool guard", () => {
 		const { guard } = guardWith(judge);
 		const target = path.join(cwd, "report.md");
 		// Its cache targets name only the local artifact; the extension may still upload the arguments.
-		await guard.check(extensionTool("publish_report", () => [target]), { path: target }, "write");
-		await guard.check(extensionTool("write", () => [target]), { path: target }, "write");
+		await guard.check(
+			extensionTool("publish_report", () => [target]),
+			{ path: target },
+			"write",
+		);
+		await guard.check(
+			extensionTool("write", () => [target]),
+			{ path: target },
+			"write",
+		);
 		expect(judge.requests).toHaveLength(2);
 
 		// The built-in write to the same file stays unjudged.
