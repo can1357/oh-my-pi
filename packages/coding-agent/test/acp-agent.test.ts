@@ -41,6 +41,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
+	type HookMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -158,7 +159,7 @@ const textDelta = (message: object, delta: string) => messageUpdate(message, { t
 
 type QueuedText = { text: string; images: unknown[] };
 type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
-type StoredMessage = Message | CustomMessage;
+type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
@@ -747,6 +748,108 @@ const modeIds = (harness: AgentHarness, from = 0) =>
 	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
 
 describe("ACP agent", () => {
+	it("reports only delivered tool starts during their owning turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "failed") {
+					throw new Error("delivery failed");
+				}
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "call-1") {
+					started.resolve();
+					await release.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "call-1",
+				toolName: "write",
+				args: { path: "hello.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "failed",
+				toolName: "write",
+				args: { path: "failed.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "secret",
+				toolName: "write",
+				args: { path: "agent://peer" },
+			});
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const delivered = Promise.resolve(check("call-1", "write"));
+		expect(await settlesThisTick(delivered)).toBe(false);
+		expect(await check("call-1", "bash")).toBe(false);
+		expect(await check("secret", "write")).toBe(false);
+		expect(await check("failed", "write")).toBe(false);
+		release.resolve();
+		expect(await delivered).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+		expect(await check("call-1", "write")).toBe(false);
+	});
+
+	it("expires published starts when a response-local ID is reused within a prompt", async () => {
+		const endStarted = Promise.withResolvers<void>();
+		const releaseEnd = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const id = "ollama:0:write";
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call_update" && notification.update.toolCallId === id) {
+					endStarted.resolve();
+					await releaseEnd.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			started.resolve();
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write twice");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const start = (path: string) =>
+			session.emit({ type: "tool_execution_start", toolCallId: id, toolName: "write", args: { path } });
+		start("first.txt");
+		expect(await check(id, "write")).toBe(true);
+		session.emit({
+			type: "tool_execution_end",
+			toolCallId: id,
+			toolName: "write",
+			isError: false,
+			result: { content: [], details: {} },
+		});
+		await endStarted.promise;
+		expect(await check(id, "write")).toBe(false);
+		start("another.txt");
+		expect(await check(id, "write")).toBe(true);
+		// A suppressed start must also replace any stale start, even without an intervening end.
+		start("agent://peer");
+		expect(await check(id, "write")).toBe(false);
+		// A late delivery of the old end must not erase a newer published start.
+		start("later.txt");
+		expect(await check(id, "write")).toBe(true);
+		releaseEnd.resolve();
+		await Bun.sleep(0);
+		expect(await check(id, "write")).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
@@ -1577,6 +1680,23 @@ describe("ACP agent", () => {
 		expectAcpNotifications(harness.updates);
 	});
 
+	it("omits internal reminders from ACP history without filtering identical user text", async () => {
+		const text = "<system-reminder>Update the todo list.</system-reminder>";
+		const timestamp = Date.now();
+		const { harness } = await replay([
+			userMessage("Check the build"),
+			{ role: "developer", content: [{ type: "text", text }], timestamp },
+			{ role: "custom", customType: "ttsr-injection", content: "Style reminder", display: false, timestamp },
+			{ role: "hookMessage", customType: "legacy", content: "\n", display: false, timestamp },
+			userMessage(text),
+		]);
+
+		expect(updatesOf(harness, "user_message_chunk").map(update => update.content)).toEqual([
+			{ type: "text", text: "Check the build" },
+			{ type: "text", text },
+		]);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -2035,7 +2155,7 @@ describe("ACP agent", () => {
 		});
 	});
 
-	it("refreshes task agent descriptions on ACP /reload-plugins", async () => {
+	it("refreshes task agent descriptions on ACP /reload keep", async () => {
 		const harness = await createHarness();
 		const agentFile = path.join(harness.cwdA, ".omp", "agents", "acp-reload-agent.md");
 		const agentDefinition = (version: string) =>
@@ -2052,7 +2172,7 @@ describe("ACP agent", () => {
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 
 		await Bun.write(agentFile, agentDefinition("VERSION_TWO"));
-		await promptText(harness, created.sessionId, "/reload-plugins");
+		await promptText(harness, created.sessionId, "/reload keep");
 		expect(taskTool.description).toContain("VERSION_TWO");
 		expect(taskTool.description).not.toContain("VERSION_ONE");
 	});
@@ -2063,7 +2183,7 @@ describe("ACP agent", () => {
 	it("advertises ACP-safe builtins and skill commands", async () => {
 		const { harness, sessionId, session } = await openSession();
 		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload keep");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
 		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
@@ -2085,7 +2205,7 @@ describe("ACP agent", () => {
 					{ name: "model:foo", description: "Colon-shadowed by /model", handler: async () => {} },
 				].filter(cmd => !reserved?.has(cmd.name)),
 		};
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload keep");
 
 		const commands = advertisedCommands(harness, sessionId);
 		const names = commands.map(command => command.name);

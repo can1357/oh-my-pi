@@ -592,7 +592,7 @@ omp 会从 `.claude`、`.codex`、`.opencode`/`opencode.json`、`.agents`，以�
 
 ### 可扩展性
 
-让 omp 写出你缺少的那部分，然后执行 `/reload-plugins`。可以只留在本地，也可以放进 `marketplace` 分发，或发布到 npm。
+让 omp 写出你缺少的那部分，然后执行 `/reload`。可以只留在本地，也可以放进 `marketplace` 分发，或发布到 npm。
 
 ## 理念
 

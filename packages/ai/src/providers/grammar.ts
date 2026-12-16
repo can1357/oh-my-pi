@@ -1,9 +1,71 @@
+/**
+ * Wire grammars of custom (freeform) tools.
+ *
+ * Codex-trained models close freeform input with the `apply_patch` envelope's
+ * last row, `*** End Patch`, whatever format the tool speaks. Rather than every
+ * format knowing about that row, {@link wireGrammarDefinition} admits one at the
+ * end of any grammar that does not spell it already, and
+ * {@link customToolInput} removes it again before the tool sees its input. A
+ * format whose grammar spells `End Patch` itself (`apply_patch`, hashline) owns
+ * the row, and so does a payload that opened with `*** Begin Patch`: either is
+ * returned as written.
+ */
+import type { CustomToolFormat } from "../types";
+
+/** The rule a format's own `start` becomes once {@link wireGrammarDefinition} wraps it. */
+const PAYLOAD_RULE = "omp_payload";
+/** The closing row, any case, at column zero. */
+const END_PATCH_ROW = /^\*{3}[ \t]+end[ \t]+patch\s*$/i;
+/** A payload that opens the envelope, whose closing row is its own. */
+const OPENS_PATCH = /^\s*\*{3}[ \t]+begin[ \t]+patch[ \t]*\r?(?:\n|$)/i;
+/** The closing fence of a payload the model wrapped in a markdown block. */
+const FENCE_ROW = /^[ \t]*(?:```|~~~)/;
+/** A string or regex literal, which a rule rename must skip, or the `start` rule name. */
+const LARK_START_TOKEN = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/(?:\\.|[^/\\\n])+\/|\bstart\b/g;
+
 export function compactGrammarDefinition(syntax: "lark" | "regex", definition: string): string {
 	if (syntax !== "lark") {
 		return definition;
 	}
 
 	return compactLarkGrammarDefinition(definition);
+}
+
+/**
+ * The grammar `format` goes on the wire with: compacted and, unless it spells
+ * `End Patch` itself, accepting one trailing `*** End Patch` row.
+ */
+export function wireGrammarDefinition(format: CustomToolFormat): string {
+	const definition = compactGrammarDefinition(format.syntax, format.definition);
+	if (ownsPatchTrailer(definition)) return definition;
+	if (format.syntax === "regex") return `(?:${definition})(?:\\n?\\*\\*\\* End Patch\\n?)?`;
+	const payload = definition.replace(LARK_START_TOKEN, token => (token === "start" ? PAYLOAD_RULE : token));
+	return `${payload}\nstart: ${PAYLOAD_RULE} ("\\n"? "*** End Patch" "\\n"?)?`;
+}
+
+/**
+ * `input` as `format` reads it: without the trailing `*** End Patch` row (and
+ * blank or fence rows after it) that {@link wireGrammarDefinition} admitted.
+ * Unchanged when the format or the payload owns the row, or another row ends
+ * the input.
+ */
+export function customToolInput(format: CustomToolFormat, input: string): string {
+	if (ownsPatchTrailer(compactGrammarDefinition(format.syntax, format.definition)) || OPENS_PATCH.test(input)) {
+		return input;
+	}
+	for (let end = input.length; end > 0;) {
+		const start = input.lastIndexOf("\n", end - 1) + 1;
+		const row = input.slice(start, end);
+		if (END_PATCH_ROW.test(row)) return input.slice(0, start);
+		if (row.trim() !== "" && !FENCE_ROW.test(row)) break;
+		end = start - 1;
+	}
+	return input;
+}
+
+/** A compacted grammar that spells the closing row itself requested it. */
+function ownsPatchTrailer(definition: string): boolean {
+	return definition.includes("End Patch");
 }
 
 function compactLarkGrammarDefinition(definition: string): string {

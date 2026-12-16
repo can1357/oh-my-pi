@@ -156,6 +156,32 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 	return { stdout: text + images, stderr: "", exitCode: 0 };
 }
 
+/** Why a background job's tool command cannot ask for approval: the call that started it returned. */
+const JOB_APPROVAL_UNAVAILABLE =
+	"a background job cannot ask once the call that started it has returned; run it in a call that waits for it, or allow the tool (`tools.approval`)";
+
+/**
+ * Context for the tool commands a background job runs after the call that started it returned: nobody
+ * waits on that call, so a tool needing approval fails instead of opening a prompt; grants and allow
+ * policies still apply. `context` falls back to the session's.
+ */
+export function backgroundJobToolContext(
+	session: ToolSession,
+	context: AgentToolContext | undefined,
+	parentToolCallId: string | undefined,
+): AgentToolContext | undefined {
+	const base = context ?? session.getToolContext?.();
+	return (
+		base && {
+			...base,
+			parentToolCallId,
+			approvalUnavailable: JOB_APPROVAL_UNAVAILABLE,
+			awaitingApproval: undefined,
+			awaitingVerdict: undefined,
+		}
+	);
+}
+
 /**
  * Per-run handler: resolves the live tool, parses argv with runToolCli, validates,
  * approves, executes, encodes image blocks as kitty graphics on stdout, and reports

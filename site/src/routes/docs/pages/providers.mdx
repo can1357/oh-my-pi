@@ -38,7 +38,7 @@ Google has four routes. Each has its own provider ID, so a model's prefix decide
 
 | Route | Provider ID | Set up | Default model |
 |---|---|---|---|
-| Google AI Ultra plan | `google-ai-ultra` | `/login google-ai-ultra` | `gemini-4-neon` |
+| Google AI Ultra | `google-ai-ultra` | `/login google-ai-ultra` | `gemini-4-neon` |
 | Gemini API key | `google` | `GEMINI_API_KEY`, or `/login google` | `gemini-4-neon` |
 | Antigravity CLI | `antigravity-cli` | `/login antigravity-cli` | `gemini-4-carbon` |
 | Vertex AI | `google-vertex` | Google Cloud credentials, project, and location | `gemini-4-neon` |
@@ -56,7 +56,7 @@ Sign in with your Google Account to run Gemini models from Google on your Google
 3. omp waits up to 10 minutes, which leaves time to upgrade your plan at Google. Once signed in, it notes that requests follow the Gemini API Unpaid Services Terms.
 4. Select a plan model with `/model google-ai-ultra/gemini-4-neon`, or start with `omp --model google-ai-ultra/gemini-4-neon`.
 
-After sign-in, omp lists the account as **Google AI Ultra plan** and shows **Using your Google AI Ultra plan** while a plan model serves the session.
+After sign-in, omp lists the account as **Google AI Ultra** and shows **Using your Google AI Ultra plan** while a plan model serves the session.
 
 **Models**
 
@@ -144,6 +144,7 @@ omp saves a pasted key without a test request, so a mistyped key surfaces on the
 - `/login antigravity-cli` first shows a notice about Google's guidance for third-party agents. Accept it, sign in with Google, and paste the code or callback URL.
 - omp downloads `agy` from Google and keeps it current; set `PI_AGY_PATH` to use your own binary. `nc` (netcat) must be on `PATH`.
 - omp keeps its own `agy` login, separate from the one your Antigravity install uses.
+- omp keeps each session's `agy` conversation on disk, so a restart or a switch to another signed-in account picks it up where it left off. Once a day, omp deletes conversations idle for 14 days; resuming an older session replays its transcript instead. Set `providers.antigravity-cli.conversationSweep: false` in your config file to keep them. After an `agy` update, omp also deletes downloaded releases older than the previous one.
 
 ### Vertex AI
 

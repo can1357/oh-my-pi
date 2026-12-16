@@ -8,6 +8,7 @@ import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
@@ -105,6 +106,22 @@ export function buildCompactInlineHint(
 	runtime: TuiSlashCommandRuntime,
 ): (argumentText: string) => string | null {
 	return argumentText => buildSubcommandInlineHint(offeredCompactModes(modes, runtime))(argumentText);
+}
+
+/**
+ * getArgumentCompletions for `/reload` options, each noting whether context changes are held for the
+ * warm prompt cache, so the dropdown shows whether a plain `/reload` would fold anything now.
+ */
+export function buildReloadArgumentCompletions(
+	options: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => {
+		const note = reloadTargetHoldsChange(runtime) ? "changes held to fold" : "nothing held to fold";
+		return buildArgumentCompletions(
+			options.map(option => ({ ...option, description: `${option.description} (${note})` })),
+		)(argumentPrefix);
+	};
 }
 
 /**
