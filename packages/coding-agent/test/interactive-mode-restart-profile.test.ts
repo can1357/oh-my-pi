@@ -53,6 +53,7 @@ it.skipIf(process.platform === "win32")(
 		const result = JSON.parse(await runRestart("deleted-cwd"));
 		expect(result.transcript).toContain("/move <dir>");
 		expect(result.disposed).toBe(false);
+		expect(result.closing).toBe(false);
 	},
 	30_000,
 );
