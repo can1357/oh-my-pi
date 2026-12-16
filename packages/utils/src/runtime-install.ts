@@ -502,6 +502,22 @@ async function runRuntimeInstall(
 }
 
 /**
+ * Whether the runtime's probe packages are already installed at `runtimeDir`, checking the same
+ * package manifests {@link ensureRuntimeInstalled} probes without installing anything.
+ */
+export async function isRuntimeInstalled(
+	runtimeDir: string,
+	probePackage: string | readonly string[],
+): Promise<boolean> {
+	const probePackages = typeof probePackage === "string" ? [probePackage] : probePackage;
+	const nodeModules = path.join(runtimeDir, "node_modules");
+	const probes = probePackages.map(pkg =>
+		Bun.file(path.join(nodeModules, ...pkg.split("/"), "package.json")).exists(),
+	);
+	return (await Promise.all(probes)).every(Boolean);
+}
+
+/**
  * Materialize a pinned dependency set into `runtimeDir` (idempotent,
  * cross-process safe). Returns `runtimeDir`.
  *
@@ -521,12 +537,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 			? Object.keys(install.dependencies).slice(0, 1)
 			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifests = probePackages.map(probePackage =>
-		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
-	);
-	const allInstalled = async (): Promise<boolean> =>
-		(await Promise.all(probeManifests.map(manifest => manifest.exists()))).every(Boolean);
-	if (await allInstalled()) return runtimeDir;
+	if (await isRuntimeInstalled(runtimeDir, probePackages)) return runtimeDir;
 
 	onPhase?.("initiate");
 	// withFileLock does not create parent directories; the runtime cache dir may
@@ -536,7 +547,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 		`${runtimeDir}.install`,
 		() =>
 			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
-				if (await allInstalled()) return runtimeDir;
+				if (await isRuntimeInstalled(runtimeDir, probePackages)) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
 				await runRuntimeInstall(runtimeDir, install, timeoutMs);

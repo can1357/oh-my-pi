@@ -6,6 +6,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { sttModelWarmFilesPresent } from "@oh-my-pi/pi-coding-agent/stt/model-cache";
+import { getSttModelSpec } from "@oh-my-pi/pi-coding-agent/stt/models";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -64,6 +66,51 @@ describe("isSttModelCached completeness", () => {
 			expect(await downloader.isSttModelCached(model)).toBe(false);
 			await fs.rename(`${cached}.part`, cached);
 		}
+		await Bun.write(path.join(dir, files[1]!), "");
+		expect(await downloader.isSttModelCached(model)).toBe(false);
+	});
+
+	it("requires tokenizer/processor files and the selected dtype shards for Whisper warm-up", async () => {
+		const spec = getSttModelSpec("whisper-base")!;
+		const dir = path.join(cacheDir, spec.repo);
+		for (const file of [
+			"config.json",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"preprocessor_config.json",
+			"onnx/encoder_model_quantized.onnx",
+			"onnx/decoder_model_merged_quantized.onnx",
+		]) {
+			await touch(path.join(dir, file));
+		}
+		expect(await sttModelWarmFilesPresent(spec, { dtype: "q8", device: "cpu" })).toBe(true);
+
+		const encoder = path.join(dir, "onnx/encoder_model_quantized.onnx");
+		await fs.rename(encoder, `${encoder}.part`);
+		await touch(path.join(dir, "onnx/encoder_model.onnx"));
+		expect(await sttModelWarmFilesPresent(spec, { dtype: "q8", device: "cpu" })).toBe(false);
+		await fs.rename(`${encoder}.part`, encoder);
+
+		await fs.rename(path.join(dir, "tokenizer.json"), path.join(dir, "tokenizer.json.part"));
+		expect(await sttModelWarmFilesPresent(spec, { dtype: "q8", device: "cpu" })).toBe(false);
+		await fs.rename(path.join(dir, "tokenizer.json.part"), path.join(dir, "tokenizer.json"));
+
+		await fs.rename(path.join(dir, "preprocessor_config.json"), path.join(dir, "preprocessor_config.json.part"));
+		expect(await sttModelWarmFilesPresent(spec, { dtype: "q8", device: "cpu" })).toBe(false);
+	});
+
+	it("requires non-empty sherpa files including external data", async () => {
+		const spec = getSttModelSpec("fluid-speech-pro")!;
+		if (spec.engine !== "sherpa") throw new Error("Expected a sherpa model");
+		const dir = path.join(cacheDir, spec.repo);
+		const files = [...Object.values(spec.files), ...spec.externalData];
+		for (const file of files) await touch(path.join(dir, file));
+		expect(await sttModelWarmFilesPresent(spec)).toBe(true);
+		expect(await downloader.isSttModelCached(spec.key)).toBe(true);
+
+		await Bun.write(path.join(dir, spec.files.tokens), "");
+		expect(await sttModelWarmFilesPresent(spec)).toBe(false);
+		expect(await downloader.isSttModelCached(spec.key)).toBe(false);
 	});
 });
 

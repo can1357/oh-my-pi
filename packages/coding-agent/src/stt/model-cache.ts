@@ -1,6 +1,52 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type SttModelSpec, sttModelCacheDir } from "./models";
+import type { TinyModelDtype } from "../tiny/dtype";
+import { type SttModelSpec, sttModelCacheDir, type TransformersSttModelSpec } from "./models";
+
+async function filePresentNonEmpty(file: string): Promise<boolean> {
+	const stats = await fs.stat(file).catch(() => undefined);
+	return stats !== undefined && stats.isFile() && stats.size > 0;
+}
+
+/** Transformers.js dtype suffix for the model's ONNX file names (`auto` follows the device default). */
+function transformersDtypeSuffix(dtype: TinyModelDtype, device: string | undefined): string {
+	if (dtype === "auto") return device?.trim().toLowerCase() === "wasm" ? "_quantized" : "";
+	const suffixes: Record<Exclude<TinyModelDtype, "auto">, string> = {
+		fp32: "",
+		fp16: "_fp16",
+		q8: "_quantized",
+		int8: "_int8",
+		uint8: "_uint8",
+		q4: "_q4",
+		bnb4: "_bnb4",
+		q4f16: "_q4f16",
+		q2: "_q2",
+		q2f16: "_q2f16",
+		q1: "_q1",
+		q1f16: "_q1f16",
+	};
+	return suffixes[dtype];
+}
+
+async function transformersModelFilesPresent(
+	spec: TransformersSttModelSpec,
+	options: { dtype?: TinyModelDtype; device?: string },
+): Promise<boolean> {
+	const repoDir = sttModelCacheDir(spec);
+	const suffix = transformersDtypeSuffix(options.dtype ?? spec.dtype, options.device);
+	const required = [
+		"config.json",
+		"tokenizer.json",
+		"tokenizer_config.json",
+		"preprocessor_config.json",
+		`onnx/encoder_model${suffix}.onnx`,
+		`onnx/decoder_model_merged${suffix}.onnx`,
+	];
+	for (const file of required) {
+		if (!(await filePresentNonEmpty(path.join(repoDir, file)))) return false;
+	}
+	return true;
+}
 
 /**
  * Whether a model is fully present in the local cache. For transformers.js Whisper tiers a complete download
@@ -15,29 +61,42 @@ import { type SttModelSpec, sttModelCacheDir } from "./models";
 export async function sttModelFilesCached(spec: SttModelSpec): Promise<boolean> {
 	const repoDir = sttModelCacheDir(spec);
 	if (spec.engine === "sherpa") {
-		try {
-			const root = new Set(await fs.readdir(repoDir));
-			for (const role in spec.files) {
-				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
-			}
-			return spec.externalData.every(file => root.has(file));
-		} catch {
-			return false;
+		const files = [...Object.values(spec.files), ...spec.externalData];
+		for (const file of files) {
+			if (!(await filePresentNonEmpty(path.join(repoDir, file)))) return false;
 		}
+		return true;
 	}
 	try {
-		const root = await fs.readdir(repoDir);
-		if (!root.includes("config.json")) return false;
+		if (!(await filePresentNonEmpty(path.join(repoDir, "config.json")))) return false;
 		// Whisper tiers are encoder-decoder: a complete download leaves both an
 		// `encoder*.onnx` and a `decoder*.onnx` (the dtype suffix varies). Require
 		// both rather than any single `.onnx`, so an interrupted fetch that landed
 		// only one shard reads as not-cached and the caller takes the foreground
 		// download path with progress instead of silently fetching mid-recording.
 		const onnxFiles = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		const hasEncoder = onnxFiles.some(file => file.startsWith("encoder") && file.endsWith(".onnx"));
-		const hasDecoder = onnxFiles.some(file => file.startsWith("decoder") && file.endsWith(".onnx"));
-		return hasEncoder && hasDecoder;
+		const encoder = onnxFiles.find(file => file.startsWith("encoder") && file.endsWith(".onnx"));
+		const decoder = onnxFiles.find(file => file.startsWith("decoder") && file.endsWith(".onnx"));
+		if (encoder === undefined || decoder === undefined) return false;
+		return (
+			(await filePresentNonEmpty(path.join(repoDir, "onnx", encoder))) &&
+			(await filePresentNonEmpty(path.join(repoDir, "onnx", decoder)))
+		);
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Whether a warm-up would load `spec` without fetching or installing anything: every file the selected
+ * engine, device, and dtype needs is on disk and non-empty. Whisper tiers require their tokenizer/processor
+ * files and the ONNX shards for the selected dtype and device; sherpa tiers require every model and
+ * external-data file.
+ */
+export async function sttModelWarmFilesPresent(
+	spec: SttModelSpec,
+	options: { dtype?: TinyModelDtype; device?: string } = {},
+): Promise<boolean> {
+	if (spec.engine === "sherpa") return sttModelFilesCached(spec);
+	return transformersModelFilesPresent(spec, options);
 }

@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ensureOnnxRuntimeCudaProviders, formatOnnxRuntimeCudaDiagnostics } from "../src/subprocess/worker-runtime";
+import {
+	ensureOnnxRuntimeCudaProviders,
+	formatOnnxRuntimeCudaDiagnostics,
+	isTransformersRuntimeInstalled,
+} from "../src/subprocess/worker-runtime";
 
 const tempDirs: string[] = [];
 const CUDA_PROVIDER_FILES = [
@@ -81,5 +85,29 @@ describe("tiny runtime CUDA provider repair", () => {
 		expect(diagnostic).toContain("ONNX Runtime CUDA provider install failed");
 		expect(diagnostic).toContain("ENETUNREACH");
 		expect(diagnostic).toContain("CPU inference remained available");
+	});
+
+	it("treats missing CUDA provider sidecars as not installed without running the installer", async () => {
+		if (process.platform !== "linux" || process.arch !== "x64") return;
+		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-transformers-probe-"));
+		tempDirs.push(runtimeDir);
+		const nodeModules = path.join(runtimeDir, "node_modules");
+		await Bun.write(
+			path.join(nodeModules, "@huggingface", "transformers", "package.json"),
+			JSON.stringify({ name: "@huggingface/transformers", main: "dist/index.js" }),
+		);
+		await Bun.write(
+			path.join(nodeModules, "onnxruntime-node", "package.json"),
+			JSON.stringify({ name: "onnxruntime-node", main: "dist/index.js" }),
+		);
+
+		expect(await isTransformersRuntimeInstalled(runtimeDir, "cpu")).toBe(true);
+		for (const device of ["cuda", "gpu", "auto"]) {
+			expect(await isTransformersRuntimeInstalled(runtimeDir, device)).toBe(false);
+		}
+
+		const binDir = path.join(nodeModules, "onnxruntime-node", "bin", "napi-v6", "linux", "x64");
+		for (const file of CUDA_PROVIDER_FILES) await Bun.write(path.join(binDir, file), "");
+		expect(await isTransformersRuntimeInstalled(runtimeDir, "cuda")).toBe(true);
 	});
 });

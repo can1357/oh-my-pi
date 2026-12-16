@@ -18,3 +18,10 @@ it("propagates Sherpa initialization errors without retrying installation", asyn
 	await expect(loadSherpaRuntime()).rejects.toThrow("unexpected sherpa initialization failure");
 	expect(install).toHaveBeenCalledTimes(1);
 });
+
+it("cacheOnly refuses a missing runtime without installing it", async () => {
+	const install = spyOn(utils, "ensureRuntimeInstalled").mockResolvedValue("");
+	spyOn(utils, "isRuntimeInstalled").mockResolvedValue(false);
+	await expect(loadSherpaRuntime(undefined, { cacheOnly: true })).rejects.toThrow("runtime is not installed");
+	expect(install).not.toHaveBeenCalled();
+});

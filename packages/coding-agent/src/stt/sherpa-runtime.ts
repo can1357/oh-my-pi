@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
 	getTinyModelsCacheDir,
+	isRuntimeInstalled,
 	resolveRuntimeModule,
 	type RuntimeInstallPhase,
 } from "@oh-my-pi/pi-utils";
@@ -114,11 +115,7 @@ function sherpaRuntimeDir(): string {
  * without installing anything. A background warm-up asks this first so it never reaches the network to install.
  */
 export async function isSherpaRuntimeInstalled(): Promise<boolean> {
-	const nodeModules = path.join(sherpaRuntimeDir(), "node_modules");
-	const probes = sherpaProbePackages().map(probePackage =>
-		Bun.file(path.join(nodeModules, ...probePackage.split("/"), "package.json")).exists(),
-	);
-	return (await Promise.all(probes)).every(Boolean);
+	return isRuntimeInstalled(sherpaRuntimeDir(), sherpaProbePackages());
 }
 
 /**
@@ -126,13 +123,26 @@ export async function isSherpaRuntimeInstalled(): Promise<boolean> {
  * builds. Reuse the shared version-keyed cache; native libraries resolve relative
  * to the installed wrapper without a module-resolver patch.
  */
-export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) => void): Promise<SherpaRuntime> {
-	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: sherpaRuntimeDir(),
-		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
-		probePackage: sherpaProbePackages(),
-		onPhase,
-	});
+export async function loadSherpaRuntime(
+	onPhase?: (phase: RuntimeInstallPhase) => void,
+	options: { cacheOnly?: boolean } = {},
+): Promise<SherpaRuntime> {
+	let runtimeDir: string;
+	if (options.cacheOnly) {
+		runtimeDir = sherpaRuntimeDir();
+		if (!(await isRuntimeInstalled(runtimeDir, sherpaProbePackages()))) {
+			throw new Error(
+				`Unable to load ${SHERPA_PACKAGE}@${SHERPA_VERSION}: runtime is not installed at ${runtimeDir}`,
+			);
+		}
+	} else {
+		runtimeDir = await ensureRuntimeInstalled({
+			runtimeDir: sherpaRuntimeDir(),
+			install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
+			probePackage: sherpaProbePackages(),
+			onPhase,
+		});
+	}
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	const entry = resolveRuntimeModule(nodeModules, SHERPA_PACKAGE);
 	if (!entry) throw new Error(`Unable to resolve ${SHERPA_PACKAGE} in runtime at ${nodeModules}`);

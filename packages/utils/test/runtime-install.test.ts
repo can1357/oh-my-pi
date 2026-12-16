@@ -8,6 +8,7 @@ import {
 	type EnsureRuntimeInstalledOptions,
 	ensureRuntimeInstalled,
 	installRuntimeModuleResolver,
+	isRuntimeInstalled,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
 	runAsBun,
@@ -61,6 +62,15 @@ test.each([
 	["@huggingface/transformers/types", "@huggingface/transformers", "types"],
 ] as const)("splits the bare specifier %s", (request, packageName, subpath) => {
 	expect(splitBareSpecifier(request)).toEqual({ packageName, subpath });
+});
+
+test("probes installed runtime probe packages without installing", async () => {
+	const root = await tempDir();
+	await Bun.write(path.join(root, "node_modules", "one", "package.json"), "{}");
+	await Bun.write(path.join(root, "node_modules", "@scope", "two", "package.json"), "{}");
+	expect(await isRuntimeInstalled(root, "one")).toBe(true);
+	expect(await isRuntimeInstalled(root, ["one", "@scope/two"])).toBe(true);
+	expect(await isRuntimeInstalled(root, ["one", "missing"])).toBe(false);
 });
 
 test("resolves runtime-installed entries through require exports, main, or index.js (Bun #1763)", async () => {
