@@ -12,6 +12,7 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { renderAdvisorDeltaChunks } from "@oh-my-pi/pi-coding-agent/advisor/delta-split";
 import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { applyTodoMutation } from "@oh-my-pi/pi-coding-agent/tools/todo-command";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
@@ -318,11 +319,8 @@ describe("shortening label (#12777)", () => {
 			advisorRegexSecretValues: new Set(),
 		});
 		const advisorText = (chunks ?? [])
-			.flatMap(chunk =>
-				chunk.role === "user" && Array.isArray(chunk.content)
-					? chunk.content.flatMap(block => (block.type === "text" ? [block.text] : []))
-					: [],
-			)
+			.filter(chunk => chunk.role === "user")
+			.map(chunk => textContent(chunk.content, "\n"))
 			.join("\n");
 		expect(advisorText).toContain("Todo edit: /todo done First long checklist item to mark complete");
 		expect(advisorText).toContain("Second checklist item that remains pending after the edit");

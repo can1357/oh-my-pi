@@ -3,6 +3,7 @@ import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import { feedback } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { TODO_USER_EDIT_DATA_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -33,9 +34,11 @@ function setup(phases: TodoPhase[] = []) {
 	/** The reminder text the command appended for the model. */
 	const reminder = () => {
 		const appendMessage = ctx.agent.appendMessage as unknown as Mock<(message: unknown) => void>;
-		const message = appendMessage.mock.calls[0]?.[0] as { content: string | Array<{ text: string }> } | undefined;
+		const message = appendMessage.mock.calls[0]?.[0] as
+			| { content: string | Array<{ type: string; text?: string }> }
+			| undefined;
 		if (!message) throw new Error("expected a todo edit reminder");
-		return typeof message.content === "string" ? message.content : message.content[0].text;
+		return textContent(message.content);
 	};
 	return { ctx, dir, run, reminder };
 }
