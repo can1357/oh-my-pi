@@ -9,7 +9,7 @@
  * as one-liners. No system prompt, no tool catalog, no config sections.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { countNewlines, escapeXmlText, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type {
@@ -22,7 +22,7 @@ import type {
 	PythonExecutionMessage,
 } from "./messages";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
-import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
 import { truncateMiddle } from "../tools/streaming-output";
@@ -158,12 +158,14 @@ export function formatExecutionSourcePreview(source: string, transform?: ToolIOT
 	return previewLine(source, transform);
 }
 
-/** Join the text blocks of a string-or-blocks content field. Images become `[image]`. */
-export function contentToText(content: string | readonly (TextContent | ImageContent)[]): string {
+/** Join the text blocks of a string-or-blocks content field. Non-text media becomes `[image]`/`[audio]`/`[video]`. */
+export function contentToText(content: string | readonly UserContentBlock[]): string {
 	if (typeof content === "string") return content;
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(block.text);
+		else if (block.type === "audio") parts.push("[audio]");
+		else if (block.type === "video") parts.push("[video]");
 		else parts.push("[image]");
 	}
 	return parts.join("\n");
@@ -247,7 +249,7 @@ export function formatToolCallIntentPreview(
 	return typeof intent === "string" && intent.trim() ? previewLine(intent, transform, 80) : undefined;
 }
 
-export function formatToolResultErrorPreview(content: string | readonly (TextContent | ImageContent)[]): string {
+export function formatToolResultErrorPreview(content: string | readonly UserContentBlock[]): string {
 	return oneLine(contentToText(content).split("\n", 1)[0] ?? "");
 }
 
@@ -556,8 +558,7 @@ export function formatHistoryEventLine(
 		}
 		case "compactionSummary": {
 			const summary = msg as CompactionSummaryMessage;
-			const label =
-				audience === "model" ? "compaction" : compactionLabel(summary.method, "done", portableCompactionSymbols);
+			const label = audience === "model" ? "compaction" : compactionSummaryLabel(summary, portableCompactionSymbols);
 			return `[${label}] ${previewLine(summary.summary, transform)}`;
 		}
 		case "fileMention": {

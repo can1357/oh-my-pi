@@ -5,7 +5,7 @@ import {
 	type ServiceTierByFamily,
 	shouldSendServiceTier,
 } from "@oh-my-pi/pi-ai";
-import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
+import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
 import type { FastServiceTier } from "../config/service-tier";
@@ -79,7 +79,8 @@ export function createModelBrowserSource(
 			return cfgRetryFallbackChains.get(settings);
 		},
 		get modelRoleStorage() {
-			return cfgModelRoleStorage.get(settings);
+			// A session on a preset keeps role edits to itself (no persisted scope to pick).
+			return sessionModelPresetInEffect(settings) ? "session" : cfgModelRoleStorage.get(settings);
 		},
 		get cycleOrder() {
 			return cfgCycleOrder.get(settings);

@@ -7,7 +7,8 @@ import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 export interface ModelHubSource extends ModelBrowserSource {
 	readonly disabledProviders: readonly string[];
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
+	/** Where role edits go: `session` while the session is on a model preset, else the configured storage. */
+	readonly modelRoleStorage: "global" | "project" | "session";
 	readonly cycleOrder: readonly string[];
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;
@@ -69,9 +70,10 @@ export interface ModelHubCallbacks {
 	onServiceTierChange?: (model: Model, tier: FastServiceTier | undefined) => void;
 	/**
 	 * Persist `role`'s `modelRoleFast` preference (`undefined` clears it): `F` on a role row. `scope` is the
-	 * `modelRoleStorage` layer; a project entry that shadows the global one takes the edit instead.
+	 * `modelRoleStorage` layer; a project entry that shadows the global one takes the edit instead, and a
+	 * session on a model preset (`session`) keeps it to itself.
 	 */
-	onRoleFastChange?: (role: string, fast: boolean | undefined, scope: ModelRoleSelectionScope) => void;
+	onRoleFastChange?: (role: string, fast: boolean | undefined, scope: ModelHubSource["modelRoleStorage"]) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */
 	onFallbackChainChange?: (role: string, chain: string[]) => void;
 	/** Locked provider activation: forward to the /login flow. */

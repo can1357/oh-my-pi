@@ -83,6 +83,8 @@ export interface MessageFaceEnv {
 	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
+	/** File of a prompt's attached recording, from its stored source (the session's `local://` copy). */
+	audioFile(sourcePath: string): string | undefined;
 	/** Whether a prompt's attached images show as pictures (`terminal.showImages`); shown when absent. */
 	readonly showImages?: Accessor<boolean>;
 	/** SKILL.md of a skill chip. */
@@ -212,6 +214,7 @@ function customFace(
 					content={skill.content}
 					details={skill.details}
 					imageLinks={imageLinks}
+					magicKeywords={env.magicKeywords}
 					{...(fold ?? { expanded: env.expanded })}
 				/>
 			),
@@ -332,6 +335,12 @@ function promptFace(
 		});
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
+	const audioFiles =
+		typeof message.content === "string"
+			? []
+			: message.content.flatMap(block =>
+					block.type === "audio" ? [block.sourcePath ? env.audioFile(block.sourcePath) : undefined] : [],
+				);
 	const reaction = signal<string | undefined>(undefined);
 	const synthetic = message.synthetic ?? false;
 	const liveSteered = message.liveSteered === true;
@@ -342,6 +351,7 @@ function promptFace(
 					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
+					...(audioFiles.length > 0 ? { audioFiles } : {}),
 					showImages: env.showImages,
 					synthetic,
 					liveSteered,

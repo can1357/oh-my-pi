@@ -203,10 +203,14 @@ function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
 			return target.unsetProjectModelRoleFast(write.role);
 		case "overrideModelRoleFast":
 			return target.overrideModelRoleFast(write.fast);
+		case "clearModelRoleFastOverride":
+			return target.clearModelRoleFastOverride(write.role);
 		case "overrideModelRoles":
 			return target.overrideModelRoles(write.roles);
-		case "overrideModelRolesWhole":
-			return target.overrideModelRolesWhole(write.roles, { untrusted: write.untrusted });
+		case "setSessionModelPreset":
+			return target.setSessionModelPreset(write.preset);
+		case "clearModelRoleOverride":
+			return target.clearModelRoleOverride(write.role);
 	}
 }
 

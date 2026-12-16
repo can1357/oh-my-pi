@@ -8,6 +8,7 @@ import {
 	findActiveModelPreset,
 	saveModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { withRoleFastTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -140,7 +141,7 @@ describe("role model fast mode", () => {
 		expect(current.isFastModeEnabled()).toBe(false);
 	});
 
-	it("saves fast-mode preferences in presets and restores them whole on a switch", async () => {
+	it("saves fast-mode preferences in presets and layers them over config for the session on a switch", async () => {
 		const current = createSession({
 			modelRoles: { default: "openai/gpt-5.5", smol: "anthropic/claude-sonnet-4-5" },
 			modelRoleFast: { smol: true },
@@ -150,14 +151,28 @@ describe("role model fast mode", () => {
 		current.settings.setModelRoleFast("default", true);
 		const plain = saveModelPreset(current.settings, "plain");
 		expect(plain.modelRoleFast).toEqual({ default: true });
-		expect(findActiveModelPreset(current.settings)).toBe("plain");
 
 		current.setFastMode(true);
-		const applied = await applyModelPreset(current.settings, current, "fast");
+		const applied = await applyModelPreset(current.settings, current, "plain");
 		expect(applied.kind).toBe("switched");
-		expect(current.settings.getModelRolesFast()).toEqual({ smol: true });
+		expect(findActiveModelPreset(current.settings)).toBe("plain");
+		// The switch lands on `default`, which the preset runs fast.
+		expect(current.serviceTierByFamily.openai).toBe("priority");
+
+		const fast = await applyModelPreset(current.settings, current, "fast");
+		expect(fast.kind).toBe("switched");
+		expect(current.settings.getModelRolesFast()).toEqual({ default: true, smol: true });
 		expect(findActiveModelPreset(current.settings)).toBe("fast");
-		// The switch lands on `default`, which the restored preferences leave without fast mode.
+		// The preset's `null` unsets a configured preference for the session alone.
+		cfgModelPresets.setEntry(current.settings, "fast", {
+			modelRoles: plain.modelRoles,
+			modelRoleFast: { default: null, smol: true },
+		});
+		const unset = await applyModelPreset(current.settings, current, "fast");
+		expect(unset.kind).toBe("switched");
+		expect(current.settings.getModelRolesFast()).toEqual({ smol: true });
+		expect(current.settings.getGlobalModelRoleFast("default")).toBe(true);
+		// `default` has no preference while `smol` has one: leaving a fast role slows down again.
 		expect(current.isFastModeEnabled()).toBe(false);
 	});
 

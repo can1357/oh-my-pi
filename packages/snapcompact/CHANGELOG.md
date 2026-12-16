@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Changed
 
 - `readerImagesReadResults()` now supports `"catalog-endpoint"` rules in `snapcompact-image-reads`, allowing host-scoped `read` results to be rendered as images only for requests sent directly to the provider’s own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).

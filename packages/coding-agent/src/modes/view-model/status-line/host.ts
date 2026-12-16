@@ -169,7 +169,7 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	/** Usage refresh interval in milliseconds (`usage.refreshInterval`); `null` when polling is off. */
 	usageRefreshIntervalMs(): number | null;
 	canFetchUsageReports(session: TSession): boolean;
-	fetchUsageReports(session: TSession, signal: AbortSignal): Promise<unknown>;
+	fetchUsageReports(session: TSession, signal: AbortSignal, background: boolean): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;
 	lookupPullRequest(cwd: string): Promise<{ stdout: string; exitCode: number }>;
 	calculateTokensPerSecond(messages: readonly AgentMessage[], isStreaming: boolean): number | null;
