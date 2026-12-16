@@ -36,6 +36,7 @@ import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-aut
 import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-expiry";
 import { resetLockPath } from "@oh-my-pi/pi-coding-agent/session/reset-fence";
 import {
+	collectStoredAccounts,
 	collectUnreportedAccounts,
 	type UsageAccountIdentity,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
@@ -771,6 +772,27 @@ describe("formatUsageBreakdown", () => {
 				},
 			];
 			expect(actionableDisables([duplicate], active)).toEqual([]);
+		}
+	});
+
+	it("suppresses a JWT-backed duplicate using the live snapshot identity", async () => {
+		const header = Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url");
+		const payload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/profile": { email: "jwt@example.test" } }),
+		).toString("base64url");
+		const access = `${header}.${payload}.sig`;
+		const authStorage = memoryAuthStorage();
+		try {
+			await authStorage.credentials.set("openai-codex", oauth(access, { accountId: "shared-account" }));
+			const active = collectStoredAccounts(authStorage);
+			const duplicate = tombstone(6, "deduplicated duplicate credential", {
+				provider: "openai-codex",
+				identityKey: "email:jwt@example.test",
+				accountId: "shared-account",
+			});
+			expect(actionableDisables([duplicate], active)).toEqual([]);
+		} finally {
+			authStorage.close();
 		}
 	});
 

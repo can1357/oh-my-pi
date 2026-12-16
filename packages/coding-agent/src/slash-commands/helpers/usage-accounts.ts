@@ -31,11 +31,12 @@ export function usageAuthRejectedHint(account: UsageAccountIdentity): string | u
 
 /** Flatten every stored credential (OAuth and API key) into identity rows for unreported-account detection. */
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
-	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
+	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential, identityKey }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
 		return {
 			provider,
 			type: credential.type,
+			identityKey,
 			...(credential.type === "oauth" && {
 				email: credential.email,
 				accountId: credential.accountId,
