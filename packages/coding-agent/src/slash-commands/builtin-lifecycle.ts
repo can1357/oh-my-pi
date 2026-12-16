@@ -573,10 +573,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "refresh",
 		icon: "restart",
-		description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once",
-		acpDescription: "Apply held context changes now",
+		description:
+			"Reload everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; breaks the prompt cache once",
+		acpDescription: "Reload context sources and apply them now",
 		handle: async (_command, runtime) => {
-			if (!(await runtime.session.foldHead())) {
+			// Plugin roots, task agents, file commands and (in the TUI) MCP servers; the fold covers the rest.
+			if (!(await runtime.session.foldHead(() => runtime.reloadPlugins()))) {
 				await runtime.output("Nothing to apply; the model already has the current context.");
 				return;
 			}
