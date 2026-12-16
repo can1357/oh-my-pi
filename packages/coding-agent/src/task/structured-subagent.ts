@@ -435,7 +435,10 @@ interface PerCallModelSelection {
 	modelRegistry?: ModelRegistry;
 }
 
-/** Gate, validate and approve a per-call `model`. */
+/**
+ * Gate, validate and approve a per-call `model`. Auth storage this opens for a session without one is
+ * registered on `cleanup`, which closes it if the policy fails after preflight.
+ */
 async function preflightPerCallModel(
 	request: StructuredSubagentRequest,
 	selector: unknown,
@@ -443,6 +446,7 @@ async function preflightPerCallModel(
 	hasModelOverride: boolean,
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
+	cleanup: DisposableStack,
 ): Promise<PerCallModelSelection> {
 	const { settings } = request.session;
 	let { modelRegistry } = request.session;
@@ -540,6 +544,8 @@ async function preflightPerCallModel(
 				);
 				throw error;
 			}
+			const owned = authStorage;
+			cleanup.defer(() => owned.close());
 		}
 		ownRegistry = new ModelRegistry(authStorage);
 		ownRegistry.refreshInBackground();
@@ -784,6 +790,8 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
+	// Storage preflight opens belongs to this call until the policy reaches a child.
+	using cleanup = new DisposableStack();
 	const perCall =
 		perCallSelector === undefined
 			? undefined
@@ -797,6 +805,7 @@ export async function resolveEffectiveSubagentPolicy(
 					parentActiveModel
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
+					cleanup,
 				);
 	const perCallModelGrants = perCall?.grants;
 	const parentActiveModelPattern = perCall ? undefined : request.session.getActiveModelString?.();
@@ -823,6 +832,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
+	cleanup.move();
 	return {
 		discovery,
 		agentName,

@@ -1104,6 +1104,54 @@ describe("per-call model preflight", () => {
 		expect(close).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		["a cancel during the catalog refresh", "cancel"],
+		["a role that resolves no approved model", "no-model"],
+		["disabled isolation", "isolation"],
+	] as const)("closes auth storage it discovered after %s, never the session's", async (_, failure) => {
+		mockDiscovery();
+		const refresh = Promise.withResolvers<void>();
+		const refreshAwaited = Promise.withResolvers<void>();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockImplementation(() => {
+			refreshAwaited.resolve();
+			return refresh.promise;
+		});
+		vi.spyOn(ModelRegistry.prototype, "isBackgroundRefreshPending").mockReturnValue(false);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
+			kind === "chat" ? [target, other] : [target, other, painter],
+		);
+		const config = { modelRoles: { review: failure === "no-model" ? "mock/missing" : "mock/target" } };
+		const call = failure === "isolation" ? { isolation: { requested: true } } : {};
+		if (failure !== "cancel") refresh.resolve();
+		for (const sessionOwned of [false, true]) {
+			const storage = createInMemoryAuthStorage();
+			const close = vi.spyOn(storage, "close");
+			const discover = vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+			const noRegistry = Object.assign(perCallSession({ config }), {
+				modelRegistry: undefined,
+				authStorage: sessionOwned ? storage : undefined,
+			});
+			const controller = new AbortController();
+			const pending = resolveEffectiveSubagentPolicy(
+				request({ session: noRegistry, perCallModel: "@review", signal: controller.signal, ...call }),
+			);
+			if (failure === "cancel") {
+				await refreshAwaited.promise;
+				controller.abort();
+			}
+			try {
+				await expect(pending).rejects.toThrow();
+				expect(discover).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
+				expect(close).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
+			} finally {
+				discover.mockRestore();
+				storage.close();
+			}
+		}
+	});
+
 	it("resolves a fuzzy role value against a registry built for a session without one", async () => {
 		mockDiscovery();
 		const authStorage = createInMemoryAuthStorage();
