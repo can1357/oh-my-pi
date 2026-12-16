@@ -2349,6 +2349,23 @@ describe("RelayBridge downloads", () => {
 		expect(received(next)).toEqual([]);
 	});
 
+	it("keeps a download for the tab's next worker when only an unclaiming connection holds a session on it", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		// The browser's own connection attaches every tab it discovers. It claims none and takes no downloads.
+		await openPage(bridge, ext, 1);
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/statement.pdf" }),
+			tabId: 1,
+		});
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		expect(events(worker, "OMP.download")).toEqual([]);
+		await arm(bridge, workerConn, 1);
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ targetId: pageId(1), download: { state: "complete" } },
+		]);
+	});
+
 	it("gives an unreported download to the one armed tab its referrer belongs to, never to another tab", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://mail.example/" })],
