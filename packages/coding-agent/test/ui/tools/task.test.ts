@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import * as os from "node:os";
-import { createRoot, isUiNode, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stageTest } from "../deviations";
 import "../../../src/ui/styles/tools/task";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../../src/registry/agent-registry";
 import type { TaskToolDetails } from "../../../src/task/task-details";
 import type { WorkerResult } from "../../../src/worker-result";
+import { findNode } from "../../../src/ui/node-tree";
 import { resetAgentIdentities } from "../../../src/ui/tools/agent-identity";
 import { taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
@@ -81,15 +82,6 @@ test("a saved task result without results paints the cancellation text", () => {
 	expect(rendered).not.toContain("\t");
 });
 
-/** Every node under `value` (accessors read, lists flattened), depth first. */
-function treeNodes(value: JSXNode): UiNode[] {
-	if (value === undefined || value === null || typeof value === "boolean" || value === "") return [];
-	if (Array.isArray(value)) return value.flatMap(item => treeNodes(item as JSXNode));
-	if (typeof value === "function") return treeNodes(value());
-	if (!isUiNode(value)) return [];
-	return [value, ...value.children().flatMap(child => treeNodes(child))];
-}
-
 /**
  * Native task cards draw `agent` nodes, not terminal rows: a settled worker's
  * report status must reach them too, or a `blocked` report reads as plain done.
@@ -153,8 +145,11 @@ test("native agent nodes carry the worker report apart from the run status", () 
 		const badges = (name: string) =>
 			(
 				(
-					treeNodes(view?.body)
-						.find(node => node.kind === "agent" && (node.props() as { name?: string }).name === name)
+					resolveChildren(view?.body)()
+						.map(root =>
+							findNode(root, node => node.kind === "agent" && (node.props() as { name?: string }).name === name),
+						)
+						.find(Boolean)
 						?.props() as { badges?: { text: string; tone?: string }[] } | undefined
 				)?.badges ?? []
 			).filter(badge => badge.text.startsWith("report"));
