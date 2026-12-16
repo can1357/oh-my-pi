@@ -102,7 +102,7 @@ describe("SDK systemPrompt replacements", () => {
 	});
 });
 
-describe("/refresh re-reads prompt files", () => {
+describe("/reload re-reads prompt files", () => {
 	it("tree refreshes live descendants only", async () => {
 		const file = kit.dir.join("tree-template.md");
 		await Bun.write(file, "TREE v1");
@@ -119,7 +119,7 @@ describe("/refresh re-reads prompt files", () => {
 		const unrelated = await sub("1-Other", "Loop-A");
 		for (const session of [main, child, grandchild, unrelated]) await session.foldHead();
 		await Bun.write(file, "TREE v2");
-		expect(await main.refreshSubagents()).toEqual({ refreshed: 2, changed: 2, failed: [] });
+		expect(await main.reloadSubagents()).toEqual({ reloaded: 2, changed: 2, failed: [] });
 		expect(child.systemPrompt[0]).toBe("TREE v2");
 		expect(grandchild.systemPrompt[0]).toBe("TREE v2");
 		expect(main.systemPrompt[0]).toBe("TREE v1");
@@ -168,12 +168,12 @@ describe("/refresh re-reads prompt files", () => {
 	it("reports a change a reload already applied", async () => {
 		const appendFile = kit.dir.join("global-agent", "APPEND_SYSTEM.md");
 		const session = await start({ promptFiles: {} });
-		// Commit an unsent head, so the reload's own proposal folds it and leaves nothing for /refresh to diff.
+		// Commit an unsent head, so the reload's own proposal folds it and leaves nothing for /reload to diff.
 		await session.foldHead();
 		expect(
 			await session.foldHead(async () => {
 				await Bun.write(appendFile, "APPEND FROM RELOAD");
-				// What `/reload-plugins` runs: a skill refresh that proposes (and, cold, commits) the head.
+				// What `/reload keep` runs: a skill refresh that proposes (and, cold, commits) the head.
 				await session.refreshSkills();
 			}),
 		).toBe(true);

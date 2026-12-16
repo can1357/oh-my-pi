@@ -942,8 +942,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	refreshContext(): Promise<boolean> {
-		return this.#command("refreshContext");
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
 	}
 
 	/**
