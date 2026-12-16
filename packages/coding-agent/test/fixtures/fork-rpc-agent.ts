@@ -4,15 +4,19 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real RPC dispatch over a session persisted under the test's temp root; only model replies are scripted.
 // The root arrives as argv so storage can never land in an inherited cwd such as the repo checkout.
 const root = process.argv[2];
 if (!root || root.startsWith("-")) throw new Error("fork-rpc-agent: expected the temp root as the first argument");
+const defaultOn = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 process.chdir(root);
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -67,12 +71,26 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+// Modes named in the optional second argument start on, like settings that turn them on by default.
+// They are config values, not overrides, so the slash commands can turn them off again.
+const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
+if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
+if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
+// Like a session with eval, the computer prelude loads while `computer.enabled` is on.
+const computerPrelude: EvalPreludeDefinition = {
+	name: "computer",
+	documentation: "",
+	javascript: "",
+	python: "",
+	exports: [],
+};
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
-	settings: Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] }),
+	settings,
 	modelRegistry,
 	sideStreamFn: side.stream,
+	getEvalPreludes: () => (cfgComputerEnabled.get(settings) ? [computerPrelude] : []),
 });
 const executeBash = session.executeBash.bind(session);
 session.executeBash = (...args) => {
