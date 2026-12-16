@@ -63,10 +63,6 @@
 - Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
-- `/refresh` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
-- `/reload-plugins` and `/refresh` reload skills and custom commands in print mode; previously they did nothing there.
-### Fixed
-
 - Fixed the write tool erasing an existing non-empty file when content was empty; it now refuses with an error that names the file, its size, and the shell-valid command to empty it on purpose, and leaves the file unchanged ([#20129](https://github.com/can1357/oh-my-pi/pull/20129) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.7.0] - 2026-12-15
