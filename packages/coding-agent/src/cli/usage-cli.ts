@@ -13,7 +13,6 @@ import {
 	type AuthStorage,
 	computeUsagePace,
 	type DisabledCredentialSummary,
-	dualBarFractions,
 	enrichReportWithPace,
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
@@ -316,22 +315,22 @@ function describeAmount(limit: UsageLimit): string {
 	return parts.join(" · ");
 }
 
-/** Used fill plus a `┃` marker where linear pace expects usage to be by now. */
-function renderBar(limit: UsageLimit, color: (text: string) => string, nowMs: number): string {
-	const { used, expected } = dualBarFractions(limit, nowMs);
-	if (used === undefined) return chalk.dim("·".repeat(BAR_WIDTH));
-	const filled = Math.round(used * BAR_WIDTH);
+/** Used fill plus a `┃` marker where linear pace expected usage to be when the sample was taken. */
+function renderBar(limit: UsageLimit, color: (text: string) => string, pace: UsagePace | undefined): string {
+	const fraction = resolveUsedFraction(limit);
+	if (fraction === undefined) return chalk.dim("·".repeat(BAR_WIDTH));
+	const filled = Math.round(Math.min(Math.max(fraction, 0), 1) * BAR_WIDTH);
 	const segment = (from: number, to: number): string => {
 		const solid = Math.min(Math.max(filled - from, 0), to - from);
 		return color("█".repeat(solid)) + chalk.dim("░".repeat(to - from - solid));
 	};
-	if (expected === undefined) return segment(0, BAR_WIDTH);
-	const marker = Math.min(Math.floor(expected * BAR_WIDTH), BAR_WIDTH - 1);
+	if (pace === undefined) return segment(0, BAR_WIDTH);
+	const marker = Math.min(Math.floor((pace.expectedUsedPercent / 100) * BAR_WIDTH), BAR_WIDTH - 1);
 	return segment(0, marker) + chalk.bold("┃") + segment(marker + 1, BAR_WIDTH);
 }
 
 function formatPaceLine(pace: UsagePace): string {
-	if (pace.actualUsedPercent >= 100) return chalk.red("pace: exhausted");
+	if (pace.etaMs === 0) return chalk.red("pace: exhausted");
 	const delta = Math.abs(pace.deltaPercent).toFixed(0);
 	const stage = pace.stage === "on_track" ? "on track" : `${delta}% ${pace.stage}`;
 	const outlook = pace.etaMs === undefined ? "lasts to reset" : `runs out in ${formatDuration(pace.etaMs)}`;
@@ -434,7 +433,7 @@ function formatAccountHeader(
 	return header;
 }
 
-function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number): string[] {
+function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number, sampledAt: number): string[] {
 	const color = isCriticalAllowance(limit) ? chalk.red : STATUS_COLOR[resolveStatus(limit)];
 	const title = limitTitle(limit);
 	const padded = title.padEnd(labelWidth);
@@ -443,10 +442,10 @@ function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number): 
 	if (resetsAt !== undefined && resetsAt > nowMs) {
 		details.push(`${limit.window?.resetLabel ?? "resets"} in ${formatDuration(resetsAt - nowMs)}`);
 	}
-	const lines = [
-		`      ${color("●")} ${padded}  ${renderBar(limit, color, nowMs)}  ${chalk.dim(details.join(" · "))}`,
-	];
-	const pace = limit.pace ?? computeUsagePace(limit, nowMs);
+	// Pace is a projection of the sample, so it is computed at fetch time, and dropped once
+	// the window it was measured in has reset.
+	const pace = resetsAt !== undefined && resetsAt > nowMs ? computeUsagePace(limit, sampledAt) : undefined;
+	const lines = [`      ${color("●")} ${padded}  ${renderBar(limit, color, pace)}  ${chalk.dim(details.join(" · "))}`];
 	if (pace) lines.push(`        ${formatPaceLine(pace)}`);
 	for (const line of formatModelShares(limit)) lines.push(`        ${chalk.dim(line)}`);
 	if (limit.notes && limit.notes.length > 0) {
@@ -1010,7 +1009,7 @@ export function formatUsageBreakdown(
 					lines.push(formatMissingLimitLine(template, labelWidth));
 					continue;
 				}
-				for (const limit of limits) lines.push(...formatLimitLine(limit, labelWidth, nowMs));
+				for (const limit of limits) lines.push(...formatLimitLine(limit, labelWidth, nowMs, report.fetchedAt));
 			}
 		});
 
@@ -1878,7 +1877,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				accounts,
 				policyOptions,
 			);
-			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => enrichReportWithPace(rest, nowMs));
+			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => enrichReportWithPace(rest));
 			let unreportedAccounts = annotated.accountsWithoutUsage;
 			if (redaction) {
 				trimmed = trimmed.map(report => redactReportForJson(report, redaction));

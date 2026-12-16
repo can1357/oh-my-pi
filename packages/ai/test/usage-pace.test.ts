@@ -39,6 +39,15 @@ describe("computeUsagePace", () => {
 		expect(computeUsagePace(limit(used, 4 * HOUR), NOW)?.stage).toBe(stage);
 	});
 
+	it.each([
+		[0.55, "on_track"],
+		[0.45, "on_track"],
+		[0.5501, "ahead"],
+		[0.4499, "behind"],
+	] as const)("treats exactly five points off linear as on track (%d used at half the window)", (used, stage) => {
+		expect(computeUsagePace(limit(used, 5 * HOUR), NOW)?.stage).toBe(stage);
+	});
+
 	it("projects when the allowance runs out before the reset at the current burn rate", () => {
 		// 50% in 2h burns 25%/h, so the remaining 50% lasts 2h of the 8h left.
 		const pace = computeUsagePace(limit(0.5, 2 * HOUR), NOW);
@@ -60,6 +69,12 @@ describe("computeUsagePace", () => {
 		expect(pace?.willLastToReset).toBe(false);
 	});
 
+	it("treats a provider-reported exhaustion below 100% as exhausted", () => {
+		const pace = computeUsagePace({ ...limit(0.99, 9 * HOUR), status: "exhausted" }, NOW);
+		expect(pace?.etaMs).toBe(0);
+		expect(pace?.willLastToReset).toBe(false);
+	});
+
 	it.each([
 		["no window", { ...limit(0.5, HOUR), window: undefined }],
 		["no resetsAt", limit(0.5, HOUR, { resetsAt: undefined })],
@@ -67,6 +82,8 @@ describe("computeUsagePace", () => {
 		["a reset already passed", limit(0.5, HOUR, { resetsAt: NOW - 1 })],
 		["a reset beyond the window", limit(0.5, HOUR, { resetsAt: NOW + 2 * WINDOW })],
 		["an unknown used fraction", limit(undefined, HOUR)],
+		["a regeneration tick", limit(0.5, HOUR, { resetLabel: "regen" })],
+		["a rolling-window tick", limit(0.5, HOUR, { resetLabel: "tick" })],
 	] as const)("returns undefined for %s", (_name, input) => {
 		expect(computeUsagePace(input, NOW)).toBeUndefined();
 	});
@@ -81,16 +98,26 @@ describe("dualBarFractions", () => {
 });
 
 describe("enrichReportWithPace", () => {
-	it("attaches pace to windowed limits without mutating the input", () => {
+	it("projects each limit at the report's fetch time without mutating the input", () => {
 		const paced = limit(0.5, 2 * HOUR);
 		const unpaced = { ...limit(0.5, HOUR), window: undefined };
 		const report = { provider: "anthropic", fetchedAt: NOW, limits: [paced, unpaced] };
 		const snapshot = structuredClone(report);
 
-		const enriched = enrichReportWithPace(report, NOW);
+		const enriched = enrichReportWithPace(report);
 
 		expect(report).toEqual(snapshot);
 		expect(enriched.limits[0]?.pace).toEqual(computeUsagePace(paced, NOW));
 		expect(enriched.limits[1]).toBe(unpaced);
+	});
+
+	it("drops a previously attached pace once the window has reset", () => {
+		const before = enrichReportWithPace({ fetchedAt: NOW, limits: [limit(0.5, 2 * HOUR)] });
+		expect(before.limits[0]?.pace).toBeDefined();
+
+		const after = enrichReportWithPace({ ...before, fetchedAt: NOW + WINDOW });
+
+		expect(after.limits[0]).not.toHaveProperty("pace");
+		expect(dualBarFractions(after.limits[0]!, NOW + WINDOW).expected).toBeUndefined();
 	});
 });
