@@ -105,6 +105,34 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
+	it("sets the Chromium locale with the platform's launch switches", () => {
+		const vp = { width: 800, height: 600 };
+		const mac = buildHeadlessLaunchArgs(vp, { platform: "darwin" });
+		expect(mac).toContain("--lang=en-US");
+		expect(mac).toContain("-AppleLanguages");
+		expect(mac[mac.indexOf("-AppleLanguages") + 1]).toBe("(en-US)");
+		for (const platform of ["linux", "win32"] as const) {
+			const args = buildHeadlessLaunchArgs(vp, { platform });
+			expect(args).toContain("--lang=en-US");
+			expect(args).not.toContain("-AppleLanguages");
+		}
+	});
+
+	it("honors caller locale switches without repeating them in the defaults", () => {
+		const vp = { width: 800, height: 600 };
+		const mac = buildHeadlessLaunchArgs(vp, {
+			platform: "darwin",
+			args: ["--lang=fr-FR", "--lang=de-DE", "--lang="],
+		});
+		expect(mac.some(arg => arg.startsWith("--lang="))).toBe(false);
+		expect(mac).toContain("-AppleLanguages");
+		expect(mac[mac.indexOf("-AppleLanguages") + 1]).toBe("(de-DE)");
+		for (const args of [["-AppleLanguages", "(de-DE)"], ["-AppleLanguages=(de-DE)"]]) {
+			const defaults = buildHeadlessLaunchArgs(vp, { platform: "darwin", args });
+			expect(defaults.some(arg => arg.startsWith("--lang=") || arg.startsWith("-AppleLanguages"))).toBe(false);
+		}
+	});
+
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
 		const port = await findFreeCdpPort();
