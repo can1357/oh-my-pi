@@ -14,7 +14,6 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
-import { DEFAULT_COMPACTION_METHOD_ORDER } from "../src/session/compaction";
 import { DateCwdReminderInjector } from "../src/session/date-cwd-reminder";
 import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
 import { emitTurnEnd, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
@@ -125,6 +124,33 @@ function logInspection(tail?: string): Message[] {
 	}
 	return messages;
 }
+
+it("leaves history intact when a pending GLM call and result alone exceed the replay budget", async () => {
+	const messages = [
+		...logInspection(),
+		assistantMessage(model, [
+			{ type: "toolCall", id: "pending", name: "read", arguments: { path: "x".repeat(120_000) } },
+		]),
+		toolResult("pending", "read", "y".repeat(40_000)),
+	];
+	const { host, session, prompts, compactions } = createReplaySession(
+		structuredClone(messages),
+		{ "compaction.methodOrder": ["shake"] },
+		{ dialect: "glm" },
+	);
+	try {
+		await session.agent.continue();
+		await session.waitForIdle();
+		expect(compactions).toEqual([]);
+		expect(prompts).toHaveLength(0);
+		const failure = session.getLastAssistantMessage();
+		expect(failure?.errorMessage).toContain("conversation replay");
+		expect(failure && AIError.isPayloadRejection(failure)).toBe(false);
+		expect(session.agent.state.messages.slice(0, messages.length)).toEqual(messages);
+	} finally {
+		host.close();
+	}
+});
 
 it.each(["keeps", "removes"])("restores a GLM checkpoint after shake when the transform %s tools", async action => {
 	const inband = action === "keeps";
@@ -344,15 +370,15 @@ function largeHistory(): Message[] {
 	return messages;
 }
 
-it.each<{ order: string[]; actions: string[] }>([
-	{ order: DEFAULT_COMPACTION_METHOD_ORDER, actions: ["snapcompact"] },
-	{ order: ["remote", "snapcompact", "handoff", "shake", "soft"], actions: ["snapcompact"] },
+it.each<{ order: "default" | string[]; actions: string[] }>([
+	{ order: "default", actions: ["snapcompact"] },
 	{ order: ["snapcompact"], actions: ["snapcompact"] },
 	{ order: ["shake", "soft"], actions: ["shake", "context-full"] },
 ])("recovers large tool calls in one replay retry with $order", async ({ order, actions }) => {
-	const { host, session, prompts, compactions, summary, shakeRetries } = createReplaySession(largeHistory(), {
-		"compaction.methodOrder": order,
-	});
+	const { host, session, prompts, compactions, summary, shakeRetries } = createReplaySession(
+		largeHistory(),
+		order === "default" ? {} : { "compaction.methodOrder": order },
+	);
 	const steps = vi.spyOn(host, "step");
 	try {
 		await session.prompt("Compare the logs");

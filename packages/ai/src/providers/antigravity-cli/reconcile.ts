@@ -14,6 +14,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { isInbandToolResult } from "../../utils/block-symbols";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
@@ -195,8 +196,13 @@ export function exceedsReplayTextLimit(messages: readonly Message[]): boolean {
 
 function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {
 	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const hasToolTail = replay[split - 1]?.role === "toolResult";
+	let hasToolTail = false;
+	// In-band results travel as direct input, but still need the call and request in the checkpoint.
+	while (split > 0 && isInputMessage(replay[split - 1]!)) {
+		split--;
+		hasToolTail ||= isInbandToolResult(replay[split]);
+	}
+	hasToolTail ||= replay[split - 1]?.role === "toolResult";
 	let bytes = 0;
 	let inputBytes = 0;
 	function append(block: ContentBlock): void {
@@ -246,7 +252,7 @@ function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { b
 					}
 				}
 			append({ type: "text", text: `</${tag}>` });
-			if (hasToolTail && isInputMessage(message)) requestBytes += bytes - start;
+			if (hasToolTail && isInputMessage(message) && !isInbandToolResult(message)) requestBytes += bytes - start;
 		}
 		append({ type: "text", text: "</conversation-checkpoint>" });
 		if (split === replay.length) append({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
