@@ -1117,6 +1117,15 @@ describe("AgentSession retry fallback", () => {
 			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS - 1, "Replayed send still warm: stay")).toEqual([SONNET]);
 		});
 
+		it("leaves a fallback that recovery suppressed even while its prompt cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			// What recovery records when the fallback starts failing (a 503 cooldown): the selector is suppressed.
+			h.registry.suppressSelector(SONNET, Date.now() + 60_000);
+
+			// The cache entry the fallback's last served turn left is still live, but the fallback is cooling down.
+			expect(await run.promptAfter(1_000, "Primary recovered, fallback down: revert")).toEqual([MINI]);
+		});
+
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");
 

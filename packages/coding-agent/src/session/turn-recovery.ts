@@ -3165,8 +3165,9 @@ export class TurnRecovery {
 		// `cache-expiry`: the fallback holds the live prompt-cache entry (one another model wrote reads cold),
 		// and the primary would re-write the whole prefix, so stay until the entry the last served turn left
 		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
-		// last served turn even while the warmer keeps the entry alive.
-		if (revertPolicy === "cache-expiry") {
+		// last served turn even while the warmer keeps the entry alive. A fallback that recovery suppressed
+		// (it failed since) holds nothing: its warm entry is no use while it cannot serve.
+		if (revertPolicy === "cache-expiry" && !this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
 			const warmUntil = this.#host.servedPromptCacheExpiry?.();
 			if (warmUntil !== undefined && Date.now() < warmUntil) return false;
 		}
