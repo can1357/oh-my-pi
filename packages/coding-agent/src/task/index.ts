@@ -1854,7 +1854,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// Mark the job itself failed; the failed agent stays interrogable.
 						throw new TaskJobError(deliveryText, structured);
 					}
-					return structured ? { text: deliveryText, structured } : deliveryText;
+					return { text: deliveryText, taskSummary: true, ...(structured ? { structured } : {}) };
 				} catch (error) {
 					if (error instanceof TaskJobError) {
 						throw error;

@@ -227,7 +227,7 @@ async function startRevival(
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
 				throw new AsyncJobError(text, structuredOutput);
 			}
-			return structuredOutput ? { text, structured: structuredOutput } : text;
+			return { text, taskSummary: true, ...(structuredOutput ? { structured: structuredOutput } : {}) };
 		},
 		{ id, agentId: id, ownerId: ref.parentId },
 	);
