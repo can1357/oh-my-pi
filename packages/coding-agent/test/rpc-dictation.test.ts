@@ -235,23 +235,6 @@ describe("RpcDictationBridge", () => {
 		return { bridge, frames };
 	}
 
-	test("cancel fails once a stop has started, leaving the flush and its transcript intact", async () => {
-		const { bridge, frames, controller } = harness(new FakeController());
-		const flush = Promise.withResolvers<void>();
-		controller.flushGate = flush.promise;
-		await bridge.start("flushing");
-		controller.target.commitVolatileText("keep me");
-		const stopping = bridge.stop();
-		expect(() => bridge.cancel()).toThrow("A dictation stop has already started");
-		// Cancel changed nothing: the stop still owns the capture and finishes with its text.
-		expect(bridge.active).toBe(true);
-		expect(frames.filter(frame => frame.type === "dictation_end")).toHaveLength(0);
-		flush.resolve();
-		expect(await stopping).toEqual({ text: "keep me" });
-		expect(bridge.active).toBe(false);
-		expect(frames.at(-1)).toEqual(end("flushing", "keep me"));
-	});
-
 	test("a retry after failed microphone cleanup releases the capture only once disposal succeeds", async () => {
 		const controller = new FakeController();
 		let cleanupFails = true;
@@ -702,6 +685,8 @@ describe("dictation over RPC", () => {
 		await h.send({ id: "change", type: "prompt", message: "/dictation-new-session" });
 		await h.until(frame => frame.type === "dictation_state" && frame.state === "transcribing");
 		expect(await h.command("cancel", CANCEL)).toMatchObject(failed("A dictation stop has already started"));
+		// Cancel fabricated no terminal frame; the stop still owns the capture and its transcript.
+		expect(h.ends("flushing")).toEqual([]);
 		await Bun.write(path.join(h.dir, "dictation-stop-release"), "");
 		const result = await h.until(frame => frame.type === "prompt_result" && frame.id === "change");
 		expect(result).toMatchObject({ status: "completed", agentInvoked: false });
