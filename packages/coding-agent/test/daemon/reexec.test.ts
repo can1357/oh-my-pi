@@ -8,6 +8,7 @@
 // `exe`, which is exactly what a newer install's client sends.
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
@@ -107,6 +108,27 @@ async function wireClient(build: string) {
 	};
 }
 
+/** A control connection that stops reading after its welcome, then sends pings until the daemon's replies back up behind it. */
+async function stalledClient(): Promise<net.Socket> {
+	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
+	const socket = net.connect(daemonEndpoint());
+	const welcomed = Promise.withResolvers<void>();
+	socket.once("data", () => welcomed.resolve());
+	socket.once("error", welcomed.reject);
+	const hello: DaemonHello = {
+		v: DAEMON_PROTOCOL_VERSION,
+		token,
+		client: { pid: process.pid, build: "0.0.1+1", exe: resolveCliEntryCmd() },
+	};
+	socket.write(`${JSON.stringify(hello)}\n`);
+	await welcomed.promise;
+	socket.pause();
+	const sent = Promise.withResolvers<void>();
+	socket.write(`${JSON.stringify({ id: "ping", op: "ping" })}\n`.repeat(50_000), () => sent.resolve());
+	await sent.promise;
+	return socket;
+}
+
 /** Have a newer-build client trigger the re-exec, then return a client of the re-exec'd daemon. */
 async function upgradeToNewer(): Promise<DaemonClient> {
 	// The shared client must not race the re-exec gap by spawning a second daemon.
@@ -178,6 +200,26 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 });
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	// The re-exec used to wait for every connection to drain, refusing all requests as restarting meanwhile.
+	it("re-execs while a client has stopped reading its replies", async () => {
+		const client = await daemonClient();
+		const daemonPid = client.welcome.daemon.pid;
+		const firstStartedAt = client.welcome.daemon.startedAt;
+		harness.track(daemonPid);
+		const stalled = await stalledClient();
+		try {
+			const after = await upgradeToNewer();
+			try {
+				expect(after.welcome.daemon.pid).toBe(daemonPid);
+				expect(after.welcome.daemon.startedAt).not.toBe(firstStartedAt);
+			} finally {
+				after.close();
+			}
+		} finally {
+			stalled.destroy();
+		}
+	}, 30_000);
+
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;

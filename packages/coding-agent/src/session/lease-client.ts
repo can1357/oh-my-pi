@@ -125,7 +125,10 @@ function daemonTarget() {
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	const existing = bridges.get(endpoint);
-	if (existing) return existing;
+	if (existing && !existing.lost) return existing;
+	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
+	// before then would fail (and fence offline enrollment) on a connection that is already gone.
+	existing?.close();
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
@@ -190,6 +193,17 @@ function enrollOffline(client: LeaseBridge): void {
 	stopEmptyRetry();
 }
 
+/**
+ * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
+ * daemon refused the claim), so it is resolved again for the caller's own request.
+ */
+function enrolledBridge(target = daemonTarget()): LeaseBridge | undefined {
+	const client = bridge(target);
+	if (!client || !offline.size) return client;
+	enrollOffline(client);
+	return bridge(target);
+}
+
 function watchOffline(lease: HeldLease, endpoint: string): void {
 	offline.set(lease, endpoint);
 	// A CLI can start its daemon lazily, after a draft has already opened.
@@ -198,8 +212,7 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 		retry = setInterval(() => {
 			const target = daemonTarget();
 			try {
-				const client = bridge(target);
-				if (client) enrollOffline(client);
+				enrolledBridge(target);
 			} catch (error) {
 				for (const [pending, address] of offline) {
 					if (address !== target.endpoint) continue;
@@ -232,11 +245,8 @@ export function claimLease(
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
 	} else {
 		const target = daemonTarget();
-		const client = bridge(target);
-		if (client && offline.size) {
-			enrollOffline(client);
-			assertProfile(profile);
-		}
+		const client = enrolledBridge(target);
+		assertProfile(profile);
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
@@ -277,11 +287,8 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
 	if (!held.client) {
-		const client = bridge();
-		if (client) {
-			enrollOffline(client);
-			assertProfile(profile);
-		}
+		enrolledBridge();
+		assertProfile(profile);
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
@@ -310,8 +317,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	let failed = false;
 	if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
-			const client = bridge();
-			if (client && offline.size) enrollOffline(client);
+			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
 		} catch {

@@ -1,10 +1,13 @@
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
+
+/** How long a probe that found no usable daemon holds back the next one. */
+const PROBE_RETRY_MS = 1_000;
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
 const host = parentPort;
@@ -37,10 +40,13 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
 			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			// Waiting out a restart outlasts the host's synchronous wait, and the successor would
+			// not know this connection's listener anyway.
+			awaitRestart: false,
 		});
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
-			nextProbeAt = performance.now() + 1_000;
+			nextProbeAt = performance.now() + PROBE_RETRY_MS;
 			return null;
 		}
 	}
@@ -78,10 +84,22 @@ async function request(message: LeaseRequest): Promise<void> {
 	try {
 		reply = { result: await call(message) };
 	} catch (error) {
-		reply = { error: error instanceof Error ? error.message : String(error) };
-		// A refused claim/probe grants nothing; a transport failure can leave
-		// an unanswered claim live until the connection is closed.
-		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		if (error instanceof DaemonRestartingError) {
+			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
+			// answer as if no daemon ran. Claims need a listener; its transport closing reports them
+			// lost. A connection without one holds none: drop it and probe the successor later.
+			if (!listener) {
+				daemon?.close();
+				daemon = undefined;
+				nextProbeAt = performance.now() + PROBE_RETRY_MS;
+			}
+			reply = { result: null };
+		} else {
+			reply = { error: error instanceof Error ? error.message : String(error) };
+			// A refused claim/probe grants nothing; a transport failure can leave
+			// an unanswered claim live until the connection is closed.
+			if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		}
 	}
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
