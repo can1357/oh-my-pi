@@ -379,6 +379,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		});
 	}
 
+	/** The worker report reaches execute() unhealed: shared argument repair must not fix it up before it is judged. */
+	get verbatimArgs(): boolean {
+		return this.#exactData;
+	}
+
 	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
 		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;

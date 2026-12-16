@@ -72,6 +72,27 @@ function firstText(result: { content: Array<{ type: string; text?: string }> }):
 	return content?.type === "text" ? (content.text ?? "") : "";
 }
 
+/** Runs `sent` through the agent loop's argument validation, then the yield tool: the report must arrive unhealed and be refused. */
+async function expectUnhealedRejection(contract: WorkerResultContract, sent: unknown): Promise<void> {
+	const tool = new YieldTool({
+		cwd: "/tmp",
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+		outputSchema: workerResultSchema(contract),
+		outputSchemaMode: "strict",
+	});
+	const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+		type: "toolCall",
+		id: "y-healed",
+		name: "yield",
+		arguments: sent as never,
+	});
+	expect(args).toEqual(sent as never);
+	await expect(tool.execute("y-healed", args as never)).rejects.toThrow();
+}
+
 /** Provider errors are terminal assistant messages. A stopped yield turn itself can reject normally. */
 function workerRun(
 	id: string,
@@ -232,16 +253,25 @@ describe("task workerResult dispatch", () => {
 });
 
 describe("worker report finalization", () => {
-	it("delivers a valid blocked report labeled apart from the completed run", async () => {
-		const result = await runSubprocess(workerRun("Blocked", blocked));
+	it.each(["completed", "blocked", "retryable", "needs_parent"] as const)(
+		"delivers a valid %s report labeled apart from the completed run, whatever its language or advice",
+		async status => {
+			const report = {
+				...blocked,
+				status,
+				summary: "Prüfung abgeschlossen.",
+				requestedActions: ["retry", "deploy"],
+			};
+			const result = await runSubprocess(workerRun(`Report-${status}`, report));
 
-		expect(result.exitCode).toBe(0);
-		expect(result.workerResult).toEqual({ mode: "status", report: blocked });
-		expect(result.structuredOutput).toMatchObject({ status: "valid", data: blocked });
-		const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
-		expect(summary).toContain('status="completed"');
-		expect(summary).toContain('<worker-result mode="status" status="blocked">');
-	});
+			expect(result.exitCode).toBe(0);
+			expect(result.workerResult).toEqual({ mode: "status", report });
+			expect(result.retryFailure).toBeUndefined();
+			const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
+			expect(summary).toContain('status="completed"');
+			expect(summary).toContain(`<worker-result mode="status" status="${status}">`);
+		},
+	);
 
 	it.each([
 		["a blank summary", { ...blocked, summary: "   " }],
@@ -283,13 +313,13 @@ describe("worker report finalization", () => {
 		vi.spyOn(leanProof, "checkLeanProof").mockImplementation(async (_artifact, signal) => {
 			checkSignal = signal;
 			// A slow toolchain download: settles only when the check's signal fires, or after 5 s.
-			await new Promise<void>((resolve, reject) => {
-				const timer = setTimeout(resolve, 5_000);
-				signal?.addEventListener("abort", () => {
-					clearTimeout(timer);
-					reject(new Error("Lean proof check aborted."));
-				});
+			const { promise, resolve, reject } = Promise.withResolvers<void>();
+			const timer = setTimeout(resolve, 5_000);
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				reject(new Error("Lean proof check aborted."));
 			});
+			await promise;
 		});
 		const done = { ...blocked, status: "completed" as const, leanProof: { proof: "by intro n; rfl" } };
 		const started = Date.now();
@@ -397,6 +427,24 @@ describe("worker report finalization", () => {
 		});
 		expect(finalized.exitCode).toBe(1);
 		expect(finalized.structuredOutput?.status).toBe("invalid");
+	});
+
+	it.each([
+		["an undeclared field", { data: { ...blocked, approved: true } }],
+		["a number summary", { data: { ...blocked, summary: 123 } }],
+		["stringified evidence", { data: { ...blocked, evidence: JSON.stringify(blocked.evidence) } }],
+		["double-encoded arguments", JSON.stringify({ data: { ...blocked, summary: 123, approved: true } })],
+	])("rejects a report with %s on the agent loop's argument path instead of healing it", async (_label, sent) => {
+		await expectUnhealedRejection(STATUS, sent);
+	});
+
+	it.each([
+		["a stringified report", { data: JSON.stringify(blocked) }],
+		["a number summary", { data: { ...blocked, summary: 123 } }],
+		["an undeclared null field", { data: { ...blocked, approved: null } }],
+		["stringified evidence", { data: { ...blocked, evidence: JSON.stringify(blocked.evidence) } }],
+	])("rejects a Lean report with %s on the agent loop's argument path instead of healing it", async (_label, sent) => {
+		await expectUnhealedRejection(LEAN, sent);
 	});
 
 	it("keeps the opt-in across a cold revive, so a resumed worker is still held to its report", () => {

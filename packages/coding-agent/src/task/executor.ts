@@ -3809,6 +3809,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 						: monitor.resolveAbortReasonText()
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
+	// Every settled turn, a resumed or woken one included, carries its own validated report status.
+	progress.workerResultStatus = workerResult?.report.status;
 	// A launch that never held its id sends no frame under it: the observers' row for the id is
 	// the owner's. The refused call's caller gets the refusal through the result.
 	if (!done.refused) {
