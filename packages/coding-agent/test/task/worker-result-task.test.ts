@@ -324,6 +324,30 @@ describe("worker report finalization", () => {
 		expect(finalized.structuredOutput?.status).toBe("invalid");
 	});
 
+	it.each([
+		["an undeclared field", { ...blocked, approved: true }],
+		["a number summary", { ...blocked, summary: 123 }],
+		["stringified evidence", { ...blocked, evidence: JSON.stringify(blocked.evidence) }],
+	])("rejects a report with %s on the agent loop's argument path instead of healing it", async (_label, data) => {
+		const tool = new YieldTool({
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			outputSchema: workerResultSchema("status"),
+			outputSchemaMode: "strict",
+		});
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "y-healed",
+			name: "yield",
+			arguments: { data },
+		});
+		expect(args).toEqual({ data });
+		await expect(tool.execute("y-healed", args as never)).rejects.toThrow();
+	});
+
 	it("keeps the opt-in across a cold revive, so a resumed worker is still held to its report", () => {
 		const init = (extra: object) =>
 			extractSessionInit([
