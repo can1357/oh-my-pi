@@ -1811,13 +1811,11 @@ export class SessionManager {
 		});
 	}
 
-	/**
-	 * Re-stamp a fresh-session breadcrumb as non-fresh once the session has
-	 * materialized on disk. A no-op unless the current breadcrumb is still fresh.
-	 */
-	#materializeBreadcrumb(): void {
-		if (!this.#breadcrumbFresh || !this.#sessionFile) return;
-		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
+	#markRewriteCurrent(): void {
+		this.#fileIsCurrent = true;
+		if (this.#breadcrumbFresh && this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
+		this.#rewriteRequired = false;
+		this.#hasTitleSlot = true;
 	}
 
 	#clearDiskError(): void {
@@ -2405,6 +2403,23 @@ export class SessionManager {
 		}
 	}
 
+	#writeAtomicBody(
+		sessionFile: string,
+		lines: readonly SessionLine[],
+		stageGuard: () => boolean,
+		commitGuard: () => boolean,
+	): Promise<void> {
+		const options = {
+			expectedSize: this.#expectedDiskSize,
+			requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
+			stageGuard,
+			commitGuard,
+		};
+		return this.#storage.writeLinesAtomic
+			? this.#storage.writeLinesAtomic(sessionFile, lines, options)
+			: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(lines), options);
+	}
+
 	/**
 	 * Publish the current in-memory journal as `sessionFile`'s authoritative
 	 * body, tolerating a write whose own acknowledgment failed but that
@@ -2429,16 +2444,8 @@ export class SessionManager {
 			refusal ??= this.#publicationRefusal();
 			return !refusal;
 		};
-		const options = {
-			expectedSize: this.#expectedDiskSize,
-			requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
-			stageGuard: current,
-			commitGuard: guardedCommit,
-		};
 		try {
-			await (this.#storage.writeLinesAtomic
-				? this.#storage.writeLinesAtomic(target, body.lines, options)
-				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
+			await this.#writeAtomicBody(target, body.lines, current, guardedCommit);
 			if (!current()) return;
 			if (refusal) {
 				if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) {
@@ -2615,17 +2622,10 @@ export class SessionManager {
 	 * publish. A rejected publish is realigned with the size the store actually
 	 * holds and latched, so the next append retries the transcript instead of
 	 * reusing an `expectedSize` the backend never reached.
-	 *
-	 * `onConfirm` runs only once the backend confirms the queued publish. A
-	 * deferred rewrite must neither record the replacement nor mark the manager
-	 * current before then (hV-oB): an append racing the unconfirmed publish
-	 * would otherwise take the hot path and land a bare append on a body the
-	 * backend may still reject, inflating the CAS token past anything durable.
-	 * A rewrite racing it instead carries the last confirmed token, which the
-	 * store's queue-time size check fail-fasts before a second provisional
-	 * publish can queue behind the unconfirmed one.
 	 */
-	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
+	#confirmDeferredPublish(sessionFile: string, { bytes, stamp }: SessionFileBody): void {
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = true;
 		const generation = ++this.#deferredPublishGen;
 		const id = this.#sessionId;
 		const current = () =>
@@ -2634,7 +2634,15 @@ export class SessionManager {
 		if (!confirmed) return;
 		void confirmed
 			.then(() => {
-				if (current()) onConfirm?.();
+				if (!current()) return;
+				this.#recordFullRewrite(sessionFile, bytes, stamp);
+				if (!this.#matchesJournalPrefix(stamp) || this.#entries.length !== stamp.entryCount) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#rewriteSynchronously();
+					return;
+				}
+				if (!this.#sessionFileRelocating || sessionFile === this.#sessionFile) this.#markRewriteCurrent();
 			})
 			.catch(err => {
 				if (!current()) return;
@@ -2718,16 +2726,12 @@ export class SessionManager {
 		return { lines, bytes, stamp };
 	}
 
-	#historyContainsAssistantMessage(): boolean {
-		return this.#entries.some(isAssistantEntry);
-	}
-
 	#shouldHaveSessionFile(): boolean {
 		return (
 			this.#forceFileCreation ||
 			this.#fileIsCurrent ||
 			this.#unpublishedRefusedRewrite ||
-			this.#historyContainsAssistantMessage()
+			this.#entries.some(isAssistantEntry)
 		);
 	}
 
@@ -2867,53 +2871,13 @@ export class SessionManager {
 				}
 			}
 			this.#clearDiskError();
-			if (this.#storage.defersSyncPublish) {
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				// The publish is only queued: record nothing and stay non-current
-				// until the backend confirms (hV-oB). A racing rewrite still
-				// carries the last confirmed token, so the store's queue-time
-				// size check fail-fasts it instead of queueing a second
-				// provisional publish behind the unconfirmed one; a racing
-				// append retries the transcript on the cold path instead of
-				// landing a bare append on a body the backend may still reject.
-				// The success handler below is the single place the replacement
-				// becomes durable state.
-				const { bytes, stamp } = body;
-				const publishedPath = targetPath;
-				this.#confirmDeferredPublish(publishedPath, () => {
-					this.#recordFullRewrite(publishedPath, bytes, stamp);
-					const bodyIsCurrent = this.#entriesRecordedSince(stamp)?.length === 0;
-					if (!bodyIsCurrent) {
-						// Entries raced the unconfirmed publish: the confirmed
-						// body predates them. Stay non-current and re-issue the
-						// full transcript instead of declaring it durable
-						// (rvEW); the re-issued publish carries the
-						// just-confirmed size token, so its queue-time check
-						// passes.
-						this.#fileIsCurrent = false;
-						this.#rewriteRequired = true;
-						this.#rewriteSynchronously();
-						return;
-					}
-					if (!this.#sessionFileRelocating || publishedPath === this.#sessionFile) {
-						this.#fileIsCurrent = true;
-						this.#materializeBreadcrumb();
-						this.#rewriteRequired = false;
-						this.#hasTitleSlot = true;
-					}
-				});
-				return;
-			}
+			if (this.#storage.defersSyncPublish) return this.#confirmDeferredPublish(targetPath, body);
 			this.#recordFullRewrite(targetPath, body.bytes, body.stamp);
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
 			if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
-				this.#fileIsCurrent = true;
-				this.#materializeBreadcrumb();
-				this.#rewriteRequired = false;
-				this.#hasTitleSlot = true;
+				this.#markRewriteCurrent();
 			} else {
 				// Destination body is current on disk; in-memory still needs a
 				// header-cwd rewrite after repoint, but entries are durable.
@@ -2943,12 +2907,7 @@ export class SessionManager {
 		const startEpoch = this.#diskEpoch;
 		await this.#scheduleDiskWork(
 			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					this.#fileIsCurrent = true;
-					this.#materializeBreadcrumb();
-					this.#rewriteRequired = false;
-					this.#hasTitleSlot = true;
-				}
+				if (await this.#runFencedAtomicRewrite(startEpoch)) this.#markRewriteCurrent();
 			},
 			{ epoch: startEpoch },
 		);
@@ -3003,23 +2962,16 @@ export class SessionManager {
 				const body = this.#serializeBody();
 				let ownershipRefused = false;
 				const current = () => !this.#released && this.#diskEpoch === epoch;
-				const options = {
-					expectedSize: this.#expectedDiskSize,
-					requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
-					stageGuard: current,
-					commitGuard: () => {
-						if (!current()) return false;
-						if (this.#publicationRefusal() || this.#relocationOwnershipLost()) {
-							ownershipRefused = true;
-							return false;
-						}
-						return true;
-					},
+				const guardedCommit = () => {
+					if (!current()) return false;
+					if (this.#publicationRefusal() || this.#relocationOwnershipLost()) {
+						ownershipRefused = true;
+						return false;
+					}
+					return true;
 				};
 				try {
-					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(body.lines), options));
+					await this.#writeAtomicBody(sessionFile, body.lines, current, guardedCommit);
 				} catch (error) {
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
@@ -3065,25 +3017,16 @@ export class SessionManager {
 		}
 	}
 
-	/**
-	 * The entries recorded since `stamp`'s body was serialized, when appending
-	 * them is all that body lacks; `undefined` when the journal changed in
-	 * another way since (an entry updated in place, a new title slot or
-	 * header, a replaced history), which only a full rewrite saves.
-	 */
-	#entriesRecordedSince(stamp: SessionBodyStamp): readonly SessionEntry[] | undefined {
+	#matchesJournalPrefix(stamp: SessionBodyStamp): boolean {
 		const entries = this.#entries;
-		if (
-			stamp.entries !== entries ||
-			entries.length < stamp.entryCount ||
-			entries[stamp.entryCount - 1] !== stamp.lastEntry ||
-			stamp.revision !== this.#bodyRevision ||
-			stamp.titleLine !== this.#titleSlotLine() ||
-			stamp.headerLine !== this.#lineFor(this.#header)
-		) {
-			return undefined;
-		}
-		return entries.slice(stamp.entryCount);
+		return (
+			stamp.entries === entries &&
+			entries.length >= stamp.entryCount &&
+			entries[stamp.entryCount - 1] === stamp.lastEntry &&
+			stamp.revision === this.#bodyRevision &&
+			stamp.titleLine === this.#titleSlotLine() &&
+			stamp.headerLine === this.#lineFor(this.#header)
+		);
 	}
 
 	/**
@@ -3103,14 +3046,13 @@ export class SessionManager {
 		) {
 			return false;
 		}
-		const recorded = this.#entriesRecordedSince(stamp);
-		if (!recorded) return false;
+		if (!this.#matchesJournalPrefix(stamp)) return false;
 		// The body and the entries after it hold the whole journal: an entry
 		// recorded before the caller marks the file current appends after them.
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = false;
 		this.#unpublishedRefusedRewrite = false;
-		if (recorded.length > 0) this.#appendEntriesToWriter(recorded);
+		if (this.#entries.length > stamp.entryCount) this.#appendEntriesToWriter(this.#entries.slice(stamp.entryCount));
 		return this.#fileIsCurrent;
 	}
 
@@ -4691,8 +4633,7 @@ export class SessionManager {
 
 			// Rewrite at the new location when the file already existed (update cwd) or
 			// there is in-memory output worth materializing; otherwise stay lazy.
-			const hasAssistant = this.#historyContainsAssistantMessage();
-			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+			if (this.#persist && this.#sessionFile && (sessionFileExisted || this.#entries.some(isAssistantEntry))) {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
 			}
