@@ -915,6 +915,31 @@ describe("per-call model preflight", () => {
 		expect(policy.modelOverride).toEqual(["mock/worker:low"]);
 	});
 
+	it("applies a role selector's level to the role's model, not to a sibling named like the leveled id", async () => {
+		mockDiscovery(AGENT);
+		// `review` is `mock/worker`; the catalog also has the distinct literal `mock/worker:high`.
+		const worker = createMockModel({ id: "worker", reasoning: true });
+		const sibling = createMockModel({ id: "worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		// `mock/worker:high` would run the sibling, so the call is refused instead of switching models.
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" })),
+		).rejects.toThrow(/selects mock\/worker at level high, but "mock\/worker:high" names a different catalog model/);
+	});
+
+	it("expands a role whose value is an OpenRouter route variant with no catalog row of its own", async () => {
+		mockDiscovery(AGENT);
+		const base = createMockModel({ provider: "openrouter", id: "acme/worker" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "openrouter/acme/worker:nitro" } } });
+		Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review" }));
+		expect(policy).toMatchObject({ modelOverride: ["openrouter/acme/worker:nitro"], modelRole: "review" });
+	});
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([

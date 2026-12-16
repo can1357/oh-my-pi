@@ -12,6 +12,7 @@ import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
+	findOpenRouterRouteVariant,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -499,12 +500,24 @@ async function preflightPerCallModel(
 		matchPreferences: structuredClone(getModelMatchPreferences(operatorSettings)),
 	};
 	const role = candidates.length === 1 ? roles[0] : undefined;
-	// Expand once: glob values route ordinary roles but never become per-call candidates.
-	const candidateSources = candidates.map((candidate, index) =>
+	// Expand once: glob values route ordinary roles but never become per-call candidates. A role's `:level`
+	// is the caller's: its value is resolved to a model first, so the level applies to that model and never
+	// turns `<value>:<level>` into a distinct literal catalog id.
+	const roleLevels = candidates.map((candidate, index) =>
+		roles[index] ? splitThinkingSuffix(candidate, 0, MAX_THINKING_SUFFIX_OPTIONS).level : undefined,
+	);
+	const baseSources = candidates.map((candidate, index) =>
 		roles[index]
-			? resolveConfiguredModelPatterns(candidate, operatorSettings).filter(source => !/[*?]/.test(source))
+			? resolveConfiguredModelPatterns(
+					roleLevels[index] ? splitThinkingSuffix(candidate, 0, MAX_THINKING_SUFFIX_OPTIONS).base : candidate,
+					operatorSettings,
+				).filter(source => !/[*?]/.test(source))
 			: [candidate],
 	);
+	const candidateSources = baseSources.map((sources, index) => {
+		const level = roleLevels[index];
+		return level ? sources.map(source => `${source}:${level}`) : sources;
+	});
 	if (candidateSources.every(sources => sources.length === 0)) {
 		fail(
 			`No available approved model matches \`model\` ${JSON.stringify(selector)}. Glob role values never grant per-call models.`,
@@ -547,14 +560,20 @@ async function preflightPerCallModel(
 	const patterns: string[] = [];
 	for (const [index, candidate] of candidates.entries()) {
 		const candidateRole = roles[index];
-		for (const source of candidateSources[index]!) {
+		for (const [sourceIndex, source] of candidateSources[index]!.entries()) {
+			const sourceBase = baseSources[index]![sourceIndex]!;
 			const literal = candidateRole
-				? resolveModelOverride([source], { getAvailable: () => catalog }, undefined, exact).model
+				? resolveModelOverride([sourceBase], { getAvailable: () => catalog }, undefined, exact).model
 				: undefined;
+			// A synthesized OpenRouter route variant (`…:nitro`) has no catalog row: its base row resolves it.
 			const roleChat = literal
-				? chat.filter(model => model.provider === literal.provider && model.id === literal.id)
-				: catalog.some(model => model.id === source)
-					? chat.filter(model => model.id === source)
+				? chat.filter(
+						model =>
+							model.provider === literal.provider &&
+							(model.id === literal.id || findOpenRouterRouteVariant(sourceBase, [model]) !== undefined),
+					)
+				: catalog.some(model => model.id === sourceBase)
+					? chat.filter(model => model.id === sourceBase)
 					: chat;
 			// Role values remain configurable; absent captured preferences cannot inherit later settings.
 			const resolution = candidateRole
