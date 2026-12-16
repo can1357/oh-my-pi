@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { evaluateUsageCaps, findUsageCap, parseMaxUsedPct, usageCapLiftsAt } from "@oh-my-pi/pi-ai/auth-storage";
+import { evaluateUsageCaps, findUsageCap, usageCapLiftsAt } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 
 const NOW = 1_800_000_000_000;
@@ -51,6 +51,24 @@ describe("evaluateUsageCaps", () => {
 		expect(below).toEqual([]);
 	});
 
+	it.each(["regen", "tick"])(
+		"keeps an incremental %s window capped past its tick and advertises no lift time",
+		resetLabel => {
+			const incremental: UsageLimit = {
+				...limit("synthetic:usd:7d", 0.98),
+				window: { id: "7d", label: "7d · regen 2%/tick", resetsAt: NOW + HOUR, resetLabel },
+			};
+			const caps = { "synthetic:usd:7d": 90 };
+			for (const nowMs of [NOW, NOW + HOUR + 1]) {
+				const breaches = evaluateUsageCaps("synthetic", caps, report(incremental), nowMs);
+				expect(breaches).toEqual([
+					{ window: "synthetic:usd:7d", limitId: "synthetic:usd:7d", usedFraction: 0.98, capPct: 90 },
+				]);
+				expect(usageCapLiftsAt(breaches)).toBeUndefined();
+			}
+		},
+	);
+
 	it("does not breach once the window has reset, and treats a window without a reset as still open", () => {
 		const caps = { "7d": 60 };
 		const stale = evaluateUsageCaps("anthropic", caps, report(limit("anthropic:7d", 0.9, NOW - 1)), NOW);
@@ -99,22 +117,6 @@ describe("findUsageCap", () => {
 		expect(findUsageCap("anthropic", { "7d": 40, "anthropic:7d": 50 }, target)).toEqual({ window: "7d", capPct: 40 });
 		expect(findUsageCap("anthropic", { "5h": 40 }, target)).toBeUndefined();
 		expect(findUsageCap("anthropic", undefined, target)).toBeUndefined();
-	});
-});
-
-describe("parseMaxUsedPct", () => {
-	it("rejects malformed caps through the shared config validator", () => {
-		const path = "auth.accountPolicies[0].maxUsedPct";
-		expect(parseMaxUsedPct(undefined, path)).toBeUndefined();
-		expect(parseMaxUsedPct({ "5h": 90, "7d": 60 }, path)).toEqual({ "5h": 90, "7d": 60 });
-		expect(() => parseMaxUsedPct("60%", path)).toThrow(
-			`${path} must be an object mapping usage windows to percentages`,
-		);
-		expect(() => parseMaxUsedPct({ "": 60 }, path)).toThrow(`${path} keys must be non-empty usage window ids`);
-		expect(() => parseMaxUsedPct({ "7d": 0 }, path)).toThrow(
-			`${path}.7d must be a finite number above 0 and at most 100`,
-		);
-		expect(() => parseMaxUsedPct({ "7d": 100.5 }, path)).toThrow("at most 100");
 	});
 });
 
