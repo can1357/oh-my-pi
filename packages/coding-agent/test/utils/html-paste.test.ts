@@ -99,12 +99,29 @@ describe("htmlToPaste", () => {
 		["display:block;display:initial", "firstsecondlast"],
 		["display:block;display:unset", "firstsecondlast"],
 		["display:inline!important;display:revert", "firstsecondlast"],
+		["display:inline;display:/* override */block", "first\nsecond\nlast"],
+		["display:inline;display:block !important /* end */;display:inline", "first\nsecond\nlast"],
+		["display:inline;/* ;display:inline!important; */display/**/:block", "first\nsecond\nlast"],
+		["display:block;display:in/**/line", "first\nsecond\nlast"],
+		["font-family:'/*';display:inline;display:/* note */block", "first\nsecond\nlast"],
+		["display:block;--label:';display:inline;'", "first\nsecond\nlast"],
 	])("uses the effective line break for %s", (style, text) => {
 		const html = `<div style="white-space:pre">first<div style="${style}">second</div>last</div>`;
 		expect(htmlToPaste(html)).toEqual([text]);
 	});
 
 	it.each([
+		[
+			'<section style="white-space:pre">first<div style="display:inherit">second</div>last</section>',
+			"first\nsecond\nlast",
+		],
+		['<body style="white-space:pre">a<span style="display:inherit">b</span>c</body>', "a\nb\nc"],
+		['<pre>a<section>b<span style="display:inherit">c</span>d</section>e</pre>', "ab\nc\nde"],
+		['<pre>a<section style="display:inline">b<div style="display:inherit">c</div></section>d</pre>', "abcd"],
+		[
+			'<p>x</p><section><span style="white-space:pre;display:inherit">a<span style="display:inherit">b</span>c</span></section>',
+			"x\n\na\nb\nc",
+		],
 		['<pre>first<div style="display:inline;display:revert">second</div>last</pre>', "first\nsecond\nlast"],
 		['<pre>first<span style="display:block;display:revert">second</span>last</pre>', "firstsecondlast"],
 		['<pre>a<span style="display:inline">b<div style="display:inherit">c</div></span>d</pre>', "abcd"],
