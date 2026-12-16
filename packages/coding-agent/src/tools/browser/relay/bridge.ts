@@ -118,7 +118,7 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
-	/** Tabs whose downloads this connection listens for, each named by an `OMP.armDownloads` from its omp tab worker. */
+	/** Tabs whose downloads the omp tab worker on this connection awaits now. Its last `OMP.armDownloads` armed each. */
 	readonly downloadTabs = new Set<string>();
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
@@ -593,7 +593,7 @@ export class RelayBridge {
 	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
-	/** Download events for tabs no connection drives right now, for the next worker that arms the tab. */
+	/** Download events that came while the tab had no armed worker, kept for the next worker that arms the tab. */
 	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
@@ -2915,10 +2915,11 @@ export class RelayBridge {
 	}
 
 	/**
-	 * Answer `OMP.armDownloads` (`{ targetId, armed, wait?, frames?, filename? }`) from the worker driving the tab. Arming (a wait
-	 * or a run in flight) lets Chrome's downloads that fit the tab be attributed to it. A wait also lets the tab's site
-	 * start several downloads without Chrome's prompt, answering the setting (`{ setting }`, an
+	 * Answer `OMP.armDownloads` (`{ targetId, armed, wait?, frames?, filename?, leaving? }`) from the worker driving the
+	 * tab. Arming (a wait or a run in flight) lets Chrome's downloads that fit the tab be attributed to it. A wait also
+	 * lets the tab's site start several downloads without Chrome's prompt, answering the setting (`{ setting }`, an
 	 * `AutomaticDownloadsSetting` or null), and names the tab's next download `filename` (relative to Chrome's folder).
+	 * A worker that is closing sends `leaving`.
 	 */
 	async #armDownloads(conn: CdpConnection, msg: CdpCommand): Promise<void> {
 		const found = this.#downloadTab(conn, msg);
@@ -2931,12 +2932,13 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		// An unarmed worker stopped listening, and its socket lingers through its teardown. A PDF completing in
-		// that gap waits for the next worker instead of dying with the outgoing one.
+		// Only an armed worker, with a run in flight or a wait pending, is sure to take a download. A worker between
+		// runs may be closing with its socket still open. The relay also holds a download that comes then.
 		if (armed) conn.downloadTabs.add(tab.tabKey);
 		else conn.downloadTabs.delete(tab.tabKey);
-		// A worker arming the tab listens. It takes what came while no worker listened, once it is still fresh.
-		const held = this.#heldTabEvents.get(tab.tabKey);
+		// Every other `OMP.armDownloads` comes from a worker that listens. It takes the held events that are still
+		// fresh. A leaving worker takes none. A download it heard between runs stays for the worker that replaces it.
+		const held = !armed && params.leaving === true ? undefined : this.#heldTabEvents.get(tab.tabKey);
 		if (held) {
 			this.#heldTabEvents.delete(tab.tabKey);
 			const now = Date.now();
@@ -3150,8 +3152,9 @@ export class RelayBridge {
 		const drivers = this.#tabDrivers(tabKey);
 		for (const conn of drivers) this.#emit(conn, method, event);
 		if (method !== "OMP.download" || drivers.some(conn => conn.downloadTabs.has(tabKey))) return;
-		// Chrome detached the tab for its PDF viewer and the worker left, while a client that only discovers tabs may
-		// still hold sessions on it. The next worker that arms the tab gets the event.
+		// The tab has no armed worker here. Chrome detached it for its PDF viewer and the worker left, or the worker
+		// is between runs. The next `OMP.armDownloads` for the tab gets the event. A worker that heard the event above
+		// ignores the repeat of an ended download.
 		const now = Date.now();
 		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
 		held.push({ method, params: event, at: now });

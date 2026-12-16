@@ -2348,12 +2348,12 @@ describe("RelayBridge downloads", () => {
 		expect(events(worker, "OMP.download")).toHaveLength(2);
 	});
 
-	it("holds a download that completes after its worker disarmed, until the next worker arms the tab", async () => {
+	it("holds a download that completes after its worker said it is leaving, until the next worker arms the tab", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
 		const [, outgoingConn] = await driveTab(bridge, ext, 1);
 		await arm(bridge, outgoingConn, 1);
-		// The outgoing worker disarmed (its DownloadManager closed) but its socket lingers through the teardown.
-		await arm(bridge, outgoingConn, 1, { armed: false });
+		// The outgoing worker closed its DownloadManager, and its socket lingers through the teardown.
+		await arm(bridge, outgoingConn, 1, { armed: false, leaving: true });
 		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
 		await fromExt(bridge, ext, {
 			t: "download",
@@ -2362,6 +2362,27 @@ describe("RelayBridge downloads", () => {
 		// The outgoing socket still hears it as a driver, and the relay also holds it for the next worker.
 		const [worker, workerConn] = await driveTab(bridge, ext, 1);
 		await arm(bridge, workerConn, 1);
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ targetId: pageId(1), download: { state: "in_progress" } },
+			{ targetId: pageId(1), download: { state: "complete", filename: "/d/export.csv" } },
+		]);
+	});
+
+	it("keeps a download that ended between runs for the worker that replaces the one that heard it", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [outgoing, outgoingConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, outgoingConn, 1);
+		// The run ended. The worker still listens, and it closes before another run reads the download.
+		await arm(bridge, outgoingConn, 1, { armed: false });
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/export.csv" }),
+		});
+		await arm(bridge, outgoingConn, 1, { armed: false, leaving: true });
+		expect(events(outgoing, "OMP.download")).toHaveLength(2);
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1, { armed: false });
 		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
 			{ targetId: pageId(1), download: { state: "in_progress" } },
 			{ targetId: pageId(1), download: { state: "complete", filename: "/d/export.csv" } },
@@ -2378,10 +2399,13 @@ describe("RelayBridge downloads", () => {
 		});
 		// The tab sat with its completed download past the hold, and no later download event pruned it.
 		setSystemTime(new Date(Date.now() + 6 * 60_000));
-		const [worker, workerConn] = await driveTab(bridge, ext, 1);
-		await arm(bridge, workerConn, 1);
-		expect(events(worker, "OMP.download")).toEqual([]);
-		setSystemTime();
+		try {
+			const [worker, workerConn] = await driveTab(bridge, ext, 1);
+			await arm(bridge, workerConn, 1);
+			expect(events(worker, "OMP.download")).toEqual([]);
+		} finally {
+			setSystemTime();
+		}
 	});
 });
 

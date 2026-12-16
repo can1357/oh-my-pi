@@ -441,6 +441,20 @@ describe("browser open options CDP helpers", () => {
 		expect(await downloads.wait()).toMatchObject({ state: "blocked", error: "FILE_BLOCKED" });
 	});
 
+	it("tells the relay it is leaving when the tab closes with a run in flight, and stays unarmed after", async () => {
+		const { downloads, sent } = fakeRelayDownloads();
+		await downloads.start();
+		downloads.setRunActive(true);
+		expect(sent.at(-1)?.params).toMatchObject({ targetId: "PAGEx.1", armed: true });
+		downloads.disarm();
+		const left = { method: "OMP.armDownloads", params: { targetId: "PAGEx.1", armed: false, leaving: true } };
+		expect(sent.at(-1)).toMatchObject(left);
+		// The run the close cut off ends during the teardown and tells the relay nothing more.
+		const count = sent.length;
+		downloads.setRunActive(false);
+		expect(sent).toHaveLength(count);
+	});
+
 	it("fails a relay wait at once when Chrome's multiple-downloads setting blocks the site", async () => {
 		const { downloads, sent } = fakeRelayDownloads(method =>
 			method === "OMP.armDownloads"
