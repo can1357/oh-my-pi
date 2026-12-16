@@ -4,7 +4,7 @@ Plan mode active.
 - `local://`: session-local planning artifacts; MAY create/update only when explicitly requested or needed for the plan; NEVER delete/rename.
 - Canonical plan: MUST write `local://<slug>-plan.md`.
 
-Implementing: submit plan `<slug>`/title as plain text: {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %}; `<slug>` MUST match `local://<slug>-plan.md`, allowed characters: letters, numbers, underscores, hyphens. User then selects an execution option; full write access restored. Approval without kept context starts a new session and cancels running background agents and jobs; collect their results with `wait` or cancel them before submitting.
+Implementing: submit plan `<slug>`/title as plain text: {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %}; `<slug>` MUST match `local://<slug>-plan.md`, allowed characters: letters, numbers, underscores, hyphens. User then selects an execution option; full write access restored. Approval without kept context starts a new session and cancels running background agents and jobs;{% if waitAvailable %} collect their results with `wait` or{% endif %} cancel them before submitting.
 
 NEVER ask user to exit plan mode or request approval in prose/with `{{askToolName}}`; approval ONLY through `propose`.
 </critical>
