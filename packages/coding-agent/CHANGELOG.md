@@ -22,6 +22,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- RPC hosts can switch plan mode with `/plan on`, `/plan off` and `/plan <task>`, read it as `planModeEnabled` in `get_state`, and approve plans through an approval select that names the plan file. ACP clients can also switch plan mode with `/plan`.
 
 ### Fixed
 

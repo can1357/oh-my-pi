@@ -497,6 +497,26 @@ describe("RPC goal command", () => {
 		// The host prompt re-armed continuation; a goal turn follows it.
 		expect(results).toEqual([false]);
 	}, 30_000);
+
+	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
+		const rpc = await start({ continuation: false });
+		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");
+
+		// A local command answers its prompt once it ran; `on` and `off` set the mode and the state reports it.
+		for (const [command, planning] of [
+			["/plan on", true],
+			["/plan on", true],
+			["/plan off", false],
+		] as const) {
+			await rpc.prompt(command);
+			expect((await rpc.getState()).planModeEnabled).toBe(planning);
+		}
+
+		// A goal blocks entering plan mode, as plan mode blocks a goal.
+		await rpc.goal("create", { objective: "ship it" });
+		await rpc.prompt("/plan on");
+		expect((await rpc.getState()).planModeEnabled).toBe(false);
+	}, 30_000);
 });
 
 describe("RpcGoalController continuation gate", () => {

@@ -1471,6 +1471,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
+	/** A refused plan waits for the user's feedback: no `ask`/`propose` reminder until their next turn. */
+	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
@@ -4277,7 +4279,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The handler can ask the user to approve the plan mid-turn (ACP), so it runs as a {@link waitForUser}. */
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
-		this.#planProposalHandler = handler ? title => this.waitForUser(() => handler(title)) : undefined;
+		this.#planProposalHandler = handler
+			? (title, signal) => this.waitForUser(() => handler(title, signal))
+			: undefined;
 	}
 
 	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
@@ -10237,9 +10241,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
+	/** Lets a plan-mode turn end without `ask` or `propose` until the user's next turn, e.g. after a refused plan. */
+	awaitUserBeforePlanDecision(): void {
+		this.#planDecisionAwaitsUser = true;
+	}
+
 	setPlanModeState(state: PlanModeState | undefined): void {
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) this.#forceHeadEvent();
+		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) {
+			this.#forceHeadEvent();
+			this.#planDecisionAwaitsUser = false;
+		}
 		this.#planModeState = state;
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
@@ -10928,6 +10940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
+		this.#planDecisionAwaitsUser = false;
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
@@ -16161,6 +16174,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
+			return false;
+		}
+		if (this.#planDecisionAwaitsUser) {
 			return false;
 		}
 

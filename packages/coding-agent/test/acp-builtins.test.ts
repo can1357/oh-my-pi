@@ -8,6 +8,7 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -288,7 +289,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/plan",
 		"/loop",
 		"/hotkeys",
 		"/extensions",
@@ -1168,5 +1168,69 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		expect(await run("/context", runtime)).toEqual(CONSUMED);
 		expect(output[0]).toContain("tokens");
 		expect(output[0].split("\n").length).toBeGreaterThan(1);
+	});
+});
+
+describe("/plan in text-mode hosts", () => {
+	/** A host runtime whose plan mode records every switch the command asks for. */
+	function planRuntime(options: { goal?: boolean; restrict?: boolean; noPlanMode?: boolean } = {}) {
+		const settings = Settings.isolated();
+		const output: string[] = [];
+		const switches: boolean[] = [];
+		let planning = false;
+		const session = {
+			settings,
+			restrictToolNames: options.restrict === true,
+			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
+			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
+		};
+		const runtime = {
+			session,
+			settings,
+			output: (text: string) => {
+				output.push(text);
+			},
+			setPlanMode: options.noPlanMode
+				? undefined
+				: async (enabled: boolean) => {
+						switches.push(enabled);
+						planning = enabled;
+					},
+		} as unknown as Parameters<typeof run>[1];
+		return { runtime, output, switches };
+	}
+
+	it("switches once for repeated on and off requests", async () => {
+		const { runtime, switches } = planRuntime();
+		for (const command of ["/plan on", "/plan on", "/plan off", "/plan off"]) {
+			expect(await run(command, runtime)).toEqual(CONSUMED);
+		}
+		expect(switches).toEqual([true, false]);
+	});
+
+	it("toggles on a bare /plan and plans a task given as arguments", async () => {
+		const { runtime, switches } = planRuntime();
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+		expect(switches).toEqual([true, false, true]);
+	});
+
+	it.each([
+		["plan.enabled is off", { goal: false, restrict: false, disabled: true }, "plan.enabled"],
+		["a goal is active", { goal: true, restrict: false, disabled: false }, "goal"],
+		["tools are restricted", { goal: false, restrict: true, disabled: false }, "--no-tools"],
+	])("refuses to enter when %s", async (_case, options, reason) => {
+		const { runtime, output, switches } = planRuntime(options);
+		if (options.disabled) cfgPlanEnabled.set(runtime.settings, false);
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain(reason);
+		expect(switches).toEqual([]);
+	});
+
+	it("reports plan mode as unavailable where the host has none", async () => {
+		const { runtime, output } = planRuntime({ noPlanMode: true });
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("not available");
 	});
 });

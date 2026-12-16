@@ -507,6 +507,12 @@ remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
 
+`planModeEnabled` reports whether plan mode is on. Prompting `/plan on` or
+`/plan off` sets it and does nothing when it already has that value; a bare
+`/plan` toggles it, and `/plan <task>` turns it on and prompts the task.
+Entering is refused while `plan.enabled` is off, in a `--no-tools` session, or
+while a goal is set.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -544,6 +550,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeEnabled": false,
 	"tokensPerSecond": null,
 	"fastModeActive": false,
+	"planModeEnabled": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
@@ -1394,6 +1401,15 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `toolCallId` is the inner call's id, which has no `tool_execution_start`
      of its own, so hosts show the prompt on the `parentToolCallId` call. A
      direct call's `toolCallId` is the one on its `tool_execution_start`.
+     A plan approval (sent when the agent calls `propose` in plan mode) is an
+     approval select whose title previews the plan's first lines and whose
+     options are `Approve and execute` and `Refine plan`. It also carries
+     `planFilePath`, the plan file's absolute path, so hosts can open the
+     whole plan. Only the approve option approves, and the plan file as it
+     is on disk at that moment is the plan the agent executes. Any other
+     answer, a dismissal, or a cancellation keeps plan mode on, and the agent
+     ends its turn and waits for the user's next message before revising the
+     plan.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support

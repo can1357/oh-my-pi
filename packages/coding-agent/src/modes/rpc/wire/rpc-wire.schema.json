@@ -2794,6 +2794,11 @@
 					"type": "boolean",
 					"default": false
 				},
+				"planModeEnabled": {
+					"type": "boolean",
+					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"default": false
+				},
 				"slowModeSupported": {
 					"type": "boolean",
 					"description": "`/slow` applies to the active model.",
@@ -5654,6 +5659,10 @@
 				"parentToolCallId": {
 					"type": "string",
 					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
+				},
+				"planFilePath": {
+					"type": "string",
+					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
 				},
 				"timeout": {
 					"type": "integer"

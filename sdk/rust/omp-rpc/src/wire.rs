@@ -3247,6 +3247,9 @@ pub struct SessionState {
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
 	pub fast_mode_active: bool,
+	/// Plan mode is on; `/plan on` and `/plan off` switch it.
+	#[serde(rename = "planModeEnabled", default = "default_session_state_plan_mode_enabled")]
+	pub plan_mode_enabled: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -4853,6 +4856,9 @@ pub struct SelectUiRequest {
 	/// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
+	/// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	#[serde(rename = "planFilePath", default, skip_serializing_if = "Option::is_none")]
+	pub plan_file_path: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -6520,6 +6526,10 @@ fn default_session_state_fast_mode_enabled() -> bool {
 }
 
 fn default_session_state_fast_mode_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_plan_mode_enabled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 

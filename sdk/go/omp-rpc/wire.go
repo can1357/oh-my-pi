@@ -2609,6 +2609,8 @@ type SessionState struct {
 	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
 	FastModeEnabled       bool     `json:"fastModeEnabled"`
 	FastModeActive        bool     `json:"fastModeActive"`
+	// Plan mode is on; `/plan on` and `/plan off` switch it.
+	PlanModeEnabled bool `json:"planModeEnabled"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2657,6 +2659,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
+	d.defaulted("planModeEnabled", &out.PlanModeEnabled, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
@@ -6082,7 +6085,9 @@ type SelectUiRequest struct {
 	ToolCallID *string `json:"toolCallId,omitempty"`
 	// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
 	ParentToolCallID *string `json:"parentToolCallId,omitempty"`
-	Timeout          *int64  `json:"timeout,omitempty"`
+	// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	PlanFilePath *string `json:"planFilePath,omitempty"`
+	Timeout      *int64  `json:"timeout,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -6105,6 +6110,7 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("approval", &out.Approval)
 	d.optional("toolCallId", &out.ToolCallID)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
+	d.optional("planFilePath", &out.PlanFilePath)
 	d.optional("timeout", &out.Timeout)
 	if d.err != nil {
 		return d.err

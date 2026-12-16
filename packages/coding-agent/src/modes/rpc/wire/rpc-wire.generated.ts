@@ -527,6 +527,8 @@ export interface SessionState {
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled?: boolean;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -1438,6 +1440,8 @@ export interface SelectUiRequest {
 	toolCallId?: string;
 	/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
 	parentToolCallId?: string;
+	/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+	planFilePath?: string;
 	timeout?: number;
 }
 
