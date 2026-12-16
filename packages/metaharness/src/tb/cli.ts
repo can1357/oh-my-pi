@@ -16,8 +16,7 @@ const FLASH_POOL = [
 	"openrouter/deepseek/deepseek-v4-flash-0731",
 	"openrouter/deepseek/deepseek-v4-flash",
 	"openrouter/nvidia/nemotron-3.5-lightning",
-	"openrouter/poolside/laguna-s-2.1",
-	"openrouter/tencent/hy3",
+	"openrouter/tencent/hy4-flash",
 	"openrouter/stepfun/step-3.7-flash",
 ];
 
