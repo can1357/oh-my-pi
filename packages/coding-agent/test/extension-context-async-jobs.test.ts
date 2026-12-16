@@ -25,6 +25,7 @@ import { resolveArtifactSpillThreshold } from "@oh-my-pi/pi-coding-agent/tools/o
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { noopContextActions, noopExtensionActions } from "./helpers/sdk-bare-session";
 
 function createRunner(asyncJobs?: ExtensionAsyncJobAccess): ExtensionRunner {
 	const runtime = { flagValues: new Map(), pendingProviderRegistrations: [] } as unknown as ExtensionRuntime;
@@ -171,6 +172,37 @@ describe("ExtensionContext.startAsyncJob", () => {
 
 		await deliveries;
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ status: "failed", errorText: "3 tests failed" });
+	});
+
+	it("rejects restart inside a managed job without waiting for the host", async () => {
+		const ctx = await extensionContext();
+		const pendingRestart = Promise.withResolvers<void>();
+		const restart = vi.fn(() => pendingRestart.promise);
+		session!.extensionRunner!.initialize(
+			noopExtensionActions(),
+			{ ...noopContextActions(), restart },
+			undefined,
+			undefined,
+			"tui",
+		);
+		const deliveries = captureDeliveries(1);
+		const jobId = ctx.startAsyncJob!("remote restart", async () => {
+			try {
+				await ctx.restart();
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
+			throw new Error("host restart unexpectedly returned");
+		});
+
+		// Delivery proves the managed job settled even though its host restart would never resolve.
+		const [entry] = await deliveries;
+		expect(restart).not.toHaveBeenCalled();
+		expect(entry).toMatchObject({
+			jobId,
+			result: expect.stringContaining("ctx.restart() cannot be awaited"),
+		});
+		expect(session!.asyncJobManager!.getJob(jobId)?.status).toBe("completed");
 	});
 
 	it("gives a job started from an advisor-scoped context to the session's agent", async () => {

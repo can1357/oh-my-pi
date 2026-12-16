@@ -234,7 +234,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 		// for the fallback. The guard instead rejects and lets the broker finish the edit.
 		await edit(targetPath, "PUT 1-1:", "+export const enabled = true;");
 		expect(restartCalls).toBe(0);
-		expect(restartError).toContain("ctx.restart() cannot be awaited from a tool or agent-loop event handler");
+		expect(restartError).toContain("ctx.restart() cannot be awaited");
 		expect(fs.readFileSync(targetPath, "utf8")).toBe("export const enabled = true;\n");
 	});
 
