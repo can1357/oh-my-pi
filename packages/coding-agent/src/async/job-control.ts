@@ -72,14 +72,13 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
 }
 
 /**
- * Settled jobs owned by `ownerId` whose completion was accepted but has not
+ * Settled jobs among `jobs` (one owner's rows) whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members held while
  * a job of their wave is still running (see {@link AsyncJob.deliveryGroup}).
  */
-export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
-	const jobs = manager.getAllJobs({ ownerId });
+export function undeliveredJobs(manager: AsyncJobManagerApi, jobs: readonly AsyncJob[]): AsyncJob[] {
 	const open = openWaves(jobs);
 	return jobs.filter(
 		job =>
