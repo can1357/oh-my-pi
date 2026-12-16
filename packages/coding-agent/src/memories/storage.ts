@@ -266,8 +266,8 @@ export function clearMemoryData(db: Database, cwd: string): void {
 
 /**
  * Record threads under their project scope ({@link normalizeScopeCwd} of the cwd their session header names). A thread
- * whose directory is gone keeps the scope it was filed under, and an extracted output that moves into another scope
- * marks that scope's consolidation dirty.
+ * whose directory is gone keeps the scope it was filed under, and a thread that moves into another scope marks that
+ * scope's consolidation dirty: for its extracted output, or for a consolidation still pending under the scope it left.
  */
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
 	if (threads.length === 0) return;
@@ -299,11 +299,17 @@ WHERE t.id = ?
 			// checkout), so it cannot be re-rooted any more. That is no evidence that the thread changed projects: it keeps the
 			// scope it was filed under. A directory that exists is a project of its own, as after a session's `/move`.
 			const filedUnder = before && before.cwd !== scope && !fs.existsSync(row.cwd) ? before.cwd : scope;
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind);
 			// An extracted output that moves into another scope (a worktree's rows re-keyed onto the primary checkout)
 			// now belongs to that scope's consolidation, which nothing else marks dirty: the output is not re-extracted.
-			if (before?.sourceUpdatedAt != null && before.cwd !== filedUnder) {
-				markMovedOutput(db, filedUnder, before.sourceUpdatedAt);
+			// A scope's consolidation that is still pending moves too, even when no output survives (a stage-1 no_output
+			// queues an empty-input cleanup under the old key).
+			const movedWork =
+				before && before.cwd !== filedUnder
+					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
+					: null;
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind);
+			if (movedWork !== null) {
+				markMovedOutput(db, filedUnder, movedWork);
 			}
 		}
 	});
@@ -318,9 +324,9 @@ WHERE t.id = ?
  * own checkout only, while claims and the listing of a consolidation read the whole table, so the rows an earlier version
  * filed under a worktree's own path (a worktree that has not started since) would be extracted into the primary
  * checkout's scope yet stay out of its listing, and that consolidation would run without them. They move onto the
- * primary checkout's scope with the rules of {@link upsertThreads}: a directory that is gone keeps its filing, and an
- * extracted output that moves marks the target scope's consolidation dirty. Rows under their own scope are not written,
- * and each distinct stored cwd is resolved once, not once per row.
+ * primary checkout's scope with the rules of {@link upsertThreads}: a directory that is gone keeps its filing, and a
+ * move marks the target scope's consolidation dirty for the extracted output or the pending consolidation it carries.
+ * Rows under their own scope are not written, and each distinct stored cwd is resolved once, not once per row.
  */
 export function rekeyStoredThreads(db: Database): void {
 	const moves: Array<[from: string, to: string]> = [];
@@ -337,9 +343,9 @@ WHERE t.cwd = ?
 	const move = db.prepare("UPDATE threads SET cwd = ? WHERE cwd = ?");
 	const tx = db.transaction(() => {
 		for (const [from, to] of moves) {
-			const sourceUpdatedAt = newestOutput.get(from)?.sourceUpdatedAt ?? null;
+			const movedWork = newestOutput.get(from)?.sourceUpdatedAt ?? pendingScopeConsolidation(db, from) ?? null;
 			move.run(to, from);
-			if (sourceUpdatedAt !== null) markMovedOutput(db, to, sourceUpdatedAt);
+			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
@@ -520,6 +526,23 @@ WHERE kind = ? AND job_key = ?
 		GLOBAL_KIND,
 		globalJobKey(cwd),
 	);
+}
+
+/**
+ * The input watermark of the consolidation `scope` was queued for, read at the key it was filed under (`global:<scope>`,
+ * not the scope it normalizes to now), when that job is still dirty (has work its last success does not cover); undefined
+ * otherwise. An older version filed threads and their consolidation under a cwd that normalizes elsewhere now (a
+ * worktree's own path, a Windows path with forward slashes): the work must move with the rows, or nothing ever runs it.
+ */
+function pendingScopeConsolidation(db: Database, scope: string): number | undefined {
+	const job = db
+		.prepare<{ input_watermark: number | null; last_success_watermark: number | null }, [string, string]>(
+			"SELECT input_watermark, last_success_watermark FROM jobs WHERE kind = ? AND job_key = ?",
+		)
+		.get(GLOBAL_KIND, `global:${scope}`);
+	if (job?.input_watermark == null) return undefined;
+	if (job.last_success_watermark !== null && job.input_watermark <= job.last_success_watermark) return undefined;
+	return job.input_watermark;
 }
 
 /**

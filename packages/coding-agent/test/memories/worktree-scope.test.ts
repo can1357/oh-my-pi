@@ -829,6 +829,61 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		},
 	);
 
+	it.each([
+		["pending", 2000, 1500, "claimed"],
+		["finished", 2000, 2000, "skipped_not_dirty"],
+	] as const)(
+		"carries a scope's %s consolidation over when a thread without an output re-keys onto the primary checkout",
+		(_label, inputWatermark, lastSuccessWatermark, expectedKind) => {
+			const db = openMemoryDb(":memory:");
+			try {
+				// The primary checkout consolidated and has nothing pending.
+				enqueueGlobalWatermark(db, 1000, main);
+				consolidate(db, main, 5000);
+				expect(claimKind(db, main, 5001)).toBe("skipped_not_dirty");
+				// An older version filed the thread under the worktree's own path and keyed the consolidation by that cwd. Stage
+				// 1 found nothing to keep (no output row), yet the scope may still owe a cleanup: an empty-input run removes a
+				// summary its threads no longer produce.
+				db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+				db.run(
+					"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', ?, ?, ?)",
+					["memory_consolidate_global", `global:${worktree}`, 3, inputWatermark, lastSuccessWatermark],
+				);
+
+				rekeyStoredThreads(db);
+
+				// The pending work under the old key moves to the scope the thread lands in; a finished job leaves it alone.
+				expect(db.query("SELECT cwd FROM threads WHERE id = 'old'").get()).toEqual({ cwd: expectedScopeKey(main) });
+				expect(claimKind(db, main, 5002)).toBe(expectedKind);
+			} finally {
+				closeMemoryDb(db);
+			}
+		},
+	);
+
+	it("carries a scope's pending consolidation over when a startup moves a thread without an output", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			enqueueGlobalWatermark(db, 1000, main);
+			consolidate(db, main, 5000);
+			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run(
+				"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', ?, ?, ?)",
+				["memory_consolidate_global", `global:${worktree}`, 3, 2000, 1500],
+			);
+			expect(claimKind(db, main, 5001)).toBe("skipped_not_dirty");
+
+			upsertThreads(db, [
+				{ id: "old", updatedAt: 1000, rolloutPath: "/old.jsonl", cwd: worktree, sourceKind: "cli" },
+			]);
+
+			expect(db.query("SELECT cwd FROM threads WHERE id = 'old'").get()).toEqual({ cwd: expectedScopeKey(main) });
+			expect(claimKind(db, main, 6000)).toBe("claimed");
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("records the threads of a startup when another session commits while it looks up their previous scope", () => {
 		const file = temp.join("agent.db");
 		const db = openMemoryDb(file);
