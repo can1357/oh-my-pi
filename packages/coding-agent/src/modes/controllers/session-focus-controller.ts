@@ -265,6 +265,7 @@ export class SessionFocusController {
 			let shown: ShownByRebuild | undefined;
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
+				this.ctx.eventController.noteEmitted(target, event);
 				const streamMessage = target.agent.state.streamMessage;
 				return this.#runSerialized(generation, async () => {
 					if (shown?.(event, arrival)) return;

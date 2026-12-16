@@ -101,6 +101,30 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
 	});
 
+	it("keeps a TTSR-rewound request in the turn when its rerun clears the rewind before the reply's links resolve", async () => {
+		const links = Promise.withResolvers<ReadonlyMap<string, string>>();
+		vi.spyOn(fixture.mode, "resolveAssistantMessageLinkHrefs").mockImplementation(() => links.promise);
+		const controller = fixture.mode.eventController;
+		await send({ type: "agent_start" });
+		await send({ type: "message_start", message: reply([], "stop") });
+		ttsrRewind(true);
+		// The session emits without awaiting the view: the rerun starts (clearing the rewind) while the
+		// rewound reply's link check is still pending.
+		const draftEnd = controller.dispatchSessionEvent({
+			type: "message_end",
+			message: answer("see [notes](docs/notes.md)", "aborted", 200),
+		});
+		ttsrRewind(false);
+		links.resolve(new Map());
+		await draftEnd;
+		await send(
+			{ type: "message_start", message: reply([], "stop") },
+			{ type: "message_end", message: answer("final", "stop", 300) },
+		);
+
+		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
+	});
+
 	it("shows a TTSR-rewound request's usage on its own reply when the rerun never comes", async () => {
 		await send({ type: "agent_start" });
 		ttsrRewind(true);

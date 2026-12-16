@@ -817,8 +817,8 @@ describe("TTSR interrupt retry", () => {
 			return { ...bundle, coordinator, task, cancelled };
 		};
 
-		// Cancellations after the reminder was saved are saved too (a hidden record replay honors); earlier ones
-		// leave no reminder, so replay already ends the turn on the aborted reply.
+		// Every cancellation is saved (a hidden record replay honors), including one before the reminder was
+		// saved: a parked view catching up keeps its pending tally and must still see the turn end there.
 		const savedCancellations = ({ host }: { host: TtsrCoordinatorHost }) =>
 			(host.sessionManager.appendCustomMessageEntry as Mock<(...args: unknown[]) => string>).mock.calls.filter(
 				([customType]) => customType === "ttsr-rewind-cancelled",
@@ -839,7 +839,9 @@ describe("TTSR interrupt retry", () => {
 		await dropped.task(AbortSignal.abort());
 		expect(dropped.scheduleAgentContinue).not.toHaveBeenCalled();
 		expect(dropped.cancelled()).toBe(1);
-		expect(savedCancellations(dropped)).toEqual([]);
+		expect(savedCancellations(dropped)).toEqual([
+			["ttsr-rewind-cancelled", "", false, undefined, "agent", undefined, true],
+		]);
 
 		// An abort during the retry task's delay skips the task before it runs. The rewind ends there:
 		// the aborted reply that may still be unwinding must not read as rewound when it lands.
@@ -847,6 +849,7 @@ describe("TTSR interrupt retry", () => {
 		abortedInDelay.schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
 		expect(abortedInDelay.cancelled()).toBe(1);
 		expect(abortedInDelay.coordinator.abortPending).toBe(false);
+		expect(savedCancellations(abortedInDelay)).toHaveLength(1);
 	});
 
 	it("appends the injection only after the interrupted run settles its aborted tail", async () => {

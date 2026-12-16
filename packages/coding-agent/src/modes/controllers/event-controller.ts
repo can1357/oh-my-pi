@@ -558,6 +558,9 @@ export class EventController {
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
+	// Replies a pending TTSR rewind interrupted, noted as the session emits them: the session does not await
+	// the view, so the rerun can clear its pending rewind before the serialized handler reads it.
+	readonly #rewoundReplies = new WeakSet<AgentMessage>();
 	/**
 	 * The newest standalone usage row's step and the signal that captions it (`display.stepSummaries`), set
 	 * where the row is presented and taken at `turn_end`.
@@ -1561,6 +1564,7 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
+		this.noteEmitted(this.ctx.viewSession, event);
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
@@ -1569,6 +1573,21 @@ export class EventController {
 			if (subscription && !subscription.live) return;
 			await this.handleEvent(event);
 		});
+	}
+
+	/**
+	 * Record, as `session` emits `event`, whether a pending TTSR rewind interrupted the reply it ends. Call it
+	 * synchronously from the session listener, before queueing the event behind in-flight handlers.
+	 */
+	noteEmitted(session: AgentViewSession, event: AgentSessionEvent): void {
+		if (
+			event.type === "message_end" &&
+			event.message.role === "assistant" &&
+			event.message.stopReason === "aborted" &&
+			session.isTtsrAbortPending
+		) {
+			this.#rewoundReplies.add(event.message);
+		}
 	}
 
 	/**
@@ -2746,7 +2765,7 @@ export class EventController {
 			} else {
 				// The turn ended without running these calls. What happens next
 				// decides whether their cards should vanish or stay:
-				//   • TTSR rewind — known NOW via `isTtsrAbortPending` — re-runs the
+				//   • TTSR rewind (known at emit time, see noteEmitted) re-runs the
 				//     turn and re-streams fresh cards, so retract the uncommitted
 				//     never-run cards here and swallow the synthetic completions
 				//     agent-loop emits for them, else the call renders twice (#6879).
@@ -2758,7 +2777,8 @@ export class EventController {
 				//     failure stays visible; `#handleAutoRetryStart` removes them only
 				//     if a retry actually supersedes them (Codex review on #6881).
 				const supersededByRewind =
-					this.ctx.streamingMessage.stopReason === "aborted" && this.ctx.viewSession.isTtsrAbortPending;
+					this.ctx.streamingMessage.stopReason === "aborted" &&
+					(this.#rewoundReplies.has(event.message) || this.ctx.viewSession.isTtsrAbortPending);
 				if (supersededByRewind) {
 					streaming.rewound.set(true);
 					for (const [toolCallId, tool] of Array.from(this.ctx.pendingTools.entries())) {

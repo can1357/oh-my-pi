@@ -913,8 +913,8 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					onSkip: () => this.#cancelRetryIfCurrent(retryToken, injection !== undefined),
-					onError: () => this.#cancelRetryIfCurrent(retryToken, injection !== undefined),
+					onSkip: () => this.#cancelRetryIfCurrent(retryToken),
+					onError: () => this.#cancelRetryIfCurrent(retryToken),
 				});
 			},
 			{
@@ -929,32 +929,30 @@ export class TtsrCoordinator {
 
 	/**
 	 * Drops a scheduled interrupt retry: clears the abort latch and its pending injections, reports the
-	 * rewind cancelled (the rewound request stays the last of its turn), then resumes. Once the rewind's
-	 * reminder is saved, a hidden record saves the cancellation too, so a transcript replay ends the turn there.
+	 * rewind cancelled (the rewound request stays the last of its turn), then resumes. A hidden record saves
+	 * the cancellation too, so a transcript replay (including a parked view's catch-up) ends the turn there.
 	 */
-	#cancelRetry(reminderSaved = false): void {
+	#cancelRetry(): void {
 		this.#abortPending = false;
 		this.#pendingInjections = [];
 		this.#pendingExcerpts = {};
 		this.#dropLoopToolBuckets();
-		if (reminderSaved) {
-			this.#host.sessionManager.appendCustomMessageEntry(
-				TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
-				"",
-				false,
-				undefined,
-				"agent",
-				undefined,
-				true,
-			);
-		}
+		this.#host.sessionManager.appendCustomMessageEntry(
+			TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+			"",
+			false,
+			undefined,
+			"agent",
+			undefined,
+			true,
+		);
 		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
 		this.resolveResume();
 	}
 
 	/** {@link cancelRetry} unless a newer interrupt took over the retry; then only resumes. */
-	#cancelRetryIfCurrent(retryToken: number, reminderSaved = false): void {
-		if (this.#retryToken === retryToken) this.#cancelRetry(reminderSaved);
+	#cancelRetryIfCurrent(retryToken: number): void {
+		if (this.#retryToken === retryToken) this.#cancelRetry();
 		else this.resolveResume();
 	}
 }

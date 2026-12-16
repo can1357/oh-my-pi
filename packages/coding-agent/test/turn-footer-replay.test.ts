@@ -273,6 +273,70 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
 	});
+	it("looks past a context-excluded row flushed between a TTSR-rewound reply and its reminder", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				// A background tan dispatched mid-run: its breadcrumb is drawn when the run ends, before the rerun.
+				{
+					role: "custom",
+					customType: "background-tan-dispatch",
+					content: "Audit the docs.",
+					display: true,
+					excludeFromContext: true,
+					attribution: "agent",
+					timestamp: AT + 1_200,
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("final", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+	});
+	it("keeps the turn open past a context-excluded row while the pending rewind's reminder is unsaved", async () => {
+		const ctx = createInteractiveModeContext({
+			session: { isStreaming: false, isTtsrAbortPending: true, ttsrAbortTarget: AT + 1_000 },
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const controller = new EventController(ctx);
+		ctx.eventController = controller;
+		controller.resetTranscriptAnchors();
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				{
+					role: "custom",
+					customType: "background-tan-dispatch",
+					content: "Audit the docs.",
+					display: true,
+					excludeFromContext: true,
+					attribution: "agent",
+					timestamp: AT + 1_200,
+				} as unknown as AgentMessage,
+			],
+		} as unknown as SessionContext);
+		const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers()).toEqual([]);
+
+		await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+	});
 	it("closes the turn on a TTSR-rewound reply whose rerun never came", () => {
 		const render = (after: AgentMessage[]) => {
 			const ctx = createInteractiveModeContext();

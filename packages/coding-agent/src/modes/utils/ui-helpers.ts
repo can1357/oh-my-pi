@@ -344,7 +344,8 @@ export function imageLinksForMessage(
  * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
  * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
  * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
- * turn did end. A voice turn saved while the rerun waits is display-only and is looked past. The reminder is
+ * turn did end. A row outside the model's context saved while the rerun waits (a voice turn, a background
+ * dispatch breadcrumb) is looked past; a saved rewind cancellation is not. The reminder is
  * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
  * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
  */
@@ -357,7 +358,14 @@ function rewoundByStreamRule(
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
-		if (message.role === "toolResult" || message.role === "developer" || isLiveTranscriptMessage(message)) continue;
+		if (message.role === "toolResult" || message.role === "developer") continue;
+		if (
+			message.role === "custom" &&
+			message.excludeFromContext === true &&
+			message.customType !== TTSR_REWIND_CANCELLED_MESSAGE_TYPE
+		) {
+			continue;
+		}
 		return (
 			message.role === "custom" &&
 			message.customType === "ttsr-injection" &&

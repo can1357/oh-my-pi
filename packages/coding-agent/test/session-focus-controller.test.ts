@@ -77,6 +77,7 @@ function makeHarness(
 		unsubscribe: () => counts.unsubscribe++,
 		eventController: {
 			handleEvent: async (event: unknown) => log.handled.push(event),
+			noteEmitted() {},
 			resetTranscriptAnchors: () => counts.resetAnchors++,
 			watchRequests() {},
 			restorePendingReply() {},
