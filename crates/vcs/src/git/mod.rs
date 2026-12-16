@@ -58,9 +58,10 @@ impl GitRepo {
 	/// A `.git` entry only counts when its resolved git dir contains `HEAD`;
 	/// unpopulated `.git` directories are skipped, as `git rev-parse` does.
 	/// Returns `Ok(None)` when `dir` is outside any git repository, or when a
-	/// `.git` pointer file is unreadable due to permissions (matching the
-	/// historical wrapper, which treated that as "not a repo" rather than an
-	/// error).
+	/// `.git` marker or its metadata is unreadable due to permissions (matching
+	/// the historical wrapper, which treated that as "not a repo" rather than
+	/// an error). An inaccessible nested boundary ends the walk instead of
+	/// adopting an enclosing repository.
 	pub fn discover(dir: &Path) -> Result<Option<Self>> {
 		let Some(info) = discover_info(dir)? else {
 			return Ok(None);
@@ -199,7 +200,15 @@ fn discover_info_with(dir: &Path, git_dirs: bool) -> Result<Option<GitRepoInfo>>
 /// The repository holding `current` (an absolute path), up its parents as
 /// spelled. With `git_dirs`, a git directory on the way (git's
 /// `is_git_directory`) is the repository, with no work tree.
-fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
+fn walk_up(current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
+	walk_up_with(current, git_dirs, |path| std::fs::metadata(path))
+}
+
+fn walk_up_with(
+	mut current: PathBuf,
+	git_dirs: bool,
+	metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<GitRepoInfo>> {
 	let info = |repo_root: PathBuf, git_entry_path: PathBuf, git_dir: PathBuf| {
 		let common_dir = resolve_common_dir(&git_dir);
 		let is_reftable = read_optional(&common_dir.join("config"))
@@ -215,9 +224,14 @@ fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> 
 	};
 	loop {
 		let git_entry_path = current.join(".git");
-		// Historically a marker (or its HEAD) that cannot be inspected is
-		// skipped. Only errors *reading a gitfile* affect the whole walk.
-		match git_dir_at(&git_entry_path, |p| Ok(std::fs::metadata(p).ok())) {
+		// An absent or invalid marker is skipped, as git does. Permission
+		// failures are different: an inaccessible repository here must not be
+		// mistaken for a folder of an enclosing repository.
+		match git_dir_at(&git_entry_path, |p| match metadata(p) {
+			Ok(meta) => Ok(Some(meta)),
+			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(err),
+			Err(_) => Ok(None),
+		}) {
 			Ok(Some(git_dir)) => return Ok(Some(info(current, git_entry_path, git_dir))),
 			Ok(None) => {},
 			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
@@ -517,6 +531,33 @@ mod tests {
 		assert!(worktree_common_dir_at(&nested).is_err());
 		let info = discover_info(&nested).unwrap().expect("enclosing checkout");
 		assert_eq!(info.repo_root, std::path::absolute(temp.path()).unwrap());
+	}
+
+	#[test]
+	fn discovery_rejects_an_inaccessible_nested_repository_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		run_git(temp.path(), &["init", "-q", "-b", "main"]);
+		let nested = temp.path().join("service");
+		let project = nested.join("project");
+		fs::create_dir_all(&project).unwrap();
+		fs::create_dir(nested.join(".git")).unwrap();
+		let blocked = nested.join(".git/HEAD");
+		fs::write(&blocked, "ref: refs/heads/main\n").unwrap();
+
+		// A non-root process gets EACCES for HEAD below a mode-000 `.git`. Inject
+		// that metadata failure so this regression also runs as root.
+		let found = walk_up_with(project, true, |path| {
+			if path == blocked {
+				Err(std::io::ErrorKind::PermissionDenied.into())
+			} else {
+				fs::metadata(path)
+			}
+		})
+		.unwrap();
+		assert!(
+			found.is_none(),
+			"inaccessible nested repository fell through to the parent: {found:?}"
+		);
 	}
 
 	#[test]
