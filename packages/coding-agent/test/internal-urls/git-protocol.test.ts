@@ -278,6 +278,59 @@ describe("GitProtocolHandler", () => {
 		expect(image.content.some(block => block.type === "image")).toBe(true);
 	});
 
+	describe("git show JSON selectors", () => {
+		const fixture = '{"items":[1,2,3],"label":"paper receipt"}';
+		const uri = "git://show/main:nested/data.json";
+		let read: ReadTool;
+
+		beforeEach(async () => {
+			await Bun.write(path.join(repoDir, "nested/data.json"), fixture);
+			git(repoDir, "add", "nested/data.json");
+			git(repoDir, "commit", "-m", "Add JSON fixture");
+			read = new ReadTool({
+				cwd: repoDir,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated(),
+			});
+		});
+
+		it.each([
+			["q=keys", JSON.stringify(["items", "label"], null, 2)],
+			["query=.label&raw=true", "paper receipt"],
+		])("applies ?%s to the committed file under its URL identity", async (query, expected) => {
+			const target = `${uri}?${query}`;
+			const result = await read.execute("show-json", { path: target });
+			expect(result.content).toEqual([{ type: "text", text: expected }]);
+			expect(result.details?.meta?.source).toEqual({ type: "internal", value: target });
+		});
+
+		it("reports invalid git show JSON filters as jq errors", async () => {
+			await expect(read.execute("show-invalid-filter", { path: `${uri}?q=%5B` })).rejects.toThrow(
+				/Failed to execute JSON query:/,
+			);
+		});
+
+		it("rejects a directory instead of running jq over its listing", async () => {
+			await expect(read.execute("show-directory-query", { path: "git://show/main:nested?q=keys" })).rejects.toThrow(
+				/not a directory/,
+			);
+		});
+
+		it("does not treat a query with unrelated keys as a JSON selector", async () => {
+			const result = await read.execute("show-unrelated-query", { path: `${uri}?q=keys&download=1:raw` });
+			expect(result.content).toContainEqual({ type: "text", text: fixture });
+		});
+
+		it("retains git log's own limit query when read through the same tool", async () => {
+			const result = await read.execute("log-limit", { path: "git://log/main?limit=1" });
+			const text = result.content.find(block => block.type === "text")?.text;
+			expect(text).toContain("Add JSON fixture");
+			expect(text).not.toContain("Update README on main");
+		});
+	});
+
 	it("rejects git://show with a missing revision, an option-like revision, or a path absent at the revision", async () => {
 		await expect(resolve("git://show/:README.md")).rejects.toThrow("expected git://show/<rev>:<path>");
 		await expect(resolve("git://show/nonexistent:README.md")).rejects.toThrow("Git revision not found: nonexistent");

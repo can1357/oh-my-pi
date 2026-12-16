@@ -1068,7 +1068,9 @@ async function resolveShow(
 			const listing = formatDirectoryListing(
 				entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
 			);
-			return resource(listing, "text/plain");
+			const directory = resource(listing, "text/plain");
+			directory.isDirectory = true;
+			return directory;
 		}
 		case VcsTreeNodeKind.Submodule:
 			return resource(`Submodule (gitlink) at ${shown} (${rev})`, "text/plain");

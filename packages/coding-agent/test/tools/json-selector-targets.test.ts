@@ -107,6 +107,23 @@ describe("JSON selector target admission", () => {
 		});
 	});
 
+	it("queries a located skill file while preserving its internal source identity", async () => {
+		const filePath = path.join(dir, "SKILL.md");
+		await Bun.write(filePath, "---\nname: selector\ndescription: JSON selector fixture\n---\nBody\n");
+		await Bun.write(path.join(dir, "config.json"), '{"label":"paper receipt","items":[1,2,3]}');
+		const skillReader = new ReadTool(
+			toolSession(dir, {
+				skills: [
+					{ name: "selector", description: "JSON selector fixture", filePath, baseDir: dir, source: "project" },
+				],
+			}),
+		);
+		const uri = "skill://selector/config.json?q=.label&raw=true";
+		const result = await skillReader.execute("skill-json", { path: `${uri}:raw` });
+		expect(textOf(result).trim()).toBe("paper receipt");
+		expect(result.details?.meta?.source).toEqual({ type: "internal", value: uri });
+	});
+
 	it("queries a local URL backup while preserving its internal source identity", async () => {
 		const options = { getArtifactsDir: () => dir, getSessionId: () => "backup-query" };
 		await Bun.write(resolveLocalUrlToPath("local://config.json.bak", options), '{"ok":true}');
