@@ -1003,12 +1003,23 @@ describe("AgentSession retry fallback", () => {
 		) {
 			const advance = frozenClock();
 			let primaryDown = true;
+			let fallbackRejects = false;
+			// What the Anthropic wire reports for a revoked key.
+			const revokedKey = await AIError.finalize(
+				new AIError.AnthropicApiError(
+					401,
+					'401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+					new Headers(),
+				),
+				{ api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
+			);
 			const run = h.fallback({
 				model: MINI,
 				chains: [SONNET],
 				settings: { "retry.fallbackRevertPolicy": revertPolicy, "providers.cacheRetention": "short" },
 				respond: (model, { context }) => {
 					if (sel(model) === MINI && primaryDown) return RATE_LIMITED;
+					if (sel(model) === SONNET && fallbackRejects) return finalizedErrorStream(model, revokedKey);
 					// What the SDK's main-loop stream wrapper does for every request.
 					run.session.startCacheWarming(model, context, {});
 					// A reply that names the model that served it confirms that model's cache entry.
@@ -1042,6 +1053,10 @@ describe("AgentSession retry fallback", () => {
 			primaryDown = false;
 			return {
 				session: run.session,
+				/** Makes every later fallback request fail as a revoked key does: terminal, nothing suppressed. */
+				rejectFallback() {
+					fallbackRejects = true;
+				},
 				/** Models requested by the latest `promptAfter`. */
 				async promptAfter(elapsedMs: number, text: string): Promise<string[]> {
 					advance(elapsedMs);
@@ -1141,24 +1156,23 @@ describe("AgentSession retry fallback", () => {
 			const run = await fallBackWithCachedPrompt();
 			// A pool-restricted session rejects, rather than returns nothing, once the fallback's last
 			// permitted account is gone; the recovered primary must still be restored.
-			const getApiKey = h.registry.getApiKey.bind(h.registry);
-			const spy = vi
-				.spyOn(h.registry, "getApiKey")
-				.mockImplementation((model, sessionId, options) =>
-					model.provider === "anthropic"
-						? Promise.reject(
-								new AIError.MissingApiKeyError(
-									model.provider,
-									`No API key for provider: ${model.provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-								),
-							)
-						: getApiKey(model, sessionId, options),
-				);
+			const lease = h.authStorage.sessions.restrict("anthropic", run.session.sessionId, []);
 			try {
 				expect(await run.promptAfter(1_000, "Primary recovered, fallback pool empty: revert")).toEqual([MINI]);
 			} finally {
-				spy.mockRestore();
+				h.authStorage.sessions.unrestrict("anthropic", run.session.sessionId, lease);
 			}
+		});
+
+		it("leaves a fallback whose last turn failed terminally even while its prompt cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			// A revoked key: the fallback still has a key string, the 401 is not retried, and a one-entry
+			// chain has no later candidate, so nothing suppresses the fallback's selector.
+			run.rejectFallback();
+			expect(await run.promptAfter(1_000, "Primary recovered, cache warm: stay")).toEqual([SONNET]);
+			expect(lastAssistant(run.session).stopReason).toBe("error");
+
+			expect(await run.promptAfter(1_000, "Fallback failed: revert")).toEqual([MINI]);
 		});
 
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {

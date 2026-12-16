@@ -1995,6 +1995,14 @@ export class TurnRecovery {
 		return id;
 	}
 
+	/** True when the session's newest reply came from `model` and ended in an error. */
+	#lastReplyFailedOn(model: Model): boolean {
+		const latest = this.#host.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		return latest?.stopReason === "error" && latest.provider === model.provider && latest.model === model.id;
+	}
+
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
 		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
 	}
@@ -3166,10 +3174,15 @@ export class TurnRecovery {
 		// and the primary would re-write the whole prefix, so stay until the entry the last served turn left
 		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
 		// last served turn even while the warmer keeps the entry alive. A fallback that cannot serve holds
-		// nothing: recovery suppressed it (it failed since), or it has no credential left, which the prompt's
-		// own key check would fail on before anything could suppress it. An account-pooled session reports
-		// that last case as a MissingApiKeyError; an abort still rejects through.
-		if (revertPolicy === "cache-expiry" && !this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
+		// nothing: recovery suppressed it (it failed since), its newest reply is a terminal error that
+		// suppressed nothing (a revoked key's 401 on a chain with no later candidate), or it has no credential
+		// left, which the prompt's own key check would fail on before anything could suppress it. An
+		// account-pooled session reports that last case as a MissingApiKeyError; an abort still rejects through.
+		if (
+			revertPolicy === "cache-expiry" &&
+			!this.#host.modelRegistry.isSelectorSuppressed(currentSelector) &&
+			!this.#lastReplyFailedOn(currentModel)
+		) {
 			const warmUntil = this.#host.servedPromptCacheExpiry?.();
 			if (warmUntil !== undefined && Date.now() < warmUntil) {
 				const fallbackKey = await this.#host.modelRegistry
