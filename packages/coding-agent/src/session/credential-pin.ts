@@ -10,11 +10,13 @@
  * session (it has the highest recent burn), cold-missing the entire prefix.
  *
  * These helpers close the loop through the session file itself: after each
- * assistant turn the serving account is recorded as a `credential_pin` entry,
- * and on session adoption the pin is matched against the stored accounts and
- * seeded back into the auth store with the session's effective last-use
+ * assistant turn (and on `/session pin` / `/session unpin`) the serving
+ * account is recorded as a `credential_pin` entry, and on session adoption the
+ * pin is matched against the stored accounts and seeded back into the auth
+ * store. An automatic pin is seeded with the session's effective last-use
  * timestamp, so the provider's warm-window semantics still decide whether to
- * stick or re-rank.
+ * stick or re-rank; a pin the user chose is restored as an explicit pin, which
+ * ranking never moves.
  */
 
 import type { AuthStorage } from "./auth-storage";
@@ -54,11 +56,11 @@ export function credentialPinHash(provider: string, identity: CredentialPinIdent
 }
 
 /**
- * Record the account that served the latest assistant turn for `provider`.
- * Appends a `credential_pin` entry only when the account differs from the
- * branch's latest pin, so steady-state sessions add a single entry; the
- * effective last-use time is derived from later assistant turns on read
- * (see `SessionManager.getCredentialPins`).
+ * Record the account that serves `provider` for this session and whether the
+ * user chose it. Appends a `credential_pin` entry only when the account or its
+ * explicitness differs from the branch's latest pin, so steady-state sessions
+ * add a single entry; the effective last-use time is derived from later
+ * assistant turns on read (see `SessionManager.getCredentialPins`).
  */
 export function recordCredentialPin(
 	authStorage: AuthStorage,
@@ -69,19 +71,35 @@ export function recordCredentialPin(
 	const identity = authStorage.oauth.identity(provider, sessionId);
 	if (!identity) return;
 	const hash = credentialPinHash(provider, identity);
-	if (!hash || sessionManager.getCredentialPins().get(provider)?.hash === hash) return;
-	sessionManager.appendCredentialPin(provider, hash);
+	if (!hash) return;
+	const explicit = authStorage.sessions.sticky?.(provider, sessionId)?.explicit === true;
+	const latest = sessionManager.getCredentialPins().get(provider);
+	if (latest?.hash === hash && latest.explicit === explicit) return;
+	sessionManager.appendCredentialPin(provider, hash, { explicit });
+}
+
+/**
+ * Record that the user dropped their explicit pin for `provider`: the latest
+ * pin is re-appended as automatic, so a resume restores warm-cache affinity
+ * only instead of the user's former choice.
+ */
+export function recordCredentialUnpin(sessionManager: SessionManager, provider: string): void {
+	const latest = sessionManager.getCredentialPins().get(provider);
+	if (latest?.explicit) sessionManager.appendCredentialPin(provider, latest.hash);
 }
 
 /**
  * Re-pin the accounts recorded in the session file onto the auth store's
  * session stickiness. No-op per provider when the account is gone (logged out)
  * or when a live sticky for another account exists (same-process
- * branch/session switches must not clobber fresher routing). A sticky for the
- * same account whose last use predates the pin is advanced to the pin's time:
- * the persisted sticky is written lazily, so the session file can be newer.
- * Seeds with the session's effective last-use time so stale resumes still fall
- * through to usage ranking.
+ * branch/session switches must not clobber fresher routing).
+ *
+ * An explicit file pin is restored as an explicit pin (unless the live sticky
+ * already holds it explicitly). An automatic one is seeded with the session's
+ * effective last-use time so stale resumes still fall through to usage
+ * ranking; a sticky for the same account whose last use predates the pin is
+ * advanced to the pin's time, since the persisted sticky is written lazily and
+ * the session file can be newer.
  */
 export function seedCredentialPins(authStorage: AuthStorage, sessionManager: SessionManager, sessionId: string): void {
 	for (const [provider, pin] of sessionManager.getCredentialPins()) {
@@ -90,7 +108,14 @@ export function seedCredentialPins(authStorage: AuthStorage, sessionManager: Ses
 		const match = accounts.find(account => credentialPinHash(provider, account) === pin.hash);
 		if (!match) continue;
 		const active = accounts.find(account => account.active);
-		if (active && (active !== match || (active.lastUsedAtMs ?? 0) >= pin.lastUsedAt)) continue;
+		if (active && active !== match) continue;
+		if (pin.explicit) {
+			if (authStorage.sessions.sticky?.(provider, sessionId)?.explicit !== true) {
+				authStorage.sessions.pin(provider, sessionId, match.credentialId);
+			}
+			continue;
+		}
+		if (active && (active.lastUsedAtMs ?? 0) >= pin.lastUsedAt) continue;
 		authStorage.sessions.pin(provider, sessionId, match.credentialId, {
 			restoredAtMs: pin.lastUsedAt,
 		});

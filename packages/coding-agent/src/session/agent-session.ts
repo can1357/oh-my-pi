@@ -472,7 +472,7 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
-import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
+import { recordCredentialPin, recordCredentialUnpin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
@@ -8868,8 +8868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
 		this.#maintenance.cancelSpeculation();
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
-		this.#syncAgentSessionId();
+		this.#rotateProviderSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
 		return {
@@ -8877,6 +8876,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			closedProviderSessions,
 		};
+	}
+
+	/**
+	 * Move the provider-facing session id to a fresh one so providers start a new exchange. Automatic
+	 * account affinity stays with the old id (the new one re-ranks); accounts the user pinned follow it.
+	 */
+	#rotateProviderSessionId(): void {
+		const previousSessionId = this.sessionId;
+		this.#freshProviderSessionId = Bun.randomUUIDv7();
+		this.#syncAgentSessionId();
+		this.#modelRegistry.authStorage.sessions.inherit(
+			previousSessionId,
+			this.sessionId,
+			(_provider, explicit) => explicit,
+		);
 	}
 
 	/**
@@ -8958,8 +8972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history server-side starts a brand-new exchange rather than resuming the
 		// context we just dropped (mirrors freshSession()).
 		this.#closeAllProviderSessions("reset context");
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
-		this.#syncAgentSessionId();
+		this.#rotateProviderSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
 
@@ -18746,7 +18759,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	pinCurrentProviderOAuthAccount(credentialId: number): boolean {
 		const provider = this.model?.provider;
 		if (!provider || this.isStreaming) return false;
-		return this.#modelRegistry.authStorage.sessions.pin(provider, this.sessionId, credentialId);
+		const authStorage = this.#modelRegistry.authStorage;
+		if (!authStorage.sessions.pin(provider, this.sessionId, credentialId)) return false;
+		recordCredentialPin(authStorage, this.sessionManager, this.sessionId, provider);
+		return true;
 	}
 
 	/**
@@ -18760,7 +18776,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessions = this.#modelRegistry.authStorage.sessions;
 		// Seams without the read-only sticky view cannot tell a pin from warm affinity; release whatever is held.
 		if (sessions.sticky && sessions.sticky(provider, this.sessionId)?.explicit !== true) return false;
-		return sessions.release(provider, this.sessionId);
+		if (!sessions.release(provider, this.sessionId)) return false;
+		recordCredentialUnpin(this.sessionManager, provider);
+		return true;
 	}
 
 	/**
