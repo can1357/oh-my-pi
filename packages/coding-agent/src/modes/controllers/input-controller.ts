@@ -276,6 +276,28 @@ function parsePythonCommandInput(text: string): { code: string; isExcluded: bool
 	return { code, isExcluded: prefixLength === 2 };
 }
 
+/**
+ * Whether the draft opens with a collapsed paste. Its submitted text then starts with the
+ * paste's content, so a leading `!` or `$ ` (Markdown's `![alt](url)`) was pasted, not typed:
+ * the composer showed no shell or Python mode for it.
+ */
+function opensWithPaste(richText: RichText | undefined): boolean {
+	if (richText === undefined) return false;
+	for (const part of flattenRichText(richText)) {
+		if (typeof part === "string" || part.type === "md") {
+			if ((typeof part === "string" ? part : part.data).trim()) return false;
+			continue;
+		}
+		return part.type === "paste";
+	}
+	return false;
+}
+
+/** Whether a submitted draft runs as a `!` shell or `$` Python command rather than going out as a message. */
+function isCommandDraft(text: string, richText: RichText | undefined): boolean {
+	return (text.startsWith("!") || parsePythonCommandInput(text) !== undefined) && !opensWithPaste(richText);
+}
+
 /** Run a teardown abort that must never throw (Esc / Ctrl+C path). A thrown
  *  error is logged at debug instead of silently swallowed, so a failing abort
  *  stays diagnosable without disturbing teardown ordering. */
@@ -1586,12 +1608,7 @@ export class InputController {
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.isBtwFocused &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1604,12 +1621,7 @@ export class InputController {
 
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.tangentFocus !== undefined &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
@@ -1785,7 +1797,7 @@ export class InputController {
 					this.ctx.composer.setText("");
 					return;
 				}
-				if (text.startsWith("!") || parsePythonCommandInput(text)) {
+				if (isCommandDraft(text, richText)) {
 					this.ctx.showStatus("Local execution is host-only during a collab session");
 					this.ctx.composer.setText("");
 					return;
@@ -1843,7 +1855,8 @@ export class InputController {
 			}
 
 			// Handle bash command (! for normal, !! for excluded from context)
-			if (text.startsWith("!")) {
+			const pastedSigil = opensWithPaste(richText);
+			if (text.startsWith("!") && !pastedSigil) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
@@ -1864,7 +1877,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = parsePythonCommandInput(text);
+			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(text);
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -2202,7 +2215,7 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
+		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
