@@ -179,6 +179,43 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 	});
 
+	it.skipIf(process.platform === "win32")("keeps lessons when both memory roots name the same file", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		fs.writeFileSync(
+			rollout,
+			[
+				{ type: "session", id: "thread-w", cwd: worktree },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Shared lesson" });
+		const synthetic = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, synthetic), "learned.md");
+		initRepository(path.join(synthetic, ".git"));
+		const targetFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+		fs.symlinkSync(sourceFile, targetFile);
+
+		await startIn();
+
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Shared lesson");
+		expect(fs.readFileSync(targetFile, "utf8")).toContain("Shared lesson");
+	});
+
 	it("keeps project lessons in place when only one session moves to another repository", async () => {
 		const other = path.join(path.dirname(main), "b-app");
 		initRepository(path.join(other, ".git"));

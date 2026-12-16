@@ -674,6 +674,10 @@ WHERE kind = ? AND job_key = ? AND ownership_token = ?
 	return true;
 }
 
+function currentThreadScope(db: Database, threadId: string, claimedScope: string): string {
+	return db.prepare<{ cwd: string }, [string]>("SELECT cwd FROM threads WHERE id = ?").get(threadId)?.cwd ?? claimedScope;
+}
+
 export function markStage1SucceededWithOutput(
 	db: Database,
 	params: {
@@ -703,7 +707,9 @@ ON CONFLICT(thread_id) DO UPDATE SET
 WHERE excluded.source_updated_at >= stage1_outputs.source_updated_at
 `).run(threadId, sourceUpdatedAt, rawMemory, rolloutSummary, rolloutSlug, nowSec);
 
-		enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
+		enqueueGlobalWatermark(db, sourceUpdatedAt, currentThreadScope(db, threadId, cwd), {
+			forceDirtyWhenNotAdvanced: true,
+		});
 		return true;
 	});
 	return tx() as boolean;
@@ -718,7 +724,9 @@ export function markStage1SucceededNoOutput(
 		if (!completeOwnedStage1Job(db, threadId, ownershipToken, nowSec)) return false;
 
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id = ?").run(threadId);
-		enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
+		enqueueGlobalWatermark(db, sourceUpdatedAt, currentThreadScope(db, threadId, cwd), {
+			forceDirtyWhenNotAdvanced: true,
+		});
 		return true;
 	});
 	return tx() as boolean;

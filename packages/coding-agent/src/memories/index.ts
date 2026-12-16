@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { readOptionalText } from "../utils/optional-text";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -1655,11 +1656,12 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 	await Bun.write(filePath, `${out.join("\n")}\n`);
 }
 
-async function readTextIfPresent(filePath: string): Promise<string | undefined> {
+async function samePhysicalFile(source: string, target: string): Promise<boolean> {
 	try {
-		return await Bun.file(filePath).text();
+		const [sourceStat, targetStat] = await Promise.all([fs.stat(source), fs.stat(target)]);
+		return sourceStat.dev === targetStat.dev && sourceStat.ino === targetStat.ino;
 	} catch (error) {
-		if (isEnoent(error)) return undefined;
+		if (isEnoent(error)) return false;
 		throw error;
 	}
 }
@@ -1683,13 +1685,16 @@ async function migrateLearnedLessons(agentDir: string, moves: MemoryScopeMove[])
 			await fs.mkdir(path.dirname(target), { recursive: true });
 			await withFileLock(first, () =>
 				withFileLock(second, async () => {
-					const sourceText = await readTextIfPresent(source);
+					const sourceText = await readOptionalText(source);
 					if (sourceText === undefined) return;
-					const targetText = await readTextIfPresent(target);
+					const targetText = await readOptionalText(target);
 					if (targetText === undefined) {
 						await fs.rename(source, target);
 						return;
 					}
+					// Case-insensitive filesystems and path aliases can name one file through two
+					// different roots. Merging it into itself and removing the source would delete it.
+					if (await samePhysicalFile(source, target)) return;
 					const lines = sourceText.split("\n");
 					for (const line of lines.toReversed()) {
 						if (line.trimStart().startsWith("- ")) await appendLearnedLine(target, line);

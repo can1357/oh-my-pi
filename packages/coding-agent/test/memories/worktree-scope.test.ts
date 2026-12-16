@@ -1028,6 +1028,45 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("routes an in-flight extraction completion to the thread's re-keyed scope", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [{ id: "a", updatedAt: 1000, rolloutPath: "/a.jsonl", cwd: source, sourceKind: "cli" }]);
+			const [claim] = claimStage1Jobs(db, {
+				nowSec: 1001,
+				threadScanLimit: 10,
+				maxRolloutsPerStartup: 1,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 0,
+				leaseSeconds: 60,
+				runningConcurrencyCap: 1,
+				workerId: "test",
+			});
+			expect(claim.cwd).toBe(synthetic);
+			initRepository(path.join(synthetic, ".git"));
+			rekeyStoredThreads(db);
+
+			expect(
+				markStage1SucceededWithOutput(db, {
+					threadId: claim.threadId,
+					ownershipToken: claim.ownershipToken,
+					sourceUpdatedAt: claim.sourceUpdatedAt,
+					rawMemory: "A memory",
+					rolloutSummary: "A summary",
+					rolloutSlug: "a",
+					nowSec: 1002,
+					cwd: claim.cwd,
+				}),
+			).toBe(true);
+			expect(claimKind(db, source, 1003)).toBe("claimed");
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("re-keys a synthetic scope from its original cwd when another repository claims that path", () => {
 		const file = temp.join("provenance.db");
 		const legacy = new Database(file);
