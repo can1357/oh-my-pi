@@ -71,6 +71,7 @@
 - Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 - Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
 - Added the Hopscotch provider, an OpenAI-compatible gateway whose live roster lists `<serving-provider>/<model>` ids. Sign in with `/login hopscotch` or set `HOPSCOTCH_API_KEY`.
+- Added the Hopscotch provider, an OpenAI-compatible gateway whose live roster lists `<serving-provider>/<model>` ids. Sign in with `/login hopscotch` or set `HOPSCOTCH_API_KEY`. ([#23168](https://github.com/can1357/oh-my-pi/pull/23168) by [@robpalumbowow](https://github.com/robpalumbowow))
 
 ## [19.8.6] - 2026-12-20
 
