@@ -21,7 +21,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgRetryUsageAwareFallback, cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -1278,6 +1278,56 @@ describe("AgentSession retry fallback", () => {
 				}
 			},
 		);
+
+		it("stays when the fallback's priority-tier request goes out under the API key that served the entry", async () => {
+			const auth = h.authStorage;
+			// The subscription is refused fast mode, so a priority request takes the login API key while an
+			// untiered lookup would take the subscription.
+			await auth.credentials.set("anthropic", [
+				{
+					type: "oauth",
+					access: "account-max-access",
+					refresh: "account-max-refresh",
+					expires: Date.now() + 24 * 60 * 60_000,
+					accountId: "account-max",
+				},
+				{ type: "api_key", key: "sk-ant-api-console", source: "login" },
+			]);
+			const rows = auth.credentials.list("anthropic");
+			const oauthId = rows.find(row => row.credential.type === "oauth")!.id;
+			const apiKeyId = rows.find(row => row.credential.type === "api_key")!.id;
+			const sonnetId = SONNET.slice(SONNET.indexOf("/") + 1);
+			try {
+				expect(
+					await auth.limits.markServiceTierUnavailable("anthropic", {
+						credentialId: oauthId,
+						serviceTier: "priority",
+						modelId: sonnetId,
+					}),
+				).toBe(true);
+				const run = await fallBackWithCachedPrompt("cache-expiry", undefined, apiKeyId);
+				run.session.setServiceTierFamily("anthropic", "priority");
+				auth.keys.removeRuntime("anthropic");
+
+				expect(await run.promptAfter(1_000, "Primary recovered, priority request on the API key")).toEqual([
+					SONNET,
+				]);
+			} finally {
+				auth.keys.setRuntime("anthropic", "anthropic-test-key");
+				await auth.credentials.remove("anthropic");
+			}
+		});
+
+		it("leaves a fallback the fail-closed usage preflight refuses even while its prompt cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			cfgRetryUsageAwareFallback.override(run.session.settings, true);
+			cfgRetryUsageReservePolicy.override(run.session.settings, "fail-closed");
+			// The fallback's account entered reserve after it served the cached turn; the primary is healthy.
+			stubAnthropicUsage(h.registry, reserveUsage);
+
+			expect(await run.promptAfter(1_000, "Primary recovered, fallback in reserve: revert")).toEqual([MINI]);
+			expect(sel(run.session.model!)).toBe(MINI);
+		});
 
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");

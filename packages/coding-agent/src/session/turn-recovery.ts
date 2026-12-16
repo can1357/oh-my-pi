@@ -2005,6 +2005,34 @@ export class TurnRecovery {
 		return latest?.stopReason === "error" && answers(latest, model);
 	}
 
+	/**
+	 * True when the usage preflight would not plainly accept the next request to `model`: its usage is
+	 * depleted, or in reserve without the user's `confirm` approval, so a `fail-closed` policy refuses it and
+	 * the others move it off or ask. A failed health lookup reads as accepted, as the preflight fails open.
+	 */
+	async #usagePreflightDiverts(model: Model, signal?: AbortSignal): Promise<boolean> {
+		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
+		let health: ModelUsageHealth;
+		try {
+			health = await this.#host.modelRegistry.authStorage.health.model(model.provider, {
+				modelId: model.id,
+				sessionId: this.#host.sessionId(),
+				baseUrl: model.baseUrl,
+				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+				signal,
+			});
+		} catch {
+			return false;
+		}
+		if (health.state === "depleted") return true;
+		if (health.state !== "reserve") return false;
+		return !(
+			cfgRetryUsageReservePolicy.get(this.#host.settings) === "confirm" &&
+			this.#usageReserveApproval?.sessionId === this.#host.sessionManager.getSessionId() &&
+			this.#usageReserveApproval.model === formatModelStringWithRouting(model)
+		);
+	}
+
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
 		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
 	}
@@ -3181,7 +3209,9 @@ export class TurnRecovery {
 		// left, which the prompt's own key check would fail on before anything could suppress it. An
 		// account-pooled session reports that last case as a MissingApiKeyError; an abort still rejects through.
 		// Provider caches are account-scoped: when the fallback's next request would go out under another
-		// stored account than the one that served the entry, that request writes cold, so nothing holds.
+		// stored account than the one that served the entry, that request writes cold, so nothing holds. The
+		// account is resolved as the request resolves it, for the tier it asks for, without pinning it. A
+		// fallback the usage preflight would refuse or move off holds nothing either.
 		if (
 			revertPolicy === "cache-expiry" &&
 			!this.#host.modelRegistry.isSelectorSuppressed(currentSelector) &&
@@ -3189,22 +3219,28 @@ export class TurnRecovery {
 		) {
 			const served = this.#host.servedPromptCache?.();
 			if (served !== undefined && Date.now() < served.expiresAt) {
-				const fallbackKey = await this.#host.modelRegistry
-					.getApiKey(currentModel, this.#host.sessionId(), { signal })
+				const agent = this.#host.agent;
+				const serviceTier = agent.serviceTierResolver ? agent.serviceTierResolver(currentModel) : agent.serviceTier;
+				const next = await this.#host.modelRegistry
+					.getApiKeyWithCredentialForProvider(currentModel.provider, this.#host.sessionId(), {
+						baseUrl: currentModel.baseUrl,
+						modelId: currentModel.id,
+						serviceTier,
+						recordAffinity: false,
+						signal,
+					})
 					.catch((error: unknown) => {
 						if (error instanceof AIError.MissingApiKeyError) return undefined;
+						if (error instanceof AIError.OAuthRefreshUnavailableError) return undefined;
 						throw error;
 					});
-				// The lookup records the account the next request uses as the session's credential.
-				const nextCredentialId = this.#host.modelRegistry.authStorage.sessions.sticky?.(
-					currentModel.provider,
-					this.#host.sessionId(),
-				)?.credentialId;
 				const sameAccount =
 					served.credentialId === undefined ||
-					nextCredentialId === undefined ||
-					served.credentialId === nextCredentialId;
-				if (fallbackKey && sameAccount) return false;
+					next?.credentialId === undefined ||
+					served.credentialId === next.credentialId;
+				if (next?.apiKey && sameAccount && !(await this.#usagePreflightDiverts(currentModel, signal))) {
+					return false;
+				}
 			}
 		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
