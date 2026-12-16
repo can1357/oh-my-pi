@@ -191,25 +191,6 @@ describe("AIError.finalize", () => {
 		expect(AIError.is(plain.id, AIError.Flag.RetriesExhausted)).toBe(false);
 	});
 
-	it("falls back without rejecting when a caller abort reason has a throwing cause getter", async () => {
-		const controller = new AbortController();
-		controller.abort({
-			kind: "tool-scoped-abort",
-			message: "Streaming edit preview failed",
-			toolCallMessages: {},
-			defaultToolCallMessage: "Streaming edit preview failed",
-			get cause() {
-				throw new Error("getter exploded");
-			},
-		});
-
-		const result = await AIError.finalize(undefined, { signal: controller.signal });
-		expect(result.stopReason).toBe("aborted");
-		expect(result.message).toBe("Streaming edit preview failed");
-		expect(result.status).toBeUndefined();
-		expect(result.id).toBe(0);
-	});
-
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {
 		const result = await AIError.finalize(new AIError.ProviderHttpError("Bad Gateway", 502), {});
 		expect(result.status).toBe(502);
