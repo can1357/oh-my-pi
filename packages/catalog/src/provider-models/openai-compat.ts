@@ -5955,22 +5955,103 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
-/** Hopscotch: authoritative `/models` roster of `<serving-provider>/<model>` ids. */
+/** A Hopscotch `uniblock` rate (thousandths of a dollar per million tokens) in dollars per million. */
+function hopscotchRate(value: unknown): number | undefined {
+	const parsed = toNumber(value);
+	return parsed !== undefined && parsed >= 0 ? parsed / 1000 : undefined;
+}
+
+/** A `uniblock.capabilities` flag: `"yes"` / `"no"`, or undefined while Hopscotch reports `"unknown"`. */
+function hopscotchCapability(capabilities: Record<string, unknown>, key: string): boolean | undefined {
+	const value = capabilities[key];
+	return value === "yes" ? true : value === "no" ? false : undefined;
+}
+
+/**
+ * Whether a roster row serves `/chat/completions`. The roster also lists audio,
+ * embedding, image and video offerings; a row without `uniblock` metadata, or
+ * without `endpoint_families`, is kept.
+ */
+function isHopscotchChatOffering(entry: OpenAICompatibleModelRecord): boolean {
+	const families = isRecord(entry.uniblock) ? entry.uniblock.endpoint_families : undefined;
+	return !Array.isArray(families) || families.includes("chat_completions");
+}
+
+/**
+ * Overlay Hopscotch's live `uniblock` metadata on a row: its limits, rates and
+ * capabilities describe the serving route, so they win over a bundled
+ * reference, which describes another host.
+ */
+function applyHopscotchMetadata(
+	entry: OpenAICompatibleModelRecord,
+	model: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> {
+	const meta = isRecord(entry.uniblock) ? entry.uniblock : undefined;
+	if (!meta) return model;
+	const capabilities = isRecord(meta.capabilities) ? meta.capabilities : {};
+	const input = hopscotchRate(meta.input_rate_thousandths);
+	const output = hopscotchRate(meta.output_rate_thousandths);
+	const vision = hopscotchCapability(capabilities, "vision");
+	const tools = hopscotchCapability(capabilities, "tools");
+	const modalities =
+		Array.isArray(meta.modalities_in) && meta.modalities_in.length > 0 ? meta.modalities_in : undefined;
+	return {
+		...model,
+		name: toModelName(meta.display_name, model.name),
+		contextWindow: toPositiveNumber(meta.context_window_tokens, model.contextWindow),
+		maxTokens: toPositiveNumber(meta.max_output_tokens, model.maxTokens),
+		// A published tariff is the whole price: an unpriced leg is 0, never another host's rate.
+		...((input !== undefined || output !== undefined) && {
+			cost: {
+				input: input ?? 0,
+				output: output ?? 0,
+				cacheRead: hopscotchRate(meta.cache_read_rate_thousandths) ?? 0,
+				cacheWrite: hopscotchRate(meta.cache_write_rate_thousandths) ?? 0,
+			},
+		}),
+		...(modalities
+			? { input: toInputCapabilities(modalities) }
+			: vision !== undefined && { input: vision ? ["text", "image"] : ["text"] }),
+		...(tools !== undefined && { supportsTools: tools }),
+	};
+}
+
+/** Hopscotch: authoritative per-key `/models` roster of `<serving-provider>/<model>` ids. */
 export function hopscotchModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("hopscotch")!;
 	// The serving-provider prefix (`google-aistudio`, `z-ai`, ...) is not an omp
 	// provider id, so the model part after the first `/` names the reference.
 	const resolveBareReference = createReferenceResolver<"openai-completions">(new Map());
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "hopscotch",
-		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("hopscotch")!,
+		defaultBaseUrl,
 		config,
+		// `/v1/models` lists the models the calling key may use.
+		cacheProviderId: resolveModelCacheProviderId("hopscotch", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
+		filterModel: isHopscotchChatOffering,
 		mapModel: (entry, defaults, reference) => {
 			const slash = defaults.id.indexOf("/");
 			const prefixed = slash > 0 ? resolveBareReference(defaults.id.slice(slash + 1)) : undefined;
-			return mapWithBundledReference(entry, defaults, reference ?? prefixed);
+			const model = mapWithBundledReference(entry, defaults, reference ?? prefixed);
+			// Every reference describes another host: borrow its metadata, never its
+			// wire routing, so the discovered `<serving-provider>/<model>` id is what
+			// the request sends.
+			delete model.requestModelId;
+			if (model.thinking?.effortRouting) {
+				const { effortRouting: _routing, ...thinking } = model.thinking;
+				model.thinking = thinking;
+			}
+			if (model.compat?.wireModelIdMode) {
+				const { wireModelIdMode: _mode, ...compat } = model.compat;
+				model.compat = compat;
+			}
+			return applyHopscotchMetadata(entry, model);
 		},
 	});
 }
