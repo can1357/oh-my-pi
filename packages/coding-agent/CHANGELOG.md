@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Auto thinking now falls back to the model's default level when classification fails, instead of keeping the level the previous turn picked ([#23203](https://github.com/can1357/oh-my-pi/pull/23203) by [@Mirr0ch1](https://github.com/Mirr0ch1))
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
