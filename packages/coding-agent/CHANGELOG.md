@@ -26,10 +26,12 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- On Linux under a container's memory limit or CPU quota (cgroup `memory.max`/`cpu.max`) below the host's, the system prompt's workstation block states the limit, since `free` and `nproc` inside the container report the host's memory and CPUs.
 
 ### Fixed
 
 - The Eval tool description says that images a nested `tool.<name>()` call returns attach when the call returns, even without printing ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm))
+- On Linux, when memory runs out, the kernel now kills the bash commands, eval kernels and debug adapters omp started rather than omp itself (their `oom_score_adj` is raised to 1000); previously a command exhausting a container's memory could kill omp and lose the session.
 - A daemon upgrade no longer stalls when an omp process stops reading (for example one suspended with Ctrl-Z); the stalled daemon refused every request, so `/new`, `/fork` and `/wt` failed with `Session lease claim timed out` until it was killed.
 - `/new`, `/fork` and `/wt` no longer fail while the daemon restarts: the session opens at once and takes its lease from the restarted daemon.
 - Open sessions no longer keep the daemon on an old build: it upgrades with sessions open and hands their ownership to the new build, and the daemon log names the reason when an upgrade still has to wait, such as a project move ([#23152](https://github.com/can1357/oh-my-pi/issues/23152)).
