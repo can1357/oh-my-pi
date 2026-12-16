@@ -312,3 +312,13 @@ const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true, onMouse: 
 export function isUiNode(value: unknown): value is UiNode {
 	return value instanceof UiNode;
 }
+
+/**
+ * Whether `node` is a shown modal `overlay`: Tern keeps the pointer from what it covers, and the
+ * shell's overlay stack holds focus requests for what it covers until it closes.
+ */
+export function isModalOverlay(node: UiNode): boolean {
+	if (node.kind !== "overlay") return false;
+	const props = node.props();
+	return "modal" in props && props.modal === true && !props.hidden;
+}
