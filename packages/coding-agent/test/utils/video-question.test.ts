@@ -472,6 +472,38 @@ describe("askVideoQuestion", () => {
 		expect(await ask([vertex])).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 
+	it("sends an off video role's agentic question at the model's lowest thinking level", async () => {
+		const bodies: Record<string, unknown>[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				bodies.push(JSON.parse(String(init.body)));
+				return Response.json({
+					id: "int-off",
+					status: "completed",
+					steps: [{ type: "model_output", content: [{ type: "text", text: "Elephants." }] }],
+				});
+			}
+			if (init.method === "DELETE") return new Response(null, { status: 200 });
+			throw new Error(`unexpected request ${url}`);
+		};
+		const roleSession = session([aiStudio], { video: "google/gemini-3.8-flash:off" });
+		const result = await askVideoQuestion(
+			roleSession,
+			resolveVideoQuestionModel(roleSession),
+			youtube(),
+			"?",
+			undefined,
+			{
+				completeImpl: completion(geminiPayload).fn,
+				fetchImpl,
+			},
+		);
+		expect(result.mode).toBe("agentic");
+		// Gemini cannot turn thinking off, and an omitted level runs at the model's default (high).
+		expect(bodies[0]?.generation_config).toEqual({ thinking_level: "low" });
+	});
+
 	it("runs agentic on the cheapest AI Studio model when the static SKU has no AI Studio twin", async () => {
 		const studio = (id: string, input: number, output: number) =>
 			gemini("google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta", {
