@@ -314,6 +314,46 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
 	});
 
+	it("delivers a reused job id's new wave result after its earlier wave sibling was consumed mid-batch", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			spilling.resolve();
+			await spill.promise;
+			return allocate();
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs: 0 });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push((entry as AsyncResultEntry).result);
+			return enqueue(kind, entry);
+		});
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:1", id: "Large" });
+		manager.register("task", "small", async () => "SMALL-1", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:1",
+			id: "Small",
+		});
+		await spilling.promise;
+		// A wait takes the sibling's result while the leader still formats the batch.
+		manager.acknowledgeDeliveries(["Small"]);
+		manager.evictCompletedJobs({ ownerId: "Lead" });
+		spill.resolve();
+		await settleOwnedJobs(manager);
+
+		manager.register("task", "small", async () => "SMALL-2", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:2",
+			id: "Small",
+		});
+		await settleOwnedJobs(manager);
+		expect(enqueued.some(result => result.includes("SMALL-2"))).toBe(true);
+	});
+
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {
 		const { mock, manager } = await startSession({ agentId: MAIN_AGENT_ID });
 		manager.register("task", "/tan fix the flaky retry test", async () => "Fixed it. Next, run the migration.", {

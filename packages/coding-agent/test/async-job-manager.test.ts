@@ -1176,6 +1176,32 @@ describe("AsyncJobManager", () => {
 		expect(delivered).toEqual([done]);
 	});
 
+	test("ending a watch keeps a cancelled wave member's row until its run settles", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		manager.registerDeliverySink("Main", () => {});
+		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+		const cleanup = Promise.withResolvers<void>();
+		const stuck = manager.register(
+			"task",
+			"stuck",
+			async ({ signal }) => {
+				await holdUntilAbort(signal);
+				await cleanup.promise;
+				return "stopped";
+			},
+			{ ...options, id: "stuck" },
+		);
+		manager.watchJobs([stuck]);
+		manager.cancel(stuck);
+		manager.unwatchJobs([stuck]);
+		expect(manager.getJob(stuck)?.status).toBe("cancelled");
+		expect(await manager.waitForOwnerJobs("Main", { timeoutMs: 20 })).toBe(false);
+
+		cleanup.resolve();
+		expect(await manager.waitForOwnerJobs("Main", { timeoutMs: 2_000 })).toBe(true);
+		expect(manager.getJob(stuck)).toBeUndefined();
+	});
+
 	test("with no retention, a watched wave keeps its rows until the watch ends, then delivers them", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 0 });
 		const delivered: string[] = [];
@@ -1200,7 +1226,7 @@ describe("AsyncJobManager", () => {
 			const started: string[] = [];
 			manager.registerDeliverySink("Main", jobId => {
 				started.push(jobId);
-				return new Promise<void>(() => {});
+				return Promise.withResolvers<void>().promise;
 			});
 			const options = { ownerId: "Main", deliveryGroup: "wave:1" };
 			const ids = ["a", "b"].map(id => manager.register("task", id, async () => `${id} output`, { ...options, id }));
