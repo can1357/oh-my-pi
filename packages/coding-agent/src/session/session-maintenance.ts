@@ -5779,10 +5779,9 @@ export class SessionMaintenance {
 		if (model?.api !== "antigravity-acp") return false;
 		const messages = await this.#host.convertMessagesToLlm(this.#host.messages(), signal, model);
 		signal.throwIfAborted();
-		// Checkpoint digests and replay bytes include provider additions such as the date/cwd reminder.
-		const context = await this.#host.agent.buildSideRequestContext(messages, undefined, signal);
+		const wireMessages = await this.#host.agent.projectProviderMessages(messages, signal);
 		signal.throwIfAborted();
-		return exceedsReplayTextLimit(context.messages);
+		return exceedsReplayTextLimit(wireMessages);
 	}
 
 	/**

@@ -24,7 +24,7 @@ import {
 	type ToolResultMessage,
 	type UserMessage,
 } from "@oh-my-pi/pi-ai";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -1157,10 +1157,28 @@ export class Agent {
 	 * same cached prefix as the main loop. A caller that must pin a different prompt
 	 * passes it explicitly, and gives up that prefix.
 	 */
-	async buildSideRequestContext(
+	buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
+	): Promise<Context> {
+		return this.#buildRequestContext(llmMessages, systemPrompt, signal, "side");
+	}
+
+	/**
+	 * Project already converted history onto the next main-loop request without dispatching
+	 * or recording tool definitions. Unlike side requests, this includes in-band tool history.
+	 */
+	async projectProviderMessages(llmMessages: Message[], signal?: AbortSignal): Promise<Message[]> {
+		const context = await this.#buildRequestContext(llmMessages, this.#state.systemPrompt, signal, "replay");
+		return context.messages;
+	}
+
+	async #buildRequestContext(
+		llmMessages: Message[],
+		systemPrompt: string[],
+		signal: AbortSignal | undefined,
+		purpose: "side" | "replay",
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
@@ -1169,23 +1187,24 @@ export class Agent {
 		const wire = this.#wireToolsFor(model);
 		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
 		const toolOptions = this.#toolOptions(ownedDialect);
-		const tools = ownedDialect
+		const omitTools = purpose === "side" && ownedDialect !== undefined;
+		const tools = omitTools
 			? []
 			: wire
 				? [...wire.tools]
 				: (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
-		const standby = ownedDialect
+		const standby = omitTools
 			? undefined
 			: wire
 				? [...wire.standby]
 				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
-		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
-		// transform too, so a request-size clamp in it measures them.
+		// Attach sent definitions before the transform so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
 		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model, signal);
-		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
-		return context;
+		if (purpose === "side") return this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
+		if (!ownedDialect || !context.tools?.length) return context;
+		return { messages: encodeInbandToolHistory(context.messages, ownedDialect, context.tools) };
 	}
 
 	subscribe(fn: (e: AgentEvent) => void): () => void {

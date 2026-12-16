@@ -1,5 +1,6 @@
 import { expect, it, vi } from "bun:test";
 import type { Context, Message } from "@oh-my-pi/pi-ai";
+import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as store from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
@@ -16,8 +17,9 @@ import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { DEFAULT_COMPACTION_METHOD_ORDER } from "../src/session/compaction";
 import { DateCwdReminderInjector } from "../src/session/date-cwd-reminder";
 import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
-import { emitTurnEnd, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { emitTurnEnd, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { assistantMessage } from "./helpers/agent-session-9";
+import { toolResult } from "./helpers/tcodingagen25";
 
 const harness = useSessionHarness();
 
@@ -31,7 +33,8 @@ function createReplaySession(
 	{
 		promptError,
 		transformProviderContext,
-	}: { promptError?: Error; transformProviderContext?: (context: Context) => Context } = {},
+		dialect,
+	}: { promptError?: Error; transformProviderContext?: (context: Context) => Context; dialect?: Dialect } = {},
 ) {
 	harness.authStorage.keys.setRuntime(model.provider, "test-key");
 	const prompts: ContentBlock[][] = [];
@@ -66,9 +69,11 @@ function createReplaySession(
 	const { session, sessionManager } = harness.create({
 		model,
 		messages,
+		tools: dialect ? [stubTool("read")] : undefined,
 		settings: { "compaction.enabled": true, ...settings },
 		config: { sideStreamFn: summary.stream, transformContext: wrapSteeringForModel },
 		agent: {
+			dialect,
 			transformContext: async messages => wrapSteeringForModel(messages),
 			transformProviderContext,
 			convertToLlm: messages => convertToLlm(messages, model),
@@ -120,6 +125,48 @@ function logInspection(tail?: string): Message[] {
 	}
 	return messages;
 }
+
+it.each(["keeps", "removes"])("restores a GLM checkpoint after shake when the transform %s tools", async action => {
+	const inband = action === "keeps";
+	const answer = assistantMessage(model, [{ type: "text", text: "Ready" }]);
+	const prefix = [
+		userMessage("x".repeat(160_000)),
+		assistantMessage(model, [{ type: "toolCall", id: "seed", name: "read", arguments: { path: "seed" } }]),
+		toolResult("seed", "read", "ok"),
+		answer,
+	];
+	answer.providerPayload = {
+		type: "antigravityCli",
+		conversationId: crypto.randomUUID(),
+		digest: transcriptDigest(inband ? encodeInbandToolHistory(prefix, "glm") : prefix),
+		checkpoint: { steps: 1, generations: 1, executions: 1 },
+	};
+	const fork = crypto.randomUUID();
+	vi.spyOn(store, "forkConversation").mockReturnValue(fork);
+	const { host, session, prompts, compactions, shakeRetries } = createReplaySession(
+		[...prefix, ...logInspection()],
+		{ "compaction.methodOrder": ["shake"] },
+		{
+			dialect: "glm",
+			transformProviderContext: context => (inband ? context : { ...context, tools: [] }),
+		},
+	);
+	const steps = vi.spyOn(host, "step");
+	try {
+		await session.agent.continue();
+		await session.waitForIdle();
+		expect(planTurn(steps.mock.calls[0]![1].messages, undefined).kind).toBe("restore");
+		expect(compactions).toEqual(["shake"]);
+		expect(shakeRetries).toEqual([true]);
+		expect(steps).toHaveBeenCalledTimes(2);
+		expect(planTurn(steps.mock.calls[1]![1].messages, undefined).kind).toBe("restore");
+		expect(host.conversationId).toBe(fork);
+		expect(prompts).toHaveLength(1);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	} finally {
+		host.close();
+	}
+});
 
 it.each(["restore", "over limit"])("sizes a shake retry with the SDK date/cwd reminder: %s", async outcome => {
 	const restore = outcome === "restore";
