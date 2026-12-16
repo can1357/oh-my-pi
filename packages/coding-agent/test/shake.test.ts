@@ -384,6 +384,53 @@ describe("AgentSession shake", () => {
 			expect(toolResult!.content).not.toEqual([{ type: "text", text: expect.stringContaining("local://") }]);
 		});
 
+		it.each([false, true])("handles an unstable recovery link (required: %s)", async required => {
+			const first = "X".repeat(4_000);
+			const second = "Y".repeat(4_000);
+			seedToolResult(first);
+			seedToolResult(second);
+			const longId = `long-${"segment-".repeat(32)}`;
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValue({});
+			vi.spyOn(sessionManager, "saveArtifact")
+				.mockResolvedValueOnce(longId)
+				.mockResolvedValueOnce("1")
+				.mockResolvedValueOnce(longId);
+
+			// Dropping just the first result exactly meets the budget with the short id "1".
+			const tokenizer = session.agent.tokenizer;
+			const before = sessionManager
+				.getModelBranch()
+				.reduce((sum, entry) => sum + compactionModule.estimateShakeEntryTokens(entry, tokenizer), 0);
+			const tokens = tokenizer.countTokens(first);
+			const targetTokens = before - tokens + tokenizer.countTokens(shakePlaceholder(tokens, 1, "1"));
+			const shaking = session.shake("elide", {
+				requireArtifact: required,
+				toolResultsOnly: true,
+				config: {
+					...compactionModule.AGGRESSIVE_SHAKE_CONFIG,
+					protectTokens: 0,
+					compactStage: false,
+					targetTokens,
+				},
+			});
+
+			if (required) {
+				await expect(shaking).rejects.toThrow("stabilize");
+				expect(branchToolResults().map(entry => entry.content)).toEqual(
+					[first, second].map(text => [{ type: "text", text }]),
+				);
+				return;
+			}
+			const result = await shaking;
+			expect(result.toolResultsDropped).toBe(1);
+			expect(result.artifactId).toBeUndefined();
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			const [firstResult, secondResult] = branchToolResults();
+			expect(firstResult!.content).toEqual([{ type: "text", text: expect.stringContaining("[shaken ~") }]);
+			expect(firstResult!.content).not.toEqual([{ type: "text", text: expect.stringContaining("local://") }]);
+			expect(secondResult!.content).toEqual([{ type: "text", text: second }]);
+		});
+
 		it("preserves mixed tool-result images while eliding only recoverable text", async () => {
 			const largeText = "mixed tool output ".repeat(2_000);
 			const image: ImageContent = {

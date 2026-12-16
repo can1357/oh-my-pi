@@ -1439,7 +1439,11 @@ export class SessionMaintenance {
 			) {
 				break;
 			}
-			if (replans >= 2) throw new Error("Shake could not stabilize the recovery artifact link");
+			if (replans >= 2) {
+				if (opts.requireArtifact) throw new Error("Shake could not stabilize the recovery artifact link");
+				artifactId = undefined;
+				continue;
+			}
 			plannedId = artifactId;
 			artifactId = await this.#saveShakeArtifact(selected);
 		}
