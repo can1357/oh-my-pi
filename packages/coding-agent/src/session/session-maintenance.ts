@@ -622,7 +622,7 @@ export interface SessionMaintenanceHost {
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
 	evalStateContextMessage(): CustomMessage | undefined;
-	/** Apply the live session's transforms and wire conversion before sizing a replay. */
+	/** Convert session history before the agent applies provider-context transforms. */
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal, model: Model): Promise<Message[]>;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
@@ -5779,7 +5779,10 @@ export class SessionMaintenance {
 		if (model?.api !== "antigravity-acp") return false;
 		const messages = await this.#host.convertMessagesToLlm(this.#host.messages(), signal, model);
 		signal.throwIfAborted();
-		return exceedsReplayTextLimit(messages);
+		// Checkpoint digests and replay bytes include provider additions such as the date/cwd reminder.
+		const context = await this.#host.agent.buildSideRequestContext(messages, undefined, signal);
+		signal.throwIfAborted();
+		return exceedsReplayTextLimit(context.messages);
 	}
 
 	/**

@@ -1,15 +1,20 @@
 import { expect, it, vi } from "bun:test";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Context, Message } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as store from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
-import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	exceedsReplayTextLimit,
+	planTurn,
+	transcriptDigest,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { DEFAULT_COMPACTION_METHOD_ORDER } from "../src/session/compaction";
+import { DateCwdReminderInjector } from "../src/session/date-cwd-reminder";
 import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
 import { emitTurnEnd, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { assistantMessage } from "./helpers/agent-session-9";
@@ -20,7 +25,14 @@ const bundled = getBundledModel("antigravity-cli", "gemini-4-neon");
 if (!bundled) throw new Error("Missing bundled Antigravity CLI model");
 const model = bundled;
 
-function createReplaySession(messages: Message[], settings: Record<string, unknown>, promptError?: Error) {
+function createReplaySession(
+	messages: Message[],
+	settings: Record<string, unknown>,
+	{
+		promptError,
+		transformProviderContext,
+	}: { promptError?: Error; transformProviderContext?: (context: Context) => Context } = {},
+) {
 	harness.authStorage.keys.setRuntime(model.provider, "test-key");
 	const prompts: ContentBlock[][] = [];
 	const host = new AgyHost(harness.cwd, {
@@ -58,6 +70,7 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 		config: { sideStreamFn: summary.stream, transformContext: wrapSteeringForModel },
 		agent: {
 			transformContext: async messages => wrapSteeringForModel(messages),
+			transformProviderContext,
 			convertToLlm: messages => convertToLlm(messages, model),
 			streamFn: (model, context) => {
 				const stream = new AssistantMessageEventStream();
@@ -73,15 +86,91 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 	});
 	for (const message of messages) sessionManager.appendMessage(message);
 	const compactions: string[] = [];
+	const shakeRetries: boolean[] = [];
 	const warnings: string[] = [];
 	session.subscribe(event => {
 		if (event.type === "auto_compaction_start") compactions.push(event.action);
+		if (event.type === "auto_compaction_end" && event.action === "shake" && !event.skipped) {
+			shakeRetries.push(event.willRetry);
+		}
 		if (event.type === "notice" && event.source === "compaction" && event.level === "warning") {
 			warnings.push(event.message);
 		}
 	});
-	return { host, session, prompts, compactions, warnings, summary };
+	return { host, session, prompts, compactions, shakeRetries, warnings, summary };
 }
+
+function logInspection(tail?: string): Message[] {
+	const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
+	const messages: Message[] = [userMessage(request)];
+	for (const id of ["old", "recent"]) {
+		messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [
+				{
+					type: "text",
+					text: `${id} log\n`.repeat(id === "recent" && tail === "oversized tool result" ? 15_000 : 9_000),
+				},
+			],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	}
+	return messages;
+}
+
+it.each(["restore", "over limit"])("sizes a shake retry with the SDK date/cwd reminder: %s", async outcome => {
+	const restore = outcome === "restore";
+	const fork = crypto.randomUUID();
+	const injector = new DateCwdReminderInjector();
+	// A long working directory puts the shaken history just over the cap only after injection.
+	const cwd = restore ? "/work" : "/work".repeat(600);
+	const transformProviderContext = (context: Context) => injector.transform(context, "2026-12-15", cwd);
+	const answer = assistantMessage(model, [{ type: "text", text: "Ready" }]);
+	const messages = [userMessage("x".repeat(restore ? 60_000 : 49_000)), answer];
+	if (restore) {
+		const prefix = transformProviderContext({ systemPrompt: ["Test"], messages });
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: crypto.randomUUID(),
+			digest: transcriptDigest(prefix.messages),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		vi.spyOn(store, "forkConversation").mockReturnValue(fork);
+	}
+	const { host, session, prompts, compactions, shakeRetries } = createReplaySession(
+		[...messages, ...logInspection()],
+		{ "compaction.methodOrder": ["shake"] },
+		{ transformProviderContext },
+	);
+	const steps = vi.spyOn(host, "step");
+	try {
+		await session.agent.continue();
+		await session.waitForIdle();
+		expect(compactions).toEqual(["shake"]);
+		expect(shakeRetries).toEqual([restore]);
+		if (restore) {
+			expect(steps).toHaveBeenCalledTimes(2);
+			const retry = steps.mock.calls[1]![1];
+			expect(planTurn(retry.messages, undefined).kind).toBe("restore");
+			expect(host.conversationId).toBe(fork);
+			expect(prompts).toHaveLength(1);
+			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		} else {
+			const raw = await session.convertMessagesToLlm(session.agent.state.messages);
+			expect(exceedsReplayTextLimit(raw)).toBe(false);
+			expect(
+				exceedsReplayTextLimit(transformProviderContext({ systemPrompt: ["Test"], messages: raw }).messages),
+			).toBe(true);
+			expect(steps).toHaveBeenCalledTimes(1);
+			expect(prompts).toHaveLength(0);
+		}
+	} finally {
+		host.close();
+	}
+});
 
 it.each([
 	"tool result",
@@ -104,23 +193,7 @@ it.each([
 		};
 		vi.spyOn(store, "forkConversation").mockReturnValue(fork);
 	}
-	const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
-	messages.push(userMessage(request));
-	for (const id of ["old", "recent"]) {
-		messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
-			role: "toolResult",
-			toolCallId: id,
-			toolName: "read",
-			content: [
-				{
-					type: "text",
-					text: `${id} log\n`.repeat(id === "recent" && tail === "oversized tool result" ? 15_000 : 9_000),
-				},
-			],
-			isError: false,
-			timestamp: Date.now(),
-		});
-	}
+	messages.push(...logInspection(tail));
 	if (tail === "follow-up") messages.push(assistantMessage(model, [{ type: "text", text: "Logs inspected" }]));
 	const { host, session, prompts, compactions, warnings } = createReplaySession(messages, {
 		"compaction.enabled": tail !== "compaction disabled",
@@ -181,7 +254,7 @@ it.each([
 	const { host, session, prompts, compactions, warnings } = createReplaySession(
 		messages,
 		{ "compaction.methodOrder": ["snapcompact"], "compaction.keepRecentTokens": 1_000 },
-		error,
+		{ promptError: error },
 	);
 	try {
 		await session.prompt("Compare the logs");
@@ -230,16 +303,10 @@ it.each<{ order: string[]; actions: string[] }>([
 	{ order: ["snapcompact"], actions: ["snapcompact"] },
 	{ order: ["shake", "soft"], actions: ["shake", "context-full"] },
 ])("recovers large tool calls in one replay retry with $order", async ({ order, actions }) => {
-	const { host, session, prompts, compactions, summary } = createReplaySession(largeHistory(), {
+	const { host, session, prompts, compactions, summary, shakeRetries } = createReplaySession(largeHistory(), {
 		"compaction.methodOrder": order,
 	});
 	const steps = vi.spyOn(host, "step");
-	const shakeRetries: boolean[] = [];
-	session.subscribe(event => {
-		if (event.type === "auto_compaction_end" && event.action === "shake" && !event.skipped) {
-			shakeRetries.push(event.willRetry);
-		}
-	});
 	try {
 		await session.prompt("Compare the logs");
 		await session.waitForIdle();

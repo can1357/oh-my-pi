@@ -18,67 +18,9 @@
 ### Fixed
 
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
+- Antigravity CLI sessions can now recover from oversized history replays through automatic compaction ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 
-- The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
-- The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
-- Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
-- Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
-- The mention picker (`^`, `@`) spans the full width like slash completion, with its scrollbar on the right edge and facts such as context and price aligned against it
-- `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.
-- Antigravity CLI sessions can now recover from oversized history replays through automatic compaction ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
-- Computer-use drawings scale to thousands of marks: `{op:"addMany", marks}` adds a batch in one call, canvases hold 16,384 marks, `strokeWidth: 0` draws fill-only shapes, and canvas errors name the limit or the valid ops.
-- On macOS, computer-use element clicks no longer hit whatever covers a control's center, and accessibility reads cope better with busy apps, huge tables and freshly opened Chromium/Electron windows.
-- On macOS, a background `el.click()` on a control scrolled out of view scrolls it into view once (when it offers scroll-into-view), checks it again and clicks it instead of refusing; accessibility reads stop at the call's remaining time instead of overrunning it.
-- Computer-use reads right after input to a window wait briefly for its UI to settle instead of showing the UI from before the input.
-- A computer-use window handle whose window closed now says the window is no longer listed and how to pick it again, instead of "no window matches"; an app filter that finds no window says whether the app is running without a window or not running at all.
-- When computer-use input fails in the background and then in the takeover fallback, the error gives both causes and says whether the takeover sent nothing, part of the input, or possibly all of it.
-- Computer-use refusals because you were using the app (`UserIntervened`), and background refusals the tool cannot fall back from, say what to do next instead of only that nothing was sent.
-- A computer-use `wait(predicate)` that times out names its optional `label`, poll count and elapsed time, and says the condition stayed false rather than implying the input failed.
-- Code inside `computer.run` that uses `computer` instead of `desktop` works instead of failing with `computer is not defined`.
-- Browser popup notices no longer suggest `computer.window(id)` in sessions where the computer helpers are unavailable.
-- `win.presentCanvas()` returns `{canvas, presented, durationMs}` instead of nothing, in JavaScript and Python.
-- An empty computer-use `find()` from a search cut short by a huge window now says the search was partial instead of implying the element is absent.
-- Computer-use key chords accept named punctuation such as `cmd+minus`, `equal`, `comma`, `period`, `slash` and `bracketleft` (main keyboard, never the keypad), and an unknown key name suggests close matches.
-- ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
-- The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
-- ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
-- MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath`. `cd` doesn't change an MCP server's own directory, so pass absolute paths to reach local files from the shell's directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
-- Tool commands run in `bash` after `cd` no longer refuse fields whose names merely look like paths but whose type can't hold one, such as a numeric `max_per_file` ([#22656](https://github.com/can1357/oh-my-pi/issues/22656)).
-- `omp plugin doctor --fix` restores missing user-level marketplace links from the cache without deleting plugin settings ([#22873](https://github.com/can1357/oh-my-pi/pull/22873) by [@materemias](https://github.com/materemias)).
-- `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
-- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
-- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
-- `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
-- An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
-- Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
-- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
-- Hovering a background job under the working row shows its whole command
-- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
-- `/add-dir` takes paths copied from Finder or a shell, such as iCloud Drive's escaped `Mobile\ Documents` paths
-- Expanding a Learn call shows the lesson it stored, and long notes on a question's answer wrap inside their box
-- A retry after a usage limit counts its resets-in time down live
-- `todo` `append` with an empty `phase` targets the active phase, as an omitted one does, instead of failing with "Missing phase name"
-- `wait` shows the deadline of a bash command backgrounded with a positive `timeout` instead of "no deadline"
-- `write` through an ACP client reports the size of the file as the client saved it, after format-on-save
-- Glob patterns with an empty brace alternative (`dir/{,sub/}file`) match the empty branch too, in `glob` and in `grep` path filters
-- `lsp` finds project manifests created after the session started or located above a subdirectory cwd, and `lsp reload *` finds language servers installed on PATH after startup
-- `read` on a URL with a line range or `:raw` no longer fetches the selector as part of the URL (404s, wrong pages); failed or empty responses show the HTTP status instead of empty output
-- PDF and Office documents served from URLs without a file extension, or with encoded download filenames, are converted to text instead of shown as binary
-- GitHub pull request `.diff`/`.patch` URLs return the diff or patch instead of the open pull request list
-- `history://` and `session://` transcripts include turns from before a compaction, so `?turns=` no longer reports zero turns on active or compacted sessions
-- Progress shown for another omp instance's agents no longer links to a `history://` URI that cannot resolve
-- eval's `sh()` runs `o2ctl` like the bash tool
-- Background jobs started with `&` keep the launching call's tool commands (`lsp`, MCP commands, `generate_image`, `o2ctl`) and internal-URL paths (`local://`…) after the call returns; a tool command that would need approval from such a job fails with a clear message instead of opening a prompt
-- Output of a background job you `wait` for appears before what the command prints after the `wait`
-- `find` reports a slow judge as timed out instead of "all judge requests failed"
-- A judge route that answers 400 because it doesn't serve the requested model is skipped for 5 minutes, like a 404, instead of failing every call
-- `edit` fuzzy matches no longer join a replacement onto the previous line
-- `edit` hunks written with diff-style `-`/`+` row prefixes apply as intended instead of writing the prefixes into the file
-- A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
-- `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
-- Tern's wait consoles show a running pipeline whole (`cargo build 2>&1 | head -30`) instead of only its last filter (`head -30`)
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
