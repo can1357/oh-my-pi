@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -471,9 +472,7 @@ describe("SessionManager + indexed backend durability", () => {
 		storage.writeTextSync(file, "later");
 		await backend.writeHeld.promise;
 		try {
-			expect(await Promise.race([reading, new Promise<void>(resolve => setImmediate(resolve))])).toBe(
-				"before admitted",
-			);
+			expect(await Promise.race([reading, setImmediate()])).toBe("before admitted");
 		} finally {
 			hold.resolve();
 			await storage.drain();
