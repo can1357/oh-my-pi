@@ -69,6 +69,7 @@ import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
 import type { FileChangeCall } from "../../session/transcript/file-change-calls";
 import type { ShellRanIn } from "../tools/bash";
+import type { WaitRun } from "../tools/wait";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
 /** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
@@ -251,6 +252,8 @@ export class ToolCall {
 	readonly #thread = signal<ToolThread | undefined>(undefined);
 	/** A wait card's job whose output its console shows (its tile clicked). */
 	readonly #openJob = signal<string | undefined>(undefined);
+	/** The earlier waits and job output a wait card stands for ({@link setRun}). */
+	readonly #run = signal<WaitRun | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -356,11 +359,27 @@ export class ToolCall {
 		this.#scope.dispose();
 	}
 
-	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+	/** When the card's clock starts: its mount (see {@link mountTime}), less the time the earlier waits of its run took. */
+	readonly #clockStart = (): number | undefined => {
 		const startedAt = this.#startedAt();
+		return startedAt === undefined ? undefined : this.mountTime() - (this.#run()?.earlierMs ?? 0);
+	};
+
+	/** Start of the elapsed the card displays: its block's mount once recorded, else the execution start. */
+	mountTime(): number {
+		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
+	}
+
+	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
+	recordMount(): void {
+		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
+	}
+
+	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+		const startedAt = this.#clockStart();
 		const result = this.#result();
 		const elapsedMs =
-			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - this.mountTime();
+			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - startedAt;
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
 			// A native fold wins over the transcript's expand state until it changes.
@@ -411,16 +430,6 @@ export class ToolCall {
 			tool: this.name,
 			error: error instanceof Error ? error.message : String(error),
 		});
-	}
-
-	/** Start of the elapsed the card displays: its block's mount once recorded, else the execution start. */
-	mountTime(): number {
-		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
-	}
-
-	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
-	recordMount(): void {
-		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
 	}
 
 	get id(): string {
@@ -683,6 +692,7 @@ export class ToolCall {
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;
+			context.run = this.#run();
 		}
 		const preview = this.#streamPreview();
 		if (preview !== undefined) context.streamPreview = preview;
@@ -697,6 +707,19 @@ export class ToolCall {
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
 		this.#renderContext.set(context);
+	}
+
+	/** The wait run a `wait` card stands for, if any. */
+	get run(): WaitRun | undefined {
+		return this.#run.peek();
+	}
+
+	/**
+	 * Make this `wait` card stand for `run` (`modes/utils/displaceable.ts`): it shows the run's job
+	 * output and counts its waits, and its clock counts on from the time the earlier ones took.
+	 */
+	setRun(run: WaitRun | undefined): void {
+		this.#run.set(run);
 	}
 
 	/** The job thread the card is unfolded as (reactive). */
@@ -752,7 +775,7 @@ export class ToolCall {
 		return {
 			result: this.#result,
 			partial: this.#partial,
-			startedAt: this.#startedAt,
+			startedAt: this.#clockStart,
 			settledAt: this.#settledAt,
 			expanded: this.#expanded,
 			fold: this.#fold,
@@ -887,6 +910,8 @@ export interface ToolNodeProps {
 	readonly collapsed?: boolean;
 	readonly preview?: ToolPreviewProp;
 	readonly tone?: TspTone;
+	/** The call ran out its time with nothing to show: the head strikes its icon through. */
+	readonly expired?: boolean;
 	readonly hidden?: boolean;
 	readonly tools?: ToolView["tools"];
 	/** The model's intent line (the call's `i` arg): Tern shows it while running and as the head's tooltip. */
@@ -1044,6 +1069,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		collapsed,
 		preview,
 		tone,
+		expired: view?.expired === true ? true : undefined,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
 		intent: view?.intent ?? callIntent(input.args),
@@ -1205,6 +1231,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			collapsed={prop("collapsed")}
 			preview={prop("preview")}
 			tone={prop("tone")}
+			expired={prop("expired")}
 			hidden={prop("hidden")}
 			tools={prop("tools")}
 			intent={prop("intent")}

@@ -2,6 +2,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { RichTextAtom, TspPropNode } from "@oh-my-pi/pi-wire";
 import { modelAgentRefNumber, richTextToSpans, type WireReferenceResolver } from "../../atoms";
+import { FALLBACK_AUDIO_WAVEFORM, formatAudioDuration } from "../../utils/audio";
 import { shortenPath } from "../../utils/render-utils";
 import { imageBlob } from "./messages/image";
 
@@ -67,6 +68,29 @@ export function buildAtomHovercard(atom: RichTextAtom, context: AtomHovercardCon
 				return { k: "col", p: { gap: "xs", max: { w: "38ch" } }, c: children };
 			}
 			return caption ? { k: "text", p: { spans: [{ t: caption, s: "muted" }] } } : undefined;
+		}
+		case "audio": {
+			const resolved = context.resolver?.resolve("AUD", atom.ref ?? atom.n);
+			const resolvedAudio = resolved?.atom.type === "audio" ? resolved.atom : undefined;
+			const sourcePath = context.sourcePath ?? atom.link ?? resolved?.sourcePath;
+			const duration = atom.duration ?? resolvedAudio?.duration;
+			const waveform = atom.waveform ?? resolvedAudio?.waveform;
+			const caption = ["Audio", formatAudioDuration(duration), sourcePath ? shortenPath(sourcePath) : undefined]
+				.filter((part): part is string => Boolean(part))
+				.join(" · ");
+			const children: TspPropNode[] = [
+				{
+					k: "meter",
+					p: {
+						style: "wave",
+						size: "md",
+						value: null,
+						peaks: waveform && waveform.length > 0 ? waveform : FALLBACK_AUDIO_WAVEFORM,
+					},
+				},
+			];
+			if (caption) children.push({ k: "text", p: { spans: [{ t: caption, s: "muted" }] } });
+			return { k: "col", p: { gap: "xs", max: { w: "38ch" } }, c: children };
 		}
 		case "paste": {
 			const { header, body } = pastePreview(atom);
