@@ -437,7 +437,7 @@ interface PerCallModelSelection {
 
 /**
  * Gate, validate and approve a per-call `model`. Auth storage this opens for a session without one is
- * registered on `cleanup`, which closes it if the policy fails after preflight.
+ * registered on `cleanup`, which closes it unless the caller takes ownership of the resolved policy's registry.
  */
 async function preflightPerCallModel(
 	request: StructuredSubagentRequest,
@@ -709,9 +709,14 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
  * their own wire-level error surface.
+ *
+ * Without `owner` this is a preflight: auth storage it opens to resolve a role
+ * is closed before it returns, and the policy carries no registry. A caller
+ * that runs the child passes `owner`, which then holds that storage.
  */
 export async function resolveEffectiveSubagentPolicy(
 	request: StructuredSubagentRequest,
+	owner?: DisposableStack,
 ): Promise<EffectiveSubagentPolicy> {
 	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
 	await request.session.settings.reloadFromDisk({
@@ -790,7 +795,7 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	// Storage preflight opens belongs to this call until the policy reaches a child.
+	// Storage preflight opens belongs to this call until `owner` takes it.
 	using cleanup = new DisposableStack();
 	const perCall =
 		perCallSelector === undefined
@@ -832,7 +837,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
-	cleanup.move();
+	if (owner) owner.use(cleanup.move());
 	return {
 		discovery,
 		agentName,
@@ -847,7 +852,7 @@ export async function resolveEffectiveSubagentPolicy(
 		parentActiveModelPattern,
 		perCallModelGrants,
 		callerSelectedModel: perCall !== undefined,
-		modelRegistry: perCall?.modelRegistry,
+		modelRegistry: owner ? perCall?.modelRegistry : undefined,
 		structured,
 		schema,
 		planMode,
@@ -1245,7 +1250,9 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	// Auth storage resolved for this run closes if the run stops before a child takes it.
+	using registryOwner = new DisposableStack();
+	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request, registryOwner));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
@@ -1296,6 +1303,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 						{ interruptible: false },
 					)
 				: undefined;
+		// The child session now runs on the policy's registry, as on one the executor discovers itself.
+		registryOwner.move();
 		let result: SingleResult;
 		try {
 			if (!isolationContext) {

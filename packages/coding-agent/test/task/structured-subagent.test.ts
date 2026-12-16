@@ -1105,10 +1105,11 @@ describe("per-call model preflight", () => {
 	});
 
 	it.each([
+		["a successful preflight-only resolution", "success"],
 		["a cancel during the catalog refresh", "cancel"],
 		["a role that resolves no approved model", "no-model"],
 		["disabled isolation", "isolation"],
-	] as const)("closes auth storage it discovered after %s, never the session's", async (_, failure) => {
+	] as const)("closes auth storage it discovered after %s, never the session's", async (_, outcome) => {
 		mockDiscovery();
 		const refresh = Promise.withResolvers<void>();
 		const refreshAwaited = Promise.withResolvers<void>();
@@ -1122,9 +1123,9 @@ describe("per-call model preflight", () => {
 		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
 			kind === "chat" ? [target, other] : [target, other, painter],
 		);
-		const config = { modelRoles: { review: failure === "no-model" ? "mock/missing" : "mock/target" } };
-		const call = failure === "isolation" ? { isolation: { requested: true } } : {};
-		if (failure !== "cancel") refresh.resolve();
+		const config = { modelRoles: { review: outcome === "no-model" ? "mock/missing" : "mock/target" } };
+		const call = outcome === "isolation" ? { isolation: { requested: true } } : {};
+		if (outcome !== "cancel") refresh.resolve();
 		for (const sessionOwned of [false, true]) {
 			const storage = createInMemoryAuthStorage();
 			const close = vi.spyOn(storage, "close");
@@ -1137,12 +1138,19 @@ describe("per-call model preflight", () => {
 			const pending = resolveEffectiveSubagentPolicy(
 				request({ session: noRegistry, perCallModel: "@review", signal: controller.signal, ...call }),
 			);
-			if (failure === "cancel") {
+			if (outcome === "cancel") {
 				await refreshAwaited.promise;
 				controller.abort();
 			}
 			try {
-				await expect(pending).rejects.toThrow();
+				if (outcome === "success") {
+					// Preflight callers (task batches, `agent()`) re-resolve for the run, so nothing they get stays open.
+					const policy = await pending;
+					expect(policy.modelOverride).toEqual(["mock/target"]);
+					expect(policy.modelRegistry).toBeUndefined();
+				} else {
+					await expect(pending).rejects.toThrow();
+				}
 				expect(discover).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
 				expect(close).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
 			} finally {
@@ -1150,6 +1158,51 @@ describe("per-call model preflight", () => {
 				storage.close();
 			}
 		}
+	});
+
+	it("hands auth storage it discovered to the dispatched child, and closes it when the run stops first", async () => {
+		mockDiscovery();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "isBackgroundRefreshPending").mockReturnValue(false);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
+			kind === "chat" ? [target, other] : [target, other, painter],
+		);
+		const dispatched: executorModule.ExecutorOptions[] = [];
+		const closedAtDispatch: number[] = [];
+		for (const blocked of [false, true]) {
+			const storage = createInMemoryAuthStorage();
+			const close = vi.spyOn(storage, "close");
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				dispatched.push(options);
+				closedAtDispatch.push(close.mock.calls.length);
+				return result();
+			});
+			vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+			const noRegistry = Object.assign(perCallSession({ config: REVIEW }), {
+				modelRegistry: undefined,
+				authStorage: undefined,
+				emitBeforeSubagentSpawn: async () => (blocked ? { block: true, reason: "routing refused" } : undefined),
+			});
+			try {
+				if (blocked) {
+					await expect(settle({ session: noRegistry, perCallModel: "@review" })).rejects.toThrow(
+						"routing refused",
+					);
+					expect(close).toHaveBeenCalledTimes(1);
+				} else {
+					await settle({ session: noRegistry, perCallModel: "@review" });
+					// The child session runs on this registry: the run resolved it once and left it open for the child.
+					expect(dispatched[0]?.modelRegistry?.authStorage).toBe(storage);
+					expect(closedAtDispatch).toEqual([0]);
+					expect(close).not.toHaveBeenCalled();
+				}
+			} finally {
+				storage.close();
+			}
+		}
+		expect(dispatched).toHaveLength(1);
 	});
 
 	it("resolves a fuzzy role value against a registry built for a session without one", async () => {
