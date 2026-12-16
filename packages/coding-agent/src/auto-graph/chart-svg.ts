@@ -2790,13 +2790,23 @@ function drawSankey(spec: RenderSpec): Layer {
 	const x0 = first + SANKEY_NODE_WIDTH;
 	const x1 = last - SANKEY_NODE_WIDTH;
 	const bend = (x1 - x0) * SANKEY_BEND;
+	const sourceX = first + SANKEY_NODE_WIDTH / 2;
+	const targetX = last - SANKEY_NODE_WIDTH / 2;
+	const headingRoom = targetX - sourceX - SANKEY_LABEL_GAP;
+	requireChartWidth(spec.width, spec.width - headingRoom + 2 * measure("…", TICK_SIZE), "this Sankey's headings");
+	const sourceLabel = fitText(sourceName, Math.min(left.gutter, headingRoom / 2), TICK_SIZE);
+	const targetLabel = fitText(
+		targetName,
+		Math.min(right.gutter, headingRoom - measure(sourceLabel, TICK_SIZE)),
+		TICK_SIZE,
+	);
 	const headers = [
-		text(first + SANKEY_NODE_WIDTH / 2, 5, fitText(sourceName, left.gutter, TICK_SIZE), {
+		text(sourceX, 5, sourceLabel, {
 			size: TICK_SIZE,
 			fill: "muted",
 			anchor: "middle",
 		}),
-		text(last - SANKEY_NODE_WIDTH / 2, 5, fitText(targetName, right.gutter, TICK_SIZE), {
+		text(targetX, 5, targetLabel, {
 			size: TICK_SIZE,
 			fill: "muted",
 			anchor: "middle",
@@ -3102,8 +3112,6 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	series.forEach((entry, index) => {
 		const { x, width } = columns[index]!;
 		const column = multiples?.[index];
-		// Characters a cell's note keeps outside heatmaps.
-		const cellChars = Math.max(1, Math.floor((width - 6) / (TICK_SIZE * ADVANCE)));
 		const values = entry.points.flatMap(point => (point ? [point.value] : []));
 		const own = shade(values);
 		// Bars reach their stated spread (`32 ± 7`) too.
@@ -3125,14 +3133,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 			if (!point) {
 				const note = entry.notes[row];
 				if (note)
-					parts.push(
-						noteText(
-							heat ? x + width / 2 : x + 4,
-							middle,
-							heat ? fitText(note, width - 6, TICK_SIZE) : clip(note, cellChars),
-							heat,
-						),
-					);
+					parts.push(noteText(heat ? x + width / 2 : x + 4, middle, fitText(note, width - 6, TICK_SIZE), heat));
 				return;
 			}
 			const best = entry.best === row || spec.leaders?.[row] === index;

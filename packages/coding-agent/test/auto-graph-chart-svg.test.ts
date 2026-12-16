@@ -1679,6 +1679,42 @@ describe("chart width", () => {
 		expect(rowLabels.every(label => label.content.length > 0)).toBe(true);
 	});
 
+	it("fits bar-grid missing-value notes inside their measured columns", () => {
+		const table = analyzeTable(
+			["Implementation", "Startup", "Memory", "Compile", "Peak", "Requests", "Disk"],
+			Array.from({ length: 14 }, (_, at) => [
+				`A very long implementation name for row ${at} that fills the label column`,
+				`${100 + at} ms`,
+				`${200 + at} MiB`,
+				`${300 + at} ms`,
+				`${400 + at} MiB`,
+				`${500 + at} ms`,
+				`${600 + at} MiB`,
+			]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			series: base.series.map((entry, index) =>
+				index === 2
+					? {
+							...entry,
+							points: entry.points.map((point, row) => (row === 0 ? null : point)),
+							notes: entry.notes.map((note, row) => (row === 0 ? "UNSUPPORTED" : note)),
+						}
+					: entry,
+			),
+		};
+		const svg = renderChartSvg(spec, { width: 411 });
+		const note = [...svg.matchAll(/<text ([^>]*)>(U[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(note).toBeDefined();
+		const width = [...note!.content].reduce((sum, char) => sum + (char === "…" ? 0.7 : 0.64), 0) * 11;
+		expect(note!.x + width).toBeLessThanOrEqual(226.8);
+	});
+
 	it("thins histogram bin labels to fit narrow bin spacing", () => {
 		const table = analyzeTable(
 			["Latency", "Requests"],
@@ -1882,6 +1918,55 @@ describe("chart width", () => {
 		expect(callout!.x + width / 2).toBeLessThanOrEqual(366);
 		expect(callout!.content).not.toBe(full);
 		expect(callout!.content.endsWith("…")).toBe(true);
+	});
+
+	it("fits Sankey headings to their anchor separation", () => {
+		const table = analyzeTable(
+			["From", "To", "Jobs"],
+			[
+				["Queued", "Waiting", "33333333 jobs"],
+				["Queued", "Running", "1000000 jobs"],
+				["Queued", "Retrying", "2000000 jobs"],
+				["Retrying", "Running", "3000000 jobs"],
+				["Running", "Done", "4000000 jobs"],
+				["Retrying", "Done", "5000000 jobs"],
+			],
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			sankey: { ...base.sankey!, sourceName: "Originating service", targetName: "Destination service" },
+		};
+		expect(renderChartSvg(spec)).toContain(">Originating service</text>");
+		expect(renderChartSvg(spec)).toContain(">Destination service</text>");
+		const advances: Record<string, number> = {
+			O: 0.79,
+			D: 0.78,
+			r: 0.42,
+			i: 0.28,
+			g: 0.64,
+			n: 0.64,
+			a: 0.62,
+			t: 0.4,
+			s: 0.53,
+			e: 0.62,
+			v: 0.6,
+			c: 0.55,
+			o: 0.62,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = (content: string) => [...content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		for (const viewport of [320, 366]) {
+			const svg = renderChartSvg(spec, { width: viewport });
+			const headings = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
+				.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+				.filter(({ content }) => content.startsWith("Orig") || content.startsWith("Dest"));
+			expect(headings).toHaveLength(2);
+			const [source, target] = headings;
+			expect(source!.x + width(source!.content) / 2).toBeLessThan(target!.x - width(target!.content) / 2);
+		}
 	});
 
 	it("rejects a line viewport whose tick and end-label gutters leave no plot", () => {
