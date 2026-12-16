@@ -1405,8 +1405,8 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      approval select whose title previews the plan's first lines and whose
      options are `Approve and execute` and `Refine plan`. It also carries
      `planFilePath`, the plan file's absolute path, so hosts can open the
-     whole plan. Only the approve option approves, and the plan file as it
-     is on disk at that moment is the plan the agent executes. Any other
+     whole plan. Only the approve option approves; the agent then executes
+     from that plan file, as in ACP, so later edits to it reach the agent. Any other
      answer, a dismissal, or a cancellation keeps plan mode on, and the agent
      ends its turn and waits for the user's next message before revising the
      plan.

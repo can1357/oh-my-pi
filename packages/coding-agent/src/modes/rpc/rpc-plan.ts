@@ -162,7 +162,7 @@ export class RpcPlanController {
 		const current = session.getPlanModeState();
 		const sameReview = current === state;
 		if (choice === RPC_PLAN_APPROVE_OPTION && sameReview) {
-			// The plan on disk when the user approves is the approved plan: the host lets the user edit it first.
+			// The plan file is approved by path, as in ACP: the user may edit it before approving, and execution reads it.
 			session.setPlanReferencePath(planFilePath);
 			this.#exit(planFilePath);
 			const approvedContent = (await readPlanFile(planFilePath, planFileOptions)) ?? planContent;
