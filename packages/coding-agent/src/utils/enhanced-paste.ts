@@ -60,6 +60,11 @@ export interface EnhancedPasteHandlers {
 	 * when the system clipboard is unreachable (remote session), so the unsupported status shows.
 	 */
 	pasteNative(): boolean;
+	/**
+	 * Hold key and paste input while a completed paste waits behind an earlier one; the returned
+	 * function lets it through once the waiting paste has been handed over.
+	 */
+	holdInput?(): () => void;
 }
 
 export function isOsc5522Packet(data: string): boolean {
@@ -250,11 +255,24 @@ export class EnhancedPasteController {
 	/**
 	 * Hand one completed paste over once every earlier one has been placed: an HTML paste awaits
 	 * its image checks before it reserves any text or chips, and a later paste must not overtake it.
-	 * With nothing pending the handover runs at once.
+	 * With nothing pending the handover runs at once; a queued paste holds later input meanwhile, so
+	 * keys typed after it land after it.
 	 */
 	#deliver(paste: () => void | Promise<void>): void | Promise<void> {
 		const previous = this.#pending;
-		const run = previous ? previous.then(paste) : paste();
+		let run: void | Promise<void>;
+		if (previous) {
+			const release = this.#handlers.holdInput?.();
+			run = previous.then(() => {
+				try {
+					return paste();
+				} finally {
+					release?.();
+				}
+			});
+		} else {
+			run = paste();
+		}
 		if (!(run instanceof Promise)) return;
 		const settled = run.then(
 			() => {},

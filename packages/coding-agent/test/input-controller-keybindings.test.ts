@@ -830,6 +830,38 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(t.attachImage).toHaveBeenCalledTimes(1);
 	});
 
+	it("holds typing behind an enhanced paste queued after an HTML paste with an image", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = createContext();
+		const order: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			order.push(`paste:${text}`);
+			return true;
+		});
+		// Held input replays through the shell, as the real one does; record when it comes back.
+		const replayed = Promise.withResolvers<void>();
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+				replayed.resolve();
+			},
+		});
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		const second = nextCall(t.fn.shell.paste);
+		new InputController(t.ctx).setupKeyHandlers();
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		osc(
+			t,
+			["type=read:status=OK"],
+			DATA("text/html", base64(`<p>first</p><img src="data:image/png;base64,${picture}">`)),
+			["type=read:status=DONE"],
+		);
+		enhancedTextPaste(t, "second");
+		t.press("x");
+		await Promise.all([attached, second, replayed.promise]);
+		expect(order).toEqual(["paste:second", "key:x"]);
+	});
+
 	it("attaches a clipboard image to the main editor only when the composer owns the focused dialog", async () => {
 		const owned = ownedDialog(node => ({ node, owns: () => true }));
 		expect(await new InputController(owned.ctx, PNG_CLIPBOARD).handleImagePaste()).toBe(true);

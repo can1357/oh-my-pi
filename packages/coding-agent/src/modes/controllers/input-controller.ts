@@ -1441,6 +1441,11 @@ export class InputController {
 					if (rich !== undefined) return this.#pasteClipboardDocument(rich);
 				},
 				showStatus: message => this.ctx.showStatus(message),
+				holdInput: () => {
+					const handedOver = Promise.withResolvers<void>();
+					void this.#trackImagePaste(() => handedOver.promise);
+					return handedOver.resolve;
+				},
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
 					void this.handleImagePaste();
