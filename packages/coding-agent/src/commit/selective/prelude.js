@@ -59,6 +59,10 @@
 			log(response.text, silent);
 			return response;
 		}
+		// The methods returning this handle already print unless silent. Explicit print(d) still inspects it.
+		get [Symbol.for("omp.eval.skipEcho")]() {
+			return true;
+		}
 		[Symbol.for("nodejs.util.inspect.custom")]() {
 			return this.#text;
 		}

@@ -27,6 +27,8 @@ import type { JsStatusEvent } from "./types";
 
 /** The run's print sites (see {@link admitView}), kept on its hooks. */
 const kViewSites: unique symbol = Symbol("eval.viewSites");
+/** Prelude handles that manage their own output can opt out of the final-expression echo. */
+const kSkipEcho = Symbol.for("omp.eval.skipEcho");
 
 /**
  * Per-run callbacks. Runtime globals resolve these from AsyncLocalStorage so
@@ -478,9 +480,9 @@ export class JsRuntime {
 		};
 	}
 
-	/** Echoes a cell's final value exactly as `console.log(value)` would; `undefined` prints nothing. */
+	/** Echoes a cell's final value as `console.log(value)` would, except for `undefined` and opted-out handles. */
 	echo(value: unknown, hooks: RuntimeHooks): void {
-		if (value === undefined) return;
+		if (value === undefined || (isRecord(value) && kSkipEcho in value && value[kSkipEcho] === true)) return;
 		logConsoleArgs("log", [value], hooks);
 	}
 

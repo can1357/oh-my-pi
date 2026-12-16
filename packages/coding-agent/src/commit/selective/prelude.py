@@ -34,6 +34,9 @@ def _make_commit():
             self._text = text
 
         def __repr__(self):
+            return f"<CommitDraft {self.id}>"
+
+        def __str__(self):
             return self._text
 
         def details(self):

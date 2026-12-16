@@ -1,8 +1,53 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { evalToolSandbox, PYTHON_INTEGRATION } from "./helpers/codingagen-11";
+import { initRepo } from "./helpers/tcodingagen38";
+
+describe("commit draft output in eval", () => {
+	const sandbox = evalToolSandbox("commit-draft-output");
+
+	for (const language of ["js", "py"] as const) {
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: trailing calls respect silent and print the summary only once otherwise`,
+			async () => {
+				const session = sandbox.session();
+				const cwd = session.cwd;
+				await initRepo(cwd);
+				await Bun.write(path.join(cwd, "note.txt"), "change\n");
+				const prelude = createCommitPrelude(session);
+				session.getEvalPreludes = () => [prelude];
+				const sessionId = crypto.randomUUID();
+				const run = async (code: string) => {
+					const result =
+						language === "js"
+							? await executeJs(code, { cwd, sessionId, session })
+							: await executePython(code, { cwd, sessionId, toolSession: session });
+					expect(result.exitCode).toBe(0);
+					return result.output;
+				};
+
+				const silent = language === "js" ? "{ silent: true }" : "silent=True";
+				const draft = `await commit.draft(${silent})`;
+				const bind = language === "js" ? "const d" : "d";
+				const created = await run(draft);
+				const quiet = await run(`${bind} = ${draft}\nawait d.only("*.txt", ${silent})`);
+				const printed = await run("print(d)");
+				expect(printed).toContain("note.txt");
+				if (language === "js") expect(await run("console.log(d)")).toBe(printed);
+				const normal = await run('await d.only("*.txt")');
+
+				// The glob leaves the filename unique to the path summary, not the selection report.
+				expect([created, quiet, normal].map(text => text.match(/note\.txt/g)?.length ?? 0)).toEqual([0, 0, 1]);
+			},
+		);
+	}
+});
 
 /** The shipped JS facade, wired to a host that records every call it receives and answers `diff` with `diff`. */
 function facade(diff: unknown = "patch") {
