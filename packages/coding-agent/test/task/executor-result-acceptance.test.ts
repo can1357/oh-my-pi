@@ -25,7 +25,9 @@ import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
 	runSubagentFollowUpTurn,
+	runSubagentRunRequest,
 	runSubprocess,
+	subagentRunRequest,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	SessionObserverRegistry,
@@ -301,6 +303,67 @@ describe("runSubprocess result acceptance", () => {
 		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
 	});
 
+	it("launch-captured result-dir: publishes a worker-created run in the continuation dir when the parent continues before delivery", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+		const data = { report: "new verdict" };
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitTerminalYield(data);
+			return true;
+		});
+
+		const request = subagentRunRequest(
+			executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
+		);
+		parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+		const result = await runSubagentRunRequest(request);
+
+		expect(result.outputPath).toBe(path.join(next, `${AGENT_ID}.md`));
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.json`)).exists()).toBe(false);
+	});
+
+	it("launch-captured result-dir: keeps a pinned separate dir independent when the parent continues onto it before delivery and away again during the run", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const pinned = path.join(artifactsDir, "pinned");
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+		const data = { report: "new verdict" };
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitTerminalYield(data);
+			parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			return true;
+		});
+
+		const request = subagentRunRequest(
+			executorOptions({
+				id: AGENT_ID,
+				artifactsDir: pinned,
+				parentArtifactManager: parent,
+				outputSchema: REPORT_SCHEMA,
+			}),
+		);
+		parent.adoptContinuation(path.join(pinned, "local"), pinned, Promise.resolve());
+		const result = await runSubagentRunRequest(request);
+
+		expect(result.outputPath).toBe(path.join(pinned, `${AGENT_ID}.md`));
+		expect(await Bun.file(path.join(pinned, `${AGENT_ID}.md`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(pinned, `${AGENT_ID}.json`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).exists()).toBe(false);
+	});
+
 	it("keeps a completed result when the remote parent sessionDir getter throws during finalization", async () => {
 		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
 		let closed = false;
@@ -423,6 +486,34 @@ describe("runSubprocess result acceptance", () => {
 		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).json()).toEqual({ report: "revised verdict" });
 		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual({ report: "revised verdict" });
 		await expectAcceptedKept(artifactsDir);
+	});
+
+	it("follows a second parent continuation while the next turn starts", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const first = path.join(artifactsDir, "first");
+		const second = path.join(artifactsDir, "second");
+		const harness = createHarness();
+		harness.session.sessionManager.getArtifactManager = () => parent;
+		idleChild(harness, artifactsDir);
+		await writeAccepted(first);
+		await writeAccepted(second);
+		parent.adoptContinuation(path.join(first, "local"), first, Promise.resolve());
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitAssistantText("revised verdict");
+			return true;
+		});
+		const pending = runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: taskAgent,
+			message: "revise",
+			artifactsDir: first,
+		});
+		parent.adoptContinuation(path.join(second, "local"), second, Promise.resolve());
+		const result = await pending;
+		expect(result.outputPath).toBe(path.join(second, `${AGENT_ID}.md`));
+		expect(await Bun.file(path.join(second, `${AGENT_ID}.md`)).text()).toBe("revised verdict");
+		expect(await Bun.file(path.join(second, `${AGENT_ID}.json`)).exists()).toBe(false);
+		await expectAcceptedKept(first);
 	});
 
 	it("clears the copied sidecar when a message follow-up publishes after a parent continuation", async () => {

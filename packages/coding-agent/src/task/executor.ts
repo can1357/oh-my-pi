@@ -3536,7 +3536,8 @@ function bindResultDirectory(
 function turnResultDirectory(session: AgentSession, dir: string | undefined): ResultDirectory | undefined {
 	if (!dir) return undefined;
 	const bound = sessionResultDirectories.get(session);
-	return bound?.dir === dir ? bound : bindResultDirectory(dir, session.sessionManager.getArtifactManager?.());
+	if (bound?.parent || bound?.dir === dir) return bound;
+	return bindResultDirectory(dir, session.sessionManager.getArtifactManager?.());
 }
 
 /** Once the markdown changes, agent://<id>/<field> must never serve a superseded sidecar. */
@@ -5446,28 +5447,30 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		}
 	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	const request = subagentRunRequest(options);
+	return pool ? runSubprocessPlaced(pool, request, runSubprocessOnThisThread) : runSubprocessOnThisThread(request);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
 export interface SubagentRunRequest {
-	/** The caller's options, after `bridgeIntegrationOptions`. */
 	readonly options: ExecutorOptions;
 	/** Chain root values tagged on `options.settings` (a symbol property, which never crosses). */
 	readonly chainRoot: SubagentChainRoot | undefined;
+	readonly resultRoot: "parent" | "pinned";
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, chainRoot: settings?.[kChainRoot] };
+	const binding = bindResultDirectory(options.artifactsDir, options.parentArtifactManager);
+	return { options, chainRoot: settings?.[kChainRoot], resultRoot: binding?.parent ? "parent" : "pinned" };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.chainRoot) settings[kChainRoot] = request.chainRoot;
-	return runSubprocessOnThisThread(request.options);
+	return runSubprocessOnThisThread(request);
 }
 
 /**
@@ -5503,7 +5506,7 @@ function narrowedSkillsInit(
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
-async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<SingleResult> {
+async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunRequest): Promise<SingleResult> {
 	const {
 		cwd,
 		agent,
@@ -5555,7 +5558,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined;
 	const driver = { publishing: true };
-	const resultDirectory = bindResultDirectory(options.artifactsDir, options.parentArtifactManager);
+	const resultDirectory: ResultDirectory | undefined = options.artifactsDir
+		? { dir: options.artifactsDir, parent: resultRoot === "parent" ? options.parentArtifactManager : undefined }
+		: undefined;
 	if (options.artifactsDir) {
 		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
 	}

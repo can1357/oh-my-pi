@@ -19,12 +19,7 @@ import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { customSessionStorage } from "../session/session-storage";
-import {
-	type ExecutorOptions,
-	type FollowUpTurnOptions,
-	type SubagentRunRequest,
-	subagentRunRequest,
-} from "../task/executor";
+import type { FollowUpTurnOptions, SubagentRunRequest } from "../task/executor";
 import type { PersistedReviveSpec } from "../task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../task/types";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
@@ -120,25 +115,26 @@ async function callOnWorker(
 }
 
 /**
- * Main thread: run the subagent of `options` where `pool` places it (see
+ * Main thread: run the subagent of `launch` where `pool` places it (see
  * {@link SubagentWorkerPool.place}): in a worker, or through `runHere` on this thread, its
  * run counted either way. For a worker, the integration options are converted synchronously
  * at placement, so a parent telemetry config captures the caller's active span.
  */
 export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
-	options: ExecutorOptions,
-	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	launch: SubagentRunRequest,
+	runHere: (request: SubagentRunRequest) => Promise<SingleResult>,
 ): Promise<SingleResult> {
+	const { options } = launch;
 	// A custom backend can close over thread-local clients and synchronous hooks.
-	if (customSessionStorage(options.sessionStorage)) return runHere(options);
+	if (customSessionStorage(options.sessionStorage)) return runHere(launch);
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
 	try {
 		if (placed.worker) {
 			const bridged = bridgeIntegrationOptions(options);
 			bridged.sessionStorage = undefined;
-			request = subagentRunRequest(bridged);
+			request = { ...launch, options: bridged };
 		}
 	} catch (error) {
 		placed.release();
@@ -148,7 +144,7 @@ export async function runSubprocessPlaced(
 	const placement = await pool.settle(placed);
 	try {
 		const worker = placement.worker;
-		if (!worker || !request) return await runHere(options);
+		if (!worker || !request) return await runHere(launch);
 		return await callOnWorker(
 			worker,
 			() => worker.link.call("runSubprocess", request),
