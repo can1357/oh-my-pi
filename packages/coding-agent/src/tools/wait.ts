@@ -503,6 +503,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				// A worker's rows are copies: a wave member listed as running may read settled on its refetch.
+				openWaves: openWaves(waited),
 			});
 		}
 		// Nothing settled to return: service state decides what is left to wait for.

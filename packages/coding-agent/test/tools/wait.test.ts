@@ -416,6 +416,37 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(first.id)).toBe(false);
 	});
 
+	test("a wait returning an unrelated undelivered result holds a wave member its refetch reads as settled", async () => {
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = manager.register("bash", "other", async () => "other done", { ownerId: "Main" });
+		await parked.entered;
+		first.resolve("first done");
+		await manager.getJob(first.id)?.promise;
+		// The worker's listing still reads `first` as running; its later per-id refetch sees it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job =>
+								job.id === first.id ? { ...job, status: "running", endTime: undefined } : { ...job },
+							);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await new WaitTool(session(rows)).execute("wait", {});
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[other, "completed"],
+			[last.id, "running"],
+		]);
+		expect(manager.isJobResultConsumed(first.id)).toBe(false);
+		parked.release();
+	});
+
 	test("a wait reading worker-style row snapshots reports a wave that settles during it, with no retention", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
 		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];

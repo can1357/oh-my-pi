@@ -446,7 +446,9 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(enqueued).toEqual([]);
 		spill.resolve();
 		await settleOwnedJobs(manager);
-		expect(enqueued).toEqual(["Large", "Large2", "Small"]);
+		// The two waves' artifact writes may finish in either order; each wave stays whole and in order.
+		expect(enqueued.filter(jobId => jobId !== "Large")).toEqual(["Large2", "Small"]);
+		expect(enqueued.filter(jobId => jobId === "Large")).toEqual(["Large"]);
 	});
 
 	it("leaves a wave member for redelivery when a wait starts watching it as its delivery begins", async () => {
