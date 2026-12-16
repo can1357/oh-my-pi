@@ -413,6 +413,7 @@ import type {
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
+	SentUserMessage,
 	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
@@ -13847,61 +13848,89 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Omitted `deliverAs` starts a turn when idle and queues as a steer while streaming.
 	 * Explicit `steer` or `followUp` queues the input; the queue drain can start a turn when
 	 * idle. Idle `aside` starts a turn directly, since there is no live run to inject into.
+	 *
+	 * The returned promise settles when a queued message is queued, and when one that starts a turn
+	 * ends it; its `admitted` promise settles as soon as the session admitted the message: it is queued,
+	 * or the turn it starts began its setup ({@link SentUserMessage}). It rejects with the refusal when the
+	 * session refuses the message before admission; a refusal after admission settles only the returned
+	 * promise.
 	 */
-	async sendUserMessage(
+	sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
+	): SentUserMessage {
+		const admission = Promise.withResolvers<void>();
+		// A refusal rejects the returned promise too, which callers already observe: a caller that
+		// never reads `admitted` must not turn it into an unhandled rejection.
+		admission.promise.catch(() => {});
+		return Object.assign(this.#sendUserMessage(content, options, admission), { admitted: admission.promise });
+	}
+
+	async #sendUserMessage(
+		content: string | (TextContent | ImageContent)[],
+		options: SendUserMessageOptions | undefined,
+		admission: PromiseWithResolvers<void>,
 	): Promise<void> {
-		// Normalize content to text string + optional images
-		let text: string;
-		let images: ImageContent[] | undefined;
+		try {
+			// Normalize content to text string + optional images
+			let text: string;
+			let images: ImageContent[] | undefined;
 
-		if (typeof content === "string") {
-			text = content;
-		} else {
-			const textParts: string[] = [];
-			images = [];
-			for (const part of content) {
-				if (part.type === "text") {
-					textParts.push(part.text);
-				} else {
-					images.push(part);
+			if (typeof content === "string") {
+				text = content;
+			} else {
+				const textParts: string[] = [];
+				images = [];
+				for (const part of content) {
+					if (part.type === "text") {
+						textParts.push(part.text);
+					} else {
+						images.push(part);
+					}
 				}
+				text = textParts.join("\n");
+				if (images.length === 0) images = undefined;
 			}
-			text = textParts.join("\n");
-			if (images.length === 0) images = undefined;
-		}
 
-		const queueMode = options?.deliverAs;
-		if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
-			if (
-				!(await this.#queueUserMessage(text, images, queueMode, {
-					attribution: options?.attribution,
-					rawText: text,
-				}))
-			) {
-				throw new PromptDroppedError();
+			const queueMode = options?.deliverAs;
+			if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
+				if (
+					!(await this.#queueUserMessage(text, images, queueMode, {
+						attribution: options?.attribution,
+						rawText: text,
+						onPromptAdmitted: admission.resolve,
+					}))
+				) {
+					throw new PromptDroppedError();
+				}
+				return;
 			}
-			return;
-		}
-		// Idle aside: fall through to the prompt flow below (starts a turn, like an omitted
-		// deliverAs) — there is no live run to inject an aside into.
-		const deliveredAsAside = queueMode === "aside";
+			// Idle aside: fall through to the prompt flow below (starts a turn, like an omitted
+			// deliverAs) — there is no live run to inject an aside into.
+			const deliveredAsAside = queueMode === "aside";
 
-		// Use prompt() with expandPromptTemplates: false to skip command handling and template
-		// expansion. prompt() awaits manual-compaction cleanup and (on the non-streaming path)
-		// image normalization before dispatching, so a stream can start in
-		// that gap; prompt() re-checks isStreaming at each await boundary and queues via
-		// `streamingBehavior` when it does. Passing "aside" through (instead of hard-coding
-		// "steer") keeps that race from degrading a non-interrupting aside into a
-		// tool-batch-aborting steer.
-		await this.prompt(text, {
-			attribution: options?.attribution,
-			expandPromptTemplates: false,
-			images,
-			streamingBehavior: deliveredAsAside ? "aside" : "steer",
-			throwOnDrop: true,
-		});
+			// Use prompt() with expandPromptTemplates: false to skip command handling and template
+			// expansion. prompt() awaits manual-compaction cleanup and (on the non-streaming path)
+			// image normalization before dispatching, so a stream can start in
+			// that gap; prompt() re-checks isStreaming at each await boundary and queues via
+			// `streamingBehavior` when it does. Passing "aside" through (instead of hard-coding
+			// "steer") keeps that race from degrading a non-interrupting aside into a
+			// tool-batch-aborting steer.
+			await this.prompt(text, {
+				attribution: options?.attribution,
+				expandPromptTemplates: false,
+				images,
+				streamingBehavior: deliveredAsAside ? "aside" : "steer",
+				throwOnDrop: true,
+				onPromptAdmitted: admission.resolve,
+			});
+		} catch (error) {
+			admission.reject(error);
+			throw error;
+		} finally {
+			// Whatever else ended it, the message was queued or its turn ran to its end.
+			admission.resolve();
+		}
 	}
 
 	/** Clear queued messages and return the user-restorable ones (text plus any attached images).

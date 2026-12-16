@@ -272,7 +272,7 @@ Behavior:
 
 Related APIs:
 
-- `sendUserMessage(content, { deliverAs?, attribution? })`
+- `sendUserMessage(content, { deliverAs?, attribution? })` returns a promise that resolves once a queued message is queued, or, for a message that starts a turn, when that turn ends; its `admitted` property settles as soon as the session admitted the message (the turn it starts began its setup, or it is on a queue) and rejects, like the promise, with the refusal when the session refused it before admission; a refusal after admission (a cost cap, an abort racing turn setup) rejects only the promise
 - `steer(text, images?, { attribution? })`
 - `followUp(text, images?, { synthetic?, attribution? })`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`

@@ -431,6 +431,23 @@ and starts a turn when idle. The message is recorded with `attribution: "user"` 
 `attribution: "agent"`; use `"agent"` for text the extension generated or relayed
 from another agent.
 
+The returned promise keeps its meaning: a message that queues resolves it at queueing,
+one that starts a turn resolves it when that turn ends. It also carries `admitted`, a
+second promise that settles as soon as the session admitted the message either way —
+the turn it starts began its setup, or it landed on a steer, follow-up or aside queue — and
+rejects, with the error the promise itself rejects with, when the session refused the
+message before admission (for example an abort or session transition racing prompt
+preprocessing: a `PromptDroppedError`). Admission is not proof a model call occurs: a
+refusal after admission (a cost cap, an abort racing turn setup) rejects the returned
+promise and leaves `admitted` settled. A relay that must tell its sender whether the
+message arrived, without waiting for the turn, reads it:
+
+```ts
+const sent = pi.sendUserMessage(text, { deliverAs: "steer" });
+await sent.admitted; // queued, or its turn is running: tell the sender it arrived
+await sent; // as before: resolves once queued; a message that started a turn waits for it to end
+```
+
 Payloads passed to `pi.sendMessage` are normalized before delivery
 (`normalizeCustomMessagePayload` in `packages/coding-agent/src/session/transcript/messages.ts`,
 re-exported by `session/messages.ts`): non-object payloads are coerced to string

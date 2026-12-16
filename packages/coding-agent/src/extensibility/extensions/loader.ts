@@ -26,7 +26,7 @@ import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
-import type { SendUserMessageOptions } from "../../session/agent-session";
+import type { SendUserMessageOptions, SentUserMessage } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
@@ -414,8 +414,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.runtime.sendMessage(message, options);
 	}
 
-	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
-		return this.runtime.sendUserMessage(content, options);
+	sendUserMessage(
+		content: string | (TextContent | ImageContent)[],
+		options?: SendUserMessageOptions,
+	): SentUserMessage {
+		const sent = this.runtime.sendUserMessage(content, options);
+		// A host that cannot say when the session admitted the message settles `admitted` with the message itself.
+		return Object.assign(sent, { admitted: sent.admitted ?? sent });
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
