@@ -1668,6 +1668,10 @@ class SelectUiRequest:
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     approval: bool | None = None
     """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
     timeout: int | None = None
 
 
@@ -1805,6 +1809,10 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     approval: bool | None = None
     """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
     timeout: int | None = None
     message: str | None = None
     placeholder: str | None = None
@@ -3305,6 +3313,8 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -3458,6 +3468,8 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),

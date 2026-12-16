@@ -1439,6 +1439,10 @@ export interface SelectUiRequest {
 	markableCount?: number;
 	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 	approval?: boolean;
+	/** On a tool approval: the id of the tool call it gates. */
+	toolCallId?: string;
+	/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+	parentToolCallId?: string;
 	timeout?: number;
 }
 
