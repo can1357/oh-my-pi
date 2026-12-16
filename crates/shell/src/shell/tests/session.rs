@@ -3196,7 +3196,13 @@ async fn pipe_tap_names_a_loop_body_s_files_by_one_trace_node() {
 	);
 	let node = streams[0].node.expect("the first file names its command");
 	assert_eq!(streams[1].node, Some(node), "both iterations ran one command");
-	assert_eq!(traced_text(&trace.snapshot(), node), "echo $i > \"$dir/f$i\"");
+	let snapshot = trace.snapshot();
+	assert_eq!(traced_text(&snapshot, node), "echo $i > \"$dir/f$i\"");
+	assert_eq!(
+		snapshot.units[node.unit as usize].nodes[node.node.0 as usize].k,
+		crate::bash::event::NodeKind::Simple,
+		"the command a step selects, not the pipeline or list of the same span"
+	);
 	assert!(
 		streams
 			.iter()

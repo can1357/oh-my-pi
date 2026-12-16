@@ -8,6 +8,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { type ProjectPathMove, remapMovePath } from "./move-control";
+import { ProjectMoveWriter } from "./project-move-writer";
 
 /**
  * Persist an artifact only when the filesystem confirms the complete payload is
@@ -55,6 +57,9 @@ export async function writeArtifact(path: string, content: string): Promise<numb
  * (`thread/services/runtime-remote.ts`), so ids stay unique across the tree.
  */
 export interface ArtifactManagerApi {
+	/** Absent for third-party writers that cannot promise a safe move. */
+	readonly projectMoveWriter?: ProjectMoveWriter;
+	adoptProjectPaths?(paths: readonly ProjectPathMove[]): void;
 	/** The `local://` root spills live in; may not exist until the first spill is saved. */
 	readonly dir: string;
 	/**
@@ -85,8 +90,9 @@ export interface ArtifactManagerApi {
  */
 export class ArtifactManager implements ArtifactManagerApi {
 	#nextId = 0;
-	readonly #dir: string;
-	readonly #sessionDir: string | null;
+	readonly projectMoveWriter = new ProjectMoveWriter();
+	#dir: string;
+	#sessionDir: string | null;
 	#dirCreated = false;
 	#initPromise: Promise<void> | null = null;
 	readonly #ready: Promise<void> | undefined;
@@ -110,6 +116,12 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	get sessionDir(): string | null {
 		return this.#sessionDir;
+	}
+
+	/** Rebind in place: nested sessions and published RPC handles keep the same manager. */
+	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
+		this.#dir = remapMovePath(this.#dir, paths);
+		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
 	}
 
 	async #ensureDir(): Promise<void> {
@@ -141,6 +153,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 * replaced atomically by {@link writeArtifact}.
 	 */
 	async allocatePath(): Promise<{ id: string; path: string }> {
+		using _writer = this.projectMoveWriter.enter();
 		await this.#ensureDir();
 		for (;;) {
 			const id = String(this.#nextId++);
@@ -157,6 +170,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/** Save content as a new spill and return its id. */
 	async save(content: string): Promise<string> {
+		using _writer = this.projectMoveWriter.enter();
 		const { id, path } = await this.allocatePath();
 		await writeArtifact(path, content);
 		return id;
