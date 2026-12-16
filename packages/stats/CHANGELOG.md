@@ -6,6 +6,12 @@
 
 - Fixed the Spotlight page counting cuts the `auto` ranker's judge reranked as unranked, and leaving out the judge's cost ([#19906](https://github.com/can1357/oh-my-pi/pull/19906) by [@Xytronix](https://github.com/Xytronix))
 
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Fixed uneven trend chart alignment across tiles in the same row of the stats overview, including tiles without hints ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed

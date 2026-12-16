@@ -9,7 +9,9 @@
  *   a worker opens are tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
- *   and retains the worker while any is open), and the worker's peer handles
+ *   and retains the worker while any is open or a command main awaits on one
+ *   is in flight, until the agent lifecycle stops waiting at its teardown
+ *   deadline), and the worker's peer handles
  *   read and command sessions homed elsewhere through it.
  * - on worker death: adoptions carrying that worker's revivers are dropped
  *   (the next `ensureLive` cold-revives through the persisted factory), the
@@ -29,7 +31,7 @@ import { PromptDroppedError, SessionBusyError } from "../../session/agent-sessio
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
+import { isRpcProxy, registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -61,6 +63,24 @@ export interface AgentsThreadGlobals {
 	readonly lifecycle: AgentLifecycleManager;
 	readonly bus: IrcBus;
 	readonly bridge: MainSessionBridge;
+}
+
+/**
+ * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
+ * `wait` aborts: the caller stopped waiting, and the answer may never come.
+ */
+async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
+	const release = peer.retain?.();
+	if (release && wait) {
+		if (wait.aborted) release();
+		else wait.addEventListener("abort", release, { once: true });
+	}
+	try {
+		return await call();
+	} finally {
+		if (release) wait?.removeEventListener("abort", release);
+		release?.();
+	}
 }
 
 function registerSessionErrors(): void {
@@ -121,6 +141,8 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
+			agentRegistry: opened.agentRegistry,
+			retainHome: () => this.#peer.retain?.() ?? (() => {}),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
@@ -168,28 +190,28 @@ export class MainSessionBridge {
 
 	/**
 	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
-	 * to pass on, whose reviver holds the worker (and its idle shutdown off) while a revive
-	 * runs there. The record is dropped when the adoption lets go of the reviver.
+	 * to pass on, whose reviver, and release hook when it runs on the worker, hold the worker
+	 * (and its idle shutdown off) while they run: main awaits the release hook after the agent's
+	 * session closed and gave up its own hold. A hook of main's own that came back through the
+	 * link runs here and needs no hold. The record is dropped when the adoption lets go of the reviver.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const revive = opts.revive;
-		if (!revive) return opts;
 		const peer = this.#peer;
-		const held: AgentReviver = async expected => {
-			const release = peer.retain?.();
-			try {
-				return await revive(expected);
-			} finally {
-				release?.();
-			}
-		};
-		const entry = { lifecycle, id, revive: held };
+		const onRelease = opts.onRelease;
+		const held =
+			onRelease && isRpcProxy(onRelease)
+				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(wait), wait) }
+				: opts;
+		const revive = held.revive;
+		if (!revive) return held;
+		const heldRevive: AgentReviver = (expected, wait) => holdingWorker(peer, () => revive(expected, wait), wait);
+		const entry = { lifecycle, id, revive: heldRevive };
 		this.#revivers.add(entry);
 		const revivers = this.#revivers;
 		const onReviverDropped = opts.onReviverDropped;
 		return {
-			...opts,
-			revive: held,
+			...held,
+			revive: heldRevive,
 			onReviverDropped: () => {
 				revivers.delete(entry);
 				onReviverDropped?.();
@@ -249,6 +271,10 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		patch: (bridge, key, patch) => bridge.session(key)?.applyPatch(patch),
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event, tokenRate) => bridge.session(key)?.applyEvent(event, tokenRate),
+		streamEvents: (bridge, key, events) => {
+			const session = bridge.session(key);
+			if (session) for (const [event, tokenRate] of events) session.applyEvent(event, tokenRate);
+		},
 		request: (bridge, key, state) => bridge.session(key)?.applyRequest(state),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
 		view: (bridge, key, state, entries, tokenRate) => bridge.session(key)?.applyView(state, entries, tokenRate),
@@ -271,6 +297,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		applyAgentModelChange: (_bridge, session, change) => session.applyAgentModelChange(change),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
+		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }

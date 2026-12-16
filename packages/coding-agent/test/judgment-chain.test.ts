@@ -503,6 +503,11 @@ describe("ChainJudge", () => {
 			failure: () => Response.json({ error: { message: "This model is unavailable", code: 404 } }, { status: 404 }),
 		},
 		{
+			name: "a 400 naming the model as unserved",
+			failure: () =>
+				Response.json({ error: { message: "jev-preview is not a model of Anker US" } }, { status: 400 }),
+		},
+		{
 			name: "a gateway's credentials-exhausted 502",
 			failure: () =>
 				Response.json(
@@ -522,6 +527,21 @@ describe("ChainJudge", () => {
 			expect((await judge().judge(LEVEL_REQUEST)).answers.level.choice).toBe("high");
 		}
 		expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, OPENROUTER_DECISIONS_URL]);
+	});
+
+	it.each([
+		{ name: "names no model", message: "questions: too many entries" },
+		{ name: "names another model", message: "jev-preview-2 is not a model of Anker US" },
+		{ name: "names a longer version of the model", message: "model jev-preview.1 not found" },
+	])("keeps retrying a candidate whose 400 $name", async ({ message }) => {
+		const { judge } = setup([JEV_PREVIEW, OPENROUTER_JEV]);
+		const { urls } = mockFetch(url =>
+			url === TYPESAFE_URL ? Response.json({ error: { message } }, { status: 400 }) : undefined,
+		);
+		for (let call = 0; call < 2; call++) {
+			expect((await judge().judge(LEVEL_REQUEST)).answers.level.choice).toBe("high");
+		}
+		expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, TYPESAFE_URL, OPENROUTER_DECISIONS_URL]);
 	});
 
 	it("skips text-only chat and local candidates for image judgments", async () => {
