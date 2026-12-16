@@ -125,6 +125,7 @@ interface MarkdownNode extends UiNode {
 		textStyle: string | undefined;
 		schemes: readonly string[] | undefined;
 		codeCopy: boolean;
+		partKey: string | undefined;
 		look: MarkdownLook;
 		frame: ReplyFrame;
 	};
@@ -165,6 +166,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
 	const schemes = thinking ? undefined : routedLinkSchemes();
 	const codeCopy = !thinking && props.codeCopy === true;
+	const partKey = codeCopy ? child.key() : undefined;
 	const look = markdownLook();
 	const links = thinking ? undefined : term.links;
 	// A host link resolver can change its targets in place.
@@ -182,6 +184,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			last.textStyle === textStyle &&
 			last.schemes === schemes &&
 			last.codeCopy === codeCopy &&
+			last.partKey === partKey &&
 			last.look === look
 		)
 			frame = last.frame;
@@ -221,13 +224,14 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 					for (const button of taken.buttons) {
 						const occ = hashCounts.get(button.hash) ?? 0;
 						hashCounts.set(button.hash, occ + 1);
+						const actionKey = partKey ? `${button.hash}:${occ}:${partKey}` : `${button.hash}:${occ}`;
 						hits.push({
 							row,
 							col: button.start,
 							width: button.end - button.start,
 							height: 1,
 							node: child,
-							act: `${CODE_COPY_ACT_PREFIX}${button.hash}:${occ}`,
+							act: `${CODE_COPY_ACT_PREFIX}${actionKey}`,
 						});
 					}
 					out = taken.row;
@@ -237,7 +241,19 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
 		}
 		if (cacheable)
-			child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, codeCopy, look, frame };
+			child[kCompleted] = {
+				source,
+				width,
+				theme,
+				paddingX,
+				hyperlinks,
+				textStyle,
+				schemes,
+				codeCopy,
+				partKey,
+				look,
+				frame,
+			};
 	}
 	return codeCopy ? applyCopiedState(frame, theme) : frame;
 }

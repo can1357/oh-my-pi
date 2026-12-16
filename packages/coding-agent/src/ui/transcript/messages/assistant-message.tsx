@@ -714,13 +714,22 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				if (act.startsWith(CODE_COPY_ACT_PREFIX)) {
 					if (!model.onAction) return;
 					const payload = act.slice(CODE_COPY_ACT_PREFIX.length);
-					const colon = payload.indexOf(":");
-					const hash = colon === -1 ? payload : payload.slice(0, colon);
-					const parsedOcc = colon === -1 ? 0 : Number.parseInt(payload.slice(colon + 1), 10);
+					const firstColon = payload.indexOf(":");
+					const hash = firstColon === -1 ? payload : payload.slice(0, firstColon);
+					const rest = firstColon === -1 ? "" : payload.slice(firstColon + 1);
+					const secondColon = rest.indexOf(":");
+					const occText = secondColon === -1 ? rest : rest.slice(0, secondColon);
+					const partKey = secondColon === -1 ? undefined : rest.slice(secondColon + 1);
+					const parsedOcc = occText === "" ? 0 : Number.parseInt(occText, 10);
 					const occ = Number.isFinite(parsedOcc) && parsedOcc >= 0 ? parsedOcc : 0;
 					const sources: string[] = [];
-					for (const part of parts().values()) {
-						if (part.kind === "text") sources.push(part.source);
+					if (partKey) {
+						const part = parts().get(partKey);
+						if (part?.kind === "text") sources.push(part.source);
+					} else {
+						for (const part of parts().values()) {
+							if (part.kind === "text") sources.push(part.source);
+						}
 					}
 					let seen = 0;
 					let fallback: string | undefined;

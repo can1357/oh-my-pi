@@ -80,8 +80,8 @@ describe("assistant message clickable code-block copy button", () => {
 
 			const firstHash = codeBlockHash("\tconst first = 1;\n  const second = 2;");
 			const secondHash = codeBlockHash("echo ok");
-			expect(copyHits[0]!.act).toBe(`${CODE_COPY_ACT_PREFIX}${firstHash}:0`);
-			expect(copyHits[1]!.act).toBe(`${CODE_COPY_ACT_PREFIX}${secondHash}:0`);
+			expect(copyHits[0]!.act).toBe(`${CODE_COPY_ACT_PREFIX}${firstHash}:0:t0`);
+			expect(copyHits[1]!.act).toBe(`${CODE_COPY_ACT_PREFIX}${secondHash}:0:t0`);
 
 			const firstHeader = stripEscapes(block.rows[copyHits[0]!.row]!);
 			expect(firstHeader.slice(copyHits[0]!.col, copyHits[0]!.col + copyHits[0]!.width)).toBe("[Copy]");
@@ -176,8 +176,8 @@ describe("assistant message clickable code-block copy button", () => {
 			const block = paintNode(env, rootNode, 60);
 			const copyHits = (block.hits ?? []).filter(hit => hit.act?.startsWith(CODE_COPY_ACT_PREFIX));
 			expect(copyHits).toHaveLength(2);
-			expect(copyHits[0]!.act!.endsWith(":0")).toBe(true);
-			expect(copyHits[1]!.act!.endsWith(":1")).toBe(true);
+			expect(copyHits[0]!.act!).toContain(":0:");
+			expect(copyHits[1]!.act!).toContain(":1:");
 
 			rootNode.handlers.onAction?.(copyHits[1]!.act!, {
 				type: "action",
@@ -196,6 +196,58 @@ describe("assistant message clickable code-block copy button", () => {
 				{ act: "copy-code", copyText: "\techo first" },
 				{ act: "copy-code", copyText: "   echo first" },
 			]);
+		} finally {
+			dispose();
+		}
+	});
+
+	test("scopes code-copy hits and [Copied] feedback to each Markdown part when hashes match across parts", () => {
+		const actions: Array<{ act: string; copyText?: string }> = [];
+		const firstMd = ["```makefile", "   echo across-parts", "```"].join("\n");
+		const secondMd = ["```makefile", "\techo across-parts", "```"].join("\n");
+		const multiPartMessage: AssistantMessage = {
+			...makeAssistantMessage(firstMd),
+			content: [
+				{ type: "text", text: firstMd },
+				{ type: "text", text: secondMd },
+			],
+		};
+
+		let rootNode!: UiNode;
+		const dispose = createRoot(stop => {
+			const built = AssistantMessageBlock({
+				model: {
+					message: multiPartMessage,
+					finalized: true,
+					onAction: (act, copyText) => actions.push({ act, copyText }),
+				},
+			});
+			if (!isUiNode(built)) throw new Error("expected UiNode");
+			rootNode = built;
+			return stop;
+		});
+
+		try {
+			const env = staticEnvironment(theme);
+			const block = paintNode(env, rootNode, 60);
+			const copyHits = (block.hits ?? []).filter(hit => hit.act?.startsWith(CODE_COPY_ACT_PREFIX));
+			expect(copyHits).toHaveLength(2);
+			expect(copyHits[0]!.act).not.toBe(copyHits[1]!.act);
+
+			// Clicking the second part's [Copy] must copy the second part's raw tab-indented code.
+			rootNode.handlers.onAction?.(copyHits[1]!.act!, {
+				type: "action",
+				key: "",
+				act: copyHits[1]!.act!,
+				mods: [],
+			});
+			expect(actions).toEqual([{ act: "copy-code", copyText: "\techo across-parts" }]);
+
+			// Only the second part's button should show [Copied]; the first part stays [Copy].
+			const repainted = paintNode(env, rootNode, 60);
+			const plain = repainted.rows.map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
+			expect(plain.filter(row => row.includes("[Copied]"))).toHaveLength(1);
+			expect(plain.filter(row => row.includes("[Copy]"))).toHaveLength(1);
 		} finally {
 			dispose();
 		}
