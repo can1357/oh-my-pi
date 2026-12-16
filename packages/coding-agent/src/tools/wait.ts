@@ -498,13 +498,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
+		// One fresh read: a worker's rows are copies, so the open waves must come from the rows that found these
+		// results, and a member listed as running may still read settled on its refetch.
+		const owned = manager?.getAllJobs({ ownerId: senderId }) ?? [];
+		const undelivered = manager ? undeliveredJobs(manager, owned) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
-				// A worker's rows are copies: a wave member listed as running may read settled on its refetch.
-				openWaves: openWaves(waited),
+				openWaves: openWaves(owned),
 			});
 		}
 		// Nothing settled to return: service state decides what is left to wait for.
