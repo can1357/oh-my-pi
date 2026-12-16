@@ -132,6 +132,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 						(m.content ?? undefined) as string | OpenAIChatContentPart[] | undefined,
 						m.tool_calls,
 						(m as { reasoning_content?: string | null }).reasoning_content ?? undefined,
+						(m as { thinking_blocks?: unknown }).thinking_blocks,
 						data.model,
 						now,
 					),
@@ -259,6 +260,7 @@ function buildAssistantMessage(
 	content: string | OpenAIChatContentPart[] | undefined,
 	toolCalls: OpenAIChatToolCall[] | undefined,
 	reasoningContent: string | undefined,
+	thinkingBlocks: unknown,
 	modelId: string,
 	now: number,
 ): AssistantMessage {
@@ -268,6 +270,21 @@ function buildAssistantMessage(
 		// completions providers that demand exact `reasoning_content` replay
 		// (DeepSeek/Kimi) echo the model's actual reasoning back verbatim.
 		parts.push({ type: "thinking", thinking: reasoningContent, thinkingSignature: "reasoning_content" });
+	}
+	// Echoed opaque `thinking_blocks` (e.g. an encrypted trace serialized by
+	// the streaming done-case or `encodeResponse`): restore as redacted
+	// thinking, mirroring the LiteLLM inbound decode in openai-completions —
+	// no `sourceField`, so replay binds the resolved model's configured
+	// reasoning field (`compat.reasoningContentField`, default
+	// `reasoning_content`) at encode time instead of guessing it here.
+	if (Array.isArray(thinkingBlocks)) {
+		for (const entry of thinkingBlocks) {
+			if (typeof entry !== "object" || entry === null) continue;
+			if (Reflect.get(entry, "type") !== "redacted_thinking") continue;
+			const data = Reflect.get(entry, "data");
+			if (typeof data !== "string" || data.length === 0) continue;
+			parts.push({ type: "redactedThinking", data });
+		}
 	}
 	const text = stringifyContent(content);
 	if (text.length > 0) parts.push({ type: "text", text });
@@ -454,6 +471,16 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 	if (reasoning.length > 0) {
 		// DeepSeek-style / o-series reasoning channel.
 		responseMessage.reasoning_content = reasoning;
+	}
+	// Encrypted traces are excluded from the readable reasoning channel by
+	// `flattenAssistant`; serialize them opaquely in `thinking_blocks` like
+	// the streaming done-case so non-streaming clients can retain and replay
+	// them instead of losing the ciphertext.
+	const encryptedTraces = message.content.flatMap(block =>
+		block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+	);
+	if (encryptedTraces.length > 0) {
+		responseMessage.thinking_blocks = encryptedTraces.map(data => ({ type: "redacted_thinking", data }));
 	}
 	if (toolCalls.length > 0) {
 		responseMessage.tool_calls = toolCalls.map(tc => {

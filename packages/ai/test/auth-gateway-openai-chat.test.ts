@@ -170,6 +170,25 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		expect(JSON.parse(replayedSignature(compatibleModel) ?? "null")).toEqual(compatible);
 	});
 
+	it("replays echoed thinking_blocks redacted traces as redactedThinking blocks on continuations", () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const parsed = parseRequest({
+			model: "subq-savant-1.4",
+			messages: [
+				{ role: "user", content: "hi" },
+				{
+					role: "assistant",
+					content: "done",
+					thinking_blocks: [{ type: "redacted_thinking", data: trace }],
+				},
+				{ role: "user", content: "again" },
+			],
+		});
+		const assistant = parsed.context.messages.find(message => message.role === "assistant");
+		expect(assistant?.content).toContainEqual({ type: "redactedThinking", data: trace });
+		expect(assistant?.content).toContainEqual({ type: "text", text: "done" });
+	});
+
 	it("coerces content:null to empty content, except on the legacy function role (Codex #10956)", () => {
 		const parsed = parseRequest({
 			model: "gpt-5.2",
@@ -322,7 +341,29 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 		const response = encodeResponse(message, "gpt-5.2");
 		const wire = response.choices[0].message as Record<string, unknown>;
 		expect(wire.reasoning_content).toBe("plain reasoning");
-		expect(JSON.stringify(wire)).not.toContain("rt1.0.");
+		expect(JSON.stringify(wire.reasoning_content)).not.toContain("rt1.0.");
+		// Excluded from the readable channel, not dropped: serialized opaquely
+		// like the streaming done-case so clients can retain and replay it.
+		expect(wire.thinking_blocks).toEqual([{ type: "redacted_thinking", data: "rt1.0.QUJDREVGRw==" }]);
+	});
+
+	it("serializes encrypted traces in opaque thinking_blocks on the non-streaming wire, never in reasoning_content", () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const message = chatAssistant([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "thinking", thinking: "plain reasoning" },
+			{ type: "text", text: "done" },
+		]);
+		const response = encodeResponse(message, "subq-savant-1.4");
+		const wire = response.choices[0].message as {
+			thinking_blocks?: unknown;
+			reasoning_content?: unknown;
+			content?: unknown;
+		};
+		expect(wire.thinking_blocks).toEqual([{ type: "redacted_thinking", data: trace }]);
+		expect(wire.reasoning_content).toBe("plain reasoning");
+		expect(JSON.stringify(wire.reasoning_content)).not.toContain("rt1.0.");
+		expect(wire.content).toBe("done");
 	});
 
 	it("maps length stop reason and emits null content when text is empty", () => {
