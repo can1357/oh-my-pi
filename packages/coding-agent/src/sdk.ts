@@ -279,6 +279,7 @@ import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -5576,19 +5577,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const aliasRole = options.modelRole ?? deferredModelRole;
 		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
 		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
-		// the tier.* settings) gives it, and an explicit tier option for the model's family wins.
+		// the tier.* settings) gives it, and an explicit tier option for a family wins. A retry fallback
+		// standing in for an unusable primary seeds the primary's family too, which recovery returns to.
+		const startupRole = aliasRole ?? "default";
+		const seedsStartupRoleFast = options.seedRoleFast === true && !hasExistingSession;
 		const startupRoleFast =
-			model &&
-			modelTierFamily &&
-			options.seedRoleFast &&
-			!hasExistingSession &&
-			!explicitServiceTierFamilies.includes(modelTierFamily)
-				? settings.getRoleSwitchFast(aliasRole ?? "default")
+			model && modelTierFamily && seedsStartupRoleFast && !explicitServiceTierFamilies.includes(modelTierFamily)
+				? settings.getRoleSwitchFast(startupRole)
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
 			initialServiceTierByFamily = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
 			// Recorded even when unchanged: a resume must keep this decision, not reread a later tier.* setting.
 			persistInitialServiceTier = true;
+		}
+		const retryPrimarySelector =
+			seedsStartupRoleFast && initialRetryFallback
+				? parseRetryFallbackSelector(initialRetryFallback.originalSelector, modelRegistry)
+				: undefined;
+		const retryPrimary = retryPrimarySelector
+			? modelRegistry.find(retryPrimarySelector.provider, retryPrimarySelector.id)
+			: undefined;
+		const retryPrimaryFamily = retryPrimary ? serviceTierFamily(retryPrimary) : undefined;
+		if (
+			retryPrimary &&
+			retryPrimaryFamily &&
+			retryPrimaryFamily !== modelTierFamily &&
+			!explicitServiceTierFamilies.includes(retryPrimaryFamily)
+		) {
+			const primaryFast = settings.getRoleSwitchFast(startupRole);
+			if (primaryFast !== undefined) {
+				initialServiceTierByFamily = withRoleFastTier(initialServiceTierByFamily, retryPrimary, primaryFast);
+				persistInitialServiceTier = true;
+			}
 		}
 
 		// One-shot launch-latency marker: fired the first time the loop dispatches

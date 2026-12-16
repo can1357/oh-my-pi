@@ -268,6 +268,37 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it("seeds the unusable primary's family too when a new session starts on its retry fallback", async () => {
+		const dir = TempDir.createSync("@pi-startup-fallback-fast-");
+		const openaiOnly = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		try {
+			openaiOnly.keys.setRuntime("openai", "test-key");
+			const registry = new ModelRegistry(openaiOnly, path.join(dir.path(), "models.yml"));
+			await startSession(
+				{
+					settings: Settings.isolated({
+						modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+						modelRoleFast: { default: false },
+						"tier.anthropic": "priority",
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { default: ["openai/gpt-5.5"] },
+					}),
+					authStorage: openaiOnly,
+					modelRegistry: registry,
+					seedRoleFast: true,
+				},
+				started => {
+					// Recovery returns to the Anthropic primary once it is usable: it must not resume Priority.
+					expect(started.serviceTierByFamily.anthropic).toBeUndefined();
+				},
+				gpt(),
+			);
+		} finally {
+			openaiOnly.close();
+			dir.removeSync();
+		}
+	});
+
 	it("starts a main session whose role has no preference on standard once another role has one, as a switch back to it does", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
