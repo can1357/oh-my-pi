@@ -98,6 +98,39 @@ function upgradeIsDeferred(reason: DaemonUpgradeRefusal | undefined): boolean {
 	return reason === undefined || reason === "busy";
 }
 
+/**
+ * Busy refusals that capability probes got, by daemon address and capability. A probe closes its
+ * link. The backoff a persistent client keeps on its link lives here for the probes that follow.
+ */
+const probeUpgradeDeferrals = new Map<string, { daemon: string; delayMs: number; until: number }>();
+
+function probeUpgradeKey(capability: DaemonCapability): string {
+	return `${daemonAddress()}\0${capability.kind}\0${capability.version}`;
+}
+
+function daemonIdentity({ daemon }: DaemonWelcome): string {
+	return `${daemon.pid}\0${daemon.startedAt}\0${daemon.build}`;
+}
+
+/** Whether a probe for `capability` should skip `upgrade` because this daemon declined it recently. */
+function probeUpgradeIsDeferred(capability: DaemonCapability, welcome: DaemonWelcome): boolean {
+	const key = probeUpgradeKey(capability);
+	const deferral = probeUpgradeDeferrals.get(key);
+	if (!deferral) return false;
+	if (deferral.daemon === daemonIdentity(welcome)) return performance.now() < deferral.until;
+	// Another daemon answers on this address now, and the refusal was not its own.
+	probeUpgradeDeferrals.delete(key);
+	return false;
+}
+
+function deferProbeUpgrade(capability: DaemonCapability, welcome: DaemonWelcome): void {
+	const key = probeUpgradeKey(capability);
+	const daemon = daemonIdentity(welcome);
+	const prior = probeUpgradeDeferrals.get(key);
+	const delayMs = prior?.daemon === daemon ? Math.min(prior.delayMs * 2, UPGRADE_RETRY_MAX_MS) : UPGRADE_RETRY_MIN_MS;
+	probeUpgradeDeferrals.set(key, { daemon, delayMs, until: performance.now() + delayMs });
+}
+
 /** The daemon answered a request with an error. */
 export class DaemonRejectedError extends Error {}
 
@@ -734,7 +767,8 @@ class DaemonConnection implements DaemonClient {
 		if (
 			upgrade &&
 			(upgrade === true || link.welcome.caps[upgrade.kind] !== upgrade.version) &&
-			isOlderBuild(link.welcome.daemon.build)
+			isOlderBuild(link.welcome.daemon.build) &&
+			(upgrade === true || !probeUpgradeIsDeferred(upgrade, link.welcome))
 		) {
 			onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
 			link = await this.#upgrade(link, token);
@@ -816,8 +850,13 @@ class DaemonConnection implements DaemonClient {
 			const result = await this.#sendRequest(link.conn, { op: "upgrade" });
 			// The daemon stays, nothing closes: it does not consider this build newer, or it is busy.
 			if (!result.reexec) {
-				// Capability probes close an incompatible link; only a persistent upgrading client retries on it.
-				if (this.#options.upgrade === true && upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
+				// A capability probe closes an incompatible link, and its backoff has to outlive that link.
+				// A persistent upgrading client retries on its own link.
+				const { upgrade } = this.#options;
+				if (upgradeIsDeferred(result.reason)) {
+					if (upgrade === true) this.#deferUpgrade(link);
+					else if (upgrade) deferProbeUpgrade(upgrade, link.welcome);
+				}
 				return link;
 			}
 			accepted = true;
