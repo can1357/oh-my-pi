@@ -32,6 +32,7 @@ import {
 import { isKindRole } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow, perCallModelOffered } from "./settings";
+import { anchoredGlobMatches } from "../utils/glob-match";
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {
@@ -154,33 +155,8 @@ function globAdmitsIdentity(pattern: string, identity: string): boolean {
 	const targetScopes = target.toLowerCase().split("@");
 	return (
 		patternScopes.length === targetScopes.length &&
-		patternScopes.every((scope, index) => globMatchesScope(scope, targetScopes[index]!))
+		patternScopes.every((scope, index) => anchoredGlobMatches(scope, targetScopes[index]!, { singleChar: true }))
 	);
-}
-
-/** Greedy wildcard match without backtracking: only the latest `*` is retried, so time stays O(pattern × text). */
-function globMatchesScope(pattern: string, text: string): boolean {
-	let p = 0;
-	let t = 0;
-	let star = -1;
-	let resume = 0;
-	while (t < text.length) {
-		const char = pattern[p];
-		if (char === "*") {
-			star = p++;
-			resume = t;
-		} else if (p < pattern.length && (char === "?" || char === text[t])) {
-			p++;
-			t++;
-		} else if (star >= 0) {
-			p = star + 1;
-			t = ++resume;
-		} else {
-			return false;
-		}
-	}
-	while (pattern[p] === "*") p++;
-	return p === pattern.length;
 }
 
 /** Exact entries stay literal; configured roles and scoped globs only narrow existing grants. */

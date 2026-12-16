@@ -4,6 +4,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
+import { type OAuthAccountPools, SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -37,9 +38,11 @@ async function runWorker(options: {
 	spawnHookModel?: string;
 	settings?: Settings;
 	assignment?: string;
-	setup?: (modelRegistry: ModelRegistry) => void;
+	setup?: (modelRegistry: ModelRegistry) => void | Promise<void>;
 	/** Omit the session registry so preflight defers and the executor builds its own. */
 	withoutSessionRegistry?: boolean;
+	/** Run the parent session inside these OAuth account pools. */
+	parentAccountPools?: OAuthAccountPools;
 }) {
 	const { model } = options;
 	const models = options.models ?? [model];
@@ -72,13 +75,17 @@ async function runWorker(options: {
 		vi.spyOn(target, "refreshInBackground").mockImplementation(() => {});
 		vi.spyOn(target, "awaitBackgroundRefresh").mockResolvedValue(undefined);
 	}
-	options.setup?.(modelRegistry);
+	await options.setup?.(modelRegistry);
 	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
 	const session = taskSession(undefined, {
 		cwd,
 		settings: options.settings ?? perCallSettings(model),
 		authStorage,
-		modelRegistry: options.withoutSessionRegistry ? undefined : modelRegistry,
+		modelRegistry: options.withoutSessionRegistry
+			? undefined
+			: options.parentAccountPools
+				? new SessionAccountPoolScope(authStorage, options.parentAccountPools, sourceId).registry(modelRegistry)
+				: modelRegistry,
 		restrictToolNames: true,
 		enableMCP: false,
 		enableLsp: false,
@@ -151,6 +158,30 @@ describe("per-call exact selection after background discovery", () => {
 			expect(result.exitCode).not.toBe(0);
 			expect(failure(result)).toMatch(/exact model|unavailable/);
 		}
+	});
+
+	it("probes credentials inside the child's own account pool, not the parent's", async () => {
+		const model = createMockModel({ id: "pooled-model", handler: () => ({ content: ["Pooled answer."] }) });
+		const result = await runWorker({
+			model,
+			perCallModel: `mock/${model.id}`,
+			// The parent may use no `mock` account; the worker's own pool admits one.
+			parentAccountPools: { mock: [] },
+			settings: perCallSettings(model, { "task.agentAccountPools": { worker: { mock: ["account:child"] } } }),
+			setup: modelRegistry =>
+				modelRegistry.authStorage.credentials.set("mock", [
+					{
+						type: "oauth",
+						access: "child-access",
+						refresh: "child-refresh",
+						expires: Date.now() + 60 * 60_000,
+						accountId: "child",
+					},
+				]),
+		});
+		expect(failure(result)).not.toMatch(/restricted/);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe("Pooled answer.");
 	});
 
 	it("refuses the next request once the operator revokes the grant mid-run", async () => {

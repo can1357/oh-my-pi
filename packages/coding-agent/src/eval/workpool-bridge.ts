@@ -100,6 +100,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
 			...(agent ? { agent } : {}),
 			...(perCallModel !== undefined ? { perCallModel } : {}),
+			signal: options.signal,
 		});
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))

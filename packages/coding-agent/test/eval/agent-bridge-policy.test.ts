@@ -347,6 +347,34 @@ describe("runEvalAgent", () => {
 		},
 	);
 
+	it("settles a canceled agent() role call while model discovery is still running", async () => {
+		mockAgents();
+		const runSpy = spyRun();
+		const target = createMockModel({ id: "role-target" });
+		const session = Object.assign(
+			makeSession({
+				settings: settings({ "task.perCallModel": "eval", modelRoles: { review: "mock/role-target" } }),
+			}),
+			{
+				modelRegistry: {
+					getAll: () => [target],
+					getAvailable: () => [target],
+					awaitBackgroundRefresh: () => new Promise<void>(() => {}),
+					isBackgroundRefreshPending: () => true,
+				},
+			},
+		);
+		const controller = new AbortController();
+		const pending = runEvalAgent(
+			{ prompt: "work", agent: "reviewer", model: "@review" },
+			{ session, signal: controller.signal },
+		);
+		controller.abort();
+		// Without the signal the call waits on discovery until the test times out.
+		await expect(pending).rejects.toThrow();
+		expect(runSpy).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		// The gate wins over selector and argument-schema validation.
 		{ mode: "off", model: "@smol", error: /task\.perCallModel: off/ },

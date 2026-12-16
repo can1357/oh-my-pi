@@ -167,6 +167,8 @@ const rows: Array<[string, boolean, Row?]> = [
 	],
 	["allowlist entry for an unconfigured role admits nothing", false, review("mock/target", allow("@smol"))],
 	["allowlist glob entry", true, review("mock/target", allow("mock/t*"))],
+	["allowlist `?` matches one character", true, review("mock/target", allow("mock/t*g?t"))],
+	["allowlist `?` never matches an empty run", false, review("mock/target", allow("mock/targe?t"))],
 	["brackets in a literal id are not a glob", true, review("mock/glm[1m]", {}, { model: bracketed })],
 	[
 		"unavailable bracketed literal",

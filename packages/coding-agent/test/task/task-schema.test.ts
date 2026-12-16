@@ -175,6 +175,32 @@ describe("task spawn validation", () => {
 		expect(await executeText(params, [scout])).toContain("task.perCallModel: off");
 	});
 
+	it("settles a canceled role call while model discovery is still running", async () => {
+		const scout = loadBundledAgents().find(agent => agent.name === "scout");
+		if (!scout) throw new Error("Expected the bundled scout agent");
+		mockDiscovery([scout]);
+		const target = createMockModel({ id: "target" });
+		const session = createSession({ "task.perCallModel": "on", modelRoles: { review: "mock/target" } });
+		Object.assign(session, {
+			modelRegistry: {
+				getAll: () => [target],
+				getAvailable: () => [target],
+				awaitBackgroundRefresh: () => new Promise<void>(() => {}),
+				isBackgroundRefreshPending: () => true,
+			},
+		});
+		const tool = await TaskTool.create(session);
+		const controller = new AbortController();
+		const pending = tool.execute(
+			"tool-call",
+			{ agent: "scout", task: "Map auth.", solutionSpace: "focused inspection", model: "@review" },
+			controller.signal,
+		);
+		controller.abort();
+		// Without the signal the call waits on discovery until the test times out.
+		await pending;
+	});
+
 	it("advertises approved selectors only while task.perCallModel is on", async () => {
 		const description = async (mode: string) =>
 			(

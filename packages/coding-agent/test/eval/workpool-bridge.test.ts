@@ -111,6 +111,31 @@ describe("workpool model validation", () => {
 		).resolves.toEqual({ name: "approved", agent: "scout", limit: 2 });
 	});
 
+	it("settles a canceled role create while model discovery is still running", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		const target = createMockModel({ id: "target" });
+		const session = Object.assign(
+			makeSession({ "task.perCallModel": "eval", modelRoles: { review: "mock/target" } }),
+			{
+				modelRegistry: {
+					getAll: () => [target],
+					getAvailable: () => [target],
+					awaitBackgroundRefresh: () => new Promise<void>(() => {}),
+					isBackgroundRefreshPending: () => true,
+				},
+			},
+		);
+		const controller = new AbortController();
+		const pending = runEvalWorkpool(
+			{ op: "create", name: "canceled", agent: "scout", model: "@review" },
+			{ session, signal: controller.signal },
+		);
+		controller.abort();
+		// Without the signal the call waits on discovery until the test times out.
+		await expect(pending).rejects.toThrow();
+		expect(WorkPoolRegistry.global().get("Main", "canceled")).toBeUndefined();
+	});
+
 	it.each([
 		// The gate wins over selector validation, even for an invalid array shape.
 		{ mode: "off", model: "@smol", reason: /task\.perCallModel: off/ },

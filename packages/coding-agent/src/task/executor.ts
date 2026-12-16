@@ -59,7 +59,7 @@ import {
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type OAuthAccountPools, SessionAccountPoolScope, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -5744,6 +5744,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			// The child's own account pools apply only once its session exists, so probe
+			// candidate credentials through them now rather than through the parent's scope.
+			const probeScope = options.oauthAccountPools
+				? new SessionAccountPoolScope(authStorage, options.oauthAccountPools, id)
+				: undefined;
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5754,11 +5759,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
 					options.parentActiveModelPattern,
-					modelRegistry,
+					probeScope?.registry(modelRegistry) ?? modelRegistry,
 					settings,
 					id,
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
+				).finally(() => probeScope?.release()),
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");

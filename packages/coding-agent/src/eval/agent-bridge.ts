@@ -208,6 +208,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
 			...(customTools ? { customTools } : {}),
+			signal: options.signal,
 		});
 		const manager = options.session.asyncJobManager;
 		if (!manager) {
