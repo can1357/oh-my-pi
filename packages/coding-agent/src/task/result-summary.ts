@@ -9,7 +9,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
-import { escapeHarnessTags } from "../session/harness-tags";
+import { escapeChildTags } from "../session/harness-tags";
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "./task-details";
 
@@ -24,16 +24,6 @@ import type { SingleResult } from "./task-details";
 export const INLINE_OUTPUT_CHARS = ASYNC_INLINE_RESULT_MAX_CHARS - 500;
 /** Head shown for an output over {@link INLINE_OUTPUT_CHARS}, with a pointer to `agent://<id>`. */
 const PREVIEW_CHARS = 5000;
-
-const WORKER_RESULT_TAG_START_RE = /<(?=\s*\/?\s*worker-result(?![\w-]))/gi;
-
-/**
- * Child-authored text in the summary: harness tags plus the `<worker-result>` envelope, which only the
- * harness emits for a validated report, so ordinary output cannot forge or close one.
- */
-function escapeChildText(text: string): string {
-	return escapeHarnessTags(text).replace(WORKER_RESULT_TAG_START_RE, "&lt;");
-}
 
 /**
  * Preview text for a child result. Falls back to "(no output)" — annotated
@@ -89,10 +79,10 @@ export function formatTaskResultSummary(
 			model: result.resolvedModel,
 			fallback: result.resolvedModelIsFallback === true,
 			duration: formatDuration(options.totalDurationMs),
-			abortReason: result.aborted ? escapeChildText(result.abortReason ?? "") || undefined : undefined,
-			error: error === undefined ? undefined : escapeChildText(error),
+			abortReason: result.aborted ? escapeChildTags(result.abortReason ?? "") || undefined : undefined,
+			error: error === undefined ? undefined : escapeChildTags(error),
 			resumable,
-			preview: escapeChildText(truncated ? previewHead(output) : output),
+			preview: escapeChildTags(truncated ? previewHead(output) : output),
 			truncated,
 			meta: result.outputMeta
 				? {
@@ -100,13 +90,13 @@ export function formatTaskResultSummary(
 						charSize: formatBytes(result.outputMeta.charCount),
 					}
 				: undefined,
-			mergeSummary: options.mergeSummary === undefined ? "" : escapeChildText(options.mergeSummary),
+			mergeSummary: options.mergeSummary === undefined ? "" : escapeChildTags(options.mergeSummary),
 			workerResult: result.workerResult
 				? { mode: result.workerResult.mode, status: result.workerResult.report.status }
 				: undefined,
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
-				label: escapeChildText(job.label),
+				label: escapeChildTags(job.label),
 				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
 			})),
 		});

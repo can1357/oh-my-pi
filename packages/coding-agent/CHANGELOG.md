@@ -16,7 +16,7 @@
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
-- `task` spawns accept `workerResult: "status"`: the child must yield a validated report (`completed`, `blocked`, `retryable` or `needs_parent`, with summary, evidence and requested actions), shown apart from the run status. A report never authorizes a retry or other action.
+- `task` spawns accept `workerResult: "status"`: the child must yield a validated report (`completed`, `blocked`, `retryable` or `needs_parent`, with summary, evidence and requested actions), shown apart from the run status. A report never authorizes a retry or other action ([#23199](https://github.com/can1357/oh-my-pi/pull/23199) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

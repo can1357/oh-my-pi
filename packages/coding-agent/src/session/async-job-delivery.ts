@@ -16,7 +16,7 @@ import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
-import { escapeHarnessTags } from "./harness-tags";
+import { escapeChildTags, escapeHarnessTags } from "./harness-tags";
 import {
 	type CustomMessage,
 	type NormalizedCustomMessagePayload,
@@ -204,7 +204,9 @@ export function buildAsyncResultBatchMessage(
 		// Job output (a command's output, or a task's `<task-result>` around a
 		// subagent's output), a subagent's payload and its validation error are
 		// text the job controls: it must not close the `<system-notice>` it renders
-		// into or open a forged harness block. Neither may the label naming it.
+		// into or open a forged harness block. Neither may the label naming it. The
+		// payload and its error, unlike the output (which holds the harness's own
+		// report envelope), also may not forge or close a `<worker-result>`.
 		// A bash job is named by its whole command: its label truncates the tail, so parallel jobs
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
@@ -229,11 +231,11 @@ export function buildAsyncResultBatchMessage(
 			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
-			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
+			structuredJson: structuredJson === undefined ? undefined : escapeChildTags(structuredJson),
 			hasStructuredData,
 			schemaStatus: structured?.status,
 			schemaStatusLabel: structured ? structuredStatusLabel(structured.status) : undefined,
-			schemaError: structured?.error === undefined ? undefined : escapeHarnessTags(structured.error),
+			schemaError: structured?.error === undefined ? undefined : escapeChildTags(structured.error),
 			schemaValid: structured?.status === "valid",
 		};
 	});
