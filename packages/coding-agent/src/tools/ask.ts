@@ -728,7 +728,17 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
 			json: JSON.stringify(data, null, 2),
-			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
+			// A note keeps its line breaks, its later lines indented under its list item.
+			notes:
+				notes &&
+				resultNotes.map(note => ({
+					...note,
+					text: note.text
+						.replace(/\r\n?/g, "\n")
+						.replace(/[^\S\n]+/g, " ")
+						.trim()
+						.replace(/ *\n\s*/g, "\n  "),
+				})),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
 		return { content: [{ type: "text", text }, ...imageBlocks], details };

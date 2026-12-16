@@ -8,6 +8,8 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { AudioError, formatAudioDetails, prepareAudioContent } from "./audio";
+import { audioMimeForPath, isAudioPath } from "./audio-preview";
 import type { EditStore } from "@oh-my-pi/pi-natives";
 import { countNewlines, formatAge, formatBytes, isProbablyBinary, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { splitMentionNamespace } from "../autocomplete/mentions/parse";
@@ -193,6 +195,10 @@ export interface FileMentionOptions {
 	autoResizeImages?: boolean;
 	useHashLines?: boolean;
 	snapshotStore?: EditStore;
+	keepMediaFile?: (
+		absolutePath: string,
+		kind: "video" | "audio",
+	) => Promise<{ url: string; filePath: string } | undefined>;
 	signal?: AbortSignal;
 }
 
@@ -261,10 +267,61 @@ export async function generateFileMentionMessages(
 				continue;
 			}
 
+			if (isAudioPath(absolutePath)) {
+				try {
+					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+					const prepared = await prepareAudioContent(absolutePath, {
+						signal: options?.signal,
+						sourcePath: kept?.url ?? absolutePath,
+					});
+					const details = formatAudioDetails(
+						resolvedPath,
+						prepared.meta,
+						stat.size,
+						audioMimeForPath(absolutePath),
+					);
+					files.push({
+						path: resolvedPath,
+						content: details,
+						audio: prepared.audio,
+					});
+				} catch (error) {
+					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
+					files.push({
+						path: resolvedPath,
+						content: `(skipped auto-read: ${reason})`,
+						byteSize: stat.size,
+						skippedReason: "binary",
+					});
+				}
+				continue;
+			}
+
 			if (isVideoPath(absolutePath)) {
 				try {
-					const meta = await probeVideo(absolutePath);
-					const sheet = await buildVideoContactSheetPng(absolutePath, meta);
+					const meta = await probeVideo(absolutePath, options?.signal);
+					if (!meta.videoCodec && meta.audioCodec) {
+						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+						const prepared = await prepareAudioContent(absolutePath, {
+							signal: options?.signal,
+							sourcePath: kept?.url ?? absolutePath,
+							mimeType: audioMimeForPath(absolutePath),
+						});
+						const details = formatAudioDetails(
+							resolvedPath,
+							prepared.meta,
+							stat.size,
+							audioMimeForPath(absolutePath),
+						);
+						files.push({
+							path: resolvedPath,
+							content: details,
+							audio: prepared.audio,
+						});
+						continue;
+					}
+					const kept = await options?.keepMediaFile?.(absolutePath, "video");
+					const sheet = await buildVideoContactSheetPng(absolutePath, meta, options?.signal);
 					let image: ImageContent = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
 					let dimensionNote: string | undefined;
 					if (autoResizeImages) {
@@ -276,11 +333,27 @@ export async function generateFileMentionMessages(
 							// Keep the extracted sheet when resize fails.
 						}
 					}
+					const sourcePath = kept?.url ?? absolutePath;
+					const videoId = `vid_m_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
 					const details = formatVideoDetails(resolvedPath, meta, stat.size, videoMimeForPath(absolutePath));
 					files.push({
 						path: resolvedPath,
 						content: `${details}\nPreview grid: ${sheet.thumbs} frames (${sheet.cols}x${sheet.rows})${dimensionNote ? `\n${dimensionNote}` : ""}`,
-						image: createVideoPreviewImage(image, absolutePath),
+						image: createVideoPreviewImage(image, absolutePath, { keptPath: kept?.url, videoId }),
+						video: {
+							type: "video",
+							videoId,
+							sourcePath,
+							mimeType: videoMimeForPath(absolutePath) ?? "video/mp4",
+							preview: image,
+							metadata: {
+								...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+								...(meta.width !== undefined ? { width: meta.width } : {}),
+								...(meta.height !== undefined ? { height: meta.height } : {}),
+								...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
+								hasAudio: meta.audioCodec !== undefined,
+							},
+						},
 					});
 				} catch (error) {
 					const reason = error instanceof VideoError ? error.message : "video preview failed";

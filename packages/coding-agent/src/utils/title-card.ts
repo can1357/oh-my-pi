@@ -15,7 +15,7 @@ import { canonicalNerdFontName, nerdFontGlyph } from "./nerd-font-glyphs";
 export interface TitleCard {
 	/** An emoji or a Nerd Fonts glyph. */
 	icon: string;
-	/** 1-6 ASCII capitals or digits naming the subject (`FLAKY`, `Z3`). */
+	/** 1-8 ASCII capitals or digits naming the subject (`FLAKY`, `Z3`). */
 	code: string;
 }
 
@@ -38,14 +38,17 @@ const TITLE_TAG = /<title(\s[^>]*?)?\s*(?:\/>|>([\s\S]*?)<\/title>)/i;
 const TITLE_ATTR = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 /** One RGI emoji: ZWJ sequences, modifiers, flags and variation selectors included. */
 const RGI_EMOJI = /^\p{RGI_Emoji}$/v;
-const CODE = /^[A-Z0-9]{1,6}$/;
+/** A code of any length, before {@link fitCode} cuts it to {@link CODE_MAX}. */
+const CODE = /^[A-Z0-9]+$/;
+/** Most characters a code has; Tern reads no longer one as a card (`session/mark.rs`). */
+const CODE_MAX = 8;
 /** The card form, `<icon> <CODE>: <title>`. */
-const CARD_LINE = /^(\S+) ([A-Z0-9]{1,6}): (\S.*)$/u;
+const CARD_LINE = /^(\S+) ([A-Z0-9]{1,8}): (\S.*)$/u;
 /**
  * A code heading the title text instead of filling `code` (`WAIT Observe agent
  * waits`); two characters at least, so a leading `A` or `I` stays a word.
  */
-const LEADING_CODE = /^([A-Z0-9]{2,6}):? (\S.*)$/;
+const LEADING_CODE = /^([A-Z0-9]{2,8}):? (\S.*)$/;
 /** Tern reads at most 8 characters as the icon. */
 const MAX_ICON_CODEPOINTS = 8;
 
@@ -71,8 +74,17 @@ function cardEmoji(value: string | undefined): string | undefined {
 }
 
 /**
+ * `code` within {@link CODE_MAX}: a longer one keeps its first character and
+ * drops its later vowels before the cut (`NOTIFICATIONS` → `NTFCTNS`).
+ */
+function fitCode(code: string): string {
+	if (code.length <= CODE_MAX) return code;
+	return (code[0] + code.slice(1).replace(/[AEIOU]/g, "")).slice(0, CODE_MAX);
+}
+
+/**
  * The card for `code` and its icons, or `undefined` when a piece the card form
- * needs is missing: a code (a lowercase one is repaired) and at least one icon.
+ * needs is missing: a code (a lowercase or over-long one is repaired) and at least one icon.
  * An `nf` name resolves to the catalog glyph it means; one matching nothing in
  * the bundled catalog is dropped, leaving the emoji.
  */
@@ -82,7 +94,7 @@ function buildCard(code: string | undefined, emoji: string | undefined, nf: stri
 	const cardEmojiValue = cardEmoji(emoji);
 	const cardNf = nf ? canonicalNerdFontName(nf) : undefined;
 	if (!cardEmojiValue && !cardNf) return undefined;
-	const card: ReplyCard = { code: cardCode };
+	const card: ReplyCard = { code: fitCode(cardCode) };
 	if (cardEmojiValue) card.emoji = cardEmojiValue;
 	if (cardNf) card.nf = cardNf;
 	return card;
@@ -113,7 +125,8 @@ export function formatCardTitle(card: TitleCard, title: string): string {
  * Returns `null` when the reply names no title: `<title/>` (the model declined),
  * no tag at all, or a title {@link normalizeGeneratedTitle} rejects. Card pieces
  * degrade one by one: an `nf` name matching no catalog glyph leaves the emoji,
- * and a missing or invalid code or icon leaves a plain title. A plain `<title>`
+ * a code over 8 characters is shortened ({@link fitCode}), and a missing or
+ * invalid code or icon leaves a plain title. A plain `<title>`
  * holding the line form (`🧪 FLAKY: Fix flaky park tests`) keeps its card as well,
  * as does a tag whose icons are attributes but whose code heads the text
  * (`<title emoji="⏳">WAIT Observe agent waits</title>`).

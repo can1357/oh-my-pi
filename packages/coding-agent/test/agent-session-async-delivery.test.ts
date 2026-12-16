@@ -849,6 +849,11 @@ describe("async result batch messages", () => {
 		for (const text of excludes) expect(message?.content).not.toContain(text);
 	});
 
+	it("marks only a passive job's delivery as not holding the run", () => {
+		expect(deliver(makeJob({ type: "bash", holdsRun: false }))?.details?.jobs[0]?.holdsRun).toBe(false);
+		expect(deliver(makeJob({ type: "bash", holdsRun: true }))?.details?.jobs[0]).not.toHaveProperty("holdsRun");
+	});
+
 	it("advertises the agent:// URL using the task's agent id, not a disambiguated job id", () => {
 		// Regression (PR #10625 review): the manager suffixes a colliding job id, but the
 		// task's artifacts are written under its unsuffixed agent id.

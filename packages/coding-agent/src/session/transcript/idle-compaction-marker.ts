@@ -1,51 +1,38 @@
-import { formatNumber } from "@oh-my-pi/pi-utils";
-import { isCompactionMethod } from "../compaction/registry";
-import type { CompactionMethod } from "../compaction/types";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import {
+	formatIdleCompactionLabel,
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+} from "../compaction/labels";
+import { createCustomMessage } from "../messages";
 
-/** Custom transcript message for a completed idle compaction. */
-export const IDLE_COMPACTION_MARKER_MESSAGE_TYPE = "idle-compaction-marker";
-
-/** When idle maintenance compacted the session. */
-export type IdleCompactionTrigger = "idle-timer" | "cold-resume" | "model-switch";
-
-/** Token accounting and method selected for the marker. */
-export interface IdleCompactionMarkerInfo {
-	readonly method: CompactionMethod;
-	readonly trigger: IdleCompactionTrigger;
-	readonly tokensBefore: number;
-	readonly tokensAfter?: number;
-	readonly tokensFreed?: number;
-	readonly fallbackFrom?: CompactionMethod;
+/** Older sessions wrote a second, display-only record after the summary. Never fold a standalone shake. */
+export function pairedIdleCompaction(
+	summary: Pick<CompactionSummaryMessage, "method" | "tokensBefore" | "tokensAfter" | "idle">,
+	marker: IdleCompactionMarkerInfo,
+): IdleCompactionInfo | undefined {
+	if (
+		summary.idle ||
+		marker.trigger === "shake" ||
+		(summary.method ?? "soft") !== marker.method ||
+		summary.tokensBefore !== marker.tokensBefore ||
+		summary.tokensAfter !== marker.tokensAfter
+	) {
+		return undefined;
+	}
+	return { trigger: marker.trigger, fallbackFrom: marker.fallbackFrom };
 }
 
-function isTokenCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-/** Validate details read from a custom transcript entry. */
-export function isIdleCompactionMarkerInfo(value: unknown): value is IdleCompactionMarkerInfo {
-	if (typeof value !== "object" || !value) return false;
-	return (
-		"method" in value &&
-		isCompactionMethod(value.method) &&
-		"trigger" in value &&
-		(value.trigger === "idle-timer" || value.trigger === "cold-resume") &&
-		"tokensBefore" in value &&
-		isTokenCount(value.tokensBefore) &&
-		(!("tokensAfter" in value) || value.tokensAfter === undefined || isTokenCount(value.tokensAfter)) &&
-		(!("tokensFreed" in value) || value.tokensFreed === undefined || isTokenCount(value.tokensFreed)) &&
-		(!("fallbackFrom" in value) || value.fallbackFrom === undefined || isCompactionMethod(value.fallbackFrom))
+/** Display-only divider for a reduction that didn't write an expandable summary. */
+export function createCompactionMarker(info: IdleCompactionMarkerInfo, timestamp: string) {
+	return createCustomMessage(
+		IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+		formatIdleCompactionLabel(info),
+		true,
+		info,
+		timestamp,
+		"agent",
+		true,
 	);
-}
-
-/** A one-line summary shared by the terminal and native marker. */
-export function formatIdleCompactionLabel(info: IdleCompactionMarkerInfo): string {
-	const { trigger, method, fallbackFrom, tokensBefore, tokensAfter, tokensFreed } = info;
-	const methods = fallbackFrom && fallbackFrom !== method ? `${method}, fallback from ${fallbackFrom}` : method;
-	let delta: string;
-	if (tokensAfter !== undefined && tokensBefore > 0)
-		delta = `${formatNumber(tokensBefore)} → ${formatNumber(tokensAfter)}`;
-	else if (tokensFreed !== undefined && tokensFreed > 0) delta = `freed ${formatNumber(tokensFreed)}`;
-	else delta = formatNumber(tokensBefore);
-	return `${trigger === "cold-resume" ? "cold-resume" : "idle"} compact (${methods}) · ${delta} tokens`;
 }
