@@ -23,7 +23,12 @@ bun run serve --port 4700
    `dist/omp-linux-*` self-contained binaries).
 2. **Auth never enters containers.** A generated `models.yml` routes provider
    `baseUrl`s at the host pm2 auth-gateway; the gateway resolves credentials
-   host-side.
+   host-side. The runner asks the gateway which providers it serves (startup
+   fails if it is unreachable); providers it does not serve but the host
+   `~/.omp/agent/models.yml` defines go through a per-run loopback forwarder
+   that attaches their configured `headers`/`apiKey` on the host. OAuth
+   providers and per-model `headers`/`baseUrl` overrides cannot be forwarded
+   and fail at startup.
 3. **Harbor owns trials.** The runner/serve layer polls each trial's
    `result.json` for progress, spend, and outcomes.
 4. Harbor sends usage telemetry to PostHog by default
