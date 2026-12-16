@@ -188,6 +188,20 @@ it.each<[string | Error, boolean]>([
 	expect(AIError.isTransientStreamParseError(input)).toBe(expected);
 });
 
+describe("AIError.isInvalidToolCallLoop", () => {
+	it.each([
+		[
+			"The model produced an invalid tool call for this conversation repeatedly. Retrying the same request will likely fail again; shorten or restructure the conversation, or try another model.",
+			true,
+		],
+		["400 invalid_request_error: produced an invalid tool call once", false],
+		["400 invalid_request_error: shorten or restructure the conversation", false],
+		["503 Service Unavailable", false],
+	] as const)("matches only the repeated invalid tool call rejection (%j)", (errorMessage, expected) => {
+		expect(AIError.isInvalidToolCallLoop({ errorMessage })).toBe(expected);
+	});
+});
+
 describe("AIError.isSignedContentRejection (#15377)", () => {
 	const mismatch = "400 invalid_request_error: compaction_content_mismatch: unexpected EOF; quota exceeded";
 	it.each([

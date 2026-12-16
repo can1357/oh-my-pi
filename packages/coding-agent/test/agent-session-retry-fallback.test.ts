@@ -4296,7 +4296,6 @@ describe("AgentSession retry fallback", () => {
 		const retries = events("auto_retry_start");
 		expect(retries).toHaveLength(2);
 		expect(retries[0]).toMatchObject({ attempt: 1, errorMessage: INVALID_TOOL_CALL_LOOP_ERROR });
-		expect(AIError.isInvalidToolCallLoop({ errorMessage: INVALID_TOOL_CALL_LOOP_ERROR })).toBe(true);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(SONNET, MINI, "default", INVALID_TOOL_CALL_LOOP_ERROR),
 		]);
@@ -4321,6 +4320,76 @@ describe("AgentSession retry fallback", () => {
 		expect(events("auto_retry_start")).toHaveLength(1);
 		expect(events("auto_retry_end")).toMatchObject([{ success: false, attempt: 1 }]);
 		expect(lastAssistant(session).stopReason).toBe("error");
+	});
+
+	it("gives each fallback model its own same-model quick retry", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested } = h.fallback({
+			chains: [MINI, HAIKU],
+			settings: {
+				"retry.baseDelayMs": 0,
+				"retry.maxRetries": 4,
+				"retry.modelFallback": true,
+			},
+			respond: model => {
+				const selector = sel(model);
+				if (selector === HAIKU) return textStream(model, "Recovered on the second fallback model.");
+				return errorStream(model, { errorMessage: INVALID_TOOL_CALL_LOOP_ERROR, errorId: 0 });
+			},
+		});
+
+		await turn(session, "Handle repeated invalid tool calls across the fallback chain");
+
+		expect(requested).toEqual([SONNET, SONNET, MINI, MINI, HAIKU]);
+		expect(lastAssistant(session).content).toEqual([
+			{ type: "text", text: "Recovered on the second fallback model." },
+		]);
+	});
+
+	it("still quick-retries the same model after an earlier same-model retry in the saga", async () => {
+		mockSchedulerWaitWithClock();
+		let sonnetCalls = 0;
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: {
+				"retry.baseDelayMs": 0,
+				"retry.maxRetries": 4,
+				"retry.modelFallback": true,
+			},
+			respond: model => {
+				if (sel(model) !== SONNET) return textStream(model, "Recovered on the fallback model.");
+				sonnetCalls++;
+				if (sonnetCalls === 1) return thinkingLoopErrorStream(model);
+				return errorStream(model, { errorMessage: INVALID_TOOL_CALL_LOOP_ERROR, errorId: 0 });
+			},
+		});
+
+		await turn(session, "Handle an earlier same-model retry followed by repeated invalid tool calls");
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered on the fallback model." }]);
+	});
+
+	it("falls back when the same-model quick retry delay exceeds retry.maxDelayMs", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: {
+				"retry.baseDelayMs": 500,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 4,
+				"retry.modelFallback": true,
+			},
+			respond: model =>
+				sel(model) === SONNET
+					? errorStream(model, { errorMessage: INVALID_TOOL_CALL_LOOP_ERROR, errorId: 0 })
+					: textStream(model, "Recovered on the fallback model."),
+		});
+
+		await turn(session, "Handle a repeated invalid tool call past the delay cap");
+
+		expect(requested).toEqual([SONNET, MINI]);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered on the fallback model." }]);
 	});
 
 	// A chain entry that is a different selector string for the request already failing is not a

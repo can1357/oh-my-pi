@@ -960,7 +960,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/deep
 
 - **API Key Normalization & Login**: Declared in `packages/catalog/src/compat/rules/auth/deepseek.kdl` as a `login "api-key"` rule with `normalize "strip-bearer"` (`packages/ai/src/registry/engine/api-key.ts`), trimming inputs and stripping any leading `Bearer ` prefix (case-insensitive) and validating against `/v1/models`. Runtime credential relies on `DEEPSEEK_API_KEY`.
 - **Prompt-Cache Usage Accounting**: DeepSeek returns top-level usage fields `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`. `calculateOpenAIUsageAccounting` (`packages/ai/src/providers/openai-shared.ts`) detects `isDeepSeekUsage`, mapping net input tokens to `Math.max(0, promptTokens - cachedTokens)` (the miss count) and setting `cacheWrite` to `0` to avoid double-charging uncached prompt tokens as explicit cache writes.
-- **Repeated Invalid Tool Call Rejection**: Gateway/provider rejections containing `The model produced an invalid tool call for this conversation repeatedly` or `shorten or restructure the conversation` classify as transient through `AIError.isInvalidToolCallLoop` (`packages/ai/src/error/flags.ts`). Turn recovery gives them one bounded same-model quick retry before consulting `retry.fallbackChains`.
+- **Repeated Invalid Tool Call Rejection**: Gateway/provider rejections containing `The model produced an invalid tool call for this conversation repeatedly` match `AIError.isInvalidToolCallLoop` (`packages/ai/src/error/flags.ts`). Turn recovery gives each model one bounded same-model quick retry within `retry.maxDelayMs` before consulting `retry.fallbackChains`.
 
 ### Catalog model handling
 

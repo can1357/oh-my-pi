@@ -71,7 +71,7 @@ Beyond `isRetryableError(...)`, empty generic aborts may enter the same retry en
 
 Non-retryable hard errors may consult a configured fallback chain when switching models is the recovery; without a successful switch they do not back off and retry the same failing model. `retry.fallbackOn` narrows which errors consult a chain: `usage-limit` keeps every other error on the current model (retryable ones back off and retry until the budget runs out, hard errors surface), and `except-usage-limit` keeps usage limits off the chain. Fireworks Fast-to-base degradation is an intrinsic one-shot safety net and can run even when `retry.enabled` is false.
 
-Repeated invalid tool call rejections get one bounded same-model quick retry at the base delay before a configured fallback chain is consulted. When that quick retry also fails, the chain is consulted as usual; if no fallback model is applied, the turn surfaces the error instead of backoff-retrying the failing model.
+Repeated invalid tool call rejections get one bounded same-model quick retry per model at the base delay when that delay fits `retry.maxDelayMs`, before a configured fallback chain is consulted. A fallback model receives its own quick-retry allowance; an earlier transient retry in the same saga does not consume it. When that quick retry also fails, the chain is consulted as usual; if no fallback model is applied, the turn surfaces the error instead of backoff-retrying the failing model.
 
 Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective developer reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
 

@@ -471,6 +471,7 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	readonly #invalidToolCallQuickRetriesByModel = new Map<string, number>();
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -3247,6 +3248,7 @@ export class TurnRecovery {
 			this.#genericAbortStreak = 0;
 			this.#retryCancelRequested = false;
 			this.#retryContinuation++;
+			this.#invalidToolCallQuickRetriesByModel.clear();
 		}
 		this.#retryAttempt++;
 		this.#genericAbortStreak =
@@ -3281,8 +3283,16 @@ export class TurnRecovery {
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const invalidToolCallLoop = AIError.isInvalidToolCallLoop({ errorMessage });
+		const invalidToolCallModelKey = `${message.provider}/${message.model}`;
+		const invalidToolCallQuickRetryDelayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, 1);
+		const invalidToolCallQuickRetryFitsCap =
+			retrySettings.maxDelayMs <= 0 || invalidToolCallQuickRetryDelayMs <= retrySettings.maxDelayMs;
 		const invalidToolCallQuickRetry =
-			invalidToolCallLoop && !baseRetryBudgetExhausted && this.#retryAttempt <= INVALID_TOOL_CALL_SAME_MODEL_RETRIES;
+			invalidToolCallLoop &&
+			!baseRetryBudgetExhausted &&
+			(this.#invalidToolCallQuickRetriesByModel.get(invalidToolCallModelKey) ?? 0) <
+				INVALID_TOOL_CALL_SAME_MODEL_RETRIES &&
+			invalidToolCallQuickRetryFitsCap;
 		const invalidToolCallRetriesExhausted =
 			invalidToolCallLoop && !invalidToolCallQuickRetry && !baseRetryBudgetExhausted;
 		const retryBudgetExhausted = baseRetryBudgetExhausted || invalidToolCallRetriesExhausted;
@@ -3695,9 +3705,11 @@ export class TurnRecovery {
 						) &&
 						!billingCap &&
 						!exceedsDelayCap(
-							usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-								? parsedRetryAfterMs
-								: delayMs,
+							invalidToolCallQuickRetry
+								? invalidToolCallQuickRetryDelayMs
+								: usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+									? parsedRetryAfterMs
+									: delayMs,
 						),
 				});
 			}
@@ -3711,7 +3723,11 @@ export class TurnRecovery {
 			if (switchedModel) {
 				delayMs = 0;
 			} else if (invalidToolCallQuickRetry) {
-				delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, 1);
+				delayMs = invalidToolCallQuickRetryDelayMs;
+				this.#invalidToolCallQuickRetriesByModel.set(
+					invalidToolCallModelKey,
+					(this.#invalidToolCallQuickRetriesByModel.get(invalidToolCallModelKey) ?? 0) + 1,
+				);
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}

@@ -242,9 +242,7 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
 }
 
 export function isInvalidToolCallLoop(message: { errorMessage?: string }): boolean {
-	return /\bproduced an invalid tool call\b[^.\n]*\brepeatedly\b|\bshorten or restructure the conversation\b/i.test(
-		message.errorMessage ?? "",
-	);
+	return /\bproduced an invalid tool call\b[^.\n]*\brepeatedly\b/i.test(message.errorMessage ?? "");
 }
 
 /**

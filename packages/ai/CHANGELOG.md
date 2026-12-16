@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Repeated invalid tool call rejections from gateways now classify as transient so the session can retry the same model before falling back.
+- Added `AIError.isInvalidToolCallLoop` to recognize gateway repeated invalid tool call rejections ([#23111](https://github.com/can1357/oh-my-pi/pull/23111) by [@tickernelz](https://github.com/tickernelz)).
 
 ## [19.7.0] - 2026-12-15
 
