@@ -15,6 +15,7 @@
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix), [#15033](https://github.com/can1357/oh-my-pi/pull/15033) by [@tuandinh0801](https://github.com/tuandinh0801))
 - `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
 
