@@ -90,18 +90,6 @@ describe("AIError.finalize", () => {
 		expect(result.id).toBe(AIError.create(AIError.Flag.Abort));
 	});
 
-	it("keeps a provider status when a bare caller abort has no status of its own", async () => {
-		const controller = new AbortController();
-		controller.abort();
-		const result = await AIError.finalize(new AIError.ProviderHttpError("missing model", 404), {
-			signal: controller.signal,
-		});
-
-		expect(result.stopReason).toBe("aborted");
-		expect(result.status).toBe(404);
-		expect(result.message).toBe("Request was aborted");
-	});
-
 	it("keeps a structured provider status wrapped in an abort error after a bare caller cancel", async () => {
 		const controller = new AbortController();
 		controller.abort();
@@ -189,6 +177,38 @@ describe("AIError.finalize", () => {
 		});
 		expect(AIError.is(plain.id, AIError.Flag.Abort)).toBe(true);
 		expect(AIError.is(plain.id, AIError.Flag.RetriesExhausted)).toBe(false);
+	});
+
+	it("keeps the provider's quota classification on a bare cancellation that wins the error race", async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		// 429 is no terminal status: reduced to a bare abort, recovery would replay the exhausted credential.
+		const quota = await AIError.finalize(
+			new AIError.ProviderHttpError("You exceeded your current quota (type=insufficient_quota)", 429, {
+				code: "insufficient_quota",
+			}),
+			{ signal: controller.signal },
+		);
+		expect(quota.stopReason).toBe("aborted");
+		expect(quota.message).toBe("Request was aborted");
+		expect(quota.status).toBe(429);
+		expect(AIError.is(quota.id, UsageLimit)).toBe(true);
+		expect(AIError.is(quota.id, AIError.Flag.Abort)).toBe(false);
+
+		const blank = await AIError.finalize(new AIError.ProviderHttpError("", 429), {
+			signal: controller.signal,
+			provider: "anthropic",
+		});
+		expect(AIError.is(blank.id, UsageLimit)).toBe(true);
+		expect(AIError.is(blank.id, AIError.Flag.Abort)).toBe(false);
+
+		// A 429 that only throttles is not a quota: it stays a plain cancellation.
+		const throttle = await AIError.finalize(new AIError.ProviderHttpError("Too many requests", 429), {
+			signal: controller.signal,
+		});
+		expect(AIError.is(throttle.id, AIError.Flag.Abort)).toBe(true);
+		expect(AIError.is(throttle.id, UsageLimit)).toBe(false);
 	});
 
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {

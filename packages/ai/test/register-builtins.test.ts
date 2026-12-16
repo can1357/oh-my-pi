@@ -512,6 +512,39 @@ describe("register-builtins lazy streams", () => {
 		expect(AIError.is(pendingResult.errorId, AIError.Flag.Abort)).toBe(true);
 	});
 
+	it("keeps the provider's quota classification when a bare cancel wins the race against a settled usage limit", async () => {
+		const controller = new AbortController();
+		const quota: AssistantMessage = {
+			...message("429 insufficient_quota: You exceeded your current quota"),
+			stopReason: "error",
+			errorMessage: "429 insufficient_quota: You exceeded your current quota",
+			errorStatus: 429,
+			errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.UsageLimit),
+		};
+		const source = {
+			async *[Symbol.asyncIterator]() {
+				yield { type: "start", partial: message("stop") } as const;
+				await Promise.withResolvers<never>().promise;
+			},
+			result: () => Promise.resolve(quota),
+		} as unknown as AssistantMessageEventStream;
+		setBedrockProviderModule({ streamBedrock: () => source });
+
+		const stream = streamBedrock(createModel(), baseContext, {
+			signal: controller.signal,
+			streamIdleTimeoutMs: 500,
+		});
+		expect((await stream[Symbol.asyncIterator]().next()).value?.type).toBe("start");
+		controller.abort();
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe("Request was aborted");
+		expect(result.errorStatus).toBe(429);
+		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(true);
+		expect(AIError.is(result.errorId, AIError.Flag.Abort)).toBe(false);
+	});
+
 	it("keeps a provider retry veto when a bare caller cancel wins the error race", async () => {
 		const controller = new AbortController();
 		const partialMessage = message("stop");
@@ -647,6 +680,24 @@ describe("register-builtins lazy streams", () => {
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).toBe("Request was aborted");
 		expect(result.errorId).toBe(AIError.create(AIError.Flag.Abort));
+	});
+
+	it("surfaces a thrown abort string unquoted, so the generic abort sentinel still matches exactly", async () => {
+		// Recovery matches "Request was aborted" byte for byte; JSON-quoting the thrown string would end
+		// the transport's abort instead of entering reasonless recovery.
+		setBedrockProviderModule({
+			streamBedrock: () =>
+				({
+					async *[Symbol.asyncIterator]() {
+						yield { type: "start", partial: message("stop") } as const;
+						throw "Request was aborted";
+					},
+				}) as unknown as AssistantMessageEventStream,
+		});
+
+		const result = await streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: 60_000 }).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("Request was aborted");
 	});
 
 	it("settles the stream when a provider error throws from its errorModelScoped getter", async () => {

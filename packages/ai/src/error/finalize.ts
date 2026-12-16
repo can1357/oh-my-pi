@@ -6,11 +6,16 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
+import {
+	formatErrorMessageWithRetryAfter,
+	getHeadersFromError,
+	getShouldRetryFromHeaders,
+	stripRetryAfterHint,
+} from "../utils/retry-after";
 import { callerAbortReason, isAbortError, isBareAbortReason } from "./abort";
 import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
-import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
+import { isModelScopedLimit, isUsageLimitOutcome, isUsageLimitStatus } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -188,6 +193,29 @@ function providerDeniesRetry(
 }
 
 /**
+ * Whether the provider failure a cancellation raced is an exhausted quota: its classification carries
+ * {@link Flag.UsageLimit}, or a usage-limit status says nothing else — a blank 429/402 body is a limit
+ * on status alone, as on {@link finalize}'s blank-body path. A blank body that names a retry window is a
+ * throttle, which stays a plain cancellation. Never throws.
+ */
+function providerReportsUsageLimit(
+	error: unknown,
+	opts: FinalizeOptions,
+	errorStatus: number | undefined,
+	currentStatus: number | undefined,
+): boolean {
+	try {
+		if (is(classifyProviderError(error, errorStatus, currentStatus, opts.api), Flag.UsageLimit)) return true;
+		if (!isUsageLimitStatus(currentStatus)) return false;
+		const withoutDump = stripRawHttpRequestDiagnostics(formatErrorMessageWithRetryAfter(error));
+		const cause = stripRetryAfterHint(withoutDump);
+		return cause === withoutDump && !cause.trim() && isUsageLimitOutcome(currentStatus, cause);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Build the complete error bundle for a provider catch block, replacing the
  * `stopReason` / `errorStatus` / `errorId` / `errorMessage` boilerplate.
  *
@@ -201,8 +229,11 @@ function providerDeniesRetry(
  * that is the caller's own reason — but a structured status on the error or its
  * cause is kept. A provider retry veto (its own spent budget, or
  * `x-should-retry: false`) outranks the cancellation and stays on the result, so
- * nothing replays a model the provider already ruled out. Classification,
- * formatting, and header-inspection errors fall back so the stream always settles.
+ * nothing replays a model the provider already ruled out. So does an exhausted
+ * quota: its `UsageLimit` classification takes `Abort`'s place, because 429 is no
+ * terminal status and a bare cancellation would be replayed on the same
+ * credential. Classification, formatting, and header-inspection errors fall back
+ * so the stream always settles.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -280,6 +311,11 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	if (aborted && !is(finalId, Flag.RetriesExhausted) && providerDeniesRetry(error, opts, errorStatus, currentStatus)) {
 		finalId = addFlag(finalId, Flag.RetriesExhausted) & ~Flag.Abort;
 	}
+	// The quota the provider reported is such a verdict too: the cancellation that won the
+	// race must not send recovery back to the same credential as a reasonless abort.
+	if (aborted && !is(finalId, Flag.UsageLimit) && providerReportsUsageLimit(error, opts, errorStatus, currentStatus)) {
+		finalId = addFlag(finalId & ~Flag.Abort, Flag.UsageLimit);
+	}
 
 	return {
 		id: finalId,
@@ -314,7 +350,13 @@ function describeBlankError(
 	const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message.trim() : "";
 	if (cause) details.push(cause);
 	if (details.length === 0) {
-		details.push(error instanceof Error ? `${error.name} without a message` : `${String(error)} thrown`);
+		details.push(
+			error instanceof Error
+				? `${error.name} without a message`
+				: typeof error === "string"
+					? "blank string thrown"
+					: `${String(error)} thrown`,
+		);
 	}
 	return `${prefix} ${details.join(", ")}`;
 }

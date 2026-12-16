@@ -52,14 +52,18 @@ function hasFinalResult(
 function providerErrorFromSettledMessage(message: AssistantMessage): unknown {
 	if (!message || typeof message !== "object") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
-	const httpStatus = AIError.statusFromAssistantError(message, { rawId: true, skipAbortedMessage: true });
-	return httpStatus === undefined ? undefined : { status: httpStatus };
+	// The provider's verdict travels with its status: a classification it already reached (a spent
+	// retry budget, an exhausted quota) must outrank the cancellation exactly as its terminal status does.
+	return {
+		status: AIError.statusFromAssistantError(message, { rawId: true, skipAbortedMessage: true }),
+		errorId: message.errorId,
+	};
 }
 
 /**
  * Inspect an already-settled `source.result()` without waiting on a still-running
  * provider. When the watchdog aborts iteration on a caller cancel, this preserves
- * an HTTP error the provider already published while letting a hung stream settle
+ * the failure the provider already published while letting a hung stream settle
  * immediately.
  */
 async function peekSettledProviderError(source: AsyncIterable<AssistantMessageEvent>): Promise<unknown> {

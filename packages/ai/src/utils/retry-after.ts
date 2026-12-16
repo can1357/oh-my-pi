@@ -15,9 +15,15 @@ export function extractProviderRetryHint(
 
 const RETRY_AFTER_HINT = "retry-after-ms=";
 
+/**
+ * A thrown value's message text. A thrown string already is that text: quoting it would hide
+ * sentinels callers match exactly.
+ */
 export function errorMessageText(error: unknown): string {
 	if (error == null) return "";
-	return error instanceof Error ? error.message : JSON.stringify(error);
+	if (error instanceof Error) return error.message;
+	if (typeof error === "string") return error;
+	return JSON.stringify(error);
 }
 
 /** `message` without the hint {@link appendRetryAfterHint} adds at its end. */
