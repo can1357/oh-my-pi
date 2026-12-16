@@ -206,9 +206,25 @@ function computeWaveformPeaksFromPcm16(samples: Int16Array, stride: number, bins
 	return out;
 }
 
-/** Fast in-process PCM16 WAV peak extraction without spawning ffmpeg. */
-function extractWavPcm16Waveform(bytes: Uint8Array, bins: number): number[] | undefined {
-	if (bytes.byteLength < 44) return undefined;
+/** Format and data layout a WAV file's RIFF chunks declare ({@link readWavLayout}). */
+export interface WavLayout {
+	audioFormat: number;
+	channels: number;
+	/** Bytes of audio per second (`fmt ` byte rate). */
+	byteRate: number;
+	bitsPerSample: number;
+	/** Offset of the `data` chunk's payload, or `-1` when `bytes` ends before it. */
+	dataOffset: number;
+	/** Declared `data` chunk size (may exceed what `bytes` holds). */
+	dataSize: number;
+}
+
+/**
+ * Walk a WAV file's RIFF chunks, `JUNK`/`LIST`/`bext` before `fmt ` included, up to the `data` chunk. `bytes` may be a
+ * prefix of the file. `undefined` when it is not RIFF/WAVE or holds no `fmt ` chunk.
+ */
+export function readWavLayout(bytes: Uint8Array): WavLayout | undefined {
+	if (bytes.byteLength < 12) return undefined;
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (
 		view.getUint32(0, false) !== 0x52494646 || // "RIFF"
@@ -216,36 +232,46 @@ function extractWavPcm16Waveform(bytes: Uint8Array, bins: number): number[] | un
 	) {
 		return undefined;
 	}
+	let layout: WavLayout | undefined;
 	let offset = 12;
-	let audioFormat = 0;
-	let channels = 0;
-	let bitsPerSample = 0;
-	let dataOffset = -1;
-	let dataSize = 0;
 	while (offset + 8 <= bytes.byteLength) {
 		const chunkId = view.getUint32(offset, false);
 		const chunkSize = view.getUint32(offset + 4, true);
 		const payloadStart = offset + 8;
 		if (chunkId === 0x666d7420 && chunkSize >= 16 && payloadStart + 16 <= bytes.byteLength) {
-			audioFormat = view.getUint16(payloadStart, true);
-			channels = view.getUint16(payloadStart + 2, true);
-			bitsPerSample = view.getUint16(payloadStart + 14, true);
+			layout = {
+				audioFormat: view.getUint16(payloadStart, true),
+				channels: view.getUint16(payloadStart + 2, true),
+				byteRate: view.getUint32(payloadStart + 8, true),
+				bitsPerSample: view.getUint16(payloadStart + 14, true),
+				dataOffset: -1,
+				dataSize: 0,
+			};
 		} else if (chunkId === 0x64617461) {
-			dataOffset = payloadStart;
-			dataSize = Math.min(chunkSize, bytes.byteLength - payloadStart);
+			if (layout) {
+				layout.dataOffset = payloadStart;
+				layout.dataSize = chunkSize;
+			}
 			break;
 		}
 		offset = payloadStart + chunkSize + (chunkSize & 1);
 	}
-	if (audioFormat !== 1 || bitsPerSample !== 16 || channels < 1 || dataOffset < 0 || dataSize < 2) {
-		return undefined;
-	}
+	return layout;
+}
+
+/** Fast in-process PCM16 WAV peak extraction without spawning ffmpeg. */
+function extractWavPcm16Waveform(bytes: Uint8Array, bins: number): number[] | undefined {
+	const layout = readWavLayout(bytes);
+	if (!layout || layout.audioFormat !== 1 || layout.bitsPerSample !== 16 || layout.channels < 1) return undefined;
+	const dataSize = Math.min(layout.dataSize, bytes.byteLength - layout.dataOffset);
+	if (layout.dataOffset < 0 || dataSize < 2) return undefined;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const sampleCount = Math.floor(dataSize / 2);
 	const samples = new Int16Array(sampleCount);
 	for (let i = 0; i < sampleCount; i++) {
-		samples[i] = view.getInt16(dataOffset + i * 2, true);
+		samples[i] = view.getInt16(layout.dataOffset + i * 2, true);
 	}
-	return computeWaveformPeaksFromPcm16(samples, channels, bins);
+	return computeWaveformPeaksFromPcm16(samples, layout.channels, bins);
 }
 
 /**
