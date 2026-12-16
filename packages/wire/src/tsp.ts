@@ -814,7 +814,19 @@ export interface TspButtonsProps {
 	label?: string;
 }
 export interface TspTabsProps {
-	items: readonly { id: string; label: TspText }[];
+	items: readonly {
+		id: string;
+		label: TspText;
+		/** A decorative icon whose ink follows `tone`. */
+		icon?: string;
+		tone?: TspTone;
+		/** Quiet text after the label, e.g. a count or duration. */
+		badge?: string;
+		title?: string;
+		aria?: string;
+		/** Accessible name and tooltip for an × button. Clicking it sends `close-tab` with this tab's id as `value`. */
+		close?: string;
+	}[];
 	active?: string;
 	/** `underline` (default): an accent underline under the active tab; `segmented`: a well with a raised thumb. */
 	variant?: "underline" | "segmented";
@@ -1671,7 +1683,24 @@ export interface TspClose {
 /** Verb `q`. */
 export type TspQuery =
 	| { q: "hello"; v: readonly number[]; app: string; ver?: string; features?: readonly string[] }
-	| { q: "blobs"; ids: readonly string[] };
+	| { q: "blobs"; ids: readonly string[] }
+	/**
+	 * Live audio (`live-audio` in both `hello.features`): `live-offer` binds the omp-generated media
+	 * connection token `call` to an `audio-endpoints` viewer, its owner, and returns that viewer's SDP
+	 * offer; the other queries for `call` go to the same owner.
+	 */
+	| { q: "live-offer"; call: string; endpoint: string }
+	| { q: "live-answer"; call: string; sdp: string }
+	| { q: "live-mute"; call: string; muted: boolean }
+	| { q: "live-close"; call: string };
+
+/** A remote viewer that can host a pane's live audio (`audio-endpoints`). */
+export interface TspAudioEndpoint {
+	/** The daemon's stable token for the viewer connection. */
+	id: string;
+	/** Human label, e.g. `can@macbook`. */
+	label: string;
+}
 
 /** Verb `r`. */
 export type TspReply =
@@ -1691,7 +1720,13 @@ export type TspReply =
 			/** The user's system reads a 12-hour clock (`false`: 24-hour); absent from older terminals. */
 			hour12?: boolean;
 	  }
-	| { r: "blobs"; have: readonly string[] };
+	| { r: "blobs"; have: readonly string[] }
+	/** The owner viewer's SDP offer, or why there is none (the endpoint is gone). */
+	| { r: "live-offer"; call: string; sdp?: string; error?: string }
+	| { r: "live-answer"; call: string; error?: string }
+	| { r: "live-mute"; call: string; error?: string }
+	/** Always replies, even when the owner is gone. */
+	| { r: "live-close"; call: string };
 
 /**
  * An encoded picture a terminal hands back (an annotated `image`): standard base64 `data` of a
@@ -1715,6 +1750,16 @@ export type TspEvent =
 	| { ev: "visible"; sf?: string; visible: boolean }
 	/** The window reads and shows this pane's checkout (branch, changes, pull request) itself: show them from `shown` and read none of it yourself while `true`. */
 	| { ev: "checkout"; sf?: string; shown: boolean }
+	/**
+	 * The remote viewers showing the pane that can host live audio (local windows share the host's
+	 * devices and are not listed); `active` is the remote viewer whose user last typed into the pane.
+	 * Sent after the `hello` handshake and on every change.
+	 */
+	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string }
+	/** The owner viewer's microphone and speaker RMS levels in [0, 1], at most 20 Hz. */
+	| { ev: "live-levels"; call: string; input: number; output: number }
+	/** The owner's media ended: its peer failed, the viewer disconnected, or it closed. A tab or window switch keeps the call. */
+	| { ev: "live-ended"; call: string; error?: string }
 	| { ev: "toggle"; sf: string; id: string; key?: string; collapsed: boolean }
 	/** Menu opening/closing; a toggle of a named sub-item also reports its id. */
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
@@ -1746,6 +1791,8 @@ export type TspEvent =
 	 * makes it smaller).
 	 */
 	| { ev: "change"; sf: string; id: string; value: TspPicture }
+	/** An edited pasted-text attachment chip (`omp.composer.chip` `kind="paste"`): `value` replaces its text. */
+	| { ev: "change"; sf: string; id: string; value: string }
 	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
 	| { ev: "change"; sf: string; id: string; text: string }
 	/**

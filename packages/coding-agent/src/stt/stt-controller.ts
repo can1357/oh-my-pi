@@ -1,7 +1,7 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import { AudioCapture } from "@oh-my-pi/pi-natives";
+import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -44,7 +44,20 @@ interface CaptureHandle {
 	stop(): void;
 }
 
-type CaptureFactory = (onAudio: (error: Error | null, samples: Float32Array) => void) => CaptureHandle;
+/** Opens the microphone; `signal` aborts a start the OS has not answered yet (an unanswered permission prompt). */
+type CaptureFactory = (
+	onAudio: (error: Error | null, samples: Float32Array) => void,
+	signal: AbortSignal,
+) => Promise<CaptureHandle>;
+
+/** Closes a microphone that opened after its start was cancelled; the capture is already torn down. */
+function stopLateRecorder(recorder: CaptureHandle): void {
+	try {
+		recorder.stop();
+	} catch (err) {
+		logger.debug("stt: late recorder stop failed", { error: err instanceof Error ? err.message : String(err) });
+	}
+}
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
@@ -105,7 +118,7 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			this.#createCapture = onAudio => new AudioCapture(16_000, onAudio);
+			this.#createCapture = openMicrophone;
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
@@ -250,7 +263,7 @@ export class STTController {
 		}
 		let model = first?.model;
 		if (model && isTranscriptionApi(model.api)) {
-			this.#startBuffered(editor, options, model);
+			await this.#startBuffered(editor, options, model, signal);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -266,7 +279,7 @@ export class STTController {
 			return;
 		}
 		if (model && isTranscriptionApi(model.api)) {
-			this.#startBuffered(editor, options, model);
+			await this.#startBuffered(editor, options, model, signal);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -282,7 +295,7 @@ export class STTController {
 			options.showWarning("Dictation is unavailable: the active session provider changed in offline mode.");
 			return;
 		}
-		await this.#startStreaming(editor, options, modelKey);
+		await this.#startStreaming(editor, options, modelKey, signal);
 	}
 
 	async #stop(options: SttCallbacks): Promise<void> {
@@ -292,7 +305,12 @@ export class STTController {
 
 	// ── Buffered cloud transcription ────────────────────────────────
 
-	#startBuffered(editor: SttTarget, options: SttCallbacks, model: Model<Api>): void {
+	async #startBuffered(
+		editor: SttTarget,
+		options: SttCallbacks,
+		model: Model<Api>,
+		signal: AbortSignal,
+	): Promise<void> {
 		this.#streamEditor = editor;
 		this.#streamCallbacks = options;
 		this.#streamCommitted = false;
@@ -301,8 +319,9 @@ export class STTController {
 		this.#cloudModel = model;
 		this.#cloudAudio = [];
 
+		let recorder: CaptureHandle;
 		try {
-			this.#streamRecorder = this.#createCapture((error, samples) => {
+			recorder = await this.#createCapture((error, samples) => {
 				if (this.#disposed || this.#cloudModel !== model || this.#state !== "recording") return;
 				if (error) {
 					logger.error("Native microphone capture failed", { error: error.message });
@@ -324,15 +343,24 @@ export class STTController {
 				}
 				options.onLevel?.(rmsLevel(samples));
 				if (samples.length > 0) this.#cloudAudio.push(floatToPcm16(samples));
-			});
+			}, signal);
 		} catch (err) {
 			this.#streamAbort?.abort();
 			this.#cleanupCloud();
+			// A cancelled start is not a capture failure.
+			if (signal.aborted) return;
 			const msg = err instanceof Error ? err.message : "Failed to start microphone capture";
 			options.showWarning(msg);
 			logger.error("STT recording failed to start", { error: msg });
 			return;
 		}
+		if (signal.aborted) {
+			this.#streamAbort?.abort();
+			this.#cleanupCloud();
+			stopLateRecorder(recorder);
+			return;
+		}
+		this.#streamRecorder = recorder;
 
 		this.#setState("recording", options);
 		logger.debug("STT buffered recording started", { model: `${model.provider}/${model.id}` });
@@ -438,7 +466,12 @@ export class STTController {
 		return this.#streamCommitted ? ` ${normalized}` : normalized;
 	}
 
-	async #startStreaming(editor: SttTarget, options: SttCallbacks, modelKey: SttModelKey): Promise<void> {
+	async #startStreaming(
+		editor: SttTarget,
+		options: SttCallbacks,
+		modelKey: SttModelKey,
+		signal: AbortSignal,
+	): Promise<void> {
 		const language = cfgSttLanguage.get(this.#settings);
 		this.#streamEditor = editor;
 		this.#streamCallbacks = options;
@@ -474,7 +507,7 @@ export class STTController {
 		this.#stream = stream;
 		let recorder: CaptureHandle;
 		try {
-			recorder = this.#createCapture((error, samples) => {
+			recorder = await this.#createCapture((error, samples) => {
 				if (this.#disposed || this.#stream !== stream || this.#state !== "recording") return;
 				if (error) {
 					logger.error("Native microphone capture failed", { error: error.message });
@@ -497,13 +530,21 @@ export class STTController {
 				}
 				options.onLevel?.(rmsLevel(samples));
 				stream.pushAudio(samples);
-			});
+			}, signal);
 		} catch (err) {
 			stream.cancel();
 			this.#cleanupStream();
+			// A cancelled start is not a capture failure.
+			if (signal.aborted) return;
 			const msg = err instanceof Error ? err.message : "Failed to start microphone capture";
 			options.showWarning(msg);
 			logger.error("STT recording failed to start", { error: msg });
+			return;
+		}
+		if (signal.aborted) {
+			stream.cancel();
+			this.#cleanupStream();
+			stopLateRecorder(recorder);
 			return;
 		}
 		this.#streamRecorder = recorder;
