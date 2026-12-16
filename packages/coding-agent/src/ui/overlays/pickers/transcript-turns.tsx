@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import { imageContent, selectorMessages, textContent } from "../../../session/transcript/transcript-entry";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
@@ -40,7 +40,8 @@ function TurnBlocks(props: {
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
 }): JSXNode {
-	const [message, ...results] = props.messages;
+	const messages = props.messages;
+	const message = messages[0];
 	if (message?.role === "user") {
 		const richText = message.richText ?? legacyTextToRichText(textContent(message.content, "\n"));
 		return <UserMessage model={{ richText, images: imageContent(message.content), promptZones: false }} />;
@@ -53,7 +54,7 @@ function TurnBlocks(props: {
 	let reads: ReadGroup | undefined;
 	for (const part of message.content) {
 		if (part.type !== "toolCall") continue;
-		const result = results.find(
+		const result = messages.find(
 			(entry): entry is Extract<AgentMessage, { role: "toolResult" }> =>
 				entry.role === "toolResult" && entry.toolCallId === part.id,
 		);
@@ -80,7 +81,7 @@ function TurnBlocks(props: {
 			call.updateResult(settled.result, settled.partial);
 			call.seal();
 		} else if (result) {
-			call.updateResult({ content: result.content, details: result.details, isError: result.isError }, false);
+			call.updateResult(result, false);
 			call.seal();
 		}
 		props.onExpandable(call);
@@ -100,6 +101,7 @@ function TurnBlocks(props: {
 /** The nodes a selector's look draws, built on first draw and owned by the creating screen; ^O expands every turn. */
 export class TurnViews {
 	readonly #owner: Owner | null = getOwner();
+	readonly #display = selectorMessages();
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
@@ -114,7 +116,7 @@ export class TurnViews {
 	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
 		return this.nodes(key, () => (
 			<TurnBlocks
-				messages={messages}
+				messages={messages.map(this.#display)}
 				jobResults={this.#jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}

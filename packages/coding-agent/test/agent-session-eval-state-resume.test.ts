@@ -68,6 +68,29 @@ function expectPrefix(request: Message[], previous: Message[]): void {
 	expect(strip(request).slice(0, previous.length)).toEqual(strip(previous));
 }
 
+it("finds an eval call before the kept point on resume without retaining the old reply", async () => {
+	const seed = SessionManager.create(harness.cwd, sessionDir());
+	seed.appendMessage(userMessage("compute"));
+	const call = { type: "toolCall" as const, id: "old", name: "eval", arguments: { code: "print(42)" } };
+	const reply = assistantMessage([{ type: "text", text: "reasoning".repeat(500) }, call], { stopReason: "toolUse" });
+	const id = seed.appendMessage(reply);
+	const kept = seed.appendMessage(userMessage("next"));
+	seed.appendMessage(assistantMessage());
+	seed.appendCompaction("summary", undefined, kept, 1000);
+	await seed.flush();
+	const file = seed.getSessionFile()!;
+	await seed.close();
+
+	const { manager } = await openProcess(file, "compacted");
+	expect(manager.getBranch().some(e => e.type === "custom_message" && e.customType === "eval-state-context")).toBe(
+		true,
+	);
+	const entry = manager.getEntry(id);
+	if (entry?.type !== "message") throw new Error("Missing compacted reply");
+	expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeDefined();
+	expect((entry.message as typeof reply).content).toEqual(reply.content);
+});
+
 // #15736: each process resuming `eval` history must resend the previous process's request as a prefix, or the prompt
 // cache misses from the eval-state-context slot on. That includes a snapshot an in-process history rewrite (shake,
 // prune, dropping images) appended; eval run after the last snapshot still gets a fresh one.

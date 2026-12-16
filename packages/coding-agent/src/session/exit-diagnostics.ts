@@ -2,6 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
+import { readColdTransiently } from "./cold-store";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
@@ -486,7 +487,9 @@ function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | u
 
 function appendAssistantToolCalls(pending: Map<string, PendingToolCallRecord>, message: AgentMessage): void {
 	if (message.role !== "assistant") return;
-	const content = Array.isArray(message.content) ? message.content : [];
+	// Even the last assistant message can precede the compaction's kept point.
+	const blocks = readColdTransiently(() => message.content);
+	const content = Array.isArray(blocks) ? blocks : [];
 	const toolCalls: PendingToolCallRecord[] = [];
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];

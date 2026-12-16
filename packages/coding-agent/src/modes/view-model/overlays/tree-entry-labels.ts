@@ -5,7 +5,7 @@
  * `<system-*>` envelope, bookkeeping entries spelled out with sanitized
  * metadata. Styling belongs to the screen that draws the rows.
  */
-import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatIdleCompactionLabel } from "../../../session/compaction/labels";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { shortenPath, toPathList } from "../../../utils/render-utils";
@@ -13,52 +13,33 @@ import { shortenPath, toPathList } from "../../../utils/render-utils";
 /** Per-message cap on text folded into a row or the search index. */
 export const SEARCH_TEXT_LIMIT = 200;
 
-/** An assistant tool call, looked up by a tool result's `toolCallId`. */
-export interface TreeToolCall {
-	name: string;
-	arguments: Record<string, unknown>;
-}
-
-/** The shape of a tree node the label helpers walk. */
-interface TreeNodeLike {
-	entry: { readonly type: string };
-	children: readonly TreeNodeLike[];
-}
-
-/** Every assistant tool call under `roots`, by call id. */
-export function collectToolCalls(roots: readonly TreeNodeLike[]): Map<string, TreeToolCall> {
-	const calls = new Map<string, TreeToolCall>();
-	const stack = [...roots];
-	for (let node = stack.pop(); node; node = stack.pop()) {
-		const entry = node.entry as { type: string; message?: unknown };
-		const message = entry.type === "message" && isRecord(entry.message) ? entry.message : undefined;
-		if (message?.role === "assistant" && Array.isArray(message.content)) {
-			for (const block of message.content) {
-				if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string") {
-					calls.set(block.id, {
-						name: String(block.name),
-						arguments: isRecord(block.arguments) ? block.arguments : {},
-					});
-				}
-			}
+/** Keep the labels, not the call arguments (which can include whole files). */
+export function collectToolLabels(content: unknown, labels: Map<string, string>): void {
+	if (!Array.isArray(content)) return;
+	for (const block of content) {
+		if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string") {
+			labels.set(block.id, formatToolCall(String(block.name), isRecord(block.arguments) ? block.arguments : {}));
 		}
-		stack.push(...node.children);
 	}
-	return calls;
+}
+
+/** A clipped label or search key must not pin a cold field's backing string. */
+function prefix(text: string, limit: number): string {
+	return text.length > limit ? materializeString(text.slice(0, limit)) : text;
 }
 
 /** Concatenated text blocks of message content, stopping once `limit` characters exist. */
 export function joinTextContent(content: unknown, limit = Number.POSITIVE_INFINITY): string {
-	if (typeof content === "string") return content.length > limit ? content.slice(0, limit) : content;
+	if (typeof content === "string") return prefix(content, limit);
 	if (!Array.isArray(content)) return "";
 	let result = "";
 	for (const block of content) {
 		if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
 			result += block.text;
-			if (result.length >= limit) return result.slice(0, limit);
+			if (result.length >= limit) break;
 		}
 	}
-	return result;
+	return prefix(result, limit);
 }
 
 /**
@@ -149,7 +130,7 @@ export function stripSystemWrapperTags(content: string): string {
 }
 
 /** A tool result's label from the call that produced it (`[read: src/a.ts:1-20]`, `[grep: /x/ in a, b]`). */
-export function formatToolCall(name: string, args: Record<string, unknown>): string {
+function formatToolCall(name: string, args: Record<string, unknown>): string {
 	switch (name) {
 		case "read": {
 			const path = shortenPath(String(args.path || args.file_path || ""));
@@ -169,11 +150,8 @@ export function formatToolCall(name: string, args: Record<string, unknown>): str
 			return `[edit: ${shortenPath(String(args.path || args.file_path || ""))}]`;
 		case "bash": {
 			const rawCmd = String(args.command || "");
-			const cmd = rawCmd
-				.replace(/[\n\t]/g, " ")
-				.trim()
-				.slice(0, 50);
-			return `[bash: ${cmd}${rawCmd.length > 50 ? "..." : ""}]`;
+			const cmd = rawCmd.replace(/[\n\t]/g, " ").trim();
+			return `[bash: ${prefix(cmd, 50)}${rawCmd.length > 50 ? "..." : ""}]`;
 		}
 		case "grep": {
 			const pattern = String(args.pattern || "");
@@ -201,7 +179,7 @@ export function formatToolCall(name: string, args: Record<string, unknown>): str
 		default: {
 			// Custom tool: its name and truncated JSON arguments.
 			const json = JSON.stringify(args);
-			return `[${name}: ${json.slice(0, 40)}${json.length > 40 ? "..." : ""}]`;
+			return `[${name}: ${prefix(json, 40)}${json.length > 40 ? "..." : ""}]`;
 		}
 	}
 }
@@ -226,7 +204,11 @@ export function serviceTierLabel(serviceTier: unknown): string {
 }
 
 /** The text search matches an entry (and its user label) against. */
-export function entrySearchText(entry: { readonly type: string }, label: string | undefined): string {
+export function entrySearchText(
+	entry: { readonly type: string },
+	label: string | undefined,
+	messageText: string | undefined,
+): string {
 	const record = entry as Record<string, unknown> & { type: string };
 	const parts: string[] = [];
 	if (label) parts.push(label);
@@ -240,7 +222,7 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "message": {
 			const message = isRecord(record.message) ? record.message : {};
 			parts.push(String(message.role));
-			if (message.content) parts.push(joinTextContent(message.content, SEARCH_TEXT_LIMIT));
+			if (messageText) parts.push(messageText);
 			if (message.role === "bashExecution" && typeof message.command === "string" && message.command) {
 				parts.push(message.command);
 			}

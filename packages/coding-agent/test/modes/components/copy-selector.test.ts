@@ -6,6 +6,7 @@
  * their blocks.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
@@ -16,6 +17,7 @@ import {
 import "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CopyPickSource } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/copy-selector";
+import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -153,6 +155,34 @@ describe("copy selector", () => {
 	afterEach(() => {
 		resetSettingsForTest();
 		setKeybindings(previousKeybindings);
+	});
+
+	it("paints and copies stowed prompts, commands and output without loading them into the journal", () => {
+		const prompt = "run this check ".repeat(180);
+		const prose = "Checking the output. ".repeat(120);
+		const output = "one line of output\n".repeat(180).trim();
+		const entries = turn(
+			prompt,
+			[text(prose), call("call", "bash", { command: "bun test" })],
+			[["call", "bash", output]],
+		);
+		const store = ColdStore.open(os.tmpdir())!;
+		const result = entries[2]!.message;
+		Object.assign(result, { details: { exitCode: 0, output } });
+		store.stow(result, "details");
+		for (const { message } of entries) store.stow(message, "content");
+
+		expect(paintPicker(entries)).toContain("→ blocks");
+		const { picks, sources } = pickWith(entries, ["enter", "right", "enter", "down", "enter", "left", "up", "enter"]);
+		expect(picks).toEqual([
+			{ content: prose.trim(), label: "assistant message" },
+			{ content: "bun test", label: "bash command" },
+			{ content: output, label: "bash result" },
+			{ content: prompt, label: "user message" },
+		]);
+		expect(sources[2]!.entry).toBe(entries[2]!);
+		for (const { message } of entries) expect(isCold(message, "content")).toBe(true);
+		expect(isCold(result, "details")).toBe(true);
 	});
 
 	it("paints the bound expand key in the painter's symbol preset", () => {

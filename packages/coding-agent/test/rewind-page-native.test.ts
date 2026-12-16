@@ -4,8 +4,10 @@
  * and a reset leaves the welcome card over the new session's first line.
  */
 import { beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
@@ -181,6 +183,38 @@ describe("native rewind page and session reset", () => {
 			"col:omp.assistant [drop]",
 		]);
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("1/4");
+	});
+
+	it("replays and searches stowed messages without retaining their payloads on the branch", async () => {
+		const manager = fixture.session.sessionManager;
+		const output = `${"file.txt\n".repeat(300)}needle`;
+		const reply = bashCall("cold");
+		reply.content.unshift({ type: "text", text: "Listing files. ".repeat(160) });
+		reply.providerPayload = { type: "openaiResponsesHistory", items: [{ id: output }] };
+		const result: ToolResultMessage = {
+			...bashResult("cold"),
+			content: [{ type: "text", text: output }],
+			details: { exitCode: 0, output },
+		};
+		const messages = [user("Please list the files. ".repeat(100)), reply, result];
+		const store = ColdStore.open(os.tmpdir())!;
+		for (const message of messages) {
+			manager.appendMessage(message);
+			store.stow(message, "content");
+		}
+		store.stow(reply, "providerPayload");
+		store.stow(result, "details");
+
+		await using ui = await rewind();
+		ui.type("f");
+		const field = find(ui, ui.surface("screen")!.dock, "input")!;
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, text: "needle", cursor: 6, len: 0 });
+		const page = ui.surface("screen")!;
+		expect(textOf(ui, page.main[0]!)).toContain("Listing files.");
+		expect(textOf(ui, page.dock.at(-1)!)).toContain("2/2");
+		for (const message of messages) expect(isCold(message, "content")).toBe(true);
+		expect(isCold(reply, "providerPayload")).toBe(true);
+		expect(isCold(result, "details")).toBe(true);
 	});
 
 	it("filters the page to the matching turns and Escape leaves the filter, then the page", async () => {

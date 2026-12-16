@@ -7,8 +7,9 @@
  * to the selected entry (Shift+Enter summarizes the abandoned branch first);
  * Shift+L labels it (the label editor takes the preview pane).
  */
-import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, type JSXNode, type KeyEvent, signal, structural } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { readColdTransiently } from "../../../session/cold-store";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -18,16 +19,14 @@ import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi
 import {
 	advisorLabel,
 	advisorTreeDisplay,
-	collectToolCalls,
+	collectToolLabels,
 	entrySearchText,
-	formatToolCall,
 	joinTextContent,
 	modelUsageLabel,
 	SEARCH_TEXT_LIMIT,
 	sanitizeTreeField,
 	serviceTierLabel,
 	stripSystemWrapperTags,
-	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
 import { sessionConversationTree } from "../../../session/conversation-tree";
@@ -146,21 +145,24 @@ const normalize = (text: string): string => text.replace(/[\n\t]/g, " ").trim();
 /** Text for a single-line row or header: line breaks fold to spaces, escapes and controls go, tabs expand. */
 const rowText = (text: string): string => replaceTabs(sanitizeText(text.replace(/[\r\n\u2028\u2029]/g, " ")));
 
-/** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
-function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
+/** An entry's row text as styled parts; a tool result is named by its call, not its output. */
+function entryParts(
+	entry: SessionTreeEntry,
+	toolLabels: ReadonlyMap<string, string>,
+	textOf: (message: MessageLike) => string,
+): EntryPart[] {
 	const message = messageOf(entry);
 	if (message) {
-		const content = normalize(joinTextContent(message.content, SEARCH_TEXT_LIMIT));
 		switch (message.role) {
 			case "user":
 				return [
 					{ t: "user: ", s: "accent", strong: true },
-					{ t: content, s: "accent", strong: true },
+					{ t: normalize(textOf(message)), s: "accent", strong: true },
 				];
 			case "developer":
 				return [
 					{ t: "developer: ", s: "dim" },
-					{ t: content, s: "muted" },
+					{ t: normalize(textOf(message)), s: "muted" },
 				];
 			case "assistant": {
 				const head: EntryPart = { t: "assistant: ", s: "success" };
@@ -168,6 +170,7 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 					message as Extract<AgentMessage, { role: "assistant" }>,
 				);
 				if (presentation.kind === "compact-recovered") return [head, { t: presentation.text, s: "dim" }];
+				const content = normalize(textOf(message));
 				if (content) return [head, { t: content }];
 				if (presentation.kind === "full") {
 					return [head, { t: normalize(presentation.text).slice(0, 80), s: "error" }];
@@ -176,9 +179,8 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				return [head, { t: "(no content)", s: "muted" }];
 			}
 			case "toolResult": {
-				const call = message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
-				if (call) return [{ t: formatToolCall(call.name, call.arguments), s: "muted" }];
-				return [{ t: `[${message.toolName ?? "tool"}]`, s: "muted" }];
+				const label = message.toolCallId ? toolLabels.get(message.toolCallId) : undefined;
+				return [{ t: label ?? `[${message.toolName ?? "tool"}]`, s: "muted" }];
 			}
 			case "bashExecution":
 				return [{ t: `[bash]: ${normalize(message.command ?? "")}`, s: "dim" }];
@@ -276,7 +278,7 @@ function branchRows(
 	nodeById: ReadonlyMap<string, TreeSelectorNode>,
 	leafId: string | null,
 ): Row[] {
-	const tree = sessionConversationTree(roots, leafId);
+	const tree = readColdTransiently(() => sessionConversationTree(roots, leafId));
 	const rows: Row[] = [];
 	const placed = new Set<string>();
 	// A leaf moved back onto a split (the current leaf, with nothing new after it) is that split's row.
@@ -301,12 +303,23 @@ function branchRows(
 
 export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const leafId = props.currentLeafId;
-	const toolCalls = collectToolCalls(props.roots);
+	const toolLabels = new Map<string, string>();
+	const emptyReplies = new Set<MessageLike>();
+	// Keep only the prefix shared by labels and search. Tool output is read on the first search that needs it.
+	const messageTexts = new Map<MessageLike, string>();
+	const textOf = (message: MessageLike): string => {
+		let text = messageTexts.get(message);
+		if (text === undefined) {
+			text = readColdTransiently(() => joinTextContent(message.content, SEARCH_TEXT_LIMIT));
+			messageTexts.set(message, text);
+		}
+		return text;
+	};
 	// Item lists rebuild on every filter or search change; an entry's parts never change.
 	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
 		let parts = partsCache.get(entry);
-		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolCalls)));
+		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolLabels, textOf)));
 		return parts;
 	};
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
@@ -316,6 +329,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const unvisited = [...props.roots];
 	for (let node = unvisited.pop(); node; node = unvisited.pop()) {
 		visited.push(node);
+		const message = messageOf(node.entry);
+		if (message?.role === "assistant") {
+			const content = readColdTransiently(() => message.content);
+			collectToolLabels(content, toolLabels);
+			messageTexts.set(message, joinTextContent(content, SEARCH_TEXT_LIMIT));
+			if (!joinTextContent(content).trim()) emptyReplies.add(message);
+		}
 		for (const child of node.children) {
 			parentOf.set(child.entry.id, node.entry.id);
 			unvisited.push(child);
@@ -443,7 +463,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const message = messageOf(entry);
 		if (message?.role === "assistant" && entry.id !== leafId) {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
+			if (emptyReplies.has(message) && !stopped) return false;
 		}
 		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
@@ -463,7 +483,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
-		const text = entrySearchText(entry, labels().get(entry.id));
+		const text = entrySearchText(entry, labels().get(entry.id), message && textOf(message));
 		return tokens.every(token => fuzzyMatch(token, text).matches);
 	};
 	/** A Branches-tab row passes the search on what it reads. */
@@ -915,7 +935,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				onAction={(act, event) => onAction(act, event.value)}
 			>
 				{graphPane}
-				{preview}
+				{structural(preview)}
 			</picker>
 		</col>
 	);
@@ -968,7 +988,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				isUserTurn: isUserRequestEntry(entry),
 				entries: [entry as TranscriptEntryLike],
 			};
-			const copy = targetCopy(target, collectBlocks(target));
+			const copy = readColdTransiently(() => targetCopy(target, collectBlocks(target)));
 			out.push(
 				<text
 					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}
@@ -976,7 +996,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				/>,
 			);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);
-			out.push(turnPreview(target, copy.content || parts));
+			out.push(readColdTransiently(() => turnPreview(target, copy.content || parts)));
 		} else {
 			out.push(<text text={parts} role="omp.picker.title" />);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);
