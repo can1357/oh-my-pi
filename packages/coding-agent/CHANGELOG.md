@@ -13,6 +13,7 @@
 ### Added
 
 - `omp login` accepts the address your browser ended on (or the code it shows) when the browser runs on another machine, racing the pasted redirect against the loopback callback for any provider ([#23171](https://github.com/can1357/oh-my-pi/pull/23171) by [@mttzzz](https://github.com/mttzzz))
+- `omp login` always offers the pasted-address prompt alongside the loopback callback for any provider, so a browser on another machine can finish the login; when the browser is on this machine the loopback callback still wins and closes the prompt ([#23171](https://github.com/can1357/oh-my-pi/pull/23171) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.0] - 2026-12-17
 

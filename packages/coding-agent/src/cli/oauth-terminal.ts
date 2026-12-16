@@ -22,6 +22,9 @@ import { openPath } from "../utils/open";
 /** Asked next to the loopback callback; a browser on another machine ends on a loopback address this machine never sees. */
 export const MANUAL_REDIRECT_PROMPT = "Paste the address from your browser (or the code it shows): ";
 
+/** stdin closed while a prompt waited; optional prompts drop out instead of failing the enclosing flow. */
+class PromptClosedError extends Error {}
+
 /**
  * Interactive `readline` prompt that cleanly tears down on Ctrl-C / Escape so
  * cancelling a half-finished login flow doesn't leave the terminal in raw mode.
@@ -34,15 +37,18 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 	const input = process.stdin as NodeJS.ReadStream;
 	const supportsRawMode = input.isTTY && typeof input.setRawMode === "function";
 	const wasRaw = supportsRawMode ? input.isRaw : false;
+	let closed = false;
 	let settled = false;
 
 	const cleanup = () => {
 		rl.off("SIGINT", onSigint);
-		rl.off("close", cancel);
+		rl.off("close", onClose);
 		signal?.removeEventListener("abort", onAbort);
 		if (supportsRawMode) {
 			input.off("keypress", onKeypress);
-			input.setRawMode?.(wasRaw);
+			// Readline already restored the terminal when it closed on EOF; putting back
+			// the `wasRaw` it had set before the close would re-enable raw mode.
+			input.setRawMode?.(closed ? false : wasRaw);
 		}
 	};
 
@@ -55,6 +61,11 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 
 	const cancel = () => {
 		finish(() => reject(new Error("Login cancelled")));
+	};
+
+	const onClose = () => {
+		closed = true;
+		finish(() => reject(new PromptClosedError("Login cancelled")));
 	};
 
 	const onSigint = () => {
@@ -79,7 +90,7 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 	}
 
 	rl.once("SIGINT", onSigint);
-	rl.once("close", cancel);
+	rl.once("close", onClose);
 	try {
 		if (signal?.aborted) {
 			onAbort();
@@ -95,8 +106,49 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 		}
 	} catch {
 		// `rl.question` throws ERR_USE_AFTER_CLOSE once piped stdin hit EOF.
-		finish(() => reject(new Error("Login cancelled: stdin closed")));
+		closed = true;
+		finish(() => reject(new PromptClosedError("Login cancelled: stdin closed")));
 	}
+	return promise;
+}
+
+/**
+ * Shared prompt for the pasted redirect URL or code. Handles the non-TTY
+ * trailing newline for every caller (a pipe does not echo the answer's Enter,
+ * so the next output line would join the prompt). When `optionalOnClose` is
+ * set, stdin EOF drops the optional paste race instead of cancelling the
+ * enclosing loopback login, leaving the callback server waiting for the browser.
+ */
+function pasteRedirectPrompt(
+	rl: readline.Interface,
+	options: { optionalOnClose: boolean },
+): (signal?: AbortSignal) => Promise<string> {
+	return async (signal?: AbortSignal): Promise<string> => {
+		try {
+			return await promptLine(rl, MANUAL_REDIRECT_PROMPT, signal);
+		} catch (error) {
+			if (options.optionalOnClose && error instanceof PromptClosedError) {
+				return waitForAbort(signal);
+			}
+			throw error;
+		} finally {
+			if (process.stdout.isTTY !== true) process.stdout.write("\n");
+		}
+	};
+}
+
+/** Stay pending while the loopback callback owns the login, rejecting when the flow's signal aborts. */
+function waitForAbort(signal?: AbortSignal): Promise<string> {
+	if (!signal) {
+		const { promise } = Promise.withResolvers<string>();
+		return promise;
+	}
+	const { promise, reject } = Promise.withResolvers<string>();
+	const onAbort = () => {
+		reject(signal.reason instanceof Error ? signal.reason : new Error("Login cancelled"));
+	};
+	if (signal.aborted) onAbort();
+	else signal.addEventListener("abort", onAbort, { once: true });
 	return promise;
 }
 
@@ -147,12 +199,14 @@ export async function pickOAuthProvider(
  * `openBrowser` additionally opens the auth URL in the local default browser
  * (best-effort) — off for broker-host logins, which usually run headless.
  *
- * `manualInput` asks for a pasted redirect URL or code next to the loopback
+ * `pasteRedirect` asks for a pasted redirect URL or code next to the loopback
  * callback for ANY provider: a browser on another machine finishes on a
  * loopback address this machine never sees, so the paste is the only way back.
- * Without it only `PASTE_CODE_LOGIN_PROVIDERS` (the catalog's `oauth-code`
- * logins, Anthropic included) get a prompt, with the stock wording; logins
- * outside that set (extensions) get none.
+ * On a TTY the eager prompt holds stdin in raw mode while the callback waits;
+ * when the local callback completes first it still wins, aborting the prompt
+ * and restoring raw mode. Without `pasteRedirect` only
+ * `PASTE_CODE_LOGIN_PROVIDERS` (the catalog's `oauth-code` logins, Anthropic
+ * included) get the prompt; logins outside that set (extensions) get none.
  *
  * @throws when the provider flow fails or the user cancels a prompt.
  */
@@ -162,22 +216,21 @@ export async function runTerminalOAuthLogin(
 	provider: OAuthProviderId,
 	options: {
 		openBrowser?: boolean;
-		manualInput?: (signal?: AbortSignal) => Promise<string>;
+		pasteRedirect?: boolean;
 	} = {},
 ): Promise<OAuthLoginIdentity | undefined> {
 	const ask = (msg: string, signal?: AbortSignal) => promptLine(rl, `${msg} `, signal);
-	// Without `manualInput`, only PASTE_CODE_LOGIN_PROVIDERS get the manual paste
-	// fallback. An explicit `onManualCodeInput` is honored for ANY provider (the
-	// storage escape hatch), so for providers outside that set we do not pass one
-	// unless the caller asks: an eager readline prompt adds noise to a flow that
-	// normally completes through HTTP. `AuthStorage.oauth.login`
-	// independently refuses to synthesize the default prompt
-	// for providers outside that set, so this is defense-in-depth on the same gate.
+	// Default terminal callers (the auth broker, paste-code providers) keep the
+	// prompt only where the provider expects a pasted code. `omp login` passes
+	// `pasteRedirect` so every provider races the loopback callback against the
+	// same prompt: the callback still wins locally, and for providers newly opted
+	// in by that flag stdin EOF drops the optional paste race rather than
+	// cancelling the login while the callback server keeps waiting.
+	const pasteCode = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
 	const manualInput =
-		options.manualInput ??
-		(PASTE_CODE_LOGIN_PROVIDERS.has(provider)
-			? (signal?: AbortSignal) => promptLine(rl, MANUAL_REDIRECT_PROMPT, signal)
-			: undefined);
+		pasteCode || options.pasteRedirect === true
+			? pasteRedirectPrompt(rl, { optionalOnClose: options.pasteRedirect === true && !pasteCode })
+			: undefined;
 	return storage.oauth.login(provider, {
 		onAuth({ url, launchUrl, instructions }) {
 			process.stdout.write("\nOpen this URL in your browser:\n");

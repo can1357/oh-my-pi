@@ -16,14 +16,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { credentialStoreLabel } from "../session/auth-broker-config";
-import {
-	formatLoginIdentity,
-	loginFollowUps,
-	MANUAL_REDIRECT_PROMPT,
-	pickOAuthProvider,
-	promptLine,
-	runTerminalOAuthLogin,
-} from "./oauth-terminal";
+import { formatLoginIdentity, loginFollowUps, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 
 /**
  * Log in to `provider`, or to one picked interactively when omitted.
@@ -54,18 +47,11 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 			throw new Error(`Unknown OAuth provider '${providerId}'. Run \`${APP_NAME} login\` to pick one.`);
 		}
 
+		// A browser on another machine ends on a loopback address this host never sees;
+		// race the loopback callback against the paste fallback for every provider.
 		const identity = await runTerminalOAuthLogin(rl, authStorage, info.id, {
 			openBrowser: true,
-			// Any provider may finish in a browser on another machine and paste the
-			// address it ended on (or the code it shows) back into this terminal.
-			manualInput: async signal => {
-				try {
-					return await promptLine(rl, MANUAL_REDIRECT_PROMPT, signal);
-				} finally {
-					// A pipe does not echo the answer's Enter; the next output line would join the prompt.
-					if (process.stdout.isTTY !== true) process.stdout.write("\n");
-				}
-			},
+			pasteRedirect: true,
 		});
 		if (!identity) {
 			process.stdout.write(chalk.yellow(`No credentials were stored for ${info.name}.\n`));

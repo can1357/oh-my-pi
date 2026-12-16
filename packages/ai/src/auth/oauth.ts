@@ -62,13 +62,13 @@ export class OAuthAccounts implements OAuthApi {
 	 * login registered.
 	 */
 	async login(provider: OAuthProviderId, ctrl: OAuthLoginController): Promise<OAuthLoginIdentity | undefined> {
-		// Only paste-code providers (fixed non-loopback redirect, e.g. GitLab Duo
-		// Agent's vscode:// URI) get a default manual-code prompt. For loopback OAuth
-		// providers an eager paste prompt adds noise to a flow that normally completes
-		// through HTTP. Synthesizing the default only for paste-code providers is the
-		// authoritative gate (it covers every caller, not
-		// just the CLI); an explicit caller-supplied `onManualCodeInput` is still
-		// honored for any provider as an escape hatch.
+		// Synthesize the default manual-code prompt only for paste-code providers
+		// (fixed non-loopback redirect, e.g. GitLab Duo Agent's vscode:// URI):
+		// callers that pass no `onManualCodeInput` for a loopback login normally
+		// finish through the HTTP callback. A caller that offers a paste fallback
+		// for any provider (the terminal `omp login`, for a browser on another
+		// machine) passes `onManualCodeInput` explicitly, which is still honored
+		// below for every provider as an escape hatch.
 		const manualCodeInput = PASTE_CODE_LOGIN_PROVIDERS.has(provider)
 			? (signal?: AbortSignal) =>
 					untilAborted(signal, () =>

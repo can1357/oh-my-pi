@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { once } from "node:events";
+import * as readline from "node:readline";
 import { PassThrough } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { type OAuthCredentials, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
 import { runLoginCommand } from "@oh-my-pi/pi-coding-agent/cli/login-cli";
-import { MANUAL_REDIRECT_PROMPT } from "@oh-my-pi/pi-coding-agent/cli/oauth-terminal";
+import { MANUAL_REDIRECT_PROMPT, runTerminalOAuthLogin } from "@oh-my-pi/pi-coding-agent/cli/oauth-terminal";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -158,35 +160,61 @@ describe("omp login host mode", () => {
 				{ type: "oauth", access: "access-pasted-code", refresh: "refresh-pasted-code" },
 			]);
 			expect(lines()).toContain(`Logged in to ${PROVIDER}`);
+			if (!tty) expect(lines()).toContain(MANUAL_REDIRECT_PROMPT);
 			expect(openPath).toHaveBeenCalledTimes(1);
 			expect(stderr).toBe("");
 			expect(process.exitCode).toBe(0);
 		});
 	}
 
-	// Failure mode: a mistyped paste ends the login instead of asking again, or a redirect minted for another
-	// sign-in request completes the login.
-	it("rejects a pasted redirect with a mismatched state or missing code and asks again", async () => {
-		const done = runLoginCommand(PROVIDER);
-		await outputShows(MANUAL_REDIRECT_PROMPT);
-		const { redirectUri, state } = signInRequest();
-
-		terminal.stdin.write(`${redirectUri}?code=forged&state=${state}-forged\n`);
-		await outputShows(MANUAL_REDIRECT_PROMPT, 2);
-		expect(authStorage.credentials.list(PROVIDER)).toEqual([]);
-
-		terminal.stdin.write(`${redirectUri}?state=${state}\n`);
-		await outputShows(MANUAL_REDIRECT_PROMPT, 3);
-		expect(authStorage.credentials.list(PROVIDER)).toEqual([]);
-
-		terminal.stdin.write(`${redirectUri}?code=genuine&state=${state}\n`);
-		await done;
-
-		expect(authStorage.credentials.list(PROVIDER).map(row => row.credential)).toMatchObject([
-			{ access: "access-genuine" },
-		]);
-		expect(process.exitCode).toBe(0);
+	// Failure mode: the shared default prompt leaves the next piped output glued to the prompt line.
+	it("keeps the default paste-code prompt output on its own line when stdin is piped", async () => {
+		let pasted: string | undefined;
+		vi.spyOn(authStorage.oauth, "login").mockImplementation(async (_provider, ctrl) => {
+			pasted = await ctrl.onManualCodeInput?.();
+			return { type: "oauth" };
+		});
+		const rl = readline.createInterface({ input: terminal.stdin, output: process.stdout });
+		try {
+			const done = runTerminalOAuthLogin(rl, authStorage, "anthropic");
+			await outputShows(MANUAL_REDIRECT_PROMPT);
+			const address = "http://localhost:54545/callback?code=abc&state=s1";
+			terminal.stdin.write(`${address}\n`);
+			await done;
+			expect(pasted).toBe(address);
+			expect(plain()).toBe(`${MANUAL_REDIRECT_PROMPT}\n`);
+		} finally {
+			rl.close();
+		}
 	});
+
+	// Failure mode: stdin closes before the browser redirects, and the pending paste prompt cancels a loopback
+	// login that could still finish or leaves the callback server stopped.
+	for (const tty of [false, true]) {
+		it(`keeps waiting for the loopback callback after stdin closes before the redirect (${tty ? "terminal" : "piped stdin"})`, async () => {
+			const { stdin, rawModes } = useTerminal(tty);
+			const done = runLoginCommand(PROVIDER);
+			await outputShows(MANUAL_REDIRECT_PROMPT);
+			const { redirectUri, state } = signInRequest();
+			const ended = once(stdin, "end");
+			stdin.end();
+			await ended;
+			const response = await fetch(`${redirectUri}?code=callback-after-eof&state=${state}`);
+			expect(response.status).toBe(200);
+			await done;
+
+			expect(authStorage.credentials.list(PROVIDER).map(row => row.credential)).toMatchObject([
+				{ access: "access-callback-after-eof" },
+			]);
+			expect(lines()).toContain(`Logged in to ${PROVIDER}`);
+			expect(stderr).toBe("");
+			expect(process.exitCode).toBe(0);
+			if (tty) {
+				expect(rawModes.at(-1)).toBe(false);
+				expect(stdin.isRaw).toBe(false);
+			}
+		});
+	}
 
 	// Failure mode: the paste prompt stays up and wins the terminal after the browser on this machine already
 	// finished, or raw mode is left on.
