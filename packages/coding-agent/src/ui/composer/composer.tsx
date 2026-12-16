@@ -529,6 +529,8 @@ export class Composer {
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
+	#reservations = 0;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -1195,15 +1197,22 @@ export class Composer {
 		}
 	}
 
+	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
+	#hasPendingLoad(): boolean {
+		return (
+			this.#reservations > 0 ||
+			this.#document
+				.peek()
+				.atoms.some(
+					atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+				)
+		);
+	}
+
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) this.#releaseHeld(true);
+		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1215,16 +1224,26 @@ export class Composer {
 	}
 
 	/**
+	 * Hold submissions for a paste that has not placed its parts yet, as for a loading chip, until
+	 * the returned release runs (once). Covers the Send action, which no input hold sees.
+	 */
+	reserveAttachments(): () => void {
+		this.#reservations++;
+		let reserved = true;
+		return () => {
+			if (!reserved) return;
+			reserved = false;
+			this.#reservations--;
+			this.#settled();
+		};
+	}
+
+	/**
 	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) return false;
+		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}

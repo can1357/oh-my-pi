@@ -1148,8 +1148,14 @@ export class InputController {
 				return;
 			}
 			const held = this.#heldInput.shift()!;
-			if (typeof held === "function") held();
-			else this.ctx.shell.input(held, { after: this.#holdInput });
+			if (typeof held === "function") {
+				held();
+				// A large paste opens its menu in a microtask: the input after it goes to that menu.
+				if (this.#pendingLargePaste) {
+					queueMicrotask(() => this.#replayHeldInput());
+					return;
+				}
+			} else this.ctx.shell.input(held, { after: this.#holdInput });
 		}
 	}
 
@@ -3406,6 +3412,8 @@ export class InputController {
 		}
 		// The paste lands where it started, even if a dialog takes focus while its images are checked.
 		const destination = this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget();
+		// A Send click (which no input hold sees) waits for the paste's parts, as for its loading chips.
+		const reserved = destination === "composer" ? this.ctx.composer.reserveAttachments() : undefined;
 		// Later input waits while the images are checked, as it does for their loading chips.
 		await this.#trackImagePaste(async hold => {
 			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
@@ -3452,7 +3460,7 @@ export class InputController {
 				hold,
 				destination,
 			);
-		});
+		}).finally(reserved);
 	}
 
 	/**

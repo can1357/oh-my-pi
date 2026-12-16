@@ -14,6 +14,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { InputHarness } from "./helpers/input-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { createInputContext, fakeNode, nextCall } from "./helpers/tcodingagen16";
@@ -280,5 +281,66 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		read("text/html", html);
 		await attached;
 		expect(pasted).toEqual(["dialog:deploy-key"]);
+	});
+
+	/** An enhanced (OSC 5522) paste of `mime`, read as `body`. */
+	function enhancedPaste(t: { ctx: InteractiveModeContext; input: InputHarness }, mime: string, body: string): void {
+		const base64 = (value: string) => Buffer.from(value).toString("base64");
+		const packets: [string, string?][] = [
+			["type=read:status=OK"],
+			[`type=read:status=DATA:mime=${base64(".")}`, base64(mime === "text/html" ? "text/plain text/html" : mime)],
+			["type=read:status=DONE"],
+			["type=read:status=OK"],
+			[`type=read:status=DATA:mime=${base64(mime)}`, base64(body)],
+			["type=read:status=DONE"],
+		];
+		for (const [metadata, payload] of packets)
+			t.input.dispatch(t.ctx, {
+				type: "osc",
+				raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+			});
+	}
+
+	it("opens a queued large paste's menu before replaying the key typed after it", async () => {
+		const t = createContext({ threshold: 50, wired: true });
+		const order: string[] = [];
+		const menu = Promise.withResolvers<void>();
+		const replayed = Promise.withResolvers<void>();
+		t.showHookSelector.mockImplementation(async () => {
+			order.push("menu");
+			menu.resolve();
+			return undefined;
+		});
+		// Pastes reach the composer field as the shell delivers them; held keys replay through the shell.
+		t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+				replayed.resolve();
+			},
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		// A second paste over the threshold completes while the first checks its image, then Enter in a later read.
+		enhancedPaste(t, "text/plain", lines(60));
+		t.press("enter");
+		await Promise.all([menu.promise, replayed.promise]);
+		expect(order).toEqual(["menu", "key:enter"]);
+	});
+
+	it("holds a Send click until an HTML paste checking its images is in the draft", async () => {
+		const t = createContext({ wired: true });
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		t.controller.setupEditorSubmitHandler();
+		t.editor.setText("draft ");
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>see</p><img src="data:image/png;base64,${picture}">`);
+		// The Send action calls `submit()` directly: no input hold sees it.
+		t.editor.submit();
+		await submitted;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(input.text).toContain("draft");
+		expect(input.text).toContain("see");
+		expect(input.images).toEqual([expect.objectContaining({ data: picture, mimeType: "image/png" })]);
 	});
 });
