@@ -93,6 +93,16 @@ it.each(["sync", "async"])(
 	},
 );
 
+it("a refused synchronous rewrite does not recreate the missing directory", () => {
+	using dir = TempDir.createSync("omp-dir-refused-");
+	const missing = dir.join("gone");
+	const storage = new FileSessionStorage();
+	expect(() =>
+		storage.writeTextSync(path.join(missing, "session.jsonl"), "refused", { commitGuard: () => false }),
+	).toThrow(SessionFileReplacedError);
+	expect(fs.existsSync(missing)).toBe(false);
+});
+
 it("discards the staged file when the post-staging commit guard throws", async () => {
 	using dir = TempDir.createSync("omp-guard-throw-");
 	const storage = new FileSessionStorage();

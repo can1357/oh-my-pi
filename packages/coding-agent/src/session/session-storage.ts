@@ -871,7 +871,10 @@ export class FileSessionStorage implements SessionStorage {
 		// points at.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
-		this.ensureDirSync(dir);
+		if (!fs.existsSync(dir)) {
+			if (options?.commitGuard && !options.commitGuard()) throw new SessionFileReplacedError(target);
+			this.ensureDirSync(dir);
+		}
 		// Check freshness before staging: when the file already diverged, the
 		// locked re-check below can only fail, so a staged temp would be written
 		// only to be discarded. Session sizes reach hundreds of MB, so a
