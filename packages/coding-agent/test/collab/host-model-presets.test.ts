@@ -140,6 +140,57 @@ it("re-emits state with the new active preset on switch and clear while model an
 	expect(cleared?.thinkingLevel).toBe(thinkingLevel);
 });
 
+it("re-emits state when a project config reload invalidates the active preset without changing effective roles", async () => {
+	const dir = TempDir.createSync("pi-collab-model-presets-reload-");
+	dirs.push(dir);
+	const projectDir = path.join(dir.path(), "project");
+	const agentDir = path.join(dir.path(), "agent");
+	fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(agentDir, "config.yml"),
+		`modelRoles:\n  default: ${SONNET}\nmodelPresets:\n  alpha:\n    modelRoles: {}\n`,
+	);
+	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+	const { session } = createTestSession({ settings });
+	const host = await startHost(hostContext({ settings, session, sessionManager: session.sessionManager }));
+	const frames: CollabFrame[] = [];
+	await joinWelcomed(host.link, { name: "guest", onFrame: frame => frames.push(frame) });
+	expect(welcomeState(frames).modelPresets).toEqual({ names: ["alpha"], active: null });
+
+	// Wait for the post-welcome debounced state refresh to settle before changing config, so
+	// only a listener on the reload itself can trigger the next broadcast.
+	session.setModelPreset({ preset: "alpha" });
+	await until(
+		() => stateFrames(frames).some(state => state.modelPresets?.active === "alpha"),
+		"the host never reported the switched preset",
+	);
+	const initial = stateFrames(frames).find(state => state.modelPresets?.active === "alpha");
+	if (!initial) throw new Error("the host never reported the switched preset");
+	expect(initial.modelPresets).toEqual({ names: ["alpha"], active: "alpha" });
+
+	// The project entry shadows the global preset whole and lacks `modelRoles`, while the
+	// merged `modelPresets` record and effective roles/thinking stay the same.
+	fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), "modelPresets:\n  alpha: {}\n");
+	const beforeReload = stateFrames(frames).length;
+	await settings.reloadFromDisk();
+	expect(settings.getModelRoles().default).toBe(SONNET);
+
+	await until(
+		() =>
+			stateFrames(frames)
+				.slice(beforeReload)
+				.some(state => state.modelPresets?.active === null),
+		"the host never invalidated the active preset after the project config reload",
+	);
+	const reloaded = stateFrames(frames)
+		.slice(beforeReload)
+		.find(state => state.modelPresets?.active === null);
+	expect(reloaded?.modelPresets).toEqual({ names: ["alpha"], active: null });
+	expect(reloaded?.model?.id).toBe(initial.model?.id);
+	expect(reloaded?.thinkingLevel).toBe(initial.thinkingLevel);
+});
+
 it("re-emits state when preset delete, save or a role edit changes names or the active preset", async () => {
 	const { settings, session } = await presetFixture();
 	const host = await startHost(hostContext({ settings, session, sessionManager: session.sessionManager }));

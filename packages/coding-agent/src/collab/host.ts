@@ -23,6 +23,7 @@ import type {
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
+import type { Settings } from "../config/settings";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -656,8 +657,17 @@ export class CollabHost {
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		// Config edits (a saved preset deleted, a project preset reloaded) change the
-		// state frame's preset list or active preset without a session entry.
-		this.#settingsUnsubscribe = this.#ctx.settings.onAnyEffectiveChange(() => this.#scheduleStateBroadcast());
+		// state frame's preset list or active preset without a session entry. Layer
+		// rebuilds cover reloads that change preset ownership or validity without
+		// changing any effective setting value.
+		const onSettingsChange = () => this.#scheduleStateBroadcast();
+		const settingsUnsubscribers: (() => void)[] = [this.#ctx.settings.onAnyEffectiveChange(onSettingsChange)];
+		for (let settings: Settings | undefined = this.#ctx.settings; settings; settings = settings.overlayParent()) {
+			settingsUnsubscribers.push(settings.onLayersChange(onSettingsChange));
+		}
+		this.#settingsUnsubscribe = () => {
+			for (const unsubscribe of settingsUnsubscribers) unsubscribe();
+		};
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
