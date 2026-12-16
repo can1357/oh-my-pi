@@ -1,6 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { ValidationError } from "@oh-my-pi/pi-ai/error";
 import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
@@ -8,6 +9,7 @@ const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 8, 7]);
 
 interface Captured {
 	url: string;
+	proxy: unknown;
 	authorization: string | null;
 	contentType: string | null;
 	body: { input_audio?: { data: string; format: string }; [key: string]: unknown };
@@ -20,6 +22,7 @@ function upstream(respond: () => Response): { fetch: FetchImpl; calls: Captured[
 		const headers = new Headers(init.headers);
 		calls.push({
 			url: String(input),
+			proxy: init && "proxy" in init ? init.proxy : undefined,
 			authorization: headers.get("authorization"),
 			contentType: headers.get("content-type"),
 			body: JSON.parse(init.body),
@@ -121,5 +124,26 @@ describe("openrouter-transcriptions runner", () => {
 		expect(error.status).toBe(402);
 		expect(error.code).toBe("insufficient_credits");
 		expect(error.message).toContain("Low Credit Warning");
+	});
+
+	describe("provider proxy", () => {
+		const saved = Bun.env.PI_PROXY_KILO;
+		afterEach(() => {
+			if (saved === undefined) delete Bun.env.PI_PROXY_KILO;
+			else Bun.env.PI_PROXY_KILO = saved;
+			__resetProxyCache();
+		});
+
+		it("routes the request through the provider's PI_PROXY_KILO proxy", async () => {
+			Bun.env.PI_PROXY_KILO = "http://127.0.0.1:7890";
+			__resetProxyCache();
+			const { fetch, calls } = upstream(() => Response.json({ text: "hi" }));
+			await transcribeAudio(
+				getBundledModel("kilo", "nvidia/parakeet-tdt-0.6b-v3"),
+				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+				{ apiKey: "k", fetch },
+			);
+			expect(calls[0]?.proxy).toBe("http://127.0.0.1:7890");
+		});
 	});
 });

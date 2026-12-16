@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { compiledSeed } from "./helpers/ucatalog2";
 
 test.each([
@@ -49,13 +48,8 @@ test("Kilo's free audio-input chat model backs a chat-transcribe stt row", async
 	});
 });
 
-test("Kilo's duration-billed transcription rows are not priced as free", () => {
-	for (const id of [
-		"nvidia/parakeet-tdt-0.6b-v3",
-		"openai/whisper-large-v3-turbo",
-		"openai/gpt-4o-mini-transcribe",
-		"google/chirp-3",
-	]) {
-		expect(getBundledModel("kilo", id).pricingStatus).toBe("variable");
-	}
+test("Kilo's duration-billed transcription rows are not priced as free", async () => {
+	const { models } = await compiledSeed("kilo", "openrouter-transcriptions");
+	expect(models).toHaveLength(4);
+	for (const model of models) expect(model.pricingStatus).toBe("variable");
 });

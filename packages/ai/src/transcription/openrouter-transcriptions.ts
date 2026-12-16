@@ -1,6 +1,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { transportFetch } from "../utils/transport-fetch";
 import {
 	decodeTranscriptionResponse,
 	type TranscriptionOptions,
@@ -60,7 +61,7 @@ export async function transcribeOpenRouter(
 		...(request.temperature !== undefined && { temperature: request.temperature }),
 	});
 
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = transportFetch(model, options.fetch);
 	const response = await withAuth(
 		options.apiKey,
 		async key => {

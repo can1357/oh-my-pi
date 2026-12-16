@@ -15,18 +15,18 @@ interface CapturedBody {
 	reasoning?: unknown;
 }
 
-function sse(text: string, finishReason = "stop"): Response {
+function sse(text: string, finishReason = "stop", completionTokens = 14): Response {
 	const chunks = [
 		{
 			id: "gen-1",
 			object: "chat.completion.chunk",
-			choices: [{ index: 0, delta: { role: "assistant", content: text } }],
+			choices: [{ index: 0, delta: { role: "assistant", ...(text && { content: text }) } }],
 		},
 		{
 			id: "gen-1",
 			object: "chat.completion.chunk",
 			choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-			usage: { prompt_tokens: 81, completion_tokens: 14, total_tokens: 95 },
+			usage: { prompt_tokens: 81, completion_tokens: completionTokens, total_tokens: 81 + completionTokens },
 		},
 	];
 	const body = `${chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -127,7 +127,19 @@ describe("openai-chat-transcribe runner", () => {
 		);
 		const user = bodies[0].messages.find(message => message.role === "user");
 		const [, instruction] = user?.content as { text?: string }[];
-		expect(instruction.text?.trim()).toBe("Transcribe this audio.");
+		// Only the base instruction remains: no language or spelling-context line follows it.
+		expect(instruction.text?.split("\n").filter(line => line.trim())).toHaveLength(1);
+	});
+
+	it("returns an empty transcript for a silent recording without re-sending it", async () => {
+		const { fetch, urls } = upstream(() => sse("", "stop", 0));
+		const result = await transcribeAudio(
+			getBundledModel("kilo", "nemotron-omni-transcribe"),
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+			{ apiKey: "k", fetch },
+		);
+		expect(result.text).toBe("");
+		expect(urls).toHaveLength(1);
 	});
 
 	it("fails a token-limited reply instead of returning a partial transcript", async () => {

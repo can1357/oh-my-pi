@@ -76,6 +76,8 @@ export async function transcribeOpenAIChat(
 		apiKey: options.apiKey,
 		signal: options.signal,
 		temperature: request.temperature ?? 0,
+		// A silent recording correctly transcribes to nothing; an empty completion is the answer, not a reason to resend.
+		acceptEmptyResponse: true,
 		...(options.fetch && { fetch: options.fetch }),
 		// The chat context has no audio content block; the audio goes into the only user turn of the built payload.
 		onPayload: payload => {
