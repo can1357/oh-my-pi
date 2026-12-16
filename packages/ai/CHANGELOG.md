@@ -2,13 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
 
-- Added a `openai-chat-audio` speech transport that reads synthesized audio from Chat Completions responses (first provider: Xiaomi MiMo TTS) ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
-- On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
-- On GPT-5.4 and later through OpenAI and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
 - GPT-5.4 and later on OpenAI and OpenCode Go can enable tools mid-conversation without invalidating the cached prompt prefix or losing earlier reasoning. Disabled tools remain declared until compaction. Endpoints that reject incremental tool declarations fall back to standard declarations for the rest of the session.
 - Gemini 3 and later on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated. Enable `streamFunctionCallArguments` to see progress on large calls; it is off by default because long streamed calls are more likely to fail as malformed.
 

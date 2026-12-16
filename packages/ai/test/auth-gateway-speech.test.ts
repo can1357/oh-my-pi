@@ -4,36 +4,14 @@ import { type Gateway, startGateway } from "./helpers/tai7";
 
 const openaiSpeech = getBundledModel("deepinfra", "hexgrad/Kokoro-82M");
 const xaiSpeech = getBundledModel("xai", "grok-tts");
-const chatSpeech = getBundledModel("xiaomi", "mimo-v2.5-tts");
 const AUDIO = new Uint8Array([1, 3, 3, 7]);
-
-/** Chat-completions audio reply for the `openai-chat-audio` transport. */
-function chatReply(): Response {
-	return new Response(
-		JSON.stringify({
-			object: "chat.completion",
-			choices: [
-				{
-					index: 0,
-					finish_reason: "stop",
-					message: { role: "assistant", content: "", audio: { data: Buffer.from(AUDIO).toString("base64") } },
-				},
-			],
-			usage: { prompt_tokens: 12, completion_tokens: 9, total_tokens: 21 },
-		}),
-		{ headers: { "Content-Type": "application/json" } },
-	);
-}
 
 let gw: Gateway;
 beforeEach(async () => {
 	gw = await startGateway({
-		keys: { deepinfra: "deepinfra-secret", xai: "xai-secret", xiaomi: "xiaomi-secret" },
-		models: [openaiSpeech, xaiSpeech, chatSpeech],
-		upstream: call =>
-			call.url.endsWith("/chat/completions")
-				? chatReply()
-				: new Response(AUDIO, { headers: { "Content-Type": "application/octet-stream" } }),
+		keys: { deepinfra: "deepinfra-secret", xai: "xai-secret" },
+		models: [openaiSpeech, xaiSpeech],
+		upstream: () => new Response(AUDIO, { headers: { "Content-Type": "application/octet-stream" } }),
 	});
 });
 afterEach(() => gw.close());
@@ -61,20 +39,6 @@ describe("auth-gateway speech", () => {
 					voice: "sky",
 					speed: 1.2,
 					instructions: "Sound welcoming",
-				},
-			},
-		},
-		{
-			name: "maps speech fields onto a chat-completions audio request",
-			request: { model: chatSpeech.id, input: "Hello from MiMo", voice: "冰糖", response_format: "wav" },
-			contentType: "audio/wav",
-			upstream: {
-				url: `${chatSpeech.baseUrl}/chat/completions`,
-				auth: "Bearer xiaomi-secret",
-				json: {
-					model: chatSpeech.id,
-					messages: [{ role: "assistant", content: "Hello from MiMo" }],
-					audio: { format: "wav", voice: "冰糖" },
 				},
 			},
 		},

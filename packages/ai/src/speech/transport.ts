@@ -14,12 +14,6 @@ export class SpeechApiError extends AIError.ProviderHttpError {
 	override readonly name = "SpeechApiError";
 }
 
-/** What a JSON speech reply carried: the audio bytes plus the usage it reported. */
-export interface SpeechJsonAudio {
-	audio: Uint8Array;
-	usage?: Usage;
-}
-
 /**
  * Error for a 2xx response that carries JSON instead of audio: some gateways
  * report failures that way. The status is the 4xx/5xx `status`/`code` the body
@@ -50,8 +44,8 @@ export async function postSpeechRequest(
 	payload: Record<string, unknown>,
 	format: SpeechFormat,
 	options: SpeechOptions,
-	/** 2xx body decoder for wires that answer JSON instead of raw audio. */
-	parseJsonBody?: (text: string, headers: Headers) => SpeechJsonAudio,
+	/** Audio and reported usage from a 2xx body, for a wire that answers JSON instead of raw audio. */
+	decodeJsonBody?: (text: string, headers: Headers) => { audio: Uint8Array; usage: Usage },
 ): Promise<SpeechResult> {
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
@@ -82,15 +76,16 @@ export async function postSpeechRequest(
 					},
 				);
 			}
-			if (parseJsonBody) return parseJsonBody(await response.text(), response.headers);
+			if (decodeJsonBody) return decodeJsonBody(await response.text(), response.headers);
 			if (response.headers.get("content-type")?.includes("json")) {
 				throw jsonBodyError(label, await response.text(), response.headers);
 			}
-			return { audio: new Uint8Array(await response.arrayBuffer()) };
+			return { audio: new Uint8Array(await response.arrayBuffer()), usage: undefined };
 		},
 		{ signal },
 	);
-	// Raw-audio wires report no usage; JSON wires hand theirs to `parseJsonBody`.
+	// Raw-audio endpoints report no usage: OpenRouter exposes a generation id, but
+	// neither it nor the OpenAI/xAI wires report token or billable-unit usage.
 	const usage: Usage = decoded.usage ?? {
 		input: 0,
 		output: 0,

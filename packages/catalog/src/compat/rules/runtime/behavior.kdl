@@ -212,9 +212,7 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
-	// Text-chat transports cannot serve Xiaomi's audio-only models; the plain
-	// TTS SKU is seeded on the openai-chat-audio runner, and the voice-clone/voice-
-	// design variants need payloads that transport does not send.
+	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-cn" substring="-tts" substring="-asr"

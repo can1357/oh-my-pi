@@ -24,8 +24,7 @@ import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
 import predicateTemplate from "./openai-decisions-predicate.md" with { type: "text" };
 import { type Answer, idMap, type Question, tokenUsage } from "./types";
-import { type JudgmentWire } from "./wire";
-import { finiteNumber } from "../utils/numbers";
+import { finiteNumber, type JudgmentWire } from "./wire";
 
 type DecisionQuestion =
 	| { type: "predicate"; name: string; instructions: string }

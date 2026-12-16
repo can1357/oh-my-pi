@@ -62,7 +62,7 @@ export const RUNNER_APIS = [
 	"openrouter-images",
 	"xai-tts",
 	"openai-speech",
-	"openai-chat-audio",
+	"xiaomi-tts",
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
@@ -83,7 +83,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"openrouter-images": "image",
 	"xai-tts": "tts",
 	"openai-speech": "tts",
-	"openai-chat-audio": "tts",
+	"xiaomi-tts": "tts",
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
@@ -98,7 +98,7 @@ export function runnerApiKind(api: Api): ModelKind | undefined {
 	return RUNNER_API_KIND_BY_API.get(api);
 }
 
-/** Audio containers an `openai-speech`/`xai-tts`/`openai-chat-audio` runner can be asked to return. */
+/** Audio containers an `openai-speech`/`xai-tts` runner can be asked to return. */
 export const SPEECH_FORMATS = ["mp3", "wav", "pcm", "opus", "aac", "flac"] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
 

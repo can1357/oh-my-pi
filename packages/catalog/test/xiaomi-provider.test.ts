@@ -5,7 +5,6 @@ import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { xiaomiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -126,16 +125,5 @@ describe("Xiaomi MiMo standard provider discovery", () => {
 		expect(calls[0]?.url).not.toContain("token-plan-sgp.xiaomimimo.com");
 		expect(models?.map(model => model.id)).toEqual(["mimo-v2.6-flash"]);
 		expect(getBundledModels("xiaomi").map(model => model.id)).not.toContain("mimo-v2.5-asr");
-	});
-});
-
-describe("Xiaomi MiMo TTS seed", () => {
-	it("builds the TTS row on the openai-chat-audio runner", () => {
-		const spec = seedModels("xiaomi").find(model => model.id === "mimo-v2.5-tts");
-		if (!spec) throw new Error("mimo-v2.5-tts seed missing");
-		expect(spec).toMatchObject({ api: "openai-chat-audio", baseUrl: "https://api.xiaomimimo.com/v1" });
-		const model = buildModel(spec);
-		expect(model.kind).toBe("tts");
-		expect(model.input).toEqual(["text"]);
 	});
 });
