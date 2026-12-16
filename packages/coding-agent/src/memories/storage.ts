@@ -326,6 +326,9 @@ WHERE t.id = ?
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
+			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
+				markMovedOutputAtKey(db, before.cwd, `global:${before.cwd}`, before.sourceUpdatedAt);
+			}
 			if (movedWork !== null) {
 				markMovedOutput(db, filedUnder, movedWork);
 			}
@@ -377,9 +380,10 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 	const move = db.prepare("UPDATE threads SET cwd = ?, source_cwd = ? WHERE cwd = ? AND source_cwd IS ?");
 	const tx = db.transaction(() => {
 		for (const [from, to, source, storedSource] of moves) {
-			const movedWork =
-				newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? pendingScopeConsolidation(db, from) ?? null;
+			const movedOutput = newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? null;
+			const movedWork = movedOutput ?? pendingScopeConsolidation(db, from) ?? null;
 			move.run(to, source, from, storedSource);
+			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
 	});
@@ -394,11 +398,11 @@ VALUES (?, ?, 'pending', ?, 0, 0)
 `).run(STAGE1_KIND, threadId, DEFAULT_RETRY_REMAINING);
 }
 
-function ensureGlobalJob(db: Database, cwd: string): void {
+function ensureGlobalJob(db: Database, cwd: string, jobKey = globalJobKey(cwd)): void {
 	db.prepare(`
 INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark)
 VALUES (?, ?, 'pending', ?, 0, 0)
-`).run(GLOBAL_KIND, globalJobKey(cwd), DEFAULT_RETRY_REMAINING);
+`).run(GLOBAL_KIND, jobKey, DEFAULT_RETRY_REMAINING);
 }
 
 export function claimStage1Jobs(
@@ -518,8 +522,17 @@ export function enqueueGlobalWatermark(
 	cwd: string,
 	params?: { forceDirtyWhenNotAdvanced?: boolean },
 ): void {
-	const forceDirtyWhenNotAdvanced = params?.forceDirtyWhenNotAdvanced ?? false;
-	ensureGlobalJob(db, cwd);
+	enqueueGlobalWatermarkAtKey(db, sourceUpdatedAt, cwd, globalJobKey(cwd), params?.forceDirtyWhenNotAdvanced ?? false);
+}
+
+function enqueueGlobalWatermarkAtKey(
+	db: Database,
+	sourceUpdatedAt: number,
+	cwd: string,
+	jobKey: string,
+	forceDirtyWhenNotAdvanced: boolean,
+): void {
+	ensureGlobalJob(db, cwd, jobKey);
 	db.prepare(`
 UPDATE jobs
 SET
@@ -559,7 +572,7 @@ WHERE kind = ? AND job_key = ?
 		sourceUpdatedAt,
 		forceDirtyWhenNotAdvanced ? 1 : 0,
 		GLOBAL_KIND,
-		globalJobKey(cwd),
+		jobKey,
 	);
 }
 
@@ -588,13 +601,17 @@ function pendingScopeConsolidation(db: Database, scope: string): number | undefi
  * the scope again, and a job that ran out of retries, or waits out the delay of a failed attempt, would never claim it.
  */
 function markMovedOutput(db: Database, cwd: string, sourceUpdatedAt: number): void {
-	enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
+	markMovedOutputAtKey(db, cwd, globalJobKey(cwd), sourceUpdatedAt);
+}
+
+function markMovedOutputAtKey(db: Database, cwd: string, jobKey: string, sourceUpdatedAt: number): void {
+	enqueueGlobalWatermarkAtKey(db, sourceUpdatedAt, cwd, jobKey, true);
 	db.prepare(`
 UPDATE jobs
 SET input_watermark = CASE WHEN status = 'running' THEN input_watermark + 1 ELSE input_watermark END,
 	retry_remaining = ?, retry_at = NULL
 WHERE kind = ? AND job_key = ?
-`).run(DEFAULT_RETRY_REMAINING, GLOBAL_KIND, globalJobKey(cwd));
+`).run(DEFAULT_RETRY_REMAINING, GLOBAL_KIND, jobKey);
 }
 
 /**

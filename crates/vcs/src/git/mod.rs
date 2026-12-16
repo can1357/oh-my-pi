@@ -237,8 +237,13 @@ fn walk_up_with(
 			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
 			Err(err) => return Err(err.into()),
 		}
-		if git_dirs && is_git_directory(&current) {
-			return Ok(Some(info(current.clone(), current.clone(), current)));
+		if git_dirs {
+			match is_git_directory_with(&current, &metadata) {
+				Ok(true) => return Ok(Some(info(current.clone(), current.clone(), current))),
+				Ok(false) => {},
+				Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+				Err(err) => return Err(err.into()),
+			}
 		}
 		if !current.pop() {
 			return Ok(None);
@@ -256,12 +261,26 @@ pub fn worktree_common_dir_at(dir: &Path) -> std::io::Result<Option<PathBuf>> {
 /// Whether `dir` is itself a git directory, as git's `is_git_directory`
 /// decides: a `HEAD` file plus `objects` and `refs` directories in its common
 /// dir (itself, unless it is a linked worktree's admin directory).
-fn is_git_directory(dir: &Path) -> bool {
-	if !dir.join("HEAD").is_file() {
-		return false;
+fn is_git_directory_with(
+	dir: &Path,
+	metadata: &impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<bool> {
+	match metadata(&dir.join("HEAD")) {
+		Ok(meta) if meta.is_file() => {},
+		Ok(_) => return Ok(false),
+		Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+		Err(_) => return Ok(false),
 	}
 	let common = resolve_common_dir(dir);
-	common.join("objects").is_dir() && common.join("refs").is_dir()
+	for entry in ["objects", "refs"] {
+		match metadata(&common.join(entry)) {
+			Ok(meta) if meta.is_dir() => {},
+			Ok(_) => return Ok(false),
+			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+			Err(_) => return Ok(false),
+		}
+	}
+	Ok(true)
 }
 
 fn metadata_at(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -558,6 +577,32 @@ mod tests {
 			found.is_none(),
 			"inaccessible nested repository fell through to the parent: {found:?}"
 		);
+	}
+
+	#[test]
+	fn discovery_rejects_an_inaccessible_bare_repository_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		run_git(temp.path(), &["init", "-q", "-b", "main"]);
+		let bare = temp.path().join("cache.git");
+		fs::create_dir_all(bare.join("objects")).unwrap();
+		fs::create_dir_all(bare.join("refs")).unwrap();
+		fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+		for component in ["objects", "refs"] {
+			let blocked = bare.join(component);
+			let found = walk_up_with(bare.clone(), true, |path| {
+				if path == blocked {
+					Err(std::io::ErrorKind::PermissionDenied.into())
+				} else {
+					fs::metadata(path)
+				}
+			})
+			.unwrap();
+			assert!(
+				found.is_none(),
+				"inaccessible bare {component} probe fell through to the parent: {found:?}"
+			);
+		}
 	}
 
 	#[test]

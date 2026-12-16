@@ -1057,6 +1057,38 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it.each(["rekey", "upsert"] as const)(
+		"dirties the source consolidation when a retained output moves out via %s",
+		mode => {
+			const db = openMemoryDb(":memory:");
+			try {
+				const source = path.join(worktree, "service");
+				const synthetic = path.join(main, "service");
+				fs.mkdirSync(source);
+				upsertThreads(db, [{ id: "a", updatedAt: 1000, rolloutPath: "/a.jsonl", cwd: source, sourceKind: "cli" }]);
+				db.run("INSERT INTO stage1_outputs VALUES ('a', 1000, 'A memory', 'A summary', null, 999)");
+				enqueueGlobalWatermark(db, 1000, synthetic);
+				consolidate(db, synthetic, 5000);
+
+				// The destination is now an independent checkout. A's output moves back to its original
+				// source, so the independent checkout must rebuild or remove its now-empty consolidation.
+				initRepository(path.join(synthetic, ".git"));
+				if (mode === "rekey") {
+					rekeyStoredThreads(db);
+				} else {
+					upsertThreads(db, [
+						{ id: "a", updatedAt: 1000, rolloutPath: "/a.jsonl", cwd: source, sourceKind: "cli" },
+					]);
+				}
+
+				expect(listStage1OutputsForGlobal(db, 100, synthetic)).toEqual([]);
+				expect(claimKind(db, synthetic, 6000)).toBe("claimed");
+			} finally {
+				closeMemoryDb(db);
+			}
+		},
+	);
+
 	it("re-keys the stored rows an older version filed under a worktree's path", () => {
 		const db = openMemoryDb(":memory:");
 		try {
