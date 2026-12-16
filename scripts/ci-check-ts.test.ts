@@ -211,6 +211,84 @@ test("keeps warnings from passing checks and prints a copy-pasteable rerun comma
 	expect(report).toContain(`$ (cd '${dir}' && bun -e 'process.exit(4)')`);
 });
 
+test("runs gen:prompts before package type checks when defined", async () => {
+	const dir = await fixtureDir();
+	const generated = path.join(dir, "generated.flag");
+	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
+	await Bun.write(
+		path.join(dir, "package.json"),
+		JSON.stringify({
+			scripts: {
+				"check:tools:lint": "bun -e 'process.exit(0)'",
+				"check:tools:format": "bun -e 'process.exit(0)'",
+				"gen:prompts": `bun -e 'await Bun.sleep(20); await Bun.write(${JSON.stringify(generated)}, "ready")'`,
+			},
+		}),
+	);
+	await Bun.write(
+		path.join(dir, "packages", "first", "package.json"),
+		JSON.stringify({
+			name: "first",
+			scripts: {
+				"check:types": `bun -e 'if (!(await Bun.file(${JSON.stringify(generated)}).exists())) process.exit(9)'`,
+			},
+		}),
+	);
+	const lines: string[] = [];
+
+	const exitCode = await runCheckJobs(await collectCheckJobs(dir), {
+		concurrency: 4,
+		emit: line => lines.push(line),
+	});
+	const report = lines.join("\n");
+
+	expect(exitCode).toBe(0);
+	expect(report).toContain("prompt declarations (gen:prompts)");
+	expect(report).toContain("first check:types");
+	expect(report).toContain("4/4 checks passed; 0 failed");
+});
+
+test("skips dependent type checks if gen:prompts fails while still running tool checks", async () => {
+	const dir = await fixtureDir();
+	const started = path.join(dir, "started");
+	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
+	await fs.mkdir(started);
+	await Bun.write(
+		path.join(dir, "package.json"),
+		JSON.stringify({
+			scripts: {
+				"check:tools:lint": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "lint"))}, "ran")'`,
+				"check:tools:format": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "format"))}, "ran")'`,
+				"gen:prompts": `bun -e 'console.error("broken prompt template"); process.exit(2)'`,
+			},
+		}),
+	);
+	await Bun.write(
+		path.join(dir, "packages", "first", "package.json"),
+		JSON.stringify({
+			name: "first",
+			scripts: {
+				"check:types": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "first"))}, "ran")'`,
+			},
+		}),
+	);
+	const lines: string[] = [];
+
+	const exitCode = await runCheckJobs(await collectCheckJobs(dir), {
+		concurrency: 4,
+		emit: line => lines.push(line),
+	});
+	const report = lines.join("\n");
+
+	expect(exitCode).toBe(1);
+	expect(await Bun.file(path.join(started, "lint")).exists()).toBe(true);
+	expect(await Bun.file(path.join(started, "format")).exists()).toBe(true);
+	expect(await Bun.file(path.join(started, "first")).exists()).toBe(false);
+	expect(report).toContain("broken prompt template");
+	expect(report).toContain("Skipped 1 dependent checks");
+	expect(report).toContain("2/3 checks passed; 1 failed; 1 skipped");
+});
+
 afterAll(async () => {
 	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });

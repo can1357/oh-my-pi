@@ -9,7 +9,10 @@ interface CheckJob {
 	name: string;
 	command: string[];
 	cwd: string;
+	after?: string;
 }
+
+type JobStatus = "pending" | "running" | "done" | "skipped";
 
 interface CheckResult extends CheckJob {
 	exitCode: number;
@@ -39,6 +42,19 @@ export async function collectCheckJobs(root = repoRoot): Promise<CheckJob[]> {
 			cwd: root,
 		},
 	];
+	const rootPackageFile = Bun.file(path.join(root, "package.json"));
+	const rootPackageJson = (await rootPackageFile.exists())
+		? ((await rootPackageFile.json()) as { scripts?: Record<string, string> })
+		: undefined;
+	const genPromptsJobName = "prompt declarations (gen:prompts)";
+	const hasGenPrompts = rootPackageJson?.scripts?.["gen:prompts"] != null;
+	if (hasGenPrompts) {
+		jobs.push({
+			name: genPromptsJobName,
+			command: ["bun", "run", "gen:prompts"],
+			cwd: root,
+		});
+	}
 	const packageFiles = await Array.fromAsync(new Bun.Glob("packages/*/package.json").scan({ cwd: root }));
 	packageFiles.sort();
 
@@ -53,10 +69,35 @@ export async function collectCheckJobs(root = repoRoot): Promise<CheckJob[]> {
 			name: `${packageJson.name ?? packageFile} check:types`,
 			command: ["bun", "run", "check:types"],
 			cwd: packageRoot,
+			...(hasGenPrompts ? { after: genPromptsJobName } : {}),
 		});
 	}
 
 	return jobs;
+}
+
+function validateDependencies(jobs: readonly CheckJob[]): Map<string, number> {
+	const indexByName = new Map<string, number>();
+	for (const [index, job] of jobs.entries()) {
+		indexByName.set(job.name, index);
+	}
+	for (const [index, job] of jobs.entries()) {
+		if (job.after == null) continue;
+		const seen = new Set<number>([index]);
+		let cursor: string | undefined = job.after;
+		while (cursor != null) {
+			const parentIndex = indexByName.get(cursor);
+			if (parentIndex == null) {
+				throw new Error(`Unknown prerequisite check for ${job.name}: ${cursor}`);
+			}
+			if (seen.has(parentIndex)) {
+				throw new Error(`Cyclic prerequisite check involving ${job.name}`);
+			}
+			seen.add(parentIndex);
+			cursor = jobs[parentIndex]!.after;
+		}
+	}
+	return indexByName;
 }
 
 export async function runCheckJobs(
@@ -71,13 +112,67 @@ export async function runCheckJobs(
 	if (!Number.isInteger(width) || width < 1) throw new Error(`Invalid check concurrency: ${width}`);
 	const emit = options.emit ?? (line => process.stdout.write(`${line}\n`));
 	const spawn = options.spawn ?? Bun.spawn;
-	const results: CheckResult[] = Array.from({ length: jobs.length });
-	let nextJob = 0;
+	const indexByName = validateDependencies(jobs);
+	const statuses: JobStatus[] = Array.from({ length: jobs.length }, () => "pending");
+	const results: (CheckResult | undefined)[] = Array.from({ length: jobs.length });
+	let waiters: (() => void)[] = [];
+
+	function notify(): void {
+		const pendingWaiters = waiters;
+		waiters = [];
+		for (const wake of pendingWaiters) wake();
+	}
+
+	function skipBlockedJobs(): void {
+		let changed = true;
+		while (changed) {
+			changed = false;
+			for (let i = 0; i < jobs.length; i++) {
+				if (statuses[i] !== "pending") continue;
+				const after = jobs[i]!.after;
+				if (after == null) continue;
+				const parentIndex = indexByName.get(after)!;
+				const parentStatus = statuses[parentIndex];
+				if (parentStatus === "skipped" || (parentStatus === "done" && results[parentIndex]!.exitCode !== 0)) {
+					statuses[i] = "skipped";
+					changed = true;
+				}
+			}
+		}
+	}
+
+	async function takeNextJob(): Promise<number | null> {
+		while (true) {
+			skipBlockedJobs();
+			let hasRunning = false;
+			for (let i = 0; i < jobs.length; i++) {
+				if (statuses[i] === "running") {
+					hasRunning = true;
+					continue;
+				}
+				if (statuses[i] !== "pending") continue;
+				const after = jobs[i]!.after;
+				if (after == null) {
+					statuses[i] = "running";
+					return i;
+				}
+				const parentIndex = indexByName.get(after)!;
+				if (statuses[parentIndex] === "done" && results[parentIndex]!.exitCode === 0) {
+					statuses[i] = "running";
+					return i;
+				}
+			}
+			if (!hasRunning) return null;
+			await new Promise<void>(resolve => {
+				waiters.push(resolve);
+			});
+		}
+	}
 
 	async function worker(): Promise<void> {
 		while (true) {
-			const index = nextJob++;
-			if (index >= jobs.length) return;
+			const index = await takeNextJob();
+			if (index == null) return;
 			const job = jobs[index]!;
 			const startedAt = performance.now();
 			try {
@@ -103,14 +198,19 @@ export async function runCheckJobs(
 					output: `failed to start: ${error instanceof Error ? error.message : String(error)}`,
 					seconds: (performance.now() - startedAt) / 1000,
 				};
+			} finally {
+				statuses[index] = "done";
+				notify();
 			}
 		}
 	}
 
 	await Promise.all(Array.from({ length: Math.min(width, jobs.length) }, () => worker()));
 
-	const failures = results.filter(result => result.exitCode !== 0);
-	for (const result of results) {
+	const completed = results.filter((result): result is CheckResult => result != null);
+	const failures = completed.filter(result => result.exitCode !== 0);
+	const skipped = jobs.filter((_, index) => statuses[index] === "skipped");
+	for (const result of completed) {
 		if (result.exitCode === 0) {
 			emit(`✓ ${result.name} (${result.seconds.toFixed(1)}s)`);
 			// Passing checks can still print warnings; keep them in the log.
@@ -122,10 +222,15 @@ export async function runCheckJobs(
 		emit(`$ (cd ${shellQuote(failure.cwd)} && ${failure.command.map(shellQuote).join(" ")})`);
 		if (failure.output) emit(failure.output);
 	}
+	if (skipped.length > 0) {
+		emit(`\n⊘ Skipped ${skipped.length} dependent checks after prerequisite failure:`);
+		for (const job of skipped) emit(`  - ${job.name} (after ${job.after})`);
+	}
+	const skippedSummary = skipped.length > 0 ? `; ${skipped.length} skipped` : "";
 	emit(
-		`\n${results.length - failures.length}/${results.length} checks passed; ${failures.length} failed; concurrency limit ${width}.`,
+		`\n${completed.length - failures.length}/${completed.length} checks passed; ${failures.length} failed${skippedSummary}; concurrency limit ${width}.`,
 	);
-	return failures.length === 0 ? 0 : 1;
+	return failures.length === 0 && skipped.length === 0 ? 0 : 1;
 }
 
 if (import.meta.main) {
