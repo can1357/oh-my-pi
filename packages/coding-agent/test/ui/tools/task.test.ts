@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import * as os from "node:os";
+import { createRoot, isUiNode, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stageTest } from "../deviations";
 import "../../../src/ui/styles/tools/task";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../../src/registry/agent-registry";
+import type { TaskToolDetails } from "../../../src/task/task-details";
+import type { WorkerResult } from "../../../src/worker-result";
 import { resetAgentIdentities } from "../../../src/ui/tools/agent-identity";
 import { taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
@@ -76,4 +79,89 @@ test("a saved task result without results paints the cancellation text", () => {
 	expect(rendered).toContain("~/.omp/settings.json");
 	expect(rendered).not.toContain(home);
 	expect(rendered).not.toContain("\t");
+});
+
+/** Every node under `value` (accessors read, lists flattened), depth first. */
+function treeNodes(value: JSXNode): UiNode[] {
+	if (value === undefined || value === null || typeof value === "boolean" || value === "") return [];
+	if (Array.isArray(value)) return value.flatMap(item => treeNodes(item as JSXNode));
+	if (typeof value === "function") return treeNodes(value());
+	if (!isUiNode(value)) return [];
+	return [value, ...value.children().flatMap(child => treeNodes(child))];
+}
+
+/**
+ * Native task cards draw `agent` nodes, not terminal rows: a settled worker's
+ * report status must reach them too, or a `blocked` report reads as plain done.
+ */
+test("native agent nodes carry the worker report apart from the run status", () => {
+	const state = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
+	const base = {
+		index: 0,
+		agent: "task",
+		agentSource: "bundled" as const,
+		task: "check",
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 0,
+		requests: 1,
+		tokens: 1,
+		cost: 0,
+		durationMs: 1,
+	};
+	const details: TaskToolDetails = {
+		projectAgentsDir: null,
+		totalDurationMs: 1,
+		results: [
+			{
+				index: 0,
+				id: "Settled",
+				agent: "task",
+				agentSource: "bundled",
+				task: "check",
+				exitCode: 0,
+				output: "done",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 1,
+				requests: 1,
+				workerResult: { mode: "status", report: { status: "blocked", summary: "no access" } as WorkerResult },
+			},
+			{
+				index: 1,
+				id: "Plain",
+				agent: "task",
+				agentSource: "bundled",
+				task: "check",
+				exitCode: 0,
+				output: "done",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 1,
+				requests: 1,
+			},
+		],
+		progress: [
+			{ ...base, id: "Background", status: "completed", workerResultStatus: "needs_parent" },
+			{ ...base, id: "Live", status: "running", workerResultStatus: "blocked" },
+		],
+	};
+	createRoot(dispose => {
+		const view = taskPresenter.result!({ content: [{ type: "text", text: "" }], details }, state, { tasks: [] });
+		const badges = (name: string) =>
+			(
+				(
+					treeNodes(view?.body)
+						.find(node => node.kind === "agent" && (node.props() as { name?: string }).name === name)
+						?.props() as { badges?: { text: string; tone?: string }[] } | undefined
+				)?.badges ?? []
+			).filter(badge => badge.text.startsWith("report"));
+		expect(badges("Settled")).toEqual([{ text: "report: blocked", tone: "warning" }]);
+		expect(badges("Plain")).toEqual([]);
+		expect(badges("Background")).toEqual([{ text: "report: needs_parent", tone: "warning" }]);
+		expect(badges("Live")).toEqual([]);
+		dispose();
+	});
 });
