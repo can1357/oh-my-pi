@@ -105,7 +105,7 @@ function upgradeIsDeferred(reason: DaemonUpgradeRefusal | undefined): boolean {
  * process. Overlapping probes follow a single backoff. Each doubling comes only from a refusal
  * that ended the shared wait.
  */
-const probeUpgradeDeferrals = new Map<string, { endpoint: string; daemon: string; delayMs: number; until: number }>();
+const probeUpgradeDeferrals = new Map<string, { daemon: string; delayMs: number; until: number }>();
 /** Probes of this process currently asking `upgrade`, by dialed endpoint and capability. */
 const probeUpgradeInFlight = new Set<string>();
 
@@ -135,7 +135,7 @@ function deferProbeUpgrade(endpoint: string, capability: DaemonCapability, welco
 	// A busy refusal that ends the shared wait doubles it. The callers never ask while the wait
 	// runs. Any refusal inside the wait is a late overlapping reply that replaces nothing.
 	const delayMs = prior?.daemon === daemon ? Math.min(prior.delayMs * 2, UPGRADE_RETRY_MAX_MS) : UPGRADE_RETRY_MIN_MS;
-	probeUpgradeDeferrals.set(key, { endpoint, daemon, delayMs, until: performance.now() + delayMs });
+	probeUpgradeDeferrals.set(key, { daemon, delayMs, until: performance.now() + delayMs });
 }
 
 /** The daemon answered a request with an error. */
@@ -483,6 +483,8 @@ class DaemonConnection implements DaemonClient {
 	#upgradeRetryTimer: NodeJS.Timeout | undefined;
 	#upgradeRetryLink: Link | undefined;
 	#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
+	/** Where the latest dial went. A later env change moves the next dial and leaves this value. */
+	#endpoint = "";
 	readonly #pending = new Map<string, PendingRequest>();
 	/** `open` requests given up on (timeout, abort): a late answer's lease must be released. */
 	readonly #abandonedOpens = new Set<string>();
@@ -774,14 +776,13 @@ class DaemonConnection implements DaemonClient {
 		// A capability probe keys its backoff by the endpoint it just dialed, never by an address an
 		// env change repoints this process at later. A refused in-flight probe suppresses the ask
 		// from overlapping probes while its answer is on the wire.
-		const probeKey = upgrade && upgrade !== true ? probeUpgradeKey(this.#dialedEndpoint(), upgrade) : undefined;
+		const probeKey = upgrade && upgrade !== true ? probeUpgradeKey(this.#endpoint, upgrade) : undefined;
 		const probeInFlight = probeKey !== undefined && probeUpgradeInFlight.has(probeKey);
 		if (
 			upgrade &&
 			(upgrade === true || link.welcome.caps[upgrade.kind] !== upgrade.version) &&
 			isOlderBuild(link.welcome.daemon.build) &&
-			(upgrade === true ||
-				(!probeInFlight && !probeUpgradeIsDeferred(this.#dialedEndpoint(), upgrade, link.welcome)))
+			(upgrade === true || (!probeInFlight && !probeUpgradeIsDeferred(this.#endpoint, upgrade, link.welcome)))
 		) {
 			if (probeKey !== undefined) probeUpgradeInFlight.add(probeKey);
 			try {
@@ -812,6 +813,8 @@ class DaemonConnection implements DaemonClient {
 		for (;;) {
 			let conn: IpcConnection | undefined;
 			try {
+				// Read in the same tick as the dial. Both see one environment.
+				this.#endpoint = daemonAddress();
 				conn = await dial();
 			} catch (error) {
 				lastError = toError(error);
@@ -859,11 +862,6 @@ class DaemonConnection implements DaemonClient {
 		return link;
 	}
 
-	/** The endpoint this connection dialed, read before any env change can repoint the next one. */
-	#dialedEndpoint(): string {
-		return daemonTcpAddress() ? daemonAddress() : daemonEndpoint();
-	}
-
 	/** Ask an older daemon to re-exec into this build, then dial its successor. */
 	async #upgrade(link: Link, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
@@ -878,7 +876,7 @@ class DaemonConnection implements DaemonClient {
 				const { upgrade } = this.#options;
 				if (upgradeIsDeferred(result.reason)) {
 					if (upgrade === true) this.#deferUpgrade(link);
-					else if (upgrade) deferProbeUpgrade(this.#dialedEndpoint(), upgrade, link.welcome);
+					else if (upgrade) deferProbeUpgrade(this.#endpoint, upgrade, link.welcome);
 				}
 				return link;
 			}

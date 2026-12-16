@@ -345,7 +345,7 @@ describe("lease capability probes on a busy older daemon", () => {
 			const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
 			process.env[DAEMON_DIR_ENV] = elsewhere;
 			try {
-				const other = await scriptedDaemon([{ reexec: false, reason: "busy" }]);
+				const other = await scriptedDaemon([{ reexec: false, reason: "busy" }], { startedAt: 2 });
 				try {
 					// A refusal read through an address resolved after the dial would clear the
 					// harness deferral below. The deferral is bound to the endpoint dialed.
@@ -370,6 +370,25 @@ describe("lease capability probes on a busy older daemon", () => {
 		}
 	});
 
+	it("keep a refusal with the endpoint they dialed when the daemon address changes mid-probe", async () => {
+		const daemon = await scriptedDaemon([{ reexec: false, reason: "busy" }]);
+		try {
+			const pending = probe();
+			// The daemon has answered here and the probe has not read the answer yet.
+			await daemon.upgraded(1);
+			process.env[DAEMON_DIR_ENV] = path.join(harness.dir, "elsewhere");
+			try {
+				expect(await pending).toBeUndefined();
+			} finally {
+				process.env[DAEMON_DIR_ENV] = harness.dir;
+			}
+			expect(await probe()).toBeUndefined();
+			expect(daemon.upgrades).toBe(1);
+		} finally {
+			await daemon.close();
+		}
+	});
+
 	it("do not hold back after a refusal that is not busy", async () => {
 		// Every non-busy refusal, including `no-exe`, must clear the deferral. A regression
 		// that keys the deferral before reading the reason leaves the next probe held back.
@@ -381,11 +400,9 @@ describe("lease capability probes on a busy older daemon", () => {
 			expect(await probe()).toBeUndefined();
 			expect(await probe()).toBeUndefined();
 			expect(daemon.upgrades).toBe(2);
-			// The busy refusals above left no deferral for the probes that follow.
-			now += UPGRADE_RETRY_MAX_MS;
+			// The clock has not moved. A backoff started by `no-exe` would hold this probe back.
 			expect(await probe()).toBeUndefined();
-			expect(await probe()).toBeUndefined();
-			expect(daemon.upgrades).toBe(4);
+			expect(daemon.upgrades).toBe(3);
 		} finally {
 			await daemon.close();
 		}
