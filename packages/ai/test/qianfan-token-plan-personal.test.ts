@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
@@ -49,13 +50,13 @@ test.each([401, 403])("personal login rejects a credential denied by the subscri
 
 test.each(["glm-5.3", "glm-5.3-flash"])("%s uses Qianfan's mandatory thinking wire format", async id => {
 	const model = getBundledModel<"openai-completions">(personal, id);
-	expect(model.thinking).toMatchObject({ requiresEffort: true, efforts: ["high"] });
+	expect(model.thinking).toMatchObject({ requiresEffort: true, efforts: [Effort.High] });
 	for (const disableReasoning of [false, true]) {
 		const turn = recordingFetch(() => chatSse("ready"));
 		const result = await streamSimple(
 			model,
-			{ systemPrompt: "Be concise.", messages: [userMessage("ping")] },
-			{ apiKey: "personal-key", fetch: turn.fetch, reasoning: "high", disableReasoning, maxTokens: 256 },
+			{ systemPrompt: ["Be concise."], messages: [userMessage("ping")] },
+			{ apiKey: "personal-key", fetch: turn.fetch, reasoning: Effort.High, disableReasoning, maxTokens: 256 },
 		).result();
 
 		expect(result.content).toContainEqual({ type: "text", text: "ready" });

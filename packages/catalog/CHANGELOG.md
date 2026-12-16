@@ -2,14 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API. ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
 
-- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API.
-- Added the `streamFunctionCallArguments` compat flag, marking Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API as able to stream tool-call arguments when the caller asks.
-- Added the `drop-unparsed-tool-calls` compatibility flag, on for Gemini, so replays leave out tool calls whose arguments never parsed.
-- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI, ChatGPT sign-in (`openai-codex`) and OpenCode Go, the hosts verified to pass `additional_tools` input items through
 - Amazon Bedrock now discovers models and cross-region inference profiles available in your AWS region, including those released after this version, using your Bedrock API key or AWS credentials.
 - Added the `streamFunctionCallArguments` compatibility flag for on-request streaming of tool-call arguments on Gemini 3+ through Vertex AI (except Gemini 3.1 Flash-Lite) and the Gemini Interactions API.
 - Added the `drop-unparsed-tool-calls` compatibility flag. It is enabled for Gemini so replayed conversations omit tool calls whose arguments could not be parsed.

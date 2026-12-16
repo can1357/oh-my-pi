@@ -13,6 +13,9 @@ provider "qianfan-token-plan-personal" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=128000 max-tokens=16384
 		}
+		// Baidu's Qianfan model list gives both GLM models a 1M context and
+		// 128k max output. The subscription guide does not list separate limits.
+		// https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j
 		model "glm-5.3" name="GLM-5.3" {
 			reasoning #true
 			input "text"
