@@ -15,6 +15,7 @@ import type { SessionAffinity } from "./affinity";
 import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
+import { type CredentialPauses, evaluateAccountPause, isUnconditionalPauseActive } from "./pauses";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
 import { mergeRefreshedCredential, type OAuthRefresher } from "./refresh";
@@ -42,6 +43,7 @@ export interface CredentialHealthDeps {
 	keys: KeyCascade;
 	policies: AccountPolicies;
 	blocks: CredentialBlocks;
+	pauses: CredentialPauses;
 	affinity: SessionAffinity;
 	usage: UsageService;
 	refresher: OAuthRefresher;
@@ -117,8 +119,11 @@ export class CredentialHealth implements HealthApi {
 		const loginApiKeyPool = apiKeyPool.filter(
 			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
 		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
-		if (pool.length === 0) return { state: "unknown", accounts: [] };
+		const fullPool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		if (fullPool.length === 0) return { state: "unknown", accounts: [] };
+		const nowMs = Date.now();
+		const pool = fullPool.filter(({ entry }) => !isUnconditionalPauseActive(this.#deps.pauses.get(entry.id), nowMs));
+		if (pool.length === 0) return { state: "depleted", accounts: [] };
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
 			sessionCredential?.type === origin.kind
@@ -143,7 +148,6 @@ export class CredentialHealth implements HealthApi {
 				? reserveFraction
 				: Math.max(0, Math.min(1, configured / 100));
 		};
-		const nowMs = Date.now();
 		let accounts = await Promise.all(
 			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
 				const credentialType = entry.credential.type;
@@ -190,7 +194,28 @@ export class CredentialHealth implements HealthApi {
 				}
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
 
+				const pauseVerdict = evaluateAccountPause({
+					pause: this.#deps.pauses.get(entry.id),
+					policy:
+						entry.credential.type === "oauth"
+							? this.#deps.policies.forCredential(provider, entry.credential)
+							: undefined,
+					usage: report,
+					strategy,
+					rankingContext,
+					nowMs,
+				});
+				if (pauseVerdict) {
+					return {
+						credentialId: entry.id,
+						credentialType,
+						state: "depleted",
+						...(pauseVerdict.untilMs !== null ? { resetsAt: pauseVerdict.untilMs } : {}),
+					};
+				}
+
 				// `known` already dropped limits whose window reset after the report was fetched.
+
 				const limits = reserveUsageLimits(strategy, report, rankingContext);
 				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
 				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));

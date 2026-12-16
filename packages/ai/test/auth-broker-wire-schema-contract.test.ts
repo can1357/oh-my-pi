@@ -14,6 +14,13 @@ const BLOCK = {
 	blockedUntilMs: 4_000,
 	updatedAtMs: 3_000,
 };
+const PAUSE = {
+	startsAtMs: 0,
+	untilMs: 4_000,
+	belowRemainingPct: 20,
+	reason: "paused by user",
+	updatedAtMs: 3_000,
+};
 const REMOTE_OAUTH = {
 	type: "oauth",
 	access: "access",
@@ -34,6 +41,7 @@ const SNAPSHOT_ENTRY = {
 	...CREDENTIAL_ENTRY,
 	rotatesInMs: null,
 	blocks: [BLOCK],
+	pause: PAUSE,
 };
 const SNAPSHOT = {
 	generation: 2,
@@ -105,6 +113,7 @@ const validSamples: Record<SchemaName, unknown> = {
 	snapshotCredentialSchema: REMOTE_OAUTH,
 	credentialSnapshotEntrySchema: CREDENTIAL_ENTRY,
 	credentialBlockSnapshotSchema: BLOCK,
+	credentialPauseSnapshotSchema: PAUSE,
 	snapshotEntrySchema: SNAPSHOT_ENTRY,
 	refresherScheduleSchema: REFRESHER,
 	snapshotResponseSchema: SNAPSHOT,

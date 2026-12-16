@@ -375,8 +375,13 @@ function formatReportIdentity(
 	return identity;
 }
 
-function formatPauseTag(pause: StoredCredentialPause, nowMs: number): string | undefined {
-	const reason = sanitizeText(pause.reason.replace(/[\r\n\t]+/g, " "));
+function formatPauseTag(
+	pause: StoredCredentialPause,
+	nowMs: number,
+	redaction?: Map<string, string>,
+): string | undefined {
+	const maskedReason = redaction ? identityTextMasker(redaction)(pause.reason) : pause.reason;
+	const reason = sanitizeText(maskedReason.replace(/[\r\n\t]+/g, " "));
 	const threshold = typeof pause.belowRemainingPct === "number" ? `below ${pause.belowRemainingPct}% left, ` : "";
 	if (isPauseActive(pause, nowMs)) {
 		const until = pause.untilMs !== null ? `, resumes in ${formatDuration(pause.untilMs - nowMs)}` : "";
@@ -419,7 +424,7 @@ function formatAccountHeader(
 	const color = report.limits.some(isCriticalAllowance) ? chalk.red : STATUS_COLOR[aggregateStatus(report.limits)];
 	const bullet = activeUnconditionalPause ? chalk.yellow("⏸") : color("●");
 	let header = `${bullet} ${formatReportIdentity(report, peers, index, redaction)}`;
-	const pauseTag = pause ? formatPauseTag(pause, nowMs) : undefined;
+	const pauseTag = pause ? formatPauseTag(pause, nowMs, redaction) : undefined;
 	if (pauseTag) header += pauseTag;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
@@ -1061,7 +1066,7 @@ export function formatUsageBreakdown(
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
 			const rejected = usageAuthRejectedHint(account);
-			const pauseTag = account.pause ? (formatPauseTag(account.pause, nowMs) ?? "") : "";
+			const pauseTag = account.pause ? (formatPauseTag(account.pause, nowMs, redaction) ?? "") : "";
 			lines.push(
 				rejected
 					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}${pauseTag}`
@@ -1356,6 +1361,14 @@ function maskIdentity(redaction: Map<string, string>, value: string | undefined)
 	return value === undefined ? undefined : (redaction.get(value) ?? value);
 }
 
+function redactPauseForJson(
+	pause: StoredCredentialPause | undefined,
+	redaction: Map<string, string>,
+): StoredCredentialPause | undefined {
+	if (!pause) return undefined;
+	return { ...pause, reason: identityTextMasker(redaction)(pause.reason) };
+}
+
 function redactUsageAccountForJson<T extends UsageAccountIdentity>(account: T, redaction: Map<string, string>): T {
 	return {
 		...account,
@@ -1365,16 +1378,17 @@ function redactUsageAccountForJson<T extends UsageAccountIdentity>(account: T, r
 		enterpriseUrl: maskIdentity(redaction, account.enterpriseUrl),
 		orgId: maskIdentity(redaction, account.orgId),
 		orgName: maskIdentity(redaction, account.orgName),
+		...(account.pause ? { pause: redactPauseForJson(account.pause, redaction) } : {}),
 	};
 }
 
 const IDENTITY_METADATA_KEYS = ["email", "accountId", "projectId", "orgId", "orgName"] as const;
 
 /** Mask identity fields in a raw-stripped report for `--redact --json`. */
-function redactReportForJson(
-	report: Omit<UsageReport, "raw">,
+function redactReportForJson<T extends Omit<UsageReport, "raw"> & { pause?: StoredCredentialPause }>(
+	report: T,
 	redaction: Map<string, string>,
-): Omit<UsageReport, "raw"> {
+): T {
 	let metadata = report.metadata;
 	if (metadata) {
 		metadata = { ...metadata };
@@ -1392,7 +1406,12 @@ function redactReportForJson(
 			orgId: maskIdentity(redaction, limit.scope.orgId),
 		},
 	}));
-	return { ...report, metadata, limits };
+	return {
+		...report,
+		metadata,
+		limits,
+		...(report.pause ? { pause: redactPauseForJson(report.pause, redaction) } : {}),
+	};
 }
 
 /** Compact token count for burn tables: 1234 → "1.2k", 4_500_000_000 → "4.50B". */

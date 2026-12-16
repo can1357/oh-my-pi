@@ -1270,6 +1270,62 @@ describe("omp usage account policy", () => {
 			expect(text).toContain(`${redact ? "sh* · Re*" : `${email} · ${orgName}`} — rejected by org policy`);
 		}
 	});
+
+	it.each([{ json: false }, { json: true }])(
+		"redacts account identities inside pause reasons with --redact (json=$json)",
+		async ({ json }) => {
+			const authStorage = await AuthStorage.create(":memory:");
+			const email = "alice@example.com";
+			const orgName = "Secret Org";
+			await authStorage.credentials.set("anthropic", [
+				{
+					type: "oauth",
+					access: "token-alice",
+					refresh: "refresh-alice",
+					expires: Date.now() + HOUR,
+					email,
+					accountId: "acct-alice",
+					orgId: "org-alice",
+					orgName,
+				},
+			]);
+			const row = authStorage.credentials.snapshot().credentials[0]!;
+			authStorage.pauses.set({
+				credentialId: row.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: `maintenance for ${email} (${orgName})`,
+			});
+			authStorage.usage.setProvider("anthropic", {
+				id: "anthropic",
+				supports: () => true,
+				fetchUsage: async () =>
+					makeReport("anthropic", { email, accountId: "acct-alice", orgId: "org-alice", orgName }, [
+						makeLimit("anthropic:5h", 0.25, { window: "5h", accountId: "acct-alice" }),
+					]),
+			});
+			useUsageEnv(authStorage);
+			const out = captureOutput();
+
+			await runUsageCommand({ json, redact: true, noExtensions: true });
+
+			const { stdout } = out;
+			expect(stdout).not.toContain(email);
+			expect(stdout).not.toContain(orgName);
+			if (json) {
+				const payload = JSON.parse(stdout);
+				expect(payload.reports).toHaveLength(1);
+				expect(payload.reports[0].pause.reason).toContain("maintenance for");
+				expect(payload.reports[0].pause.reason).not.toContain(email);
+				expect(payload.reports[0].pause.reason).not.toContain(orgName);
+			} else {
+				const text = stripVTControlCharacters(stdout);
+				expect(text).toContain("paused (maintenance for");
+				expect(text).not.toContain(email);
+				expect(text).not.toContain(orgName);
+			}
+		},
+	);
 });
 
 describe("omp usage reset", () => {

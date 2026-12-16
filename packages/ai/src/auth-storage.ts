@@ -428,7 +428,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				keys,
 				policies,
 				blocks,
+				pauses,
 				affinity,
+
 				usage,
 				refresher,
 				overrides,

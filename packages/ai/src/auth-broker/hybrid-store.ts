@@ -326,16 +326,25 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 			const pause = this.#local.getCredentialPause(-credentialId);
 			return pause ? { ...pause, credentialId } : undefined;
 		}
-		return undefined;
+		return this.#broker.getCredentialPause(credentialId);
 	}
 
 	listCredentialPauses(credentialIds?: readonly number[]): StoredCredentialPause[] {
 		if (credentialIds === undefined) {
-			return this.#local.listCredentialPauses().map(pause => ({ ...pause, credentialId: -pause.credentialId }));
+			return [
+				...this.#broker.listCredentialPauses(),
+				...this.#local.listCredentialPauses().map(pause => ({ ...pause, credentialId: -pause.credentialId })),
+			];
 		}
+		const brokerIds = credentialIds.filter(id => !isLocalId(id));
 		const localIds = credentialIds.filter(isLocalId).map(id => -id);
-		if (localIds.length === 0) return [];
-		return this.#local.listCredentialPauses(localIds).map(pause => ({ ...pause, credentialId: -pause.credentialId }));
+		const pauses = brokerIds.length > 0 ? this.#broker.listCredentialPauses(brokerIds) : [];
+		if (localIds.length > 0) {
+			for (const pause of this.#local.listCredentialPauses(localIds)) {
+				pauses.push({ ...pause, credentialId: -pause.credentialId });
+			}
+		}
+		return pauses;
 	}
 
 	upsertCredentialPause(pause: Omit<StoredCredentialPause, "updatedAtMs">): StoredCredentialPause {

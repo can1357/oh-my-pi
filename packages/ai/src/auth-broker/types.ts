@@ -12,6 +12,7 @@ import type {
 	AuthCredentialSnapshotEntry,
 	DisabledCredentialSummary,
 	StoredCredentialBlock,
+	StoredCredentialPause,
 } from "../auth-storage";
 import type { ClientUsageClientSummary, ClientUsageReport, UsageHistoryEntry, UsageReport } from "../usage";
 
@@ -30,9 +31,12 @@ export interface RefresherSchedule {
 
 export type CredentialBlockSnapshot = Omit<StoredCredentialBlock, "credentialId">;
 
+export type CredentialPauseSnapshot = Omit<StoredCredentialPause, "credentialId">;
+
 export type SnapshotEntry = AuthCredentialSnapshotEntry & {
 	rotatesInMs: number | null;
 	blocks?: CredentialBlockSnapshot[];
+	pause?: CredentialPauseSnapshot;
 };
 
 /** GET /v1/snapshot response body. */

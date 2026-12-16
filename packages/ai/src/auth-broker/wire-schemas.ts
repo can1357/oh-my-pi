@@ -37,6 +37,7 @@ import type {
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
 	CredentialDisableIfMatchesRequest,
+	CredentialPauseSnapshot,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -159,6 +160,14 @@ export const credentialBlockSnapshotSchema: FluentType<CredentialBlockSnapshot> 
 	"updatedAtMs?": "number",
 });
 
+export const credentialPauseSnapshotSchema: FluentType<CredentialPauseSnapshot> = type({
+	startsAtMs: "number",
+	untilMs: "number | null",
+	"belowRemainingPct?": "number | null",
+	reason: "string",
+	updatedAtMs: "number",
+});
+
 export const snapshotEntrySchema: FluentType<SnapshotEntry> = type({
 	id: "number.integer",
 	provider: type("string").atLeastLength(1),
@@ -166,6 +175,7 @@ export const snapshotEntrySchema: FluentType<SnapshotEntry> = type({
 	identityKey: "string | null",
 	rotatesInMs: "number | null",
 	"blocks?": credentialBlockSnapshotSchema.array(),
+	"pause?": credentialPauseSnapshotSchema,
 });
 
 export const refresherScheduleSchema: FluentType<RefresherSchedule> = type({

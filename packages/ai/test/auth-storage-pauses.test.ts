@@ -579,4 +579,79 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 		];
 		expect(nextUsageResetAtMs(multiWindowWeeklyExhausted, nowMs)).toBe(sevenDayReset);
 	});
+
+	it("excludes paused accounts from CredentialHealth.model() so usageAwareFallback sees reserve/depleted state", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const credA = oauth("account-a@example.com", "token-a", "account-a@example.com");
+			const credB = oauth("account-b@example.com", "token-b", "account-b@example.com");
+			await auth.credentials.set("anthropic", [credA, credB]);
+			const rows = auth.credentials.snapshot().credentials;
+			const rowA = rows.find(e => e.credential.type === "oauth" && e.credential.email === "account-a@example.com")!;
+			const rowB = rows.find(e => e.credential.type === "oauth" && e.credential.email === "account-b@example.com")!;
+
+			// Account A is healthy (80% remaining), Account B is inside the 20% reserve (10% remaining).
+			const reports: Record<string, UsageReport> = {
+				"account-a@example.com": makeReport("account-a@example.com", 0.2, { status: "ok" }),
+				"account-b@example.com": makeReport("account-b@example.com", 0.9, { status: "ok" }),
+			};
+			auth.usage.setProvider("anthropic", mockUsageProvider(reports));
+			await auth.usage.reports({ provider: "anthropic" });
+
+			// Unpaused: healthy account A makes the model healthy.
+			const beforePause = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(beforePause.state).toBe("healthy");
+
+			// Pausing healthy account A leaves only account B (in reserve) -> model health is "reserve".
+			auth.pauses.set({
+				credentialId: rowA.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused healthy account",
+			});
+			const afterPauseA = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(afterPauseA.state).toBe("reserve");
+			expect(afterPauseA.accounts.map(a => a.credentialId)).toEqual([rowB.id]);
+
+			// Pausing account B as well leaves no eligible account -> "depleted".
+			auth.pauses.set({
+				credentialId: rowB.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused reserve account",
+			});
+			const afterPauseAll = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(afterPauseAll.state).toBe("depleted");
+
+			// Threshold pause (--below 30) on account A at 20% remaining marks A depleted, leaving B in reserve.
+			auth.pauses.clear(rowB.id);
+			auth.pauses.set({
+				credentialId: rowA.id,
+				startsAtMs: 0,
+				untilMs: null,
+				belowRemainingPct: 30,
+				reason: "keep 30% buffer",
+			});
+			reports["account-a@example.com"] = makeReport("account-a@example.com", 0.8, { status: "ok" });
+			await auth.usage.invalidate("anthropic");
+			await auth.usage.reports({ provider: "anthropic" });
+			const afterThreshold = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(afterThreshold.state).toBe("reserve");
+			expect(afterThreshold.accounts.find(a => a.credentialId === rowA.id)?.state).toBe("depleted");
+		} finally {
+			auth.close();
+		}
+	});
 });
