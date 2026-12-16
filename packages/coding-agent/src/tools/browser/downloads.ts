@@ -303,6 +303,14 @@ export class DownloadManager {
 		this.#rearm();
 	}
 
+	/** Tell the relay at once that this worker stopped listening, before the awaited teardown drops the connection. */
+	disarm(): void {
+		if (!this.#relay) return;
+		void this.#sendRelay("OMP.armDownloads", { armed: false, frames: this.#frameUrls() }).catch(() => {
+			// The relay is gone or the tab with it. A later wait reports that.
+		});
+	}
+
 	/** Detach event listeners and reject outstanding waits. */
 	async close(): Promise<void> {
 		this.#closed = true;

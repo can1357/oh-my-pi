@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "bun:test";
+import { describe, expect, it, jest, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
@@ -2346,6 +2346,42 @@ describe("RelayBridge downloads", () => {
 		// A second arm repeats nothing.
 		await arm(bridge, workerConn, 1);
 		expect(events(worker, "OMP.download")).toHaveLength(2);
+	});
+
+	it("holds a download that completes after its worker disarmed, until the next worker arms the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [, outgoingConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, outgoingConn, 1);
+		// The outgoing worker disarmed (its DownloadManager closed) but its socket lingers through the teardown.
+		await arm(bridge, outgoingConn, 1, { armed: false });
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/export.csv" }),
+		});
+		// The outgoing socket still hears it as a driver, and the relay also holds it for the next worker.
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ targetId: pageId(1), download: { state: "in_progress" } },
+			{ targetId: pageId(1), download: { state: "complete", filename: "/d/export.csv" } },
+		]);
+	});
+
+	it("drops a held download once it outlives the hold when the tab is adopted with no intervening event", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await openPage(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/export.csv" }),
+		});
+		// The tab sat with its completed download past the hold, and no later download event pruned it.
+		setSystemTime(new Date(Date.now() + 6 * 60_000));
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		expect(events(worker, "OMP.download")).toEqual([]);
+		setSystemTime();
 	});
 });
 

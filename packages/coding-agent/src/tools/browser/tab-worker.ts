@@ -4585,6 +4585,9 @@ export class WorkerCore {
 
 	async #close(keepPage: boolean): Promise<void> {
 		if (!this.#stop()) return;
+		// The relay must stop treating this worker as listening before the awaited teardown below. A PDF completing
+		// in that gap waits for the next worker instead of dying with this one.
+		this.#downloads?.disarm();
 		this.#clearElementCache();
 		const page = this.#page;
 		await this.#recording.close().catch(error => {

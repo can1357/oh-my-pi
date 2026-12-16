@@ -2931,12 +2931,18 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		conn.downloadTabs.add(tab.tabKey);
-		// A worker arming the tab listens. It takes what came while no worker listened.
+		// An unarmed worker stopped listening, and its socket lingers through its teardown. A PDF completing in
+		// that gap waits for the next worker instead of dying with the outgoing one.
+		if (armed) conn.downloadTabs.add(tab.tabKey);
+		else conn.downloadTabs.delete(tab.tabKey);
+		// A worker arming the tab listens. It takes what came while no worker listened, once it is still fresh.
 		const held = this.#heldTabEvents.get(tab.tabKey);
 		if (held) {
 			this.#heldTabEvents.delete(tab.tabKey);
-			for (const event of held) this.#emit(conn, event.method, event.params);
+			const now = Date.now();
+			for (const event of held) {
+				if (now - event.at < HELD_TAB_EVENT_MS) this.#emit(conn, event.method, event.params);
+			}
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
