@@ -419,6 +419,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "dictation_cancel",
+				"doc": "Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active.",
+				"params": null,
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "set_model",
 				"doc": "Select a model by provider and id.",
 				"params": "SetModelParams",

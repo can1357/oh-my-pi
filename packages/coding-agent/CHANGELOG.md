@@ -10,6 +10,10 @@
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 
+### Added
+
+- Added RPC `dictation_cancel` (`RpcClient.dictationCancel()`): ends the active dictation capture without transcribing it, so no text is returned and the `dictation_end` frame is empty; it cancels a pending `dictation_start` too, and succeeds as a no-op when no capture is active ([#23163](https://github.com/can1357/oh-my-pi/pull/23163) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
