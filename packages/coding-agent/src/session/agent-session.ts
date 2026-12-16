@@ -10909,6 +10909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editToolName: "edit",
 			askAvailable: capableToolNames.includes("ask"),
 			taskAvailable: capableToolNames.includes("task"),
+			waitAvailable: capableToolNames.includes("wait"),
 			isHashlineEditMode: this.#resolveActiveEditMode() === "hashline",
 			reentry: state.reentry ?? false,
 			iterative: state.workflow === "iterative",
