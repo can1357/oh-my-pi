@@ -14,11 +14,7 @@ import type { InteractiveModeContext } from "../../../src/modes/types";
 import type { SpotlightDetails } from "../../../src/tools/details/spotlight";
 import { SelectorController } from "../../../src/modes/controllers/selector-controller";
 import { type SpotlightGroupItem, SpotlightNotice } from "../../../src/ui/transcript/figures/spotlight";
-import {
-	contextSpotlightOpenings,
-	createInteractiveModeContext,
-	renderTranscript,
-} from "../../helpers/interactive-mode-context";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { single } from "./messages/harness";
 
 const SHAPED: SpotlightDetails = {
@@ -63,6 +59,23 @@ function cardLabels(node: UiNode | undefined): string[] {
 	const props: Record<string, unknown> = { ...node?.props() };
 	const card = props.hovercard as { readonly c?: readonly { readonly p?: { readonly spans?: readonly TspSpan[] } }[] };
 	return (card?.c ?? []).slice(1).map(row => row.p?.spans?.[0]?.t ?? "");
+}
+
+/** What the transcript asked the host to open in Spotlight: one result's sheet, or a choice of files. */
+type SpotlightOpening =
+	| { readonly kind: "open"; readonly spotlight: SpotlightDetails; readonly reduced: string }
+	| { readonly kind: "choose"; readonly ids: readonly string[] };
+
+/** A fixture context whose transcript records, in order, what it asks the host to open in Spotlight. */
+function spotlightContext(): { readonly ctx: InteractiveModeContext; readonly openings: readonly SpotlightOpening[] } {
+	const openings: SpotlightOpening[] = [];
+	const ctx = createInteractiveModeContext({
+		presenterHost: {
+			openSpotlight: (spotlight, reduced) => openings.push({ kind: "open", spotlight, reduced }),
+			openSpotlightGroup: items => openings.push({ kind: "choose", ids: items.map(item => item.toolCallId) }),
+		},
+	});
+	return { ctx, openings };
 }
 
 /** Consecutive reads as the transcript groups them, in order, each settled with its trace (none: unshaped). */
@@ -146,26 +159,26 @@ describe("grouped read Spotlight", () => {
 
 	it("draws one notice totalling the reads and marks each file's row, opening that file's own comparison", () => {
 		setNativeRenderingForTest(true);
-		const ctx = createInteractiveModeContext();
+		const { ctx, openings } = spotlightContext();
 		const node = groupedReads(ctx, { a: READ_A, b: READ_B });
 
 		const notices = findAll(node, "omp.tool.spotlight");
 		expect(notices).toHaveLength(1);
 		expect(text(notices[0])).toContain(`spotlight: saved ${formatNumber(55_000)} toks`);
 		click(notices[0]);
-		expect(contextSpotlightOpenings(ctx)).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
+		expect(openings).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
 
 		const marks = findAll(node, "omp.tool.spotlight.mark");
 		expect(marks).toHaveLength(2);
 		click(marks[1]);
-		expect(contextSpotlightOpenings(ctx)[1]).toEqual({ kind: "open", spotlight: READ_B, reduced: "b reduced" });
+		expect(openings[1]).toEqual({ kind: "open", spotlight: READ_B, reduced: "b reduced" });
 		click(marks[0]);
-		expect(contextSpotlightOpenings(ctx)[2]).toEqual({ kind: "open", spotlight: READ_A, reduced: "a reduced" });
+		expect(openings[2]).toEqual({ kind: "open", spotlight: READ_A, reduced: "a reduced" });
 	});
 
 	it("puts only the applied amount on the notice, keeping held-back savings on the files' marks", () => {
 		setNativeRenderingForTest(true);
-		const ctx = createInteractiveModeContext();
+		const { ctx, openings } = spotlightContext();
 		const { original: _, ...bare } = READ_B;
 		const node = groupedReads(ctx, { a: READ_A, b: { ...bare, savedTokens: 3_000, holdout: true } });
 
@@ -174,7 +187,7 @@ describe("grouped read Spotlight", () => {
 		expect(text(notices[0])).toEndWith(`spotlight: saved ${formatNumber(40_000)} toks`);
 		expect(text(notices[0])).not.toContain(formatNumber(3_000));
 		click(notices[0]);
-		expect(contextSpotlightOpenings(ctx)).toEqual([{ kind: "open", spotlight: READ_A, reduced: "a reduced" }]);
+		expect(openings).toEqual([{ kind: "open", spotlight: READ_A, reduced: "a reduced" }]);
 
 		const marks = findAll(node, "omp.tool.spotlight.mark");
 		expect(marks).toHaveLength(2);
@@ -184,7 +197,7 @@ describe("grouped read Spotlight", () => {
 
 	it("advertises no amount on the notice when every read was held back", () => {
 		setNativeRenderingForTest(true);
-		const ctx = createInteractiveModeContext();
+		const { ctx, openings } = spotlightContext();
 		const node = groupedReads(ctx, {
 			a: { ...READ_A, holdout: true },
 			b: { ...READ_B, savedTokens: 3_000, holdout: true },
@@ -194,7 +207,7 @@ describe("grouped read Spotlight", () => {
 		expect(notices).toHaveLength(1);
 		expect(text(notices[0])).toBe("spotlight: held out");
 		click(notices[0]);
-		expect(contextSpotlightOpenings(ctx)).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
+		expect(openings).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
 		expect(findAll(node, "omp.tool.spotlight.mark").map(text)).toEqual([
 			`${formatNumber(40_000)} held`,
 			`${formatNumber(3_000)} held`,
@@ -203,7 +216,7 @@ describe("grouped read Spotlight", () => {
 
 	it("shortens every target of a multi-path read under the home directory in the files' labels", () => {
 		setNativeRenderingForTest(true);
-		const ctx = createInteractiveModeContext();
+		const { ctx, openings } = spotlightContext();
 		const home = os.homedir();
 		const node = groupedReads(
 			ctx,
@@ -215,12 +228,12 @@ describe("grouped read Spotlight", () => {
 		const rows = findAll(node, "omp.tool.file");
 		expect(rows.map(row => findAll(row, "omp.tool.spotlight.mark").length)).toEqual([1, 0, 1]);
 		click(find(node, "omp.tool.spotlight"));
-		expect(contextSpotlightOpenings(ctx)).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
+		expect(openings).toEqual([{ kind: "choose", ids: ["a", "b"] }]);
 	});
 
 	it("marks a read of several paths once, on its first file's row", () => {
 		setNativeRenderingForTest(true);
-		const ctx = createInteractiveModeContext();
+		const { ctx, openings } = spotlightContext();
 		const node = groupedReads(ctx, { a: READ_A, b: READ_B }, { a: "src/a.ts:1-5;src/b.ts:1-5", b: "src/c.ts" });
 
 		const rows = findAll(node, "omp.tool.file");
@@ -228,7 +241,7 @@ describe("grouped read Spotlight", () => {
 		expect(rows.map(row => findAll(row, "omp.tool.spotlight.mark").length)).toEqual([1, 0, 1]);
 		click(find(rows[0]!, "omp.tool.spotlight.mark"));
 		click(find(rows[2]!, "omp.tool.spotlight.mark"));
-		expect(contextSpotlightOpenings(ctx)).toEqual([
+		expect(openings).toEqual([
 			{ kind: "open", spotlight: READ_A, reduced: "a reduced" },
 			{ kind: "open", spotlight: READ_B, reduced: "b reduced" },
 		]);

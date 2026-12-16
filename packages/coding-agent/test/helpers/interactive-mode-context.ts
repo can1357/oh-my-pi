@@ -30,6 +30,8 @@
  * - Display flags (`toolOutputExpanded`, `toolActivity`, `hideThinkingBlock`,
  *   `proseOnlyThinking`, `expandThinkingBlocks`) are signals behind plain
  *   properties ({@link contextDisplay} returns them).
+ * - `presenterHost` supplies the transcript presenter's Spotlight openers (the
+ *   interactive mode's sheet and file picker); none by default.
  *
  * Overrides are partial at every depth. Plain-object overrides merge onto the
  * default (getters preserved), so `session: { isStreaming: true }` keeps the
@@ -52,7 +54,7 @@ import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
-import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
+import { type PresenterHost, TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import { cfgTerminalShowImages, type ToolActivityMode, usageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
@@ -69,7 +71,6 @@ import { getAssistantMessageLinkTargets } from "../../src/session/transcript/lin
 import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
 import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
-import type { SpotlightDetails } from "../../src/tools/details/spotlight";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
@@ -86,7 +87,10 @@ export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
 		? { [K in keyof T]?: Deep<T[K]> }
 		: T;
 
-export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
+export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & {
+	viewSession?: Deep<AgentSession>;
+	presenterHost?: Pick<PresenterHost, "openSpotlight" | "openSpotlightGroup">;
+};
 export type SessionOverrides = Deep<AgentSession>;
 export type McpManagerOverrides = Deep<MCPManager>;
 
@@ -260,6 +264,7 @@ const RESOLVED_AHEAD: Record<string, true> = {
 	viewSession: true,
 	sessionManager: true,
 	settings: true,
+	presenterHost: true,
 };
 
 /** Build a controller-ready context; see the module doc for override semantics. */
@@ -495,8 +500,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 	layer(ctx, overrides, RESOLVED_AHEAD);
 	displays.set(ctx, display);
 	inputs.set(ctx, input);
-	const openings: SpotlightOpening[] = [];
-	spotlightOpenings.set(ctx, openings);
 	// The real transcript presenter over the fixture's shell, view session and display flags.
 	let transcriptPresenter: TranscriptPresenter | undefined;
 	const presenter = (): TranscriptPresenter => {
@@ -525,8 +528,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
-			openSpotlight: (spotlight, reduced) => openings.push({ kind: "open", spotlight, reduced }),
-			openSpotlightGroup: items => openings.push({ kind: "choose", ids: items.map(item => item.toolCallId) }),
+			openSpotlight: overrides.presenterHost?.openSpotlight,
+			openSpotlightGroup: overrides.presenterHost?.openSpotlightGroup,
 			messages: {
 				expanded: () => display.toolOutputExpanded(),
 				activityVisible: () => display.toolActivity() !== "hidden",
@@ -574,20 +577,6 @@ export function contextDisplay(ctx: InteractiveModeContext): ContextDisplay {
 	const display = displays.get(ctx);
 	if (!display) throw new Error("not a createInteractiveModeContext() context");
 	return display;
-}
-
-/** What a fixture context's transcript asked the host to open in Spotlight: one result's sheet, or a choice of files. */
-export type SpotlightOpening =
-	| { readonly kind: "open"; readonly spotlight: SpotlightDetails; readonly reduced: string }
-	| { readonly kind: "choose"; readonly ids: readonly string[] };
-
-const spotlightOpenings = new WeakMap<object, SpotlightOpening[]>();
-
-/** The Spotlight openings of a context built by {@link createInteractiveModeContext}, in order. */
-export function contextSpotlightOpenings(ctx: InteractiveModeContext): readonly SpotlightOpening[] {
-	const openings = spotlightOpenings.get(ctx);
-	if (!openings) throw new Error("not a createInteractiveModeContext() context");
-	return openings;
 }
 
 /** The context's transcript as plain terminal rows (escapes stripped, trailing blanks trimmed). */
