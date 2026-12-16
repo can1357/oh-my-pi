@@ -124,6 +124,9 @@ function heading(step: Step) {
 			if (changes) {
 				added += changes.added;
 				removed += changes.removed;
+			} else if (block.stepChangeFor !== undefined) {
+				// Shell and eval report overwrites as edits. Only their write cards are creations.
+				added += tool.term?.writtenLines ?? 0;
 			}
 		}
 	}

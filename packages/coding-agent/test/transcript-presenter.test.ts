@@ -282,7 +282,7 @@ describe("extension transcript presenters", () => {
 		for (const text of ["Updated two files", "+3", "−1"]) expect(header).toContain(text);
 		ui.send({ ev: "toggle", sf: ui.sf, id: step.id, collapsed: false });
 		const body = ui.children(ui.get(step.id));
-		expect(body.filter(node => node.k === "tool").map(node => node.p.name)).toEqual([name, "changes"]);
+		expect(body.filter(node => node.k === "tool").map(node => node.p.name)).toEqual([name, "write", "edit"]);
 		expect(body.at(-1)?.p.role).toBe("omp.usage.turn");
 	});
 

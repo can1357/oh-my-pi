@@ -28,6 +28,8 @@ export interface ToolTerm {
 	readonly startedAt?: number;
 	/** Applied lines for a grouped step, independent of the card's display text. */
 	readonly lineChanges?: { readonly added: number; readonly removed: number };
+	/** File length, only an addition when the change reporter identified a new file. */
+	readonly writtenLines?: number;
 	/**
 	 * A one-row presentation: an extension presenter's own label and rows, its bare summary row, or
 	 * the concise row ({@link activityLine}, `display.toolActivity: concise`).
