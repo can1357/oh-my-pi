@@ -3574,7 +3574,7 @@ export class SessionManager {
 	}
 
 	#draftOnlySessionMarkerPath(): string | null {
-		const artifactsDir = this.getArtifactsDir();
+		const artifactsDir = artifactsDirectoryFor(this.#sessionFile);
 		return artifactsDir ? path.join(artifactsDir, DRAFT_ONLY_SESSION_MARKER) : null;
 	}
 
@@ -4805,6 +4805,15 @@ export class SessionManager {
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
+	#canCollectDraft(sessionFile: string): boolean {
+		const id = this.#sessionId;
+		const held = this.#storage.hasSessionClaim?.(id, sessionFile);
+		if (held === false && this.#storage.isSessionClaimLost?.(id)) return false;
+		if (held && (!this.#sessionClaim?.release || this.#storage.isSessionClaimShared?.(id))) return false;
+		if (this.#released) return !this.#storage.isSessionOwnedElsewhere?.(sessionFile);
+		return !this.#continuationReason();
+	}
+
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
 	 * that still contain no durable conversation or extension state, or that
@@ -4834,17 +4843,8 @@ export class SessionManager {
 		try {
 			const artifactsDir = this.getArtifactsDir();
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
-				// The predicate runs under the publish lock: a lost lease or a
-				// replaced journal (foreign header) must skip cleanup even when
-				// this descriptor still holds its old publish binding. The storage
-				// claim check stays live after seal(), when #continuationReason()
-				// returns early for released managers.
-				if (
-					this.#storage.hasSessionClaim?.(this.#sessionId, sessionFile) === false &&
-					this.#storage.isSessionClaimLost?.(this.#sessionId)
-				)
-					return false;
-				if (this.#continuationReason()) return false;
+				if (!this.#canCollectDraft(sessionFile)) return false;
+				if (draftPath && this.#storage.existsSync(draftPath)) return false;
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
 				const onDisk = parseSessionContent(content);
@@ -4857,15 +4857,11 @@ export class SessionManager {
 					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
 				);
 			});
-			if (!deleted) {
-				await this.#clearDraftOnlySessionMarker();
-				this.#draftOnlySessionCleanupArmed = false;
-				return;
-			}
+			this.#draftOnlySessionCleanupArmed = false;
+			if (!deleted) return;
 			this.#fileIsCurrent = false;
 			this.#forceFileCreation = false;
 			this.#hasTitleSlot = false;
-			this.#draftOnlySessionCleanupArmed = false;
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to drop empty session on close", { sessionFile, error: String(err) });
@@ -5318,6 +5314,7 @@ export class SessionManager {
 		if (!this.#persist) return;
 
 		const artifacts = this.#artifactManagerForSession();
+		const adopted = artifacts === this.#adoptedArtifactManager;
 		if (text.length === 0) {
 			await artifacts.waitForReady?.();
 			const draftPath = artifacts.sessionDir && path.join(artifacts.sessionDir, "draft.txt");
@@ -5337,14 +5334,24 @@ export class SessionManager {
 			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
 		await this.ensureOnDisk();
+		const marker = draftWillMaterializeMetadataOnlyFile ? this.#draftOnlySessionMarkerPath() : null;
 		await artifacts.waitForReady?.();
 		const root = artifacts.sessionDir;
 		if (!root) return;
-		if (draftWillMaterializeMetadataOnlyFile) {
-			await this.#storage.writeText(path.join(root, DRAFT_ONLY_SESSION_MARKER), "");
-			if (root === this.getArtifactsDir()) this.#draftOnlySessionCleanupArmed = true;
+		if (marker) {
+			await this.#storage.writeText(marker, "");
+			if (marker === this.#draftOnlySessionMarkerPath()) this.#draftOnlySessionCleanupArmed = true;
 		}
-		await this.#storage.writeText(path.join(root, "draft.txt"), text);
+		const draftPath = path.join(root, "draft.txt");
+		const journal = `${root}.jsonl`;
+		if (!this.#storage.withSessionFileLockSync || (adopted && !this.#storage.existsSync(journal))) {
+			await this.#storage.writeText(draftPath, text);
+			return;
+		}
+		this.#storage.withSessionFileLockSync(journal, () => {
+			if (!this.#storage.existsSync(journal)) throw new SessionFileMissingError(journal);
+			this.#storage.writeTextSync(draftPath, text);
+		});
 	}
 
 	async consumeDraft(): Promise<string | null> {

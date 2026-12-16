@@ -18,6 +18,7 @@ import {
 	localLeaseLost,
 	localLeaseOwnerFile,
 	localSessionGeneration,
+	localSessionLeaseShared,
 	probeSessionLeases,
 	reclaimLocalLease,
 	revalidateLocalLease,
@@ -321,6 +322,7 @@ export interface SessionStorage {
 	): (() => void) | null;
 	/** Check this writer's lease. Only a caller supplying the journal path may reclaim a lost lease. */
 	hasSessionClaim?(sessionId: string, sessionPath?: string): boolean;
+	isSessionClaimShared?(sessionId: string): boolean;
 	/** Distinguish a failed local reclaim from a first claim refused by another writer. */
 	isSessionClaimLost?(sessionId: string): boolean;
 	sessionGeneration?(sessionId: string): number | undefined;
@@ -1282,6 +1284,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	isSessionClaimLost(sessionId: string): boolean {
 		return localLeaseLost(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	}
+
+	isSessionClaimShared(sessionId: string): boolean {
+		return localSessionLeaseShared(this.profile ?? getSessionsDir(), sessionId);
 	}
 
 	sessionGeneration(sessionId: string): number | undefined {

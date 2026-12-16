@@ -7,7 +7,7 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV } from "../../src/daemon/protocol";
@@ -121,6 +121,144 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		expect(fs.existsSync(file)).toBe(true);
 		expect(fs.readFileSync(file, "utf8")).toBe(original);
 		expect(fs.readFileSync(path.join(artifactsDir, "PLAN.md"), "utf8")).toBe("peer plan");
+	});
+
+	it("keeps another writer's journal when a sealed reader never held its claim", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using tempDir = TempDir.createSync("omp-sealed-reader-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		await session.ensureOnDisk();
+		const file = session.getSessionFile()!;
+		const id = session.getSessionId();
+		const plan = path.join(session.getArtifactsDir()!, "PLAN.md");
+		await session.close();
+		const original = await Bun.file(file).text();
+		await Bun.write(plan, "peer plan");
+		const marker = path.join(path.dirname(plan), ".draft-only-session");
+		await Bun.write(marker, "peer marker");
+		const reader = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const claim = { profile: getSessionsDir(), key: `session:${id}`, session: { id, file } };
+		const peer = await daemon.peer();
+		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		try {
+			reader.dropOnCloseIfEmpty();
+			reader.seal();
+			await reader.close();
+			expect(await Bun.file(file).text()).toBe(original);
+			expect(await Bun.file(plan).text()).toBe("peer plan");
+			expect(await Bun.file(marker).text()).toBe("peer marker");
+		} finally {
+			await peer.call(SESSION_LEASES_KIND, "release", claim);
+		}
+	}, 30_000);
+
+	it.each([false, true])(
+		"keeps the active local owner's empty journal when a reader seals (shared: %s)",
+		async shared => {
+			using dir = TempDir.createSync("omp-reader-close-");
+			const owner = SessionManager.create(dir.path(), dir.path());
+			try {
+				await owner.ensureOnDisk();
+				const file = owner.getSessionFile()!;
+				const plan = path.join(owner.getArtifactsDir()!, "PLAN.md");
+				await Bun.write(plan, "owner plan");
+				const reader = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				if (shared) {
+					reader.appendModelChange(MODEL);
+					await reader.flush();
+				}
+				const bytes = await Bun.file(file).text();
+				reader.dropOnCloseIfEmpty();
+				reader.seal();
+				await reader.close();
+				expect(await Bun.file(file).text()).toBe(bytes);
+				expect(await Bun.file(plan).text()).toBe("owner plan");
+			} finally {
+				await owner.close();
+			}
+		},
+	);
+
+	it("removes an unclaimed empty journal when its reader closes sealed", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-free-cleanup-");
+		const owner = SessionManager.create(dir.path(), dir.path());
+		await owner.ensureOnDisk();
+		const file = owner.getSessionFile()!;
+		await owner.close();
+		const reader = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		reader.dropOnCloseIfEmpty();
+		reader.seal();
+		await reader.close();
+		expect(fs.existsSync(file)).toBe(false);
+	});
+
+	it("does not report a saved draft while collection holds the journal", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-blocked-draft-");
+		const session = SessionManager.create(dir.path(), dir.path());
+		await session.ensureOnDisk();
+		const file = session.getSessionFile()!;
+		const child = SessionManager.create(dir.path(), dir.path());
+		await child.ensureOnDisk();
+		child.adoptArtifactManager(session.getArtifactManager());
+		const peer = await daemon.peer();
+		const claim = { profile: getSessionsDir(), key: "publish:" + file };
+		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		try {
+			await expect(session.saveDraft("incoming")).rejects.toBeInstanceOf(SessionLockError);
+			await expect(child.saveDraft("linked")).rejects.toBeInstanceOf(SessionLockError);
+			expect(await session.consumeDraft()).toBeNull();
+		} finally {
+			await peer.call(SESSION_LEASES_KIND, "release", claim);
+		}
+		await child.saveDraft("retry");
+		expect(await session.consumeDraft()).toBe("retry");
+		await child.close();
+		await session.close();
+	}, 30_000);
+
+	it.each([false, true])(
+		"keeps child draft cleanup off the parent journal (parent materialized: %s)",
+		async materialized => {
+			using dir = TempDir.createSync("omp-adopted-draft-");
+			const parent = SessionManager.create(dir.path(), dir.path());
+			const child = SessionManager.create(dir.path(), dir.path());
+			if (materialized) await parent.ensureOnDisk();
+			child.adoptArtifactManager(parent.getArtifactManager());
+			await child.saveDraft("draft for parent");
+			expect(parent.isSessionOnDisk()).toBe(materialized);
+			const plan = path.join(parent.getArtifactsDir()!, "PLAN.md");
+			await Bun.write(plan, "parent plan");
+			await parent.ensureOnDisk();
+			expect(await parent.consumeDraft()).toBe("draft for parent");
+			await child.close();
+			await parent.close();
+			expect(parent.isSessionOnDisk()).toBe(true);
+			expect(await Bun.file(plan).text()).toBe("parent plan");
+			expect(child.isSessionOnDisk()).toBe(false);
+		},
+	);
+
+	it("keeps a draft saved between the initial check and locked collection", async () => {
+		using dir = TempDir.createSync("omp-draft-at-lock-");
+		const storage = new FileSessionStorage();
+		const { session, file } = await materialized(dir.path(), { storage });
+		const draft = path.join(session.getArtifactsDir()!, "draft.txt");
+		const collect = storage.deleteSessionWithArtifactsIf.bind(storage);
+		storage.deleteSessionWithArtifactsIf = (journal, accept) => {
+			fs.writeFileSync(draft, "just typed");
+			return collect(journal, accept);
+		};
+		await session.close();
+		expect(await Bun.file(draft).text()).toBe("just typed");
+		expect(fs.existsSync(file)).toBe(true);
 	});
 
 	it("keeps the file and sidecar while a draft is still present", async () => {
