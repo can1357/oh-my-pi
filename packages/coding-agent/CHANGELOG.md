@@ -6,6 +6,10 @@
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
 
+### Fixed
+
+- Steer and follow-up messages still queued when a session closes (`/exit`, `/restart`, RPC stdin close, ACP `session/close`) are saved in its transcript instead of being dropped after they were acknowledged; a send after that point is refused with `PromptDroppedError` ([#23153](https://github.com/can1357/oh-my-pi/pull/23153) by [@mttzzz](https://github.com/mttzzz)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

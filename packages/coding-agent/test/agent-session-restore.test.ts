@@ -10,10 +10,13 @@ import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse"
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	continuingFromLastBatch,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	lastBatchStarted,
+	SAVED_QUEUE_CUSTOM_TYPE,
 	SESSION_EXIT_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -51,6 +54,11 @@ type Step = Message | ((manager: SessionManager) => void);
 
 const signalExit = { reason: "sighup", kind: "signal", recordedAt: new Date().toISOString() };
 const exit: Step = m => void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, signalExit);
+/** A saved-queue marker: the next `count` user messages are the queue a closing process recorded. */
+const savedQueue =
+	(count: number): Step =>
+	m =>
+		void m.appendCustomEntry(SAVED_QUEUE_CUSTOM_TYPE, { count });
 /** The marker a session persists as a tool call starts running. */
 const startMarker =
 	(toolCallId: string, toolName: string): Step =>
@@ -261,6 +269,97 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		const sent = JSON.stringify(mock.calls[0]!.context.messages);
 		expect(sent).toContain("`Cut`");
 		expect(sent).not.toContain("Stale");
+	});
+
+	it("names subagents going on as background jobs when the closing process saved queued user messages after the cut-off batch", async () => {
+		const { session, mock } = open(
+			transcript(
+				user("fan out"),
+				call("call_1", "probe", { value: "spawn" }),
+				exit,
+				toolResult("call_1", "probe", "cut off", { isError: true }),
+				abort(),
+				savedQueue(1),
+				user("use the new API instead"),
+			),
+			[probeTool(() => {})],
+			[reply("waiting on Cut")],
+		);
+		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"] })).resolves.toBe(true);
+		await session.waitForIdle();
+		const sent = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(sent).toContain("`Cut`");
+		expect(sent).toContain("use the new API instead");
+	});
+
+	it("does not look past a real prompt that immediately follows saved queued messages", () => {
+		const manager = transcript(
+			user("fan out"),
+			call("call_1", "probe", { value: "spawn" }),
+			startMarker("call_1", "probe"),
+			toolResult("call_1", "probe", "cut off", { isError: true }),
+			exit,
+			savedQueue(1),
+			user("use the new API instead"),
+			user("a later real prompt"),
+			assistantMessage(model, [{ type: "text", text: "later answer" }]),
+		);
+		const entries = manager.getBranch();
+		expect(continuingFromLastBatch(entries, { call_1: ["Cut"] })).toEqual([]);
+		expect(lastBatchStarted(entries)).toBe(false);
+	});
+
+	it("still stops at a real prompt followed by a tool result after saved queued messages", () => {
+		const manager = transcript(
+			user("fan out"),
+			call("call_1", "probe", { value: "spawn" }),
+			startMarker("call_1", "probe"),
+			toolResult("call_1", "probe", "cut off", { isError: true }),
+			exit,
+			savedQueue(1),
+			user("use the new API instead"),
+			user("a later real prompt"),
+			toolResult("call_2", "probe", "later result"),
+		);
+		const entries = manager.getBranch();
+		expect(continuingFromLastBatch(entries, { call_1: ["Cut"] })).toEqual([]);
+		expect(lastBatchStarted(entries)).toBe(false);
+	});
+
+	it("still sees a started tool batch behind saved queued messages", () => {
+		const manager = transcript(
+			user("run the probe"),
+			call("call_1", "probe", { value: "again" }),
+			startMarker("call_1", "probe"),
+			exit,
+			savedQueue(1),
+			user("use the new API instead"),
+		);
+		const entries = manager.getBranch();
+		expect(continuingFromLastBatch(entries, { call_1: ["Cut"] })).toEqual(["Cut"]);
+		expect(lastBatchStarted(entries)).toBe(true);
+	});
+
+	it("keeps the saved-queue marker through a restore and ends its region at a later prompt", async () => {
+		const manager = transcript(
+			user("fan out"),
+			call("call_1", "probe", { value: "spawn" }),
+			exit,
+			savedQueue(1),
+			user("use the new API instead"),
+		);
+		const { session, mock } = open(manager, [], [reply("first reply"), reply("second reply")]);
+		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"] })).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("`Cut`");
+		expect(
+			session.sessionManager
+				.getEntries()
+				.some(entry => entry.type === "custom" && entry.customType === SAVED_QUEUE_CUSTOM_TYPE),
+		).toBe(true);
+		await session.prompt("a real later prompt");
+		await session.waitForIdle();
+		expect(continuingFromLastBatch(session.sessionManager.getBranch(), { call_1: ["Cut"] })).toEqual([]);
 	});
 
 	it("reports an unfinished background bash job, its label bounded, with unknown outcome to wait and proc without preempting tool replay", async () => {
