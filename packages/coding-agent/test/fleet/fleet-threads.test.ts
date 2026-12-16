@@ -15,10 +15,11 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
-import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
+import { type AsyncJob, AsyncJobManager, type AsyncJobManagerApi } from "../../src/async/job-manager";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMentions } from "../../src/modes/fleet-threads";
 import type { InteractiveModeContext } from "../../src/modes/types";
+import { type AsyncResultEntry, buildAsyncResultBatchMessage } from "../../src/session/async-job-delivery";
 import type { ObservableSession } from "../../src/task/session-observer-registry";
 import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details";
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
@@ -27,6 +28,8 @@ import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetView, Receipt } from "../../src/ui/fleet/types";
+import { printRows } from "../../src/ui/print-rows";
+import "../../src/ui/styles/messages";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
 import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
@@ -647,10 +650,18 @@ describe("receipts", () => {
 		try {
 			createRoot(dispose => {
 				const mixed = AsyncResult({ message: delivery(task, bash), expanded: false, visible: true });
-				expect(byRole(mixed, "omp.fleet.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
-				expect(byRole(mixed, "omp.fleet.receipt.line").map(node => propsOf(node).text)).toEqual(["Clippy"]);
-				// Show unfolds the job's tool card; a failed job is re-run.
-				expect(clicks(mixed)).toEqual(["tray.thread=bg_4", "tray.retry=bg_4"]);
+				expect(byRole(mixed, "omp.job.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
+				const heads = byRole(mixed, "omp.job.receipt.head");
+				expect(heads.map(node => propsOf(node).head)).toEqual([
+					[
+						{ t: "bg_4", s: "strong" },
+						{ t: " failed", s: "error" },
+						{ t: "  Clippy", s: "dim" },
+					],
+				]);
+				// Nothing recorded: the heading does not unfold; a failed job is re-run.
+				expect(heads.map(node => propsOf(node).collapsible)).toEqual([undefined]);
+				expect(clicks(mixed)).toEqual(["tray.retry=bg_4"]);
 				const tasks = AsyncResult({ message: delivery(task), expanded: false, visible: true });
 				expect(byRole(tasks, "omp.activity").map(node => propsOf(node).hidden)).toEqual([true]);
 				dispose();
@@ -658,6 +669,74 @@ describe("receipts", () => {
 		} finally {
 			setNativeRenderingForTest(false);
 		}
+	});
+
+	it("unfold each delivered job's own output from its heading once no job backs it", async () => {
+		const entries: AsyncResultEntry[] = [];
+		const manager = new AsyncJobManager({
+			onJobComplete: async (jobId, result, job) => {
+				entries.push({ jobId, result, job, durationMs: 5, epoch: 0 });
+			},
+		});
+		manager.register("bash", "bun run lint", async () => "lint: 0 problems\nchecked 12 files", {
+			id: "bg_1",
+			intent: "Lint: check",
+		});
+		manager.register(
+			"bash",
+			"bun test",
+			async () => {
+				throw new Error("2 tests failed\nexpected 4, got 5");
+			},
+			{ id: "bg_2" },
+		);
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		// The session ends: no live job backs either receipt anymore.
+		await manager.dispose();
+		entries.sort((a, b) => a.jobId.localeCompare(b.jobId));
+		const message = buildAsyncResultBatchMessage(entries)!;
+		const lint = "lint: 0 problems\nchecked 12 files";
+		const tests = entries[1]!.result;
+		expect(tests).toContain("expected 4, got 5");
+
+		setNativeRenderingForTest(true);
+		try {
+			createRoot(dispose => {
+				const view = AsyncResult({ message, expanded: false, visible: true });
+				const heads = byRole(view, "omp.job.receipt.head");
+				const shown = () =>
+					byRole(view, "omp.job.receipt").map(row =>
+						byRole(row, "omp.wait.output").map(node => propsOf(node).text),
+					);
+				const click = (head: UiNode, collapsed: boolean) =>
+					head.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
+				expect(heads.map(node => propsOf(node).collapsible)).toEqual([true, true]);
+				expect(heads.map(node => propsOf(node).collapsed)).toEqual([true, true]);
+				expect(shown()).toEqual([[], []]);
+				expect(clicks(view)).toEqual(["tray.retry=bg_2"]);
+				click(heads[1]!, false);
+				expect(shown()).toEqual([[], [tests]]);
+				click(heads[0]!, false);
+				expect(shown()).toEqual([[lint], [tests]]);
+				click(heads[1]!, true);
+				expect(shown()).toEqual([[lint], []]);
+				dispose();
+			});
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+
+		// The terminal lists each job's output under its own row once expanded, where search finds it.
+		const print = (expanded: boolean) =>
+			Bun.stripANSI(printRows(() => AsyncResult({ message, expanded, visible: true }), 120).join("\n"));
+		expect(print(false)).not.toContain("checked 12 files");
+		const open = print(true);
+		const at = (text: string) => open.indexOf(text);
+		expect(at("bg_1")).toBeGreaterThanOrEqual(0);
+		expect(at("bg_1")).toBeLessThan(at("checked 12 files"));
+		expect(at("checked 12 files")).toBeLessThan(at("bg_2"));
+		expect(at("bg_2")).toBeLessThan(at("expected 4, got 5"));
 	});
 });
 

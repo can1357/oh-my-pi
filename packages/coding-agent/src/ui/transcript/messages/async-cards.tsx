@@ -5,9 +5,10 @@
  *
  * - `AsyncResult` (`async-result`): one `✔ Background job completed|failed|cancelled
  *   [type] id (duration)` row per finished job, its artifact-error and minimizer rows
- *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
- *   agent leaves) over those notes, task jobs left to their agents' receipts
- *   and task cards. A registered extension renderer owns the card (#14131);
+ *   beneath (expanded, each job's output its delivery recorded); natively a
+ *   heading per job (`omp.job.receipt`) that unfolds that output, over those
+ *   notes, task jobs left to their agents' receipts and task cards. A
+ *   registered extension renderer owns the card (#14131);
  *   the built-in block stands in while it declines or when it throws.
  * - `LaunchCompletion` (`launch-completion`): one `Supervised process
  *   completed|failed name (exit N) (duration)` row per exited service.
@@ -35,7 +36,7 @@ import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
-import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
+import { type FramedMessage, type FrameRenderer, MessageFrame, messageText } from "./frame";
 import { Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
 
@@ -129,11 +130,29 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
 };
 
-/** Rows of an `async-result` message; `indent` pads them (default 1). */
-export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
+/** A line of a job's recorded output under its row, two cells past `indent`; natively it joins that row's notice. */
+function outputRow(line: string, indent: number | undefined): StatusRow {
+	// A blank line keeps its row: the painter drops a row with no text.
+	const text = sanitizeText(line) || " ";
+	return {
+		parts: [{ text, color: "dim" }],
+		indent: (indent ?? 1) + 2,
+		native: { tone: "info", body: true, message: [{ t: text, s: "dim" }] },
+	};
+}
+
+/**
+ * Rows of an `async-result` message; `indent` pads them (default 1). `outputs` (by job, as
+ * {@link asyncResultOutputs} reads them) puts each job's recorded output under its row, task jobs aside.
+ */
+export function asyncResultRows(
+	details: AsyncResultDetails | undefined,
+	indent?: number,
+	outputs?: readonly (string | undefined)[],
+): StatusRow[] {
 	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
-	for (const job of asyncResultJobs(details)) {
+	for (const [index, job] of asyncResultJobs(details).entries()) {
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
@@ -151,6 +170,8 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
 			},
 		});
+		const output = job.type === "task" ? undefined : outputs?.[index];
+		if (output) for (const line of output.split("\n")) rows.push(outputRow(line, indent));
 		rows.push(...jobNotes(job, indent));
 	}
 	const note = deliveryNote(details, indent);
@@ -158,7 +179,54 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 	return rows;
 }
 
-/** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
+const NOTICE_CLOSE = "</system-notice>";
+/** The lead line of a one-job delivery notice; the job's output follows it. */
+const RESUME_LINE = "Resume your work using the result below.\n";
+
+/** Where one job's section of a batch notice starts: `cut` ends the section before it, `body` starts its output. */
+interface JobMark {
+	readonly cut: number;
+	readonly body: number;
+}
+
+/** Job `id`'s `── Job <id> (label) ──` line in a batch notice, from `from` on. */
+function rulerMark(text: string, id: string, from: number): JobMark | undefined {
+	const needle = `── Job ${id} `;
+	for (let at = text.indexOf(needle, from); at >= 0; at = text.indexOf(needle, at + 1)) {
+		if (at > 0 && text[at - 1] !== "\n") continue;
+		const end = text.indexOf("\n", at);
+		if (end < 0) return undefined;
+		if (text.slice(at, end).endsWith(" ──")) return { cut: at, body: end + 1 };
+	}
+	return undefined;
+}
+
+/**
+ * Each of `jobs`' output as the delivery notice `text` (an `async-result` message's content,
+ * `prompts/tools/async-result.md`) recorded it, in order: a lone job's after the resume line, each
+ * job of a batch between its own `── Job <id> ──` ruler and the next. When the notice does not mark
+ * every job, none gets an output rather than risk showing another job's.
+ */
+function asyncResultOutputs(text: string, jobs: readonly AsyncResultJob[]): (string | undefined)[] {
+	const closeAt = text.lastIndexOf(NOTICE_CLOSE);
+	const close = closeAt < 0 ? text.length : closeAt;
+	const section = (from: number, to: number): string => text.slice(from, to).replace(/^\n+/, "").trimEnd();
+	if (jobs.length === 1) {
+		const at = text.indexOf(RESUME_LINE);
+		return [at < 0 || at > close ? undefined : section(at + RESUME_LINE.length, close)];
+	}
+	const marks: JobMark[] = [];
+	let from = 0;
+	for (const job of jobs) {
+		const mark = job.jobId === undefined ? undefined : rulerMark(text, job.jobId, from);
+		if (!mark) return jobs.map(() => undefined);
+		marks.push(mark);
+		from = mark.body;
+	}
+	return marks.map((mark, i) => section(mark.body, Math.min(marks[i + 1]?.cut ?? close, close)));
+}
+
+/** The heading a job other than a task leaves: its id over what it was for, else its label. */
 function jobReceipt(job: AsyncResultJob): Receipt {
 	const name = job.jobId ?? "unknown";
 	const line = receiptLine(sanitizeText(job.intent ? toolIntentLabel(job.intent) : (job.label ?? "")));
@@ -180,26 +248,41 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
 
 /**
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
- * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
- * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden.
+ * (`indent` pads them), each job's recorded output under its row while `expanded`. Natively each
+ * job is a heading that unfolds that output, with its notes under it, but a task job, whose task
+ * card already settled its agent (and whose agent left a receipt where the tray draws), draws
+ * nothing; a delivery with nothing else is hidden.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
+	/** The delivery notice: where each job's output is recorded. */
+	text: string;
 	indent?: number;
 	visible: Reactive<boolean>;
+	expanded: Reactive<boolean>;
 }): JSXNode {
 	const { details, indent } = props;
-	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
+	const all = asyncResultJobs(details);
+	const outputs = asyncResultOutputs(props.text, all);
 	const note = deliveryNote(details, indent);
-	const empty = jobs.length === 0 && note === undefined;
+	const empty = all.every(job => job.type === "task") && note === undefined;
+	const rows = asyncResultRows(details, indent);
+	const expandedRows = outputs.some(Boolean) ? asyncResultRows(details, indent, outputs) : rows;
 	return (
 		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
-			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
-				{jobs.map(job => [
-					<FleetReceipt details={jobReceipt(job)} />,
-					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
-				])}
+			<col role="omp.status-block" term={() => ({ rows: read(props.expanded) ? expandedRows : rows })}>
+				{all.map((job, index) => {
+					if (job.type === "task") return undefined;
+					const output = outputs[index];
+					return [
+						<FleetReceipt
+							details={jobReceipt(job)}
+							expanded={props.expanded}
+							{...(output !== undefined ? { output } : {})}
+						/>,
+						...jobNotes(job, indent).map(row => <NoteRow row={row} />),
+					];
+				})}
 				{note && <NoteRow row={note} />}
 			</col>
 		</ToolActivity>
@@ -226,8 +309,12 @@ export interface AsyncResultProps {
 export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
 	const custom = props.renderer;
-	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
-	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
+	const text = messageText(props.message.content);
+	if (!custom)
+		return <AsyncResultBlock details={details} text={text} visible={props.visible} expanded={props.expanded} />;
+	const fallback = (): JSXNode => (
+		<AsyncResultBlock details={details} text={text} indent={0} visible={props.visible} expanded={props.expanded} />
+	);
 	const renderer: FrameRenderer = expanded => {
 		try {
 			return custom(expanded) ?? fallback();
