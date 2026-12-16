@@ -1,13 +1,12 @@
 use std::{
 	fmt::Write as _,
 	fs,
-	hint::black_box,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
-	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::mpsc;
@@ -321,55 +320,6 @@ fn multiline_pages_count_blocks_and_keep_context_around_the_selected_block() {
 		assert_eq!((m.line, m.column, m.truncated, m.text.as_str()), (4, Some(2), true, "éxxx..."));
 		assert_eq!(m.before, [ContextLine { line: 3, text: "lead".to_owned() }]);
 		assert_eq!(m.after, [ContextLine { line: 5, text: "tail".to_owned() }]);
-	}
-}
-
-#[test]
-#[ignore = "release benchmark for multiline block boundaries"]
-fn bench_dense_multiline_bounds() {
-	let engine = Engine::compile(r"x\n?", false, true).expect("compile");
-	let count = SearchOptions { multiline: true, mode: Mode::Count, ..SearchOptions::default() };
-	let capped = SearchOptions { multiline: true, max_count: Some(1), ..SearchOptions::default() };
-	let mut previous = [None; 4];
-	for kib in [8, 16, 32, 64] {
-		let size = kib * 1024;
-		let dense = vec![b'x'; size];
-		let mut sparse = vec![b'a'; size];
-		sparse[size / 2] = b'x';
-		let short = b"x\n".repeat(size / 2);
-		let cases = [
-			("dense", &dense, &count, 1),
-			("sparse", &sparse, &count, 256),
-			("short", &short, &count, 1),
-			("capped", &dense, &capped, 1),
-		];
-		for ((name, doc, opts, runs), prev) in cases.into_iter().zip(&mut previous) {
-			let run = || search(&engine, black_box(doc), opts).expect("search");
-			let warm = run();
-			assert_eq!(warm.match_count, 1);
-			assert_eq!(warm.limit_reached, opts.max_count.is_some());
-			assert_eq!(warm.matches.len(), usize::from(opts.mode == Mode::Content));
-			let mut samples = [0.0; 7];
-			for sample in &mut samples {
-				let start = Instant::now();
-				for _ in 0..runs {
-					black_box(run());
-				}
-				*sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(runs);
-			}
-			samples.sort_unstable_by(f64::total_cmp);
-			let median = samples[samples.len() / 2];
-			let ratio = prev
-				.replace(median)
-				.map_or_else(|| "-".to_owned(), |p| format!("{:.2}", median / p));
-			println!(
-				"{name} {kib} KiB: 7x{runs} {median:.0} ns/search [{:.0}, {:.0}], {:.2} ns/byte, \
-				 doubling={ratio}",
-				samples[0],
-				samples[samples.len() - 1],
-				median / size as f64
-			);
-		}
 	}
 }
 
