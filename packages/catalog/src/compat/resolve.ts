@@ -360,11 +360,15 @@ function isAzureHostname(hostname: string | undefined): boolean {
  * class other than Azure OpenAI's (a proxy that names such a host in its URL
  * counts as that host, as everywhere in `hosts.ts`), or an HTTPS host the
  * provider lists in `endpoint-hosts`. Every other address — a gateway, a proxy
- * naming no known host, any Azure address — gets the empty turn, both fields
- * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
- * into its next reply. Synthetic reasoning stays allowed there, so after a
- * model switch a reasoning Kimi model that takes `reasoning_content` gets the
- * earlier model's tool-turn thinking in that field, as at Fireworks.
+ * naming no known host, any Azure address — gets neither dot: `content` goes
+ * out `""`, and `reasoning_content` goes out `""` where the encoder fills that
+ * field and is left out where it does not. Kimi on Azure AI Foundry accepts
+ * that, and copies a `"."` it is given into its next reply. Synthetic
+ * reasoning stays allowed there, so after a model switch a reasoning Kimi
+ * model under `moonshot` or `deepseek` gets the earlier model's tool-turn
+ * thinking in `reasoning_content`, as at Fireworks (a provider whose thinking
+ * format has no tool-turn filler, such as Qwen's, still sends it as visible
+ * text).
  * The provider's bundled base URL does not count: `gen:models` bakes these
  * flags while it rewrites `models.json`, so a provider new to that file would
  * bake differently on its first and second run.
