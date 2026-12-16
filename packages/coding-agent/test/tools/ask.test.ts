@@ -126,7 +126,7 @@ describe("AskTool form dialog", () => {
 		};
 		const result = await ask({ formDialog: async () => ({ data, notes: [note] }) });
 		expect(text(result)).toBe(
-			`User answers:\n${JSON.stringify(data, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared cache`,
+			`User answers:\n${JSON.stringify(data, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared\n  cache`,
 		);
 		expect(result.details).toEqual({
 			answers: [

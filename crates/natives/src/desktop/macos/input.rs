@@ -366,14 +366,14 @@ impl MacInput {
 					return Err(keyboard_modifiers_refusal(window, "press this shortcut"));
 				}
 				let mut physical = remote_modifier_check(remote, window);
-				let delivery = with_background_keyboard(
+				let (delivery, finished) = with_background_keyboard(
 					&self.source,
 					pid,
 					wid,
 					window,
 					entry_front,
 					|to, guard| {
-						element_keys(pid, element, || {
+						let delivery = element_keys(pid, element, || {
 							*pending = watch_type_ahead(types_ahead, element, to);
 							let posted = Cell::new(false);
 							let press = || {
@@ -391,14 +391,17 @@ impl MacInput {
 							};
 							let sent = guard_key_menu(window, keys, (pid, to), press);
 							ax::type_ahead::keys_sent(pending, posted.get(), sent)
-						})
+						})?;
+						Ok((delivery, Instant::now()))
 					},
 				)?;
 				if matches!(delivery, ElementDelivery::Delivered) {
 					confirm_shortcut_answered(window, keys, || {
-						// The shortcut is out: a cancel now must not report it
-						// unsent.
-						control::settle(SHORTCUT_REPLY_DELAY);
+						// The focus guard may already have waited long enough.
+						// The shortcut is out, so a cancel cannot report it unsent.
+						if let Some(left) = SHORTCUT_REPLY_DELAY.checked_sub(finished.elapsed()) {
+							control::settle(left);
+						}
 						Ok(ax::stopped_answering(pid, SHORTCUT_REPLY_TIMEOUT_SECONDS))
 					})?;
 				}
