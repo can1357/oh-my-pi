@@ -311,7 +311,15 @@ fn detect_with(
 	dir: &Path,
 	discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
 ) -> Result<Option<Repo>> {
-	let jj = jj::JjWorkspace::discover(dir)?;
+	detect_with_backends(dir, discover_git, jj::JjWorkspace::discover)
+}
+
+fn detect_with_backends(
+	dir: &Path,
+	discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
+	discover_jj: impl FnOnce(&Path) -> Result<Option<jj::JjWorkspace>>,
+) -> Result<Option<Repo>> {
+	let jj = discover_jj(dir)?;
 	let Some(jj) = jj else {
 		return Ok(discover_git(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
 	};
@@ -505,6 +513,46 @@ mod tests {
 		fs::create_dir_all(jj_inner.join(".jj/repo")).unwrap();
 		assert!(matches!(detect(&jj_inner).unwrap(), Some(Repo::Jj(_))));
 		assert!(matches!(detect_for_display(&jj_inner).unwrap(), Some(Repo::Jj(_))));
+	}
+
+	#[test]
+	fn git_dir_detection_rejects_an_inaccessible_nested_jj_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		init_git(temp.path());
+		let nested = temp.path().join("service");
+		let project = nested.join("project");
+		fs::create_dir_all(&project).unwrap();
+		fs::create_dir(nested.join(".jj")).unwrap();
+		let blocked = nested.join(".jj/repo");
+		fs::write(&blocked, "../../.jj/repo\n").unwrap();
+
+		for operation in ["metadata", "read"] {
+			// A non-root process gets EACCES below a mode-000 `.jj`, or reading a
+			// mode-000 repo file. Inject both failures so this also runs as root.
+			let found = detect_with_backends(&project, git::GitRepo::discover_with_git_dirs, |dir| {
+				jj::JjWorkspace::discover_with(
+					dir,
+					|path| {
+						if operation == "metadata" && path == blocked {
+							Err(std::io::ErrorKind::PermissionDenied.into())
+						} else {
+							fs::metadata(path)
+						}
+					},
+					|path| {
+						if operation == "read" && path == blocked {
+							Err(std::io::ErrorKind::PermissionDenied.into())
+						} else {
+							fs::read_to_string(path)
+						}
+					},
+				)
+			});
+			assert!(
+				found.is_err(),
+				"inaccessible jj {operation} probe fell through to Git: {found:?}"
+			);
+		}
 	}
 
 	#[test]
