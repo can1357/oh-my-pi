@@ -28,7 +28,7 @@ export type UiKind = TspKind | "canvas";
 export interface CanvasProps extends TspCommonProps {
 	/** Rows at `width`; no row may exceed it. */
 	paint: (width: number) => readonly string[];
-	/** Terminal pointer input over the painted rows, in zero-based canvas cells. True consumes it. */
+	/** Terminal pointer input in zero-based cells relative to the painted content. True consumes it. */
 	onMouse?: (event: MouseEvent) => boolean;
 }
 
@@ -176,7 +176,7 @@ export class UiNode<K extends UiKind = UiKind> {
 	/** Unique per instance; backends derive cache keys and default ids from it. */
 	readonly id = nextNodeId++;
 	readonly kind: K;
-	readonly handlers: UiHandlers;
+	readonly handlers: UiHandlers & Pick<CanvasProps, "onMouse">;
 	/** Raw-key selection of an editor/input; exposed as its ordinary `anchor` prop on both backends. */
 	readonly fieldSelection?: FieldSelection;
 	/** Resolved props: the same object while nothing they read changed. */
@@ -197,7 +197,7 @@ export class UiNode<K extends UiKind = UiKind> {
 		const raw: Record<string, unknown> = {};
 		for (const name in attributes) {
 			if (NODE_FIELDS[name]) continue;
-			if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
+			if (HANDLER_NAMES[name] || (kind === "image" && name === "onMouse")) handlers[name] = attributes[name];
 			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
 			// `propKey`/`propRef`/`propReveal` set those wire props.
 			else if (name === "propKey") raw.key = attributes[name];

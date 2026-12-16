@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
 import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
+import type { MouseEvent, TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages, type TerminalImagesOptions } from "@oh-my-pi/pi-tui/driver/images/store";
@@ -148,6 +148,41 @@ test("the backend paints images through its supplied image store", async () => {
 		term.output.length = 0;
 		backend.start();
 		expect(term.output.join("").match(/\x1b_Ga=p/g)).toHaveLength(2);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+test("an image receives mouse input only within its fitted cells, relative to the picture", async () => {
+	const term = await startProcessDriver();
+	const events: MouseEvent[] = [];
+	const onMouse = (event: MouseEvent) => {
+		events.push(event);
+		return true;
+	};
+	const surface = createSurface(() => ({
+		main: (
+			<col>
+				<text>Caption</text>
+				<image blob={BLOB} w={100} h={100} max={{ w: "4ch" }} onMouse={onMouse} />
+				<image blob="missing" alt="fallback" onMouse={onMouse} />
+			</col>
+		),
+	}));
+	const backend = new TermBackend({ surface, driver: term.driver, theme: () => theme, images: store().seam });
+	try {
+		backend.start();
+		// The 4×2 image starts at terminal row 2. Neither the right margin nor the fallback is part of it.
+		term.feed("\x1b[<0;1;2M");
+		term.feed("\x1b[<32;4;3M");
+		term.feed("\x1b[<32;5;3M");
+		term.feed("\x1b[<0;1;4M");
+		expect(events).toMatchObject([
+			{ action: "press", row: 0, col: 0 },
+			{ action: "drag", row: 1, col: 3 },
+		]);
 	} finally {
 		backend.stop();
 		surface.dispose();

@@ -14,6 +14,7 @@ import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
+import { defineWidget } from "../widgets";
 
 const kBase64 = Symbol("pi-tui.image.base64");
 
@@ -113,7 +114,15 @@ export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageR
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
 export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
 	if (cx.height === 0) return EMPTY_BLOCK;
-	return { rows: imageRows(node, cx, label)?.rows ?? [truncate(label, cx.width)] };
+	const picture = imageRows(node, cx, label);
+	const rows = picture?.rows ?? [truncate(label, cx.width)];
+	if (!node.handlers.onMouse || picture?.state !== "image") return { rows };
+	return { rows, hits: [{ node, row: 0, col: 0, width: picture.columns, height: rows.length }] };
 }
 
 definePainter("image", (node, cx) => paintImage(node, cx));
+defineWidget("image", {
+	mouse(node, mouse, at) {
+		return node.handlers.onMouse?.({ ...mouse, ...at }) ?? false;
+	},
+});
