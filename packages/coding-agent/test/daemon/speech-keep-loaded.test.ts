@@ -242,6 +242,63 @@ describe("daemon speech keepLoaded", () => {
 		expect(() => process.kill(pid, 0)).toThrow();
 	}, 30_000);
 
+	it("adopts a unit instead of replacing it when the conditional replacement names another generation", async () => {
+		const { table, client } = await startTable();
+		const opened = await open(table, client, true, SHORT_IDLE_MS);
+		const pid = opened.unit.pids[0]!;
+		await table.release(client, opened.lease!);
+
+		const second = connection();
+		const result = await table.open(second, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+			policy: { idleMs: SHORT_IDLE_MS },
+			replaceIf: { id: opened.unit.id, generation: "stale-generation" },
+		});
+
+		expect(result.created).toBe(false);
+		expect(result.unit.id).toBe(opened.unit.id);
+		expect(result.unit.pids).toEqual([pid]);
+		expect(unitById(table, opened.unit.id)).toMatchObject({ state: "ready", pids: [pid] });
+	}, 30_000);
+
+	it("adopts a unit another client leased after the idle inspection instead of replacing it", async () => {
+		const { table, client } = await startTable();
+		const opened = await open(table, client, true, SHORT_IDLE_MS);
+		const pid = opened.unit.pids[0]!;
+		await table.release(client, opened.lease!);
+		const inspected = unitById(table, opened.unit.id);
+
+		const other = connection();
+		const leased = await table.open(other, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+			policy: { idleMs: SHORT_IDLE_MS },
+		});
+		expect(leased.created).toBe(false);
+		expect(leased.unit.id).toBe(inspected.id);
+
+		const replacing = connection();
+		const result = await table.open(replacing, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+			policy: { idleMs: SHORT_IDLE_MS },
+			replaceIf: { id: inspected.id, generation: inspected.generation },
+		});
+
+		expect(result.created).toBe(false);
+		expect(result.unit.id).toBe(inspected.id);
+		expect(result.unit.pids).toEqual([pid]);
+		expect(unitById(table, inspected.id)).toMatchObject({ state: "ready", pids: [pid] });
+		expect(() => process.kill(pid, 0)).not.toThrow();
+	}, 30_000);
+
 	it("refuses a keep call with a non-boolean choice and leaves the unit as it was", async () => {
 		const { table, client } = await startTable();
 		const opened = await open(table, client, true, SHORT_IDLE_MS);

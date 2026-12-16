@@ -4,7 +4,7 @@
  * freed (its native memory released) once another model becomes the one in use. Driven through the worker's real
  * message handler with a fake native engine; no model files are needed.
  */
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
@@ -117,6 +117,7 @@ let clock = 0;
 let created: string[] = [];
 let pipelineCreations = 0;
 let disposedPipelines = 0;
+let statSpy: Mock<typeof fs.stat>;
 
 beforeEach(() => {
 	clock = performance.now();
@@ -126,9 +127,9 @@ beforeEach(() => {
 	spyOn(performance, "now").mockImplementation(() => clock);
 	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
 	spyOn(registry, "getSttModelSpec").mockImplementation(requested => specs.get(requested as registry.SttModelKey));
-	spyOn(modelCache, "sttModelFilesCached").mockResolvedValue(true);
+	spyOn(modelCache, "sttModelWarmFilesPresent").mockResolvedValue(true);
 	spyOn(fs, "mkdir").mockResolvedValue(undefined);
-	spyOn(fs, "stat").mockResolvedValue(presentFile);
+	statSpy = spyOn(fs, "stat").mockResolvedValue(presentFile);
 	spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cpu"]);
 	spyOn(runtime, "isSherpaRuntimeInstalled").mockResolvedValue(true);
 	spyOn(workerRuntime, "isTransformersRuntimeInstalled").mockResolvedValue(true);
@@ -181,7 +182,7 @@ describe("STT worker model residency", () => {
 	it("warm of a model whose files are not all on disk answers loaded=false and fetches or loads nothing", async () => {
 		const key = keyFor(FLUID);
 		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
-		spyOn(modelCache, "sttModelFilesCached").mockResolvedValue(false);
+		spyOn(modelCache, "sttModelWarmFilesPresent").mockResolvedValue(false);
 		const h = harness();
 
 		expect(await h.warm("w1", key)).toBe(false);
@@ -220,6 +221,100 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("w1", key)).toBe(false);
 		expect(created).toHaveLength(0);
 		expect(fetchSpy).not.toHaveBeenCalled();
+	}, 30_000);
+
+	it("warm of a partial sherpa cache skips without fetching when the loader finds a file missing", async () => {
+		const key = keyFor(FLUID);
+		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
+		statSpy.mockImplementation((async (file: string | URL | Buffer) => {
+			if (String(file).endsWith("encoder-model.int8.onnx")) {
+				throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+			}
+			return presentFile;
+		}) as unknown as typeof fs.stat);
+		const h = harness();
+
+		expect(await h.warm("w1", key)).toBe(false);
+		expect(created).toHaveLength(0);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	}, 30_000);
+
+	it("warm enforces cache-only loading at the transformer loader and restores its env", async () => {
+		const key = keyFor(WHISPER);
+		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
+		const seen: {
+			localFilesOnly: boolean | undefined;
+			allowLocalModels: boolean | undefined;
+			allowRemoteModels: boolean | undefined;
+		}[] = [];
+		const env: { allowLocalModels?: boolean; allowRemoteModels?: boolean } = {
+			allowLocalModels: false,
+			allowRemoteModels: true,
+		};
+		const transformers = {
+			env,
+			LogLevel: { ERROR: 0 },
+			pipeline: async (
+				_task: string,
+				_repo: string,
+				options: { local_files_only?: boolean; progress_callback?: unknown },
+			) => {
+				seen.push({
+					localFilesOnly: options.local_files_only,
+					allowLocalModels: env.allowLocalModels,
+					allowRemoteModels: env.allowRemoteModels,
+				});
+				expect(options.progress_callback).toBeUndefined();
+				throw new Error("local file missing");
+			},
+		};
+		const transformersLoad = spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		const h = harness();
+
+		expect(await h.warm("ww", key)).toBe(false);
+		expect(seen).toEqual([{ localFilesOnly: true, allowLocalModels: true, allowRemoteModels: false }]);
+		expect(env).toEqual({ allowLocalModels: false, allowRemoteModels: true });
+		expect(transformersLoad).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.anything(),
+			expect.anything(),
+			key,
+			expect.any(Function),
+			expect.objectContaining({ cacheOnly: true }),
+		);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	}, 30_000);
+
+	it("retires an expired model before loading its replacement", async () => {
+		const keyW = keyFor(WHISPER);
+		const keyB = keyFor(WHISPER);
+		const pipeline = Object.assign(async () => ({ text: "" }), {
+			dispose: async () => {
+				disposedPipelines++;
+			},
+			model: { generation_config: null },
+		});
+		const transformers = {
+			env: {},
+			LogLevel: { ERROR: 0 },
+			pipeline: async () => {
+				if (pipelineCreations === 1 && disposedPipelines === 0) {
+					throw new Error("device memory is still occupied by the expired model");
+				}
+				pipelineCreations++;
+				return pipeline;
+			},
+		};
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		const h = harness();
+		expect(await h.warm("ww", keyW)).toBe(true);
+		expect(pipelineCreations).toBe(1);
+
+		clock += 20 * 60_000;
+		expect(await h.warm("wb", keyB)).toBe(true);
+		expect(disposedPipelines).toBe(1);
+		expect(pipelineCreations).toBe(2);
+		expect(h.unloaded()).toContain(keyW);
 	}, 30_000);
 
 	it("frees a model unused for the idle window when another model is used, keeping the one used within it", async () => {

@@ -7,6 +7,7 @@ import {
 	errorMessage,
 	getTinyModelsCacheDir,
 	installRuntimeModuleResolver,
+	isRuntimeInstalled,
 	resolveRuntimeModule,
 	runAsBun,
 } from "@oh-my-pi/pi-utils";
@@ -231,6 +232,12 @@ async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: s
 	}
 }
 
+function onnxRuntimePackageDir(runtimeDir: string): string | null {
+	const nodeModules = path.join(runtimeDir, "node_modules");
+	const manifest = resolveRuntimeModule(nodeModules, `${ONNX_RUNTIME_NODE_PACKAGE}/package.json`);
+	return manifest ? path.dirname(manifest) : null;
+}
+
 /**
  * Repairs the compiled Transformers side runtime when CUDA was requested and
  * Bun skipped `onnxruntime-node`'s NuGet sidecar install.
@@ -240,11 +247,11 @@ export async function ensureOnnxRuntimeCudaProviders(
 	device = process.env.PI_TINY_DEVICE,
 ): Promise<void> {
 	if (!shouldInstallOnnxRuntimeCudaProviders(device)) return;
-	const nodeModules = path.join(runtimeDir, "node_modules");
-	const manifest = resolveRuntimeModule(nodeModules, `${ONNX_RUNTIME_NODE_PACKAGE}/package.json`);
-	if (!manifest)
+	const packageDir = onnxRuntimePackageDir(runtimeDir);
+	if (!packageDir) {
+		const nodeModules = path.join(runtimeDir, "node_modules");
 		throw new Error(`Unable to resolve ${ONNX_RUNTIME_NODE_PACKAGE} in compiled runtime at ${nodeModules}`);
-	const packageDir = path.dirname(manifest);
+	}
 	const binDir = path.join(packageDir, LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR);
 	const missing = await missingOnnxRuntimeCudaProviderFiles(binDir);
 	if (missing.length === 0) return;
@@ -411,16 +418,21 @@ export class MemoizedRuntime<T> {
 }
 
 /**
- * Whether the pinned Transformers.js runtime (with its onnxruntime-node package) is already installed at
- * `runtimeDir`: the same probe manifests `ensureRuntimeInstalled` checks, without installing anything. A background
- * warm-up asks this first so it never reaches the network to install.
+ * Whether the pinned Transformers.js runtime (with its onnxruntime-node package) and the CUDA provider sidecars
+ * required by `device` are already installed at `runtimeDir`: the same probe manifests `ensureRuntimeInstalled`
+ * checks, without installing anything. A background warm-up asks this first so it never reaches the network to
+ * install a runtime or repair CUDA sidecars.
  */
-export async function isTransformersRuntimeInstalled(runtimeDir: string): Promise<boolean> {
-	const nodeModules = path.join(runtimeDir, "node_modules");
-	const probes = [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE].map(probePackage =>
-		Bun.file(path.join(nodeModules, ...probePackage.split("/"), "package.json")).exists(),
-	);
-	return (await Promise.all(probes)).every(Boolean);
+export async function isTransformersRuntimeInstalled(
+	runtimeDir: string,
+	device = process.env.PI_TINY_DEVICE,
+): Promise<boolean> {
+	if (!(await isRuntimeInstalled(runtimeDir, [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE]))) return false;
+	if (!shouldInstallOnnxRuntimeCudaProviders(device)) return true;
+	const packageDir = onnxRuntimePackageDir(runtimeDir);
+	if (!packageDir) return false;
+	const binDir = path.join(packageDir, LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR);
+	return (await missingOnnxRuntimeCudaProviderFiles(binDir)).length === 0;
 }
 
 /**
@@ -434,37 +446,46 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 	requestId: string,
 	modelKey: K,
 	runtimeDir: () => string,
+	options: { cacheOnly?: boolean; device?: string } = {},
 ): Promise<T> {
 	return holder
 		.load(async () => {
-			const installedDir = await ensureRuntimeInstalled({
-				runtimeDir: runtimeDir(),
-				install: {
-					dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
-					trustedDependencies: ["onnxruntime-node"],
-				},
-				// A failed install can leave transformers extracted without onnxruntime-node
-				// (its postinstall downloads native binaries); probe both so it reinstalls.
-				probePackage: [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE],
-				onPhase: phase =>
-					transport.send({
-						type: "progress",
-						id: requestId,
-						event: {
-							modelKey,
-							status: phase,
-							name: `${TRANSFORMERS_PACKAGE}@${TRANSFORMERS_VERSION}`,
-						},
-					}),
-			});
+			let installedDir: string;
 			let cudaRepairError: string | undefined;
-			try {
-				await ensureOnnxRuntimeCudaProviders(installedDir);
-			} catch (repairError) {
-				// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
-				// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
-				// diagnostics attached to the runtime metadata.
-				cudaRepairError = errorMessage(repairError);
+			if (options.cacheOnly) {
+				installedDir = runtimeDir();
+				if (!(await isTransformersRuntimeInstalled(installedDir, options.device))) {
+					throw new Error(`Runtime is not installed at ${installedDir}`);
+				}
+			} else {
+				installedDir = await ensureRuntimeInstalled({
+					runtimeDir: runtimeDir(),
+					install: {
+						dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
+						trustedDependencies: ["onnxruntime-node"],
+					},
+					// A failed install can leave transformers extracted without onnxruntime-node
+					// (its postinstall downloads native binaries); probe both so it reinstalls.
+					probePackage: [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE],
+					onPhase: phase =>
+						transport.send({
+							type: "progress",
+							id: requestId,
+							event: {
+								modelKey,
+								status: phase,
+								name: `${TRANSFORMERS_PACKAGE}@${TRANSFORMERS_VERSION}`,
+							},
+						}),
+				});
+				try {
+					await ensureOnnxRuntimeCudaProviders(installedDir);
+				} catch (repairError) {
+					// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
+					// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
+					// diagnostics attached to the runtime metadata.
+					cudaRepairError = errorMessage(repairError);
+				}
 			}
 			const entry = await prepareInstalledRuntime(installedDir, TRANSFORMERS_PACKAGE);
 			const require_ = createRequire(entry);

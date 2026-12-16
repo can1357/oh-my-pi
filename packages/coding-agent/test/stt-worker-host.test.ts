@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as daemonClientModule from "../src/daemon/client";
 import { daemonBuildId } from "../src/daemon/build";
 import {
+	FrameDecoder,
 	SPEECH_INFO_METHOD,
 	SPEECH_KEEP_METHOD,
 	SPEECH_MODULE_KIND,
@@ -49,31 +50,58 @@ function snapshot(overrides: Partial<UnitSnapshot> = {}): UnitSnapshot {
 	};
 }
 
+interface FakeTunnel extends DaemonTunnel {
+	headers: Record<string, unknown>[];
+	closeFromDaemon(reason?: string): void;
+}
+
 interface FakeDaemon {
 	client: DaemonClient;
 	openRequests: OpenRequest[];
 	keepCalls: { keepLoaded: boolean; unitId: string }[];
+	tunnels: FakeTunnel[];
+	closeTunnels(reason?: string): void;
 	reconnect(): void;
 }
 
-function fakeDaemon(options: { version?: number; build?: string; units?: UnitSnapshot[] } = {}): FakeDaemon {
+function fakeDaemon(
+	options: { version?: number; build?: string; units?: UnitSnapshot[]; keepGate?: Promise<void> } = {},
+): FakeDaemon {
 	const openRequests: OpenRequest[] = [];
 	const keepCalls: { keepLoaded: boolean; unitId: string }[] = [];
 	const reconnectSinks = new Set<() => void>();
+	const tunnels: FakeTunnel[] = [];
 	const welcome: DaemonWelcome = {
 		v: 1,
 		daemon: { pid: 1, build: daemonBuildId(), startedAt: 0 },
 		caps: { [SPEECH_MODULE_KIND]: options.version ?? SPEECH_MODULE_VERSION },
 	};
-	const tunnelFor = (unit: UnitSnapshot): DaemonTunnel => ({
-		unit,
-		send: () => true,
-		drained: () => Promise.resolve(),
-		start: () => {},
-		close: () => {},
-		ref() {},
-		unref() {},
-	});
+	const tunnelFor = (unit: UnitSnapshot): FakeTunnel => {
+		const headers: Record<string, unknown>[] = [];
+		const decoder = new FrameDecoder();
+		let onClose: ((reason: string | null) => void) | undefined;
+		const tunnel: FakeTunnel = {
+			unit,
+			headers,
+			send: data => {
+				const chunk = typeof data === "string" ? new TextEncoder().encode(data) : data;
+				decoder.push(chunk, frame => headers.push(frame.header));
+				return true;
+			},
+			drained: () => Promise.resolve(),
+			start: (_onData, close) => {
+				onClose = close;
+			},
+			close: () => {},
+			ref() {},
+			unref() {},
+			closeFromDaemon: reason => {
+				onClose?.(reason ?? null);
+			},
+		};
+		tunnels.push(tunnel);
+		return tunnel;
+	};
 	const client = {
 		welcome,
 		request: async (operation: { op: string }) => {
@@ -107,6 +135,7 @@ function fakeDaemon(options: { version?: number; build?: string; units?: UnitSna
 				const keepLoaded =
 					params !== null && typeof params === "object" && "keepLoaded" in params ? params.keepLoaded : undefined;
 				if (typeof keepLoaded === "boolean") keepCalls.push({ keepLoaded, unitId });
+				await options.keepGate;
 				return null;
 			}
 			throw new Error(`unexpected speech method ${module}/${method}`);
@@ -125,6 +154,10 @@ function fakeDaemon(options: { version?: number; build?: string; units?: UnitSna
 		client: client as unknown as DaemonClient,
 		openRequests,
 		keepCalls,
+		tunnels,
+		closeTunnels: reason => {
+			for (const tunnel of tunnels) tunnel.closeFromDaemon(reason);
+		},
 		reconnect: () => {
 			for (const sink of Array.from(reconnectSinks)) sink();
 		},
@@ -144,7 +177,12 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-function startClient(options?: { version?: number; build?: string; units?: UnitSnapshot[] }): SttClient {
+function startClient(options?: {
+	version?: number;
+	build?: string;
+	units?: UnitSnapshot[];
+	keepGate?: Promise<void>;
+}): SttClient {
 	if (options) fake = fakeDaemon(options);
 	vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(fake.client);
 	const client = new SttClient();
@@ -212,7 +250,7 @@ describe("speech worker host", () => {
 		const client = startClient({ units: [stale], build: "1.0.0+1" });
 		const ping = client.ping(5_000).catch(() => {});
 		for (let i = 0; i < 3; i++) await nextTurn();
-		expect(fake.openRequests[0]?.replace).toBe(true);
+		expect(fake.openRequests[0]?.replaceIf).toEqual({ id: "u1", generation: "g1" });
 		await client.terminate();
 		await ping;
 
@@ -223,8 +261,80 @@ describe("speech worker host", () => {
 		const second = startClient({ units: [busy], build: "1.0.0+1" });
 		const ping2 = second.ping(5_000).catch(() => {});
 		for (let i = 0; i < 3; i++) await nextTurn();
-		expect(fake.openRequests[0]?.replace).toBe(false);
+		expect(fake.openRequests[0]?.replaceIf).toBeUndefined();
 		await second.terminate();
 		await ping2;
+	}, 30_000);
+
+	it("notifies and opens a fresh unit after the worker tunnel closes before the daemon reconnects", async () => {
+		const client = startClient({});
+		const lost = vi.fn();
+		client.onWorkerLost(lost);
+		client.syncKeepLoaded(true);
+		const ping = client.ping(5_000).catch(() => {});
+		for (let i = 0; i < 3; i++) await nextTurn();
+		expect(fake.openRequests).toHaveLength(1);
+		expect(fake.tunnels).toHaveLength(1);
+
+		// A daemon shutdown stops the speech worker before closing the control connection.
+		fake.closeTunnels("daemon shutting down");
+		for (let i = 0; i < 3; i++) await nextTurn();
+		expect(lost).not.toHaveBeenCalled();
+
+		fake.reconnect();
+		for (let i = 0; i < 3; i++) await nextTurn();
+		expect(lost).toHaveBeenCalledTimes(1);
+
+		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 4; i++) await nextTurn();
+		expect(fake.openRequests).toHaveLength(2);
+		expect(fake.openRequests[1]?.params).toMatchObject({ keepLoaded: true });
+		await client.terminate();
+		await Promise.all([ping, warm]);
+	}, 30_000);
+
+	it("a warm aborted while the daemon version lookup is pending never opens the worker", async () => {
+		const pending = Promise.withResolvers<DaemonClient>();
+		fake = fakeDaemon({});
+		vi.spyOn(daemonClientModule, "daemonClient").mockReturnValue(pending.promise);
+		const client = new SttClient();
+		clients.push(client);
+		const abort = new AbortController();
+		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal });
+		void warm.catch(() => {});
+		await nextTurn();
+		abort.abort();
+		await expect(warm).rejects.toMatchObject({ name: "AbortError" });
+		pending.resolve(fake.client);
+		await nextTurn();
+		expect(fake.openRequests).toHaveLength(0);
+		expect(fake.keepCalls).toEqual([]);
+	}, 30_000);
+
+	it("serializes sends behind a pending keep-policy alignment so stream frames stay in order", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ keepGate: gate.promise });
+		client.syncKeepLoaded(false);
+		const ping = client.ping(5_000).catch(() => {});
+		for (let i = 0; i < 3; i++) await nextTurn();
+		expect(fake.openRequests).toHaveLength(1);
+
+		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 5 && !fake.keepCalls.some(call => call.keepLoaded); i++) await nextTurn();
+		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: true, unitId: "u1" });
+		const sentBefore = fake.tunnels[0]?.headers.length ?? 0;
+
+		const stream = client.startStream("gigaam-multilingual-v2");
+		stream.pushAudio(Float32Array.of(1));
+		const stopped = stream.stop().catch(() => "");
+		for (let i = 0; i < 3; i++) await nextTurn();
+		expect(fake.tunnels[0]?.headers.length).toBe(sentBefore);
+
+		gate.resolve();
+		for (let i = 0; i < 6; i++) await nextTurn();
+		const types = (fake.tunnels[0]?.headers ?? []).slice(sentBefore).map(header => header.type);
+		expect(types).toEqual(["warm", "stream_start", "stream_audio", "stream_stop"]);
+		await client.terminate();
+		await Promise.all([ping, warm, stopped]);
 	}, 30_000);
 });

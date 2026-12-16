@@ -1,3 +1,4 @@
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { SPEECH_MODULE_VERSION } from "../daemon/modules/speech-frames";
 import { type ModelWorkerMessage, ModelWorkerHost } from "../subprocess/model-worker-host";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
@@ -154,7 +155,10 @@ export class SttClient {
 	async warmModel(modelKey: SttModelKey, options: SttWarmOptions = {}): Promise<boolean> {
 		options.signal?.throwIfAborted();
 		if (options.keepLoaded !== undefined) this.#host.setKeepLoaded(options.keepLoaded);
-		if ((await this.#host.speechModuleVersion()) < SPEECH_MODULE_VERSION) return false;
+		const version = await untilAborted(options.signal, () => this.#host.speechModuleVersion());
+		// The signal may abort while the daemon connection/version lookup is pending: never open the worker then.
+		options.signal?.throwIfAborted();
+		if (version < SPEECH_MODULE_VERSION) return false;
 		const limit = AbortSignal.timeout(WARM_TIMEOUT_MS);
 		const signal = options.signal;
 		return this.#host.request<boolean>(
