@@ -61,7 +61,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-winreg.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -85,4 +84,7 @@ name = "memory"
 harness = false
 [[bench]]
 name = "sys_spawn"
+harness = false
+[[bench]]
+name = "warm_python"
 harness = false

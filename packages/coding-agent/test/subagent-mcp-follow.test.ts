@@ -36,7 +36,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 	const sessions: AgentSession[] = [];
 
 	beforeEach(async () => {
-		dir = await TempDir.create("@omp-subagent-mcp-follow-");
+		dir = await TempDir.create("omp-subagent-mcp-follow-");
 		authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		manager = new MCPManager(dir.path(), async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));

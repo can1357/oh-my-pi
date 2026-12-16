@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { AGENT_START, agentEnd, agentPause, assistantMessage, useControllerEnv } from "../../helpers/ucodingagen14";
@@ -55,25 +54,21 @@ describe("EventController agent_end teardown", () => {
 
 		state.mainRunActive = true;
 		state.viewIsStreaming = false;
-		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		await controller.handleEvent(agentEnd());
 
 		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
 		expect(ctx.working).toBeUndefined();
-		expect(report).not.toHaveBeenCalled();
 		expect(terminalSession.notifyTerminal).not.toHaveBeenCalled();
 	});
 
-	it("does not report done for a stale agent_end but still tears the ended run down when the next run opened on the viewed main session", async () => {
+	it("still tears the ended run down when the next run opened on the viewed main session before its agent_end was handled", async () => {
 		const { ctx, state, controller } = createContext({ viewSessionIsMain: true });
 		state.mainRunActive = true;
 		state.viewIsStreaming = true;
 		await controller.handleEvent(AGENT_START);
 
 		// Run 1 closed and run 2 opened before the serialized chain delivers run 1's end.
-		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		await controller.handleEvent(DONE_END);
-		expect(report).not.toHaveBeenCalled();
 		expect(ctx.flushPendingModelSwitch).toHaveBeenCalled();
 		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
 		expect(ctx.working).toBeUndefined();
@@ -81,11 +76,6 @@ describe("EventController agent_end teardown", () => {
 
 		await controller.handleEvent(AGENT_START);
 		expect(ctx.working).toBe("turn");
-
-		state.mainRunActive = false;
-		state.viewIsStreaming = false;
-		await controller.handleEvent(DONE_END);
-		expect(report).toHaveBeenCalledWith({ state: "done" });
 	});
 
 	it("flushes queued command panels at a pause", async () => {

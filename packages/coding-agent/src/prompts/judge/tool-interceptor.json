@@ -37,7 +37,7 @@
 		"tools": ["eval"],
 		"suggestedTool": "write",
 		"pattern": "(?:^|[^\\w.])write\\s*\\(|\\.\\s*write_(?:text|bytes)\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\([^()\\n]*,\\s*(?:mode\\s*=\\s*)?(?:[\"'][waxWAX][^\"']*[\"']|[\"'][^\"']*\\+[^\"']*[\"'])|\\bBun\\.write\\s*\\(|\\b(?:writeFile|appendFile)(?:Sync)?\\s*\\(",
-		"instructions": "Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as out://, local://, or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?",
+		"instructions": "Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as local:// or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?",
 		"message": "Use the `write` or `edit` tool instead of writing or modifying workspace text files in `eval`."
 	}
 }

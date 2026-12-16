@@ -13,7 +13,7 @@ let banksDir: string;
 let mainDbPath: string;
 
 beforeAll(async () => {
-	rootDir = await TempDir.create("@mnemopi-bank-derivation-");
+	rootDir = await TempDir.create("mnemopi-bank-derivation-");
 	dbDir = rootDir.join("mnemopi");
 	banksDir = path.join(dbDir, "banks");
 	await fs.mkdir(banksDir, { recursive: true });
@@ -40,7 +40,7 @@ function createBankFixture(bank: string, metadataRows: readonly Record<string, u
 describe("computeMnemopiBankScope (#2412)", () => {
 	// An ancestor `.git` appearing or disappearing used to repoint the same cwd to another bank.
 	it("returns the same per-project bank for one cwd regardless of git state", async () => {
-		await using baseDir = await TempDir.create("@mnemopi-stable-bank-");
+		await using baseDir = await TempDir.create("mnemopi-stable-bank-");
 		const project = baseDir.join("projects", "omp-workstation");
 		await fs.mkdir(project, { recursive: true });
 		const bank = () => computeMnemopiBankScope(undefined, project, "per-project").bank;
@@ -82,6 +82,55 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 		]);
 		const extended = extendRecallWithLegacyBanks(["active-bank"], mainDbPath, childCwd);
 		expect(extended).not.toContain("mixed-cwd-legacy");
+	});
+});
+
+describe("legacy WAL bank recall (#16694)", () => {
+	it("does not create databases in empty bank directories", async () => {
+		await using dir = await TempDir.create("mnemopi-missing-bank-");
+		const bankDir = dir.join("banks", "empty");
+		await fs.mkdir(bankDir, { recursive: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), dir.join("project"))).toEqual(["active"]);
+		expect(await fs.readdir(bankDir)).toEqual([]);
+	});
+
+	it("recalls a checkpointed WAL bank without sidecar files", async () => {
+		await using dir = await TempDir.create("mnemopi-wal-recall-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+		} finally {
+			db.close();
+		}
+		await fs.rm(`${bankPath}-wal`, { force: true });
+		await fs.rm(`${bankPath}-shm`, { force: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).toContain("legacy");
+	});
+
+	it("does not recall a bank with another cwd in a live WAL", async () => {
+		await using dir = await TempDir.create("mnemopi-live-wal-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd: dir.join("other") })]);
+			expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).not.toContain("legacy");
+		} finally {
+			db.close();
+		}
 	});
 });
 

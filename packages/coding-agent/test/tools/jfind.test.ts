@@ -26,10 +26,12 @@ import {
 	windows,
 } from "@oh-my-pi/pi-coding-agent/tools/jfind/passages";
 import { ReadTextError, readText } from "@oh-my-pi/pi-coding-agent/tools/jfind/text";
-import { eligibleFile, renderTree, resolveSearchRoot } from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
+import * as jfindTree from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
 import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
+import * as natives from "@oh-my-pi/pi-natives";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { rejectionOf } from "../helpers/rejection";
@@ -141,7 +143,7 @@ describe("jfind tree", () => {
 			[".github/ci.yml", 10, true, true],
 			["src/empty.ts", 0, true, false],
 		] as const) {
-			expect(eligibleFile(rel, size, hidden)).toBe(eligible);
+			expect(jfindTree.eligibleFile(rel, size, hidden)).toBe(eligible);
 		}
 	});
 
@@ -151,7 +153,7 @@ describe("jfind tree", () => {
 			{ path: "/r/README.md", rel: "README.md", size: 12 },
 			{ path: "/r/src/two.rs", rel: "src/two.rs", size: 3 * 1024 * 1024 },
 		];
-		expect(renderTree(entries, i => `e${String(i).padStart(3, "0")}`)).toBe(
+		expect(jfindTree.renderTree(entries, i => `e${String(i).padStart(3, "0")}`)).toBe(
 			[
 				"# e001 README.md (12 B)",
 				"",
@@ -379,7 +381,8 @@ describe("jfind cascade", () => {
 
 	it("reports unavailable with fair literal fallback rows, not an empty result, when every judge request fails", async () => {
 		const dense = Array.from({ length: 50 }, (_, i) => `export const refreshToken${i} = ${i};`).join("\n");
-		const single = await tree({ "auth.ts": "export function refreshToken() { return 1; }\n" });
+		const source = "\t  return\trefreshToken(); \t";
+		const single = await tree({ "auth.ts": `${source}\n` });
 		const crowded = await tree({
 			"dense.ts": `${dense}\n`,
 			"sparse.ts": "export function refreshToken() { return 1; }\n",
@@ -395,11 +398,9 @@ describe("jfind cascade", () => {
 		const text = firstText(result);
 		expect(text).toStartWith('find unavailable for "token refresh"');
 		expect(text).not.toContain("no hits");
-		expect(result.details?.lexicalFallback).toEqual([
-			{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
-		]);
+		expect(result.details?.lexicalFallback).toEqual([{ rel: "auth.ts", line: 1, snippet: source }]);
 		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
-		expect(text).toContain("auth.ts:1");
+		expect(text).toContain(`auth.ts:1  ${source}`);
 
 		// 51 matching lines across two files fill the 20-row cap, and both files contribute.
 		const fallback = (await search(crowded)).details?.lexicalFallback ?? [];
@@ -415,7 +416,7 @@ describe("jfind cascade", () => {
 	});
 
 	/** Cascades over `body` as one explicitly named file; verification hits passages naming the owner. */
-	async function namedFile(body: string) {
+	async function namedFile(body: string, spotlight?: CascadeSpotlight) {
 		const dir = await tree({ "authority.md": body });
 		const judge = new FakeJudge((request, key) =>
 			waveOf(request) === "file" &&
@@ -429,6 +430,7 @@ describe("jfind cascade", () => {
 			query: "who is in charge of the quarterly rollout?",
 			extraKeywords: [],
 			judge,
+			spotlight,
 			includeHidden: false,
 		});
 		return { judge, search };
@@ -439,8 +441,10 @@ describe("jfind cascade", () => {
 		const body = Array.from({ length: 30 }, (_, i) =>
 			i === 29 ? "The Production Planning team signs off on the release." : `section ${i}: ${"x".repeat(4090)}`,
 		).join("\n");
-		const { judge, search } = await namedFile(body);
+		const { spotlight, requests } = fakeSpotlight(() => []);
+		const { judge, search } = await namedFile(body, spotlight);
 		const result = await search;
+		expect(requests).toHaveLength(0);
 		expect(result.hits).toHaveLength(1);
 		expect(result.hits[0]!.contentScore).toBe(0.9);
 		expect(judge.requests.every(request => waveOf(request) === "file")).toBe(true);
@@ -497,7 +501,7 @@ describe("jfind cascade", () => {
 
 	it("resolves URL scopes in place and rejects unknown docs, range selectors, http URLs, and lists", async () => {
 		const filesystem = urlFs(process.cwd());
-		const resolve = (scope: string) => resolveSearchRoot(filesystem, scope, process.cwd());
+		const resolve = (scope: string) => jfindTree.resolveSearchRoot(filesystem, scope, process.cwd());
 		expect(await resolve("omp://")).toEqual({ path: "omp://", type: "directory" });
 		expect(await resolve("omp://tools/read.md")).toMatchObject({ path: "omp://tools/read.md", type: "file" });
 		for (const [scope, error] of [
@@ -514,7 +518,7 @@ describe("jfind cascade", () => {
 		const filesystem = urlFs(process.cwd());
 		const query = { query: "read the contents of a file by path", extraKeywords: ["read"] };
 
-		const single = await resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
+		const single = await jfindTree.resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
 		const one = await runCascade({
 			root: single,
 			filesystem,
@@ -526,7 +530,7 @@ describe("jfind cascade", () => {
 		expect(one.hits.map(hit => resolveSearchResultPath(single.path, hit.rel))).toEqual(["omp://tools/read.md"]);
 
 		const docs = new Set(((await InternalUrlRouter.instance().complete("omp", "")) ?? []).map(entry => entry.value));
-		const root = await resolveSearchRoot(filesystem, "omp://", process.cwd());
+		const root = await jfindTree.resolveSearchRoot(filesystem, "omp://", process.cwd());
 		const judge = new FakeJudge((request, key) => {
 			const state = stateOf(request);
 			if ("tree" in state) return String(state.tree).includes(`${key} read.md`) ? 0.9 : 0.1;
@@ -576,6 +580,137 @@ describe("jfind cascade", () => {
 		setImmediate(tick.resolve);
 		return tick.promise;
 	};
+
+	function stubPhaseTimeout() {
+		let phase: AbortController;
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+			phase = new AbortController();
+			return phase.signal;
+		});
+		return () => phase.abort();
+	}
+
+	it("keeps streamed keyword counts when a stalled scan reaches its share of the deadline", async () => {
+		const dir = await fillerTree();
+		const expire = stubPhaseTimeout();
+		const finish = Promise.withResolvers<void>();
+		vi.spyOn(natives, "grep").mockImplementation(async options => {
+			options.onMatches!([{ path: fillerName(29), lineNumber: 1, line: "token" }]);
+			await Promise.resolve();
+			expire();
+			options.onMatches!([{ path: fillerName(28), lineNumber: 1, line: "token token" }]);
+			// Ignore cancellation until verification has finished, then deliver one last batch.
+			await finish.promise;
+			options.onMatches!([{ path: fillerName(27), lineNumber: 1, line: "token" }]);
+			throw new Error("scan cancelled");
+		});
+		const result = await cascade(dir, {
+			judge: new FakeJudge(request => (stateOf(request).file === fillerName(29) ? 1 : 0.5)),
+			deadline: new AbortController().signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		finish.resolve();
+		await macrotask();
+		expect(result.coverage).toBe("partial");
+		expect(result.ranking.read[0]).toBe(fillerName(29));
+		expect(result.hits[0]?.rel).toBe(fillerName(29));
+		expect(result.stats.failed).toBe(0);
+	});
+
+	it.each(["tree", "files"])("reserves verification time when %s ranking stalls", async wave => {
+		const dir = await tree({ "token.ts": "export const token = 1;\n" });
+		const expire = stubPhaseTimeout();
+		const deadline = new AbortController();
+		const answers = new FakeJudge(request => {
+			if (waveOf(request) !== wave) return 0.9;
+			// A judge that ignores cancellation must not veto a later verification.
+			expire();
+			return 0;
+		});
+		const result = await cascade(dir, {
+			judge: answers,
+			deadline: deadline.signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(result.hits.map(hit => hit.rel)).toEqual(["token.ts"]);
+		expect(result.coverage).toBe("partial");
+		expect(result.stats).toMatchObject({ failed: 0, expired: 1 });
+		expect(result.timeout).toBeUndefined();
+	});
+
+	it("skips sketch routing when no filename batch answers in time, leaving verification the rest", async () => {
+		const dir = await tree({ "token.ts": "export const token = 1;\n", "parse.ts": "export const tokenParse = 2;\n" });
+		const expire = stubPhaseTimeout();
+		const answers = new FakeJudge(request => {
+			if (waveOf(request) === "tree") expire();
+			return 0.9;
+		});
+		const result = await cascade(dir, {
+			judge: answers,
+			deadline: new AbortController().signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(countWave(answers, "files")).toBe(0);
+		expect(result.hits.map(hit => hit.rel).sort()).toEqual(["parse.ts", "token.ts"]);
+		expect(result.stats.failures).toContain("sketches: skipped: the judge answered no filename batch in time");
+	});
+
+	it("shares judge request slots across concurrent searches", async () => {
+		const dir = await fillerTree();
+		const judge = new FakeJudge(() => 0.9);
+		const slots = new Semaphore(3);
+		const results = await Promise.all([cascade(dir, { judge, slots }), cascade(dir, { judge, slots })]);
+		expect(judge.peak).toBe(3);
+		for (const result of results) expect(result.coverage).toBe("complete");
+	});
+
+	/** Only the named file can finish before the deadline, and only if it gets a worker immediately. */
+	function verifyBeforeDeadline(dir: string, judge: Judge, fastFile: string) {
+		const deadline = new AbortController();
+		const verifyJudge = new FakeJudge(() => 1);
+		const verify = verifyJudge.judge.bind(verifyJudge);
+		vi.spyOn(verifyJudge, "judge").mockImplementation(async request => {
+			if (stateOf(request).file === fastFile) return verify(request);
+			await macrotask();
+			deadline.abort();
+			throw new Error("interrupted");
+		});
+		return cascade(dir, { judge, verifyJudge, deadline: deadline.signal });
+	}
+
+	it("verifies a strong match before weaker batches from the top file occupy all 16 workers", async () => {
+		// Eight batches from large.ts would put the ninth other file in slot 17.
+		const padding = "x".repeat(4096);
+		const files: Record<string, string> = { "large.ts": `${padding}\n`.repeat(23) + `best${padding}` };
+		for (let i = 0; i < 9; i++) files[fillerName(i)] = "strong";
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) === "tree") return 0.5;
+			const [, text] = (stateOf(request).passages as Record<string, [string, string]>)[key]!;
+			if (text.includes("best")) return 0.99;
+			return text.includes("strong") ? 0.9 : 0.45;
+		});
+		const result = await verifyBeforeDeadline(await tree(files), judge, fillerName(8));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(8)]);
+		expect(result.timeout).toEqual({ verified: 1, passages: 33 });
+	});
+
+	it("verifies strong sketches before an unanswered batch can exhaust the deadline or passage cap", async () => {
+		// 60 windows. The first 46 lose their sketch request, including the first 15 files.
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 20; i++) files[fillerName(i)] = `${"x".repeat(4095)}\n`.repeat(3);
+		const dir = await tree(files);
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) === "tree") return 0.5;
+			const state = stateOf(request);
+			const names = state.files as Record<string, string>;
+			if (names.f0) return new Error("sketch batch lost");
+			const [id] = (state.passages as Record<string, [string, string]>)[key]!;
+			return names[id] === fillerName(19) ? 0.95 : 0.6;
+		});
+		const result = await verifyBeforeDeadline(dir, judge, fillerName(19));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(19)]);
+		expect(result.timeout).toEqual({ verified: 3, passages: 40 });
+	});
 
 	it("returns the hits verified before find's deadline, marked partial", async () => {
 		const dir = await tree({
@@ -637,6 +772,37 @@ describe("jfind cascade", () => {
 		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 	});
 
+	it("reports a judge too slow for every wave as a timeout, not as failed requests", async () => {
+		const dir = await tree({ "a.ts": "export function refreshToken() { return 1; }\n" });
+		const deadline = new AbortController();
+		const waves: AbortController[] = [];
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+			if (ms === 90_000) return deadline.signal;
+			const wave = new AbortController();
+			waves.push(wave);
+			return ms > 1_000 ? wave.signal : realTimeout(ms);
+		});
+		// The judge never answers: filename ranking's time share runs out (so sketch routing is skipped),
+		// then find's deadline fires during verification.
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+			if (waveOf(request) === "file") deadline.abort();
+			else waves.at(-1)!.abort();
+			throw new Error("request aborted");
+		});
+		const result = await findTool(dir, { "find.timeoutMs": 90_000 }).execute("x", {
+			query: "token refresh",
+			grep_keywords: [],
+		});
+		expect(result.details?.coverage).toBe("partial");
+		expect(result.details?.stats).toMatchObject({ requests: 1, failed: 0, expired: 1 });
+		expect(result.details?.timeout).toEqual({ verified: 0, passages: 1 });
+		const text = firstText(result);
+		expect(text).toContain("before any passage was verified (the judge answered no request in time)");
+		expect(text).not.toContain("judge requests failed");
+		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
+	});
+
 	it("rejects a caller abort during verification even when the deadline fired too", async () => {
 		const dir = await tree({ "a.ts": "export function refreshToken() { return 1; }\n" });
 		const caller = new AbortController();
@@ -653,10 +819,12 @@ describe("jfind cascade", () => {
 		expect(error).toBeInstanceOf(ToolAbortError);
 	});
 
-	/** 30 lexically identical files, so the two lexical picks are `filler0.ts` and `filler1.ts` (path order). */
-	async function fillerTree(): Promise<string> {
+	const fillerName = (i: number) => `filler${String(i).padStart(3, "0")}.ts`;
+
+	/** Lexically tied files; lexical rank breaks ties in path order. */
+	async function fillerTree(count = 30): Promise<string> {
 		const files: Record<string, string> = {};
-		for (let i = 0; i < 30; i++) files[`filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		for (let i = 0; i < count; i++) files[fillerName(i)] = `export const filler${i} = ${i};\n`;
 		return tree(files);
 	}
 
@@ -687,43 +855,92 @@ describe("jfind cascade", () => {
 	});
 
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
-		const dir = await fillerTree();
-		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 100));
-		const judge = new FakeJudge(() => 0.1);
+		const dir = await fillerTree(180);
+		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 180));
+		const judge = new FakeJudge(request =>
+			waveOf(request) === "file" && stateOf(request).file !== fillerName(179) ? 0.1 : 0.9,
+		);
 		const result = await cascade(dir, { judge, spotlight });
 
 		expect(requests).toHaveLength(1);
 		expect(countWave(judge, "tree")).toBe(0);
-		const expected = ["filler0.ts", "filler1.ts"];
-		for (let i = 29; expected.length < 20; i--) expected.push(`filler${i}.ts`);
+		const expected = [fillerName(0), fillerName(1)];
+		for (let i = 179; expected.length < 20; i--) expected.push(fillerName(i));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(179)]);
 		expect(result.ranking.read).toEqual(expected);
 		expect(result.ranking).toMatchObject({
 			ranker: "spotlight",
-			candidates: 30,
-			judgeRequestsSaved: 1,
+			candidates: 180,
+			judgeRequestsSaved: 2,
 			spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
 		});
 		expect(result.ranking.spotlight?.error).toBeUndefined();
-		expect(result.stats.judged).toBe(30);
+		expect(result.stats.judged).toBe(180);
 		expect(result.stats.failures).toEqual([]);
 	});
 
+	it("fits an oversized listing in one path-ordered request, keeping the strongest lexical names", async () => {
+		const dir = await tree({ "sample.ts": "irrelevant source\n" });
+		const file = path.join(dir, "sample.ts");
+		const prefix = `${"界".repeat(75)}/`.repeat(3);
+		const names = Array.from({ length: 5000 }, (_, i) => `${prefix}${String(i).padStart(4, "0")}.ts`);
+		names.push("高/token-parsing.ts"); // last in path order, first by lexical score
+		vi.spyOn(jfindTree, "listFiles").mockResolvedValue(names.map(rel => ({ rel, path: file, size: 18 })));
+		const { spotlight, requests } = fakeSpotlight(request => request.items.map(() => 0));
+		const result = await cascade(dir, { judge: new FakeJudge(() => 0.1), spotlight });
+
+		expect(requests).toHaveLength(1);
+		const items = requests[0]!.items;
+		// UTF-8 bytes aren't tokens: this listing still fits far more than a megabyte of multibyte names.
+		expect(Buffer.byteLength(items.join("\n"))).toBeGreaterThan(1_048_576);
+		expect(items.length).toBeLessThan(names.length);
+		expect(items).toEqual([...names.slice(0, items.length - 1), names.at(-1)!]);
+		expect(result.ranking.read[0]).toBe(names.at(-1)!);
+		expect(result.stats).toMatchObject({ listed: names.length, judged: items.length });
+		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 2 });
+	});
+
+	it("times out Spotlight before the find deadline so the judge can still return hits", async () => {
+		const dir = await tree({ "match.ts": "export const match = 1;\n" });
+		const expire = stubPhaseTimeout();
+		const { spotlight } = fakeSpotlight(() => {
+			expire();
+			return new Error("ranking cancelled");
+		});
+		const result = await cascade(dir, {
+			judge: new FakeJudge(() => 0.9),
+			spotlight,
+			deadline: new AbortController().signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(result.ranking.spotlight?.error).toContain("no answer within");
+		expect(result.ranking.ranker).toBe("judge");
+		expect(result.coverage).toBe("complete");
+		expect(result.hits.map(hit => hit.rel)).toEqual(["match.ts"]);
+	});
+
 	it("falls back to the judge's filename ranking when Spotlight fails, and reports the failure", async () => {
-		const dir = await fillerTree();
+		const dir = await fillerTree(180);
 		const { spotlight } = fakeSpotlight(
 			() => new SpotlightError("spotlight HTTP 503: unavailable", 503, "unavailable"),
 		);
-		// The judge favors low-numbered files, the opposite of the Spotlight test above.
+		// The judge should find 127, not 179: only its top 128 lexical candidates are sent.
 		const judge = new FakeJudge((request, key) => {
 			if (waveOf(request) !== "tree") return 0.1;
 			const name = new RegExp(`${key} (filler\\d+\\.ts)`).exec(String(stateOf(request).tree))![1]!;
-			return 1 - fillerNumber(name) / 100;
+			return fillerNumber(name) / 180;
 		});
 		const result = await cascade(dir, { judge, spotlight });
 
-		expect(countWave(judge, "tree")).toBe(1);
-		expect(result.ranking.read).toEqual(Array.from({ length: 20 }, (_, i) => `filler${i}.ts`));
-		expect(result.ranking).toMatchObject({ ranker: "judge", judgeRequestsSaved: 0 });
+		const batches = judge.requests.filter(request => waveOf(request) === "tree");
+		expect(batches.map(batch => Object.keys(batch.questions).length)).toEqual([64, 64]);
+		expect(result.ranking.read).toEqual([
+			fillerName(0),
+			fillerName(1),
+			...Array.from({ length: 18 }, (_, i) => fillerName(127 - i)),
+		]);
+		expect(result.ranking).toMatchObject({ ranker: "judge", candidates: 128, judgeRequestsSaved: 0 });
+		expect(result.stats.judged).toBe(128);
 		expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
 		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
 		// The judge took over, so the search itself is complete.

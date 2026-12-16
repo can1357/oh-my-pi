@@ -10,23 +10,37 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
+import { AgentSideConnection, type AnyMessage, type RequestPermissionRequest } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
 	ClientBridge,
+	ClientBridgePermissionOption,
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
@@ -35,16 +49,23 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
 let callSeq = 0;
 const authStorages: AuthStorage[] = [];
 const openDialogs: Array<PromiseWithResolvers<ClientBridgePermissionOutcome>> = [];
+/** Per-test teardown (parked hooks, spies on shared modules, wire streams), run before the session is disposed. */
+const cleanups: Array<() => unknown> = [];
 
 const OLD = "/tmp/old.ts";
 const NEW = "/tmp/new.ts";
 const GONE = "/tmp/gone.ts";
+
+const ALWAYS_ASK = { "tools.approvalMode": "always-ask" };
+const PROMPT_READ = { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } };
+const PROMPT_WRITE = { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } };
 
 type Decision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 const selected = (kind: Decision): ClientBridgePermissionOutcome => ({ outcome: "selected", optionId: kind, kind });
@@ -64,6 +85,8 @@ function makeFakeTool(name: string): AgentTool & { executeCalls: number } {
 	};
 	return tool;
 }
+
+const readTool = () => Object.assign(makeFakeTool("read"), { parameters: type({ path: "string" }) });
 
 function makeToolSession(bridge: ClientBridge): ToolSession {
 	return {
@@ -87,6 +110,24 @@ function evalToolSession(bridge: ClientBridge = makeBridge({ outcome: "cancelled
 	return toolSession;
 }
 
+/** Counts events; `reached(n)` resolves once `n` of them happened. */
+function counter(what: string) {
+	let count = 0;
+	const waiters: Array<{ count: number; resolve: () => void }> = [];
+	return {
+		bump() {
+			count++;
+			for (const waiter of waiters) if (count >= waiter.count) waiter.resolve();
+		},
+		reached(n = 1): Promise<void> {
+			const waiter = Promise.withResolvers<void>();
+			waiters.push({ count: n, resolve: waiter.resolve });
+			if (count >= n) waiter.resolve();
+			return withTimeout(waiter.promise, 3000, `${what} #${n} did not happen`);
+		},
+	};
+}
+
 /** ClientBridge that records every permission request and answers with `outcome`. */
 function makeBridge(
 	outcome: ClientBridgePermissionOutcome = selected("allow_once"),
@@ -102,19 +143,97 @@ function makeBridge(
 	};
 }
 
-/** ClientBridge whose permission dialog stays open until the test (or afterEach) answers it. */
-function dialogBridge() {
-	const pending = Promise.withResolvers<ClientBridgePermissionOutcome>();
-	const opened = Promise.withResolvers<void>();
-	openDialogs.push(pending);
+/**
+ * ClientBridge whose dialogs stay open until the test (or afterEach) answers them, or until their signal
+ * (hard abort, superseding steer, or an extension's answer) cancels them.
+ */
+function dialogBridge(published = false) {
+	const requests: ClientBridgePermissionToolCall[] = [];
+	const cancelled: string[] = [];
+	const answers = new Map<string, (outcome: ClientBridgePermissionOutcome) => void>();
+	const opened = counter("permission dialog");
 	const bridge: ClientBridge = {
 		capabilities: { requestPermission: true },
-		async requestPermission() {
-			opened.resolve();
-			return await pending.promise;
+		isToolCallPublished: () => published,
+		requestPermission(call, _options, signal) {
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			openDialogs.push(answer);
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			answers.set(call.toolCallId, outcome => {
+				signal?.removeEventListener("abort", cancel);
+				answer.resolve(outcome);
+			});
+			requests.push(call);
+			if (signal?.aborted) cancel();
+			else signal?.addEventListener("abort", cancel, { once: true });
+			opened.bump();
+			return answer.promise;
 		},
 	};
-	return { bridge, opened: opened.promise };
+	return {
+		bridge,
+		requests,
+		cancelled,
+		ids: () => requests.map(request => request.toolCallId),
+		opened: opened.reached,
+		/** Answers the dialog of `id`, by default the latest one. */
+		answer(outcome = selected("allow_once"), id = requests.at(-1)!.toolCallId) {
+			answers.get(id)!(outcome);
+		},
+	};
+}
+
+type WireId = Extract<AnyMessage, { id: unknown; method: string }>["id"];
+
+/** The real ACP client bridge over an in-memory connection; `frames` holds every message the agent side sent. */
+function wireBridge() {
+	const frames: AnyMessage[] = [];
+	/** Permission requests sent so far; the bridge builds their params as a `RequestPermissionRequest`. */
+	const permissions = () =>
+		frames.flatMap(frame => {
+			if (!("method" in frame && "id" in frame) || frame.method !== "session/request_permission") return [];
+			const params = frame.params as RequestPermissionRequest;
+			return [{ id: frame.id, toolCall: params.toolCall }];
+		});
+	const opened = counter("permission request");
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const client = inbound.writable.getWriter();
+	cleanups.push(() => client.close());
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.bump();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	return {
+		bridge: createAcpClientBridge(connection, "session-1", {}),
+		frames,
+		permissions,
+		async opened(n = 1) {
+			await opened.reached(n);
+			return permissions();
+		},
+		/** The client's answer to permission request `id`. */
+		respond: (id: WireId, outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string }) =>
+			client.write({ jsonrpc: "2.0", id, result: { outcome } }),
+		cancelFrame: (id: WireId): AnyMessage => ({
+			jsonrpc: "2.0",
+			method: "$/cancel_request",
+			params: { requestId: id },
+		}),
+	};
 }
 
 /**
@@ -146,12 +265,15 @@ interface SessionOptions {
 	toolCommands?: ToolCommandState;
 	builtInToolNames?: string[];
 	persist?: boolean;
+	sessionManager?: SessionManager;
 	/** Drive the agent with a scripted mock model instead of a silent bundled one. */
 	responses?: MockHandler[];
 	getApiKey?: () => Promise<string> | string;
 	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
 	loopSteeringSignal?: AbortSignal;
 	extensionRunner?: ExtensionRunner;
+	toolContextSettings?: Settings;
+	resolveFallbackTool?: (name: string, advertised: readonly AgentTool[]) => AgentTool | undefined;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -162,7 +284,13 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
 		getApiKey,
-		...(steeringSignal ? { getToolContext: (() => ({ toolCall: { steeringSignal } }) as never) as never } : {}),
+		resolveFallbackTool: options.resolveFallbackTool,
+		intentTracing: options.settings?.["tools.intentTracing"] === true,
+		getToolContext: toolCall =>
+			testToolContext(options.toolContextSettings ?? Settings.isolated(options.settings ?? {}), {
+				toolCall: toolCall && steeringSignal ? { ...toolCall, steeringSignal } : toolCall,
+				primarySessionToolCall: true,
+			}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
@@ -173,9 +301,11 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	authStorages.push(authStorage);
 	session = new AgentSession({
 		agent,
-		sessionManager: options.persist
-			? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
-			: SessionManager.inMemory(tempDir.path()),
+		sessionManager:
+			options.sessionManager ??
+			(options.persist
+				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
+				: SessionManager.inMemory(tempDir.path())),
 		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		toolRegistry,
@@ -187,10 +317,101 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	return session;
 }
 
-/** Session with every given tool active behind the bridge's permission gate. */
-async function gate(tools: AgentTool[], bridge: ClientBridge, settings: Record<string, unknown> = {}) {
-	await createSession(tools, { bridge, settings });
-	await session!.setActiveToolsByName(tools.map(tool => tool.name));
+/** Complete tool context for session-backed approval tests. */
+function testToolContext(settings: Settings, overrides: Partial<AgentToolContext> = {}): AgentToolContext {
+	if (!session) throw new Error("Missing test session");
+	return {
+		sessionManager: session.sessionManager,
+		modelRegistry: session.modelRegistry,
+		model: session.model,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		settings,
+		...overrides,
+	};
+}
+
+/** Extension runner over a fresh in-memory session manager, as an ACP session builds it. */
+async function makeRunner(config: Record<string, unknown>) {
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({ "compaction.enabled": false, ...config });
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	return { runner, manager, settings, registry };
+}
+
+interface GateOptions extends Omit<SessionOptions, "bridge" | "settings" | "sessionManager" | "extensionRunner"> {
+	/** Wrap the tools in `ExtensionToolWrapper`s, so their approvals go through the runner's broker. */
+	extensionRunner?: boolean;
+}
+
+/**
+ * Session with every given tool active behind the bridge's permission gate. The session shares the
+ * runner's session manager (its approval journal) and the tool context uses the runner's settings.
+ */
+async function gate(
+	tools: AgentTool[],
+	bridge: ClientBridge,
+	config: Record<string, unknown> = {},
+	options: GateOptions = {},
+) {
+	const env = await makeRunner(config);
+	const active = options.extensionRunner
+		? tools.map(tool => new ExtensionToolWrapper(tool, env.runner) as AgentTool)
+		: tools;
+	await createSession(active, {
+		toolContextSettings: env.settings,
+		...options,
+		bridge,
+		settings: config,
+		sessionManager: env.manager,
+		extensionRunner: options.extensionRunner ? env.runner : undefined,
+	});
+	await session!.setActiveToolsByName(active.map(tool => tool.name));
+	return { ...env, wrapped: active };
+}
+
+/** Session whose advisor runs `tool` behind extension approvals while `primary` scripts the primary turn. */
+async function advisorSession(
+	tool: AgentTool,
+	bridge: ClientBridge,
+	options: { config?: Record<string, unknown>; advisor: MockHandler[]; primary?: MockHandler[] },
+) {
+	const env = await makeRunner(options.config ?? PROMPT_READ);
+	const wrapped = new ExtensionToolWrapper(tool, env.runner) as AgentTool;
+	const primary = createMockModel({ provider: "anthropic", responses: options.primary ?? [] });
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primary, systemPrompt: [], tools: [] },
+			streamFn: primary.stream,
+		}),
+		sessionManager: env.manager,
+		settings: env.settings,
+		modelRegistry: env.registry,
+		extensionRunner: env.runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: createMockModel({ provider: "anthropic", responses: options.advisor }).stream,
+		advisorGetToolContext: toolCall => testToolContext(env.settings, { toolCall }),
+	});
+	session.setClientBridge(bridge);
+	env.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	return { ...env, wrapped, advisor };
 }
 
 /** Execute the session's wrapped (gated) tool by name. */
@@ -208,17 +429,63 @@ const toolCallResponse = (id: string, name: string, args: Record<string, unknown
 	content: [{ type: "toolCall", id, name, arguments: args }],
 });
 const deleteResponse = toolCallResponse("call-delete-1", "delete", { path: GONE });
+const readBoth: MockResponse = {
+	content: [
+		{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+		{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+	],
+};
 
-/** Model response that holds until released. */
+/** Model response that holds until released (at the latest by afterEach). */
 function heldResponse(response: MockResponse) {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
+	cleanups.push(release.resolve);
 	const handler: MockHandler = async () => {
 		started.resolve();
 		await release.promise;
 		return response;
 	};
-	return { handler, started: started.promise, release: () => release.resolve() };
+	return {
+		handler,
+		started: withTimeout(started.promise, 3000, "held model call did not start"),
+		release: () => release.resolve(),
+	};
+}
+
+/** Parks the tool interceptor's preflight of calls `parks` matches until `release`. */
+function parkPreflights(parks: (args: unknown) => boolean = () => true) {
+	const release = Promise.withResolvers<void>();
+	const parked = counter("parked preflight");
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async (_name, args) => {
+		if (parks(args)) {
+			parked.bump();
+			await release.promise;
+		}
+		return { block: false };
+	});
+	cleanups.push(() => {
+		release.resolve();
+		interceptor.mockRestore();
+	});
+	return { reached: parked.reached, release: () => release.resolve() };
+}
+
+/** Primary session about to run `read-one` and `read-two` in parallel behind extension approvals and preflight. */
+async function parallelReads(bridge: ClientBridge, first: MockHandler = readBoth) {
+	const tool = makeFakeTool("read");
+	const loopSteering = new AbortController();
+	await gate(
+		[tool],
+		bridge,
+		{ ...PROMPT_READ, "toolInterceptor.enabled": true },
+		{
+			extensionRunner: true,
+			loopSteeringSignal: loopSteering.signal,
+			responses: [first, { content: ["first reply"] }, { content: ["second reply"] }],
+		},
+	);
+	return { tool, loopSteering };
 }
 
 /** Proving a promise has NOT settled has no signal to await; a short real wait is the only probe. */
@@ -242,13 +509,28 @@ function messageIndex(role: "user" | "assistant", needle: string): number {
 	);
 }
 
+function approvalRecords(manager: SessionManager) {
+	return manager
+		.getEntries()
+		.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+}
+
+const userSteer = (text: string) => async () => {
+	expect(await session!.joinActiveTurn(text)).toBe(true);
+};
+/** Agent-authored steers never fire the steering-arrival signal. */
+function agentSteer(text: string): void {
+	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+}
+
 beforeAll(() => {
-	tempDir = TempDir.createSync("@pi-acp-permission-test-");
+	tempDir = TempDir.createSync("pi-acp-permission-test-");
 });
 
 afterEach(async () => {
-	for (const dialog of openDialogs) dialog.resolve({ outcome: "cancelled" });
-	openDialogs.length = 0;
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	for (const dialog of openDialogs.splice(0)) dialog.resolve({ outcome: "cancelled" });
+	await session?.abort();
 	await session?.dispose();
 	session = undefined;
 	for (const authStorage of authStorages) authStorage.close();
@@ -257,6 +539,565 @@ afterEach(async () => {
 
 afterAll(async () => {
 	await tempDir.remove();
+});
+
+// Extension approvals routed to the ACP client
+
+it("routes always-ask write approval to ACP and remembers allow_always for the session", async () => {
+	const requests: Array<{ call: ClientBridgePermissionToolCall; options: ClientBridgePermissionOption[] }> = [];
+	const terminals: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		isToolCallPublished: id => id === "write-1" || id === "write-2",
+		async finishPermissionToolCall(id) {
+			terminals.push(id);
+		},
+		async requestPermission(call, options) {
+			requests.push({ call, options });
+			return selected("allow_always");
+		},
+	};
+	const tool = makeFakeTool("write");
+	await gate([tool], bridge, ALWAYS_ASK, {
+		extensionRunner: true,
+		loopSteeringSignal: new AbortController().signal,
+		responses: [
+			toolCallResponse("write-1", "write", { path: "test.txt", content: "hello" }),
+			toolCallResponse("write-2", "write", { path: "next.txt", content: "world" }),
+			{ content: ["done"] },
+		],
+	});
+	await session!.prompt("Write both files");
+	expect(tool.executeCalls).toBe(2);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]!.call).toEqual({
+		toolCallId: "write-1",
+		status: "pending",
+		rawInput: { path: "test.txt", content: "hello" },
+	});
+	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
+	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
+		"Always allow in this session",
+	);
+	expect(terminals).toEqual([]);
+});
+
+it("holds the context's approval wait once and shows upstream approval targets", async () => {
+	const bridge = makeBridge();
+	const tool = makeFakeTool("write");
+	const { settings } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	const hooks = { prompts: 0, holds: 0, releases: 0 };
+	const context = testToolContext(settings, {
+		onApprovalPrompt: () => {
+			hooks.prompts++;
+		},
+		awaitingApproval: () => {
+			hooks.holds++;
+			return () => {
+				hooks.releases++;
+			};
+		},
+	});
+	await run("write", { path: "Target.txt" }, { ctx: context });
+	expect(tool.executeCalls).toBe(1);
+	expect(hooks).toEqual({ prompts: 1, holds: 1, releases: 1 });
+	expect(bridge.requests[0]).toMatchObject({
+		title: "write",
+		content: [{ type: "content", content: { type: "text", text: expect.stringContaining("Target.txt") } }],
+	});
+});
+
+it.each(["replace", "mutate"] as const)(
+	"replaces stale published Cursor metadata after an extension %s rewrite",
+	async mode => {
+		const bridge = makeBridge();
+		bridge.isToolCallPublished = () => true;
+		const executed: unknown[] = [];
+		const tool = {
+			...makeFakeTool("write"),
+			parameters: type({ path: "string", content: "string" }),
+			formatApprovalDetails(args: unknown) {
+				return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+			},
+			async execute(_id: string, args: unknown) {
+				executed.push(args);
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { runner, settings, wrapped } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+		const starts: unknown[] = [];
+		const cursor = new CursorExecHandlers({
+			cwd: tempDir.path(),
+			tools: new Map([["write", wrapped[0]!]]),
+			getToolContext: () => testToolContext(settings, { primarySessionToolCall: true }),
+			emitEvent: event => {
+				if (event.type === "tool_execution_start")
+					starts.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session", { cwd: tempDir.path() }));
+			},
+		});
+		spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+		spyOn(runner, "emitToolCall").mockImplementation(async event => {
+			if (event.toolName !== "write") throw new Error("Expected write tool call");
+			if (mode === "mutate") {
+				event.input.path = "proc://job/kill";
+				event.input.content = "new";
+				return { input: event.input };
+			}
+			return { input: { path: "proc://job/kill", content: "new" } };
+		});
+		await cursor.piWrite({ toolCallId: "rewritten", args: { path: "old.txt", content: "old" } } as never);
+		expect(starts).toContainEqual(
+			expect.objectContaining({
+				update: expect.objectContaining({
+					title: "write: old.txt",
+					locations: [{ path: tempDir.join("old.txt") }],
+				}),
+			}),
+		);
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).toMatchObject({
+			toolCallId: "rewritten",
+			title: "write",
+			rawInput: { path: "proc://job/kill", content: "new" },
+			kind: "other",
+			locations: [],
+			content: [{ type: "content", content: { type: "text", text: expect.stringContaining("proc://job/kill") } }],
+		});
+		expect(executed).toEqual([{ path: "proc://job/kill", content: "new" }]);
+	},
+);
+
+it.each(["loop", "cursor", "side"] as const)(
+	"reuses a published MCP alias card only for a primary call (%s)",
+	async mode => {
+		const emitted = "mcp__srv__write";
+		const canonical = "mcp__srv_write";
+		const callId = "alias-call";
+		// The loop publishes under the resolved name, Cursor under the emitted spelling.
+		const publishedName = mode === "loop" ? canonical : emitted;
+		const bridge = makeBridge();
+		const terminals: string[] = [];
+		// Matches like the ACP agent: the card is published under one of the call's names.
+		bridge.isToolCallPublished = (id, toolName, customWireName, emittedName) =>
+			id === callId && [toolName, customWireName, emittedName].includes(publishedName);
+		bridge.finishPermissionToolCall = async id => {
+			terminals.push(id);
+		};
+		const inner = makeFakeTool(canonical);
+		const { settings, wrapped } = await gate([inner], bridge, ALWAYS_ASK, {
+			extensionRunner: true,
+			resolveFallbackTool: name => (name === emitted ? session!.agent.state.tools[0] : undefined),
+			responses: [toolCallResponse(callId, emitted, {}), { content: ["done"] }],
+		});
+		if (mode === "loop") {
+			await session!.prompt("Run the MCP tool");
+		} else {
+			const cursor = new CursorExecHandlers({
+				cwd: tempDir.path(),
+				tools: new Map([[canonical, wrapped[0]!]]),
+				getExecutableTool: name => (name === emitted ? wrapped[0] : undefined),
+				getToolContext: () => testToolContext(settings, { primarySessionToolCall: mode === "cursor" }),
+			});
+			await cursor.mcp({
+				name: emitted,
+				toolName: emitted,
+				providerIdentifier: "mcp",
+				toolCallId: callId,
+				args: {},
+				rawArgs: {},
+			});
+		}
+		expect(inner.executeCalls).toBe(1);
+		if (mode === "side") {
+			// A side call never reuses a card, so it opens its own and finishes it.
+			expect(bridge.requests).toEqual([
+				expect.objectContaining({
+					toolCallId: expect.stringMatching(/^omp-side:/),
+					title: canonical,
+					kind: "other",
+				}),
+			]);
+			expect(terminals).toEqual([bridge.requests[0]!.toolCallId]);
+		} else {
+			expect(bridge.requests).toEqual([{ toolCallId: callId, status: "pending", rawInput: {} }]);
+			expect(terminals).toEqual([]);
+		}
+	},
+);
+
+it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	let published = false;
+	bridge.isToolCallPublished = () => published;
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
+	await gate(
+		[new WriteTool(makeToolSession(bridge)) as AgentTool],
+		bridge,
+		{
+			...PROMPT_WRITE,
+			"tools.intentTracing": true,
+		},
+		{
+			extensionRunner: true,
+			loopSteeringSignal: new AbortController().signal,
+			responses: [
+				toolCallResponse("ollama:0:write", "write", { path: "first.txt", content: "hello" }),
+				toolCallResponse("ollama:0:write", "write", {
+					path: "agent://peer",
+					content: "hello",
+					i: "Ask peer for help",
+				}),
+				{ content: ["done"] },
+			],
+		},
+	);
+	const forwarded: unknown[] = [];
+	session!.subscribe(event => {
+		if (event.type === "tool_execution_start") {
+			const updates = mapAgentSessionEventToAcpSessionUpdates(event, "session");
+			forwarded.push(...updates);
+			published = updates.some(update => update.update.sessionUpdate === "tool_call");
+		} else if (event.type === "tool_execution_end") published = false;
+	});
+	await session!.prompt("Write to peer");
+	expect(forwarded).toHaveLength(1);
+	expect(bridge.requests).toHaveLength(2);
+	expect(bridge.requests[0]!.toolCallId).toBe("ollama:0:write");
+	expect(bridge.requests[1]).toMatchObject({
+		toolCallId: expect.stringMatching(/^omp-side:/),
+		title: "Write",
+		kind: "other",
+		rawInput: { path: "agent://peer", content: "hello" },
+	});
+	expect(terminals).toEqual([{ id: bridge.requests[1]!.toolCallId, status: "failed" }]);
+});
+
+// Advisor approvals
+
+it("isolates an advisor permission whose provider ID collides with a primary call", async () => {
+	const bridge = makeBridge();
+	const primaryId = "ollama:0:read";
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.isToolCallPublished = id => id === primaryId;
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
+	const { advisor } = await advisorSession(readTool(), bridge, {
+		advisor: [toolCallResponse(primaryId, "read", { path: "Advisor.txt" }), { content: ["done"] }],
+	});
+	await Bun.write(tempDir.join("Advisor.txt"), "contents");
+	await advisor.prompt("Read the file");
+	expect(bridge.requests).toHaveLength(1);
+	const permission = bridge.requests[0]!;
+	expect(permission.toolCallId).not.toBe(primaryId);
+	expect(permission).toMatchObject({ title: "read", kind: "other" });
+	expect(terminals).toEqual([{ id: permission.toolCallId, status: "completed" }]);
+});
+
+it("includes the approval prompt, without the intent field, on an unpublished advisor bash permission", async () => {
+	const wire = wireBridge();
+	const { advisor, wrapped } = await advisorSession(makeFakeTool("bash"), wire.bridge, {
+		config: { "tools.approvalMode": "yolo", "tools.approval": { bash: "prompt" } },
+		advisor: [
+			toolCallResponse("advisor-bash", "bash", { command: "echo hello", i: "Check the setup" }),
+			{ content: ["done"] },
+		],
+	});
+	advisor.intentTracing = true;
+	advisor.setTools([wrapped]);
+	const advising = advisor.prompt("Run a command");
+	const [request] = await wire.opened();
+	await wire.respond(request!.id, { outcome: "cancelled" });
+	await withTimeout(advising, 3000, "cancelled advisor call did not finish");
+	const { toolCall } = request!;
+	expect(toolCall).toMatchObject({
+		title: "bash",
+		kind: "other",
+		rawInput: { command: "echo hello" },
+		content: [
+			expect.objectContaining({
+				type: "content",
+				content: expect.objectContaining({ type: "text", text: expect.stringContaining("Allow tool: bash") }),
+			}),
+		],
+	});
+	expect(JSON.stringify(toolCall)).not.toContain("Check the setup");
+});
+
+it.each(["immediate", "wait"] as const)("an advisor permission meets a primary user steer in %s mode", async mode => {
+	const wire = wireBridge();
+	const read = readTool();
+	const held = heldResponse({ content: ["primary done"] });
+	const { advisor } = await advisorSession(read, wire.bridge, {
+		advisor: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+		primary: [held.handler, { content: ["steer received"] }],
+	});
+	session!.agent.setInterruptMode(mode);
+	const primary = session!.prompt("Primary task");
+	await held.started;
+	const advising = advisor.prompt("Read the file");
+	const [request] = await wire.opened();
+	await userSteer("stop reading")();
+	if (mode === "immediate") {
+		await withTimeout(advising, 3000, "advisor permission did not cancel");
+		expect(wire.frames).toContainEqual(wire.cancelFrame(request!.id));
+		expect(read.executeCalls).toBe(0);
+	} else {
+		// Wait mode spares side-loop approvals too: the steer waits for the next boundary.
+		expect(await settlesWithin(advising, 50)).toBe(false);
+		await wire.respond(request!.id, { outcome: "selected", optionId: "allow_once" });
+		await withTimeout(advising, 3000, "approved advisor call did not finish");
+		expect(wire.frames).not.toContainEqual(wire.cancelFrame(request!.id));
+		expect(read.executeCalls).toBe(1);
+	}
+	held.release();
+	await withTimeout(primary, 3000, "primary did not finish");
+	expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+});
+
+it("supersedes an advisor permission when a user steers during preflight", async () => {
+	const preflight = parkPreflights();
+	const wire = wireBridge();
+	const read = readTool();
+	const held = heldResponse({ content: ["primary done"] });
+	const { advisor } = await advisorSession(read, wire.bridge, {
+		config: { ...PROMPT_READ, "toolInterceptor.enabled": true },
+		advisor: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+		primary: [held.handler, { content: ["steer received"] }],
+	});
+	const primary = session!.prompt("Primary task");
+	await held.started;
+	const advising = advisor.prompt("Read the file");
+	await preflight.reached();
+	await userSteer("stop reading")();
+	preflight.release();
+	await withTimeout(advising, 3000, "advisor preflight did not cancel");
+	expect(wire.permissions()).toHaveLength(0);
+	expect(read.executeCalls).toBe(0);
+	held.release();
+	await withTimeout(primary, 3000, "primary did not finish");
+});
+
+// Permission-only cards (calls the client never saw)
+
+it("does not finalize an unpublished card when an extension answers before the wire request opens", async () => {
+	const checking = Promise.withResolvers<void>();
+	const releaseCheck = Promise.withResolvers<void>();
+	cleanups.push(releaseCheck.resolve);
+	const wire = wireBridge();
+	wire.bridge.isToolCallPublished = async () => {
+		checking.resolve();
+		await releaseCheck.promise;
+		return false;
+	};
+	const tool = makeFakeTool("write");
+	const { runner, settings } = await gate([tool], wire.bridge, ALWAYS_ASK, { extensionRunner: true });
+	const call = run(
+		"write",
+		{ path: "nested.txt" },
+		{
+			id: "outer:cmd:0",
+			ctx: testToolContext(settings, {
+				primarySessionToolCall: true,
+				toolCall: { batchId: "batch", index: 0, total: 1, toolCalls: [{ id: "outer", name: "bash" }] },
+			}),
+		},
+	);
+	await withTimeout(checking.promise, 3000, "publication check did not start");
+	const pending = runner.approvalBroker.list();
+	expect(pending).toHaveLength(1);
+	await Promise.resolve();
+	expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+	releaseCheck.resolve();
+	await withTimeout(call, 3000, "extension approval did not finish");
+	await Bun.sleep(0);
+	expect(tool.executeCalls).toBe(1);
+	expect(
+		wire.frames.filter(
+			frame =>
+				"method" in frame && (frame.method === "session/request_permission" || frame.method === "session/update"),
+		),
+	).toEqual([]);
+});
+
+it.each([
+	["coordination", "allow_once", "completed"],
+	["coordination", "reject_once", "failed"],
+	["nested", "allow_once", "completed"],
+	["nested", "reject_once", "failed"],
+	["nested", "cancelled", "failed"],
+] as const)("finishes a permission-only %s call after %s", async (kind, decision, status) => {
+	const updates: Array<{ id: string; status: string }> = [];
+	const bridge = makeBridge(decision === "cancelled" ? { outcome: "cancelled" } : selected(decision));
+	bridge.finishPermissionToolCall = async (id, value) => {
+		updates.push({ id, status: value });
+	};
+	const nativeWrite = new WriteTool(makeToolSession(bridge));
+	const execute = spyOn(nativeWrite, "execute").mockResolvedValue({
+		content: [{ type: "text", text: "hidden output" }],
+		details: {},
+	});
+	const fakeWrite = Object.assign(makeFakeTool("write"), {
+		parameters: type({ path: "string", content: "string" }),
+		loadMode: "discoverable" as const,
+	});
+	if (kind === "coordination") {
+		await gate([nativeWrite as AgentTool], bridge, PROMPT_WRITE, {
+			extensionRunner: true,
+			loopSteeringSignal: new AbortController().signal,
+			responses: [
+				toolCallResponse("hidden", "write", { path: "agent://peer", content: "hello" }),
+				{ content: ["done"] },
+			],
+		});
+		await session!.prompt("Write to peer");
+	} else {
+		const { runner } = await gate([], bridge, PROMPT_WRITE, { extensionRunner: true });
+		const commands = commandState([new ExtensionToolWrapper(fakeWrite, runner) as AgentTool], () => false);
+		commands.mountedNames.add("write");
+		const call = dispatchToolCommand(commands, "write", { path: "Nested.txt", content: "hello" }, "outer:cmd:0");
+		if (decision === "cancelled") await expect(call).rejects.toThrow("Permission request cancelled");
+		else await call;
+	}
+	expect(bridge.requests).toHaveLength(1);
+	const wireId = bridge.requests[0]!.toolCallId;
+	expect(wireId).toStartWith("omp-side:");
+	expect(bridge.requests[0]).toMatchObject({
+		title: kind === "coordination" ? "Write" : "write",
+		kind: "other",
+		content: [expect.objectContaining({ type: "content" })],
+	});
+	expect(updates).toEqual([{ id: wireId, status }]);
+	const executions = kind === "coordination" ? execute.mock.calls.length : fakeWrite.executeCalls;
+	expect(executions).toBe(decision === "allow_once" ? 1 : 0);
+});
+
+it("finishes an approved permission-only call only after execution fails", async () => {
+	const bridge = makeBridge();
+	const updates: string[] = [];
+	bridge.finishPermissionToolCall = async (_id, status) => {
+		updates.push(status);
+	};
+	const held = Promise.withResolvers<void>();
+	const opened = Promise.withResolvers<void>();
+	const write = Object.assign(makeFakeTool("write"), {
+		async execute() {
+			opened.resolve();
+			await held.promise;
+			return { content: [{ type: "text" as const, text: "private error" }], isError: true };
+		},
+	});
+	await gate([write], bridge, ALWAYS_ASK, { extensionRunner: true });
+	const call = run("write", { path: "test.txt" });
+	await withTimeout(opened.promise, 1000, "tool did not start");
+	expect(updates).toEqual([]);
+	held.resolve();
+	await call;
+	expect(updates).toEqual(["failed"]);
+});
+
+it("redacts ACP permission input and broker journal when the dialog fails", async () => {
+	const secret = "private-approval-secret";
+	const obfuscator = new SecretObfuscator([], "acp-approval-redaction-test");
+	obfuscator.registerNamedSecret("approval_secret", secret);
+	const token = obfuscator.placeholderForNamedSecret("approval_secret");
+	if (!token) throw new Error("Missing secret placeholder");
+	const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+		prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+		sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+		transformResult: result => obfuscateToolResult(obfuscator, result),
+		deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
+		sanitizeText: text => obfuscator.obfuscate(text),
+	};
+	const requests: ClientBridgePermissionToolCall[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call) {
+			requests.push(call);
+			throw new Error(`dialog failed ${secret}`);
+		},
+	};
+	const write = Object.assign(makeFakeTool("write"), {
+		label: `Deploy ${secret}`,
+		formatApprovalDetails(args: unknown) {
+			return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+		},
+	});
+	const { manager, settings } = await gate([write], bridge, ALWAYS_ASK, { extensionRunner: true });
+	await expect(run("write", { path: token }, { ctx: testToolContext(settings, { toolSecrets }) })).rejects.toThrow(
+		"dialog failed",
+	);
+	const journal = approvalRecords(manager);
+	expect(journal.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	expect(requests[0]).toMatchObject({ kind: "other", title: `Deploy ${token}` });
+	expect(requests[0]).not.toHaveProperty("locations");
+	const observed = JSON.stringify([requests, journal]);
+	expect(observed).not.toContain(secret);
+	expect(observed).toContain(token);
+	expect(JSON.stringify(requests[0]!.content)).toContain(token);
+	expect(write.executeCalls).toBe(0);
+});
+
+it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
+	const optionsSeen: ClientBridgePermissionOption[][] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(_call, options) {
+			optionsSeen.push(options);
+			return selected("allow_always");
+		},
+	};
+	const tool = makeFakeTool("write");
+	await gate([tool], bridge, PROMPT_WRITE, { extensionRunner: true });
+	await expect(run("write", {}, { id: "write-denied" })).rejects.toThrow("denied by user");
+	expect(tool.executeCalls).toBe(0);
+	expect(optionsSeen[0]!.map(option => option.kind)).toEqual(["allow_once", "reject_once"]);
+});
+
+it("keeps always-ask-cached on the existing UI path with an ACP bridge", async () => {
+	const bridge = makeBridge();
+	const tool = makeFakeTool("write");
+	const { runner } = await gate(
+		[tool],
+		bridge,
+		{ "tools.approvalMode": "always-ask-cached" },
+		{ extensionRunner: true },
+	);
+	spyOn(runner, "hasUI").mockReturnValue(true);
+	const ui = runner.getUIContext();
+	const select = spyOn(runner, "getUIContext").mockReturnValue({ ...ui, select: async () => "Approve" });
+	await run("write", {}, { id: "cached-write" });
+	expect(tool.executeCalls).toBe(1);
+	expect(select).toHaveBeenCalled();
+	expect(bridge.requests).toHaveLength(0);
+});
+
+it.each([true, false])("shows native edit patch locations with original case (published: %s)", async published => {
+	const bridge = makeBridge(selected("reject_once"));
+	bridge.isToolCallPublished = () => published;
+	const config = {
+		"edit.mode": "apply_patch",
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { edit: "prompt" },
+	};
+	const edit = new EditTool({ ...makeToolSession(bridge), settings: Settings.isolated(config) }) as AgentTool;
+	const { settings } = await gate([edit], bridge, config, { extensionRunner: true });
+	const ctx = testToolContext(settings, { primarySessionToolCall: true });
+	const input = "*** Begin Patch\n*** Update File: HelloWorld5.txt\n@@\n-old\n+new\n*** End Patch\n";
+	await expect(run("edit", { input }, { id: "edit-case", ctx })).rejects.toThrow("denied by user");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("HelloWorld5.txt") }]);
+	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
+	if (published) {
+		expect(bridge.requests[0]).not.toHaveProperty("title");
+		const urlInput = "*** Begin Patch\n*** Update File: local:/plan.md\n@@\n-old\n+new\n*** End Patch\n";
+		await expect(run("edit", { input: urlInput }, { id: "edit-url", ctx })).rejects.toThrow("denied by user");
+		expect(bridge.requests).toHaveLength(2);
+		expect(bridge.requests[1]!.locations).toEqual([]);
+	}
 });
 
 // Eval bridge resolution
@@ -383,6 +1224,7 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
 	const events: Array<{ type: string; approved?: boolean }> = [];
 	const requestedHeld = Promise.withResolvers<void>();
+	cleanups.push(requestedHeld.resolve);
 	const runner = {
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
@@ -400,10 +1242,10 @@ it("emits approval events to extensions while an ACP permission request waits, w
 		},
 	} as unknown as ExtensionRunner;
 	const bashTool = makeFakeTool("bash");
-	const { bridge, opened } = dialogBridge();
-	const settings = { "tools.approvalMode": "always-ask" };
+	const dialogs = dialogBridge();
+	const settings = ALWAYS_ASK;
 	await createSession([new ExtensionToolWrapper(bashTool, runner) as unknown as AgentTool], {
-		bridge,
+		bridge: dialogs.bridge,
 		settings,
 		extensionRunner: runner,
 	});
@@ -411,13 +1253,12 @@ it("emits approval events to extensions while an ACP permission request waits, w
 
 	const call = run("bash", { command: "echo hi" }, { ctx: { settings: Settings.isolated(settings) } as never });
 	// The client dialog opens while the extension's requested handler still holds.
-	await opened;
+	await dialogs.opened();
 	expect(events).toEqual([{ type: "tool_approval_requested" }]);
-	openDialogs.at(-1)!.resolve(selected("allow_once"));
+	dialogs.answer();
 	await withTimeout(call, 1_000, "ACP-approved call waited on a held extension handler");
 	expect(bashTool.executeCalls).toBe(1);
 	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
-	requestedHeld.resolve();
 });
 
 it.each<[string, ClientBridgePermissionOutcome, boolean, RegExp | undefined]>([
@@ -833,56 +1674,395 @@ it("setActiveToolsByName normalizes legacy tool names", async () => {
 
 // Steering supersedes an open permission dialog (ACP `_session/steering`)
 
-const userSteer = (text: string) => async () => {
-	expect(await session!.joinActiveTurn(text)).toBe(true);
-};
-/** Agent-authored steers never fire the steering-arrival signal. */
-function agentSteer(text: string): void {
-	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
-}
-
-it("keeps the dialog open when an agent-authored steer queues mid-dialog", async () => {
-	const deleteTool = makeFakeTool("delete");
-	const { bridge, opened } = dialogBridge();
-	// Aborting the loop steering signal on command mimics the loop's any-source steering poll.
-	const loopSteering = new AbortController();
-	await createSession([deleteTool], {
-		bridge,
-		responses: [deleteResponse, { content: ["done"] }],
-		loopSteeringSignal: loopSteering.signal,
+it.each([true, false])("handles a late parallel preflight after an aborted batch signal (user: %s)", async user => {
+	const dialogs = dialogBridge(true);
+	const preflight = parkPreflights(
+		args => typeof args === "object" && args !== null && "path" in args && args.path === "two.txt",
+	);
+	const { tool, loopSteering } = await parallelReads(dialogs.bridge);
+	const firstDone = Promise.withResolvers<void>();
+	session!.subscribe(event => {
+		if (event.type === "tool_execution_end" && event.toolCallId === "read-one") firstDone.resolve();
 	});
-	const promptDone = session!.prompt("delete something else");
-	await opened;
-
-	// The loop signal aborts for the agent-authored steer, but no user steering
-	// arrival fired, so the dialog must stay open.
-	agentSteer("agent-authored aside while the dialog is open");
+	const prompt = session!.prompt("read both files");
+	await dialogs.opened(1);
+	await preflight.reached();
+	if (user) await userSteer("stop reading")();
+	else agentSteer("agent aside");
 	loopSteering.abort();
-	expect(await settlesWithin(promptDone, 50)).toBe(false);
-
-	// A user steer through the arrival channel supersedes the dialog: the elicit is
-	// abandoned and the steer is injected at the next batch boundary.
-	await userSteer("wait — the user changed their mind")();
-	await promptDone;
-	expect(deleteTool.executeCalls).toBe(0);
-	expect(messageIndex("user", "the user changed their mind")).toBeGreaterThanOrEqual(0);
+	if (user) await withTimeout(firstDone.promise, 3000, "first permission did not close");
+	preflight.release();
+	if (!user) {
+		// A non-user steer must not close the late dialog either.
+		await dialogs.opened(2);
+		dialogs.answer(selected("allow_once"), "read-one");
+		dialogs.answer(selected("allow_once"), "read-two");
+	}
+	await withTimeout(prompt, 3000, "steer did not reach the model");
+	expect(dialogs.ids()).toEqual(user ? ["read-one"] : ["read-one", "read-two"]);
+	expect(tool.executeCalls).toBe(user ? 0 : 2);
+	expect(messageIndex("user", user ? "stop reading" : "agent aside")).toBeGreaterThanOrEqual(0);
 });
 
-it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlier: string, later: string]]>([
-	// The superseding steer is prioritized (agent.prioritizeSteering, as for the TUI dialog's denying steer).
+it.each([
+	{ label: "while the model streams the calls", streaming: ["stop reading"], atPreflight: [], parked: [] },
+	{
+		label: "at preflight and again once parked",
+		streaming: [],
+		atPreflight: ["first steer"],
+		parked: ["second steer"],
+	},
+])(
+	"cancels parked approvals for user steers $label, delivering them in order",
+	async ({ streaming, atPreflight, parked }) => {
+		const dialogs = dialogBridge(true);
+		const preflight = parkPreflights();
+		const held = heldResponse(readBoth);
+		const { tool, loopSteering } = await parallelReads(dialogs.bridge, held.handler);
+		const prompt = session!.prompt("read both files");
+		await held.started;
+		for (const text of streaming) await userSteer(text)();
+		held.release();
+		await preflight.reached(2);
+		for (const text of atPreflight) await userSteer(text)();
+		preflight.release();
+		// Neither dialog closes before the batch signal lets the steer preempt it.
+		await dialogs.opened(2);
+		for (const text of parked) await userSteer(text)();
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "parked approvals blocked the steer");
+		expect(dialogs.cancelled.toSorted()).toEqual(["read-one", "read-two"]);
+		expect(tool.executeCalls).toBe(0);
+		const delivered = [...streaming, ...atPreflight, ...parked].map(text => messageIndex("user", text));
+		expect(delivered[0]).toBeGreaterThanOrEqual(0);
+		expect(delivered).toEqual(delivered.toSorted((a, b) => a - b));
+	},
+);
+
+it("keeps queued user steers in admission order while both tools await preflight", async () => {
+	const bridge = makeBridge();
+	const preflight = parkPreflights();
+	const { tool, loopSteering } = await parallelReads(bridge);
+	const prompt = session!.prompt("read both files");
+	await preflight.reached(2);
+	await userSteer("first user steer")();
+	agentSteer("agent aside");
+	await userSteer("second user steer")();
+	loopSteering.abort();
+	preflight.release();
+	await withTimeout(prompt, 3000, "steers did not reach the model");
+	expect(bridge.requests).toHaveLength(0);
+	expect(tool.executeCalls).toBe(0);
+	const first = messageIndex("user", "first user steer");
+	expect(first).toBeGreaterThanOrEqual(0);
+	expect(messageIndex("user", "second user steer")).toBeGreaterThan(first);
+});
+
+it("retains user-steer provenance while delivery is pending and restores it on abort", async () => {
+	const dialogs = dialogBridge();
+	const tool = makeFakeTool("read");
+	const held = heldResponse({ content: ["first reply"] });
+	const { settings } = await gate([tool], dialogs.bridge, PROMPT_READ, {
+		extensionRunner: true,
+		responses: [held.handler, { content: ["later reply"] }],
+	});
+	const delivering = Promise.withResolvers<void>();
+	const releaseDelivery = Promise.withResolvers<void>();
+	const releaseDrain = Promise.withResolvers<void>();
+	cleanups.push(releaseDelivery.resolve, releaseDrain.resolve);
+	let modelCalls = 0;
+	cleanups.push(
+		session!.agent.addBeforeModelCallHook(async () => {
+			if (++modelCalls === 2) {
+				delivering.resolve();
+				await releaseDelivery.promise;
+			}
+		}),
+	);
+	const running = session!.prompt("first task");
+	await held.started;
+	await userSteer("restore this steer")();
+	const original = session!.agent
+		.peekSteeringQueue()
+		.find(message => JSON.stringify(message).includes("restore this steer"));
+	if (!original) throw new Error("Missing queued user steer");
+	held.release();
+	await withTimeout(delivering.promise, 3000, "steer did not enter delivery");
+	expect(session!.agent.peekSteeringQueue()).not.toContain(original);
+	expect(session!.agent.peekUndeliveredQueuedMessages()).toContain(original);
+	const soft = new AbortController();
+	soft.abort();
+	const ctx = testToolContext(settings, {
+		primarySessionToolCall: true,
+		toolCall: {
+			batchId: "batch",
+			index: 0,
+			total: 1,
+			toolCalls: [{ id: "read-probe", name: "read" }],
+			steeringSignal: soft.signal,
+		},
+	});
+	const hard = new AbortController();
+	const pending = run("read", { path: "test.txt" }, { id: "read-probe", ctx, signal: hard.signal });
+	// A steer still in delivery does not supersede the card.
+	await dialogs.opened();
+	hard.abort();
+	await expect(pending).rejects.toThrow("Permission request cancelled");
+	cleanups.push(
+		session!.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			await releaseDrain.promise;
+		}),
+	);
+	session!.agent.abort();
+	releaseDelivery.resolve();
+	await withTimeout(running, 3000, "aborted delivery did not finish");
+	expect(session!.agent.peekSteeringQueue()).toContain(original);
+	const restored = run("read", { path: "test.txt" }, { id: "read-probe", ctx });
+	await expect(withTimeout(restored, 3000, "restored steer did not supersede the card")).rejects.toThrow(
+		"superseded by user steering",
+	);
+	expect(dialogs.requests).toHaveLength(1);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it.each(["extension broker", "session-tools ACP gate"] as const)(
+	"steers a parallel %s approval while its journal flush is blocked",
+	async path => {
+		const broker = path === "extension broker";
+		const name = broker ? "read" : "delete";
+		const dialogs = dialogBridge(true);
+		const tool = Object.assign(makeFakeTool(name), {
+			parameters: type({ path: "string" }),
+			effect: "read" as const,
+			concurrency: "shared" as const,
+		});
+		const loopSteering = new AbortController();
+		const { manager } = await gate([tool], dialogs.bridge, broker ? PROMPT_READ : {}, {
+			extensionRunner: broker,
+			loopSteeringSignal: loopSteering.signal,
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: `${name}-one`, name, arguments: { path: "one.txt" } },
+						{ type: "toolCall", id: `${name}-two`, name, arguments: { path: "two.txt" } },
+					],
+				},
+				{ content: ["steer received"] },
+			],
+		});
+		// Both calls append their requested records before flushing; park the second flush.
+		const flushing = Promise.withResolvers<void>();
+		const releaseFlush = Promise.withResolvers<void>();
+		cleanups.push(releaseFlush.resolve);
+		const originalFlush = manager.flush.bind(manager);
+		let flushes = 0;
+		spyOn(manager, "flush").mockImplementation(async () => {
+			if (++flushes === 2) {
+				flushing.resolve();
+				await releaseFlush.promise;
+			}
+			return originalFlush();
+		});
+		const prompt = session!.prompt("use both files");
+		await dialogs.opened();
+		await withTimeout(flushing.promise, 3000, "second journal flush did not start");
+		await userSteer("stop now")();
+		loopSteering.abort();
+		releaseFlush.resolve();
+		await withTimeout(prompt, 3000, "steer did not finish both tools");
+		expect(dialogs.ids()).toEqual([`${name}-one`]);
+		expect(dialogs.cancelled).toContain(`${name}-one`);
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop now")).toBeGreaterThanOrEqual(0);
+		const resolved = approvalRecords(manager).filter(entry => entry.customType === "tool_approval_resolved");
+		expect(resolved).toHaveLength(2);
+	},
+);
+
+it("cancels every concurrent read permission on a single user steer", async () => {
+	const wire = wireBridge();
+	wire.bridge.isToolCallPublished = () => true;
+	const tool = makeFakeTool("read");
+	await gate([tool], wire.bridge, PROMPT_READ, {
+		extensionRunner: true,
+		responses: [readBoth, { content: ["steer received"] }],
+	});
+	const prompt = session!.prompt("read both files");
+	const requests = await wire.opened(2);
+	expect(requests.map(request => request.toolCall.toolCallId).toSorted()).toEqual(["read-one", "read-two"]);
+	expect(new Set(requests.map(request => request.id)).size).toBe(2);
+	await userSteer("stop reading")();
+	await withTimeout(prompt, 1000, "steered prompt did not finish");
+	for (const request of requests) expect(wire.frames).toContainEqual(wire.cancelFrame(request.id));
+	expect(tool.executeCalls).toBe(0);
+	expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+});
+
+it("cancels the ACP permission when an extension wins the broker race", async () => {
+	const wire = wireBridge();
+	const tool = makeFakeTool("write");
+	const { runner, manager } = await gate([tool], wire.bridge, ALWAYS_ASK, {
+		extensionRunner: true,
+		responses: [toolCallResponse("broker-write", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	const prompt = session!.prompt("Write a file");
+	const [request] = await wire.opened();
+	const pending = runner.approvalBroker.list();
+	expect(pending).toHaveLength(1);
+	expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+	await withTimeout(prompt, 5000, "extension approval did not complete");
+	expect(wire.frames).toContainEqual(wire.cancelFrame(request!.id));
+	expect(tool.executeCalls).toBe(1);
+	expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "deny")).toBe(false);
+	const records = approvalRecords(manager);
+	expect(records.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	expect(records[1]).toMatchObject({ data: { approved: true, by: "extension" } });
+});
+
+// Hard abort and wait mode
+
+it.each(["steer", "hard abort"] as const)("cancels the unanswered write permission wire request on %s", async mode => {
+	const wire = wireBridge();
+	wire.bridge.isToolCallPublished = () => true;
+	const tool = makeFakeTool("write");
+	await gate([tool], wire.bridge, ALWAYS_ASK, {
+		extensionRunner: true,
+		responses: [toolCallResponse("write-steer", "write", { path: "steer.txt" }), { content: ["steer received"] }],
+	});
+	const prompt = session!.prompt("write something");
+	const [permission] = await wire.opened();
+	expect(permission!.toolCall.toolCallId).toBe("write-steer");
+	if (mode === "steer") await userSteer("stop writing")();
+	else await session!.abort();
+	await withTimeout(prompt, 5000, "cancelled prompt did not finish");
+	expect(wire.frames).toContainEqual(wire.cancelFrame(permission!.id));
+	expect(tool.executeCalls).toBe(0);
+	if (mode === "steer") expect(messageIndex("user", "stop writing")).toBeGreaterThanOrEqual(0);
+});
+
+it("never executes an approved tool with an already-aborted signal", async () => {
+	let hard = new AbortController();
+	let delay = 0;
+	let invalidExecutions = 0;
+	let validExecutions = 0;
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission() {
+			const controller = hard;
+			let scheduled = Promise.resolve();
+			for (let i = 0; i < delay; i++) scheduled = scheduled.then(() => {});
+			void scheduled.then(() => controller.abort());
+			return selected("allow_once");
+		},
+	};
+	const tool = Object.assign(makeFakeTool("write"), {
+		async execute(_id: string, _args: unknown, signal?: AbortSignal) {
+			if (signal?.aborted) invalidExecutions++;
+			else validExecutions++;
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	});
+	await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	for (delay = 0; delay < 32; delay++) {
+		hard = new AbortController();
+		try {
+			await run("write", { path: "test.txt" }, { signal: hard.signal });
+		} catch (error) {
+			if (!(error instanceof Error) || !/abort|cancel/i.test(error.message)) throw error;
+		}
+	}
+	expect(validExecutions).toBeGreaterThan(0);
+	expect(invalidExecutions).toBe(0);
+});
+
+it.each([
+	{ primary: true, mode: "wait", closes: false },
+	{ primary: true, mode: "immediate", closes: true },
+	{ primary: false, mode: "immediate", closes: true },
+] as const)("applies Cursor steering policy for primary=$primary in $mode mode", async ({ primary, mode, closes }) => {
+	const dialogs = dialogBridge();
+	const inner = makeFakeTool("write");
+	const held = heldResponse({ content: ["done"] });
+	const { settings, wrapped } = await gate([inner], dialogs.bridge, ALWAYS_ASK, {
+		extensionRunner: true,
+		responses: [held.handler, { content: ["follow-up"] }],
+	});
+	session!.agent.setInterruptMode(mode);
+	const cursor = new CursorExecHandlers({
+		cwd: tempDir.path(),
+		tools: new Map([["write", wrapped[0]!]]),
+		getToolContext: () => testToolContext(settings, { primarySessionToolCall: primary }),
+	});
+	const prompt = session!.prompt("work");
+	await held.started;
+	const call = cursor.piWrite({ toolCallId: "cursor-wait", args: { path: "test.txt", content: "hello" } } as never);
+	await dialogs.opened();
+	expect(await session!.joinActiveTurn("after approval")).toBe(true);
+	if (closes) {
+		const result = await withTimeout(call, 3000, "steer did not cancel permission");
+		expect(result.isError).toBe(true);
+		expect(inner.executeCalls).toBe(0);
+	} else {
+		expect(await settlesWithin(call, 50)).toBe(false);
+		expect(inner.executeCalls).toBe(0);
+		dialogs.answer();
+		await withTimeout(call, 3000, "approval did not finish");
+		expect(inner.executeCalls).toBe(1);
+	}
+	held.release();
+	await prompt;
+});
+
+it.each(["before", "after"] as const)("keeps wait-mode permission open for IRC with user steer %s IRC", async order => {
+	const dialogs = dialogBridge();
+	const tool = makeFakeTool("write");
+	await gate([tool], dialogs.bridge, ALWAYS_ASK, {
+		extensionRunner: true,
+		responses: [toolCallResponse("write-irc", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	session!.agent.setInterruptMode("wait");
+	const ircObserved = Promise.withResolvers<void>();
+	let irc = false;
+	session!.agent.hasIrcInterrupts = () => {
+		if (irc) ircObserved.resolve();
+		return irc;
+	};
+	const prompt = session!.prompt("write something");
+	await dialogs.opened();
+	if (order === "before") await userSteer("user steer")();
+	irc = true;
+	await withTimeout(ircObserved.promise, 3000, "IRC was not polled");
+	// Let the loop act on the IRC poll before the user steer lands.
+	await Bun.sleep(0);
+	if (order === "after") await userSteer("user steer")();
+	expect(await settlesWithin(prompt, 100)).toBe(false);
+	expect(tool.executeCalls).toBe(0);
+	irc = false;
+	dialogs.answer();
+	await withTimeout(prompt, 3000, "approved call did not finish");
+	expect(tool.executeCalls).toBe(1);
+	expect(messageIndex("user", "user steer")).toBeGreaterThanOrEqual(0);
+});
+
+type DialogSteer = (turn: { loopSteering: AbortController; promptDone: Promise<unknown> }) => Promise<void>;
+
+it.each<[string, (() => Promise<void>) | undefined, DialogSteer, [earlier: string, later: string]]>([
+	// Both still-queued user steers are delivered in admission order.
 	[
-		"the superseding steer ahead of an older queued steer",
+		"an older queued user steer before the later steer",
 		userSteer("older question about the batch"),
 		userSteer("why this deletion?"),
-		["why this deletion?", "older question about the batch"],
+		["older question about the batch", "why this deletion?"],
 	],
-	// Regression: the gate promoted *any* queued message older than the dialog-open
-	// baseline, including agent-enqueued steers.
+	// The loop signal aborts for any queued steer, but only a user arrival supersedes the dialog; promotion
+	// must not pull the agent-authored steer ahead.
 	[
-		"the superseding user steer ahead of an agent-authored steer",
+		"the superseding user steer ahead of an agent-authored steer that left the dialog open",
 		undefined,
-		async () => {
+		async ({ loopSteering, promptDone }) => {
 			agentSteer("agent-authored steer");
+			loopSteering.abort();
+			expect(await settlesWithin(promptDone, 50)).toBe(false);
 			await userSteer("user steer superseding the dialog")();
 		},
 		["user steer superseding the dialog", "agent-authored steer"],
@@ -902,16 +2082,22 @@ it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlie
 	],
 ])("supersedes an open permission dialog, delivering %s", async (_label, beforeDialog, duringDialog, order) => {
 	const deleteTool = makeFakeTool("delete");
-	const { bridge, opened } = dialogBridge();
+	const dialogs = dialogBridge();
 	const held = heldResponse(deleteResponse);
-	await createSession([deleteTool], { bridge, responses: [held.handler, { content: ["a"] }, { content: ["b"] }] });
+	const loopSteering = new AbortController();
+	await createSession([deleteTool], {
+		bridge: dialogs.bridge,
+		loopSteeringSignal: loopSteering.signal,
+		responses: [held.handler, { content: ["a"] }, { content: ["b"] }],
+	});
 
 	const promptDone = session!.prompt("delete something");
-	await withTimeout(held.started, 5_000, "Held turn stream never started");
+	await held.started;
 	await beforeDialog?.();
 	held.release();
-	await opened;
-	await duringDialog();
+	await dialogs.opened();
+	await duringDialog({ loopSteering, promptDone });
+	loopSteering.abort();
 	await promptDone;
 	await session!.waitForIdle();
 

@@ -182,6 +182,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
@@ -927,7 +929,7 @@ export class RpcClient {
 	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {
+	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
 			voice: options?.voice,
@@ -945,7 +947,7 @@ export class RpcClient {
 	async liveConnect(
 		sdpOffer: string,
 		options?: { voice?: string; instructions?: string },
-	): Promise<{ voice: string; sdpAnswer: string }> {
+	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({
 			type: "live_connect",
 			sdpOffer,

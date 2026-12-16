@@ -5,7 +5,7 @@ import * as utils from "@oh-my-pi/pi-utils";
 afterEach(() => mock.restore());
 
 it("propagates Sherpa initialization errors without retrying installation", async () => {
-	using dir = utils.TempDir.createSync("@omp-sherpa-");
+	using dir = utils.TempDir.createSync("omp-sherpa-");
 	await Bun.write(
 		dir.join("node_modules", SHERPA_PACKAGE, "package.json"),
 		JSON.stringify({ name: SHERPA_PACKAGE, main: "index.js" }),

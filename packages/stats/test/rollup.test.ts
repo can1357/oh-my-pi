@@ -16,7 +16,7 @@ import type { ToolCallStats } from "@oh-my-pi/omp-stats/types";
 import { BASE, HOUR, message, minutes } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-rollup-");
+installStatsTestIsolation("pi-stats-rollup-");
 
 const toolCall = (entryId: string, timestamp: number, toolName: string): ToolCallStats => ({
 	sessionFile: `/tmp/${entryId}.jsonl`,

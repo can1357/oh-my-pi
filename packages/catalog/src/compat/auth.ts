@@ -7,7 +7,12 @@ import rules from "./rules.json";
 import type { CompiledAuthProvider } from "./types";
 
 const providers = rules.auth.providers as readonly CompiledAuthProvider[];
-const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+const byId: Partial<Record<string, CompiledAuthProvider>> = Object.create(null);
+for (const provider of providers) byId[provider.id] = provider;
+/** Instants at which a scheduled `disabled … from=` takes effect, ascending. */
+const scheduledDisables = providers
+	.flatMap(p => (p.disabled !== undefined && p.disabledFrom !== undefined ? [p.disabledFrom] : []))
+	.sort((a, b) => a - b);
 
 /** Every compiled auth provider in `/login` display order. */
 export function authProviders(): readonly CompiledAuthProvider[] {
@@ -19,9 +24,22 @@ export function authPolicyFor(provider: string): CompiledAuthProvider | undefine
 	return byId[provider];
 }
 
-/** Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it. */
-export function providerDisabledReason(provider: string): string | undefined {
-	return byId[provider]?.disabled;
+/**
+ * Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it.
+ * A `from=` instant still ahead of `now` leaves it on.
+ */
+export function providerDisabledReason(provider: string, now?: number): string | undefined {
+	const entry = byId[provider];
+	if (entry?.disabled === undefined) return undefined;
+	if (entry.disabledFrom !== undefined && entry.disabledFrom > (now ?? Date.now())) return undefined;
+	return entry.disabled;
+}
+
+/** How many scheduled disables (`disabled … from=`) are in effect at `now`; grows as each instant passes. */
+export function scheduledDisablesInEffect(now = Date.now()): number {
+	let count = 0;
+	while (count < scheduledDisables.length && scheduledDisables[count] <= now) count++;
+	return count;
 }
 
 /** When login pickers start offering `provider` (`listed-from "<instant>"`, Unix ms), if declared. */
@@ -39,9 +57,10 @@ export function providerLoginWarning(provider: string): string | undefined {
 	return byId[provider]?.loginWarning;
 }
 
-/** What surfaces call `provider` once an account is linked (`connected-name "<text>"`), if declared. */
-export function providerConnectedName(provider: string): string | undefined {
-	return byId[provider]?.connectedName;
+/** The provider's display label outside sign-in prompts: `connected-name`, `name`, then its exact id. */
+export function providerDisplayName(provider: string): string {
+	const entry = byId[provider];
+	return entry?.connectedName ?? entry?.name ?? provider;
 }
 
 /** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */

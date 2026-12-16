@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -30,6 +30,7 @@ import {
 	testSetSessionShutdownHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ContextEvent,
 	Extension,
 	ExtensionActions,
 	ExtensionContextActions,
@@ -108,6 +109,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
+	getSkills: () => [],
+	setSkillHidden: async () => {},
 	...overrides,
 });
 
@@ -185,7 +188,7 @@ const wrap = (tool: AgentTool, runner: ExtensionRunner) => new ExtensionToolWrap
 const exec = (tool: AgentTool, runner: ExtensionRunner, params: object = {}, context?: AgentToolContext) =>
 	wrap(tool, runner).execute("call", params, undefined, undefined, context);
 
-const firstText = (result: { content: readonly (TextContent | ImageContent)[] }): string | undefined => {
+const firstText = (result: { content: ReadonlyArray<{ type: string; text?: string }> }): string | undefined => {
 	const block = result.content[0];
 	return block?.type === "text" ? block.text : undefined;
 };
@@ -214,7 +217,7 @@ describe("ExtensionRunner", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-runner-shared-");
+		sharedTempDir = TempDir.createSync("pi-runner-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);
 	});
@@ -225,7 +228,7 @@ describe("ExtensionRunner", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-runner-test-");
+		tempDir = TempDir.createSync("pi-runner-test-");
 		extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
 		fs.mkdirSync(extensionsDir, { recursive: true });
 		sessionManager = SessionManager.inMemory();
@@ -480,7 +483,7 @@ describe("ExtensionRunner", () => {
 			const { loaded } = await setup({
 				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
 			});
-			expect(makeRunner(loaded, { settings: Settings.isolated({}) }).getAssistantTextRenderers()).toEqual([]);
+			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
@@ -513,7 +516,7 @@ describe("ExtensionRunner", () => {
 			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
 			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
 
-			const off = makeRunner(loaded, { settings: Settings.isolated({}) });
+			const off = makeRunner(loaded, { settings: Settings.isolated() });
 			expect(off.getLinkSchemes()).toEqual([]);
 			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
 
@@ -991,7 +994,7 @@ describe("ExtensionRunner", () => {
 					const session: ToolSession = {
 						cwd: tempDir.path(),
 						hasUI: false,
-						settings: Settings.isolated({ "eval.autoBackground.enabled": false, "eval.tools.enabled": true }),
+						settings: Settings.isolated({ "eval.tools.enabled": true }),
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
 						getEvalSessionId: () => owner,
@@ -1056,7 +1059,7 @@ describe("ExtensionRunner", () => {
 				const bash = new BashTool({
 					cwd: tempDir.path(),
 					hasUI: false,
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					settings: Settings.isolated(),
 					getSessionFile: () => null,
 					getSessionSpawns: () => null,
 					toolCommands,
@@ -1636,7 +1639,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal) },
+				{ signal: expect.any(AbortSignal), approval: true },
 			);
 		});
 
@@ -1678,6 +1681,22 @@ describe("ExtensionRunner", () => {
 			expect(formatApprovalDetails).not.toHaveBeenCalled();
 		});
 
+		it("refuses instead of prompting where no prompt may open, yet honors a session grant", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+			selectWith(runner, select);
+			const run = (id: string, approvalUnavailable?: string) =>
+				wrap(approvalTool, runner).execute(id, {}, undefined, undefined, { ...toolContext(), approvalUnavailable });
+			const noPrompt = "a background job cannot ask";
+			await expect(run("call-job", noPrompt)).rejects.toThrow(
+				'Tool "dangerous_tool" requires approval, but a background job cannot ask.',
+			);
+			expect(select).not.toHaveBeenCalled();
+			await run("call-grant");
+			await run("call-job-granted", noPrompt);
+			expect(select).toHaveBeenCalledTimes(1);
+		});
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
@@ -1696,6 +1715,7 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
+				approval: true,
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -2349,6 +2369,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const context = toolContext("yolo", { toolSecrets });
@@ -2410,6 +2431,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const { runner } = await setup({
@@ -3130,6 +3152,212 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+
+		describe("onRewrite", () => {
+			const history = (): AgentMessage[] => [
+				{ role: "user", content: "task", timestamp: 1 },
+				...toolLoopStep("toolu_1", 2),
+			];
+			const pass = async (runner: ExtensionRunner, messages: AgentMessage[]) => {
+				const heard: string[][] = [];
+				await runner.emitContext(messages, undefined, extensions => heard.push(extensions));
+				return heard;
+			};
+
+			it("reports a hook that rewrites already-sent history differently than on the previous pass", async () => {
+				const runner = await rewritingRunner(`"[" + calls + "] "`);
+				const messages = history();
+				// The first sighting is the baseline, not a rewrite.
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+			});
+
+			it("stays silent for a hook that rewrites history the same way every pass, across appended turns", async () => {
+				const runner = await rewritingRunner(`"[tag] "`);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				messages.push(...toolLoopStep("toolu_2", 4));
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that returns history unchanged", async () => {
+				const runner = await rewritingRunner(`""`);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that decorates only the newest history message differently each pass", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tail", {
+						context: (event: ContextEvent) => {
+							calls++;
+							const last = event.messages.at(-1)!;
+							return { messages: [...event.messages.slice(0, -1), { ...last, timestamp: 1000 + calls }] };
+						},
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent when only brand-new injected messages change between passes", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("inject", {
+						context: (event: ContextEvent) => ({
+							messages: [
+								...event.messages,
+								{ role: "user", content: `volatile reminder ${++calls}`, timestamp: 99 },
+							],
+						}),
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("names every extension whose handler returned messages, not ones that returned nothing", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("observer", { context: () => undefined }),
+					inlineExtension("passthrough", {
+						context: (event: ContextEvent) => ({ messages: event.messages }),
+					}),
+					inlineExtension("stamper", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[${calls}] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("passthrough.ts"), extPath("stamper.ts")]]);
+			});
+
+			it("reports a hook that stops rewriting already-sent history, putting the original bytes back", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tagger", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									calls < 3 && message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[tag] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+				// The third pass sends the untagged original under the tagged prefix the cache holds.
+				expect(await pass(runner, messages)).toEqual([[extPath("tagger.ts")]]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+		});
+	});
+
+	describe("session.compacting", () => {
+		it("merges preserveData from every handler instead of keeping only the last result (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extA: { version: 1 } } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extB: { version: 2 } } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { extA: { version: 1 }, extB: { version: 2 } } });
+		});
+
+		it("keeps prompt from an earlier handler when a later handler only supplies context (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-prompt.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ prompt: "custom prompt" }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["keep note"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
+		});
+
+		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note A"] }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note B"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ context: ["note A", "note B"] });
+		});
+
+		it("lets a later handler's preserveData value win for a colliding key (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "first", onlyA: true } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "second" } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { shared: "second", onlyA: true } });
 		});
 	});
 });

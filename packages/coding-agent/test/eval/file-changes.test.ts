@@ -149,7 +149,7 @@ describe("eval file changes", () => {
 		const root = await fs.realpath(sandbox.dir());
 		const cwd = path.join(root, "repo");
 		const artifacts = path.join(cwd, "private-artifacts");
-		await using scratch = await TempDir.create("@omp-eval-scratch-");
+		await using scratch = await TempDir.create("omp-eval-scratch-");
 		const temporary = scratch.join("note.txt");
 		const csv = path.join(cwd, "small.csv");
 		const large = path.join(cwd, "large.csv");
@@ -267,9 +267,10 @@ describe("eval file changes", () => {
 		]);
 		const shown = String(changes[0]?.args?.content);
 		expect(shown.length).toBeLessThan(80_000);
-		expect(shown).toContain("… (truncated,");
+		const truncation = "\n… (truncated)";
+		expect(shown.endsWith(truncation)).toBe(true);
 		// The card shows the file's head.
-		expect(content.startsWith(shown.slice(0, shown.indexOf("\n… (truncated,")))).toBe(true);
+		expect(content.startsWith(shown.slice(0, -truncation.length))).toBe(true);
 		expect(await Bun.file(path.join(root, "big.txt")).text()).toBe(content);
 	});
 });

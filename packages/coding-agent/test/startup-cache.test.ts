@@ -33,7 +33,7 @@ describe("startup cache status prediction", () => {
 	});
 
 	function open(): StartupCache {
-		dir ??= TempDir.createSync("@pi-startup-cache-status-");
+		dir ??= TempDir.createSync("pi-startup-cache-status-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		return cache;
 	}
@@ -83,7 +83,7 @@ describe("startup cache status prediction", () => {
 });
 
 describe("interactive mode status prediction", () => {
-	const h = useModeHarness("@pi-status-prediction-", 24, {
+	const h = useModeHarness("pi-status-prediction-", 24, {
 		"statusLine.segmentOptions": { model: { showProvider: true } },
 	});
 	afterEach(() => vi.restoreAllMocks());
@@ -119,7 +119,7 @@ describe("interactive mode status prediction", () => {
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");
-		expect(label).toContain("anthropic/");
+		expect(label).toContain("Anthropic/");
 	});
 
 	it("keeps a project-scoped default out of other folders' first frame", async () => {
@@ -157,7 +157,7 @@ describe("startup frame appearance", () => {
 	}
 
 	it("paints the next launch for the background the terminal reported", async () => {
-		dir = TempDir.createSync("@pi-startup-appearance-");
+		dir = TempDir.createSync("pi-startup-appearance-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
 		const cwd = dir.path();

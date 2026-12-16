@@ -94,13 +94,43 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(await response.json()).toEqual({ error: "bad_gateway", message: "Stencil Cloud is unreachable" });
 	});
 
-	it("rejects a body over 8 MiB before any credential lookup", async () => {
-		const harness = await boot();
-		const response = await harness.post("/v1/spotlight", { ...REQUEST, source: "x".repeat(8 * 1024 * 1024) });
+	it.each(["identity", "gzip", "zstd"])(
+		"relays a 1.3 MB %s request without altering bytes or coding",
+		async encoding => {
+			const harness = await boot();
+			const data = { ...REQUEST, items: ["🔭星".repeat(190_000)] };
+			const plain = Buffer.from(JSON.stringify(data));
+			const body =
+				encoding === "gzip" ? Bun.gzipSync(plain) : encoding === "zstd" ? await Bun.zstdCompress(plain) : plain;
+			const response = await fetch(`${harness.url}/v1/spotlight`, {
+				method: "POST",
+				headers: { ...GW_HEADERS, "content-encoding": encoding },
+				body,
+			});
+			expect(response.status).toBe(200);
+			const [call] = harness.calls;
+			expect(call.headers.get("content-encoding")).toBe(encoding);
+			expect(Buffer.compare(call.init?.body as Uint8Array, body)).toBe(0);
+			expect(call.json).toEqual(data);
+		},
+	);
 
+	it.each(["br", "gzip, identity"])("refuses unsupported Content-Encoding %s without forwarding", async encoding => {
+		const harness = await boot();
+		const response = await harness.post("/v1/spotlight", REQUEST, { "content-encoding": encoding });
+		expect(response.status).toBe(415);
+		expect(harness.calls).toHaveLength(0);
+	});
+
+	it("accepts exactly 32 MiB and refuses one extra byte without forwarding", async () => {
+		const harness = await boot();
+		const url = `${harness.url}/v1/spotlight`;
+		const body = JSON.stringify(REQUEST).padEnd(32 * 1024 * 1024);
+		expect((await fetch(url, { method: "POST", headers: GW_HEADERS, body })).status).toBe(200);
+		const response = await fetch(url, { method: "POST", headers: GW_HEADERS, body: `${body} ` });
 		expect(response.status).toBe(413);
 		expect(await response.json()).toMatchObject({ error: "payload_too_large" });
-		expect(harness.calls).toHaveLength(0);
+		expect(harness.calls).toHaveLength(1);
 	});
 
 	it("serves a scoped client granted the whole stencil provider, and refuses one limited to other models", async () => {

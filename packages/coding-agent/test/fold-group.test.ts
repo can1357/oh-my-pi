@@ -446,6 +446,7 @@ describe("fold group lifecycle", () => {
 			contentInHistory: (node: UiNode) => node === row.node,
 			replayHistory: () => replays++,
 			redescribe: () => {},
+			renew: () => {},
 		};
 		ctx.shell.transcript.attach(host);
 		Object.defineProperty(ctx.shell, "host", { value: host, configurable: true });

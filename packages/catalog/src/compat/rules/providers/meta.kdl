@@ -1,7 +1,8 @@
 // Provider-wire compat for "meta"; regenerated from the frozen census using deployment contract selectors.
 
 provider "meta" {
-	default-model "muse-spark-1.1"
+	// Meta recommends Muse Spark 1.3 for new work (dev.meta.ai/docs/muse-spark).
+	default-model "muse-spark-1.3"
 	env "MODEL_API_KEY" "META_API_KEY"
 	discovery label="Meta Model API"
 
@@ -84,6 +85,21 @@ provider "meta" {
 			reasoning #true
 			input "text" "image"
 			cost input=0.1 output=0.5 cache-read=0.004 cache-write=0
+			limits context=1048576 max-tokens=524288
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
+		// Muse Ember 1.1: dev.meta.ai/docs/muse-ember + pricing-rate-limits
+		// (2026-12-11). Standard mode only; `max` documented. Flat pricing: no
+		// long-context card, unlike 1.0. Model API serves it free (150 RPM, 3M
+		// TPM) from 2026-12-08 until 2026-12-15 23:59 PT; the cost below is the
+		// list rate that applies afterwards, so keep it nonzero.
+		model "muse-ember-1.1" name="Muse Ember 1.1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.07 output=0.35 cache-read=0.002 cache-write=0
 			limits context=1048576 max-tokens=524288
 			thinking-mode "effort"
 			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"

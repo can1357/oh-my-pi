@@ -26,8 +26,12 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
-import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import {
+	providerAccessOff,
+	providerDisplayName,
+	providerManageUrl,
+	providerRequiredScope,
+} from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
@@ -38,6 +42,7 @@ import {
 	type RoleAssignments,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
+import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
 	ModelHubOptions,
@@ -232,6 +237,10 @@ export class ModelHubState {
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
+	/** The scope's rows on the current kind tab, before the query: what the frontier chart plots. */
+	#listedItems: ModelBrowserItem[] = [];
+	/** The frontier chart over `#listedItems`, rebuilt when they or the role assignments change. */
+	#frontier: { items: readonly ModelBrowserItem[]; roles: RoleAssignments; chart: FrontierChart } | undefined;
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
 	#configError: string | undefined;
@@ -455,6 +464,25 @@ export class ModelHubState {
 	isBrowserView(entry: SidebarEntry): boolean {
 		if (this.#assigning !== null) return true;
 		return entry.kind === "recent" || entry.kind === "all" || (entry.kind === "provider" && !entry.locked);
+	}
+
+	/** The frontier chart over the listed models: one point per model with an Int score and a price. */
+	frontierChart(): FrontierChart {
+		const items = this.#listedItems;
+		const roles = this.#roles;
+		if (this.#frontier?.items !== items || this.#frontier.roles !== roles)
+			this.#frontier = { items, roles, chart: frontierChart(items, this.source, roles) };
+		return this.#frontier.chart;
+	}
+
+	/** A click on a frontier point: select the first of its model's routes the list shows (the query may hide some). */
+	selectFrontierPoint(pointId: string): void {
+		batch(() => {
+			if (this.#assignmentPending || this.#strip || !this.isBrowserView(this.activeEntry())) return;
+			const routes = this.frontierChart().routes.get(pointId) ?? [];
+			if (routes.some(route => this.browser.routePickerItem(route, false))) this.#focus = "list";
+			this.#bump();
+		});
 	}
 
 	visibleRoleIds(): string[] {
@@ -749,10 +777,7 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			// A locked provider has no linked account yet, so only unlocked ones take the connected name.
-			label: isLocked
-				? providerId
-				: `${connectedProviderName(providerId)}${this.accessOff(providerId) ? " (off)" : ""}`,
+			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),
@@ -891,11 +916,11 @@ export class ModelHubState {
 
 	#applyModelKind(): void {
 		const kind = this.#modelKindTab;
-		this.browser.setItems(
+		this.#listedItems =
 			kind === "all"
 				? [...this.#candidateItems]
-				: this.#candidateItems.filter(item => modelKind(item.model) === kind),
-		);
+				: this.#candidateItems.filter(item => modelKind(item.model) === kind);
+		this.browser.setItems(this.#listedItems);
 	}
 
 	/** The Roles rows: each visible role with its chain entries, then model-keyed chains. */

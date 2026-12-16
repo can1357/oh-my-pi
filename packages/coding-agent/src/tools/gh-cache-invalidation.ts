@@ -10,7 +10,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { parseGitUrl } from "../extensibility/plugins/git-url";
 import { formatRepoRef, parsePositiveDecimalInt } from "./gh-common";
 import { invalidateAllForNumber, invalidateAllForRepo, invalidatePullRequestsForRepo } from "./github-cache";
-import { isGitlabHostSegment } from "./glab-mr";
+import { isGitlabHostSegment } from "../utils/gitlab";
 import { tokenizeShellSegments } from "./shell-tokenize";
 
 function words(list: string): string[] {
