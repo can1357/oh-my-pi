@@ -11,6 +11,7 @@
 - Fixed the 21st image in a Claude conversation shrinking earlier images over 2,000 px, which re-billed the conversation at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
+- Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
@@ -230,9 +231,6 @@
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
-- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
-- OpenAI "your prompt was flagged as potentially violating our usage policy" refusals now end the request instead of being resent, including when a gateway relays them as a 5xx ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
-- Codex usage now distinguishes a missing cache-read count from a reported zero.
 
 ## [19.7.0] - 2026-12-15
 
