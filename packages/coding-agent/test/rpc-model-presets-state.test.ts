@@ -20,7 +20,6 @@ describe("RPC model presets state", () => {
 
 	async function start(): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-model-presets-"));
-		await fs.mkdir(path.join(directory, ".omp"), { recursive: true });
 		await Bun.write(
 			path.join(directory, ".omp", "config.yml"),
 			`modelPresets:\n  team:\n    modelRoles:\n      default: anthropic/claude-sonnet-4-5\n    defaultThinkingLevel: high\n`,
