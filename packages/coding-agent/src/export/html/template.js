@@ -1466,12 +1466,14 @@
           Array.isArray(message.content) &&
           !message.content.some(block => block.type === 'toolCall') &&
           message.content.some(block => block.type === 'text' && block.text.trim().length > 0);
-        // Mirrors `isUserAuthoredMessage`: a user message, or a user-invoked `/skill:` or collab prompt.
+        // Mirrors the fold boundary in `buildSessionContext`: a user message, a user-invoked
+        // `/skill:` or collab prompt, or a spoken `/live` request.
         const isUserAuthored = entry => {
           const message = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : null;
           return (
             message !== null &&
             (message.role === 'user' ||
+              message.customType === 'live-delegation' ||
               ((message.customType === 'skill-prompt' || message.customType === 'collab-prompt') &&
                 message.attribution === 'user'))
           );

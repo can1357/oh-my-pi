@@ -448,4 +448,28 @@ describe("buildSessionContext replaced draft folding", () => {
 			),
 		).toBe(false);
 	});
+
+	it("shows the draft unfolded after an errored rewrite when a later spoken /live request's reply completes", () => {
+		// `/live` hands the spoken request to the agent as an agent-attributed custom message.
+		const delegation = {
+			entry: {
+				type: "custom_message",
+				customType: "live-delegation",
+				content: "spoken request",
+				display: true,
+				attribution: "agent",
+				details: { delegationId: "d1", conversation: [] },
+			},
+		};
+		expect(
+			draftFolded(
+				user("go"),
+				draft,
+				note,
+				assistant("error", text("partial rewrite")),
+				delegation,
+				assistant("stop", text("voice reply")),
+			),
+		).toBe(false);
+	});
 });
