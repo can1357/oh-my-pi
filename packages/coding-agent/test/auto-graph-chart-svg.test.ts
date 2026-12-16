@@ -957,6 +957,83 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
 	});
 
+	it("fits range-chart band headings to the viewport", () => {
+		const latency = "Request handling wall clock latency at the 99th percentile";
+		const table = analyzeTable(
+			["Stage", latency, "Memory footprint"],
+			[
+				["Setup", "10–20 ms", "1–2 MiB"],
+				["Build", "20–30 ms", "2–3 MiB"],
+				["Test", "15–25 ms", "1.5–2.5 MiB"],
+				["Deploy", "5–10 ms", "0.5–1 MiB"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("range");
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec, { width: 366 });
+		const heading = [...svg.matchAll(/<text ([^>]*)>(Request handling[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(heading).toBeDefined();
+		const advances: Record<string, number> = {
+			R: 0.7,
+			e: 0.62,
+			q: 0.64,
+			u: 0.64,
+			s: 0.53,
+			t: 0.4,
+			h: 0.64,
+			a: 0.62,
+			n: 0.64,
+			d: 0.64,
+			l: 0.28,
+			c: 0.55,
+			k: 0.58,
+			w: 0.82,
+			o: 0.62,
+			r: 0.42,
+			i: 0.28,
+			p: 0.64,
+			f: 0.36,
+			" ": 0.32,
+			"…": 0.7,
+		};
+		const width = [...heading!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 13 * 1.25;
+		expect(heading!.x + width).toBeLessThanOrEqual(366);
+		expect(heading!.content.endsWith("…")).toBe(true);
+	});
+
+	it("fits an individual legend entry wider than its line", () => {
+		const header = "本番環境で観測された毎秒あたりの成功リクエスト総数の測定値について";
+		const table = analyzeTable(
+			["Process", "RSS", "Threads", "Handles"],
+			[
+				["Chrome", "812", "4", "30"],
+				["Slack", "410", "6", "25"],
+				["Telegram", "250", "8", "20"],
+				["Other", "200", "3", "15"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("grouped");
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			series: base.series.map((entry, index) => (index === 0 ? { ...entry, name: header } : entry)),
+		};
+		expect(renderChartSvg(spec)).toContain("本番環境で観測された毎秒あたりの成功リクエスト総数");
+		const svg = renderChartSvg(spec, { width: 320 });
+		const label = [...svg.matchAll(/<text ([^>]*)>(本番環境[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(label).toBeDefined();
+		const width =
+			[...label!.content].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 1 : 0.64), 0) * 11;
+		expect(label!.x + width).toBeLessThanOrEqual(320);
+		expect(label!.content.endsWith("…")).toBe(true);
+	});
+
 	it("draws the default width unless one is asked for, and keeps none past its call", () => {
 		const first = charts["grouped bars"]!();
 		expect(first).toContain('width="720" height="');
@@ -1106,7 +1183,7 @@ describe("chart width", () => {
 	it("fits a single-series status matrix heading inside a narrow viewport", () => {
 		const valueName = "MAXIMUM NUMBER OF REQUESTS PER WORKER";
 		const table = analyzeTable(
-			["Service", "Layout", "ABI", valueName],
+			["Service", "Memory layout", "Data encoding", valueName],
 			[
 				["Alpha", "ok", "FAIL", "10"],
 				["Bravo", "FAIL", "ok", "20"],
@@ -1118,6 +1195,9 @@ describe("chart width", () => {
 		const spec = buildChart(table, plan)!;
 		expect(spec.matrix).toHaveLength(2);
 		expect(spec.series).toHaveLength(1);
+		const wide = renderChartSvg(spec);
+		for (const name of ["Alpha", "Bravo", "Charlie", "Delta"]) expect(wide).toContain(`>${name}</text>`);
+		expect(() => renderChartSvg(spec, { width: 380 })).toThrow(RangeError);
 		const svg = renderChartSvg(spec, { width: 400 });
 		const heading = [...svg.matchAll(/<text ([^>]*)>(MAXIMUM NUMBER[^<]*)<\/text>/g)]
 			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))

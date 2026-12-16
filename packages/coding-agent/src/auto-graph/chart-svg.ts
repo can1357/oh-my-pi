@@ -1278,7 +1278,16 @@ function drawRange(spec: RenderSpec): Layer {
 		if (scale.log && !notes.includes("log scale")) notes.push("log scale");
 		if (titled) {
 			parts.push(
-				text(PAD, y + 8, clip(entries.map(entry => entry.name).join(" · "), 60), { fill: "fg", weight: 600 }),
+				text(
+					PAD,
+					y + 8,
+					fitText(
+						clip(entries.map(entry => entry.name).join(" · "), 60),
+						(spec.width - 2 * PAD) / SEMIBOLD_WIDTH,
+						LABEL_SIZE,
+					),
+					{ fill: "fg", weight: 600 },
+				),
 			);
 			y += TITLE_LINE + 4;
 		}
@@ -5275,16 +5284,18 @@ function drawLegend(items: readonly LegendItem[], left: number, right: number, y
 	);
 	let x = left;
 	items.forEach((item, at) => {
-		const width = legendItemWidth(item);
-		if (x + width - 16 > right + 0.5 && x > left) {
+		const fullWidth = legendItemWidth(item);
+		if (x + fullWidth - 16 > right + 0.5 && x > left) {
 			x = left;
 			y += LEGEND_LINE;
 		}
 		parts.push(item.ring ? ring(x + 4, y, 3.25, item.color) : dot(x + 4, y, 4, item.color, item.opacity));
 		const tones = item.tones ?? [];
 		tones.forEach((tone, slot) => parts.push(dot(x + 13 + slot * 9, y, 4, tone, item.opacity)));
-		parts.push(text(x + 12 + 9 * tones.length, y, labels[at]!, { size: TICK_SIZE, fill: "muted" }));
-		x += width;
+		const labelX = x + 12 + 9 * tones.length;
+		const label = fitText(labels[at]!, right - labelX, TICK_SIZE);
+		parts.push(text(labelX, y, label, { size: TICK_SIZE, fill: "muted" }));
+		x += 12 + 9 * tones.length + measure(label, TICK_SIZE) + 16;
 	});
 	return { height: y + 8, body: parts.join("") };
 }
@@ -5671,7 +5682,19 @@ function refitValueLabels(
 	strong: ReadonlySet<number>,
 	ink: (at: number) => number,
 ): CategoryLayout {
-	if (spec.matrix?.length) return column;
+	if (spec.matrix?.length) {
+		const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
+		if (names.length > 0 && column.lines.every(line => line.every(content => !content))) {
+			const fixed = categoryFixedParts(spec);
+			const room = Math.max(0, column.width - fixed.badges - fixed.matrix);
+			requireChartWidth(
+				spec.width,
+				spec.width + MIN_LABEL_COLUMN - room,
+				"this chart's row labels and status matrix",
+			);
+		}
+		return column;
+	}
 	const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
 	const x = PAD + column.memberOffset + column.badges;
 	const wrap = spec.categories.length <= MAX_WRAP_ROWS;
