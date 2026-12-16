@@ -12,27 +12,14 @@
 import { computed, type JSXNode, type Reactive } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import { structuredReport, structuredSummary, SUMMARY_MAX } from "../../../task/report-summary";
+import { structuredReport, structuredSummary } from "../../../task/report-summary";
 import { oneLineLabel } from "../../../task/task-details";
+import { reportLine } from "../../../utils/render-utils";
 import { cardExpansion } from "../expansion";
-
-/** A Markdown heading line (`## Files changed`). */
-const HEADING = /^\s{0,3}#{1,6}\s/;
-/** A Markdown line's block marker: heading, list bullet or number, quote. */
-const BLOCK_MARKER = /^\s*(?:#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)?/;
 
 /** Plain text as Markdown that reads it literally: emphasis, code and markup characters escaped. */
 function literalMarkdown(text: string): string {
 	return text.replace(/[\\`*_[\]<>#|~]/g, char => `\\${char}`);
-}
-
-/** A text report's lead: its first line that is no heading (else its first line), without block markers. */
-function textSummary(lines: readonly string[]): string {
-	const bare = lines
-		.filter(line => !line.trimStart().startsWith("```"))
-		.map(line => ({ heading: HEADING.test(line), text: line.replace(BLOCK_MARKER, "").trim() }))
-		.filter(line => line.text);
-	return oneLineLabel((bare.find(line => !line.heading) ?? bare[0])?.text ?? "", SUMMARY_MAX);
 }
 
 /**
@@ -53,7 +40,7 @@ export function reportView(text: string, lead?: string): { readonly markdown: st
 	}
 	const lines = trimmed.split("\n");
 	if (lines.length === 1) return { markdown: trimmed || "_No report._", previewLines: 1 };
-	return { markdown: `${literalMarkdown(textSummary(lines))}\n\n${trimmed}`, previewLines: 1 };
+	return { markdown: `${literalMarkdown(reportLine(lines))}\n\n${trimmed}`, previewLines: 1 };
 }
 
 /** How a result ended. */

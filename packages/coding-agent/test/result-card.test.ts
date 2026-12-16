@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../src/ui/styles/messages";
@@ -94,5 +95,19 @@ describe("result card", () => {
 		const card = nativeCard(props);
 		expect(card.p).toMatchObject({ status: "error", tone: "error", head: [{ t: "Review11" }, { t: " failed" }] });
 		expect(card.p.collapsible).toBe(false);
+	});
+
+	it("skips a thematic break when it leads a text report with no supplied summary", () => {
+		const report = ["## Result", "", "---", "", "All gates passed.", "", "- step 1", "- step 2"].join("\n");
+		const collapsed = rows({ ...base, status: "done", report });
+		expect(collapsed).toContain("All gates passed.");
+		expect(collapsed).not.toContain("---");
+	});
+
+	it("shows home paths in a structured summary as ~", () => {
+		const report = JSON.stringify({ summary: `Updated ${os.homedir()}/project/config.ts.` });
+		const collapsed = rows({ ...base, status: "done", report });
+		expect(collapsed).toContain("~/project/config.ts");
+		expect(collapsed).not.toContain(`${os.homedir()}/project`);
 	});
 });

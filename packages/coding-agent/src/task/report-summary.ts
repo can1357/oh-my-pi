@@ -3,6 +3,8 @@
  * report consists of, and one line naming its fields. The result card (`ui/transcript/messages/
  * result-card.tsx`) and the fleet threads (`modes/fleet-threads.ts`) lead a report with it.
  */
+import { formatCount } from "@oh-my-pi/pi-utils";
+import { cardLine } from "../utils/render-utils";
 import { oneLineLabel } from "./task-details";
 
 /** Longest summary line. */
@@ -29,10 +31,6 @@ export function structuredReport(text: string): object | undefined {
 	}
 }
 
-function plural(count: number, noun: string): string {
-	return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
 function firstSentence(text: string): string {
 	const line = oneLineLabel(text, SUMMARY_MAX * 2);
 	const end = line.search(/[.!?](\s|$)/);
@@ -41,7 +39,7 @@ function firstSentence(text: string): string {
 
 /** One line naming a structured report's verdict-like scalars, list sizes and prose summary. */
 export function structuredSummary(value: object): string {
-	if (Array.isArray(value)) return plural(value.length, "item");
+	if (Array.isArray(value)) return formatCount("item", value.length);
 	const record = value as Record<string, unknown>;
 	const facts: string[] = [];
 	for (const [key, field] of Object.entries(record)) {
@@ -55,7 +53,7 @@ export function structuredSummary(value: object): string {
 	}
 	const proseKey = PROSE_KEYS.find(key => typeof record[key] === "string" && (record[key] as string).trim());
 	if (proseKey) facts.push(firstSentence(record[proseKey] as string));
-	if (facts.length > 0) return oneLineLabel(facts.join(" · "), SUMMARY_MAX);
+	if (facts.length > 0) return cardLine(facts.join(" · "), SUMMARY_MAX);
 	const keys = Object.keys(record);
-	return oneLineLabel(`${plural(keys.length, "field")}${keys.length ? `: ${keys.join(", ")}` : ""}`, SUMMARY_MAX);
+	return cardLine(`${formatCount("field", keys.length)}${keys.length ? `: ${keys.join(", ")}` : ""}`, SUMMARY_MAX);
 }

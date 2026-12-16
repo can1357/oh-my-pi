@@ -742,6 +742,21 @@ describe("receipts", () => {
 		expect(open).toContain("lint clean");
 	});
 
+	it("keep a report whole when it quotes a literal closing output tag", () => {
+		const body = "Example: <output>ok</output> is the reply shape.\n\n- finding after the example";
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Digest", status, { type: "task", agentId: "Digest", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Digest" agent="task" status="completed" duration="3s">\n<output>\n${body}\n</output>\n</task-result>`,
+			}),
+		]);
+		expect((rows[0]!.details as Receipt).report).toBe(body);
+	});
+
 	it("point a cut report's card at the agent's full output", () => {
 		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
 			job("Digest", status, { type: "task", agentId: "Digest", ...extra });

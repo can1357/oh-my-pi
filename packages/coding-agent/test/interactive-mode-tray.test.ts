@@ -31,6 +31,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { transcriptText } from "./helpers/transcript-text";
 
 /** A node as the native backend describes it. */
 interface NativeNode {
@@ -513,6 +514,41 @@ describe("InteractiveMode tray", () => {
 		await unfocus.mock.results[0]?.value;
 		expect(mode.focusedAgentId).toBeUndefined();
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
+	});
+
+	it("keeps main's drawn receipts across a view of another agent, so a delivery arriving meanwhile draws no second row", async () => {
+		const mode = await open();
+		sub("TrayNext", { session: childSession(new ModelRegistry(authStorage)), status: "running" });
+		const receipt = {
+			ref: "TrayReview",
+			kind: "agent",
+			name: "TrayReview",
+			status: "done",
+			summary: "All gates passed.",
+			report: "All gates passed.",
+			run: "TrayReview@5000",
+		};
+		session.sessionManager.appendCustomMessageEntry(
+			"fleet-receipt",
+			"TrayReview done",
+			true,
+			receipt,
+			"agent",
+			1,
+			true,
+		);
+		await mode.renderInitialMessages();
+		expect(transcriptText(mode.shell)).toContain("All gates passed.");
+
+		await mode.focusAgentSession("TrayNext");
+		const delivery = {
+			jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 }],
+		};
+		session.sessionManager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 2);
+		await mode.unfocusSession();
+		const text = transcriptText(mode.shell);
+		expect(text).toContain("All gates passed.");
+		expect(text).not.toContain("Background job completed");
 	});
 
 	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {

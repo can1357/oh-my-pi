@@ -118,14 +118,18 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 /** Where a task result cut to its preview keeps the whole output (`<preview full-output="agent://…">`). */
 const FULL_OUTPUT = /<preview\b[^>]*\bfull-output="([^"]+)"/;
 
+/** What `task-summary.md` may put after a block's closing line: the next block or the envelope's end. */
+const ENVELOPE_NEXT = String.raw`(?=<(?:output|preview|handed-off-jobs|merge-summary)\b|</task-result>|$)`;
+
 /**
  * The lines inside the first of `tags` that holds text in a task result's
  * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
- * `text` is no envelope.
+ * `text` is no envelope. A block ends at its last closing line the envelope
+ * continues after, so a report quoting `</output>` keeps its rest.
  */
 function envelope(text: string, tags: readonly string[]): string[] {
 	for (const tag of tags) {
-		const body = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`).exec(text)?.[1];
+		const body = new RegExp(String.raw`<${tag}\b[^>]*>([\s\S]*)\n?</${tag}>\s*${ENVELOPE_NEXT}`).exec(text)?.[1];
 		if (body?.trim()) return body.split("\n");
 	}
 	return [];
