@@ -79,6 +79,8 @@ export class RpcPlanController {
 	#review: AbortController | undefined;
 	/** The tool selection plan mode replaced; set while plan mode is on. */
 	#previousTools: ToolPresentation | undefined;
+	/** Bumped each time plan mode is left, so an entry still awaiting can tell a reset or session switch overtook it. */
+	#epoch = 0;
 
 	/** The `propose` handler installed while plan mode is on. */
 	readonly #onProposal: PlanProposalHandler = (title, signal) => this.#handleProposal(title, signal);
@@ -132,21 +134,31 @@ export class RpcPlanController {
 
 		// Plan state lands before the tool set: it decides how `propose` is presented.
 		const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+		const epoch = this.#epoch;
 		session.setPlanModeState({
 			enabled: true,
 			planFilePath,
 			workflow: previous?.workflow ?? "parallel",
 			reentry: previous !== undefined,
 		});
+		// Saved before the switch: a reset during it queues its restore behind the switch on the tool registry.
+		this.#previousTools = presentation;
 		try {
 			await session.setActiveToolsByName(planTools);
 		} catch (error) {
-			session.setPlanModeState(previous);
+			if (epoch === this.#epoch) {
+				session.setPlanModeState(previous);
+				this.#previousTools = undefined;
+			}
 			throw error;
 		}
-		this.#previousTools = presentation;
+		// A reset or session switch during an await already left plan mode; it must not land in the new transcript.
+		if (epoch !== this.#epoch) return;
 		session.setPlanProposalHandler(this.#onProposal);
-		if (session.isStreaming) await session.sendPlanModeContext({ deliverAs: "steer" });
+		if (session.isStreaming) {
+			await session.sendPlanModeContext({ deliverAs: "steer" });
+			if (epoch !== this.#epoch) return;
+		}
 		session.sessionManager.appendModeChange("plan", { planFilePath });
 	}
 
@@ -171,6 +183,7 @@ export class RpcPlanController {
 		const session = this.#session;
 		const state = session.getPlanModeState();
 		const previous = this.#previousTools;
+		this.#epoch++;
 		this.#review?.abort();
 		session.setPlanProposalHandler(null);
 		session.setPlanModeState(undefined);

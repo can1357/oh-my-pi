@@ -34,7 +34,16 @@ describe("RPC plan mode", () => {
 	});
 
 	/** A session double over a real in-memory session manager, with a real plan file on disk. */
-	async function setup(options: { extensionWrite?: boolean; journaledPlan?: boolean; failRestore?: boolean } = {}) {
+	async function setup(
+		options: {
+			extensionWrite?: boolean;
+			journaledPlan?: boolean;
+			failRestore?: boolean;
+			streaming?: boolean;
+			holdActivation?: boolean;
+			holdContext?: boolean;
+		} = {},
+	) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-plan-"));
 		const sessionManager = SessionManager.inMemory(directory);
 		if (options.journaledPlan) sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
@@ -45,25 +54,45 @@ describe("RPC plan mode", () => {
 		let awaitsUser = false;
 		let tools = ["read", "write", "bash"];
 		let failRestore = options.failRestore === true;
+		let reconcile: (() => Promise<void>) | undefined;
+		// Held steps stay pending until the test releases them.
+		const activation = Promise.withResolvers<void>();
+		if (!options.holdActivation) activation.resolve();
+		const context = Promise.withResolvers<void>();
+		if (!options.holdContext) context.resolve();
+		const contextSent = Promise.withResolvers<void>();
+		// Tool changes run one at a time, as the session's tool registry queue runs them.
+		let toolQueue = Promise.resolve();
+		const mutateTools = (change: () => Promise<void>) => {
+			const run = toolQueue.then(change);
+			toolQueue = run.catch(() => {});
+			return run;
+		};
 		const session: RpcPlanSession = {
 			settings: Settings.isolated(),
 			sessionManager,
-			isStreaming: false,
+			isStreaming: options.streaming === true,
 			getEnabledToolNames: () => tools,
 			getMountedToolCommandNames: () => [],
 			getAllToolNames: () => tools,
 			hasBuiltInTool: () => !options.extensionWrite,
-			setActiveToolsByName: async next => {
-				tools = next;
+			setActiveToolsByName: next =>
+				mutateTools(async () => {
+					await activation.promise;
+					tools = next;
+				}),
+			restoreNonMCPToolPresentation: enabled =>
+				mutateTools(async () => {
+					if (failRestore) {
+						failRestore = false;
+						throw new Error("system prompt rebuild failed");
+					}
+					tools = enabled;
+				}),
+			sendPlanModeContext: () => {
+				contextSent.resolve();
+				return context.promise;
 			},
-			restoreNonMCPToolPresentation: async enabled => {
-				if (failRestore) {
-					failRestore = false;
-					throw new Error("system prompt rebuild failed");
-				}
-				tools = enabled;
-			},
-			sendPlanModeContext: async () => {},
 			markPlanReferenceSent: () => {
 				referenceSent = true;
 			},
@@ -80,7 +109,9 @@ describe("RPC plan mode", () => {
 			awaitUserBeforePlanDecision: () => {
 				awaitsUser = true;
 			},
-			setSessionSwitchReconciler: () => {},
+			setSessionSwitchReconciler: next => {
+				reconcile = next ?? undefined;
+			},
 		};
 
 		// The plan the agent proposes: more lines than the approval previews.
@@ -132,6 +163,14 @@ describe("RPC plan mode", () => {
 			awaitsUser: () => awaitsUser,
 			approvalsShown: () => approvalsShown,
 			handler: () => handler,
+			releaseActivation: () => activation.resolve(),
+			releaseContext: () => context.resolve(),
+			contextSent: contextSent.promise,
+			/** Switches to a fresh transcript the way `new_session` does and starts the controller's reconciler. */
+			switchSession: async () => {
+				await sessionManager.newSession();
+				return { reconciled: reconcile?.() };
+			},
 		};
 	}
 
@@ -273,5 +312,43 @@ describe("RPC plan mode", () => {
 		await controller.setEnabled(false);
 		expect(planning()).toBe(false);
 		expect(tools()).toEqual(["read", "write", "bash"]);
+	});
+
+	test("a session switch during the plan tool switch restores the tools and journals nothing in the new transcript", async () => {
+		const { controller, planning, tools, handler, journal, releaseActivation, switchSession } = await setup({
+			extensionWrite: true,
+			holdActivation: true,
+		});
+		const entering = controller.setEnabled(true);
+		const { reconciled } = await switchSession();
+		releaseActivation();
+		await Promise.all([entering, reconciled]);
+
+		expect(planning()).toBe(false);
+		expect(handler()).toBeUndefined();
+		expect(tools()).toEqual(["read", "write", "bash"]);
+		expect(journal()).toEqual([]);
+	});
+
+	test("a session switch while plan mode context is steered in journals nothing in the new transcript", async () => {
+		const { controller, planning, tools, handler, journal, releaseContext, contextSent, switchSession } = await setup(
+			{
+				extensionWrite: true,
+				streaming: true,
+				holdContext: true,
+			},
+		);
+		const entering = controller.setEnabled(true);
+		await contextSent;
+		await (
+			await switchSession()
+		).reconciled;
+		releaseContext();
+		await entering;
+
+		expect(planning()).toBe(false);
+		expect(handler()).toBeUndefined();
+		expect(tools()).toEqual(["read", "write", "bash"]);
+		expect(journal()).toEqual([]);
 	});
 });
