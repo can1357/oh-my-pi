@@ -4,8 +4,8 @@
  * (`bash` with `pty`). The head names the command and its state, the body is
  * the PTY screen replayed on a headless terminal, and the footer says keys go
  * to the program; escape force-kills it while it runs. In Tern the footer also
- * minimizes the sheet: the program runs on behind a bar above the composer
- * ({@link PtyConsoleBar}) that shows the console again or force-kills it.
+ * minimizes the sheet: the program runs on behind a line among the turn's job
+ * lines (`src/ui/dock/jobs.tsx`) that shows the console again or force-kills it.
  *
  * {@link PtyConsoleModel} owns the screen: the runner feeds it the program's
  * output and reads `cursorAfterText()` for its input-wait heuristic; keys and
@@ -42,7 +42,6 @@ const SHEET_COLS = 8;
 const FRAME_ROWS = 4;
 const KILL_ACTION = "kill";
 const MINIMIZE_ACTION = "minimize";
-const SHOW_ACTION = "show";
 
 const CURSOR_KEYS: Readonly<Record<string, string>> = {
 	up: "A",
@@ -310,58 +309,5 @@ export function PtyConsole(props: {
 				)
 			}
 		</col>
-	);
-}
-
-/**
- * A minimized console (Tern only): one row above the composer naming the command and its state,
- * with Show (the sheet again) and Force kill.
- */
-export function PtyConsoleBar(props: {
-	readonly model: PtyConsoleModel;
-	readonly onShow: () => void;
-}): JSXNode {
-	const { model, onShow } = props;
-	return (
-		<row
-			role="omp.console.bar"
-			align="center"
-			gap="sm"
-			onAction={act => {
-				if (act === SHOW_ACTION) onShow();
-				else if (act === KILL_ACTION) model.kill();
-			}}
-		>
-			<icon key="icon" name="bash" />
-			<text
-				key="command"
-				wrap="none"
-				truncate="end"
-				spans={[
-					{ s: "accent", t: "Console " },
-					{ s: "muted", t: replaceTabs(model.command) },
-				]}
-			/>
-			<text key="state" spans={() => [stateSpan(model.state(), model.exitCode())]} />
-			<row
-				key="show"
-				role="omp.console.bar.act"
-				align="center"
-				title="Show the console"
-				actions={{ click: SHOW_ACTION }}
-			>
-				<text text="Show" />
-			</row>
-			<row
-				key="kill"
-				role="omp.console.bar.act"
-				align="center"
-				tone="error"
-				title="Force kill the program"
-				actions={{ click: KILL_ACTION }}
-			>
-				<text text="Force kill" />
-			</row>
-		</row>
 	);
 }

@@ -15,7 +15,6 @@
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type {
 	TspHostChip,
 	TspMeterMark,
@@ -25,15 +24,17 @@ import type {
 	TspText,
 	TspTone,
 } from "@oh-my-pi/pi-wire";
-import {
-	type ComposerBarItem,
-	DEFAULT_COMPOSER_BAR,
-	type StatusLineSegmentId,
-} from "../../config/status-line-schema";
+import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
+import { compactionLabel } from "../../session/compaction/labels";
+import {
+	CANCEL_COMPACTION_ACTION,
+	type ComposerPendingCompaction,
+	pendingCompactionBudget,
+} from "../composer/composer";
 import type { StatusFacts } from "./facts";
 import { compactionMark } from "./format";
 import { keyedItems } from "./keyed-items";
@@ -155,6 +156,23 @@ function cacheFactProps(
 	};
 }
 
+/**
+ * The context meter's mark for the compaction queued for the next send, at `at` (its target, else
+ * the fill's end): clicking it cancels the compaction.
+ */
+function pendingCompactionMark(pending: ComposerPendingCompaction, at: number): TspMeterMark {
+	const budget = pendingCompactionBudget(pending);
+	const target = budget ? ` to ${budget} tokens` : "";
+	const trigger = pending.reason === "model-switch" ? " (model switch)" : pending.reason ? " (cold resume)" : "";
+	return {
+		at,
+		icon: "context.shrink",
+		tone: "accent",
+		title: `${compactionLabel(pending.method, "pending")}${target} on send${trigger} · ⌫ at start or click to cancel`,
+		act: CANCEL_COMPACTION_ACTION,
+	};
+}
+
 /** Where a context level starts, as a share of the window: its percent or its token count, whichever comes first. */
 function levelShare(window: number, percent: number, tokens: number): number {
 	return (window > 0 ? Math.min(percent, (tokens / window) * 100) : percent) / 100;
@@ -252,13 +270,21 @@ export function composerFacts(props: {
 				title: `Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`,
 			});
 		}
+		// The compaction queued for the next send: marked at its target, the share it cuts hatched.
+		const pending = state.pendingCompaction;
+		const targetAt =
+			pending?.targetTokens !== undefined && window > 0 ? Math.min(1, pending.targetTokens / window) : null;
+		if (pending) marks.push(pendingCompactionMark(pending, targetAt ?? used ?? 0));
+		// What the queued compaction cuts is hatched; that outranks the speculation split.
+		let parts: TspMeterPart[] | undefined;
+		if (used !== null && targetAt !== null && used > targetAt)
+			parts = [{ value: targetAt }, { value: used - targetAt, hatch: true }];
+		else if (used !== null && speculationAt !== null && used > speculationAt)
+			parts = [{ value: speculationAt }, { value: used - speculationAt, token: "accent" }];
 		return {
 			value: used,
 			thresholds: { warn: levelShare(window, 50, 150_000), bad: levelShare(window, 90, 500_000) },
-			parts:
-				used !== null && speculationAt !== null && used > speculationAt
-					? [{ value: speculationAt }, { value: used - speculationAt, token: "accent" }]
-					: undefined,
+			parts,
 			marks: marks.length > 0 ? marks : undefined,
 			label: percent === null ? undefined : `${Math.round(percent)}%`,
 			total: window > 0 ? total : undefined,

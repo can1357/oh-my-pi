@@ -1,6 +1,5 @@
 auth "google" {
 	name "Gemini API key"
-	connected-name "Gemini API key"
 	login "api-key" {
 		auth-url "https://aistudio.google.com/apikey"
 		instructions "Create or copy your Gemini API key from Google AI Studio"

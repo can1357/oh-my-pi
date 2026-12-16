@@ -89,6 +89,11 @@ import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
+import {
+	type SecretPasteAnswer,
+	SecretPastePrompt,
+	type SecretPasteQuestion,
+} from "../../ui/overlays/panels/secret-paste-prompt";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
@@ -107,7 +112,6 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
-import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -448,7 +452,6 @@ export class ExtensionUiController {
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
-				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -679,6 +682,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										shellCommand: prompt.shellCommand,
 										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
@@ -1631,6 +1635,21 @@ export class ExtensionUiController {
 	hideHookInput(): void {
 		this.ctx.hookInput?.close();
 		this.ctx.hookInput = undefined;
+	}
+
+	/**
+	 * Ask how to keep a secret the user pasted (see {@link SecretPastePrompt}); its `validate` refuses a typed
+	 * name in place. The user opened it, so it reports no blocked status. It is the open hook input meanwhile,
+	 * so the paste's input hold lets its keys through.
+	 */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined> {
+		return this.#presentDialog<SecretPasteAnswer>({ kind: "user", msg: question.title }, undefined, settle => {
+			this.ctx.hookInput = this.#showEditorAreaDialog(
+				() => SecretPastePrompt({ ...question, onAnswer: settle }),
+				focusKind("input"),
+			);
+			return () => this.hideHookInput();
+		});
 	}
 
 	/** Rows a dialog's editor may fill before it scrolls: the terminal's, less the room its chrome and the status rows take. */

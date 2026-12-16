@@ -16,7 +16,6 @@
  */
 import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
 import { normalizeEditMode } from "../../edit/settings";
@@ -46,8 +45,10 @@ import {
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
+	FileSection,
 	fileNames,
 	pendingLinkPath,
+	statsMeta,
 } from "./file-common";
 import { registerToolPresenter } from "./registry";
 
@@ -333,11 +334,6 @@ function operationTitle(op: Operation | undefined): string {
 	return op === "create" ? "Create" : op === "delete" ? "Delete" : "Edit";
 }
 
-function statsMeta(added: number, removed: number): string | undefined {
-	const parts = [added > 0 ? `+${added}` : undefined, removed > 0 ? `−${removed}` : undefined].filter(Boolean);
-	return parts.length > 0 ? parts.join(" ") : undefined;
-}
-
 function shownPath(raw: string): string {
 	return displayPath(sanitizeText(raw));
 }
@@ -383,24 +379,6 @@ function editHead(facts: HeadFacts): ToolHead {
 /** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
 function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
 	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
-}
-
-/** A file's section in a multi-file view: path and its `+a −r` head. */
-function FileSection(props: {
-	readonly path: string;
-	readonly added?: number;
-	readonly removed?: number;
-	readonly error?: boolean;
-	readonly children?: JSXNode;
-}): JSXNode {
-	const head: TspSpan[] = [{ s: "path", t: shownPath(props.path) }];
-	if (props.added) head.push({ s: "ins", t: ` +${props.added}` });
-	if (props.removed) head.push({ s: "del", t: ` −${props.removed}` });
-	return (
-		<section key={props.path} head={head} role="omp.tool.edit.file" tone={props.error ? "error" : undefined}>
-			{props.children}
-		</section>
-	);
 }
 
 function contextOf(state: ToolViewState, defaultMode: EditMode | undefined): EditContext & { mode?: EditMode } {
