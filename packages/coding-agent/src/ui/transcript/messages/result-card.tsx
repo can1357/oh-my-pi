@@ -9,6 +9,7 @@
  *
  * Terminal look: the `omp.custom` frame (`src/ui/styles/messages/frame.ts`).
  */
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { computed, type JSXNode, type Reactive } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -25,13 +26,14 @@ function literalMarkdown(text: string): string {
 /**
  * A report as the card draws it: one summary line (`lead` when given, else a structured report's
  * fields or a text report's lead), then the whole report (JSON pretty-printed, text as Markdown)
- * behind the fold, home paths shown as `~` (the report itself stays as it was saved).
+ * behind the fold, home paths shown as `~` and terminal controls the JSON decoding revived stripped
+ * (the report itself stays as it was saved).
  */
 export function reportView(text: string, lead?: string): { readonly markdown: string; readonly previewLines: number } {
 	const structured = structuredReport(text);
 	if (structured) {
 		const summary = literalMarkdown(lead || structuredSummary(structured));
-		const json = shortenEmbeddedPaths(JSON.stringify(structured, null, 2));
+		const json = sanitizeText(shortenEmbeddedPaths(JSON.stringify(structured, null, 2)));
 		return { markdown: `${summary}\n\n\`\`\`json\n${json}\n\`\`\``, previewLines: 1 };
 	}
 	const trimmed = shortenEmbeddedPaths(text.trim());

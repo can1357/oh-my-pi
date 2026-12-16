@@ -124,6 +124,14 @@ describe("result card", () => {
 		}
 	});
 
+	it("strips terminal controls from the expanded structured report", () => {
+		// JSON escapes C0 controls but leaves C1 ones (CSI, U+009B) literal.
+		const report = String.raw`{"verdict":"clean","note":"\u009b2J wiped"}`;
+		const expanded = rows({ ...base, status: "done", report, expanded: true });
+		expect(expanded).toContain('"note": "2J wiped"');
+		expect(expanded).not.toContain("\u009b");
+	});
+
 	it("caps a structured summary and the scalars it quotes at the shared truncation lengths", () => {
 		const quoted = "q".repeat(TRUNCATE_LENGTHS.SHORT);
 		const dropped = "d".repeat(TRUNCATE_LENGTHS.SHORT + 4);

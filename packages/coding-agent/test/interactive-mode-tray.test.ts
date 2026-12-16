@@ -551,6 +551,30 @@ describe("InteractiveMode tray", () => {
 		expect(text).not.toContain("Background job completed");
 	});
 
+	it("hides a later delivery's row for a receipt drawn live while main is shown", async () => {
+		const mode = await open();
+		sub("TrayReview");
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("task", "review", () => promise, { id: "TrayReview", agentId: "TrayReview" });
+		await traySynced();
+		resolve("All gates passed.");
+		await manager.getJob("TrayReview")?.promise;
+		await traySynced();
+		expect(transcriptText(mode.shell)).toContain("All gates passed.");
+
+		const endTime = manager.getJob("TrayReview")?.endTime;
+		const delivery = { jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1, endTime }] };
+		mode.presentMessage({
+			role: "custom",
+			customType: "async-result",
+			content: "",
+			display: true,
+			details: delivery,
+			timestamp: Date.now(),
+		});
+		expect(transcriptText(mode.shell)).not.toContain("Background job completed");
+	});
+
 	it("draws a delivery's row again once a repaired main transcript no longer shows its receipt", async () => {
 		const mode = await open();
 		sub("TrayNext", { session: childSession(new ModelRegistry(authStorage)), status: "running" });
