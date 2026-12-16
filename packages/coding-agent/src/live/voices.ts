@@ -1,32 +1,56 @@
-/** Voices Codex-backed realtime sessions accept, offered as `live.voice` suggestions. */
+/**
+ * Codex live voices, offered as `live.voice` suggestions: the id the session takes, labelled with the
+ * name Codex shows. The account's list (`/settings/voices`) is authoritative; see {@link matchLiveVoice}.
+ */
 export const LIVE_VOICE_OPTIONS = [
-	{ value: "arbor", label: "Arbor" },
-	{ value: "aube", label: "Aube" },
-	{ value: "breeze", label: "Breeze" },
-	{ value: "bubbie", label: "Bubbie" },
-	{ value: "cove", label: "Cove" },
-	{ value: "ember", label: "Ember" },
-	{ value: "haetsal", label: "Haetsal" },
-	{ value: "hanul", label: "Hanul" },
-	{ value: "himari", label: "Himari" },
-	{ value: "juniper", label: "Juniper" },
-	{ value: "leher", label: "Leher" },
-	{ value: "maple", label: "Maple" },
-	{ value: "marin", label: "Marin" },
-	{ value: "miko", label: "Miko" },
-	{ value: "neer", label: "Neer" },
-	{ value: "porto", label: "Porto" },
-	{ value: "rindo", label: "Rindo" },
-	{ value: "rio", label: "Rio" },
-	{ value: "rivage", label: "Rivage" },
-	{ value: "selva", label: "Selva" },
-	{ value: "sol", label: "Sol" },
-	{ value: "sonna", label: "Sonna" },
-	{ value: "spruce", label: "Spruce" },
-	{ value: "tinta", label: "Tinta" },
+	{ value: "fathom", label: "Arbor" },
 	{ value: "vale", label: "Vale" },
+	{ value: "juniper", label: "Juniper" },
+	{ value: "bubbie", label: "Bubbie" },
+	{ value: "breeze", label: "Breeze" },
+	{ value: "orbit", label: "Spruce" },
+	{ value: "maple", label: "Maple" },
+	{ value: "ember", label: "Ember" },
+	{ value: "cove", label: "Cove" },
+	{ value: "glimmer", label: "Sol" },
+	{ value: "aube", label: "Aube" },
+	{ value: "rivage", label: "Rivage" },
+	{ value: "miko", label: "Miko" },
+	{ value: "sonna", label: "Sonna" },
+	{ value: "leher", label: "Leher" },
+	{ value: "neer", label: "Neer" },
+	{ value: "himari", label: "Himari" },
+	{ value: "rindo", label: "Rindō" },
+	{ value: "hanul", label: "Hanul" },
+	{ value: "haetsal", label: "Haetsal" },
 	{ value: "viola", label: "Viola" },
+	{ value: "rio", label: "Rio" },
+	{ value: "tonada", label: "Tonada" },
+	{ value: "faro", label: "Faro" },
+	{ value: "tinta", label: "Tinta" },
+	{ value: "arrullo", label: "Arrullo" },
 ] as const;
 
-/** Voice used when no live voice preference is configured. */
-export const DEFAULT_LIVE_VOICE = "sol";
+/** One voice of the account's Codex voice list: the session id and the name Codex shows. */
+export interface LiveVoice {
+	voice: string;
+	name: string;
+}
+
+/**
+ * The id of `requested` (an id or a display name, compared ignoring case and accents, so `sol` is
+ * `glimmer`) among `voices`. Throws naming the available voices when none matches: the server would
+ * otherwise accept the call and never open its data channel.
+ */
+export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]): string {
+	const wanted = requested.trim();
+	const same = (candidate: string) => candidate.localeCompare(wanted, undefined, { sensitivity: "base" }) === 0;
+	const match = voices.find(entry => same(entry.voice)) ?? voices.find(entry => same(entry.name));
+	if (match) return match.voice;
+	const available = voices.map(entry =>
+		entry.name.localeCompare(entry.voice, undefined, { sensitivity: "base" }) === 0
+			? entry.name
+			: `${entry.name} (${entry.voice})`,
+	);
+	throw new Error(`Live voice "${wanted}" is not available. Available voices: ${available.join(", ")}.`);
+}

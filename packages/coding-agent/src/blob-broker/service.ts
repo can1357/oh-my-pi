@@ -636,7 +636,8 @@ export class ImageUrlService {
 	}
 
 	#sentFormKey(model: Model, block: ImageContent): string {
-		return `${model.provider}\0${block.mimeType}\0${Bun.hash(block.data)}`;
+		// Per model, like its head and epoch: a switch back to a warm model resends what it cached.
+		return `${model.provider}\0${model.id}\0${block.mimeType}\0${Bun.hash(block.data)}`;
 	}
 
 	/** Records every image's form in `context` as the one it was sent with in `epoch`. */

@@ -4,6 +4,7 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -77,6 +78,9 @@ interface SessionOptions {
 
 const FIRST_MODEL = createModel();
 const SECOND_MODEL = createModel("mock-b");
+/** A model whose prompt cache does not expire (ChatGPT sign-in). */
+const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
+const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
@@ -89,7 +93,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
 	// Replies name the model they were sent to, so they count as its cache observations.
 	const mocks = new Map(
-		[FIRST_MODEL, SECOND_MODEL].map(candidate => [
+		MODELS.map(candidate => [
 			candidate.id,
 			createMockModel({
 				id: candidate.id,
@@ -139,7 +143,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		modelRegistry: {
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) =>
-				[FIRST_MODEL, SECOND_MODEL].find(candidate => candidate.provider === provider && candidate.id === id),
+				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
 			isUsingOAuth: () => false,
 		} as never,
 		toolRegistry,
@@ -291,6 +295,38 @@ describe("tool roster changes against a warm prompt cache", () => {
 				if (forkPromptCacheKey) expect(resumed.promptCacheKeys[0]).toBe(forkPromptCacheKey);
 			},
 		);
+
+		/** A transcript whose committed heads another omp version wrote. */
+		async function upgradedTranscript() {
+			const transcript = await liveTranscript(READ);
+			for (const entry of transcript.sessionManager.getEntries()) {
+				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
+				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1" });
+			}
+			return transcript;
+		}
+
+		it("folds a head a different omp version persisted when this version renders other bytes", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await resume(transcript.sessionManager);
+			await roster(resumed);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash"]);
+			expect(resumed.wireTools[0]).toEqual(BOTH);
+			expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
+		});
+
+		it("keeps the cache of a head a different omp version persisted when the render is identical", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await resume(transcript.sessionManager, { forkPromptCacheKey: "parent-cache-key" });
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(resumed.wireTools[0]).toEqual(READ);
+			// No byte change, no fold: the inherited cache key still routes to the cached prefix.
+			expect(resumed.promptCacheKeys[0]).toBe("parent-cache-key");
+		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {
 			const transcript = await liveTranscript(READ);
@@ -521,14 +557,14 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.proposeHeadRefresh();
 		expect(harness.session.headChangeHeld).toBe(false);
 
-		// `/refresh` finds nothing to apply and moves nothing.
+		// `/reload` finds nothing to apply and moves nothing.
 		expect(await harness.session.foldHead()).toBe(false);
 		expect(harness.session.forcedHeadSeq).toBe(forced);
 		await harness.session.prompt("second");
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
 	});
 
-	it("applies on /refresh an edit no event reported", async () => {
+	it("applies on /reload an edit no event reported", async () => {
 		const harness = await firstTurn();
 		// A file edited on disk: nothing proposed a refresh.
 		harness.changePromptInputs();
@@ -537,6 +573,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.prompt("second");
 
 		expect(harness.systemPrompts[1]).toEqual(["tools:read;changed"]);
+	});
+
+	it("folds a held change with a history rewrite (shake)", async () => {
+		const harness = fixture();
+		await roster(harness, READ);
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+		await harness.session.prompt("first", { images: [{ type: "image", data: png, mimeType: "image/png" }] });
+		await harness.session.prompt("second");
+		harness.changePromptInputs();
+		await harness.session.proposeHeadRefresh();
+		expect(harness.session.headChangeHeld).toBe(true);
+
+		expect((await harness.session.shake("images")).imagesDropped).toBe(1);
+		await harness.session.prompt("third");
+
+		expect(harness.systemPrompts.at(-1)).toEqual(["tools:read;changed"]);
 	});
 
 	it.each([
@@ -579,6 +631,35 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.prompt("second");
 
 		// Held like any uncarried model's change: the declared tools stay.
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(harness.session.headChangeHeld).toBe(true);
+	});
+
+	it("stops carrying once any request on the session's provider state reports the refusal", async () => {
+		const harness = await firstTurn();
+		const model = harness.session.agent.state.model!;
+		const carrying = {
+			...model,
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, supportsAdditionalTools: true },
+		} as typeof model;
+		harness.session.agent.setModel(carrying);
+		// A side request (`/btw`, handoff, capture) shaped like the main loop's, not the main stream.
+		const side = harness.session.prepareConversationRequest(
+			carrying,
+			{ messages: [] },
+			{ providerSessionState: harness.session.providerSessionState, parentSessionId: "main" },
+		);
+		side.options.onProviderLatch?.({
+			provider: carrying.provider,
+			api: carrying.api,
+			modelId: carrying.id,
+			name: "additional-tools",
+		});
+
+		await roster(harness);
+		await harness.session.prompt("second");
+
 		expect(harness.wireTools[1]).toEqual(READ);
 		expect(harness.session.headChangeHeld).toBe(true);
 	});
@@ -692,25 +773,102 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(notices(harness)).toHaveLength(0);
 	});
 
-	it("folds the declared yield schema when pooled mode starts and ends while warm", async () => {
+	it("keeps a warm head while a retained worker goes pooled, idle and pooled again", async () => {
 		const harness = await firstTurn();
-		const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
-		const pooled = type({ key: "number" });
-		const plain = type({ value: "string" });
-		// Stands in for `yield`, whose schema follows whether a workpool batch is active.
-		Object.defineProperty(read, "parameters", {
-			get: () => (harness.session.getWorkPoolYieldItems().length > 0 ? pooled : plain),
-		});
+		// Drift a fold would publish: entering or leaving pooled mode must not force one.
+		harness.changePromptInputs();
+		const forced = harness.session.forcedHeadSeq;
 
 		await harness.session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
-		await harness.session.prompt("pooled turn");
-		// The batch ends, then a wake arrives against the warm head.
+		await harness.session.prompt("batch one");
 		await harness.session.setWorkPoolYieldItems([]);
 		await harness.session.prompt("wake");
+		await harness.session.setWorkPoolYieldItems([{ id: "pool#2", index: 1 }]);
+		await harness.session.prompt("batch two");
 
-		expect(harness.wireSchemas[1]?.read).toMatchObject({ required: ["key"] });
-		expect(harness.wireSchemas[2]?.read).toMatchObject({ required: ["value"] });
-		expect(notices(harness)).toHaveLength(0);
+		expect(harness.systemPrompts.slice(1)).toEqual([
+			harness.systemPrompts[0],
+			harness.systemPrompts[0],
+			harness.systemPrompts[0],
+		]);
+		expect(harness.wireSchemas.slice(1)).toEqual([
+			harness.wireSchemas[0],
+			harness.wireSchemas[0],
+			harness.wireSchemas[0],
+		]);
+		expect(harness.session.forcedHeadSeq).toBe(forced);
+	});
+
+	it("does not carry a tool change when the declared head ships pruned descriptions", async () => {
+		const harness = fixture();
+		// Descriptions ride the system prompt's catalogue: a carried tool would arrive undescribed.
+		harness.session.agent.pruneToolDescriptions = true;
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			compat: { ...model.compat, supportsMidConversationToolChanges: true },
+		} as typeof model);
+		await roster(harness, READ);
+		await harness.session.prompt("first");
+
+		await roster(harness);
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
+	});
+
+	it("holds a change that lands while a reply streams, once the session's first request settled", async () => {
+		let during: (() => Promise<void>) | undefined;
+		const harness = await firstTurn({ beforeRequest: () => during?.() ?? Promise.resolve() });
+		// The first reply's cache lapsed: only the reply in flight warms it again.
+		setSystemTime(new Date(Date.now() + 60 * 60_000));
+		during = async () => {
+			during = undefined;
+			await roster(harness);
+		};
+		await harness.session.prompt("second");
+		await harness.session.prompt("third");
+
+		expect(harness.wireTools[2]).toEqual(READ);
+		expect(requestText(harness, 2)).toContain(ADDED_NOTICE);
+	});
+
+	it("lets a change land during the session's first request fold into the next", async () => {
+		let during: (() => Promise<void>) | undefined;
+		const harness = fixture({ beforeRequest: () => during?.() ?? Promise.resolve() });
+		await roster(harness, READ);
+		during = async () => {
+			during = undefined;
+			await roster(harness);
+		};
+		await harness.session.prompt("first");
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(BOTH);
+	});
+
+	it.each([
+		["a persistent cache folds it at once", PERSISTENT_MODEL, BOTH],
+		["a lifetime cache holds it", FIRST_MODEL, READ],
+	] as const)("on a warm model a roster change: %s", async (_label, model, declared) => {
+		const harness = await firstTurn({ model });
+
+		await roster(harness);
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(declared);
+	});
+
+	it("moves no other model's sent-form epoch on a round trip to a second model", async () => {
+		const harness = await firstTurn();
+		const before = harness.session.sentFormEpochFor(FIRST_MODEL);
+		harness.session.agent.setModel(SECOND_MODEL);
+		await harness.session.prompt("on the second model");
+		harness.session.agent.setModel(FIRST_MODEL);
+		await harness.session.prompt("back on the first");
+
+		expect(harness.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 	});
 
 	it("keeps a warm model's head when a model-dependent tool change lands before the switch back reconciles", async () => {

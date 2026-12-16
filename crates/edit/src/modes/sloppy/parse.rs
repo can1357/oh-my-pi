@@ -15,34 +15,36 @@ enum Header<'a> {
 	Replace { all: bool },
 	Find,
 	Insert(Placement),
-	Begin,
-	End,
-	CodexEnd,
 }
 
 fn header(line: &str) -> Option<Header<'_>> {
-	if let Some(verb) = line.strip_prefix("@@:") {
-		return Some(match verb {
-			"find" => Header::Find,
-			"rep" => Header::Replace { all: false },
-			"repn" => Header::Replace { all: true },
-			"before" => Header::Insert(Placement::Before),
-			"after" => Header::Insert(Placement::After),
-			"begin" => Header::Begin,
-			"end" => Header::End,
-			"open" => Header::File(""),
-			_ => Header::File(verb.strip_prefix("open ")?.trim()),
-		});
-	}
-	let rest = line.strip_prefix("***")?;
+	let verb = line.strip_prefix("@@:")?;
+	Some(match verb {
+		"find" => Header::Find,
+		"rep" => Header::Replace { all: false },
+		"repn" => Header::Replace { all: true },
+		"before" => Header::Insert(Placement::Before),
+		"after" => Header::Insert(Placement::After),
+		"open" => Header::File(""),
+		_ => Header::File(verb.strip_prefix("open ")?.trim()),
+	})
+}
+
+/// `*** End Patch`, the `apply_patch` closer Codex-trained models append. The
+/// provider layer strips it from tool input (`customToolInput` in pi-ai);
+/// here it only bounds an edit embedded in prose, and a body escapes it so that
+/// strip never eats a literal last row.
+fn end_patch(line: &str) -> bool {
+	let Some(rest) = line.strip_prefix("***") else {
+		return false;
+	};
 	let mut words = rest.split_ascii_whitespace();
-	(rest.starts_with([' ', '\t'])
+	rest.starts_with([' ', '\t'])
 		&& words.next().is_some_and(|s| s.eq_ignore_ascii_case("end"))
 		&& words
 			.next()
 			.is_some_and(|s| s.eq_ignore_ascii_case("patch"))
-		&& words.next().is_none())
-	.then_some(Header::CodexEnd)
+		&& words.next().is_none()
 }
 
 /// A column-zero `@@:` row that names no header (`@@:mv`, `@@:replace`, a
@@ -57,7 +59,7 @@ fn stray_directive(line: &str) -> bool {
 
 /// A row a body must escape to hold it as text.
 fn control_row(line: &str) -> bool {
-	header(line).is_some() || stray_directive(line)
+	header(line).is_some() || stray_directive(line) || end_patch(line)
 }
 
 /// One backslash quotes a control row, leaving all other backslashes literal.
@@ -202,46 +204,19 @@ enum Pass {
 	Inline,
 }
 
-/// Only the complete wire input owns its final transport terminator; the
-/// slices produced by `sections` have already had it removed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Frame {
-	Payload,
-	Section,
+/// An action's rows run to the next header; in prose, `*** End Patch` closes
+/// them too.
+fn action_rows<'a>(rows: &mut Cursor<'a>, pass: Pass) -> &'a str {
+	rows.take(|row| header(row).is_none() && !(pass == Pass::Inline && end_patch(row)))
 }
 
-/// An unescaped Codex terminator closes a final payload only at EOF. Elsewhere
-/// it is file text, except when it explicitly bounds an edit embedded in prose.
-fn action_rows<'a>(rows: &mut Cursor<'a>, pass: Pass, frame: Frame) -> &'a str {
-	if frame == Frame::Section {
-		return rows.take(|row| matches!(header(row), None | Some(Header::CodexEnd)));
-	}
-	let start = *rows;
-	loop {
-		rows.take(|row| header(row).is_none());
-		if pass == Pass::Inline || !matches!(rows.peek().and_then(header), Some(Header::CodexEnd)) {
-			break;
-		}
-		let mut after = *rows;
-		after.pop();
-		let mut tail = after;
-		tail.take(|row| row.trim().is_empty() || fence(row));
-		if tail.0.is_empty() {
-			break;
-		}
-		*rows = after;
-	}
-	start.to(*rows)
-}
-
-/// Consume one file's complete operations. Leave the following file/envelope
-/// header untouched. At a streaming EOF, exclude an unfinished operation from
-/// the body.
+/// Consume one file's complete operations. Leave the following file header
+/// untouched. At a streaming EOF, exclude an unfinished operation from the
+/// body.
 fn operations<'a>(
 	rows: &mut Cursor<'a>,
 	path: &str,
 	pass: Pass,
-	frame: Frame,
 	mut visit: impl FnMut(Body<'a>),
 ) -> Result<&'a str, EditError> {
 	let start = *rows;
@@ -249,9 +224,7 @@ fn operations<'a>(
 	let mut number = 0;
 	while let Some(line) = rows.peek() {
 		let kind = header(line);
-		if matches!(kind, Some(Header::File(_) | Header::End | Header::CodexEnd))
-			|| (kind.is_none() && pass == Pass::Inline)
-		{
+		if matches!(kind, Some(Header::File(_))) || (kind.is_none() && pass == Pass::Inline) {
 			break;
 		}
 		rows.pop();
@@ -260,7 +233,7 @@ fn operations<'a>(
 		if !matches!(kind, Some(Header::Find)) {
 			return Err(problem(&format!("Unexpected row {line:?}. {OPERATIONS}")));
 		}
-		let anchor = rows.take(|row| matches!(header(row), None | Some(Header::CodexEnd)));
+		let anchor = rows.take(|row| header(row).is_none());
 		// A streaming payload's unfinished last row may still grow into a
 		// header.
 		let open_tail = |body: &str, rows: Cursor<'_>| {
@@ -281,7 +254,7 @@ fn operations<'a>(
 			return Err(problem("@@:find needs at least one raw anchor row."));
 		}
 		rows.pop();
-		let added = action_rows(rows, pass, frame);
+		let added = action_rows(rows, pass);
 		if added.is_empty() && rows.0.is_empty() && pass == Pass::Streaming {
 			break;
 		}
@@ -323,10 +296,6 @@ fn stray_message(row: &str) -> String {
 fn preamble(input: &str) -> Cursor<'_> {
 	let mut rows = Cursor(input);
 	rows.take(|line| line.trim().is_empty());
-	if matches!(rows.peek().and_then(header), Some(Header::Begin)) {
-		rows.pop();
-		rows.take(|line| line.trim().is_empty());
-	}
 	rows
 }
 
@@ -338,20 +307,11 @@ fn sections<'a>(
 	while let Some(Header::File(raw)) = rows.peek().and_then(header) {
 		let path = file_path(raw)?;
 		rows.pop();
-		let body = operations(rows, &path, pass, Frame::Payload, |_| {})?;
+		let body = operations(rows, &path, pass, |_| {})?;
 		if body.is_empty() && (pass != Pass::Streaming || !rows.0.is_empty()) {
 			return Err(EditError::parse(format!("{path} has no complete operation. {OPERATIONS}")));
 		}
 		visit(path, body);
-	}
-	if pass != Pass::Inline
-		&& matches!(rows.peek().and_then(header), Some(Header::End | Header::CodexEnd))
-	{
-		rows.pop();
-		rows.take(|line| line.trim().is_empty() || fence(line));
-		if !rows.0.is_empty() {
-			return Err(EditError::parse("Unexpected text after the end of the patch."));
-		}
 	}
 	Ok(())
 }
@@ -448,7 +408,7 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 		} else if !fenced && matches!(header(line), Some(Header::File(_))) {
 			let mut end = rows;
 			if sections(&mut end, Pass::Inline, |_, _| {}).is_ok()
-				&& (matches!(end.peek().and_then(header), Some(Header::End | Header::CodexEnd))
+				&& (end.peek().is_some_and(end_patch)
 					|| (Cursor(text).to(start).trim().is_empty() && end.0.is_empty()))
 			{
 				let consumed = start.to(end);
@@ -482,7 +442,7 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 /// Parse one file's complete operations; accepts either a section body or its
 /// pathful payload.
 pub fn parse_operations(input: &str, path: &str) -> Result<Vec<Operation>, EditError> {
-	parse_input(input, path, Pass::Final, Frame::Payload)
+	parse_input(input, path, Pass::Final)
 }
 
 pub(super) fn parse_section(
@@ -498,27 +458,17 @@ pub(super) fn parse_section(
 		} else {
 			Pass::Final
 		},
-		Frame::Section,
 	)
 }
 
-fn parse_input(
-	input: &str,
-	path: &str,
-	pass: Pass,
-	frame: Frame,
-) -> Result<Vec<Operation>, EditError> {
+fn parse_input(input: &str, path: &str, pass: Pass) -> Result<Vec<Operation>, EditError> {
 	let mut rows = preamble(input);
 	if let Some(Header::File(raw)) = rows.peek().and_then(header) {
 		file_path(raw)?;
 		rows.pop();
 	}
 	let mut result = Vec::new();
-	operations(&mut rows, path, pass, frame, |body| result.push(body.operation()))?;
-	if matches!(rows.peek().and_then(header), Some(Header::End | Header::CodexEnd)) {
-		rows.pop();
-		rows.take(|row| row.trim().is_empty() || fence(row));
-	}
+	operations(&mut rows, path, pass, |body| result.push(body.operation()))?;
 	if !rows.0.is_empty() {
 		return Err(EditError::parse("Expected operations for a single file."));
 	}

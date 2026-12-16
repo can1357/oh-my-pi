@@ -253,10 +253,10 @@ function withSectionVariants(dataSchema: Record<string, unknown>): Record<string
 }
 
 /**
- * The pooled `yield` shape. Batch-independent on purpose: a retained worker runs many batches,
- * and a schema keyed to one batch's item numbers changed the tool bytes at every batch of a
- * different size, so the provider wrote the worker's whole conversation to its prompt cache again.
- * The batch message lists the valid numbers; {@link resolveWorkPoolYieldItem} enforces them.
+ * A workpool worker's `yield` shape, for its whole life. Batch- and mode-independent on purpose: a
+ * retained worker runs many batches and idles between them, and a schema that changed with either
+ * rewrote the worker's whole conversation to its prompt cache. The batch message lists the valid
+ * numbers; {@link resolveWorkPoolYieldItem} enforces them, and a yield outside a batch is refused.
  */
 const WORK_POOL_YIELD_PARAMETERS: Record<string, unknown> = {
 	type: "object",
@@ -360,22 +360,25 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#hasIncrementalSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
+	/** A workpool worker: its `yield` is the pooled shape in and out of a batch (see {@link ToolSession.workPoolWorker}). */
+	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
 
 	get strict(): boolean {
-		return this.#workPoolItems().length === 0 && this.#schemaStrict;
+		return !this.#workPoolWorker && this.#schemaStrict;
 	}
 
 	get description(): string {
 		return prompt.render(yieldDescription, {
 			hasOutputSchema: this.#validate !== undefined,
-			workPoolItems: this.#workPoolItems().length > 0,
+			workPoolItems: this.#workPoolWorker,
 		});
 	}
 
+	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
-		return this.#workPoolItems().length > 0 ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
+		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
 	}
 
 	constructor(session: ToolSession) {
@@ -464,6 +467,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#knownSectionLabels = knownSectionLabels;
 		this.#isKnownSection = isKnownSection;
 		this.#parameters = parameters;
+		this.#workPoolWorker = session.workPoolWorker === true;
 	}
 
 	/**
@@ -540,7 +544,12 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
-		assertSupportedRootFields(workPoolItems.length > 0 ? WORK_POOL_YIELD_PARAMETERS : this.#parameters, raw);
+		assertSupportedRootFields(this.parameters, raw);
+		if (this.#workPoolWorker && workPoolItems.length === 0) {
+			throw new Error(
+				"No workpool batch is active, so there is no item to submit; nothing was submitted. Wait for the next batch message.",
+			);
+		}
 		let workPoolItemId: string | undefined;
 		let yieldType: string | string[] | undefined;
 		// Strict-mode providers send omitted optionals as `null`; treat it as absent.
