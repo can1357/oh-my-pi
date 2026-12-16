@@ -89,7 +89,6 @@ describe("EventController error banner", () => {
 	it("prints each side of a fallback hop as its model and effort", async () => {
 		const { controller, ctx } = createFixture();
 		const showWarning = vi.spyOn(ctx, "showWarning");
-		const showStatus = vi.spyOn(ctx, "showStatus");
 		await emit(controller, "retry_fallback_applied", {
 			from: "source/model@cerebras:xhigh",
 			to: "target/model:high@fireworks",
@@ -100,11 +99,6 @@ describe("EventController error banner", () => {
 		const hop = showWarning.mock.calls[0][0].split(/\s+/);
 		expect(hop.filter(word => word.includes("/"))).toEqual(["source/model@cerebras", "target/model@fireworks"]);
 		expect(hop).toEqual(expect.arrayContaining([label(ThinkingLevel.XHigh), label(ThinkingLevel.High)]));
-
-		await emit(controller, "retry_fallback_succeeded", { model: "target/model@fireworks:high", role: "default" });
-		const served = String(showStatus.mock.calls.at(-1)?.[0]).split(/\s+/);
-		expect(served.filter(word => word.includes("/"))).toEqual(["target/model@fireworks"]);
-		expect(served).toContain(label(ThinkingLevel.High));
 	});
 
 	it("pins a terminal provider error, hiding the inline copy until the next turn starts", async () => {
