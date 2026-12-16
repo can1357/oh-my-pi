@@ -16,7 +16,7 @@ Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a
 {% if js %}JS: Bun (Bun.file, Bun.write, Bun.$); top-level `await`/`return` work.{% endif %}
 On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
-Images from a nested `tool.<name>()` call attach on return even without printing, and the tool result's `images` field holds only a placeholder.
+`tool.<name>()` images attach on return, unprinted; the result's `images` is a placeholder.
 
 <prelude>
 {% if py and js %}
