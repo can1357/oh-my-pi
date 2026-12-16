@@ -16,7 +16,7 @@ import {
 	PASTE_CODE_LOGIN_PROVIDERS,
 } from "@oh-my-pi/pi-ai";
 import { providerDisplayName, providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
-import { APP_NAME } from "@oh-my-pi/pi-utils";
+import { APP_NAME, untilAborted } from "@oh-my-pi/pi-utils";
 import { openPath } from "../utils/open";
 
 /** Asked next to the loopback callback; a browser on another machine ends on a loopback address this machine never sees. */
@@ -128,28 +128,13 @@ function pasteRedirectPrompt(
 			return await promptLine(rl, MANUAL_REDIRECT_PROMPT, signal);
 		} catch (error) {
 			if (error instanceof PromptClosedError && options.dropOnClose()) {
-				return waitForAbort(signal);
+				return untilAborted(signal, Promise.withResolvers<string>().promise);
 			}
 			throw error;
 		} finally {
 			if (process.stdout.isTTY !== true) process.stdout.write("\n");
 		}
 	};
-}
-
-/** Stay pending while the loopback callback owns the login, rejecting when the flow's signal aborts. */
-function waitForAbort(signal?: AbortSignal): Promise<string> {
-	if (!signal) {
-		const { promise } = Promise.withResolvers<string>();
-		return promise;
-	}
-	const { promise, reject } = Promise.withResolvers<string>();
-	const onAbort = () => {
-		reject(signal.reason instanceof Error ? signal.reason : new Error("Login cancelled"));
-	};
-	if (signal.aborted) onAbort();
-	else signal.addEventListener("abort", onAbort, { once: true });
-	return promise;
 }
 
 /**
