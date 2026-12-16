@@ -177,6 +177,14 @@ describe("frontierModels", () => {
 	});
 });
 
+test("the frontier distinguishes its blended list price from plan usage", () => {
+	const [point] = frontierPoints(frontierModels(items(model("relay/demo", { input: 2, output: 10, int: 50 }))));
+	expect(point!.x).toBe(4);
+	expect(point!.title).toContain("$4/M list");
+	expect(point!.title).toContain("3:1 input/output");
+	expect(point!.title).toContain("not plan usage");
+});
+
 test("families past the chart's colors join Other, largest families first", () => {
 	// Eleven families: `f0` has three models, `f1` two, the rest one each.
 	const specs = [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
