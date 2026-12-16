@@ -81,6 +81,8 @@ export class RpcPlanController {
 	#previousTools: ToolPresentation | undefined;
 	/** Bumped each time plan mode is left, so an entry still awaiting can tell a reset or session switch overtook it. */
 	#epoch = 0;
+	/** The tool restore of a plan mode exit still in flight; entering waits for it before it snapshots the tools. */
+	#restoring: Promise<void> | undefined;
 
 	/** The `propose` handler installed while plan mode is on. */
 	readonly #onProposal: PlanProposalHandler = (title, signal) => this.#handleProposal(title, signal);
@@ -119,6 +121,14 @@ export class RpcPlanController {
 	 */
 	async #enter(): Promise<void> {
 		const session = this.#session;
+		// A reset bumps the epoch; a session switch changes the transcript before its reconciler runs that reset.
+		// Both are read before any await, so an entry asked for on one transcript never lands on the next.
+		const epoch = this.#epoch;
+		const sessionId = session.sessionManager.getSessionId();
+		const superseded = () => epoch !== this.#epoch || session.sessionManager.getSessionId() !== sessionId;
+		// An exit still restoring tools would hand this entry the plan tool set as its snapshot; its failure is the exit's to report.
+		await this.#restoring?.catch(() => {});
+		if (superseded()) return;
 		const previous = session.getPlanModeState();
 		if (previous?.enabled) return;
 
@@ -134,10 +144,6 @@ export class RpcPlanController {
 
 		// Plan state lands before the tool set: it decides how `propose` is presented.
 		const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
-		// A reset bumps the epoch; a session switch changes the transcript before its reconciler runs that reset.
-		const epoch = this.#epoch;
-		const sessionId = session.sessionManager.getSessionId();
-		const superseded = () => epoch !== this.#epoch || session.sessionManager.getSessionId() !== sessionId;
 		session.setPlanModeState({
 			enabled: true,
 			planFilePath,
@@ -172,7 +178,10 @@ export class RpcPlanController {
 	 */
 	async #exit(approvedPlanFilePath?: string): Promise<void> {
 		const wasPlanning = this.#session.getPlanModeState()?.enabled === true;
+		const sessionId = this.#session.sessionManager.getSessionId();
 		await this.#reset();
+		// A session switch during the restore moved to a transcript this exit does not belong to.
+		if (this.#session.sessionManager.getSessionId() !== sessionId) return;
 		if (wasPlanning || approvedPlanFilePath) {
 			this.#session.sessionManager.appendModeChange(
 				"none",
@@ -192,15 +201,22 @@ export class RpcPlanController {
 		session.setPlanModeState(undefined);
 		if (!previous) return;
 
+		// This exit owns the snapshot from here on, so an entry after it saves its own and keeps it.
+		this.#previousTools = undefined;
+		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
+		this.#restoring = restoring;
 		// A failed restore keeps plan mode, its guard and the saved tool set, so leaving can be retried.
+		// Entries wait for the restore to settle, so none can have replaced them yet.
 		try {
-			await session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
+			await restoring;
 		} catch (error) {
+			this.#previousTools = previous;
 			session.setPlanModeState(state);
 			session.setPlanProposalHandler(this.#onProposal);
 			throw error;
+		} finally {
+			if (this.#restoring === restoring) this.#restoring = undefined;
 		}
-		this.#previousTools = undefined;
 	}
 
 	/** Records the exit of a transcript whose journal ends in plan mode, which this controller does not restore. */

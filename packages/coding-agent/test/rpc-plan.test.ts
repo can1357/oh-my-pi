@@ -42,6 +42,7 @@ describe("RPC plan mode", () => {
 			streaming?: boolean;
 			holdActivation?: boolean;
 			holdContext?: boolean;
+			holdRestore?: boolean;
 		} = {},
 	) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-plan-"));
@@ -61,6 +62,8 @@ describe("RPC plan mode", () => {
 		const context = Promise.withResolvers<void>();
 		if (!options.holdContext) context.resolve();
 		const contextSent = Promise.withResolvers<void>();
+		const restore = Promise.withResolvers<void>();
+		if (!options.holdRestore) restore.resolve();
 		// Tool changes run one at a time, as the session's tool registry queue runs them.
 		let toolQueue = Promise.resolve();
 		const mutateTools = (change: () => Promise<void>) => {
@@ -83,6 +86,7 @@ describe("RPC plan mode", () => {
 				}),
 			restoreNonMCPToolPresentation: enabled =>
 				mutateTools(async () => {
+					await restore.promise;
 					if (failRestore) {
 						failRestore = false;
 						throw new Error("system prompt rebuild failed");
@@ -165,6 +169,7 @@ describe("RPC plan mode", () => {
 			handler: () => handler,
 			releaseActivation: () => activation.resolve(),
 			releaseContext: () => context.resolve(),
+			releaseRestore: () => restore.resolve(),
 			contextSent: contextSent.promise,
 			/** Switches to a fresh transcript the way `new_session` does, before the session runs its reconciler. */
 			switchTranscript: () => sessionManager.newSession(),
@@ -346,6 +351,38 @@ describe("RPC plan mode", () => {
 		await reconcileSwitch();
 		releaseContext();
 		await entering;
+
+		expect(planning()).toBe(false);
+		expect(handler()).toBeUndefined();
+		expect(tools()).toEqual(["read", "write", "bash"]);
+		expect(journal()).toEqual([]);
+	});
+
+	test("re-entering plan mode while leaving it still restores tools keeps the tools from before planning", async () => {
+		const { controller, planning, tools, releaseRestore } = await setup({ extensionWrite: true, holdRestore: true });
+		await controller.setEnabled(true);
+		const leaving = controller.setEnabled(false);
+		const entering = controller.setEnabled(true);
+		releaseRestore();
+		await Promise.all([leaving, entering]);
+		expect(planning()).toBe(true);
+		expect(tools()).toEqual(["read", "bash"]);
+
+		await controller.setEnabled(false);
+		expect(planning()).toBe(false);
+		expect(tools()).toEqual(["read", "write", "bash"]);
+	});
+
+	test("a session switch while leaving still restores tools keeps that exit and a pending re-entry out of the new transcript", async () => {
+		const { controller, planning, tools, handler, journal, releaseRestore, switchTranscript, reconcileSwitch } =
+			await setup({ extensionWrite: true, holdRestore: true });
+		await controller.setEnabled(true);
+		const leaving = controller.setEnabled(false);
+		const entering = controller.setEnabled(true);
+		await switchTranscript();
+		const reconciled = reconcileSwitch();
+		releaseRestore();
+		await Promise.all([leaving, entering, reconciled]);
 
 		expect(planning()).toBe(false);
 		expect(handler()).toBeUndefined();
