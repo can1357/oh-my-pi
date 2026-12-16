@@ -5,6 +5,7 @@
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+- Extensions can restart the interactive session with `ctx.restart()`, relaunching omp through the launcher with the original flags and resuming the session as `/restart` does ([#23173](https://github.com/can1357/oh-my-pi/pull/23173) by [@mttzzz](https://github.com/mttzzz))
 
 ### Fixed
 

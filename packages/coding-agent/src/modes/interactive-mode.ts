@@ -2,6 +2,7 @@
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -6889,23 +6890,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
 	 * with them through `--restore` exactly as after a crash.
 	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
+	 *
+	 * The close is claimed before the first await: the working directory is checked synchronously, then `#beginClose()`
+	 * and `session.beginDispose()` follow in the same turn. What arrives while the teardown runs (a key, a guest's
+	 * prompt) meets a closing session, not one that admits it and is then disposed under it, which would drop it.
 	 */
 	async restart(): Promise<void> {
 		if (this.#isShuttingDown) return;
 		try {
 			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
 			// `realpath(".")`; macOS still resolves the removed path, so stat what it names.
-			await fs.stat(await fs.realpath("."));
+			fsSync.statSync(fsSync.realpathSync("."));
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
-			if (!this.#isShuttingDown) {
-				this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
-			}
+			this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
 			return;
 		}
-		if (this.#isShuttingDown) return;
 		this.#beginClose();
 		try {
+			// Refuses (before anything is disposed) while a project move holds the session's writer.
+			this.session.beginDispose();
 			await this.#teardown({ reason: postmortem.Reason.EXIT });
 		} catch (error) {
 			this.#handleTeardownError("restart", error);

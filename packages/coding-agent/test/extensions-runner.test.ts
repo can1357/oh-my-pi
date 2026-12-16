@@ -365,6 +365,49 @@ describe("ExtensionRunner", () => {
 		expect(compact).toHaveBeenCalledWith("preserve current task");
 	});
 
+	it("lets an extension request a restart through the host callback and waits for it", async () => {
+		const { runner, errors } = await setup({
+			"restart.ts": ext(`pi.on("session_start", async (_event, ctx) => {
+				await ctx.restart();
+				globalThis.__rec.push("returned");
+			});`),
+		});
+		const gate = Promise.withResolvers<void>();
+		const restart = vi.fn(() => gate.promise);
+		init(runner, { context: { restart }, mode: "tui" });
+		const emission = runner.emit({ type: "session_start" });
+		await nextTurn();
+		expect(restart).toHaveBeenCalledTimes(1);
+		// The handler resumes only if the host restart returned without replacing the process.
+		expect(rec).toEqual([]);
+		gate.resolve();
+		await emission;
+		expect(rec).toEqual(["returned"]);
+		expect(errors).toEqual([]);
+	});
+
+	it("refuses ctx.restart() when the host has none and forgets a previous host's on rebind", async () => {
+		const { runner, errors } = await setup({
+			"restart.ts": ext(`pi.on("session_start", async (_event, ctx) => {
+				try {
+					await ctx.restart();
+					globalThis.__rec.push("returned");
+				} catch (error) {
+					globalThis.__rec.push(error.message);
+				}
+			});`),
+		});
+		const restart = vi.fn(async () => {});
+		init(runner, { context: { restart }, mode: "tui" });
+		await runner.emit({ type: "session_start" });
+		expect(restart).toHaveBeenCalledTimes(1);
+		init(runner, { mode: "print" });
+		await runner.emit({ type: "session_start" });
+		expect(restart).toHaveBeenCalledTimes(1);
+		expect(rec).toEqual(["returned", "ctx.restart() is not available in this host."]);
+		expect(errors).toEqual([]);
+	});
+
 	it("does not abort a session_start handler that registers an autocomplete provider without UI", async () => {
 		// The registration runs first inside the try/catch guarding the whole init routine, as pi extensions do.
 		const { runner, loaded, errors } = await setup({
