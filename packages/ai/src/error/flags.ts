@@ -273,6 +273,7 @@ const CONTENT_FILTER_PATTERN =
 	/\b(?:incomplete:\s*)?content_filter(?:ed)?\b|\b(?:blocked|filtered)[^\n.]{0,80}\bcontent filters?\b|\bblocked by content filtering\b|\bblocked by content_filtering\b/i;
 /** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
 const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
+const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
  * "Using your Google AI plan in third-party apps requires an active Google AI
