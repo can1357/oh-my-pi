@@ -4858,19 +4858,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** One formatted async-result entry; undefined once the session, its generation, or the delivery moved on. */
+	/**
+	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
+	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 */
 	async #asyncResultEntry(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
 		job: AsyncJob | undefined,
 		epoch: number,
+		checkSuppressed = true,
 	): Promise<AsyncResultEntry | undefined> {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
 			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+			throw new Error(yieldQueueStaleMessage("async-result"));
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		return { jobId, result: formatted, job, durationMs, epoch };
 	}
@@ -4917,8 +4922,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const entries = await Promise.allSettled(
 			members.map(member => {
 				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
-				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch);
+				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
 			}),
+		);
+		// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
+		// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
+		// or comes back when the watch ends, and the next batch collects them together.
+		const deferred = members.some(
+			member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
 		);
 		for (const [index, settled] of entries.entries()) {
 			const { resolve, reject } = receipts[index]!;
@@ -4927,8 +4938,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				continue;
 			}
 			const entry = settled.value;
+			if (deferred) {
+				reject(new Error(yieldQueueStaleMessage("async-result")));
+				continue;
+			}
 			if (!entry) {
 				resolve();
+				continue;
+			}
+			// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
+			if (manager.isDeliverySuppressed(entry.jobId)) {
+				reject(new Error(yieldQueueStaleMessage("async-result")));
 				continue;
 			}
 			const generation = members[index]!.generation;

@@ -309,6 +309,44 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
 	});
 
+	it("keeps a wave together when a wait watches and releases a member while a sibling spills", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			// A wait starts watching the sibling while the wave formats.
+			manager.watchJobs(["Small"]);
+			spilling.resolve();
+			await spill.promise;
+			return allocate();
+		});
+		const enqueued: string[][] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push([(entry as AsyncResultEntry).jobId]);
+			return enqueue(kind, entry);
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		await spilling.promise;
+		// One macrotask turn lets the sibling finish formatting under the watch (no wall-clock delay).
+		await new Promise<void>(resolve => setImmediate(resolve));
+		// The wait ends without consuming either result.
+		manager.unwatchJobs(["Small"]);
+		spill.resolve();
+		await settleOwnedJobs(manager);
+
+		expect(enqueued.flat()).toEqual(["Small", "Large"]);
+		const messages = asyncResultMessages();
+		expect(messages).toHaveLength(1);
+		expect(textOf(messages[0]!.content)).toContain("LARGE-RESULT");
+		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
+	});
+
 	it("delivers a reused job id's new wave result after its earlier wave sibling was consumed mid-batch", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
