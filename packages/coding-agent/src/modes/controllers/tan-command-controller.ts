@@ -28,6 +28,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
 
@@ -182,7 +183,7 @@ export class TanCommandController {
 		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
-		const ownerTools = session.agent.normalizedTools();
+		const ownerWire = session.agent.wireTools;
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -222,7 +223,9 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		this.ctx.showStatus("Naming background tan…");
+		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
+		const startTime = Date.now();
+		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -281,6 +284,8 @@ export class TanCommandController {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
+								backgroundLifecycle: session.backgroundLifecycle,
+								timedPromotion: session.timedPromotion,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
@@ -292,6 +297,7 @@ export class TanCommandController {
 								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,
+								persistentThinkingSource: session.persistentThinking,
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
@@ -329,7 +335,7 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						clone.agent.inheritToolDescriptions(ownerTools);
+						if (ownerWire) clone.adoptWireTools(ownerWire);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,
@@ -344,12 +350,15 @@ export class TanCommandController {
 						// its reminders would drag the tan back onto the parent's task.
 						// Replace it with the assignment as the only item, so todo
 						// reminders point at the tan's own work, and persist the edit so
-						// reloads agree.
-						const assignment: TodoPhase[] = [
-							{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] },
-						];
-						clone.setTodoPhases(assignment);
-						cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: assignment });
+						// reloads agree. Without the `todo` tool (e.g. `todo.enabled: false`)
+						// the tan could never close that item, so only drop the inherited list.
+						const phases: TodoPhase[] = clone.getEnabledToolNames().includes("todo")
+							? [{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] }]
+							: [];
+						if (phases.length > 0 || clone.getTodoPhases().length > 0) {
+							clone.setTodoPhases(phases);
+							cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+						}
 						const injectContextSwitch = () => {
 							const fork = clone;
 							if (!fork) return;
@@ -485,8 +494,9 @@ export class TanCommandController {
 						}
 					}
 				},
-				{ ownerId, agentId: cloneId, request: trimmedWork },
+				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
+			card.start(cloneId);
 		} catch (error) {
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -503,9 +513,9 @@ export class TanCommandController {
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
+		this.ctx.showStatus(`Dispatched background tan ${cloneId}`, feedback.state);
 		return true;
 	}
 }

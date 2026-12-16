@@ -326,6 +326,25 @@ describe("native reconciler", () => {
 		expect(ids()).toEqual(["main/0/c", "main/0/b", "main/0/x", "main/0/d"]);
 	});
 
+	it("gives a retired main node's wire id to its replacement, unless main shows another document", async () => {
+		const value = signal("a");
+		const h = await mount(() => ({ main: () => <text text={value()} /> }));
+		// The same document: Tern keeps its place on the id.
+		expect(h.run(() => value.set("b"))).toEqual([["text", "main/0", "replace", "b"]]);
+		// Another document: Tern sees the old node go, as everything it held.
+		expect(
+			h.run(() => {
+				value.set("c");
+				h.backend.renew();
+			}),
+		).toEqual([
+			["add", "main/0~1", "main", null, { id: "main/0~1", k: "text", p: { text: "c" } }],
+			["del", "main/0"],
+		]);
+		// Only the frame it was asked for.
+		expect(h.run(() => value.set("d"))).toEqual([["text", "main/0~1", "replace", "d"]]);
+	});
+
 	it("appends a growing text, splices a rewritten tail and replaces a text rewritten from its start", async () => {
 		const text = signal("Hello");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -447,6 +466,24 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/0")).toBe(true);
 	});
 
+	it("keeps a finished card eligible for eviction when its last update replaces a nested child", async () => {
+		const done = signal(false);
+		let card!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={node => (card = node)}>
+					<col>{() => (done() ? <text>Result</text> : <button text="Cancel" />)}</col>
+				</card>
+			),
+		}));
+		const ops = h.run(() => {
+			done.set(true);
+			settle(card);
+		});
+		expect(h.doc().shape("main/call/0")).toEqual([{ k: "text", p: { text: "Result" } }]);
+		expect(ops.at(-1)).toEqual(["settle", "main/call"]);
+	});
+
 	it("refreshes only the settled block that changed, then lets it settle again", async () => {
 		let root!: UiNode;
 		const folded = signal(true);
@@ -506,6 +543,83 @@ describe("native reconciler", () => {
 				.c?.map(node => node.id),
 		).toEqual(["main/call", "main/after"]);
 		expectResettled(ops, "main/call");
+	});
+
+	it("sends a settled block again on request even when it describes the same", async () => {
+		let inner!: UiNode;
+		const h = await mount(() => ({
+			main: [
+				<card key="call">
+					<text key="view" ref={node => (inner = node)} text="same" />
+				</card>,
+				<text key="after">Following message</text>,
+			],
+		}));
+		h.run(() => settle(h.surface.main()[0]!));
+		const ops = h.run(() => h.backend.redescribe(inner));
+		expect(ops.some(op => op[0] === "add" && op[1] === "main/call")).toBe(true);
+		expectResettled(ops, "main/call");
+		expect(h.doc().nodes.get("main/call/view")?.p.text).toBe("same");
+	});
+
+	it("leaves a block that streamed, then settled, alone when rebuilt with the same description", async () => {
+		const version = signal(0);
+		const output = signal("partial");
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output()} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		// Streams while live, then settles with its final text.
+		h.run(() => output.set("final"));
+		h.run(() => settle(h.surface.main()[0]!));
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("final");
+		// A rebuild (fork, transcript replay) describes it identically: Tern keeps what it holds.
+		const ops = h.run(() => {
+			version.update(n => n + 1);
+			settle(h.surface.main()[0]!);
+		});
+		expect(ops.filter(op => op[1] === "main/call" || op[1]?.startsWith("main/call/"))).toEqual([]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
+	it("leaves a settled block rebuilt in place alone unless its description changed", async () => {
+		const version = signal(0);
+		let output = "a";
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		const rebuild = (): TspOp[] =>
+			h.run(() => {
+				version.update(n => n + 1);
+				for (const node of h.surface.main()) settle(node);
+			});
+		rebuild();
+		// The transcript rebuilt with the same history: Tern keeps the blocks it holds.
+		expect(rebuild()).toEqual([]);
+		output = "b";
+		const ops = rebuild();
+		expect(ops.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("b");
+		expect(h.doc().settled.has("main/call")).toBe(true);
 	});
 
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
@@ -1194,6 +1308,18 @@ describe("native blobs", () => {
 		const plain = await mount(() => ({ main: <image blob={bare.id} /> }), { features: [] });
 		expect(plain.tern.sent("q")).toHaveLength(1);
 		expect(plain.tern.sent("b")).toHaveLength(1);
+	});
+
+	it("asks about the blobs of a transcript built after the surface opened", async () => {
+		const pic = image();
+		const resumed = signal(false);
+		const h = await mount(() => ({ main: () => (resumed() ? <image blob={pic.id} /> : null) }), {
+			heldBlobs: [pic.bytes],
+		});
+		h.run(() => resumed.set(true));
+		expect(h.tern.sent("q").slice(1)).toEqual([{ q: "blobs", ids: [pic.id] }]);
+		expect(h.tern.sent("b")).toEqual([]);
+		expect(h.doc().shape("main")).toEqual([{ k: "image", p: { blob: pic.id } }]);
 	});
 
 	it("uploads anyway when the blobs query goes unanswered", async () => {

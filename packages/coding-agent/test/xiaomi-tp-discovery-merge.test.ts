@@ -34,7 +34,7 @@ function bundled(baseUrl: string, extra: Partial<Model<"openai-completions">> = 
 
 /** Runs `body` with a `!command` that prints a token file's contents, rotated via the returned `rotate`. */
 async function withTokenCommand(body: (command: string, rotate: (token: string) => Promise<void>) => Promise<void>) {
-	using dir = TempDir.createSync("@omp-rot-");
+	using dir = TempDir.createSync("omp-rot-");
 	const tokenFile = dir.join("token.txt");
 	// Re-invoke the running Bun; JSON-quoted paths survive spaces under both `/bin/sh -c` and `cmd.exe /c`.
 	const readScript = "process.stdout.write(await Bun.file(Bun.argv[1]).text())";

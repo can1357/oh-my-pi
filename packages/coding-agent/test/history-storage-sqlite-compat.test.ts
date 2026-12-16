@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 it("migrates legacy history schema away from unixepoch defaults", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-legacy-");
+	tempDir = TempDir.createSync("omp-history-storage-legacy-");
 	const dbPath = tempDir.join("history.db");
 	const legacyDb = new Database(dbPath);
 	legacyDb.exec(`
@@ -61,7 +61,7 @@ it("migrates legacy history schema away from unixepoch defaults", async () => {
 	}
 });
 it("collapses duplicate prompts and keeps the latest project metadata", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-deduplicate-");
+	tempDir = TempDir.createSync("omp-history-storage-deduplicate-");
 	const dbPath = tempDir.join("history.db");
 	const legacyDb = new Database(dbPath);
 	legacyDb.exec(`
@@ -108,7 +108,7 @@ it("collapses duplicate prompts and keeps the latest project metadata", async ()
 	}
 });
 it("adds use_count to a rebuilt store in place, without another rebuild", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-use-count-");
+	tempDir = TempDir.createSync("omp-history-storage-use-count-");
 	const dbPath = tempDir.join("history.db");
 	const v1Db = new Database(dbPath);
 	v1Db.exec(`
@@ -150,7 +150,7 @@ it("adds use_count to a rebuilt store in place, without another rebuild", async 
 });
 
 it("normalizes per-line trailing whitespace so padded resubmissions upsert instead of duplicating", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-normalize-");
+	tempDir = TempDir.createSync("omp-history-storage-normalize-");
 	const storage = HistoryStorage.open(tempDir.join("history.db"));
 
 	await storage.add("line one   \t\r\nline two  ", "/projects/first", "first-session");
@@ -163,7 +163,7 @@ it("normalizes per-line trailing whitespace so padded resubmissions upsert inste
 });
 
 it("collapses preexisting whitespace-padded duplicates on open, keeping the latest provenance", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-padded-");
+	tempDir = TempDir.createSync("omp-history-storage-padded-");
 	const dbPath = tempDir.join("history.db");
 	HistoryStorage.open(dbPath);
 	HistoryStorage.close();
@@ -193,7 +193,7 @@ it("collapses preexisting whitespace-padded duplicates on open, keeping the late
 
 // #13926: report failed persistence once per outage without changing the log-only promise contract.
 it("reports failed writes once per outage and permits persistence after recovery", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-write-failure-");
+	tempDir = TempDir.createSync("omp-history-storage-write-failure-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	const peer = new Database(dbPath);
@@ -234,7 +234,7 @@ it("reports failed writes once per outage and permits persistence after recovery
 // A damaged page cross-linked into `history` decoded BLOBs as prompts, and the
 // first Up arrow crashed the editor with `text.replace is not a function`.
 it("recalls and searches only text prompts when a row decodes as a BLOB", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-blob-");
+	tempDir = TempDir.createSync("omp-history-storage-blob-");
 	const dbPath = tempDir.join("history.db");
 	await HistoryStorage.open(dbPath).add("readable prompt", "/project", "session");
 	HistoryStorage.close();
@@ -254,7 +254,7 @@ it("recalls and searches only text prompts when a row decodes as a BLOB", async 
 });
 
 it("quarantines a store whose newest rows are unreadable and preserves readable history and acceptance links", async () => {
-	tempDir = TempDir.createSync("@omp-history-storage-salvage-");
+	tempDir = TempDir.createSync("omp-history-storage-salvage-");
 	const dbPath = tempDir.join("history.db");
 	HistoryStorage.open(dbPath);
 	HistoryStorage.close();
@@ -387,13 +387,35 @@ function hideFtsAveragesRecord(dbPath: string): void {
 	fs.writeFileSync(dbPath, bytes);
 }
 
+/** Rewrites one key of `history`'s unique prompt index in place; `to` must sort where `from` did. */
+function retargetUniqueIndexKey(dbPath: string, from: string, to: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>(
+			"SELECT rootpage FROM sqlite_master WHERE type = 'index' AND tbl_name = 'history' AND name LIKE 'sqlite_autoindex_%'",
+		)
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	const page = bytes.subarray((rootpage - 1) * page_size, rootpage * page_size);
+	// A small index fits one index-leaf page (type 10).
+	expect(page[0]).toBe(10);
+	const at = page.indexOf(from);
+	expect(at).toBeGreaterThan(0);
+	expect(page.indexOf(from, at + 1)).toBe(-1);
+	page.write(to, at);
+	fs.writeFileSync(dbPath, bytes);
+}
+
 /** A quarantined store, counted once: its `-wal`/`-shm` copies exist only where SQLite left those files. */
 function isQuarantinedStore(name: string): boolean {
 	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
 }
 
 it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
-	tempDir = TempDir.createSync("@omp-history-fts-damage-");
+	tempDir = TempDir.createSync("omp-history-fts-damage-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
@@ -413,8 +435,77 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	expect(backups).toHaveLength(1);
 });
 
+it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
+	tempDir = TempDir.createSync("omp-history-index-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	await storage.add("original prompt", "/project", "session-a");
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'idx_history_created_at'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = await Bun.file(dbPath).bytes();
+	const lastTimestampByte = rootpage * page_size - 1;
+	bytes[lastTimestampByte] = bytes[lastTimestampByte]! ^ 1;
+	await Bun.write(dbPath, bytes);
+	const damaged = new Database(dbPath, { readonly: true });
+	try {
+		expect(damaged.query("PRAGMA quick_check").get()).toEqual({ quick_check: "ok" });
+		expect(damaged.query("PRAGMA integrity_check(history)").get()).toEqual({
+			integrity_check: expect.stringContaining("idx_history_created_at"),
+		});
+	} finally {
+		damaged.close();
+	}
+	await storage.add("original prompt", "/other", "session-b");
+	await storage.add("another prompt", "/project", "session-c");
+	expect(storage.search("original", 10)).toMatchObject([{ sessionId: "session-b", cwd: "/other", useCount: 2 }]);
+	expect(storage.getRecent(10)).toHaveLength(2);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toEqual([]);
+	const repaired = new Database(dbPath, { readonly: true });
+	try {
+		expect(repaired.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+	} finally {
+		repaired.close();
+	}
+});
+
+it("salvages a store whose stale unique index let a prompt in twice, merging the copies", async () => {
+	tempDir = TempDir.createSync("omp-history-unique-index-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	retargetUniqueIndexKey(dbPath, "alpha prompt 7", "alpha prompt 6");
+	const db = new Database(dbPath);
+	try {
+		db.run("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES ('alpha prompt 7', 1, '/other', 'x')");
+		expect(db.query("SELECT count(*) AS n FROM history NOT INDEXED WHERE prompt = 'alpha prompt 7'").get()).toEqual({
+			n: 2,
+		});
+	} finally {
+		db.close();
+	}
+	hideFtsAveragesRecord(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
+	const recent = storage.getRecent(100);
+	expect(recent).toHaveLength(31);
+	expect(recent.filter(entry => entry.prompt === "alpha prompt 7")).toMatchObject([
+		{ cwd: "/project", sessionId: "session-a", useCount: 2 },
+	]);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
+});
+
 it("rebuilds a full-text index whose damage passes quick_check, so writes resume", async () => {
-	tempDir = TempDir.createSync("@omp-history-fts-averages-");
+	tempDir = TempDir.createSync("omp-history-fts-averages-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
@@ -433,7 +524,7 @@ it("rebuilds a full-text index whose damage passes quick_check, so writes resume
 it.skipIf(process.platform === "win32")(
 	"writes to the store at its path after another process replaced the file",
 	async () => {
-		tempDir = TempDir.createSync("@omp-history-replaced-");
+		tempDir = TempDir.createSync("omp-history-replaced-");
 		const dbPath = tempDir.join("history.db");
 		const storage = HistoryStorage.open(dbPath);
 		await storage.add("before the move", "/project", "session-a");
@@ -453,7 +544,7 @@ it.skipIf(process.platform === "win32")(
 );
 
 it("keeps recall working when a damaged store cannot be moved aside, and repairs it on a later write", async () => {
-	tempDir = TempDir.createSync("@omp-history-fts-damage-held-");
+	tempDir = TempDir.createSync("omp-history-fts-damage-held-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
@@ -488,7 +579,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 });
 
 it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
-	tempDir = TempDir.createSync("@omp-history-damage-unreachable-");
+	tempDir = TempDir.createSync("omp-history-damage-unreachable-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");

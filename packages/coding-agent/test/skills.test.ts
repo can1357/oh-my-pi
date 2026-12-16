@@ -150,7 +150,7 @@ describe("skill discovery", () => {
 	});
 
 	it("skips enabled:false skills and hides disable-model-invocation skills (Agent Skills spec)", async () => {
-		await using temp = await TempDir.create("@omp-skill-frontmatter-");
+		await using temp = await TempDir.create("omp-skill-frontmatter-");
 		await writeSkills(temp.path(), {
 			"disabled-skill": "description: Should not be discovered.\nenabled: false",
 			"hidden-by-spec": "description: Hidden via the standard field.\ndisable-model-invocation: true",
@@ -160,7 +160,7 @@ describe("skill discovery", () => {
 	});
 
 	it("expands ~ in customDirectories", async () => {
-		await using home = await TempDir.create("@pi-skills-tilde-home-");
+		await using home = await TempDir.create("pi-skills-tilde-home-");
 		const homedirSpy = spyOn(os, "homedir").mockReturnValue(home.path());
 		await writeSkills(home.join("skills-dir"), { "tilde-skill": "description: From a tilde directory." });
 		try {
@@ -173,8 +173,8 @@ describe("skill discovery", () => {
 	describe("~/.agents/skills", () => {
 		/** Loads with `home` as the user home and a skill written under `home/<relative>/<name>`. */
 		async function loadWithHomeSkill(relative: string, name: string, options: LoadSkillsOptions) {
-			await using home = await TempDir.create("@pi-agents-home-");
-			await using cwd = await TempDir.create("@pi-agents-cwd-");
+			await using home = await TempDir.create("pi-agents-home-");
+			await using cwd = await TempDir.create("pi-agents-cwd-");
 			await writeSkills(home.join(relative), { [name]: "description: A home skill." });
 			const homedirSpy = spyOn(os, "homedir").mockReturnValue(home.path());
 			try {
@@ -201,8 +201,8 @@ describe("skill discovery", () => {
 
 		// The WSL candidate maps USERPROFILE to `/mnt/<drive>/...`, which a Windows host cannot resolve.
 		it.skipIf(process.platform === "win32")("loads the Windows host's skills under WSL (#3779)", async () => {
-			await using hostHome = await TempDir.create("@pi-agents-wsl-host-");
-			await using cwd = await TempDir.create("@pi-agents-wsl-cwd-");
+			await using hostHome = await TempDir.create("pi-agents-wsl-host-");
+			await using cwd = await TempDir.create("pi-agents-wsl-cwd-");
 			await writeSkills(hostHome.join(".agents/skills"), {
 				"wsl-host-skill": "description: From WSL host USERPROFILE",
 			});
@@ -258,7 +258,7 @@ describe("skill discovery", () => {
 
 describe("manual skill visibility", () => {
 	it("hides exact matches without removing them, on top of frontmatter visibility, while ignored matches are removed", async () => {
-		await using temp = await TempDir.create("@manual-skills-");
+		await using temp = await TempDir.create("manual-skills-");
 		await writeSkills(temp.path(), {
 			"valid-skill": "description: Valid",
 			"other-skill": "description: Other",
@@ -294,7 +294,7 @@ describe("manual skill visibility", () => {
 			["calendar", false],
 			["second/calendar", true],
 		]);
-		await using project = await TempDir.create("@manual-skills-prompt-");
+		await using project = await TempDir.create("manual-skills-prompt-");
 		const prompt = await buildSystemPrompt({
 			cwd: project.path(),
 			contextFiles: [],
@@ -331,7 +331,7 @@ describe("collision handling", () => {
 		expect(same.skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(first)]]);
 		expect(same.warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
 
-		await using temp = await TempDir.create("@omp-skills-mirror-");
+		await using temp = await TempDir.create("omp-skills-mirror-");
 		await copySkill(skillFile(second), skillFile(temp.join("third")));
 		const across = await loadCustom([first, second, temp.join("third")]);
 		expect(names(across.skills)).toEqual(["calendar", "second/calendar"]);
@@ -339,8 +339,8 @@ describe("collision handling", () => {
 	});
 
 	it("does not collapse identical bodies with differing frontmatter", async () => {
-		await using dirA = await TempDir.create("@skills-fm-a-");
-		await using dirB = await TempDir.create("@skills-fm-b-");
+		await using dirA = await TempDir.create("skills-fm-a-");
+		await using dirB = await TempDir.create("skills-fm-b-");
 		const body = "# Calendar\n\nSame body text for both skills.\n";
 		for (const [dir, letter] of [
 			[dirA, "A"],
@@ -368,7 +368,7 @@ describe("collision handling", () => {
 
 		it("lets a custom override that matches a namespaced provider alias take the bare name (#7190)", async () => {
 			// .claude holds the bare name, .agents is namespaced, and the override is byte-identical to .agents.
-			await using project = await TempDir.create("@skills-provider-copies-");
+			await using project = await TempDir.create("skills-provider-copies-");
 			const claudeFile = skillFile(project.join(".claude/skills"));
 			await copySkill(skillFile(first), claudeFile);
 			await copySkill(skillFile(second), skillFile(project.join(".agents/skills")));
@@ -383,7 +383,7 @@ describe("collision handling", () => {
 		});
 
 		it("drops a provider skill identical to a custom override instead of re-admitting it", async () => {
-			await using project = await TempDir.create("@skills-provider-identical-");
+			await using project = await TempDir.create("skills-provider-identical-");
 			await copySkill(skillFile(first), skillFile(project.join(".claude/skills")));
 			const { skills, warnings } = await loadCustom([mirror], { ...providerOptions, cwd: project.path() });
 			expect(skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(mirror)]]);
@@ -393,7 +393,7 @@ describe("collision handling", () => {
 		it("displaces a provider skill onto its namespace, suffixes a custom root taking that slot, and lets manualSkills target it", async () => {
 			// .claude/skills/calendar's dotted home falls back to the provider id "claude"; a custom root
 			// literally named "claude" derives the same namespace and collides with that taken slot.
-			await using project = await TempDir.create("@skills-displaced-");
+			await using project = await TempDir.create("skills-displaced-");
 			const providerFile = skillFile(project.join(".claude/skills"));
 			const claudeRoot = project.join("x", "claude");
 			await copySkill(skillFile(first), providerFile);
@@ -432,7 +432,7 @@ describe("collision handling", () => {
 
 	it("prefers an exact namespaced skill over a bare skill sharing the namespace", async () => {
 		// A root literally named "calendar" holding a differing "calendar" yields "calendar/calendar".
-		await using root = await TempDir.create("@skills-selfnamed-");
+		await using root = await TempDir.create("skills-selfnamed-");
 		const selfNamed = root.join("calendar");
 		await copySkill(skillFile(second), skillFile(selfNamed));
 		const { skills } = await loadCustom([first, selfNamed]);

@@ -21,7 +21,7 @@ import {
 	toBinary,
 	toJson,
 } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	$env,
@@ -31,13 +31,16 @@ import {
 	logger,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
+	prompt,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
+import { jsonSchemaToTypeScript } from "../utils/schema/typescript";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
+import { flattenFallbackMediaBlocks } from "./vision-guard";
 import type {
 	Api,
 	AssistantMessage,
@@ -65,6 +68,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import {
@@ -82,10 +86,11 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
+import cursorDynamicToolsRuleHeader from "./cursor-dynamic-tools-rule.md" with { type: "text" };
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
 import {
@@ -172,6 +177,78 @@ const CURSOR_ALLOWED_TOOLS_HEADER = "x-cursor-agent-allowed-tools";
  * itself.
  */
 const CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS = "mcp_tool_call,get_mcp_tools_tool_call";
+
+interface CursorBridgedToolSpec {
+	/** Cursor `ToolCall` oneof field names (`x-cursor-agent-allowed-tools`) bridged for this OMP tool. */
+	readonly nativeTools: readonly string[];
+	/** True when Cursor's native channel covers this OMP tool completely, so advertising it over MCP duplicates it. */
+	readonly suppressMcp: boolean;
+}
+
+/**
+ * Single source of truth for OMP tools bridged onto Cursor's native exec/hosted channel:
+ * drives both `x-cursor-agent-allowed-tools` in direct mode and MCP suppression in `selectAdvertisedMcpTools`.
+ */
+const CURSOR_BRIDGED_TOOLS: Readonly<Record<string, CursorBridgedToolSpec>> = {
+	bash: { nativeTools: ["shell_tool_call", "pi_bash_tool_call"], suppressMcp: true },
+	read: {
+		nativeTools: [
+			"read_tool_call",
+			"ls_tool_call",
+			"pi_read_tool_call",
+			"pi_ls_tool_call",
+			"fetch_tool_call",
+			"web_fetch_tool_call",
+		],
+		suppressMcp: true,
+	},
+	write: { nativeTools: ["edit_tool_call", "delete_tool_call", "pi_write_tool_call"], suppressMcp: true },
+	delete: { nativeTools: ["delete_tool_call"], suppressMcp: true },
+	ls: { nativeTools: ["ls_tool_call", "pi_ls_tool_call"], suppressMcp: true },
+	grep: { nativeTools: ["grep_tool_call", "pi_grep_tool_call"], suppressMcp: true },
+	todo: { nativeTools: ["update_todos_tool_call", "read_todos_tool_call"], suppressMcp: true },
+	// Bridged when Cursor emits its native/Pi variant, while still advertised over MCP for full OMP semantics
+	// (hashline `edit`, glob syntax `glob`, full `lsp` actions beyond diagnostics, hosted `web_fetch` SDK callers).
+	edit: { nativeTools: ["edit_tool_call", "delete_tool_call", "pi_edit_tool_call"], suppressMcp: false },
+	glob: { nativeTools: ["pi_find_tool_call"], suppressMcp: false },
+	lsp: { nativeTools: ["read_lints_tool_call"], suppressMcp: false },
+	web_fetch: { nativeTools: ["fetch_tool_call", "web_fetch_tool_call"], suppressMcp: false },
+};
+
+function getCursorBridgedTool(name: string): CursorBridgedToolSpec | undefined {
+	return Object.hasOwn(CURSOR_BRIDGED_TOOLS, name) ? CURSOR_BRIDGED_TOOLS[name] : undefined;
+}
+
+/**
+ * Value for `x-cursor-agent-allowed-tools`, or `undefined` when the caller supplied no tool list in direct mode.
+ * Restricts Cursor's server-owned native tools to those the session actually granted and OMP bridges (preventing
+ * read-only agents from seeing `Shell`/`StrReplace`/`Write`, stripping unhandled Cursor IDE tools, and stripping all
+ * tools when `tools` is empty).
+ */
+export function buildCursorAllowedToolsHeader(
+	tools: readonly Tool[] | undefined,
+	mcpTools: readonly proto.McpToolDefinition[],
+	externalToolExecutor: boolean,
+	execHandlers?: Pick<CursorExecHandlers, "listMcpResources" | "readMcpResource">,
+): string | undefined {
+	if (externalToolExecutor) return CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS;
+	if (tools === undefined) return undefined;
+	if (tools.length === 0) return "";
+	const allowed = new Set<string>();
+	for (const tool of tools) {
+		const mapped = getCursorBridgedTool(tool.name)?.nativeTools;
+		if (mapped) {
+			for (const name of mapped) allowed.add(name);
+		}
+	}
+	if (mcpTools.length > 0) {
+		allowed.add("mcp_tool_call");
+		allowed.add("get_mcp_tools_tool_call");
+	}
+	if (execHandlers?.listMcpResources) allowed.add("list_mcp_resources_tool_call");
+	if (execHandlers?.readMcpResource) allowed.add("read_mcp_resource_tool_call");
+	return [...allowed].join(",");
+}
 
 /**
  * How long a run that handed an external executor its calls stays parked, stream open and exec frames unanswered, for
@@ -998,7 +1075,21 @@ function streamCursorWithWireMode(
 				model.requiresCursorToolSchemaProjection === true,
 				options?.externalToolExecutor === true,
 			);
-			const requestContextRules = buildCursorRequestContextRules(context.systemPrompt);
+			const dynamicToolsRule = buildCursorDynamicToolsRule(
+				context.tools,
+				model.requiresCursorToolSchemaProjection === true,
+				options?.externalToolExecutor === true,
+			);
+			const requestContextRules = buildCursorRequestContextRules(
+				context.systemPrompt,
+				dynamicToolsRule ? [dynamicToolsRule] : undefined,
+			);
+			const allowedToolsHeader = buildCursorAllowedToolsHeader(
+				context.tools,
+				requestContextTools,
+				options?.externalToolExecutor === true,
+				options?.execHandlers,
+			);
 
 			const baseUrl = model.baseUrl || CURSOR_API_URL;
 			const requestPath = transportMode === "http2" ? CURSOR_RUN_PATH : CURSOR_RUN_SSE_PATH;
@@ -1015,9 +1106,7 @@ function streamCursorWithWireMode(
 				"connect-protocol-version": "1",
 				"x-request-id": requestId,
 				...(retryContext ? { "x-original-request-id": originalRequestId } : undefined),
-				...(options?.externalToolExecutor
-					? { [CURSOR_ALLOWED_TOOLS_HEADER]: CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS }
-					: undefined),
+				...(allowedToolsHeader !== undefined ? { [CURSOR_ALLOWED_TOOLS_HEADER]: allowedToolsHeader } : undefined),
 			};
 			const requestHeaders =
 				transportMode === "http2"
@@ -1318,6 +1407,14 @@ function streamCursorWithWireMode(
 
 					const wireModelId = options?.wireModelId;
 					const conversationKey = options?.conversationId ?? options?.sessionId;
+					// Fingerprint the prompt, tools, and history prefix before the handed-off turn so compaction,
+					// branching, or prompt rebuilds cannot silently resume a stale uncompacted server run.
+					const parkedPrefixHash = hashCursorRelayPrefix(
+						context.systemPrompt,
+						context.messages,
+						context.messages.length,
+						context.tools,
+					);
 					const resumed = Promise.withResolvers<CursorRelayResumption | undefined>();
 					let unparked = false;
 					const unpark = (resumption: CursorRelayResumption | undefined): void => {
@@ -1327,7 +1424,15 @@ function streamCursorWithWireMode(
 					const parked: CursorParkedRun = {
 						close: () => unpark(undefined),
 						resume: (nextModel, nextContext, nextOptions) => {
-							const results = collectRelayedResults(nextContext.messages, relay.held);
+							const collected = collectRelayedResults(nextContext.messages, relay.held);
+							const prefixMatches =
+								collected !== undefined &&
+								hashCursorRelayPrefix(
+									nextContext.systemPrompt,
+									nextContext.messages,
+									collected.assistantIndex,
+									nextContext.tools,
+								) === parkedPrefixHash;
 							const mismatch =
 								unparked || h2Settled || nextOptions?.signal?.aborted
 									? "ended"
@@ -1336,15 +1441,22 @@ function streamCursorWithWireMode(
 										  nextOptions.wireModelId !== wireModelId ||
 										  (nextOptions.conversationId ?? nextOptions.sessionId) !== conversationKey
 										? "route"
-										: results === undefined
+										: collected === undefined
 											? "results"
-											: undefined;
-							if (mismatch !== undefined || !nextOptions || !results) {
+											: !prefixMatches
+												? "history"
+												: undefined;
+							if (mismatch !== undefined || !nextOptions || !collected) {
 								log("relay", "mismatch", { mismatch, last: nextContext.messages.at(-1)?.role });
 								return undefined;
 							}
 							const nextStream = new AssistantMessageEventStream();
-							unpark({ context: nextContext, options: nextOptions, stream: nextStream, results });
+							unpark({
+								context: nextContext,
+								options: nextOptions,
+								stream: nextStream,
+								results: collected.results,
+							});
 							return nextStream;
 						},
 					};
@@ -1604,6 +1716,12 @@ function streamCursorWithWireMode(
 				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 60_000;
 				const delayMs = maxRetryDelayMs > 0 ? Math.min(uncappedDelayMs, maxRetryDelayMs) : uncappedDelayMs;
 				logger.debug("cursor stream retrying", { attempt: retryAttempt + 1, checkpoint: checkpointHash, delayMs });
+				notifyProviderRetry(options, model, {
+					attempt: retryAttempt + 1,
+					maxAttempts: CURSOR_MAX_STREAM_RETRIES + 1,
+					reason: error instanceof Error ? error.message : String(error),
+					delayMs,
+				});
 				let retryDelayCompleted = false;
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
@@ -1688,13 +1806,49 @@ function streamCursorWithWireMode(
 }
 
 /**
- * The results a request brings for a parked run's held calls, by call id, or `undefined` when the request does not
- * continue the run: its history must end on an assistant message followed by exactly one result for each held call.
+ * Fingerprint of the system prompt, tool names, and message prefix `[0, endIndex)` that a parked Cursor run was
+ * built on. A compaction (`snapcompact`), edit, branch, or prompt rebuild changes this hash even when the trailing
+ * assistant turn and its tool results remain at the tail.
+ */
+function hashCursorRelayPrefix(
+	systemPrompt: readonly string[] | undefined,
+	messages: readonly Message[],
+	endIndex: number,
+	tools: readonly Tool[] | undefined,
+): number | bigint {
+	let hash: number | bigint = endIndex;
+	for (const prompt of normalizeSystemPrompts(systemPrompt)) hash = Bun.hash(prompt, hash);
+	hash = Bun.hash("tools", hash);
+	for (const tool of tools ?? []) hash = Bun.hash(tool.name, hash);
+	for (let i = 0; i < endIndex; i++) {
+		const msg = messages[i];
+		hash = Bun.hash(msg.role, hash);
+		if (msg.role === "user" || msg.role === "developer") {
+			hash = hashCursorParts(msg.content, hash);
+		} else if (msg.role === "assistant") {
+			for (const block of msg.content) {
+				hash = Bun.hash(block.type, hash);
+				if (block.type === "text") hash = Bun.hash(block.text, hash);
+				else if (block.type === "thinking") hash = Bun.hash(block.thinking, hash);
+				else if (block.type === "toolCall") {
+					hash = Bun.hash(JSON.stringify(block.arguments), Bun.hash(block.name, Bun.hash(block.id, hash)));
+				}
+			}
+		} else if (msg.role === "toolResult") {
+			hash = hashCursorToolResult(msg, Bun.hash(msg.toolName, Bun.hash(msg.toolCallId, hash)));
+		}
+	}
+	return hash;
+}
+
+/**
+ * The results a request brings for a parked run's held calls, by call id, plus the index of the assistant message
+ * they answer — or `undefined` when the request does not continue the run.
  */
 function collectRelayedResults(
 	messages: readonly Message[],
 	held: ReadonlyMap<string, CursorHeldCall>,
-): Map<string, ToolResultMessage> | undefined {
+): { results: Map<string, ToolResultMessage>; assistantIndex: number } | undefined {
 	const results = new Map<string, ToolResultMessage>();
 	let index = messages.length - 1;
 	for (; index >= 0; index--) {
@@ -1704,7 +1858,7 @@ function collectRelayedResults(
 		results.set(message.toolCallId, message);
 	}
 	if (results.size !== held.size || messages[index]?.role !== "assistant") return undefined;
-	return results;
+	return { results, assistantIndex: index };
 }
 
 /**
@@ -2999,7 +3153,9 @@ async function applyToolResultHandler(
 }
 
 function toolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return flattenFallbackMediaBlocks(toolResult.content)
+		.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`))
+		.join("\n");
 }
 
 /** The catalog as the paired transcript result records it. */
@@ -3828,7 +3984,7 @@ function buildTodoToolResult(toolCallId: string, snapshot: CursorTodoSnapshot | 
 
 function buildMcpSuccess(content: ToolResultMessage["content"]) {
 	return create(proto.McpSuccessSchema, {
-		content: content.map(item =>
+		content: flattenFallbackMediaBlocks(content).map(item =>
 			create(proto.McpToolResultContentItemSchema, {
 				content:
 					item.type === "image"
@@ -4314,16 +4470,15 @@ interface CursorTurnBinding {
 }
 
 /** Chains `Bun.hash` over message parts from `seed`, without copying them. */
-function hashCursorParts(
-	parts: string | readonly (TextContent | ImageContent)[],
-	seed: number | bigint,
-): number | bigint {
+function hashCursorParts(parts: string | readonly UserContentBlock[], seed: number | bigint): number | bigint {
 	if (typeof parts === "string") return Bun.hash(parts, seed);
 	let hash = seed;
 	for (const item of parts) {
 		hash = Bun.hash(item.type, hash);
 		if (item.type === "text") hash = Bun.hash(item.text, hash);
-		else hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
+		else if (item.type === "image" || item.type === "audio")
+			hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
+		else hash = Bun.hash(item.videoId, Bun.hash(item.sourcePath, Bun.hash(item.mimeType, hash)));
 	}
 	return hash;
 }
@@ -4461,11 +4616,41 @@ function resolveCursorRecordReplays(
 }
 
 /**
+ * Compact parameter-only signature rule for `pi-agent` dynamic tools, which Cursor hides behind
+ * `GetDynamicTools`/`CallDynamicTool` in both direct and external-executor modes. Emits only Harmony parameter types
+ * (no prose descriptions or examples) to avoid duplicating `McpToolDefinition` descriptions while preventing turn-1
+ * argument guessing or extra `GetDynamicTools` round-trips.
+ */
+function buildCursorDynamicToolsRule(
+	tools: readonly Tool[] | undefined,
+	requiresCursorToolSchemaProjection = false,
+	externalToolExecutor = false,
+): string | undefined {
+	const advertised = selectAdvertisedMcpTools(tools, externalToolExecutor);
+	if (advertised.length === 0) return undefined;
+	const entries = advertised.map(tool => {
+		const wireSchema = toolWireSchema(tool);
+		const schema = requiresCursorToolSchemaProjection ? sanitizeSchemaForCursor(wireSchema) : wireSchema;
+		const signature = jsonSchemaToTypeScript(schema, { style: "harmony", comments: false })
+			.replace(/\s+/g, " ")
+			.trim();
+		return { name: tool.name, signature };
+	});
+	return prompt.render(cursorDynamicToolsRuleHeader, { tools: entries }).trim();
+}
+
+/**
  * Cursor AgentService reconstructs the model prompt from `requestContext.rules`, not from the client-supplied
  * `rootPromptMessagesJson` system blobs.
  */
-export function buildCursorRequestContextRules(systemPrompt: readonly string[] | undefined): proto.CursorRule[] {
-	return normalizeSystemPrompts(systemPrompt).map((content, index) =>
+export function buildCursorRequestContextRules(
+	systemPrompt: readonly string[] | undefined,
+	extraRules?: readonly string[],
+): proto.CursorRule[] {
+	const entries = [...normalizeSystemPrompts(systemPrompt), ...(extraRules ?? [])].filter(
+		content => content.trim().length > 0,
+	);
+	return entries.map((content, index) =>
 		create(proto.CursorRuleSchema, {
 			fullPath: `/omp/system-prompt/${index}.mdc`,
 			content,
@@ -4480,12 +4665,6 @@ export function buildCursorRequestContextRules(systemPrompt: readonly string[] |
 	);
 }
 
-/**
- * Local tools Cursor already drives natively over the exec channel, so advertising them again as MCP tools would give
- * the model two ways to call the same thing.
- */
-const CURSOR_NATIVE_TOOL_NAMES = new Set(["bash", "read", "write", "delete", "ls", "grep", "todo"]);
-
 function isJsonValue(value: unknown): value is JsonValue {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
 	if (typeof value === "number") return Number.isFinite(value);
@@ -4497,27 +4676,34 @@ function isJsonValue(value: unknown): value is JsonValue {
 	return true;
 }
 
-export function buildMcpToolDefinitions(
-	tools: Tool[] | undefined,
-	requiresCursorToolSchemaProjection = false,
-	externalToolExecutor = false,
-): proto.McpToolDefinition[] {
+function selectAdvertisedMcpTools(tools: readonly Tool[] | undefined, externalToolExecutor = false): Tool[] {
 	if (!tools || tools.length === 0) {
 		return [];
 	}
 
 	// An external executor's run drives no tool natively (`CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS`), so every tool goes
-	// out as MCP.
+	// out as MCP. In direct mode, omit tools Cursor already drives natively over the exec channel.
 	const advertisedTools = externalToolExecutor
-		? tools
-		: tools.filter(tool => !CURSOR_NATIVE_TOOL_NAMES.has(tool.name));
+		? [...tools]
+		: tools.filter(tool => getCursorBridgedTool(tool.name)?.suppressMcp !== true);
 	if (advertisedTools.length === 0) {
 		return [];
 	}
 
 	// Staged previews (e.g. from `ast_edit`) are finalized only by `resolve` or `reject`.
 	const bashTool = tools.find(tool => tool.name === "bash");
-	const forwarded = bashTool && !advertisedTools.includes(bashTool) ? [...advertisedTools, bashTool] : advertisedTools;
+	return bashTool && !advertisedTools.includes(bashTool) ? [...advertisedTools, bashTool] : advertisedTools;
+}
+
+export function buildMcpToolDefinitions(
+	tools: Tool[] | undefined,
+	requiresCursorToolSchemaProjection = false,
+	externalToolExecutor = false,
+): proto.McpToolDefinition[] {
+	const forwarded = selectAdvertisedMcpTools(tools, externalToolExecutor);
+	if (forwarded.length === 0) {
+		return [];
+	}
 
 	return forwarded.map(tool => {
 		const wireSchema = toolWireSchema(tool);
@@ -4537,7 +4723,7 @@ export function buildMcpToolDefinitions(
 	});
 }
 
-type CursorUserContent = string | (TextContent | ImageContent)[];
+type CursorUserContent = string | UserContentBlock[];
 
 /** A user message's text: a string trimmed, text parts joined by newlines. */
 function userContentText(content: CursorUserContent): string {
@@ -4556,7 +4742,9 @@ type CursorRootPromptContentPart = { type: "text"; text: string } | { type: "ima
 
 function buildCursorRootPromptContent(content: CursorUserContent): CursorRootPromptContentPart[] {
 	const parts: CursorRootPromptContentPart[] = [];
-	for (const item of typeof content === "string" ? [{ type: "text" as const, text: content }] : content) {
+	const normalized =
+		typeof content === "string" ? [{ type: "text" as const, text: content }] : flattenFallbackMediaBlocks(content);
+	for (const item of normalized) {
 		if (item.type === "text") {
 			const text = item.text.trim();
 			if (text) parts.push({ type: "text", text });
@@ -4576,9 +4764,13 @@ function cursorUserContentKey(content: CursorUserContent): string {
 		hash.update(item.type);
 		if (item.type === "text") {
 			hash.update(item.text);
-		} else {
+		} else if (item.type === "image" || item.type === "audio") {
 			hash.update(item.mimeType);
 			hash.update(item.data);
+		} else {
+			hash.update(item.mimeType);
+			hash.update(item.videoId);
+			hash.update(item.sourcePath);
 		}
 	}
 	return hash.digest("hex");
@@ -4609,8 +4801,15 @@ interface CursorReplayTarget {
 	targetModelId: string | undefined;
 	/** The model's `replaysCursorThinkingFromContent` catalog flag. */
 	replaysThinkingFromContent: boolean;
+	/** Whether every tool is invoked through Cursor's `CallDynamicTool` (`pi-agent` namespace). */
+	externalToolExecutor?: boolean;
+	/** Non-native `pi-agent` tools invoked via `CallDynamicTool` in direct mode. */
+	dynamicToolNames?: ReadonlySet<string>;
 }
 
+function isCursorDynamicReplayTool(toolName: string, target: CursorReplayTarget): boolean {
+	return target.externalToolExecutor === true || target.dynamicToolNames?.has(toolName) === true;
+}
 interface CursorAssistantStep {
 	content: CursorRootPromptAssistantContentPart[];
 	/** Raw (un-normalized) ids of the calls this round issued, in order. */
@@ -4647,12 +4846,28 @@ function buildCursorAssistantSteps(msg: AssistantMessage, target: CursorReplayTa
 			}
 		} else if (item.type === "toolCall") {
 			// Foreign `"{callId}|{itemId}"` ids violate Cursor's id charset; the result side normalizes them identically.
-			step.content.push({
-				type: "tool-call",
-				toolCallId: normalizeToolCallId(item.id),
-				toolName: item.name,
-				args: normalizeCursorMcpArguments(item.arguments),
-			});
+			// Cursor exposes `pi-agent` tools behind `CallDynamicTool`/`GetDynamicTools` (all tools in external mode,
+			// and non-native MCP tools in direct mode), so replay them in Cursor's own `CallDynamicTool` shape.
+			const normalizedArgs = normalizeCursorMcpArguments(item.arguments);
+			step.content.push(
+				isCursorDynamicReplayTool(item.name, target)
+					? {
+							type: "tool-call",
+							toolCallId: normalizeToolCallId(item.id),
+							toolName: "CallDynamicTool",
+							args: {
+								namespace: "pi-agent",
+								toolName: item.name,
+								arguments: normalizedArgs,
+							},
+						}
+					: {
+							type: "tool-call",
+							toolCallId: normalizeToolCallId(item.id),
+							toolName: item.name,
+							args: normalizedArgs,
+						},
+			);
 			step.callIds.push(item.id);
 		}
 	}
@@ -4781,7 +4996,7 @@ function buildRootPromptMessagesJson(history: CursorHistory, systemPromptIds: Ui
 		const toolCallId = normalizeToolCallId(result.toolCallId);
 		const content = {
 			type: "tool-result",
-			toolName: result.toolName,
+			toolName: isCursorDynamicReplayTool(result.toolName, history) ? "CallDynamicTool" : result.toolName,
 			toolCallId,
 			result: toolResultToText(result),
 			...(result.isError ? { isError: true } : {}),
@@ -4903,7 +5118,7 @@ function assistantTextStep(text: string) {
  * user message, step and turn is a blob in the store.
  */
 function buildConversationTurns(history: CursorHistory): Uint8Array[] {
-	const { messages, historyEnd, blobStore, targetModelId, replays } = history;
+	const { messages, historyEnd, blobStore, replays } = history;
 	const { toolResults, pairedToolCallIds } = history.tools;
 	const turns: Uint8Array[] = [];
 	const isUserTurn = (msg: Message) => msg.role === "user" || msg.role === "developer";
@@ -4972,6 +5187,7 @@ export function buildCursorHistoryForTest(
 	messages: Message[],
 	activeUserMessageIndex = findLastUserMessageIndex(messages),
 	target?: Pick<Model<"cursor-agent">, "id" | "replaysCursorThinkingFromContent">,
+	externalToolExecutor = false,
 ): {
 	rootPromptMessagesJson: unknown[];
 	turnUserMessagesJson: JsonValue[];
@@ -4986,6 +5202,7 @@ export function buildCursorHistoryForTest(
 		blobStore,
 		targetModelId: target?.id,
 		replaysThinkingFromContent: target?.replaysCursorThinkingFromContent === true,
+		externalToolExecutor,
 		replays: new Map(),
 		tools: collectCursorToolHistory(messages, historyEnd),
 	};
@@ -5046,7 +5263,7 @@ function resolveCursorMaxMode(model: Model<"cursor-agent">, wireModelId: string)
 	}
 	let routesOwnId = routing.off === model.id;
 	let hasInferredMaxRoute = typeof routing.off === "string" && isCursorMaxModeWireId(routing.off);
-	for (const effort of THINKING_EFFORTS) {
+	for (const effort of STANDARD_EFFORTS) {
 		const target = routing[effort];
 		if (target === model.id) routesOwnId = true;
 		if (typeof target === "string" && isCursorMaxModeWireId(target)) hasInferredMaxRoute = true;
@@ -5094,7 +5311,7 @@ function resolveCursorWireModel(
 	const base = effort !== undefined ? collapsed.logicalId : undefined;
 	if (effort !== undefined && base && classifyModel("cursor", base).class === "openai") {
 		if (effort === "off") return route(base);
-		if ((THINKING_EFFORTS as readonly string[]).includes(effort)) {
+		if ((STANDARD_EFFORTS as readonly string[]).includes(effort)) {
 			return route(base, [{ id: "reasoning", value: effort }]);
 		}
 	}
@@ -5157,8 +5374,15 @@ async function buildGrpcRequestForWireMode(
 	});
 	const builtRoute = cursorWireRoute(requestedModel, modelDetails);
 	const buildState = (wireRoute: string) =>
-		buildCursorConversationState(model, context, state, systemPromptIds, historyEndIndex, wireRoute);
-
+		buildCursorConversationState(
+			model,
+			context,
+			state,
+			systemPromptIds,
+			historyEndIndex,
+			wireRoute,
+			options?.externalToolExecutor === true,
+		);
 	// A checkpoint resume sends the checkpoint verbatim: its turns hold the partial turn `context.messages` cannot rebuild.
 	const built =
 		state.resume && state.conversationState
@@ -5242,6 +5466,7 @@ function buildCursorConversationState(
 	systemPromptIds: Uint8Array[],
 	historyEndIndex: number,
 	wireRoute: string,
+	externalToolExecutor = false,
 ): { conversationState: proto.ConversationStateStructure; replayed: boolean } {
 	const { messages } = context;
 	const historyEnd = historyEndIndex >= 0 ? historyEndIndex : messages.length;
@@ -5256,12 +5481,21 @@ function buildCursorConversationState(
 		}
 		log("info", "replayedServerRecords", { turns: replays.size, records, bytes });
 	}
+	const dynamicToolNames = externalToolExecutor
+		? undefined
+		: new Set(
+				selectAdvertisedMcpTools(context.tools, false)
+					.filter(tool => getCursorBridgedTool(tool.name)?.suppressMcp !== true)
+					.map(tool => tool.name),
+			);
 	const history: CursorHistory = {
 		messages,
 		historyEnd,
 		blobStore: state.blobStore,
 		targetModelId: model.id,
 		replaysThinkingFromContent: model.replaysCursorThinkingFromContent === true,
+		externalToolExecutor,
+		dynamicToolNames,
 		replays,
 		tools,
 	};
@@ -5269,9 +5503,17 @@ function buildCursorConversationState(
 	const rootPromptMessagesJson = buildRootPromptMessagesJson(history, systemPromptIds);
 	// The server builds its `<rules>` entry from `requestContext.rules` only for a history-less root; with history the
 	// client carries it right after the system entries, as the native CLI does (#17059).
-	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
-	if (rootPromptMessagesJson.length > systemPromptIds.length && systemPrompts.length > 0) {
-		const rulesEntry = { role: "user", content: `<rules>\n${systemPrompts.join("\n\n")}\n</rules>` };
+	const dynamicToolsRule = buildCursorDynamicToolsRule(
+		context.tools,
+		model.requiresCursorToolSchemaProjection === true,
+		externalToolExecutor,
+	);
+	const rulePrompts = [
+		...normalizeSystemPrompts(context.systemPrompt),
+		...(dynamicToolsRule ? [dynamicToolsRule] : []),
+	];
+	if (rootPromptMessagesJson.length > systemPromptIds.length && rulePrompts.length > 0) {
+		const rulesEntry = { role: "user", content: `<rules>\n${rulePrompts.join("\n\n")}\n</rules>` };
 		rootPromptMessagesJson.splice(systemPromptIds.length, 0, storeCursorJson(state.blobStore, rulesEntry));
 	}
 	// Cached non-history fields survive only while the system prompt is unchanged.
@@ -5284,11 +5526,19 @@ function buildCursorConversationState(
 			? state.conversationState
 			: create(proto.ConversationStateStructureSchema, { rootPromptMessagesJson: systemPromptIds });
 	// History always comes from `context.messages`: compaction, edits and branches rewrite it, the checkpoint does not.
+	// Clear history-derived fields (`tokenDetails`, `pendingToolCalls`, `summary*`) so stale pre-compaction token
+	// counts or summaries cannot poison the rebuilt turn or trigger redundant compactions.
 	return {
 		conversationState: create(proto.ConversationStateStructureSchema, {
 			...baseState,
 			rootPromptMessagesJson,
 			turns,
+			pendingToolCalls: [],
+			tokenDetails: undefined,
+			summary: undefined,
+			summaryArchive: undefined,
+			summaryArchives: [],
+			selfSummaryCount: 0,
 		}),
 		replayed: replays.size > 0,
 	};

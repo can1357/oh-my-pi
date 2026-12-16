@@ -8,6 +8,7 @@ import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
 	buildMinimizerOptions,
+	drainAbortedShells,
 	executeBash,
 	isPersistentShellCdCommand,
 	releaseShellSessions,
@@ -27,7 +28,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -124,6 +125,7 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	errexit: false,
 	exited: false,
 	outputIncomplete: false,
+	jobs: [],
 	...over,
 });
 
@@ -166,6 +168,31 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const started = path.join(tempDir, "started");
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (fs.existsSync(started)) {
+				// Simulate a native event landing after the first revision probe.
+				if (++probes === 1) return seq - 1;
+				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			}
+			return seq;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
+	});
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
 		expect(result.output.trim()).toBe("done");
@@ -187,6 +214,10 @@ describe("executeBash", () => {
 	it.each([
 		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
 		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+		[
+			"an external command's argv",
+			`v=$(cat token.txt); ${shellQuote(process.execPath)} -e 'process.stdout.write(process.argv.at(-1))' "$v" | wc -c`,
+		],
 	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
 		const token = "sk-test-0123456789abcdef";
 		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
@@ -316,6 +347,30 @@ describe("executeBash", () => {
 		expect(fs.existsSync(saved[0])).toBe(true);
 		removeSyncWithRetries(saved[0]);
 		expect(result.output).not.toContain("\x1bP");
+	});
+
+	it("keeps binary output that contains graphics introducers as text, without phantom images", async () => {
+		// A binary dump (e.g. a PNG written to stdout) contains `ESC P … q` and `ESC _ G`
+		// with non-ASCII bytes before the next ST; the Sixel decoder turned such bodies into images.
+		const binPath = path.join(tempDir, "dump.bin");
+		const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
+		await Bun.write(
+			binPath,
+			new Uint8Array([
+				...ascii("before\x1bP1q"),
+				0xff,
+				0xfe,
+				...ascii("~~~~~~\x1b\\middle\x1b_Ga=T,f=100;"),
+				0x80,
+				...ascii("AAAA\x1b\\after"),
+			]),
+		);
+		const result = await run(`cat ${shellQuote(binPath)}`);
+		expect(result.images).toBeUndefined();
+		expect(savedImagePaths(result.output)).toEqual([]);
+		expect(result.output).toContain("before");
+		expect(result.output).toContain("middle");
+		expect(result.output).toContain("after");
 	});
 
 	it("keeps images emitted before a timeout", async () => {
@@ -623,6 +678,60 @@ describe("executeBash", () => {
 		vi.restoreAllMocks();
 		await run("export PI_AFTER_ABORT=still_persistent", { sessionKey });
 		expect((await run("printf '%s\n' \"$PI_AFTER_ABORT\"", { sessionKey })).output.trim()).toBe("still_persistent");
+	});
+
+	itUnix("drains a session's namespaced cancelled commands, leaving other sessions' alone", async () => {
+		// eval `sh()` runs under `eval:<id>`; disposing session `<id>` must wait out its KILL grace.
+		const id = crypto.randomUUID();
+		const other = crypto.randomUUID();
+		const runs: PromiseWithResolvers<ShellRunResult>[] = [];
+		let dispatched = Promise.withResolvers<void>();
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(() => {
+			const settled = Promise.withResolvers<ShellRunResult>();
+			runs.push(settled);
+			dispatched.resolve();
+			return settled.promise;
+		});
+		vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+		const realSleep = Bun.sleep.bind(Bun);
+		const grace = Promise.withResolvers<void>();
+		const graceStarted = Promise.withResolvers<void>();
+		vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) => {
+			if (duration !== 1_250) return realSleep(duration ?? 0);
+			graceStarted.resolve();
+			return grace.promise;
+		});
+		const cancel = async (sessionKey: string) => {
+			dispatched = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			const promise = run("sleep 30", { signal: controller.signal, sessionKey });
+			await dispatched.promise;
+			controller.abort();
+			expect((await promise).cancelled).toBe(true);
+		};
+		try {
+			await cancel(`eval:${id}`);
+			await cancel(`eval:${other}`);
+			let drained = false;
+			const drain = drainAbortedShells(id).then(() => {
+				drained = true;
+			});
+			runs[0].resolve(nativeResult());
+			await graceStarted.promise;
+			await realSleep(0);
+			expect(drained).toBe(false);
+			// `eval:<other>` stays held; only `eval:<id>`'s grace gates this drain.
+			grace.resolve();
+			await realSleep(0);
+			expect(drained).toBe(true);
+			await drain;
+		} finally {
+			grace.resolve();
+			for (const settled of runs) settled.resolve(nativeResult());
+			await drainAbortedShells(other);
+			releaseShellSessions(id);
+			releaseShellSessions(other);
+		}
 	});
 
 	it("releases a session's own and namespaced shells, leaving other sessions alone", async () => {

@@ -15,6 +15,14 @@
 {{preview}}
 </output>
 {% endif %}
+{% if handedOffJobs %}
+<handed-off-jobs>
+These jobs are now yours. Need a result? Use `wait`. To cancel, write empty `content` to `proc://<id>/kill`.
+{% for job in handedOffJobs %}
+- `{{job.id}}`: {{job.label}}; {% if job.observeOnly %}observe-only; {% endif %}{% if job.deadline %}deadline {{job.deadline}}{% else %}no deadline{% endif %}
+{% endfor %}
+</handed-off-jobs>
+{% endif %}
 {% if mergeSummary %}
 <merge-summary>
 {{mergeSummary}}

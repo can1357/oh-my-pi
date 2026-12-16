@@ -119,9 +119,11 @@ interface PageRect {
 
 interface PageRoot {
 	host?: PageElement;
+	getElementById?(id: string): PageElement | null;
 }
 
 interface PageShadowRoot {
+	readonly children: ArrayLike<PageElement>;
 	elementFromPoint(x: number, y: number): PageElement | null;
 }
 
@@ -138,6 +140,7 @@ interface PageElement {
 	id: string;
 	readonly isConnected: boolean;
 	type: string;
+	value?: string;
 	checked: boolean;
 	files: unknown;
 	inert: boolean;
@@ -146,7 +149,9 @@ interface PageElement {
 	closest(selector: string): PageElement | null;
 	readonly innerText: string;
 	readonly textContent: string | null;
-	checkVisibility?(): boolean;
+	checkVisibility?(options?: { visibilityProperty: boolean }): boolean;
+	readonly children: ArrayLike<PageElement>;
+	assignedElements?(options: { flatten: boolean }): PageElement[];
 	readonly classList: ArrayLike<string>;
 	readonly dataset: Record<string, string>;
 	readonly style: Record<string, string>;
@@ -288,32 +293,76 @@ export function composedContains(ancestor: unknown, descendant: unknown): boolea
  */
 export function describeCover(cover: unknown): { detail: string; dialog: boolean } {
 	const DIALOGS = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, dialog';
+	const BUTTONS = 'button, [role="button" i], input[type="button" i], input[type="submit" i]';
+	const flat = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
 	const clip = (text: string | null | undefined): string => {
-		const flat = (text ?? "").replace(/\s+/g, " ").trim();
-		return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
+		const value = flat(text);
+		return value.length > 200 ? `${value.slice(0, 199)}…` : value;
 	};
+	const page = globalThis as unknown as PageGlobals;
 	const shown = (element: PageElement): boolean =>
 		element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0;
 	const element = cover as PageElement;
-	const container = element.closest(DIALOGS);
+	const labels = new Set<string>();
+	const buttonsIn = (scope: PageElement): void => {
+		if (labels.size >= 5) return;
+		if (scope.matches(BUTTONS) && scope.getClientRects().length > 0) {
+			const style = page.getComputedStyle(scope);
+			if (
+				style.visibility !== "hidden" &&
+				style.visibility !== "collapse" &&
+				(scope.checkVisibility?.({ visibilityProperty: true }) ?? true)
+			) {
+				const root = scope.getRootNode();
+				const refs = flat(scope.getAttribute("aria-labelledby"));
+				const referenced =
+					refs &&
+					flat(
+						refs
+							.split(" ")
+							.map(id => root.getElementById?.(id)?.textContent)
+							.join(" "),
+					);
+				const label =
+					referenced ||
+					flat(scope.getAttribute("aria-label")) ||
+					flat(scope.matches("input") ? scope.value : scope.innerText) ||
+					flat(scope.getAttribute("title"));
+				if (label) labels.add(label);
+			}
+		}
+		const children = scope.assignedElements?.({ flatten: true }) ?? scope.shadowRoot?.children ?? scope.children;
+		for (let i = 0; i < children.length && labels.size < 5; i++) buttonsIn(children[i]!);
+	};
+	const describe = (detail: string, dialog?: PageElement) => {
+		buttonsIn(element);
+		if (labels.size === 0 && dialog && dialog !== element) buttonsIn(dialog);
+		const suffix = labels.size
+			? `; its buttons: ${Array.from(labels, label => JSON.stringify(label)).join(", ")}`
+			: "";
+		return { detail: `${detail}${suffix}`, dialog: dialog !== undefined };
+	};
+	let container: PageElement | null = element;
+	while (container && !container.matches(DIALOGS)) {
+		container = container.assignedSlot ?? container.parentElement ?? container.getRootNode().host ?? null;
+	}
 	if (container) {
 		const text = clip(container.innerText);
-		if (text)
-			return { detail: container === element ? ` saying "${text}"` : `; its dialog says "${text}"`, dialog: true };
+		if (text) return describe(container === element ? ` saying "${text}"` : `; its dialog says "${text}"`, container);
 	}
 	// The page itself under the point says nothing about what covers the target.
 	const own = element.matches("html, body") ? "" : clip(element.innerText);
-	if (own) return { detail: ` saying "${own}"`, dialog: false };
-	let nearby: { text: string; visible: boolean } | undefined;
-	for (const candidate of Array.from((globalThis as unknown as PageGlobals).document.querySelectorAll(DIALOGS))) {
+	if (own) return describe(` saying "${own}"`);
+	let nearby: { element: PageElement; text: string; visible: boolean } | undefined;
+	for (const candidate of Array.from(page.document.querySelectorAll(DIALOGS))) {
 		// A hidden element's innerText is its textContent.
 		const text = clip(candidate.innerText);
 		if (!text) continue;
 		const visible = shown(candidate);
-		if (!nearby || visible || !nearby.visible) nearby = { text, visible };
+		if (!nearby || visible || !nearby.visible) nearby = { element: candidate, text, visible };
 	}
-	if (!nearby) return { detail: "", dialog: false };
-	return { detail: `; nearby dialog${nearby.visible ? "" : " (hidden)"} says "${nearby.text}"`, dialog: true };
+	if (!nearby) return describe("");
+	return describe(`; nearby dialog${nearby.visible ? "" : " (hidden)"} says "${nearby.text}"`, nearby.element);
 }
 
 /** `covered by <tag>` and what the cover says, as a refusal names it. */
@@ -1387,12 +1436,16 @@ async function fillFocusedTarget(
 			}
 			throwIfAborted(signal);
 			try {
-				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
-				let end = value.length;
-				while (end > 0 && /\p{Cc}/u.test(value.charAt(end - 1))) end--;
+				// A leading plus is valid numeric text but Chromium may leave a number input in badInput
+				// state when it is inserted. Remove it and surrounding whitespace before native insertion.
+				const inserted =
+					prepared.kind === "number" && isNumberText(value) ? value.trim().replace(/^\+/, "") : value;
+				await untilAborted(signal, () => page.keyboard.sendCharacter(inserted));
+				let end = inserted.length;
+				while (end > 0 && /\p{Cc}/u.test(inserted.charAt(end - 1))) end--;
 				// A trailing low surrogate ends the code point its high surrogate starts.
-				const start = end > 1 && (value.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
-				const key = value.slice(start, end);
+				const start = end > 1 && (inserted.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
+				const key = inserted.slice(start, end);
 				if (key) {
 					// The insert is done; a page that navigated or dropped the field in answer has no field to tell.
 					await untilAborted(signal, () =>

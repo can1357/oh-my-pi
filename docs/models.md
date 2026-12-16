@@ -52,6 +52,8 @@ fallbackImageCountBudget: 50 # or: off
 
 How many images one request may carry when no catalog rule names the host and the model entry sets no `imageCountBudget`, which covers newly discovered models too. Default 5. Above the limit, OMP drops the oldest images. `off` sends every image and leaves the endpoint to reject an oversized request; byte limits still apply. An `imageCountBudget` on a model entry, or a catalog rule for the host, takes precedence.
 
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
 ### Provider icons (`providerIcons`)
 
 ```yaml
@@ -367,6 +369,8 @@ Judgment requests can share image attachments with vision-chat requests. Native 
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
 
+Image generation (`openai-images`) merges `compat.extraBody` into its generation and JSON edit bodies, so provider-specific parameters such as SenseNova's `watermark: false` can be configured per model; multipart edit uploads receive scalar entries as form fields.
+
 `openrouter-decisions` judges honor the model's `compat.openRouterRouting` and `compat.extraBody` as OpenRouter chat models do, under any base URL: routing (including an `@provider` selector pin) becomes the request's `provider` field, then `extraBody` is merged over the body. `openRouterRouting` accepts only `only` and `order`; for other [provider preferences](https://openrouter.ai/docs/provider-routing) such as `allow_fallbacks` or `data_collection`, set the whole `provider` object in `extraBody`, which replaces the routing block. Other judgment APIs ignore both keys.
 
 ```yaml
@@ -598,8 +602,8 @@ providers:
 ```
 
 An explicit `promptCache` replaces the model's catalog lifetimes rather than
-merging with them: `promptCache: {}` disables warming for that model, and a
-`short`-only value does not inherit a catalog `long` lifetime. For a matching
+merging with them: `promptCache: {}` drops them, so every tier is assumed to last
+5 min, and a `short`-only value does not inherit a catalog `long` lifetime. For a matching
 model, `modelOverrides.promptCache` has highest priority. A runtime-registered
 model definition replaces the matching YAML `models` definition for lifetime
 selection, even when the runtime `promptCache` is omitted: the actual effective
@@ -617,10 +621,16 @@ default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock an
 and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
-request support; an explicit `long` request falls back to `short` when unsupported. Other Amazon Bedrock models,
-including Nova and GPT, are not enabled for warming. A model without a lifetime for the
-retention tier actually used is never warmed; custom models and `modelOverrides` can opt in
-with `promptCache` once the backing cache behavior is known. See `providers.cacheWarming` in
+request support; an explicit `long` request falls back to `short` when unsupported. A tier
+without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
+compaction on a cold resume count from it.
+
+Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
+catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
+pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
+for any model whose responses report cache usage. Everything else — gateways and proxies
+reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
 ## Usage costs and time-based pricing
@@ -731,6 +741,8 @@ If every metadata route is unavailable, discovery falls back to the OpenAI-compa
 ### Bifrost provider discovery
 
 When `bifrost` has a credential (`BIFROST_API_KEY` or stored `/login bifrost` auth), runtime discovery reads the gateway's `GET /models` roster from the provider `baseUrl` / `models.yml` config, otherwise `BIFROST_BASE_URL`, otherwise `http://localhost:8080/v1`. Model ids keep Bifrost's `<bifrost-provider>/<model>` form. Chat models use `openai-completions`; decision models become `openai-decisions` judges on `POST {baseUrl}/decisions`. The roster is authoritative and cached per key and base URL. Row mapping, decision-model detection, and judge retry guidance are in [Bifrost](provider-quirks.md#bifrost-bifrost).
+
+When a native judgment's response carries Bifrost routing headers saying it was served by a model other than the one sent (`x-bifrost-routing-info-requested-provider`/`-requested-model` echo the sent selector and `x-bifrost-routing-info-provider`/`-model` name a different model, as after a routing-rule rewrite or a fallback to another model), the result records that route as `gatewayRoute`. Such an answer is not cached, and when the response reports no cost its tokens are priced from the catalog entry for the served model: `<judge provider>/<provider>/<model>`, then `<provider>/<model>`. Entries with unknown pricing are skipped (a declared free tier counts as priced); if none is priced, the configured judge model's rates apply. A judgment split into several requests prices each request at its own route.
 
 ### OpenRouter-fronting discovery
 
@@ -927,7 +939,7 @@ fail when resolved for a request.
 - exact model id (provider inferred)
 - fuzzy/substring matching for bare ids (`opus`, `gpt-5.2`); a `provider/modelId` selector must match exactly
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|auto|inherit`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit`)
 - optional `:speed` suffix on `--model`, `/model`, `/switch` and `^` mentions (`fast|ultrafast|slow|std`), before or after the thinking suffix (`opus:high:fast`): sets the model family's service tier to priority, ultrafast, or flex, or clears it with `std`; a speed the model cannot run is refused, and an exact literal model id still wins
 - `@upstream` routing suffix on OpenRouter and Vercel Gateway selectors (for example, `openrouter/anthropic/claude-sonnet-5@anthropic:high`); an exact literal model id still wins
 
@@ -981,7 +993,7 @@ Built-in roles are grouped in the model picker:
 
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
 
-The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. The `widget` role writes the specs for background jobs' live widgets and resolves through `@smol` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
+The `tiny` role selects lightweight models for background work such as session titles and, when `display.stepSummaries` is on, the one-line step captions built from each step's text and its tool calls and results; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. The `widget` role writes the specs for background jobs' live widgets and resolves through `@smol` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
 
 Assigning a non-default role in `/models` normally saves its selector without switching the active conversation model. A workload uses the role when invoked; assigning `plan` does not itself enter plan mode, and calling `todo` does not itself select the plan model. While plan mode is active, changing the `plan` role reapplies its model. Assigning `default` normally also switches the active model, unless a higher-priority settings layer overrides the edited assignment. The session-only model picker changes the active model without rewriting role assignments.
 
@@ -1000,16 +1012,17 @@ If a role points at another role, the target model still inherits normally and a
 
 ### Model presets
 
-A model preset is a named snapshot of every role assignment plus `defaultThinkingLevel`, so you can swap a whole setup at once:
+A model preset is a named set of role assignments plus `defaultThinkingLevel`, so you can swap a whole setup at once:
 
 ```text
 /modelpreset save cheap      # save the current roles and thinking level
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
+/modelpreset clear           # leave the preset for the configured roles
 /modelpreset list | delete <name>
 ```
 
-Start a session on a preset without switching scopes with `omp --preset <name>`. The preset's roles and `defaultThinkingLevel` apply as runtime overrides for that run, nothing is written to config, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. On a fresh session the preset's `defaultThinkingLevel` outranks the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
+Start a session on a preset with `omp --preset <name>`: the session (a resumed one too) is put on that preset without changing the preset new sessions start on, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. A fresh session on a preset, from `--preset` or `modelPreset`, starts at the preset's `defaultThinkingLevel` over the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
 
 In `/models`, press `s` in the Roles view to save the current setup under a name. Presets live under `modelPresets` in `config.yml`:
 
@@ -1019,14 +1032,21 @@ modelPresets:
       modelRoles:
          default: anthropic/claude-opus-4-5:high
          smol: anthropic/claude-sonnet-4-5
+         plan: null # unset, even where config assigns it
       defaultThinkingLevel: high
 ```
 
-Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` is written to the global config. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` set by a project config or `--config` file: the session still switches to the preset's level, but the message names that layer, whose level returns on the next start.
+A session is on a preset by name, recorded in its session file. The preset's roles, as it is defined now, override `modelRoles` from the global and project config, so editing the preset reaches every session on it. Roles the preset leaves out still come from config, and a `null` role is unset even where config assigns it. Its `defaultThinkingLevel`, when set, replaces the configured one. A `--config` file and the per-role launch flags still win over the preset. A resumed session gets its own preset back. One recorded before presets were kept per session keeps the preset already in use, or starts on `modelPreset` when `omp --resume` opens it.
+
+Switching puts the current session on the preset, drops `--model`/`--smol` session overrides and the session's own edits, and records the preset as `modelPreset`, the one new sessions start on. It writes neither `modelRoles` nor `defaultThinkingLevel`, so a switch in another omp instance never changes a running session or its subagents. It then switches the active model to the preset's `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed.
+
+Assigning or clearing a role in `/models` while on a preset changes only that session, over the preset and any launch flag for that role (with `modelRoleStorage: project`, no project or global scope is asked for); a cleared role stays unset even where the preset or config assigns it. Picking Auto thinking for the default role keeps `:auto` on that role instead of changing `defaultThinkingLevel`. No preset shows as active until `/modelpreset save <name>` writes the preset's roles with those edits (a cleared role as `null`) and puts the session on that preset again; when a project or `--config` file defines a preset of that name, which wins over the saved one, the session keeps its edits instead. A write that would otherwise be hidden behind the preset (a role the preset sets or the preset's `defaultThinkingLevel`, changed through `/settings`, `cfg://` or any other config write from this session) is made the same kind of session edit rather than written to config; removing such a role (a `null` entry in a `cfg://` patch) unsets it for the session, like clearing it in `/models`. Resuming, forking or rewinding a session with unsaved edits shows a warning. A preset only a project config defines routes the session but never widens the per-call model grants only the operator can grant; the edits you make on it do grant.
+
+`/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker) takes the session off its preset: it drops `--model`/`--smol` session overrides and the session's own edits, switches to the configured `default` role, and unsets `modelPreset`, so new sessions start on config `modelRoles` too. A resumed session that left its preset stays off it. Deleting the preset `modelPreset` names unsets `modelPreset` as well.
 
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
-Saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
 
 Related settings:
 
@@ -1157,7 +1177,7 @@ Fields only affect APIs whose resolved compatibility record declares them:
 Request shaping:
 
 - `supportsStore` — emit `store: false` on requests. Default: auto (off for non-standard endpoints).
-- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto.
+- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto. On `openai-responses`, GPT-6.2 and later send `developer` items regardless; turn that off with `uncachedInstructions: false`.
 - `supportsMultipleSystemMessages` — preserve separate leading system/developer messages instead of coalescing them. Default: auto (known OpenAI-compatible hosted APIs preserve; strict-template/local hosts coalesce).
 - `supportsUsageInStreaming` — send `stream_options: { include_usage: true }` to receive token usage on streaming responses. Default: auto (normally on, off for Cerebras hosts).
 - `maxTokensField` — `"max_completion_tokens"` or `"max_tokens"`. Default: auto.
@@ -1182,6 +1202,7 @@ Request shaping:
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
 - `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
+- `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
 Image handling:
@@ -1201,7 +1222,8 @@ Reasoning / thinking:
 Custom models and overrides may define `thinking` with required `mode` and `efforts`, plus
 `defaultLevel`, `effortMap`, `supportsDisplay`, and `requiresEffort`. Modes are `effort`, `budget`,
 `google-level`, `anthropic-adaptive`, and `anthropic-budget-effort`. Efforts are ordered
-`minimal|low|medium|high|xhigh|max`. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
+`minimal|low|medium|high|xhigh|max`. Supported Codex models can also list `persistent` explicitly;
+a depth range never enables it. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
 `efforts`; explicit `efforts` wins over either.
 `requiresEffort` defaults to auto-detection; set it to `false` only when the
 configured backend has been verified to accept an explicit reasoning-off
@@ -1220,7 +1242,7 @@ the serving engine, or pick the dialect directly; for example,
 - `supportsReasoningEffort` — accept `reasoning_effort`. Default: endpoint/model policy; supported dialects can vary within a provider.
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
 - `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.

@@ -50,7 +50,7 @@ async function runProbe(mode: ProbeMode, extraAgentEnv: string[] = []) {
 		},
 	});
 	try {
-		const tmp = TempDir.createSync("@omp-otel-window-");
+		const tmp = TempDir.createSync("omp-otel-window-");
 		tempDirs.push(tmp);
 		const home = tmp.path();
 		const agentDir = tmp.join("agent");

@@ -25,7 +25,7 @@ use crate::bash::{
 	event::{Event, NodeRef},
 	fd::FdRef,
 	fs::{File, Fs, OpenFlags},
-	ids::{CmdTag, IntrinsicId, JobId, ModeId, NativeRef, ToolRef, Vpid},
+	ids::{CmdTag, IntrinsicId, JobId, JobToken, ModeId, NativeRef, RunId, ToolRef, Vpid},
 	signal::{SigSet, Signal},
 };
 
@@ -266,9 +266,40 @@ pub trait Host {
 	/// Only the engine's own pipes are offered: an external's output still
 	/// reaches a tapped pipe through the host's pump, but a pipe the host
 	/// itself connects is not seen.
-	fn pipe_tap(&mut self) -> Option<Arc<dyn PipeTap>> {
+	fn pipe_tap(&mut self, _unit: Option<JobToken>) -> Option<Arc<dyn PipeTap>> {
 		None
 	}
+	/// Admit one background command before its vproc first runs.
+	fn unit_started(&mut self, _unit: &UnitStart<'_>) -> UnitAdmission {
+		UnitAdmission::Untracked
+	}
+	/// Metadata resolved after admission: job-table number, external `$!`, or
+	/// detach.
+	fn unit_identified(
+		&mut self,
+		_token: JobToken,
+		_number: Option<u32>,
+		_pid: Option<u32>,
+		_detached: bool,
+	) {
+	}
+	/// `Ready` once the output unit `token` wrote so far reached where the
+	/// host forwards it; otherwise registers `cx`'s waker. Asked before the
+	/// ended command vproc is reaped, so a `wait` for it returns after its
+	/// output, as a parent shell's own reads would see it.
+	fn poll_unit_output(&mut self, _token: JobToken, _cx: &mut Context<'_>) -> Poll<()> {
+		Poll::Ready(())
+	}
+	/// The command vproc ended (including compound commands and disowned jobs).
+	fn unit_ended(&mut self, _token: JobToken, _status: i32) {}
+	/// The engine is about to run code of a vproc descended from run `run`
+	/// (its submitted script, or a job or subshell that script started): what
+	/// the host serves per run (its filesystem, its commands) is that run's
+	/// until the next call. Called before each slice; cheap when unchanged.
+	fn enter_run(&mut self, _run: RunId) {}
+	/// Run `run` ended and no vproc descended from it is left: what the host
+	/// kept for it can go.
+	fn run_released(&mut self, _run: RunId) {}
 	/// Observe an event, synchronously at a safepoint.
 	///
 	/// Must not re-enter the [`Shell`](crate::bash::Shell). The event borrows
@@ -507,6 +538,36 @@ pub struct Lineage {
 	/// (shell teardown); it still delivers [`ExtProc::signal`], which the
 	/// engine sends only for signals aimed at the tree (`kill`).
 	pub detached: bool,
+	/// Nearest observed background command. Never part of a restored shell
+	/// image.
+	#[serde(skip)]
+	pub unit:     Option<JobToken>,
+}
+
+/// A background command about to start.
+pub struct UnitStart<'a> {
+	pub parent:   Option<JobToken>,
+	pub run:      RunId,
+	pub vpid:     Vpid,
+	pub job:      JobId,
+	pub text:     &'a BStr,
+	pub detached: bool,
+	pub std_out:  bool,
+	pub std_err:  bool,
+}
+
+/// Replacements for inherited output descriptors.
+pub struct UnitIo {
+	pub stdout: Option<Box<dyn File>>,
+	pub stderr: Option<Box<dyn File>>,
+}
+
+/// Admission happens before job-table insertion, `$!` changes or external
+/// spawn.
+pub enum UnitAdmission {
+	Untracked,
+	Tracked { token: JobToken, io: UnitIo },
+	Refused { message: BString },
 }
 
 /// CPU times of [`Host::cpu_times`], in nanoseconds.
@@ -718,6 +779,9 @@ pub trait ExtProc: Send {
 	fn pgid(&self) -> Option<u32> {
 		None
 	}
+	/// Explicit cancellation takes custody even of a detached program: if
+	/// the VM unwinds its frame before it exits, finish TERM/KILL on drop.
+	fn take_custody(&mut self) {}
 	/// Signal the process group (Unix) or Job Object (Windows).
 	fn signal(&mut self, sig: Signal) -> io::Result<()>;
 	/// Stop the process group (job pause).
@@ -763,7 +827,7 @@ pub trait PipeTap: Send + Sync {
 	/// mirror: a tap that wants it reads the file. Not told of a `{var}` fd's
 	/// file, nor of one a spawned process opens itself
 	/// ([`SpawnSpec::redirs`]).
-	fn file(&self, _command: TapSite<'_>, _path: &BStr) {}
+	fn file(&self, _command: TapSite<'_>, _path: &BStr, _append: bool) {}
 }
 
 /// Receives the bytes crossing one tapped pipe.

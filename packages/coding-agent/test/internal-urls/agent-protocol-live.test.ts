@@ -74,7 +74,7 @@ function reset() {
 describe("agent:// for agents without a published output", () => {
 	beforeEach(async () => {
 		reset();
-		tempDir = TempDir.createSync("@omp-agent-live-");
+		tempDir = TempDir.createSync("omp-agent-live-");
 		rootSessionFile = path.join(tempDir.path(), "session.jsonl");
 		artifactsDir = rootSessionFile.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
@@ -183,6 +183,8 @@ describe("agent:// for agents without a published output", () => {
 
 		expect(text).toContain("peer is working");
 		expect(text).not.toMatch(/No final output yet|until the run publishes/);
+		// history:// reads this instance's agents only; `history://4242` would report an unknown agent.
+		expect(text).not.toContain("history://");
 	});
 
 	it("serves the published output over progress once <id>.md exists", async () => {

@@ -186,15 +186,17 @@ _lock = threading.Lock()
 _channel = None
 # Set while this thread reports, so the client's own I/O is not reported.
 _busy = threading.local()
-_installed = False
+# This module once installed. The hooks run on its globals after `sitecustomize` takes it out of
+# sys.modules, and Python 2 clears the globals of a module it frees.
+_installed = None
 
 
 def install():
     """Log what this process changes from now on; once per process."""
     global _installed
-    if _installed:
+    if _installed is not None:
         return
-    _installed = True
+    _installed = sys.modules[__name__]
     implementation = getattr(sys, "implementation", None)
     if sys.version_info >= (3, 8) and implementation is not None and implementation.name == "cpython":
         sys.addaudithook(_audit)

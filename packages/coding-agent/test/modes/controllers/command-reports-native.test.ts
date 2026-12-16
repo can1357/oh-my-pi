@@ -41,6 +41,8 @@ describe("command reports in Tern", () => {
 					keybindings: KeybindingsManager.inMemory(),
 					commandReportRows: () => undefined,
 					session,
+					viewSession: session,
+					commandSession: () => session,
 					showWarning: () => {},
 				} as unknown as InteractiveModeContext);
 			},
@@ -197,7 +199,7 @@ describe("command reports in Tern", () => {
 
 		beforeEach(async () => {
 			resetSettingsForTest();
-			tempDir = TempDir.createSync("@pi-context-native-");
+			tempDir = TempDir.createSync("pi-context-native-");
 			await Settings.init({ inMemory: true, cwd: tempDir.path() });
 			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 			const modelRegistry = new ModelRegistry(authStorage);

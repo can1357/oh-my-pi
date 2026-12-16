@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use omp_shell::{
-	ShellExecuteOptions, StreamSinks,
+	Shell, ShellExecuteOptions, ShellRunOptions, StreamSinks,
 	cancel::{AbortReason, CancelToken},
 	execute_shell_streams,
 };
@@ -160,9 +160,20 @@ impl FileSystem for DelayedFilesystem {
 			.await
 	}
 
+	/// `virtual://posixless/…` stands in for a filesystem where Windows'
+	/// delete that ignores the read-only attribute fails (as in an
+	/// `AppContainer`): a read-only file refuses removal.
 	async fn remove_file(&self, path: &Path) -> io::Result<()> {
 		delay().await;
-		Fs::native().remove_file(self.path(path)?).await
+		let target = self.path(path)?;
+		if path
+			.to_str()
+			.is_some_and(|path| path.starts_with("virtual://posixless"))
+			&& fs::symlink_metadata(&target)?.permissions().readonly()
+		{
+			return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+		}
+		Fs::native().remove_file(target).await
 	}
 
 	async fn remove_dir(&self, path: &Path) -> io::Result<()> {
@@ -906,6 +917,28 @@ async fn forced_rm_of_a_read_only_directory_gone_mid_retry_succeeds() {
 	assert!(!dir.exists());
 }
 
+/// On Windows `rm` clears a file's read-only attribute to remove it where
+/// deleting it as is fails, as `rm -rf` of an unpacked archive's tree needs.
+#[cfg(windows)]
+#[tokio::test]
+async fn forced_rm_of_a_tree_with_a_read_only_file_succeeds() {
+	let provider = tempfile::tempdir().expect("isolated provider filesystem");
+	let host = tempfile::tempdir().expect("host working directory");
+	let tree = provider.path().join("posixless");
+	fs::create_dir(&tree).expect("tree");
+	let file = tree.join("LICENSE");
+	fs::write(&file, b"x").expect("file");
+	let mut permissions = fs::metadata(&file).expect("metadata").permissions();
+	permissions.set_readonly(true);
+	fs::set_permissions(&file, permissions).expect("read-only attribute");
+
+	assert_eq!(
+		run_from_host_dir(provider.path(), host.path(), "rm -rf virtual://posixless").await,
+		(0, String::new())
+	);
+	assert!(!tree.exists());
+}
+
 /// A rename from the host into a provider is `EXDEV`, so `mv` copies and
 /// removes: the copy must keep modes and modification times, and names of
 /// one file given as separate operands must stay one file.
@@ -1159,4 +1192,62 @@ async fn closed_descriptors_read_only_a_drive_file_that_exists() {
 		assert_eq!(run.status, Some(status), "{spelled}: stderr {:?}", run.stderr);
 		assert_eq!(run.stdout, stdout, "{spelled}");
 	}
+}
+
+/// Runs `script` in the persistent `shell` over `filesystem`, from `cwd`.
+async fn run_in(shell: &Shell, filesystem: Fs, cwd: &Path, script: &str) -> (Option<i32>, String) {
+	let (tx, rx) = flume::unbounded::<String>();
+	let result = shell
+		.run(
+			ShellRunOptions {
+				command: script.to_owned(),
+				cwd: Some(cwd.to_str().expect("UTF-8 working directory").to_owned()),
+				filesystem: Some(filesystem),
+				..Default::default()
+			},
+			Some(tx),
+			CancelToken::new(Some(10_000)),
+		)
+		.await
+		.expect("persistent shell run");
+	(result.exit_code, rx.drain().collect())
+}
+
+/// A background job keeps its run's filesystem after the run returned:
+/// between runs, and while a later run with a filesystem of its own is in
+/// the foreground, which never sees the job's.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_jobs_keep_their_runs_filesystem() {
+	let work = tempfile::tempdir().expect("work dir");
+	let first = tempfile::tempdir().expect("first root");
+	let second = tempfile::tempdir().expect("second root");
+	let shell = Shell::new(None);
+	let job = "{ while [ ! -e go1 ]; do sleep 0.01; done; echo idle > virtual://idle; while [ ! -e \
+	           go2 ]; do sleep 0.01; done; echo busy > virtual://busy; echo \"status=$?\" > done; \
+	           } & printf started";
+	let (status, output) = run_in(&shell, provider(first.path(), true), work.path(), job).await;
+	assert_eq!((status, output.as_str()), (Some(0), "started"));
+
+	fs::write(work.path().join("go1"), "").expect("go1");
+	let deadline = std::time::Instant::now() + Duration::from_secs(5);
+	while !first.path().join("idle").exists() {
+		assert!(std::time::Instant::now() < deadline, "the job never wrote between runs");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+
+	let (status, output) = run_in(
+		&shell,
+		provider(second.path(), true),
+		work.path(),
+		"echo fg > virtual://fg; touch go2; while [ ! -e done ]; do sleep 0.01; done; cat done",
+	)
+	.await;
+	assert_eq!((status, output.as_str()), (Some(0), "status=0\n"));
+	assert_eq!(fs::read_to_string(first.path().join("idle")).expect("idle"), "idle\n");
+	assert_eq!(fs::read_to_string(first.path().join("busy")).expect("busy"), "busy\n");
+	assert_eq!(fs::read_to_string(second.path().join("fg")).expect("fg"), "fg\n");
+	assert!(
+		!second.path().join("busy").exists(),
+		"the job wrote through the later run's filesystem"
+	);
 }

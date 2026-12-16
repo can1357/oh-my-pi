@@ -6,7 +6,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
-import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const SKILL = "pickup-watch";
@@ -16,6 +17,32 @@ const systemPrompt = (body: string) => JSON.stringify(wireMessages(body).filter(
 const noticeCount = (body: string) =>
 	wireMessages(body).filter(message => message.role !== "system" && JSON.stringify(message.content).includes(SKILL))
 		.length;
+
+/**
+ * Answers every `fetch` with an "ok" completion whose usage reads the prompt cache, so the session's
+ * cache stays warm and a mid-session skill change is announced instead of rewriting the system prompt.
+ */
+function captureCachedFetchBodies(): string[] {
+	const bodies: string[] = [];
+	const chunk = {
+		choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+		usage: {
+			prompt_tokens: 101,
+			completion_tokens: 1,
+			total_tokens: 102,
+			prompt_tokens_details: { cached_tokens: 100 },
+		},
+	};
+	spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((_input, init) => {
+			bodies.push(String(init?.body ?? ""));
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		}),
+	);
+	return bodies;
+}
 
 describe("auto-learn skill notice", () => {
 	let kit: LeanSessionKit;
@@ -31,12 +58,12 @@ describe("auto-learn skill notice", () => {
 		delete process.env.CLAUDE_CONFIG_DIR;
 		delete Bun.env.CLAUDE_CONFIG_DIR;
 		originalAgentDir = getAgentDir();
-		kit = new LeanSessionKit("@omp-skill-notice-", { keys: ["venice"] });
+		kit = new LeanSessionKit("omp-skill-notice-", { keys: ["venice"] });
 		cwd = kit.dir.join("work");
 		fs.mkdirSync(cwd);
 		spyOn(os, "homedir").mockReturnValue(kit.dir.path());
 		setAgentDir(kit.dir.join(".omp", "agent"));
-		requests = captureFetchBodies();
+		requests = captureCachedFetchBodies();
 	});
 
 	afterEach(async () => {
@@ -120,7 +147,7 @@ describe("auto-learn skill notice", () => {
 	it("keeps the system prompt byte-identical and announces once, even across an unrelated rebuild", async () => {
 		const session = await startSession();
 		await learnBetweenTurns(session);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.sendUserMessage("third");
 
 		const [first, second, third] = turns() as [string, string, string];
@@ -141,9 +168,10 @@ describe("auto-learn skill notice", () => {
 		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
 		await resumed.sendUserMessage("third");
 
-		const third = turns()[2]!;
-		// A resume rebuilds the prompt from disk, so the skill is listed there now (one cache miss, by design).
-		expect(systemPrompt(third)).toContain(SKILL);
+		const [first, , third] = turns() as [string, string, string];
+		// The cache is still warm, so the resume keeps the persisted head: the skill stays out of the prompt
+		// and the earlier notice is replayed, not repeated.
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
 		expect(noticeCount(third)).toBe(1);
 	});
 });
