@@ -817,17 +817,29 @@ describe("TTSR interrupt retry", () => {
 			return { ...bundle, coordinator, task, cancelled };
 		};
 
+		// Cancellations after the reminder was saved are saved too (a hidden record replay honors); earlier ones
+		// leave no reminder, so replay already ends the turn on the aborted reply.
+		const savedCancellations = ({ host }: { host: TtsrCoordinatorHost }) =>
+			(host.sessionManager.appendCustomMessageEntry as Mock<(...args: unknown[]) => string>).mock.calls.filter(
+				([customType]) => customType === "ttsr-rewind-cancelled",
+			);
+
 		const skipped = await setup();
 		await skipped.task(new AbortController().signal);
 		expect(skipped.scheduleAgentContinue).toHaveBeenCalledTimes(1);
 		expect(skipped.cancelled()).toBe(0);
+		expect(savedCancellations(skipped)).toEqual([]);
 		skipped.scheduleAgentContinue.mock.calls[0]?.[0].onSkip?.("should-continue-false");
 		expect(skipped.cancelled()).toBe(1);
+		expect(savedCancellations(skipped)).toEqual([
+			["ttsr-rewind-cancelled", "", false, undefined, "agent", undefined, true],
+		]);
 
 		const dropped = await setup();
 		await dropped.task(AbortSignal.abort());
 		expect(dropped.scheduleAgentContinue).not.toHaveBeenCalled();
 		expect(dropped.cancelled()).toBe(1);
+		expect(savedCancellations(dropped)).toEqual([]);
 
 		// An abort during the retry task's delay skips the task before it runs. The rewind ends there:
 		// the aborted reply that may still be unwinding must not read as rewound when it lands.

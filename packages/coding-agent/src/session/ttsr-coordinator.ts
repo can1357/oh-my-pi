@@ -31,6 +31,7 @@ import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type:
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { SessionManager } from "./session-manager";
+import { TTSR_REWIND_CANCELLED_MESSAGE_TYPE } from "./transcript/messages";
 import { TtsrToolInspector } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
@@ -904,8 +905,8 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					onSkip: () => this.#cancelRetryIfCurrent(retryToken),
-					onError: () => this.#cancelRetryIfCurrent(retryToken),
+					onSkip: () => this.#cancelRetryIfCurrent(retryToken, injection !== undefined),
+					onError: () => this.#cancelRetryIfCurrent(retryToken, injection !== undefined),
 				});
 			},
 			{
@@ -920,20 +921,32 @@ export class TtsrCoordinator {
 
 	/**
 	 * Drops a scheduled interrupt retry: clears the abort latch and its pending injections, reports the
-	 * rewind cancelled (the rewound request stays the last of its turn), then resumes.
+	 * rewind cancelled (the rewound request stays the last of its turn), then resumes. Once the rewind's
+	 * reminder is saved, a hidden record saves the cancellation too, so a transcript replay ends the turn there.
 	 */
-	#cancelRetry(): void {
+	#cancelRetry(reminderSaved = false): void {
 		this.#abortPending = false;
 		this.#pendingInjections = [];
 		this.#pendingExcerpts = {};
 		this.#dropLoopToolBuckets();
+		if (reminderSaved) {
+			this.#host.sessionManager.appendCustomMessageEntry(
+				TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+				"",
+				false,
+				undefined,
+				"agent",
+				undefined,
+				true,
+			);
+		}
 		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
 		this.resolveResume();
 	}
 
 	/** {@link cancelRetry} unless a newer interrupt took over the retry; then only resumes. */
-	#cancelRetryIfCurrent(retryToken: number): void {
-		if (this.#retryToken === retryToken) this.#cancelRetry();
+	#cancelRetryIfCurrent(retryToken: number, reminderSaved = false): void {
+		if (this.#retryToken === retryToken) this.#cancelRetry(reminderSaved);
 		else this.resolveResume();
 	}
 }

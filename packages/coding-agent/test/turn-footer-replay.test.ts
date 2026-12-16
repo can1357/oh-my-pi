@@ -296,6 +296,72 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
 	});
+	it("keeps the footer of an aborted reply that a deferred rule notice follows", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("partial", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Output matched a rule.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {}, deliveryId: 1 },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("next", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
+	});
+	it("ends the turn at a saved rewind cancellation when the next run has no prompt", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-rewind-cancelled",
+					content: "",
+					display: false,
+					attribution: "agent",
+					excludeFromContext: true,
+					timestamp: AT + 1_600,
+				} as unknown as AgentMessage,
+				// A run no prompt starts (a voice delegation): it is a turn of its own.
+				{
+					role: "custom",
+					customType: "live-delegation",
+					content: "Run the tests.",
+					display: true,
+					attribution: "agent",
+					timestamp: AT + 5_000,
+				} as unknown as AgentMessage,
+				assistant("done", 300, 10, AT + 6_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
+	});
 	describe("a mid-turn rebuild while a TTSR-rewound reply awaits its rerun", () => {
 		// A running turn: one tool-use request, then a reply a stream rule rewound.
 		const runningTurn = {

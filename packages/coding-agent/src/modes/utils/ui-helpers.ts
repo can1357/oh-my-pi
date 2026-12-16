@@ -25,7 +25,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { isLiveTranscriptMessage } from "../../session/transcript/messages";
+import { isLiveTranscriptMessage, TTSR_REWIND_CANCELLED_MESSAGE_TYPE } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -342,9 +342,10 @@ export function imageLinksForMessage(
 
 /**
  * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
- * reminder follows it. Only the rewind's reminder carries `matched` alongside `rules`; a judged rule warning
- * (`rules` only) can follow a reply the user aborted, and that turn did end. The reminder is saved only when
- * the rerun starts, so a trailing aborted reply is rewound while the session's rewind is still `pending`.
+ * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
+ * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
+ * turn did end. The reminder is saved only when the rerun starts, so a trailing aborted reply is rewound
+ * while the session's rewind is still `pending`.
  */
 function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, pending: boolean): boolean {
 	const reply = messages[index];
@@ -356,7 +357,8 @@ function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, p
 			message.role === "custom" &&
 			message.customType === "ttsr-injection" &&
 			isRecord(message.details) &&
-			"matched" in message.details
+			"matched" in message.details &&
+			!("deliveryId" in message.details)
 		);
 	}
 	return pending;
@@ -1042,7 +1044,9 @@ export class UiHelpers {
 					resolveTodoSnapshot();
 				}
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
-				// is counted whole.
+				// is counted whole. A saved rewind cancellation closes the turn on the rewound reply, as live.
+				if (message.role === "custom" && message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE)
+					turnUsage.settleRewound();
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
 					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
