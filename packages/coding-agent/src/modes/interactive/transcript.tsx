@@ -24,6 +24,7 @@ import {
 	getOwner,
 	type Host,
 	type JSXNode,
+	nativeRendering,
 	onCleanup,
 	Owner,
 	runWithOwner,
@@ -68,7 +69,13 @@ import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
-import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
+import {
+	GroupedSpotlightNotice,
+	type SpotlightGroupItem,
+	SpotlightNotice,
+	type SpotlightOpeners,
+	spotlightItem,
+} from "../../ui/transcript/figures/spotlight";
 import type { FigureCell } from "../../ui/transcript/figures/svg";
 import {
 	AssistantMessageBlock,
@@ -90,6 +97,7 @@ import {
 	type ToolCallResult,
 	type ToolPresentation,
 } from "../../ui/transcript/tool-block";
+import { shortenPath } from "../../utils/render-utils";
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFace, type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
@@ -151,6 +159,8 @@ export interface PresenterHost {
 	linkTargets(): ReadonlyMap<string, string>;
 	/** Open the Spotlight sheet of a shaped tool result (its notice's action); `reduced` is the text the model saw. */
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
+	/** Choose among a read group's shaped files with an original, then open the chosen one's Spotlight sheet. */
+	openSpotlightGroup?(items: readonly SpotlightGroupItem[]): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
 	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
@@ -1071,13 +1081,30 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
-			const notices = (): JSXNode[] => {
-				const nodes = group.entries().map(read => read.result && this.#spotlightNotice(read.id, read.result));
-				const unattached = group.unattached();
-				if (unattached) for (const [id, result] of unattached) nodes.push(this.#spotlightNotice(id, result));
-				return nodes;
+			// One notice for the group's shaped reads (Tern rolls it into its work fold); natively each shaped
+			// read's row (a read of several paths: its first) also carries a mark opening that read's own sheet.
+			const openers: SpotlightOpeners = {
+				onOpen: (spotlight, reduced) => this.#host.openSpotlight?.(spotlight, reduced),
+				onChoose: items => this.#host.openSpotlightGroup?.(items),
 			};
-			return [ReadGroupBlock({ group }), notices];
+			const notice = (): JSXNode => {
+				const items: SpotlightGroupItem[] = [];
+				for (const read of group.entries()) {
+					const item = read.result && spotlightItem(read.id, shortenPath(read.path), read.result);
+					if (item) items.push(item);
+				}
+				const unattached = group.unattached();
+				if (unattached)
+					for (const [id, result] of unattached) {
+						const label = shortenPath(spotlightDetails(result.details)?.original?.path ?? id);
+						const item = spotlightItem(id, label, result);
+						if (item) items.push(item);
+					}
+				return (
+					<GroupedSpotlightNotice items={items} hidden={() => display.toolActivity() === "hidden"} {...openers} />
+				);
+			};
+			return [ReadGroupBlock({ group, spotlight: () => (nativeRendering() ? openers : undefined) }), notice];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
 		const pending: PendingTool = {

@@ -500,6 +500,7 @@ import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
+import type { SpotlightGroupItem } from "../ui/transcript/figures/spotlight";
 import { showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
@@ -1908,6 +1909,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				return isLocalAgentSession(view) ? view.obfuscator : undefined;
 			},
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
+			openSpotlightGroup: items => this.#showSpotlightGroup(items),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
 		});
@@ -7254,13 +7256,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const item of pending) this.present(item.factory, item.options);
 	}
 
-	/** The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have). */
-	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string): Promise<void> {
+	/**
+	 * The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have).
+	 * `onDone` runs once the sheet closes, or at once when it cannot open (its original or would-be text gone).
+	 */
+	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string, onDone?: () => void): Promise<void> {
 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
 		const sessionManager = this.viewSession.sessionManager;
 		const original = await readArtifactText(sessionManager, spotlight.original.url);
 		if (original === null) {
 			this.showWarning(`The original of this result is gone (${spotlight.original.url}).`);
+			onDone?.();
 			return;
 		}
 		if (spotlight.holdout || spotlight.gated) {
@@ -7268,6 +7274,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const shaped = shapedUrl ? await readArtifactText(sessionManager, shapedUrl) : null;
 			if (shaped === null) {
 				this.showWarning(`The would-be text of this held-out result is gone (${shapedUrl ?? "never saved"}).`);
+				onDone?.();
 				return;
 			}
 			reduced = shaped;
@@ -7278,8 +7285,26 @@ export class InteractiveMode implements InteractiveModeContext {
 			spotlightOverlay(spotlight),
 			() =>
 				jsx(SpotlightSheet, { spotlight, original, reduced, onClose: () => this.#spotlightSheetHandle?.close() }),
-			{ onClose: () => this.#onSheetClosed("spotlight") },
+			{
+				onClose: () => {
+					this.#onSheetClosed("spotlight");
+					onDone?.();
+				},
+			},
 		);
+	}
+
+	/**
+	 * Choose among a read group's shaped files; closing the chosen file's sheet returns here with it selected
+	 * (unless a dialog took the composer's place meanwhile: the picker never displaces one).
+	 */
+	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: string): void {
+		if (this.#spotlightSheetHandle) return;
+		this.#selectorController.showSpotlightPicker(items, selected, item => {
+			void this.#showSpotlightSheet(item.spotlight, item.reduced, () =>
+				this.#showSpotlightGroup(items, item.toolCallId),
+			);
+		});
 	}
 
 	showSessionInfo(info: string, context?: ContextUsage): void {

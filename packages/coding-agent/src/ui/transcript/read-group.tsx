@@ -33,6 +33,7 @@ import { shortenPath } from "../../utils/render-utils";
 import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
+import { type SpotlightGroupItem, type SpotlightOpeners, SpotlightMark, spotlightItem } from "./figures/spotlight";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
@@ -878,7 +879,7 @@ function termRow(row: SummaryRow, usage: readonly ReadUsageRow[]): ReadTermRow {
 
 // ---------------------------------------------------------------- native view
 
-function FileRow(props: { readonly row: SummaryRow }): JSXNode {
+function FileRow(props: { readonly row: SummaryRow; readonly spotlight?: ReadSpotlight }): JSXNode {
 	const { row } = props;
 	const split = rowSplit(row);
 	const status = rowStatus(row);
@@ -908,6 +909,7 @@ function FileRow(props: { readonly row: SummaryRow }): JSXNode {
 		<row key={row.targetPath} role="omp.tool.file" tone={tone} hovercard={rowPeek(row)}>
 			<icon name={status === "error" ? "x-circle" : filePath.endsWith("/") ? "folder" : "file"} tone={tone} />
 			<text spans={spans} lines={1} truncate="middle" shrink={1} title={error ?? filePath} />
+			{props.spotlight ? <SpotlightMark items={props.spotlight.items} {...props.spotlight.openers} /> : undefined}
 			{conflicts ? <badge text={`${conflicts} conflict${conflicts === 1 ? "" : "s"}`} /> : undefined}
 			{detail ? <text spans={detail} lines={1} truncate="end" shrink={1} /> : undefined}
 		</row>
@@ -977,6 +979,14 @@ interface GroupNodeProps {
 	/** The (single) read's concise row. */
 	readonly activityLine?: Accessor<HubRecentLine | undefined>;
 	readonly onToggle: (collapsed: boolean) => void;
+	/** The group's shaped reads, marked on their file rows (native only). */
+	readonly spotlight?: Accessor<ReadSpotlight | undefined>;
+}
+
+/** A group's shaped reads and where activating a file's mark goes. */
+interface ReadSpotlight {
+	readonly items: readonly SpotlightGroupItem[];
+	readonly openers: SpotlightOpeners;
 }
 
 /** The `tool` props a read node shows (everything but children); see {@link groupView}. */
@@ -1007,7 +1017,14 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 	const { group } = props;
 	const view = computed(() => {
 		group.track();
-		return groupView(group, props.entries(), props.compact?.(), props.activityLine?.(), props.hidden?.());
+		return groupView(
+			group,
+			props.entries(),
+			props.compact?.(),
+			props.activityLine?.(),
+			props.hidden?.(),
+			props.spotlight?.(),
+		);
 	});
 	const prop =
 		<K extends keyof GroupToolProps>(name: K): Accessor<GroupToolProps[K]> =>
@@ -1048,6 +1065,7 @@ function groupView(
 	compact: CompactRow | undefined,
 	activityLine: HubRecentLine | undefined,
 	hidden: boolean | undefined,
+	spotlight: ReadSpotlight | undefined,
 ): { props: GroupToolProps; body: JSXNode } {
 	const rows = group.rows(entries);
 	const status = group.status(entries);
@@ -1111,8 +1129,20 @@ function groupView(
 		head = { target: fileNames(rows.map(row => shortenPath(rowSplit(row).path))), targetKind: "text" };
 		const listed = group.rows(entries.filter(entry => !previews.includes(entry)));
 		const usage = group.usageFor(listed);
+		// A read's trace covers the whole call: a read of several paths marks only its first row, so no file
+		// claims what the call saved across all of them twice.
+		const marked = new Set<string>();
 		listed.forEach((row, index) => {
-			body.push(<FileRow row={row} />);
+			const items = spotlight?.items.filter(
+				item => !marked.has(item.toolCallId) && row.targets.some(({ entry }) => entry.id === item.toolCallId),
+			);
+			for (const item of items ?? []) marked.add(item.toolCallId);
+			body.push(
+				<FileRow
+					row={row}
+					spotlight={spotlight && items?.length ? { items, openers: spotlight.openers } : undefined}
+				/>,
+			);
 			(usage.get(index) ?? []).forEach((item, i) => {
 				body.push(<UsageText usage={item} nodeKey={`u${index}.${i}`} />);
 			});
@@ -1291,18 +1321,38 @@ function readLayout(entries: readonly ReadEntry[], shown: readonly ToolPresentat
 	return { kind: "column", slots };
 }
 
+/** {@link ReadGroupBlock}'s props. */
+export interface ReadGroupBlockProps {
+	readonly group: ReadGroup;
+	/**
+	 * Where a shaped read's mark on its file row opens (native only: the terminal draws no marks); undefined: no
+	 * marks.
+	 */
+	readonly spotlight?: Accessor<SpotlightOpeners | undefined>;
+}
+
 /**
  * The group's block: one `tool` when every read draws in full, else a column of compact reads and the full group.
  * Its nodes are rebuilt only when that shape changes; a read's args, result or presenter row streaming in redraws
  * its node in place.
  */
-export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<JSXNode> {
+export function ReadGroupBlock(props: ReadGroupBlockProps): Accessor<JSXNode> {
 	const { group } = props;
 	const shown = computed(() => group.entries().map(entry => group.presentation(entry)));
 	const layout = structural(() => readLayout(group.entries(), shown()), { equals: Bun.deepEquals });
 	const toggle = (key: string) => (collapsed: boolean) => group.toggle(key, collapsed);
 	const full = computed(() => group.entries().filter((_, i) => shown()[i] === "full"));
 	const hidden = (): boolean | undefined => (!group.activityVisible() ? true : undefined);
+	const spotlight = computed((): ReadSpotlight | undefined => {
+		const openers = props.spotlight?.();
+		if (!openers) return undefined;
+		const items: SpotlightGroupItem[] = [];
+		for (const entry of group.entries()) {
+			const item = entry.result && spotlightItem(entry.id, shortenPath(entry.path), entry.result);
+			if (item) items.push(item);
+		}
+		return items.length > 0 ? { items, openers } : undefined;
+	});
 	return structural(() => {
 		const plan = layout();
 		if (plan.kind === "group")
@@ -1312,11 +1362,14 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 					entries={group.entries}
 					hidden={plan.hidden ? () => true : hidden}
 					onToggle={toggle("")}
+					spotlight={spotlight}
 				/>
 			);
 		const children = plan.slots.map(slot => {
 			if (slot.kind === "full")
-				return <GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} />;
+				return (
+					<GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} spotlight={spotlight} />
+				);
 			// Undefined once the read left the group: the next layout drops this node.
 			const presentation = (): ToolPresentation | undefined =>
 				shown()[group.entries().findIndex(entry => entry.id === slot.id)];
@@ -1336,6 +1389,7 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 						return entry && presentation() === "concise" ? readActivityLine(group, entry) : undefined;
 					}}
 					onToggle={toggle(`c${slot.id}`)}
+					spotlight={spotlight}
 				/>
 			);
 		});
