@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema, logger, standardizeProjectPath } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, logger, resolveEquivalentPath, standardizeProjectPath } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -89,17 +90,37 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
 }
 
 /**
+ * The repository around `dir`, the nearest one of either kind (a git directory stops the search), or `undefined` when there
+ * is none or when the answer depends on how `dir` is read. The detector finds a path's git repository by where the path
+ * leads, as git does, but finds its jj workspace along the path as spelled: a link into a workspace kept in a worktree
+ * (`<worktree>/service` -> `<worktree>/jj/service`) is a folder of the worktree as spelled and a folder of the workspace as
+ * resolved. Such a path belongs to no repository here, so it keeps its own scope. Both readings are asked of the detector:
+ * what owns a path stays its decision, and the one comparison made here is whether the two name the same root. The answer
+ * is the one for the path as spelled, which is what a prefix and a key are made of.
+ */
+function ownerOf(dir: string): VcsRepo | undefined {
+	const spelled = vcs.repo(dir, { gitDirs: true });
+	if (!spelled) return undefined;
+	const resolved = resolveEquivalentPath(dir, { throughMissing: true });
+	// No link on the way: there is only one reading.
+	if (resolved === path.resolve(dir)) return spelled;
+	const there = vcs.repo(resolved, { gitDirs: true });
+	return there && resolveEquivalentPath(there.root()) === resolveEquivalentPath(spelled.root()) ? spelled : undefined;
+}
+
+/**
  * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. Discovery accepts any
  * `.git` pointer, so the repository has to confirm the worktree: it lists it (`registered`). And one rule decides both
- * ends: a path belongs to the nearest repository around it, of either kind and a git directory stopping the search
- * (`vcs.repo(…, { gitDirs: true })`). The cwd has to belong to a worktree of the repository, and the folder it lands on to
- * the primary checkout itself. So whatever is kept inside a worktree (a bare repository, a checkout, a submodule, a jj
- * workspace) is a repository of its own, and so is whatever the primary checkout, or a bare repository's directory, keeps
- * there, another worktree of the repository or a copy of one included: they map onto the primary checkout, or keep their
- * own path, themselves. jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace belongs to
- * its repository. The result is a path of the primary checkout itself, which is never re-rooted, so it is its own scope, as
- * a scope key has to be: it is normalized again wherever it is read back (thread rows, job keys). It is spelled like the
- * cwd of a session in the primary checkout (see {@link normalizeScopeCwd}).
+ * ends: a path belongs to the nearest repository around it ({@link ownerOf}: of either kind, a git directory stopping the
+ * search, the same one whether the path is read as spelled or resolved through its links). The cwd has to belong to a
+ * worktree of the repository, and the folder it lands on to the primary checkout itself. So whatever is kept inside a
+ * worktree (a bare repository, a checkout, a submodule, a jj workspace) is a repository of its own, and so is whatever the
+ * primary checkout, or a bare repository's directory, keeps there, another worktree of the repository or a copy of one
+ * included: they map onto the primary checkout, or keep their own path, themselves. jj workspaces are not re-rooted: the
+ * natives expose nothing that confirms a workspace belongs to its repository. The result is a path of the primary checkout
+ * itself, which is never re-rooted, so it is its own scope, as a scope key has to be: it is normalized again wherever it is
+ * read back (thread rows, job keys). It is spelled like the cwd of a session in the primary checkout (see
+ * {@link normalizeScopeCwd}).
  */
 function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	// Only an absolute path that exists is re-rooted. Discovery reads a relative path against the process cwd, and walks up
@@ -108,13 +129,13 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 	// may lack the folder it lands on, a package only the worktree has.
 	if (!path.isAbsolute(cwd) || !fs.existsSync(cwd)) return undefined;
 	try {
-		const git = vcs.repo(cwd, { gitDirs: true })?.asGit();
+		const git = ownerOf(cwd)?.asGit();
 		const linked = git?.linkedWorktree();
 		if (!git || !linked?.registered) return undefined;
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
 		const prefix = git.prefixOf(cwd);
 		if (prefix === null) return undefined;
-		const destination = vcs.repo(path.resolve(linked.primaryRoot, prefix), { gitDirs: true });
+		const destination = ownerOf(path.resolve(linked.primaryRoot, prefix));
 		if (!destination || path.resolve(destination.root()) !== path.resolve(linked.primaryRoot)) return undefined;
 		// The root is standardized, not the folder: a folder only the worktree has cannot be resolved, and has to be spelled
 		// the way it will be once the primary checkout has it.

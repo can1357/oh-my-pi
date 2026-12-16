@@ -272,6 +272,48 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		expect(scopeOf(path.join(link, web))).toBe(keyOf(path.join(main, web)));
 	});
 
+	// A path is read as spelled and as resolved through its links, and re-rooted only when both name the repository the cwd claims. The
+	// detector finds a git repository by where a path leads, as git does, but a jj workspace along the path as spelled.
+	describe("a link between a worktree and a jj workspace", () => {
+		/** A jj workspace laid out by hand, with a folder `service` and a `service/sub` in it. */
+		const layOutWorkspace = (dir: string): string => {
+			fs.mkdirSync(path.join(dir, ".jj", "repo"), { recursive: true });
+			fs.mkdirSync(path.join(dir, "service", "sub"), { recursive: true });
+			return path.join(dir, "service");
+		};
+
+		it("keeps the cwd of a link that leads from a worktree into a jj workspace kept there", () => {
+			// As spelled the link is a folder of the worktree, and the primary checkout has a folder of that name: as resolved it is the
+			// workspace's folder, which has to keep its own memory.
+			const target = layOutWorkspace(path.join(worktree, "jj"));
+			fs.mkdirSync(path.join(main, "service", "sub"), { recursive: true });
+			const link = path.join(worktree, "service");
+			fs.symlinkSync(target, link, "junction");
+
+			for (const cwd of [link, path.join(link, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+		});
+
+		it("keeps the cwd of a worktree folder where the primary checkout keeps a link into a jj workspace", () => {
+			// The folder it would land on leads into the workspace as resolved, also below the link, where the primary checkout has
+			// no folder yet.
+			const target = layOutWorkspace(path.join(main, "jj"));
+			fs.rmSync(path.join(target, "sub"), { recursive: true });
+			fs.symlinkSync(target, path.join(main, "service"), "junction");
+			const folder = path.join(worktree, "service");
+			fs.mkdirSync(path.join(folder, "sub"), { recursive: true });
+
+			for (const cwd of [folder, path.join(folder, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+		});
+
+		it("maps a link to another folder of the same worktree like the folder it is spelled as", () => {
+			// Both readings name the worktree, so the link is one of its folders: the primary checkout's folder of that name.
+			const link = path.join(worktree, "web-link");
+			fs.symlinkSync(path.join(worktree, web), link, "junction");
+
+			expect(scopeOf(link)).toBe(keyOf(path.join(main, "web-link")));
+		});
+	});
+
 	// A path belongs to the nearest repository around it. Whatever a checkout, or a bare repository's directory, keeps inside it
 	// (a bare repository, a checkout, a submodule, a jj workspace, a copy of a worktree, another worktree of its repository) has a
 	// scope of its own, and the ordinary folder of the same name in another checkout of the holder belongs to the holder: a
