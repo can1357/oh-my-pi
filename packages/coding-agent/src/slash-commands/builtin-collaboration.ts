@@ -423,7 +423,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			try {
-				await joinCollabSession(ctx, link);
+				if (!(await joinCollabSession(ctx, link))) ctx.showError("Stop hosting first (/collab stop)");
 			} catch (err) {
 				ctx.showError(`Failed to join collab session: ${errorMessage(err)}`);
 			}

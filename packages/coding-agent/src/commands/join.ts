@@ -3,16 +3,18 @@
  */
 
 import { APP_NAME } from "@oh-my-pi/pi-utils";
-import { Args, Command } from "@oh-my-pi/pi-utils/cli";
-import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { parseArgs } from "../cli/args";
 import { joinHelp as commandHelp } from "../cli/command-help";
-import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
-import { CollabJoinError, runRootCommand } from "../main";
+import { runRootCommand } from "../main";
 
 export default class Join extends Command {
 	static description = commandHelp.description;
-	static flags = commandHelp.flags;
+	static flags = {
+		"no-local-fallback": Flags.boolean({
+			description: "Do not open a local session after a failed join, permanent disconnect, or /leave",
+		}),
+	};
 	static args = {
 		link: Args.string({
 			description: "Collab link shared by the host (/collab)",
@@ -37,12 +39,6 @@ export default class Join extends Command {
 		}
 		const parsed = parseArgs([]);
 		parsed.join = { link, noLocalFallback: flags["no-local-fallback"] };
-		try {
-			await runRootCommand(parsed, []);
-		} catch (error) {
-			if (!(error instanceof CollabJoinError)) throw error;
-			process.stderr.write(`${sanitizeDisplayLine(error.message)}\n`);
-			await postmortem.quit(1);
-		}
+		await runRootCommand(parsed, []);
 	}
 }

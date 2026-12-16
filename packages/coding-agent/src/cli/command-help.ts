@@ -1,4 +1,4 @@
-import { type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
+import type { CommandMetadata } from "@oh-my-pi/pi-utils/cli";
 
 export const acpHelp = {
 	description: "Run omp as an ACP (Agent Client Protocol) server over stdio",
@@ -118,14 +118,7 @@ export const installHelp = {
 	description: "Install or link an extension package (alias of `plugin install`/`plugin link`)",
 } satisfies CommandMetadata;
 
-export const joinHelp = {
-	description: "Join a shared collab session (same as /join)",
-	flags: {
-		"no-local-fallback": Flags.boolean({
-			description: "Exit with an error if joining fails or the shared session ends permanently",
-		}),
-	},
-} satisfies CommandMetadata;
+export const joinHelp = { description: "Join a shared collab session (same as /join)" } satisfies CommandMetadata;
 
 export const modelsHelp = { description: "List, search, and refresh available models" } satisfies CommandMetadata;
 

@@ -47,7 +47,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as utils from "@oh-my-pi/pi-utils";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, postmortem, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -328,6 +328,17 @@ describe("interactive collaboration startup", () => {
 	const ownHosts = async (local: InteractiveMode) =>
 		(await hosts()).filter(h => h.instanceId === local.collabController.instanceId);
 
+	function observeGuestExit() {
+		const quit = spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		const stdout = spyOn(process.stdout, "write");
+		const stderr = spyOn(process.stderr, "write");
+		return (code: 0 | 1, notice: string) => {
+			expect(quit).toHaveBeenCalledTimes(1);
+			expect(quit).toHaveBeenCalledWith(code);
+			expect(code === 0 ? stdout : stderr).toHaveBeenCalledWith(expect.stringContaining(notice));
+		};
+	}
+
 	/** Run the real CLI entry over the test session; resolves with its rejection (undefined if it resolved). */
 	async function runStartup(join?: string, noLocalFallback = true): Promise<unknown> {
 		beginStartupComposer({
@@ -496,9 +507,9 @@ describe("interactive collaboration startup", () => {
 		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(
 			new Error("unexpected local prompt"),
 		);
-		const failure = await runStartup(remote.link);
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toContain("Failed to join collab session: room closed");
+		const expectExit = observeGuestExit();
+		expect(await runStartup(remote.link)).toBeUndefined();
+		expectExit(1, "Failed to join collab session: room closed");
 		expect(input).not.toHaveBeenCalled();
 		expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);
 	});
@@ -519,29 +530,32 @@ describe("interactive collaboration startup", () => {
 		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(
 			new Error("unexpected local prompt"),
 		);
-		const failure = await runStartup(remote.link);
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toContain("Failed to join collab session: dedicated replica rendering failed");
+		const expectExit = observeGuestExit();
+		expect(await runStartup(remote.link)).toBeUndefined();
+		expectExit(1, "Failed to join collab session: dedicated replica rendering failed");
 		expect(input).not.toHaveBeenCalled();
 		expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);
 	});
 
-	it("ends a dedicated CLI guest on goodbye without switching to a new local session", async () => {
+	it("saves the dedicated guest's draft and exits 1 when the host retires its room", async () => {
 		const remote = await startRemote();
+		const draft = "Unsent guest prompt";
 		spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
 			mode = this;
 			expect(this.sessionManager.getHeader()?.parentSession).toBe(remote.sessionId);
+			this.composer.setText(draft);
 			await remote.stop("room retired");
 			return Promise.withResolvers<never>().promise;
 		});
-		const failure = await runStartup(remote.link);
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toContain("Collab session ended (room retired)");
+		const expectExit = observeGuestExit();
+		expect(await runStartup(remote.link)).toBeUndefined();
+		expectExit(1, "Collab session ended (room retired)");
+		expect(await testSession.sessionManager.consumeDraft()).toBe(draft);
 		expect(testSession.sessionManager.getHeader()?.parentSession).toBe(remote.sessionId);
 		expect(await hosts()).toEqual([]);
 	});
 
-	it("ends a dedicated CLI guest on /leave without resuming or hosting a local session", async () => {
+	it("exits 0 on /leave without resuming or hosting a local session", async () => {
 		const remote = await startRemote();
 		const input = spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (
 			this: InteractiveMode,
@@ -550,9 +564,9 @@ describe("interactive collaboration startup", () => {
 			await executeBuiltinSlashCommand("/leave", { ctx: this });
 			return Promise.withResolvers<never>().promise;
 		});
-		const failure = await runStartup(remote.link);
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toContain("Left collab session (left)");
+		const expectExit = observeGuestExit();
+		expect(await runStartup(remote.link)).toBeUndefined();
+		expectExit(0, "Left collab session (left)");
 		expect(input).toHaveBeenCalledTimes(1);
 		expect(testSession.sessionManager.getHeader()?.parentSession).toBe(remote.sessionId);
 		expect((await hosts()).map(room => room.instanceId)).toEqual([remote.instanceId]);

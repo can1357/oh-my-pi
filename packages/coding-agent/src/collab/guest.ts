@@ -199,27 +199,31 @@ function omittedStreamDeltas(
 	return omitted;
 }
 
+export interface CollabGuestExit {
+	code: 0 | 1;
+	message: string;
+}
+
 /**
- * Join `link` as a guest of `ctx`, shared by `/join` and `omp join`. Stops a
- * stale or pending local host first but never a live room. With
- * `onDisconnect`, the guest is dedicated: it never restores a local session
- * and reports its end through the callback instead.
+ * Join `link` as a guest, returning false if a live local room blocks joining.
+ * Stops stale or pending hosting first. Passing `onEnd` makes the guest
+ * dedicated: it reports its exit instead of restoring a local session.
  */
 export async function joinCollabSession(
 	ctx: InteractiveModeContext,
 	link: string,
-	onDisconnect?: (message: string) => void,
-): Promise<void> {
-	// Stop stale/ending ownership and cancel pending starts, not a live room.
+	onEnd?: (exit: CollabGuestExit) => void,
+): Promise<boolean> {
 	if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
 	// Recheck after teardown: a concurrent manual start may have won.
-	if (ctx.collabController.host) throw new Error("Stop hosting first (/collab stop)");
-	await new CollabGuestLink(ctx, onDisconnect).join(link);
+	if (ctx.collabController.host) return false;
+	await new CollabGuestLink(ctx, onEnd).join(link);
+	return true;
 }
 
 export class CollabGuestLink {
 	#ctx: InteractiveModeContext;
-	readonly #onDisconnect?: (message: string) => void;
+	readonly #onEnd?: (exit: CollabGuestExit) => void;
 	#socket: CollabSocket | null = null;
 	#roomId = "";
 	/**
@@ -341,9 +345,9 @@ export class CollabGuestLink {
 		return true;
 	}
 
-	constructor(ctx: InteractiveModeContext, onDisconnect?: (message: string) => void) {
+	constructor(ctx: InteractiveModeContext, onEnd?: (exit: CollabGuestExit) => void) {
 		this.#ctx = ctx;
-		this.#onDisconnect = onDisconnect;
+		this.#onEnd = onEnd;
 	}
 
 	async join(link: string): Promise<void> {
@@ -504,11 +508,11 @@ export class CollabGuestLink {
 
 	/**
 	 * User-initiated leave (or post-disconnect cleanup): restore the previous
-	 * session, or end a dedicated guest through its disconnect callback.
+	 * session, or end a dedicated guest successfully.
 	 */
 	async leave(reason: string): Promise<void> {
-		if (this.#onDisconnect) {
-			await this.#endDedicated(this.#onDisconnect, `Left collab session (${reason})`);
+		if (this.#onEnd) {
+			await this.#endDedicated(this.#onEnd, { code: 0, message: `Left collab session (${reason})` });
 			return;
 		}
 		await this.#restoreLocalSession();
@@ -1004,8 +1008,8 @@ export class CollabGuestLink {
 	}
 
 	#endAfterDisconnect(message: string, showStatus = true): void {
-		if (this.#onDisconnect) {
-			void this.#endDedicated(this.#onDisconnect, message);
+		if (this.#onEnd) {
+			void this.#endDedicated(this.#onEnd, { code: 1, message });
 			return;
 		}
 		if (showStatus) this.#ctx.showStatus(message);
@@ -1016,18 +1020,21 @@ export class CollabGuestLink {
 	}
 
 	/** Tear down a dedicated guest, then report its end; it has no local conversation to fall back to. */
-	#endDedicated(onDisconnect: (message: string) => void, message: string): Promise<void> {
-		return this.#restoreLocalSession().then(
-			() => onDisconnect(message),
-			err => onDisconnect(`${message}; cleanup failed: ${toError(err).message}`),
-		);
+	async #endDedicated(onEnd: (exit: CollabGuestExit) => void, exit: CollabGuestExit): Promise<void> {
+		if (this.#left) return;
+		try {
+			await this.#restoreLocalSession();
+		} catch (error) {
+			exit = { code: 1, message: `${exit.message}; cleanup failed: ${toError(error).message}` };
+		}
+		onEnd(exit);
 	}
 
 	#restoreLocalSession(): Promise<boolean> {
 		if (this.#restoration) return this.#restoration;
 		// Derived per instance, so every teardown path (leave, bye, close,
 		// failed join) agrees on whether a local session comes back.
-		const restoreLocal = this.#onDisconnect === undefined;
+		const restoreLocal = this.#onEnd === undefined;
 		this.#left = true;
 		this.#joinReject?.(new Error("Collab join cancelled"));
 		this.#clearWelcomeTimer();

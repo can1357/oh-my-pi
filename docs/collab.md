@@ -26,7 +26,7 @@ Running `/collab` or `/collab view` starts or displays the active hosting sessio
 /join my.omp.sh/#mgAYTZwEnpRQtca0CTgn-Q.gdJU…
 ```
 
-The guest's previous session is restored on `/leave` (or when the host stops). Use `omp join --no-local-fallback <link>` to exit with an error instead of opening a local session if joining fails or the connection ends permanently. Temporary disconnects still retry.
+By default, `/leave` or a host disconnect restores the guest's previous session. Use `omp join --no-local-fallback <link>` to leave without opening a local session: `/leave` exits with status 0, while a failed join or permanent disconnection exits with status 1. Temporary disconnects still retry.
 
 ### Commands
 

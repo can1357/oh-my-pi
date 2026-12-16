@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp join --no-local-fallback` exits without opening a local session when joining fails, the connection ends permanently, or you run `/leave` ([#23072](https://github.com/can1357/oh-my-pi/pull/23072) by [@yukimemi](https://github.com/yukimemi)).
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
@@ -79,7 +80,6 @@
 
 ### Fixed
 
-- `omp join --no-local-fallback` exits on a failed join or permanent disconnect instead of opening a local session ([#23072](https://github.com/can1357/oh-my-pi/pull/23072) by [@yukimemi](https://github.com/yukimemi)).
 - Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
 - In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
 - Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder

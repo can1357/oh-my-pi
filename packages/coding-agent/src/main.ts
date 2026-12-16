@@ -45,6 +45,7 @@ import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
+import { type CollabGuestExit, joinCollabSession } from "./collab/guest";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
@@ -742,7 +743,7 @@ async function runInteractiveMode(
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
-	const guestEnded = join?.noLocalFallback ? Promise.withResolvers<string>() : undefined;
+	const guestEnded = join?.noLocalFallback ? Promise.withResolvers<CollabGuestExit>() : undefined;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
 	const { InteractiveMode: InteractiveModeConstructor } = await import("./modes/interactive-mode");
 	let mode: InteractiveMode;
@@ -883,27 +884,11 @@ async function runInteractiveMode(
 			}
 		}
 
-		if (join) {
-			if (guestEnded) {
-				// Collab guest graph loads only for `omp join`.
-				const { joinCollabSession } = await import("./collab/guest");
-				try {
-					await joinCollabSession(mode, join.link, guestEnded.resolve);
-				} catch (error) {
-					throw new CollabJoinError(`Failed to join collab session: ${errorMessage(error)}`, { cause: error });
-				}
-			} else {
-				// Load the interactive slash-command registry only for the legacy join path.
-				const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
-				await executeBuiltinSlashCommand(`/join ${join.link}`, { ctx: mode });
-				mode.collabController.autoStart();
-			}
-		}
-		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
-		mode.collabController.startupComplete();
-		if (guestEnded) {
-			mode.settleStartupRun();
-			throw new CollabJoinError(await Promise.race([runInputLoop(), guestEnded.promise]));
+		if (join && !guestEnded) {
+			const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
+			await executeBuiltinSlashCommand(`/join ${join.link}`, { ctx: mode });
+			// Apply the saved policy after a failed join, and observe restoration after a successful one.
+			mode.collabController.autoStart();
 		}
 	} catch (error) {
 		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
@@ -914,13 +899,29 @@ async function runInteractiveMode(
 		} finally {
 			mode.stop();
 		}
-		if (guestEnded) {
-			await mode.shell.stop().catch(cleanupError => {
-				logger.warn("Terminal hand-back failed during join cleanup", { error: errorMessage(cleanupError) });
-			});
-			await disposeSessionQuietly(session);
-		}
 		throw error;
+	}
+
+	if (join && guestEnded) {
+		try {
+			if (!(await joinCollabSession(mode, join.link, guestEnded.resolve))) {
+				throw new Error("Stop hosting first (/collab stop)");
+			}
+		} catch (error) {
+			await mode.shutdown({
+				cancellable: false,
+				guestExit: { code: 1, message: `Failed to join collab session: ${errorMessage(error)}` },
+			});
+			return;
+		}
+	}
+	// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
+	mode.collabController.startupComplete();
+	if (guestEnded) {
+		mode.settleStartupRun();
+		const guestExit = await Promise.race([runInputLoop(), guestEnded.promise]);
+		await mode.shutdown({ cancellable: false, guestExit });
+		return;
 	}
 
 	const reportErrors = async (run: () => Promise<unknown>): Promise<void> => {
@@ -1001,9 +1002,6 @@ async function keepSessionInPlace(): Promise<SessionPromptResult> {
  * Friendly CLI failure for session-resolution flags (`--resume`/`--fork`/move prompts) that cannot be
  * satisfied; {@link runRootCommand} prints it cleanly instead of an uncaught exception (#2084).
  */
-/** `omp join --no-local-fallback` could not join, or its shared session ended: the CLI exits with this message. */
-export class CollabJoinError extends Error {}
-
 export class SessionResolutionError extends Error {
 	readonly hint?: string;
 	constructor(message: string, hint?: string) {
