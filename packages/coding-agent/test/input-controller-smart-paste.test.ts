@@ -24,6 +24,7 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../src/ui/overlays/panels/secret-paste-prompt";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -153,12 +154,12 @@ describe("InputController protected paste", () => {
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 		const naming = gate();
 		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
-		// Esc on the choice protects the value for this session.
-		const showHookSelector = vi.fn(async (_title: string) => {
+		// Enter on the blank name protects the value for this session.
+		const showSecretPastePrompt = vi.fn(async (_question: SecretPasteQuestion): Promise<SecretPasteAnswer> => {
 			await naming.hold();
-			return undefined;
+			return { kind: "protect" };
 		});
-		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showSecretPastePrompt } });
 		const controller = new InputController(t.ctx);
 		controller.setupKeyHandlers();
 		controller.setupEditorSubmitHandler();
@@ -175,7 +176,9 @@ describe("InputController protected paste", () => {
 		expect(t.press("enter")).toBe("intercepted");
 		await naming.entered;
 		expect(t.editor.text()).not.toContain(credential);
-		expect(showHookSelector.mock.calls[0]?.[0]).not.toContain(credential);
+		// It shows the credential's ends, never the whole value.
+		expect(showSecretPastePrompt.mock.calls[0]?.[0].secret).toMatchObject({ head: "sk_test_", tail: "1234" });
+		expect(JSON.stringify(showSecretPastePrompt.mock.calls[0]?.[0])).not.toContain(credential);
 		expect(onInputCallback).not.toHaveBeenCalled();
 
 		const submitted = nextCall(onInputCallback);
@@ -204,8 +207,10 @@ describe("InputController protected paste", () => {
 		const { settings, session } = protectedSession;
 		const pasted = "postgres://app:pmovmskb128-public@primary postgres://ro:pmovmskb128-public@replica";
 		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
-		const showHookSelector = vi.fn(async (_title: string) => "Not a secret");
-		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
+		const showSecretPastePrompt = vi.fn(async (_question: SecretPasteQuestion): Promise<SecretPasteAnswer> => ({
+			kind: "plain",
+		}));
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showSecretPastePrompt } });
 		const controller = new InputController(t.ctx);
 		controller.setupKeyHandlers();
 		controller.setupEditorSubmitHandler();
@@ -214,7 +219,7 @@ describe("InputController protected paste", () => {
 		t.paste(pasted);
 		t.press("enter");
 		await submitted;
-		expect(showHookSelector).toHaveBeenCalledTimes(1);
+		expect(showSecretPastePrompt).toHaveBeenCalledTimes(1);
 		expect(onInputCallback.mock.calls[0]?.[0].text).toBe(pasted);
 		expect(session.obfuscator?.getNamedSecrets() ?? []).toEqual([]);
 	});

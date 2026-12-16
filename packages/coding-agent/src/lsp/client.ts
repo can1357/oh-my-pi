@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	isEnoent,
 	isRecord,
@@ -994,10 +995,69 @@ async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Pr
 	return checkout;
 }
 
+/**
+ * The object store a git checkout reads: the one it borrows through `objects/info/alternates`
+ * (an isolated copy such as an ovnfs checkout), else its common dir's own. Linked worktrees
+ * share a common dir, so every checkout of one repository names the same store.
+ */
+async function gitObjectStore(dir: string): Promise<string | undefined> {
+	const commonDir = vcs.gitInfo(dir)?.commonDir;
+	if (!commonDir) return undefined;
+	const objects = path.join(commonDir, "objects");
+	let alternates = "";
+	try {
+		alternates = await Bun.file(path.join(objects, "info", "alternates")).text();
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const borrowed = alternates
+		.split("\n")
+		.map(line => line.trim())
+		.find(line => line.length > 0 && !line.startsWith("#"));
+	return realPathOf(borrowed ? path.resolve(objects, borrowed) : objects);
+}
+
+/**
+ * Root for a client serving `filePath` in place of `client`: the checkout holding the file when
+ * `client`'s server cannot be told about it ({@link unservedCheckout}) and it is another checkout
+ * of the repository holding the client's root (a linked worktree, or a copy borrowing its objects).
+ * Where the client's root is a subdirectory of its checkout, the same subdirectory of the other
+ * checkout, when it holds the file. Unrelated checkouts get none: no server is started for them.
+ */
+async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
+	const checkout = await unservedCheckout(client, filePath);
+	if (!checkout) return undefined;
+	const cwd = await realPathOf(client.cwd);
+	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
+	if (!ownStore || ownStore !== otherStore) return undefined;
+	const ownRoot = await findRepoRoot(cwd);
+	const mirrored = ownRoot ? path.join(checkout, path.relative(ownRoot, cwd)) : checkout;
+	return isPathInsideWorkspace(await realPathOf(filePath), mirrored) ? mirrored : checkout;
+}
+
+/**
+ * The client for `config` to serve `filePath` with: the one rooted at `cwd`, or one rooted at the
+ * file's checkout when that is another checkout of the same repository the server cannot load
+ * ({@link siblingCheckoutRoot}). The checkout's client is idle-reaped like any other.
+ */
+export async function getClientForFile(
+	config: ServerConfig,
+	cwd: string,
+	filePath: string,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	const client = await getOrCreateClient(config, cwd, undefined, signal);
+	const root = await siblingCheckoutRoot(client, filePath);
+	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+}
+
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
 	const resolved = await realPathOf(filePath);
-	return resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+	if (resolved === filePath) return filePath;
+	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
+	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
+	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**

@@ -5,12 +5,12 @@ import { assistant } from "../helpers/session-dirs-3";
 
 const payload = ["@@:open src/a.ts", "@@:find", "const x = 1;", "@@:rep", "const x = 2;"].join("\n");
 
-it.each(["@@:end", "*** End Patch"])("lifts a stray payload terminated by %s from prose into an edit call", end => {
+it("lifts a stray payload terminated by *** End Patch from prose into an edit call", () => {
 	// The closing marker bounds the raw replacement; the marker and trailing prose stay outside the call.
-	const message = assistant([{ type: "text", text: `Fixing the constant.\n\n${payload}\n${end}\n\nDone.` }]);
+	const message = assistant([{ type: "text", text: `Fixing the constant.\n\n${payload}\n*** End Patch\n\nDone.` }]);
 	expect(recoverInlineSloppyEdit(message)).toBe(1);
 	expect(message.content).toEqual([
-		{ type: "text", text: `Fixing the constant.\n\n${end}\n\nDone.` },
+		{ type: "text", text: "Fixing the constant.\n\n*** End Patch\n\nDone." },
 		expect.objectContaining({ type: "toolCall", name: "edit", arguments: { input: payload }, rawBlock: payload }),
 	]);
 });

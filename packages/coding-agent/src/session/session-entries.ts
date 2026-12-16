@@ -30,6 +30,13 @@ export const SESSION_TITLE_SLOT_ENTRY_TYPE = "title";
 
 export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
 
+/**
+ * Custom entry holding a folded request head (system prompt and pinned tool specs), written ahead
+ * of the model call that first sends it, so a resumed transcript keeps sending its bytes. Replay
+ * state only: exports leave its data out.
+ */
+export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
+
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 

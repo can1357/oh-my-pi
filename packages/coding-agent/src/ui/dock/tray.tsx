@@ -21,7 +21,7 @@
  *
  * Events: `tray.peek=<ref>` opens (or, empty, closes) the closer look —
  * handled here; `tray.open`, `tray.thread`, `tray.stop`, `tray.kill`,
- * `agent.steer`, `tray.retry`, `tray.dismiss`, `fleet.tape`, `jobs.open` and
+ * `agent.steer`, `tray.retry`, `tray.dismiss`, `tray.dismiss_all`, `fleet.tape`, `jobs.open` and
  * `agents.open` (the agent hub, which the tray says it opens with `hub`, for a
  * host that shows no tray) go to {@link TrayModel.onAction}. A text terminal
  * draws nothing.
