@@ -7,12 +7,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
+import { readRgba } from "@oh-my-pi/pi-utils/image-pixels";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { WRAPPED_GIF_WORKER_ARG } from "../cli/worker-selectors";
 import { buildWrappedCards, WRAPPED_TRANSITION_MS, type WrappedCard } from "../modes/view-model/overlays/wrapped";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES, normalizeToolName } from "../tools/builtin-names";
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { readRgba } from "../utils/image-resize";
 import {
 	WRAPPED_ENTRANCE_MS,
 	WRAPPED_SCENE_HEIGHT,

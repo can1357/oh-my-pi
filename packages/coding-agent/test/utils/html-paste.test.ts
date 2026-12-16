@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { htmlToPaste, withoutBlankImages } from "@oh-my-pi/pi-coding-agent/utils/html-paste";
-import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 
 const PNG = "iVBORw0KGgo=";
 /** A page's stand-in for an image it has not loaded: one flat grey as lossy WebP, a few levels uneven once decoded. */

@@ -60,6 +60,7 @@ import {
 	kittyVirtualPlace,
 } from "./kitty";
 import { type SixelEncoder, sixelBackground } from "./sixel";
+import { thumbnailPng, type ThumbnailSize } from "./thumbnail";
 
 /** Images drawn at once unless configured otherwise. */
 export const DEFAULT_IMAGE_BUDGET = 8;
@@ -90,17 +91,7 @@ export interface ImageRequest extends ImageBounds {
 	 */
 	readonly cells?: boolean;
 	/** A bordered thumbnail. Kitty still requires placeholders. Raster protocols cache the fitted PNG or SIXEL. */
-	readonly thumbnail?: {
-		readonly columns: number;
-		readonly rows: number;
-		readonly png: (
-			bytes: Uint8Array,
-			width: number,
-			height: number,
-			displayWidth: number,
-			background?: number,
-		) => Promise<Uint8Array>;
-	};
+	readonly thumbnail?: ThumbnailSize;
 }
 
 /** What the rows show. */
@@ -314,7 +305,7 @@ export class TerminalImages {
 				const data =
 					protocol === "iterm" && !thumbnail
 						? source.data
-						: this.#raster(entry, box, background, thumbnail, box.columns * cell.w)();
+						: this.#raster(entry, box, background, thumbnail ? box.columns * cell.w : undefined)();
 				if (data === undefined) return { rows: reservedRows(box.rows), columns: box.columns, state: "pending" };
 				if (data === null) return fallback();
 				const sequence = protocol === "iterm" ? itermImage(data, box.columns, box.rows, caps.multiplexer) : data;
@@ -535,10 +526,9 @@ export class TerminalImages {
 		entry: Entry,
 		box: ImageBox,
 		background: number | undefined,
-		thumbnail: ImageRequest["thumbnail"],
-		displayWidth: number,
+		displayWidth: number | undefined,
 	): RasterResult {
-		const key = `${box.widthPx}x${box.heightPx}@${background ?? "iterm"}${thumbnail ? `:${displayWidth}` : ""}`;
+		const key = `${box.widthPx}x${box.heightPx}@${background ?? "iterm"}:${displayWidth ?? "full"}`;
 		const known = entry.rasters.get(key);
 		if (known) return known;
 		const result: RasterResult = signal<string | null | undefined>(undefined);
@@ -551,7 +541,8 @@ export class TerminalImages {
 		const blob = entry.source.blob ? getBlob(entry.source.blob) : undefined;
 		const bytes = blob?.bytes ?? Buffer.from(entry.source.data, "base64");
 		const encode = async () => {
-			const raster = thumbnail ? await thumbnail.png(bytes, widthPx, heightPx, displayWidth, background) : bytes;
+			const raster =
+				displayWidth === undefined ? bytes : await thumbnailPng(bytes, widthPx, heightPx, displayWidth, background);
 			return background === undefined ? raster.toBase64() : this.#encodeSixel(raster, widthPx, heightPx, background);
 		};
 		const encoding = encode().then(

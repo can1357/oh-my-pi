@@ -9,7 +9,8 @@
  * text in `muted`, cut to the width, in the rows the picture would take.
  */
 import type { TspExtent, TspImageProps } from "@oh-my-pi/pi-wire";
-import type { ImageRequest, ImageRows } from "../../driver/images/store";
+import type { ImageRows } from "../../driver/images/store";
+import type { ThumbnailSize } from "../../driver/images/thumbnail";
 import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
@@ -65,7 +66,7 @@ export interface Picture {
 export function pictureRows(
 	picture: Picture,
 	cx: PaintContext,
-	options: { readonly label: string; readonly cells?: boolean; readonly thumbnail?: ImageRequest["thumbnail"] },
+	options: { readonly label: string; readonly cells?: boolean; readonly thumbnail?: ThumbnailSize },
 ): ImageRows | undefined {
 	const fallback = truncate(options.label, cx.width);
 	const entry = picture.blob ? getBlob(picture.blob) : undefined;
@@ -83,7 +84,9 @@ export function pictureRows(
 		{
 			key: picture.blob,
 			blob: picture.blob,
-			data: base64Of(entry),
+			get data() {
+				return base64Of(entry);
+			},
 			mime: entry.mime,
 			widthPx: picture.w,
 			heightPx: picture.h,

@@ -1,7 +1,15 @@
 import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
 import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
-import { encodeRawPng } from "./png-encode";
+import {
+	centeredPng,
+	premultipliedPng,
+	readPngHeaderDimensions,
+	readRgba,
+	resizeRgba,
+	type RgbaPixels,
+} from "@oh-my-pi/pi-utils/image-pixels";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 
 export interface ImageResizeOptions {
 	maxWidth?: number;
@@ -75,105 +83,6 @@ function readUint16BE(buffer: Uint8Array, offset: number): number {
 	return (buffer[offset] << 8) | buffer[offset + 1];
 }
 
-function readUint32BE(buffer: Uint8Array, offset: number): number {
-	return ((buffer[offset] << 24) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 8) | buffer[offset + 3]) >>> 0;
-}
-
-function readPngHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | undefined {
-	if (buffer.length < 24) return undefined;
-	if (
-		buffer[0] !== 0x89 ||
-		buffer[1] !== 0x50 ||
-		buffer[2] !== 0x4e ||
-		buffer[3] !== 0x47 ||
-		buffer[4] !== 0x0d ||
-		buffer[5] !== 0x0a ||
-		buffer[6] !== 0x1a ||
-		buffer[7] !== 0x0a
-	) {
-		return undefined;
-	}
-	if (readUint32BE(buffer, 8) !== 13) return undefined;
-	if (buffer[12] !== 0x49 || buffer[13] !== 0x48 || buffer[14] !== 0x44 || buffer[15] !== 0x52) return undefined;
-	const width = readUint32BE(buffer, 16);
-	const height = readUint32BE(buffer, 20);
-	if (width === 0 || height === 0) return undefined;
-	return { width, height, mimeType: "image/png" };
-}
-
-/**
- * Whether `input`'s container can hold translucent pixels: anything but a JPEG or a PNG
- * without an alpha channel or `tRNS` transparency.
- */
-function mayHaveAlpha(input: Uint8Array): boolean {
-	if (input[0] === 0xff && input[1] === 0xd8) return false;
-	if (!readPngHeaderDimensions(input)) return true;
-	const colorType = input[25];
-	if (colorType === 4 || colorType === 6) return true;
-	for (let offset = 33; offset + 8 <= input.length; offset += 12 + readUint32BE(input, offset)) {
-		const type = String.fromCharCode(...input.subarray(offset + 4, offset + 8));
-		if (type === "tRNS") return true;
-		if (type === "IDAT") return false;
-	}
-	return false;
-}
-
-/** 8-bit RGBA pixels, row-major. */
-export interface RgbaPixels {
-	width: number;
-	height: number;
-	pixels: Uint8Array;
-}
-
-/**
- * `image`'s pixels as RGBA (opaque when it decodes to RGB). `Bun.Image` has no raw output,
- * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
- * other layout.
- */
-export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
-	const png = (await image.png({ compressionLevel: 0 }).bytes()) as Uint8Array<ArrayBuffer>;
-	const width = readUint32BE(png, 16);
-	const height = readUint32BE(png, 20);
-	const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
-	if (!channels || png[24] !== 8 || png[28] !== 0) return undefined;
-	// Bun emits many small IDAT chunks. The PNG is private to this readback; gather
-	// their zlib stream in its own buffer, always writing behind the next chunk.
-	let length = 0;
-	for (let offset = 33; offset + 12 <= png.length;) {
-		const size = readUint32BE(png, offset);
-		if (readUint32BE(png, offset + 4) === 0x49444154) {
-			png.copyWithin(length, offset + 8, offset + 8 + size);
-			length += size;
-		}
-		offset += 12 + size;
-	}
-	const stride = width * channels;
-	// This is our native encoder's zlib stream, not untrusted input. Skip its
-	// two-byte header and four-byte Adler-32 footer for one-shot raw inflate.
-	const raw = Bun.inflateSync(png.subarray(2, length - 4), { library: "libdeflate" });
-	if (raw.length !== (stride + 1) * height) return undefined;
-	if (channels === 4) {
-		for (let y = 0; y < height; y++) {
-			const row = y * (stride + 1);
-			if (raw[row] !== 0) return undefined;
-			raw.copyWithin(y * stride, row + 1, row + 1 + stride);
-		}
-		return { width, height, pixels: raw.subarray(0, height * stride) };
-	}
-	const pixels = new Uint8Array(width * 4 * height);
-	let out = 0;
-	for (let row = 0; row < raw.length; row += stride + 1) {
-		if (raw[row] !== 0) return undefined;
-		for (let i = row + 1, end = i + stride; i < end; i += 3) {
-			pixels[out++] = raw[i];
-			pixels[out++] = raw[i + 1];
-			pixels[out++] = raw[i + 2];
-			pixels[out++] = 255;
-		}
-	}
-	return { width, height, pixels };
-}
-
 /** Base64 length past which {@link isBlankImage} skips decoding: one colour compresses far smaller in every web format. */
 const BLANK_IMAGE_MAX_BASE64 = 64 * 1024;
 /**
@@ -243,10 +152,10 @@ function isLossy(bytes: Uint8Array): boolean {
 }
 
 /** Whether `bytes` hold more than one frame: an APNG, an animated WebP, or a GIF with several images. */
-function isAnimated(bytes: Uint8Array): boolean {
+function isAnimated(bytes: Buffer): boolean {
 	if (readPngHeaderDimensions(bytes)) {
 		// An APNG declares its animation (`acTL`) before its first image data.
-		for (let offset = 8; offset + 8 <= bytes.length; offset += 12 + readUint32BE(bytes, offset)) {
+		for (let offset = 8; offset + 8 <= bytes.length; offset += 12 + bytes.readUInt32BE(offset)) {
 			const type = fourcc(bytes, offset + 4);
 			if (type === "acTL") return true;
 			if (type === "IDAT") return false;
@@ -291,33 +200,7 @@ export async function squareImagePng(input: Uint8Array, side: number): Promise<U
 	const scale = side / Math.max(width, height);
 	const scaledWidth = Math.max(1, Math.min(side, Math.round(width * scale)));
 	const scaledHeight = Math.max(1, Math.min(side, Math.round(height * scale)));
-	const premultiplied = mayHaveAlpha(input) ? await premultipliedPng(input) : undefined;
-	const resized = await readRgba(new Bun.Image(premultiplied ?? input).resize(scaledWidth, scaledHeight));
-	if (!resized) throw new Error("squareImagePng: the resized image did not read back as RGB(A)");
-	if (premultiplied) unpremultiply(resized.pixels);
-	return padRgba(resized, side, side, "transparent");
-}
-
-/** Fit to the displayed rectangle, then map to the terminal's raster pixels. */
-export async function thumbnailPng(
-	input: Uint8Array,
-	width: number,
-	height: number,
-	displayWidth: number,
-	background?: number,
-): Promise<Uint8Array> {
-	// Cell sizes are terminal reports. Bound the allocation independently of the source.
-	if (width * height > 1024 * 1024) throw new RangeError("Thumbnail exceeds one megapixel");
-	const image = new Bun.Image(input);
-	const size = await image.metadata();
-	// SIXEL drops an incomplete bottom band. Reserve matching space at the top to keep the image centred.
-	const margin = background !== undefined && height >= 6 ? height % 6 : 0;
-	const scale = Math.min(1, displayWidth / size.width, (height - 2 * margin) / size.height);
-	const w = Math.max(1, Math.round((size.width * scale * width) / displayWidth));
-	const h = Math.max(1, Math.round(size.height * scale));
-	const resized = await readRgba(image.resize(w, h));
-	if (!resized) throw new Error("Could not decode thumbnail pixels");
-	return padRgba(resized, width, height, background ?? "transparent");
+	return centeredPng(await resizeRgba(input, scaledWidth, scaledHeight), side, side, "transparent");
 }
 
 /**
@@ -327,35 +210,6 @@ export async function thumbnailPng(
  */
 export async function decodePixels(bytes: Uint8Array, maxSide: number): Promise<RgbaPixels | undefined> {
 	return readRgba(new Bun.Image(bytes).resize(maxSide, maxSide, { fit: "inside", withoutEnlargement: true }));
-}
-
-/**
- * `input` with its color premultiplied by alpha, as an uncompressed PNG for `Bun.Image` to
- * resample, when some pixel is translucent; `undefined` when every pixel is opaque.
- */
-async function premultipliedPng(input: Uint8Array): Promise<Uint8Array | undefined> {
-	const source = await readRgba(new Bun.Image(input));
-	if (!source) return undefined;
-	const { pixels } = source;
-	let translucent = false;
-	for (let i = 0; i < pixels.length; i += 4) {
-		const alpha = pixels[i + 3];
-		if (alpha === 255) continue;
-		translucent = true;
-		for (let c = i; c < i + 3; c++) pixels[c] = Math.round((pixels[c] * alpha) / 255);
-	}
-	return translucent ? encodeRawPng(pixels, source.width, source.height, 4, 0) : undefined;
-}
-
-/** Undoes premultiplication on resampled RGBA; a channel the kernel's overshoot left above alpha clamps to full. */
-function unpremultiply(pixels: Uint8Array): void {
-	for (let i = 0; i < pixels.length; i += 4) {
-		const alpha = pixels[i + 3];
-		if (alpha === 255) continue;
-		for (let c = i; c < i + 3; c++) {
-			pixels[c] = alpha === 0 ? 0 : Math.min(255, Math.round((pixels[c] * 255) / alpha));
-		}
-	}
 }
 
 function isJpegStartOfFrame(marker: number): boolean {
@@ -593,7 +447,7 @@ export async function resizeImage(
 			};
 		}
 
-		const premultiplied = mayHaveAlpha(inputBuffer) ? await premultipliedPng(inputBuffer) : undefined;
+		const premultiplied = await premultipliedPng(inputBuffer);
 		const translucent = premultiplied !== undefined;
 		// No lossy format keeps a translucent image's alpha once WebP is excluded.
 		const lossy = !(translucent && opts.excludeWebP);
@@ -605,9 +459,7 @@ export async function resizeImage(
 				const image = new Bun.Image(inputBuffer).resize(width, height);
 				return (compressionLevel === undefined ? image.png() : image.png({ compressionLevel })).bytes();
 			}
-			const resized = await readRgba(new Bun.Image(premultiplied).resize(width, height));
-			if (!resized) throw new Error("resizeImage: a translucent resize lost its alpha channel");
-			unpremultiply(resized.pixels);
+			const resized = await resizeRgba(inputBuffer, width, height, premultiplied);
 			return encodeRawPng(resized.pixels, width, height, 4, compressionLevel);
 		}
 
@@ -843,7 +695,7 @@ async function fitImageBytes(
 	} else {
 		const source = await readRgba(resized);
 		if (!source) throw new Error("fitImage: the resized image did not read back as RGBA");
-		png = padRgba(source, canvasWidth, canvasHeight, "corner");
+		png = centeredPng(source, canvasWidth, canvasHeight, "corner");
 	}
 
 	let encoded = png;
@@ -866,37 +718,6 @@ async function fitImageBytes(
 			right: (left + scaledWidth) / canvasWidth,
 		},
 	};
-}
-
-/** Centre `source` on a canvas with transparent padding, its corner colour or a terminal background. */
-function padRgba(
-	source: RgbaPixels,
-	width: number,
-	height: number,
-	background: "corner" | "transparent" | number,
-): Uint8Array {
-	const left = (width - source.width) >> 1;
-	const top = (height - source.height) >> 1;
-	const canvas = new Uint8Array(width * height * 4);
-	if (background === "corner") {
-		// Both views use platform byte order, so the fill keeps the pixel's channel order.
-		new Uint32Array(canvas.buffer).fill(new Uint32Array(source.pixels.slice(0, 4).buffer)[0]);
-	}
-	const stride = source.width * 4;
-	for (let y = 0; y < source.height; y++) {
-		canvas.set(source.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * width + left) * 4);
-	}
-	if (typeof background === "number") {
-		// Some SIXEL clients fill transparent holes with a palette colour. The encoder handles partial alpha.
-		for (let i = 0; i < canvas.length; i += 4) {
-			if (canvas[i + 3] !== 0) continue;
-			canvas[i] = background >> 16;
-			canvas[i + 1] = (background >> 8) & 255;
-			canvas[i + 2] = background & 255;
-			canvas[i + 3] = 255;
-		}
-	}
-	return encodeRawPng(canvas, width, height, 4);
 }
 
 /**
