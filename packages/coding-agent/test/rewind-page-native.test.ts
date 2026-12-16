@@ -274,7 +274,7 @@ describe("native rewind page and session reset", () => {
 		expect(hasRole(ui, reply, "omp.turn.usage")).toBe(true);
 	});
 
-	it("shows the welcome card again over the first line of a new session", async () => {
+	it("shows the welcome card again, without the old lines, in a new session", async () => {
 		// The mode's own frame: it shows the welcome card (the shared test frame starts quiet).
 		fixture.useWelcomeFrame();
 		await using ui = await nativeShell(fixture.mode.shell);
@@ -282,9 +282,7 @@ describe("native rewind page and session reset", () => {
 		expect(ui.surface("inline")?.main.map(sig)).toEqual(["spacer", "card:omp.welcome", "spacer", "text"]);
 		await fixture.mode.handleClearCommand();
 
-		const main = ui.surface("inline")!.main;
-		expect(main.map(sig)).toEqual(["spacer", "card:omp.welcome", "spacer", "spacer", "text"]);
-		expect(textOf(ui, main[4]!)).toContain("New session started");
+		expect(ui.surface("inline")!.main.map(sig)).toEqual(["spacer", "card:omp.welcome", "spacer"]);
 	});
 });
 

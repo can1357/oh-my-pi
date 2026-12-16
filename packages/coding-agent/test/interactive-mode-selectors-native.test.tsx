@@ -1,12 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * What the inline selectors and hook dialogs send a Tern terminal: each replaces the composer in
- * the dock, as a card there or as a `picker` Tern hoists into `layer`, and the composer comes back
- * when it closes.
+ * What the inline selectors and hook dialogs send a Tern terminal: the composer stays in the dock
+ * under each, which is a card over it (`omp.dock.dialog`, the composer folded while the card holds
+ * the keys) or a `picker` Tern hoists into `layer`, and the composer opens again when it closes.
  */
 import { describe, expect, it, vi } from "bun:test";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { DEBUG_TOOLS } from "../src/debug/menu";
+import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
+import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
@@ -14,9 +14,28 @@ import { TreeSelector, type TreeSelectorNode } from "../src/ui/overlays/pickers/
 import { nativeShell } from "./helpers/native-shell";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
-/** The lookup of the native-shell helper these checks read the document through. */
+/** A node as the native-shell helper hands it out. */
+interface NativeRecord {
+	readonly id: string;
+	readonly parent: string | null;
+	readonly p: Record<string, unknown>;
+}
+
+/** The lookups of the native-shell helper these checks read the document through. */
 interface NativeDocument {
-	node(kind: string, key?: string): { parent: string | null; p: Record<string, unknown> };
+	node(kind: string, key?: string): NativeRecord;
+	get(id: string): NativeRecord;
+	tree(id: string): TspNode;
+}
+
+/** The first node of `kind` under (or at) `node`. */
+function find(node: TspNode, kind: string): TspNode | undefined {
+	if (node.k === kind) return node;
+	for (const child of node.c ?? []) {
+		const found = find(child, kind);
+		if (found) return found;
+	}
+	return undefined;
 }
 
 const DOWN = "\x1b[B";
@@ -49,53 +68,95 @@ describe("inline selectors in a Tern terminal", () => {
 			return false;
 		}
 	};
-	/** The picker Tern holds: hoisted into `layer`, with the composer out of the dock. */
+	/** The composer's column (its editor's line's parent), which stays in the dock under every dialog. */
+	const composer = (ui: NativeDocument): NativeRecord => ui.get(ui.get(ui.node("editor", "input").parent!).parent!);
+	/** The picker Tern holds: hoisted into `layer`, over the composer, which stays open under it. */
 	const sheet = (ui: NativeDocument): TspPickerProps => {
 		const picker = ui.node("picker");
 		expect(picker.parent).toBe("layer");
-		expect(has(ui, "editor")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
 		return picker.p as TspPickerProps;
 	};
+	/**
+	 * The dialog Tern draws over the composer: wrapped in `omp.dock.dialog` in the composer's column, before
+	 * it, the composer folded under it.
+	 */
+	const overComposer = (ui: NativeDocument): TspNode => {
+		const wrapper = ui.node("col", "dialog");
+		expect(wrapper.p.role).toBe("omp.dock.dialog");
+		expect(wrapper.parent).toBe(composer(ui).parent);
+		expect(composer(ui).p.folded).toBe(true);
+		const [dialog] = ui.tree(wrapper.id).c ?? [];
+		return dialog!;
+	};
 
-	it("/debug is a titled card in the composer's place: keys move and filter its list, Escape restores the composer", async () => {
+	/** The key of the debug menu's row for tool `id` (its place in the menu). */
+	const debugRow = (id: DebugTool): string => String(DEBUG_TOOLS.findIndex(tool => tool.id === id));
+
+	it("/debug is the hook select card over the folded composer: keys move and filter its list, Escape opens the composer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
-		expect(has(ui, "editor")).toBe(true);
 		await h.mode.showDebugSelector();
 
-		const card = ui.node("card");
-		expect(card.id.startsWith("dock/")).toBe(true);
-		expect(card.p).toMatchObject({ role: "omp.overlay", head: "Debug Tools" });
+		const select = overComposer(ui);
+		expect(select.p).toMatchObject({ role: "omp.overlay.hook-select" });
+		expect(find(select, "text")!.p).toMatchObject({ role: "omp.hook-select.title", spans: [{ t: "Debug Tools" }] });
 		expect(has(ui, "picker")).toBe(false);
-		expect(has(ui, "editor")).toBe(false);
 		const list = () => ui.node("list", "list");
-		expect(list().p).toMatchObject({ empty: "No items", max: { lines: 7 } });
 		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
-		expect(list().p.selected).toBe(ui.node("item", "open-artifacts").id);
-		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Type to search" }]);
+		expect(list().p.selected).toBe(ui.node("item", debugRow("open-artifacts")).id);
 
 		ui.type(DOWN);
-		expect(list().p.selected).toBe(ui.node("item", "performance").id);
+		expect(list().p.selected).toBe(ui.node("item", debugRow("performance")).id);
 		ui.type("log");
 		expect(list().p.filter).toBe("log");
-		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Search: log" }]);
+		expect(ui.node("text", "search").p.spans).toEqual([{ t: "Search: ", s: "dim" }, { t: "log" }]);
 		expect(list().c.length).toBeLessThan(DEBUG_TOOLS.length);
-		expect(list().c).toContain(ui.node("item", "logs").id);
+		expect(list().c).toContain(ui.node("item", debugRow("logs")).id);
 
 		ui.type(ESCAPE);
-		expect(has(ui, "card")).toBe(false);
-		expect(has(ui, "editor")).toBe(true);
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
 	});
 
 	it("/debug runs the tool a click on its row names and gives the composer back", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		await h.mode.showDebugSelector();
 		const blocks = h.mode.shell.transcript.blocks().length;
-		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: "terminal" });
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: debugRow("terminal") });
 		await Bun.sleep(0);
 
-		expect(has(ui, "card")).toBe(false);
-		expect(has(ui, "editor")).toBe(true);
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
 		expect(h.mode.shell.transcript.blocks().length).toBeGreaterThan(blocks);
+	});
+
+	it("/debug closes once a click on the folded composer takes the keys back: a menu, not a question", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showDebugSelector();
+		overComposer(ui);
+
+		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("editor", "input").id });
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
+		ui.type("x");
+		expect(ui.node("editor", "input").p.text).toBe("x");
+	});
+
+	it("a click on the folded composer gives it the keys under a dialog, which stays; the dialog takes them back", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		const picked = h.mode.showHookSelector("Pick a fruit", ["Apple", "Banana"]);
+		overComposer(ui);
+
+		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("editor", "input").id });
+		expect(composer(ui).p.folded).toBeUndefined();
+		expect(ui.node("col", "dialog").p.role).toBe("omp.dock.dialog");
+		ui.type("x");
+		expect(ui.node("editor", "input").p.text).toBe("x");
+
+		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("list", "list").id });
+		expect(composer(ui).p.folded).toBe(true);
+		ui.type(ENTER);
+		expect(await picked).toBe("Apple");
 	});
 
 	it("/login marks a provider without a credential as not signed in, not as failed", async () => {
@@ -183,7 +244,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(String(h.session.configuredThinkingLevel())).toBe(target.id);
 	});
 
-	it("history search, the session tree and the reset picker are hoisted pickers in the composer's place", async () => {
+	it("history search, the session tree and the reset picker are hoisted pickers over the open composer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		const entries = [
 			{ id: 1, prompt: "first prompt", created_at: 1_700_000_000 },
@@ -253,8 +314,9 @@ describe("inline selectors in a Tern terminal", () => {
 		]);
 		// The selected tool result previews as what `/copy` would take: named by its tool, output as code.
 		expect(treeSheet.selected).toBe("result");
-		expect(ui.node("text").p).toMatchObject({ role: "omp.picker.title", text: "Bash result" });
-		expect(ui.node("code").p).toMatchObject({ text: "alpha\nbeta", wrap: true });
+		const preview = ui.tree(ui.node("picker").id);
+		expect(find(preview, "text")!.p).toMatchObject({ role: "omp.picker.title", text: "Bash result" });
+		expect(find(preview, "code")!.p).toMatchObject({ text: "alpha\nbeta", wrap: true });
 		tree.close();
 
 		const reset = h.mode.showEditorAreaDialog(() => (
@@ -280,25 +342,25 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "editor")).toBe(true);
 	});
 
-	it("a hook select is a hoisted picker; an inline one is a dock card whose row click answers", async () => {
+	it("a hook select is a button-less card over the folded composer whose keys and row clicks answer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
-		const plain = h.mode.showHookSelector("Pick a fruit", ["Apple", "Banana"]);
-		expect(sheet(ui)).toMatchObject({ title: "Pick a fruit", size: "md", noun: "options" });
+		const keyed = h.mode.showHookSelector("Pick a fruit\nRipe ones only", ["Apple", "Banana"]);
+		const select = overComposer(ui);
+		expect(select.p).toMatchObject({ role: "omp.overlay.hook-select" });
+		expect(find(select, "text")!.p).toMatchObject({ role: "omp.hook-select.title", spans: [{ t: "Pick a fruit" }] });
+		expect(find(select, "list")!.p).toMatchObject({ role: "omp.hook-select.options" });
+		expect(find(select, "button")).toBeUndefined();
+		expect(has(ui, "picker")).toBe(false);
 		ui.type(DOWN);
 		ui.type(ENTER);
-		expect(await plain).toBe("Banana");
-		expect(has(ui, "editor")).toBe(true);
+		expect(await keyed).toBe("Banana");
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
 
-		const inline = h.mode.showHookSelector("Save where?", ["Project", "Global"], { inline: true });
-		const card = ui.node("card");
-		expect(card.id.startsWith("dock/")).toBe(true);
-		expect(card.p).toMatchObject({ role: "omp.overlay.hook-select", head: "Save where?" });
-		expect(has(ui, "picker")).toBe(false);
-		expect(has(ui, "editor")).toBe(false);
+		const clicked = h.mode.showHookSelector("Save where?", ["Project", "Global"]);
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: "1" });
-		expect(await inline).toBe("Global");
-		expect(has(ui, "card")).toBe(false);
-		expect(has(ui, "editor")).toBe(true);
+		expect(await clicked).toBe("Global");
+		expect(composer(ui).p.folded).toBeUndefined();
 	});
 
 	it("/secrets add rejects an inline value and doesn't display a short value supplied as its name", async () => {
@@ -333,30 +395,49 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(await input).toBe("🔑Xbc");
 	});
 
-	it("a hook confirm answers from its picker; hook input and editor take the composer's place with the keyboard", async () => {
+	it("a hook confirm asks with its answers as buttons, Yes the default; ←/→ move it, a click answers", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		const confirm = h.mode.showHookConfirm("Delete?", "This cannot be undone.");
-		expect(sheet(ui)).toMatchObject({ title: "Delete?", subtitle: "This cannot be undone." });
+		const question = overComposer(ui);
+		expect(question.p).toMatchObject({ role: "omp.overlay.hook-confirm" });
+		expect(find(question, "list")).toBeUndefined();
+		// Rightmost first: No, then the default Yes.
+		expect(ui.node("button", "pick:1").p).toMatchObject({ text: "No" });
+		expect(ui.node("button", "pick:0").p).toMatchObject({ text: "Yes", variant: "primary" });
 		ui.type(ENTER);
 		expect(await confirm).toBe(true);
 
+		const moved = h.mode.showHookConfirm("Delete?", "This cannot be undone.");
+		ui.type("\x1b[D");
+		expect(ui.node("button", "pick:1").p).toMatchObject({ variant: "primary" });
+		ui.type(ENTER);
+		expect(await moved).toBe(false);
+
+		const clicked = h.mode.showHookConfirm("Delete?", "This cannot be undone.");
+		ui.click("button", "pick:0");
+		expect(await clicked).toBe(true);
+		expect(composer(ui).p.folded).toBeUndefined();
+	});
+
+	it("hook input and editor sit over the folded composer with the keyboard; the draft waits under them", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		h.mode.composer.setText("draft");
 		const input = h.mode.showHookInput("Name the thing", "e.g. widget");
-		const field = ui.node("input");
-		expect(field.id.startsWith("dock/")).toBe(true);
-		expect(has(ui, "editor")).toBe(false);
+		expect(find(overComposer(ui), "input")).toBeDefined();
 		ui.type("gadget");
 		expect(ui.node("input").p.text).toBe("gadget");
 		ui.type(ENTER);
 		expect(await input).toBe("gadget");
-		expect(has(ui, "editor")).toBe(true);
+		expect(composer(ui).p.folded).toBeUndefined();
+		expect(ui.node("editor", "input").p.text).toBe("draft");
 
 		const editor = h.mode.showHookEditor("Describe the thing", "first line");
-		const area = ui.node("editor");
-		expect(area.id.startsWith("dock/")).toBe(true);
+		const area = find(overComposer(ui), "editor")!;
 		// The editor may fill the pane less the rows its chrome and the status rows take.
 		expect(area.p).toMatchObject({ text: "first line", maxLines: Math.max(3, h.mode.shell.size().rows - 12) });
 		ui.type(ESCAPE);
 		expect(await editor).toBeUndefined();
-		expect(ui.node("editor").p.text).toBe("");
+		expect(ui.node("editor", "input").p.text).toBe("draft");
+		expect(composer(ui).p.folded).toBeUndefined();
 	});
 });

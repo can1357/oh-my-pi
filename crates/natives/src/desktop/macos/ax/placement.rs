@@ -32,19 +32,35 @@
 //! column is still listed. So does an answer drawn inside the element's frame
 //! that takes no click of its own (a group or text that offers none of
 //! [`CLICK_ACTIONS`]), since nothing else would act on the click. A different
-//! control that covers the element is refused, naming it; an element whose
-//! center alone is covered passes when another point of it reaches it, or when
-//! it is scrolled out of view. A hit-test does not refuse web content: an
+//! control that covers the element is refused, naming it. A mouse click uses
+//! a point that actually reached the control when its center was covered,
+//! and refuses a clipped center without such a point. A semantic press can
+//! reach an off-screen control. It does not refuse web content: an
 //! element hidden there leaves the tree, while Chromium answers a hit-test
 //! from a cache that lags behind the page (a visible dialog button hit-tested
 //! to the web area once), clips the frame of an element scrolled out of view
 //! to a one-point strip at the scroll view's edge, and `WebKit` routes a check
 //! box's label text to the text.
 
+use std::time::Duration;
+
 use crate::desktop::{
 	ax::{AxBounds, normalize_role_macos},
 	error::{CoreResult, DesktopError},
 };
+
+/// The element's action that scrolls it into its view.
+const SCROLL_TO_VISIBLE: &str = "AXScrollToVisible";
+
+/// How long a scrolled element's frame may take to settle inside its view.
+const SCROLL_SETTLE: Duration = Duration::from_millis(500);
+
+/// How often a scrolled element's frame is read again while it settles.
+const SCROLL_POLL: Duration = Duration::from_millis(25);
+
+/// Guidance shared by every refusal of a clipped click.
+const SCROLL_GUIDANCE: &str = "Scroll it into view (el.perform(\"scrolltovisible\") if \
+                               el.actions() offers it) and read the window again";
 
 /// How far up a hit's or an element's ancestry the test looks.
 const MAX_DEPTH: usize = 64;
@@ -104,8 +120,141 @@ pub(super) fn require_shown<P: Placement>(
 	element: &P::Element,
 	hit_test: bool,
 ) -> CoreResult<()> {
-	let Some(window) = app.window(element) else {
+	let Some(window) = shown_window(app, element)? else {
 		return Ok(());
+	};
+	if hit_test && let Some(bounds) = app.bounds(element) {
+		choose_point(app, element, &window, bounds, Route::Action)?;
+	}
+	Ok(())
+}
+
+/// Where a mouse event can reach an element.
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
+	/// A point that reaches it, or that is not judged.
+	At((f64, f64)),
+	/// Its center is scrolled out of its view and no sampled point reaches it.
+	Clipped,
+}
+
+/// A semantic action reaches the element itself; a mouse event must use
+/// the point that passed the hit test, which need not be its center.
+pub(super) fn click_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<(f64, f64)> {
+	match pointer_place(app, element, bounds)? {
+		Place::At(point) => Ok(point),
+		Place::Clipped => Err(clipped_error("nothing was clicked")),
+	}
+}
+
+/// [`click_point`], telling a clipped element apart from other refusals.
+pub(super) fn pointer_place<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<Place> {
+	let Some(window) = shown_window(app, element)? else {
+		return Ok(Place::At(bounds.center()));
+	};
+	choose_point(app, element, &window, bounds, Route::Pointer)
+}
+
+fn clipped_error(outcome: &str) -> DesktopError {
+	DesktopError::ax_failed(format!(
+		"the element is scrolled out of view; {outcome}. {SCROLL_GUIDANCE}"
+	))
+}
+
+/// What scrolling a clipped element into view before a click reads and sends.
+pub(super) trait Scroll: Placement {
+	/// What must not change across the scroll: the element's role, label and
+	/// window. `None` when it cannot be read in full.
+	type Identity: PartialEq;
+	fn identity(&self, element: &Self::Element) -> Option<Self::Identity>;
+	/// Sends `action`, the element's own spelling of `AXScrollToVisible`,
+	/// once; an error when the app refused it or its outcome is unknown.
+	fn scroll(&mut self, element: &Self::Element, action: &str) -> CoreResult<()>;
+	/// Refuses once the user has acted since the call was admitted.
+	fn intervention(&mut self) -> CoreResult<()>;
+	/// Waits `duration`, ending early on cancellation.
+	fn wait(&mut self, duration: Duration) -> CoreResult<()>;
+}
+
+/// Brings a clipped `element` into its view for a pointer click: holds its
+/// identity, sends one scroll, waits up to [`SCROLL_SETTLE`] for its frame to
+/// settle inside its view, then checks the identity again and chooses the
+/// click's point anew. `None` when the element needed no scroll. Nothing is
+/// sent again, and every refusal after the scroll says it may have scrolled.
+pub(super) fn scroll_into_view<S: Scroll>(
+	app: &mut S,
+	element: &S::Element,
+) -> CoreResult<Option<(f64, f64)>> {
+	let Some(bounds) = app.bounds(element) else {
+		return Ok(None);
+	};
+	if pointer_place(app, element, bounds)? != Place::Clipped {
+		return Ok(None);
+	}
+	let Some(action) = app
+		.actions(element)
+		.into_iter()
+		.find(|action| action.eq_ignore_ascii_case(SCROLL_TO_VISIBLE))
+	else {
+		return Err(DesktopError::ax_failed(
+			"the element is scrolled out of view and offers no scroll into view, so nothing was \
+			 clicked; scroll its view with the pointer or keyboard and read the window again, or use \
+			 el.press() if el.actions() offers it",
+		));
+	};
+	let Some(held) = app.identity(element) else {
+		return Err(clipped_error(
+			"its identity could not be read before scrolling, so nothing was sent",
+		));
+	};
+	app.intervention()?;
+	let scrolled = |outcome: &str| {
+		clipped_error(&format!(
+			"it was asked to scroll into view once, but {outcome}, so nothing was clicked; read the \
+			 window again before clicking"
+		))
+	};
+	app.scroll(element, &action)
+		.map_err(|error| scrolled(&format!("the scroll was not confirmed ({})", error.message)))?;
+	let mut waited = Duration::ZERO;
+	let settled = loop {
+		let shown = app
+			.bounds(element)
+			.filter(|bounds| !clipped(app, element, bounds.center()));
+		if shown.is_some() || waited >= SCROLL_SETTLE {
+			break shown;
+		}
+		app.wait(SCROLL_POLL)?;
+		waited += SCROLL_POLL;
+	};
+	let Some(bounds) = settled else {
+		return Err(scrolled("it is still outside its view"));
+	};
+	if app.identity(element).as_ref() != Some(&held) {
+		return Err(DesktopError::stale_ref(
+			"the element was asked to scroll into view once, but it no longer reads as the element \
+			 that was referenced (its role, label or window changed), so nothing was clicked; read \
+			 the window again",
+		));
+	}
+	app.intervention()?;
+	match pointer_place(app, element, bounds)? {
+		Place::At(point) => Ok(Some(point)),
+		Place::Clipped => Err(scrolled("no point of it takes a click yet")),
+	}
+}
+
+fn shown_window<P: Placement>(app: &P, element: &P::Element) -> CoreResult<Option<P::Element>> {
+	let Some(window) = app.window(element) else {
+		return Ok(None);
 	};
 	if behind_sheet(app, element, &window) && !app.chromium() {
 		return Err(DesktopError::ax_failed(
@@ -114,29 +263,48 @@ pub(super) fn require_shown<P: Placement>(
 			 the sheet or close it first",
 		));
 	}
-	if !hit_test {
-		return Ok(());
-	}
-	let Some(bounds) = app.bounds(element) else {
-		return Ok(());
-	};
-	let center = (bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+	Ok(Some(window))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+	Action,
+	Pointer,
+}
+
+fn choose_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	window: &P::Element,
+	bounds: AxBounds,
+	route: Route,
+) -> CoreResult<Place> {
+	let center = bounds.center();
 	let Some(hit) = app.hit(center.0, center.1) else {
-		return Ok(());
+		return Ok(Place::At(center));
 	};
-	if app.window(&hit).is_none_or(|of| of != window) || reaches(app, &hit, element) {
-		return Ok(());
+	if &hit == element || app.window(&hit).is_none_or(|of| &of != window) {
+		return Ok(Place::At(center));
 	}
-	// A column's cell; something inside the element that takes no click of
-	// its own; an element scrolled out of its view, which the press may
-	// scroll to; a part of the element away from its center; or web content.
-	if ((in_column(app, &hit, element) || (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
-		&& listed_under(app, &window, element))
-		|| clipped(app, element, center)
-		|| samples(&bounds).any(|(x, y)| app.hit(x, y).is_some_and(|hit| reaches(app, &hit, element)))
-		|| app.web_content(element)
+	// An ancestor (including the whole window) can list an off-screen
+	// control. That authorizes a semantic press but not clicking the view
+	// that happens to occupy its old position.
+	if route == Route::Pointer && clipped(app, element, center) {
+		return Ok(sample_hit(app, element, &bounds).map_or(Place::Clipped, Place::At));
+	}
+	if reaches(app, &hit, element)
+		|| ((in_column(app, &hit, element)
+			|| (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
+			&& listed_under(app, window, element))
+		|| (route == Route::Action && clipped(app, element, center))
 	{
-		return Ok(());
+		return Ok(Place::At(center));
+	}
+	if let Some(point) = sample_hit(app, element, &bounds) {
+		return Ok(Place::At(point));
+	}
+	if app.web_content(element) && (route == Route::Action || !takes_clicks(app, &hit)) {
+		return Ok(Place::At(center));
 	}
 	let role = app
 		.role(&hit)
@@ -152,6 +320,20 @@ pub(super) fn require_shown<P: Placement>(
 		 takeover: true }})",
 		center.0, center.1
 	)))
+}
+
+/// An alternate point must reach the control or one of its own parts,
+/// not just the containing window or scroll view.
+fn sample_hit<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: &AxBounds,
+) -> Option<(f64, f64)> {
+	samples(bounds).find(|&(x, y)| {
+		app.hit(x, y).is_some_and(|hit| {
+			&hit == element || ancestors(app, &hit).any(|ancestor| &ancestor == element)
+		})
+	})
 }
 
 /// Whether `window` shows a sheet that `element` is not part of: the window
@@ -308,8 +490,13 @@ fn samples(bounds: &AxBounds) -> impl Iterator<Item = (f64, f64)> + '_ {
 
 #[cfg(test)]
 mod tests {
-	use super::{Placement, require_shown};
-	use crate::desktop::{ax::AxBounds, error::ErrorCode};
+	use std::time::Duration;
+
+	use super::{Placement, Scroll, require_shown};
+	use crate::desktop::{
+		ax::AxBounds,
+		error::{CoreResult, ErrorCode},
+	};
 
 	struct Node {
 		parent:  Option<usize>,
@@ -334,9 +521,14 @@ mod tests {
 	/// topmost last.
 	#[derive(Default)]
 	struct App {
-		nodes:    Vec<Node>,
-		hittable: Vec<usize>,
-		chromium: bool,
+		nodes:     Vec<Node>,
+		hittable:  Vec<usize>,
+		chromium:  bool,
+		/// Where a scroll moves a node, after how many polls, and its label
+		/// then.
+		scroll_to: Option<(usize, AxBounds, usize, &'static str)>,
+		scrolls:   usize,
+		waits:     usize,
 	}
 
 	const fn rect(x: f64, y: f64, width: f64, height: f64) -> AxBounds {
@@ -394,6 +586,61 @@ mod tests {
 
 		fn check(&self, element: usize) -> Result<(), (ErrorCode, String)> {
 			require_shown(self, &element, true).map_err(|error| (error.code, error.message))
+		}
+	}
+
+	impl Scroll for App {
+		type Identity = (String, Option<String>);
+
+		fn identity(&self, element: &usize) -> Option<Self::Identity> {
+			Some((self.role(element)?, self.label(element)))
+		}
+
+		fn scroll(&mut self, element: &usize, action: &str) -> CoreResult<()> {
+			assert_eq!(action, "AXScrollToVisible");
+			self.scrolls += 1;
+			if self.scroll_to.is_some_and(|(node, ..)| node == *element) {
+				self.settle();
+			}
+			Ok(())
+		}
+
+		fn intervention(&mut self) -> CoreResult<()> {
+			Ok(())
+		}
+
+		fn wait(&mut self, duration: Duration) -> CoreResult<()> {
+			assert_eq!(duration, super::SCROLL_POLL);
+			self.waits += 1;
+			self.settle();
+			Ok(())
+		}
+	}
+
+	impl App {
+		/// Moves the scrolled node once its polls have run out.
+		fn settle(&mut self) {
+			let Some((node, bounds, polls, label)) = self.scroll_to else {
+				return;
+			};
+			if self.scrolls > 0 && self.waits >= polls {
+				self.nodes[node].bounds = Some(bounds);
+				self.nodes[node].label = label;
+				if !self.hittable.contains(&node) {
+					self.hittable.push(node);
+				}
+			}
+		}
+
+		/// A window whose scroll area has `deep` below its visible part, where
+		/// the window's button takes the click.
+		fn clipped_button(actions: &'static [&'static str]) -> (Self, usize) {
+			let (mut app, window, _) = Self::window_with_button();
+			let scroll = app.add(Some(window), "AXScrollArea", "", rect(0.0, 150.0, 200.0, 100.0));
+			let deep = app.add(Some(scroll), "AXButton", "Deep", rect(100.0, 105.0, 80.0, 20.0));
+			app.nodes[deep].actions = actions;
+			app.hittable.push(scroll);
+			(app, deep)
 		}
 	}
 
@@ -503,6 +750,18 @@ mod tests {
 		assert_eq!(app.check(item), Ok(()));
 		app.hittable.retain(|&node| node != row && node != table);
 		assert_eq!(app.check(item), Ok(()));
+	}
+
+	#[test]
+	fn a_pointer_click_uses_the_exposed_part_not_the_button_covering_the_center() {
+		let (mut app, window, button) = App::window_with_button();
+		let cover = app.add(Some(window), "AXButton", "Delete", rect(130.0, 100.0, 20.0, 20.0));
+		app.hittable.push(cover);
+		let bounds = app.bounds(&button).unwrap();
+		let (x, y) = super::click_point(&app, &button, bounds).unwrap();
+		assert_eq!(app.hit(x, y), Some(button));
+		app.nodes[cover].bounds = Some(bounds);
+		assert!(super::click_point(&app, &button, bounds).is_err());
 	}
 
 	#[test]
@@ -721,5 +980,45 @@ mod tests {
 		app.hittable.push(scroll);
 		assert_eq!(app.hit(140.0, 115.0), Some(button));
 		assert_eq!(app.check(deep), Ok(()));
+		let bounds = app.bounds(&deep).unwrap();
+		let error = super::click_point(&app, &deep, bounds).unwrap_err();
+		assert!(error.message.contains("scrolled out of view"));
+		// Even the containing window itself isn't a hit on a clipped child.
+		app.hittable.retain(|&node| node != button);
+		assert!(super::click_point(&app, &deep, bounds).is_err());
+	}
+
+	#[test]
+	fn a_clipped_element_is_scrolled_once_and_clicked_where_it_settled() {
+		let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+		app.scroll_to = Some((deep, rect(100.0, 170.0, 80.0, 20.0), 3, "Deep"));
+		assert_eq!(super::scroll_into_view(&mut app, &deep).unwrap(), Some((140.0, 180.0)));
+		assert_eq!((app.scrolls, app.waits), (1, 3));
+		// Shown now: no second scroll.
+		assert_eq!(super::scroll_into_view(&mut app, &deep).unwrap(), None);
+		assert_eq!(app.scrolls, 1);
+	}
+
+	#[test]
+	fn a_scrolled_element_that_reads_differently_or_never_settles_is_not_clicked() {
+		let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+		app.scroll_to = Some((deep, rect(100.0, 170.0, 80.0, 20.0), 0, "Other"));
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::StaleRef);
+		assert_eq!(app.scrolls, 1);
+		let (mut app, deep) = App::clipped_button(&["AXScrollToVisible"]);
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxFailed);
+		assert!(error.message.contains("still outside its view"), "{}", error.message);
+		assert_eq!((app.scrolls, app.waits), (1, 20));
+	}
+
+	#[test]
+	fn a_clipped_element_without_a_scroll_action_is_refused_unscrolled() {
+		let (mut app, deep) = App::clipped_button(&["AXPress"]);
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxFailed);
+		assert!(error.message.contains("offers no scroll into view"), "{}", error.message);
+		assert_eq!(app.scrolls, 0);
 	}
 }
