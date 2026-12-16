@@ -1485,11 +1485,14 @@ impl AxBackend for Win32Ax {
 		let root = self.host_root(Self::element(handle)?).ok_or_else(|| {
 			DesktopError::ax_failed("cannot establish the native window hosting this UIA element")
 		})?;
+		let address = root.expose_provenance();
 		// SAFETY: IsWindow validates the provider-supplied native handle.
 		if unsafe { IsWindow(root) } == 0 {
-			return Err(DesktopError::window_not_found("the UIA element's window no longer exists"));
+			return Err(
+				DesktopError::window_not_found("the UIA element's window no longer exists")
+					.name_missing_window(&address.to_string()),
+			);
 		}
-		let address = root.expose_provenance();
 		windows
 			.iter()
 			.find(|window| window.id.parse::<usize>().ok() == Some(address))
@@ -1498,6 +1501,7 @@ impl AxBackend for Win32Ax {
 				DesktopError::window_not_found(
 					"the UIA element's exact native window is not an available target",
 				)
+				.name_missing_window(&address.to_string())
 			})
 	}
 
