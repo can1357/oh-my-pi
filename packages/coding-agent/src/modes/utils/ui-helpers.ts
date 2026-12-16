@@ -25,6 +25,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
+import { isLiveTranscriptMessage } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -44,12 +45,14 @@ import {
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
+	spokenAssistantMessage,
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
+import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { SharedContextBlock } from "../../ui/transcript/messages/summaries";
@@ -734,6 +737,17 @@ export class UiHelpers {
 			// is reached no matter how the prior message exited.
 			if (i > from) yield;
 			const message = messages[i]!;
+			if (isLiveTranscriptMessage(message)) {
+				// Voice rows are interleaved display only: neither role starts or ends
+				// a coding turn, closes a tool group, or participates in usage.
+				const block =
+					message.details === "user"
+						? ctx.present(() => SpokenTurnBlock({ text: message.content }))
+						: ctx.presentAssistant(spokenAssistantMessage(message.content, message.timestamp), { spoken: true })
+								.block;
+				ctx.transcriptBlocks.set(message, block);
+				continue;
+			}
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
@@ -1145,6 +1159,7 @@ export class UiHelpers {
 	#transcriptContext(): SessionContext {
 		return this.ctx.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			includeLiveTranscript: true,
 		});
 	}
 
@@ -1192,6 +1207,7 @@ export class UiHelpers {
 			prefix: new TranscriptReplayPrefix(
 				session.buildTranscriptSessionContext({
 					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+					includeLiveTranscript: true,
 					keepInFlightToolCalls: session.isStreaming,
 				}),
 			),
@@ -1359,6 +1375,7 @@ export class UiHelpers {
 		const buildContext = (): SessionContext =>
 			ctx.viewSession.buildTranscriptSessionContext({
 				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+				includeLiveTranscript: true,
 				keepInFlightToolCalls: ctx.viewSession.isStreaming,
 			});
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;

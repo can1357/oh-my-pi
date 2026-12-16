@@ -166,16 +166,21 @@ describe("sheets Tern draws", () => {
 		expect(ui.node("item", "ultrafast").p.icon).toBe("rocket");
 	});
 
-	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+	it("mounts the jobs sheet as Background jobs and closes it on Escape", async () => {
 		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+		expect(sheetOf(ui).props).toEqual({
+			role: "omp.overlay.jobs",
+			size: "lg",
+			anchor: "center",
+			modal: true,
+			aria: "Background jobs",
+		});
 
-		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
-		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
+		ui.type(ESCAPE);
 		closed();
 	});
 

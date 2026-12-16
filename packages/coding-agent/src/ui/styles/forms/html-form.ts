@@ -562,8 +562,7 @@ function dropdownRows(
 	const chosen = [...model.answer(index).checked][0];
 	const answer = model.answer(index);
 	const labelOf = (i: number): string => flattenLine(spansText(field.options[i]!.label));
-	const markerOf = (i: number): string =>
-		answer.notes.has(i) ? "  ✎ note" : "";
+	const markerOf = (i: number): string => (answer.notes.has(i) ? "  ✎ note" : "");
 	const natural = Math.max(...field.options.map((_, i) => visibleWidth(labelOf(i)) + visibleWidth(markerOf(i))));
 	const boxWidth = Math.min(natural + 8, Math.max(8, width - 2 - DROPDOWN_RIGHT_MARGIN));
 	const inside = boxWidth - 4;

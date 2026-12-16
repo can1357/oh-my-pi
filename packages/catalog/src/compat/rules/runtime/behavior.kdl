@@ -331,6 +331,14 @@ behavior {
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
 	}
+	// Bedrock Mantle serves each model on one wire (probed per model in
+	// us-east-1, 2026-12): Claude only at /anthropic/v1/messages; the OpenAI
+	// frontier GPTs, Grok, and Gemma 4 only at /openai/v1/responses; every other
+	// model (gpt-oss included) at /v1/chat/completions.
+	api-routes provider="bedrock-mantle" default="openai-completions" {
+		route "anthropic-messages" prefix="anthropic."
+		route "openai-responses" prefix="openai.gpt-5" prefix="openai.gpt-6" prefix="xai." prefix="google.gemma-4"
+	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
 	api-routes provider="zai" default="anthropic-messages" {
@@ -443,9 +451,10 @@ behavior {
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
 	// Bedrock lists conversational SKUs OMP cannot drive over Converse
-	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
+	// tool-calling: Jamba, Titan Text Express, Mistral 7B v0, and TwelveLabs
+	// Pegasus (video analysis over InvokeModel only).
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
-		prefix="mistral.mistral-7b-instruct-v0"
+		prefix="mistral.mistral-7b-instruct-v0" prefix="twelvelabs.pegasus"
 	model-limits provider="alibaba-token-plan" {
 		limits "qwen3.6-plus" context=1000000 max-tokens=65536
 		limits "qwen3.8-max" context=1000000 max-tokens=131072

@@ -84,7 +84,7 @@ import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { connectedProviderName } from "../view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
@@ -102,6 +102,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
+import { liveDeviceSettingOptions } from "../../live/devices";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
@@ -521,7 +522,10 @@ export class SelectorController {
 							context: {
 								availableThinkingLevels: [...this.ctx.session.getAvailableThinkingLevels()],
 								availableThemes,
-								runtimeOptions: new Map([[cfgTodoBackend.id, this.#todoBackendOptions()]]),
+								runtimeOptions: new Map([
+									[cfgTodoBackend.id, this.#todoBackendOptions()],
+									...liveDeviceSettingOptions(),
+								]),
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
@@ -1469,7 +1473,7 @@ export class SelectorController {
 				choosePicture: () => this.#choosePicture(),
 				onSave: choice => {
 					handle.close();
-					const name = connectedProviderName(providerId);
+					const name = providerDisplayName(providerId);
 					saveProviderIcon(configPath, providerId, choice).then(
 						() =>
 							this.ctx.showStatus(
@@ -2554,9 +2558,7 @@ export class SelectorController {
 				outcomeLinesView([
 					[
 						"success",
-						successText(
-							`Successfully logged in to ${connectedProviderName(providerId)}${who ? ` as ${who}` : ""}`,
-						),
+						successText(`Successfully logged in to ${providerDisplayName(providerId)}${who ? ` as ${who}` : ""}`),
 					],
 					...(identity
 						? loginFollowUps(providerId, identity, `/login ${providerId}`).map(
@@ -2590,7 +2592,7 @@ export class SelectorController {
 		account: LogoutAccount,
 		action: LogoutAccountAction,
 	): Promise<void> {
-		const providerName = connectedProviderName(providerId);
+		const providerName = providerDisplayName(providerId);
 		try {
 			// Before the logout: removing a broker-unserved provider's last local login hands it back to the broker.
 			const source = await credentialStoreLabel(providerId);
@@ -2648,7 +2650,7 @@ export class SelectorController {
 		}
 		const { getOAuthProviders } = await loadProviderAuthUi();
 		const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
-		const providerName = connectedProviderName(providerId, provider?.name ?? providerId);
+		const providerName = providerDisplayName(providerId);
 		if (accounts.length === 0) {
 			const source = authStorage.keys.describe(
 				provider?.storeCredentialsAs ?? providerId,
@@ -2759,9 +2761,7 @@ export class SelectorController {
 			this.ctx.showStatus("Select a model before pinning a provider account.");
 			return;
 		}
-		const { getOAuthProviders } = await loadProviderAuthUi();
-		const provider = getOAuthProviders().find(candidate => candidate.id === accountList.provider);
-		const providerName = connectedProviderName(accountList.provider, provider?.name ?? accountList.provider);
+		const providerName = providerDisplayName(accountList.provider);
 		const accounts = toSessionPinAccounts(accountList.accounts);
 		if (accounts.length === 0) {
 			const source = session.modelRegistry.authStorage.keys.describe(accountList.provider, session.sessionId);
