@@ -317,7 +317,11 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
-	/** Check this writer's lease. Only a caller supplying the journal path may reclaim a lost lease. */
+	/**
+	 * Only a caller supplying the journal path may reclaim a lost lease.
+	 * False tells SessionManager not to write under this claim. Backends
+	 * without this check keep the original claim in effect.
+	 */
 	hasSessionClaim?(sessionId: string, sessionPath?: string): boolean;
 	isSessionClaimShared?(sessionId: string): boolean;
 	/** Distinguish a failed local reclaim from a first claim refused by another writer. */
