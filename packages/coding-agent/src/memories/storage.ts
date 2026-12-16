@@ -144,14 +144,15 @@ function primaryFolderPath(primaryRoot: string, prefix: string, platform: NodeJS
  * `.git` pointer, so the repository has to confirm the worktree: it lists it (`registered`). And one rule decides both
  * ends: a path belongs to the nearest repository around it ({@link ownerOf}: of either kind, a git directory stopping the
  * search, the same one whether the path is read as spelled or resolved through its links). The cwd has to belong to a
- * worktree of the repository, and the folder it lands on to the primary checkout itself. So whatever is kept inside a
- * worktree (a bare repository, a checkout, a submodule, a jj workspace) is a repository of its own, and so is whatever the
- * primary checkout, or a bare repository's directory, keeps there, another worktree of the repository or a copy of one
- * included: they map onto the primary checkout, or keep their own path, themselves. jj workspaces are not re-rooted: the
- * natives expose nothing that confirms a workspace belongs to its repository. The result is a path of the primary checkout
- * itself, which is never re-rooted, so it is its own scope, as a scope key has to be: it is normalized again wherever it is
- * read back (thread rows, job keys). It is spelled like the cwd of a session in the primary checkout (see
- * {@link normalizeScopeCwd}).
+ * worktree of the repository, and the folder it lands on to the primary checkout itself of the same Git repository (the
+ * same resolved common directory, not merely a checkout rooted at the primary path: an independent checkout can keep its
+ * `.git` inside a bare repository's directory). So whatever is kept inside a worktree (a bare repository, a checkout, a
+ * submodule, a jj workspace) is a repository of its own, and so is whatever the primary checkout, or a bare repository's
+ * directory, keeps there, another worktree of the repository or a copy of one included: they map onto the primary checkout,
+ * or keep their own path, themselves. jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace
+ * belongs to its repository. The result is a path of the primary checkout itself, which is never re-rooted, so it is its own
+ * scope, as a scope key has to be: it is normalized again wherever it is read back (thread rows, job keys). It is spelled
+ * like the cwd of a session in the primary checkout (see {@link normalizeScopeCwd}).
  */
 function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	// Only an absolute path that exists is re-rooted. Discovery reads a relative path against the process cwd, and walks up
@@ -169,11 +170,11 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
 		const prefix = git.prefixOf(source);
 		if (prefix === null) return undefined;
-		const destination = ownerOf(path.resolve(linked.primaryRoot, prefix));
+		const destination = ownerOf(path.resolve(linked.primaryRoot, prefix))?.asGit();
 		if (
 			!destination ||
-			destination.kind() !== "git" ||
-			path.resolve(destination.root()) !== path.resolve(linked.primaryRoot)
+			path.resolve(destination.info().repoRoot) !== path.resolve(linked.primaryRoot) ||
+			resolveEquivalentPath(destination.info().commonDir) !== resolveEquivalentPath(git.info().commonDir)
 		) {
 			return undefined;
 		}

@@ -575,6 +575,41 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		expect(scopeOf(path.join(checkout, "src"))).toBe(expectedScopeKey(path.join(bare, "src")));
 	});
 
+	it("keeps a bare repository's worktree apart from an independent checkout rooted at the bare directory", () => {
+		// `store.git` holds B's bare metadata (`HEAD`, `objects/`, `refs/`) and C's `.git/`, so C's checkout root is B's
+		// directory. Sharing only the directory path is not sharing the repository: B's worktree must not join C's scope.
+		const bare = path.join(root, "projects", "store.git");
+		const bWorktree = path.join(root, "worktrees", "b-checkout");
+		initBareRepository(bare);
+		linkWorktree(bare, bWorktree);
+		initRepository(path.join(bare, ".git"));
+
+		expect(scopeOf(bWorktree)).toBe(expectedScopeKey(bWorktree));
+		expect(scopeOf(bare)).toBe(expectedScopeKey(bare));
+
+		const db = openMemoryDb(":memory:");
+		try {
+			upsertThreads(db, [
+				{ id: "in-b", updatedAt: 1000, rolloutPath: "/b.jsonl", cwd: bWorktree, sourceKind: "cli" },
+				{ id: "in-c", updatedAt: 1001, rolloutPath: "/c.jsonl", cwd: bare, sourceKind: "cli" },
+			]);
+			db.run("INSERT INTO stage1_outputs VALUES ('in-b', 1000, 'b memory', 'b summary', null, 999)");
+			db.run("INSERT INTO stage1_outputs VALUES ('in-c', 1001, 'c memory', 'c summary', null, 1000)");
+
+			expect(listStage1OutputsForGlobal(db, 100, bare).map(output => output.rawMemory)).toEqual(["c memory"]);
+			expect(listStage1OutputsForGlobal(db, 100, bWorktree).map(output => output.rawMemory)).toEqual(["b memory"]);
+
+			clearMemoryData(db, bare);
+
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([
+				{ id: "in-b", cwd: expectedScopeKey(bWorktree) },
+			]);
+			expect(listStage1OutputsForGlobal(db, 100, bWorktree).map(output => output.rawMemory)).toEqual(["b memory"]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("consolidates the sessions of a bare repository's checkout kept inside another repository's linked worktree", () => {
 		// The checkout maps onto `<outer worktree>/inner.git`, the bare repository, and the thread, its output and the claim carry that key.
 		const outer = path.join(root, "outer");
