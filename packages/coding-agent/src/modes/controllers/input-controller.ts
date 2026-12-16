@@ -7,7 +7,13 @@ import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
-import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
+import {
+	flattenRichText,
+	isRichTextAtom,
+	type RichText,
+	type RichTextAtom,
+	type RichTextPart,
+} from "@oh-my-pi/pi-wire";
 import {
 	compactAudioAtoms,
 	compactImageAtoms,
@@ -276,6 +282,25 @@ function parsePythonCommandInput(text: string): { code: string; isExcluded: bool
 	return { code, isExcluded: prefixLength === 2 };
 }
 
+/**
+ * Whether the draft's first content is a chip. Its submitted text then opens with the chip's
+ * expansion (a collapsed paste's content), so a `!` or `$` there is pasted text, never a typed
+ * command sigil, and the composer showed no shell or Python mode for it.
+ */
+function opensWithChip(richText: RichText | undefined): boolean {
+	if (richText === undefined) return false;
+	for (const part of flattenRichText(richText)) {
+		if (isRichTextAtom(part)) return true;
+		if ((typeof part === "string" ? part : part.data).trim()) return false;
+	}
+	return false;
+}
+
+/** Whether a submitted draft runs as a `!` shell or `$` Python command rather than going out as a message. */
+function isCommandDraft(text: string, richText: RichText | undefined): boolean {
+	return (text.startsWith("!") || parsePythonCommandInput(text) !== undefined) && !opensWithChip(richText);
+}
+
 /** Run a teardown abort that must never throw (Esc / Ctrl+C path). A thrown
  *  error is logged at debug instead of silently swallowed, so a failing abort
  *  stays diagnosable without disturbing teardown ordering. */
@@ -372,11 +397,11 @@ export class InputController {
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
-	// Bare command word held for a confirming second Enter (`input.bareSlashCommands`
-	// outside an empty session), bound to the session it was armed in. Any other
-	// submission disarms it; a session switch invalidates it, so a word armed in
-	// one session can never run on a single Enter in another.
-	#armedBareCommand: { text: string; sessionId: string } | undefined;
+	// Draft held for a confirming second Enter, bound to the session it was armed in: a bare
+	// command word (`input.bareSlashCommands` outside an empty session) or a multi-line `!`/`$`
+	// command. Any other submission disarms it; a session switch invalidates it, so a draft armed
+	// in one session can never run on a single Enter in another.
+	#armedDraft: { text: string; sessionId: string } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -1556,9 +1581,9 @@ export class InputController {
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
-			const armed = this.#armedBareCommand;
-			this.#armedBareCommand = undefined;
-			const armedBareCommand =
+			const armed = this.#armedDraft;
+			this.#armedDraft = undefined;
+			const armedDraft =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
@@ -1577,12 +1602,7 @@ export class InputController {
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.isBtwFocused &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1595,12 +1615,7 @@ export class InputController {
 
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.tangentFocus !== undefined &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
@@ -1726,9 +1741,9 @@ export class InputController {
 				return;
 			}
 
-			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
+			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedDraft);
 			if (bareSlashCommand?.confirm) {
-				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
+				this.#armedDraft = { text, sessionId: this.ctx.sessionManager.getSessionId() };
 				this.ctx.composer.setText(text);
 				this.ctx.showStatus(
 					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
@@ -1776,7 +1791,7 @@ export class InputController {
 					this.ctx.composer.setText("");
 					return;
 				}
-				if (text.startsWith("!") || parsePythonCommandInput(text)) {
+				if (isCommandDraft(text, richText)) {
 					this.ctx.showStatus("Local execution is host-only during a collab session");
 					this.ctx.composer.setText("");
 					return;
@@ -1833,8 +1848,10 @@ export class InputController {
 				}
 			}
 
-			// Handle bash command (! for normal, !! for excluded from context)
-			if (text.startsWith("!")) {
+			// Handle bash command (! for normal, !! for excluded from context). A sigil that opens a
+			// chip is its pasted content's, never typed: such a draft goes on as a message.
+			const typedCommand = !opensWithChip(richText);
+			if (typedCommand && text.startsWith("!")) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
@@ -1843,6 +1860,16 @@ export class InputController {
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
 						this.ctx.composer.setText(text);
+						return;
+					}
+					// A paste opening with `!` (markdown's `![image](url)`) would run every pasted line:
+					// more than one line runs only on a second Enter over the same draft.
+					if (command.includes("\n") && armedDraft !== text) {
+						this.#armedDraft = { text, sessionId: this.ctx.sessionManager.getSessionId() };
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						this.ctx.showWarning(
+							`Press Enter again to run these ${command.split("\n").length} lines in the shell; remove the leading ${isExcluded ? "!!" : "!"} to send them as a message`,
+						);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -1855,7 +1882,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = parsePythonCommandInput(text);
+			const pythonCommand = typedCommand ? parsePythonCommandInput(text) : undefined;
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -1864,6 +1891,15 @@ export class InputController {
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
 						this.ctx.composer.setText(text);
+						return;
+					}
+					// Pasted Python runs every line the same way: more than one waits for a second Enter.
+					if (code.includes("\n") && armedDraft !== text) {
+						this.#armedDraft = { text, sessionId: this.ctx.sessionManager.getSessionId() };
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						this.ctx.showWarning(
+							`Press Enter again to run these ${code.split("\n").length} lines as Python; remove the leading ${isExcluded ? "$$" : "$"} to send them as a message`,
+						);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -2193,7 +2229,7 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
+		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
