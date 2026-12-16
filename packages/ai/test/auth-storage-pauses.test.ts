@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
 	AuthStorage,
@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { evaluateAccountPause } from "@oh-my-pi/pi-ai/auth-storage";
 import { ConfigurationError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function oauth(email: string, access: string, accountId = email): OAuthCredential {
@@ -790,6 +791,86 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 			else delete process.env.ANTHROPIC_API_KEY;
 			if (prevOAuthToken !== undefined) process.env.ANTHROPIC_OAUTH_TOKEN = prevOAuthToken;
 			else delete process.env.ANTHROPIC_OAUTH_TOKEN;
+		}
+	});
+
+	it("still refreshes expired OAuth tokens and polls usage for paused accounts while keeping them out of routing", async () => {
+		const source = "auth-storage-pauses-sweep-test";
+		const provider = "unit-oauth-pause-sweep";
+		const auth = await AuthStorage.create(":memory:");
+		const refreshToken = vi.fn(async (cred: OAuthCredential) => ({
+			...cred,
+			access: `refreshed-${cred.accountId}`,
+			refresh: `refreshed-grant-${cred.accountId}`,
+			expires: Date.now() + 3_600_000,
+		}));
+		registerOAuthProvider({
+			id: provider,
+			name: provider,
+			sourceId: source,
+			login: async () => oauth("account-a@example.com", "stale-a", "acct-a"),
+			refreshToken,
+			getApiKey: credential => credential.access,
+		});
+		try {
+			const expiredA: OAuthCredential = {
+				...oauth("account-a@example.com", "stale-a", "acct-a"),
+				expires: Date.now() - 60_000,
+			};
+			const activeB = oauth("account-b@example.com", "token-b", "acct-b");
+			await auth.credentials.set(provider, [expiredA, activeB]);
+			const rows = auth.credentials.snapshot().credentials;
+			const rowA = rows.find(e => e.credential.type === "oauth" && e.credential.email === "account-a@example.com")!;
+
+			auth.pauses.set({
+				credentialId: rowA.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused during sweep",
+			});
+
+			const polledTokens: string[] = [];
+			auth.usage.setProvider(provider, {
+				id: provider,
+				supports: () => true,
+				async fetchUsage(params) {
+					if (params.credential.type !== "oauth") return null;
+					polledTokens.push(params.credential.accessToken ?? "");
+					const email = params.credential.email ?? "";
+					return {
+						...makeReport(email, 0.25, { status: "ok" }),
+						provider,
+					};
+				},
+			});
+
+			// Routing skips paused account-a without touching its expired token.
+			expect(await auth.keys.get(provider, "sess-before-sweep")).toBe("token-b");
+			expect(refreshToken).not.toHaveBeenCalled();
+
+			// Usage polling includes the paused active row, refreshes its expired token, and persists it.
+			const reports = await auth.usage.reports({ provider });
+			expect(reports?.map(r => r.metadata?.email).sort()).toEqual([
+				"account-a@example.com",
+				"account-b@example.com",
+			]);
+			expect(refreshToken).toHaveBeenCalledTimes(1);
+			expect(polledTokens).toContain("refreshed-acct-a");
+			expect(polledTokens).toContain("token-b");
+			const updatedA = auth.credentials.snapshot().credentials.find(e => e.id === rowA.id);
+			expect(updatedA?.credential.type === "oauth" ? updatedA.credential.access : undefined).toBe(
+				"refreshed-acct-a",
+			);
+
+			// Account-a stays out of routing while paused, then immediately serves the refreshed token on resume.
+			expect(await auth.keys.get(provider, "sess-after-sweep")).toBe("token-b");
+			expect(auth.pauses.clear(rowA.id)).toBe(true);
+			expect(auth.sessions.pin(provider, "sess-resumed", rowA.id)).toBe(true);
+			expect(await auth.keys.get(provider, "sess-resumed")).toBe("refreshed-acct-a");
+			expect(refreshToken).toHaveBeenCalledTimes(1);
+		} finally {
+			auth.close();
+			unregisterOAuthProviders(source);
 		}
 	});
 });
