@@ -63,7 +63,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 			resumeAfterAskReanswer: vi.fn(() => order.push("resume")),
 		},
 		statusLine: { refresh: () => {} },
-		shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => null },
+		shell: { native: () => false, size: () => ({ columns: 80, rows: 24 }), focused: () => null },
 		renderInitialMessages: () => order.push("render"),
 		reloadTodos: async () => order.push("reloadTodos"),
 		showStatus: vi.fn(),

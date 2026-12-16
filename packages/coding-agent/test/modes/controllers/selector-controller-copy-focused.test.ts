@@ -54,6 +54,7 @@ describe("SelectorController.showCopySelector", () => {
 		const main = sessionWithReply("main reply");
 		const ctx = {
 			shell: {
+				native: () => false,
 				focus: vi.fn(),
 				native: () => false,
 				overlays: {
