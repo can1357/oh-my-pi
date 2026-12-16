@@ -133,7 +133,7 @@ Two trust levels, enforced by the link itself — the host verifies the 16-byte 
 
 Guests with a full link can:
 
-- read the entire session (including the back-transcript at join time; the web client asks for a bounded recent tail so large sessions open quickly on mobile),
+- read the entire session (the web client joins with a bounded recent tail so large sessions open quickly on mobile, then pages older history from the host as the reader scrolls back),
 - prompt the agent (rendered with their name badge on every participant's transcript; the LLM sees the prompt text verbatim — names are display-only),
 - interrupt the agent (Esc),
 - use [Agent Hub](./agent-hub.md) against the host's subagents: live table and progress, chat (steers the host's subagent), kill, revive, and transcript viewing (fetched from the host on demand).

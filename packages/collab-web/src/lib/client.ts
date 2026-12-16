@@ -83,12 +83,19 @@ export interface GuestSnapshot {
 	notices: readonly Notice[];
 	/** Snapshot download progress between `welcome` and its final chunk, else null. */
 	loading: { received: number; total: number } | null;
+	/** True when older transcript entries are available on the host. */
+	hasEarlier: boolean;
+	/** True while a scrollback `history` request is in flight. */
+	loadingEarlier: boolean;
 }
 
 const MAX_NOTICES = 50;
 /** Recent tail the browser asks for at join; the transcript only mounts the last 100 rows anyway. */
 const SNAPSHOT_TAIL = { mode: "tail", limit: 200, maxBytes: 128 * 1024 } as const;
+/** One scrollback page fetched on demand from the host. */
+const HISTORY_PAGE = { limit: 100, maxBytes: 128 * 1024 } as const;
 const TRANSCRIPT_TIMEOUT_MS = 10_000;
+const HISTORY_TIMEOUT_MS = 10_000;
 /** Mirrors the TUI guest's WELCOME_TIMEOUT_MS: a host that never answers hello ends the join. */
 const WELCOME_TIMEOUT_MS = 30_000;
 /** Mirrors the TUI guest's SNAPSHOT_PROGRESS_TIMEOUT_MS: every snapshot chunk must make progress. */
@@ -127,6 +134,11 @@ interface PendingTranscript {
 	timer: Timer;
 }
 
+interface PendingHistory {
+	resolve: (loaded: boolean) => void;
+	timer: Timer;
+}
+
 export class GuestClient {
 	readonly #socket: CollabSocket;
 	readonly #name: string;
@@ -134,6 +146,7 @@ export class GuestClient {
 	readonly #writeToken: string | undefined;
 	readonly #listeners = new Set<() => void>();
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
+	readonly #pendingHistory = new Map<number, PendingHistory>();
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -169,6 +182,8 @@ export class GuestClient {
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
+	#hasEarlier = false;
+	#loadingEarlier = false;
 	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
 	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
 	#snapshot: GuestSnapshot;
@@ -286,6 +301,40 @@ export class GuestClient {
 	}
 
 	/**
+	 * Fetch one older transcript page from the host. No request is sent until
+	 * the reader scrolls to the start of the locally held transcript; the
+	 * initial join stays bounded to {@link SNAPSHOT_TAIL}.
+	 */
+	loadEarlier(): Promise<boolean> {
+		if (this.#phase !== "live" || !this.#hasEarlier || this.#loadingEarlier) return Promise.resolve(false);
+		const before = this.#entries[0]?.id;
+		if (before === undefined) {
+			this.#hasEarlier = false;
+			this.#commit();
+			return Promise.resolve(false);
+		}
+		const reqId = ++this.#reqSeq;
+		this.#loadingEarlier = true;
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => {
+			if (!this.#pendingHistory.delete(reqId)) return;
+			this.#loadingEarlier = false;
+			this.#commit();
+			resolve(false);
+		}, HISTORY_TIMEOUT_MS);
+		this.#pendingHistory.set(reqId, { resolve, timer });
+		this.#socket.send({
+			t: "history",
+			reqId,
+			before,
+			limit: HISTORY_PAGE.limit,
+			maxBytes: HISTORY_PAGE.maxBytes,
+		});
+		this.#commit();
+		return promise;
+	}
+
+	/**
 	 * Test seam: apply a synthetic host frame through the real apply path. With
 	 * `flush` (default), a commit deferred to the next animation frame is
 	 * published now, so the snapshot reflects the frame on return.
@@ -296,6 +345,7 @@ export class GuestClient {
 	}
 
 	#handleOpen(): void {
+		this.#clearPendingHistory();
 		this.#socket.send({
 			t: "hello",
 			proto: COLLAB_PROTO,
@@ -323,6 +373,7 @@ export class GuestClient {
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
+		this.#clearPendingHistory();
 		this.#phase = "reconnecting";
 		this.#socket.send({
 			t: "hello",
@@ -354,6 +405,7 @@ export class GuestClient {
 			this.#phase = "reconnecting";
 			// The next welcome restarts the snapshot; drop the partial one.
 			this.#pendingSnapshot = null;
+			this.#clearPendingHistory();
 			this.#commit();
 			return;
 		}
@@ -372,9 +424,19 @@ export class GuestClient {
 			pending.resolve(null);
 		}
 		this.#pendingTranscripts.clear();
+		this.#clearPendingHistory();
 		this.#clearUiRequests();
 		this.#commit();
 		this.#socket.close();
+	}
+
+	#clearPendingHistory(): void {
+		for (const [, pending] of this.#pendingHistory) {
+			clearTimeout(pending.timer);
+			pending.resolve(false);
+		}
+		this.#pendingHistory.clear();
+		this.#loadingEarlier = false;
 	}
 
 	#clearWelcomeTimer(): void {
@@ -430,6 +492,8 @@ export class GuestClient {
 				// Entries already on screen stay until the new snapshot replaces
 				// them once complete, so a resync never blanks the transcript.
 				this.#header = frame.header;
+				this.#hasEarlier = frame.hasEarlier === true;
+				this.#clearPendingHistory();
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
@@ -480,6 +544,25 @@ export class GuestClient {
 				this.#pendingSnapshot = null;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
+				break;
+			}
+			case "history-page": {
+				const pending = this.#pendingHistory.get(frame.reqId);
+				if (!pending) break;
+				this.#pendingHistory.delete(frame.reqId);
+				clearTimeout(pending.timer);
+				this.#loadingEarlier = false;
+				if (frame.error !== undefined) {
+					this.#pushNotice("error", frame.error);
+					pending.resolve(false);
+					break;
+				}
+				if (frame.entries.length > 0) {
+					this.#entries = [...frame.entries, ...this.#entries];
+					this.#publishedEntries = [...this.#entries];
+				}
+				this.#hasEarlier = frame.hasMore;
+				pending.resolve(frame.entries.length > 0);
 				break;
 			}
 			case "entry":
@@ -745,6 +828,8 @@ export class GuestClient {
 				received: this.#pendingSnapshot.entries.length,
 				total: this.#pendingSnapshot.total,
 			},
+			hasEarlier: this.#hasEarlier,
+			loadingEarlier: this.#loadingEarlier,
 		};
 	}
 
