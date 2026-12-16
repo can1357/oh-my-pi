@@ -78,6 +78,7 @@ function bootViewer(initialMobile: boolean) {
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompCompactionEntryLabel: () => null,
 		hljs: {
 			getLanguage: () => false,
 			highlight: () => ({ value: "" }),
@@ -131,11 +132,15 @@ describe("HTML export mobile sidebar inert state", () => {
 
 		hamburger.click();
 		expect(sidebar.classList.contains("open")).toBe(true);
+		expect(sidebar.getAttribute("role")).toBe("dialog");
+		expect(sidebar.getAttribute("aria-modal")).toBe("true");
 		expect(sidebar.hasAttribute("inert")).toBe(false);
 		expect(workspace.hasAttribute("inert")).toBe(true);
 
 		closeBtn.click();
 		expect(sidebar.classList.contains("open")).toBe(false);
+		expect(sidebar.getAttribute("role")).toBeNull();
+		expect(sidebar.getAttribute("aria-modal")).toBeNull();
 		expect(sidebar.hasAttribute("inert")).toBe(true);
 		expect(workspace.hasAttribute("inert")).toBe(false);
 	});
