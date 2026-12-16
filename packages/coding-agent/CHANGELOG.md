@@ -6,6 +6,10 @@
 
 - `display.compactionHistoryLimit` limits the live transcript to the last N compactions when `display.collapseCompacted` is off ([#23007](https://github.com/can1357/oh-my-pi/pull/23007) by [@nikimagic](https://github.com/nikimagic)).
 
+### Fixed
+
+- `/refresh` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
