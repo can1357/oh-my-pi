@@ -18,6 +18,7 @@ import type {
 	AssistantMessage,
 	CollabUiRequest,
 	CollabUiResponseValue,
+	CompactionEntry,
 	HostFrame,
 	ImageContent,
 	SessionEntry,
@@ -27,7 +28,13 @@ import type {
 	SubagentProgressPayload,
 } from "@oh-my-pi/pi-wire";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+	isIdleCompactionMarkerInfo,
+} from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
+import { compactionNotice } from "./compaction";
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
@@ -47,6 +54,8 @@ export interface Notice {
 	level: "info" | "warning" | "error";
 	message: string;
 	at: number;
+	/** Lets progress indicators track a pass independently of its displayed method or outcome. */
+	compaction?: "running" | "ended";
 }
 
 export interface GuestSnapshot {
@@ -158,6 +167,8 @@ export class GuestClient {
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
+	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
+	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
 	#snapshot: GuestSnapshot;
 	/**
 	 * Published entries array, cached across commits: rebuilt only when
@@ -421,6 +432,7 @@ export class GuestClient {
 				this.#lifecycle = new Map();
 				this.#unlistedBusIds.clear();
 				this.#working = working;
+				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
@@ -457,6 +469,18 @@ export class GuestClient {
 				break;
 			}
 			case "entry":
+				if (this.#compactionRecord !== undefined) {
+					const entry = frame.entry;
+					if (entry.type === "compaction") this.#compactionRecord = entry;
+					else if (
+						entry.type === "custom_message" &&
+						entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
+						entry.display &&
+						isIdleCompactionMarkerInfo(entry.details)
+					) {
+						this.#compactionRecord = entry.details;
+					}
+				}
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.
 				if (this.#streamDone && frame.entry.type === "message" && frame.entry.message.role === "assistant") {
@@ -652,28 +676,20 @@ export class GuestClient {
 				if (!event.success) this.#pushNotice("error", event.finalError ?? "retry failed");
 				break;
 			case "auto_compaction_start":
-				this.#pushNotice("info", `compacting context (${event.reason})`);
+			case "auto_compaction_end": {
+				const notice = compactionNotice(event, this.#compactionRecord ?? undefined);
+				this.#compactionRecord = event.type === "auto_compaction_start" ? null : undefined;
+				this.#pushNotice(notice.level, notice.message, notice.compaction);
 				break;
-			case "auto_compaction_end":
-				if (!event.skipped) {
-					this.#pushNotice(
-						"info",
-						event.aborted
-							? "compaction aborted"
-							: event.errorMessage
-								? `compaction failed: ${event.errorMessage}`
-								: "context compacted",
-					);
-				}
-				break;
+			}
 			default:
 				// turn_start/turn_end/thinking_level_changed/unknown — ignore
 				break;
 		}
 	}
 
-	#pushNotice(level: Notice["level"], message: string): void {
-		const notice: Notice = { id: ++this.#noticeSeq, level, message, at: Date.now() };
+	#pushNotice(level: Notice["level"], message: string, compaction?: Notice["compaction"]): void {
+		const notice: Notice = { id: ++this.#noticeSeq, level, message, at: Date.now(), compaction };
 		const next = [...this.#notices, notice];
 		if (next.length > MAX_NOTICES) next.splice(0, next.length - MAX_NOTICES);
 		this.#notices = next;

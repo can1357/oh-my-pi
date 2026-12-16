@@ -116,9 +116,13 @@ export function ollamaCloudModelManagerOptions(
 	const resolveReference = createReferenceResolver(getProviderReferences);
 	return {
 		providerId: "ollama-cloud",
+		// `/api/tags` is the full roster Ollama Cloud serves; bundled ids missing
+		// from it are retired and fail with HTTP 410, so a successful fetch prunes them.
+		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
+			// No key means no discovery, not an empty roster: `null` keeps the bundled catalog.
 			if (!apiKey) {
-				return [];
+				return null;
 			}
 			const response = await fetchWithRetry(`${baseUrl}/api/tags`, {
 				method: "GET",

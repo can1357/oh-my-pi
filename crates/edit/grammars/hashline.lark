@@ -1,6 +1,5 @@
-start: begin_patch file_patch+ end_patch
+start: begin_patch file_patch+
 begin_patch: "*** Begin Patch" LF
-end_patch:   "*** End Patch" LF?
 
 file_patch: file_header hunk+
 file_header: "[" filename "#" file_hash "]" LF
