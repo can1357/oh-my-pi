@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed the agent cursor still gliding along a drag after its release, or to the end of a refused or cancelled drag, on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed X11 annotations disappearing when the agent cursor moved over their window, and `presentCanvas` failing with `WindowUnavailable` while the cursor was over it ([#22965](https://github.com/can1357/oh-my-pi/pull/22965) by [@will-bogusz](https://github.com/will-bogusz))
 - On Windows, moving the agent cursor over a window no longer dismisses its annotations or prevents new ones from appearing ([#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz))
 - The `diff` builtin accepts options between its two file operands, such as `diff -u --label a one.txt --label b -` ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm))
