@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Rate-limited requests now honor the longest wait when an error message contains multiple `retry-after-ms` hints ([#23126](https://github.com/can1357/oh-my-pi/pull/23126) by [@zzboat](https://github.com/zzboat)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed
