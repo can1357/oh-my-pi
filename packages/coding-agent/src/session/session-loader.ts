@@ -144,7 +144,7 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
-	sourceIdentity?: { ino: bigint; dev: bigint };
+	sourceIdentity?: { ino: bigint; dev: bigint; mtimeNs?: bigint };
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -174,7 +174,7 @@ function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate |
 	}
 }
 
-function sessionContentReader(content: string) {
+function sessionContentReader(content: string, sourceSize?: number) {
 	const { body, slot } = splitTitleSlot(content);
 	let malformedRecords = 0;
 	return {
@@ -188,7 +188,7 @@ function sessionContentReader(content: string) {
 				entries,
 				titleSlot: slot,
 				malformedRecords,
-				sourceSize: Buffer.byteLength(content, "utf8"),
+				sourceSize: sourceSize ?? Buffer.byteLength(content, "utf8"),
 				invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 			};
 		},
@@ -499,8 +499,8 @@ function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
 	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
 }
 
-async function parseStoredSession(content: string): Promise<SessionLoadResult> {
-	const reader = sessionContentReader(content);
+async function parseStoredSession(content: string, sourceSize?: number): Promise<SessionLoadResult> {
+	const reader = sessionContentReader(content, sourceSize);
 	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
@@ -515,7 +515,7 @@ async function loadFromOpenedFile(filePath: string): Promise<SessionLoadResult> 
 		const size = Number(stat.size);
 		if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
 			const loaded = await loadEntriesFromFileStreamSource({ handle, stat }, { throwIfMissing: true });
-			loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+			loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs };
 			return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 		}
 		const buffer = Buffer.allocUnsafe(size);
@@ -525,8 +525,8 @@ async function loadFromOpenedFile(filePath: string): Promise<SessionLoadResult> 
 			if (bytesRead === 0) break;
 			offset += bytesRead;
 		}
-		const loaded = await parseStoredSession(buffer.subarray(0, offset).toString("utf8"));
-		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		const loaded = await parseStoredSession(buffer.subarray(0, offset).toString("utf8"), offset);
+		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs };
 		return loaded;
 	} finally {
 		await handle.close();
@@ -553,28 +553,31 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 	}
 }
 
-async function wrappedReadIdentity(file: string, before: fs.BigIntStats, content: string) {
-	const original = { ino: before.ino, dev: before.dev };
+async function wrappedReadStat(file: string, before: fs.BigIntStats, content: string) {
 	try {
 		const after = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-		if (!after || !after.isFile() || (after.ino === before.ino && after.dev === before.dev)) return original;
-		const size = Buffer.byteLength(content);
-		if (after.size !== BigInt(size)) return original;
+		if (!after || !after.isFile()) return before;
+		if (after.ino === before.ino && after.dev === before.dev) {
+			if (after.size !== before.size && content.includes("\uFFFD")) return undefined;
+			return before;
+		}
+		const size = Number(after.size);
+		if (size !== Buffer.byteLength(content) && !content.includes("\uFFFD")) return before;
 		const handle = await fs.promises.open(file, "r");
 		try {
 			const current = await handle.stat({ bigint: true });
-			if (current.size !== after.size || !current.isFile()) return original;
+			if (current.size !== after.size || !current.isFile()) return before;
 			let offset = 0;
 			for await (const chunk of handle.createReadStream({ encoding: "utf8", autoClose: false, end: size })) {
-				if (!content.startsWith(chunk, offset)) return original;
+				if (!content.startsWith(chunk, offset)) return before;
 				offset += chunk.length;
 			}
-			return offset === content.length ? { ino: current.ino, dev: current.dev } : original;
+			return offset === content.length ? current : before;
 		} finally {
 			await handle.close();
 		}
 	} catch (error) {
-		if (isFsError(error)) return original;
+		if (isFsError(error)) return before;
 		throw error;
 	}
 }
@@ -586,22 +589,19 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		if (
-			customSessionStorage(storage) === undefined &&
-			storage.statSync === nativeFileSessionStorageStatSync &&
-			storage.readText === nativeFileSessionStorageReadText
-		) {
+		if (storage.readText === nativeFileSessionStorageReadText) {
 			return await loadFromOpenedFile(filePath);
 		}
 		const stat =
-			storage.statSync === FileSessionStorage.prototype.statSync
-				? fs.statSync(filePath, { bigint: true })
-				: undefined;
+			storage.statSync === nativeFileSessionStorageStatSync ? fs.statSync(filePath, { bigint: true }) : undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		if (shouldStreamEntries(storage, size)) return await loadFromOpenedFile(filePath);
 		const content = await storage.readText(filePath);
-		const loaded = await parseStoredSession(content);
-		if (stat) loaded.sourceIdentity = await wrappedReadIdentity(filePath, stat, content);
+		if (!stat) return parseStoredSession(content);
+		const snapshot = await wrappedReadStat(filePath, stat, content);
+		if (!snapshot) return await loadFromOpenedFile(filePath);
+		const loaded = await parseStoredSession(content, content.includes("\uFFFD") ? Number(snapshot.size) : undefined);
+		loaded.sourceIdentity = { ino: snapshot.ino, dev: snapshot.dev, mtimeNs: snapshot.mtimeNs };
 		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running

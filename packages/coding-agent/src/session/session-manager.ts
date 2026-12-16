@@ -1913,8 +1913,17 @@ export class SessionManager {
 		return sessionFile;
 	}
 
-	/** The entries `content` holds that this manager does not, or `undefined` when it is not this session's journal. */
-	#foreignEntriesIn(content: string): SessionEntry[] | undefined {
+	#needsRawSize(content: string): boolean {
+		return (
+			content.includes("\uFFFD") &&
+			(customSessionStorage(this.#storage) === undefined ||
+				this.#storage.statSync === FileSessionStorage.prototype.statSync)
+		);
+	}
+
+	/** The entries the journal holds that this manager does not, or undefined on divergence. */
+	#foreignEntriesIn(snapshot: string | Buffer): SessionEntry[] | undefined {
+		const content = typeof snapshot === "string" ? snapshot : snapshot.toString("utf8");
 		const { entries, invalidHeader, titleSlot } = parseSessionContent(content);
 		const header = entries[0];
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
@@ -1985,9 +1994,13 @@ export class SessionManager {
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		if (!this.#storage.readTextSync) return undefined;
-		let content: string;
+		let content: string | Buffer;
 		try {
-			content = this.#storage.readTextSync(contested);
+			const text =
+				this.#storage.readTextSync === FileSessionStorage.prototype.readTextSync
+					? undefined
+					: this.#storage.readTextSync(contested);
+			content = text === undefined || this.#needsRawSize(text) ? fs.readFileSync(contested) : text;
 		} catch (readError) {
 			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 			this.#expectedDiskSize = null;
@@ -1996,7 +2009,7 @@ export class SessionManager {
 		const foreign = this.#foreignEntriesIn(content);
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
+		this.#adoptForeignEntries(foreign, Buffer.byteLength(content));
 		return contested;
 	}
 
@@ -2006,9 +2019,13 @@ export class SessionManager {
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		const epoch = this.#diskEpoch;
-		let content: string;
+		let content: string | Buffer;
 		try {
-			content = await this.#storage.readText(contested);
+			const text =
+				this.#storage.readText === FileSessionStorage.prototype.readText
+					? undefined
+					: await this.#storage.readText(contested);
+			content = text === undefined || this.#needsRawSize(text) ? await fs.promises.readFile(contested) : text;
 		} catch (readError) {
 			// A synchronous rewrite during the read already recovered; retry against its result.
 			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
@@ -2021,7 +2038,7 @@ export class SessionManager {
 		if (!foreign) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
+		this.#adoptForeignEntries(foreign, Buffer.byteLength(content));
 		return contested;
 	}
 

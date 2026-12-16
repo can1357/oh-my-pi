@@ -72,6 +72,34 @@ it.each(["before read", "after read"])("retains the matching identity for a wrap
 	expect(result.sourceIdentity?.ino).toBe(inode);
 });
 
+it("keeps wrapped bytes and records from one snapshot when a split character completes", async () => {
+	using dir = TempDir.createSync("omp-growing-utf8-");
+	const file = dir.join("journal.jsonl");
+	const initial = JSON.stringify({ type: "session", version: 3, id: "split", timestamp: "t", cwd: dir.path() }) + "\n";
+	fs.writeFileSync(file, initial);
+	const storage = new FileSessionStorage();
+	const read = storage.readText.bind(storage);
+	const entry = Buffer.from(
+		JSON.stringify({
+			type: "message",
+			id: "kept",
+			parentId: null,
+			message: { role: "user", content: "café", timestamp: 1 },
+		}) + "\n",
+	);
+	const split = entry.indexOf(0xc3) + 1;
+	storage.readText = async target => {
+		fs.appendFileSync(file, entry.subarray(0, split));
+		const text = await read(target);
+		fs.appendFileSync(file, entry.subarray(split));
+		return text;
+	};
+	const loaded = await loadSessionFile(file, storage);
+	const bytes = Buffer.byteLength(initial) + (loaded.malformedRecords ? split : entry.length);
+	expect(loaded.sourceSize).toBe(bytes);
+	expect(loaded.entries.map(entry => entry.id)).toEqual(loaded.malformedRecords ? ["split"] : ["split", "kept"]);
+});
+
 it("binds a wrapped read to a replacement above the streaming threshold", async () => {
 	using dir = TempDir.createSync("omp-wrapped-large-");
 	const file = dir.join("session.jsonl");
@@ -163,4 +191,30 @@ it("loadSessionFile sourceSize describes the snapshot actually read, and is null
 	expect(loaded.entries.length).toBeGreaterThan(0);
 	expect(loaded.sourceSize).toBe(Buffer.byteLength(content, "utf8"));
 	expect(await loadSessionFile("/s/missing.jsonl", storage)).toMatchObject({ sourceSize: null, entries: [] });
+});
+
+it.each([
+	{ name: "torn multibyte tail", tail: Buffer.from([0xc3]) },
+	{ name: "invalid multibyte bytes", tail: Buffer.from([0xff, 0x80, 0xc3, 0x28]) },
+])("records raw byte length for native and wrapped small loads: $name", async ({ tail }) => {
+	using dir = TempDir.createSync("omp-source-size-tail-");
+	const file = dir.join("session.jsonl");
+	const header = JSON.stringify({ type: "session", id: "tail", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n";
+	const written = Buffer.concat([Buffer.from(header, "utf8"), tail]);
+	fs.writeFileSync(file, written);
+	const storage = new FileSessionStorage();
+	const native = await loadSessionFile(file, storage);
+	expect(native.sourceSize).toBe(written.length);
+	storage.readText = storage.readText.bind(storage);
+	const wrapped = await loadSessionFile(file, storage);
+	expect(wrapped.sourceSize).toBe(written.length);
+	expect(wrapped.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
+	class MeasuredStorage extends FileSessionStorage {
+		override statSync(path: string) {
+			return super.statSync(path);
+		}
+	}
+	const measured = await loadSessionFile(file, new MeasuredStorage());
+	expect(measured.sourceSize).toBe(written.length);
+	expect(measured.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
 });
