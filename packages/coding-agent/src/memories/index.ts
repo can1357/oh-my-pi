@@ -43,6 +43,7 @@ import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
 import { MEMORY_SNAPSHOT_ENTRY_TYPE } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { writeFileAtomically } from "../utils/atomic-file";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -296,21 +297,15 @@ async function readMemoryClearToken(memoryRoot: string): Promise<string | undefi
 /**
  * Publish a fresh token for the memory root.
  *
- * The token is written beside its final name and renamed into place: a process
- * that dies between the truncate and the write must not leave an empty token
- * behind, which would re-validate every snapshot taken before the clear.
+ * Routed through the shared atomic write: a process that dies between the
+ * truncate and the write must not leave an empty token behind, which would
+ * re-validate every snapshot taken before the clear, and publication gets
+ * the Windows share-lock retries the shared helper owns.
  */
 async function writeMemoryClearToken(memoryRoot: string): Promise<void> {
 	const tokenPath = memoryClearTokenPath(memoryRoot);
 	await fs.mkdir(path.dirname(tokenPath), { recursive: true });
-	const tempPath = `${tokenPath}.${crypto.randomUUID()}.tmp`;
-	await Bun.write(tempPath, crypto.randomUUID());
-	try {
-		await fs.rename(tempPath, tokenPath);
-	} catch (error) {
-		await fs.rm(tempPath, { force: true });
-		throw error;
-	}
+	await writeFileAtomically(tokenPath, crypto.randomUUID());
 }
 
 /**
@@ -596,15 +591,19 @@ function promptCarriesMemoryBlock(promptParts: readonly string[], memoryBlock: s
 }
 
 /**
- * Drop a staged memory block the prompt did not carry.
+ * Unstage a memory block the prompt did not carry.
  *
- * The rejected block must not be reused: the next build reads the memory
- * files again, so the first prompt that actually carries memory is built from
- * the current state instead of the rejected one.
+ * The state stays registered, only its pending flag drops: a one-turn
+ * replacement (a `before_agent_start` override that omitted the block) ends
+ * and the base prompt — still carrying this block — is sent again without
+ * any rebuild in between. Deleting the state would leave that next prompt
+ * with nothing staged to record, while keeping it lets the carrying
+ * prompt's commit re-arm the staging (see {@link stagedMemorySnapshot}).
+ * Until a prompt carries the block again, `pendingMemorySnapshotCommit`
+ * stays `undefined`, so nothing records the rejected block.
  */
-function cancelStagedMemorySnapshot(transcript: MemoryTranscript, state: TranscriptMemoryState): void {
+function cancelStagedMemorySnapshot(state: TranscriptMemoryState): void {
 	state.pending = false;
-	if (memoryStateByTranscript.get(transcript) === state) memoryStateByTranscript.delete(transcript);
 }
 
 /**
@@ -613,8 +612,8 @@ function cancelStagedMemorySnapshot(transcript: MemoryTranscript, state: Transcr
  * The block is staged by the build and recorded only once the prompt carrying
  * it commits. A prompt that replaced the block — an override that dropped it,
  * or an empty prompt — cancels the staging instead: the transcript must not
- * claim a memory block the session never sent, and the next build reads the
- * current memory state rather than the rejected one.
+ * claim a memory block the session never sent. The cancelled staging is
+ * re-armed by the next prompt that carries the block again.
  *
  * The branch the prompt is built for decides where the snapshot lands: a leaf
  * that moved off the entry it was staged on re-stages it, so the branch the
@@ -639,17 +638,20 @@ export function stagedMemorySnapshot(transcript: MemoryTranscript | undefined): 
 				// that records none is staged again, so the branch the user
 				// continued on records a snapshot of its own.
 				if (findRecordedMemorySnapshot(transcript, state.scope, state.token)) {
-					cancelStagedMemorySnapshot(transcript, state);
+					cancelStagedMemorySnapshot(state);
 					return undefined;
 				}
 				state.stagedLeafId = activeBranchLeafId(transcript);
 				state.pending = true;
 			}
 			if (!promptCarriesMemoryBlock(promptParts, state.value)) {
-				cancelStagedMemorySnapshot(transcript, state);
+				cancelStagedMemorySnapshot(state);
 				return undefined;
 			}
-			if (!state.pending) return undefined;
+			// The prompt carries the block, so a staging cancelled by an
+			// earlier one-turn replacement that dropped it is re-armed: this
+			// prompt is the first one that actually sends the block.
+			state.pending = true;
 			return memorySnapshotRecorder(transcript, state);
 		},
 	};
@@ -720,15 +722,25 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	// trimmed them. A consolidated summary that is shorter than the one the
 	// session started with frees budget; refilling it from these lessons keeps
 	// lessons that were present at session start from being dropped here.
-	const learned = pinned?.rawLearned ?? baselineLearned ?? "";
-	const snapshot = current ? boundMemorySnapshot({ summary: current.summary, learned }, settings) : undefined;
+	// A transcript this process has not built for yet (a resumed session whose
+	// startup refresh lands before its first build) holds neither a pinned
+	// state nor a baseline: the snapshot its branch recorded carries the
+	// lessons it was started from, so they are restored from there instead
+	// of caching a lessons-less block under that snapshot's entry id.
+	const recorded = findRecordedMemorySnapshot(transcript, scope, token);
+	const learned = pinned?.rawLearned ?? baselineLearned ?? recorded?.snapshot.learned ?? "";
+	const snapshot = current
+		? boundMemorySnapshot({ summary: current.summary, learned }, settings)
+		: recorded?.snapshot
+			? boundMemorySnapshot(recorded.snapshot, settings)
+			: undefined;
 	memoryStateByTranscript.set(transcript, {
 		sessionFile,
 		scope,
 		token,
 		// The refreshed block still belongs to the branch the state was derived
 		// from: the branch decides whether the state still applies.
-		recordedEntryId: findRecordedMemorySnapshot(transcript, scope, token)?.entryId,
+		recordedEntryId: recorded?.entryId,
 		stagedLeafId: activeBranchLeafId(transcript),
 		snapshot,
 		rawLearned: learned,

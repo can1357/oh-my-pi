@@ -187,6 +187,37 @@ describe("memory snapshot across a resume", () => {
 		expect(block).toBeUndefined();
 	});
 
+	it("restores recorded lessons when the startup refresh runs before the first build of a resumed transcript", async () => {
+		// A resumed transcript this process has not built for holds no pinned
+		// state and no baseline, so the refresh must refill its lessons from
+		// the snapshot the branch recorded — not cache a lessons-less block
+		// under that snapshot's entry id.
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const cwd = settings.getCwd();
+		await saveLearnedLesson(agentDir, cwd, { content: "Recorded at session start" });
+
+		const session = SessionManager.create(cwd, sessionsDir);
+		const sent = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
+		expect(sent).toContain("Recorded at session start");
+		pendingMemorySnapshotCommit(session)?.();
+		session.appendMessage({ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() });
+		session.appendMessage(createAssistantMessage("hello"));
+		await session.flush();
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+
+		const resumed = await SessionManager.open(sessionFile, sessionsDir);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+			{ sessionManager: resumed },
+			agentDir,
+			cwd,
+			settings,
+		);
+
+		const rebuilt = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, resumed);
+		expect(rebuilt).toBe(sent);
+	});
+
 	it("does not restore a snapshot whose read raced the clear", async () => {
 		// A build that read the memory files while the clear was removing them
 		// persisted the old content under the token the clear had already

@@ -316,4 +316,38 @@ describe("memory snapshot with a replaced system prompt", () => {
 			await tempDir.remove();
 		}
 	}, 30_000);
+
+	it("re-arms the cancelled snapshot when a later prompt carries the block again", async () => {
+		// A one-turn override that omits the memory block cancels the staging,
+		// and the next turn sends the base prompt again with no rebuild in
+		// between. That carrying prompt must record the snapshot: cancelling
+		// deleted the only state the commit consults, so it never landed.
+		const tempDir = TempDir.createSync("@omp-memory-snapshot-override-");
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		await settings.reloadForCwd(tempDir.path());
+		await saveLearnedLesson(tempDir.path(), tempDir.path(), { content: "Re-armed lesson" });
+
+		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		try {
+			const block = await buildMemoryToolDeveloperInstructions(
+				tempDir.path(),
+				tempDir.path(),
+				settings,
+				sessionManager,
+			);
+			expect(block).toContain("Re-armed lesson");
+			if (!block) throw new Error("Expected a memory block");
+
+			// The override turn: the prompt drops the block, nothing records.
+			expect(stagedMemorySnapshot(sessionManager)?.commit(["prompt without memory"])).toBeUndefined();
+			expect(snapshotCount(sessionManager)).toBe(0);
+			expect(pendingMemorySnapshotCommit(sessionManager)).toBeUndefined();
+
+			// The next turn sends the base prompt again: dispatch records it.
+			expect(recordMemorySnapshotOnCurrentBranch(sessionManager, [block])).toBe(true);
+			expect(snapshotCount(sessionManager)).toBe(1);
+		} finally {
+			await tempDir.remove();
+		}
+	}, 30_000);
 });
