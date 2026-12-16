@@ -34,7 +34,7 @@ import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-p
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
-import type { UiNode } from "../node";
+import { isModalOverlay, type UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
 import { nativeStylesheets } from "./stylesheets";
@@ -587,10 +587,16 @@ export class NativeBackend {
 			case "features":
 			case "visible":
 			case "checkout":
+			case "audio-endpoints":
+			case "live-levels":
+			case "live-ended":
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;
-		const resolved = this.#reconciler!.resolve(event);
+		const reconciler = this.#reconciler!;
+		// An outside action can rebuild a keyed row before its click arrives in the same read.
+		if (reconciler.awaitsRebind(event.id)) this.flush();
+		const resolved = reconciler.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });
 			return;
@@ -612,7 +618,6 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const reconciler = this.#reconciler!;
 		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on
@@ -631,11 +636,7 @@ export class NativeBackend {
 			if (!handled && ui.type === "focus") {
 				// A pointer focus request can arrive after a modal took the keys.
 				// Sheets without a modal barrier (e.g. docked prefs) still yield focus.
-				const modal = this.#focusPath().findLast(node => {
-					if (node.kind !== "overlay") return false;
-					const props = node.props();
-					return "modal" in props && props.modal === true && !props.hidden;
-				});
+				const modal = this.#focusPath().findLast(isModalOverlay);
 				if (!modal || path.includes(modal)) this.#surface.focus(path.at(-1)!);
 			}
 			if (!handled && ui.type === "action")

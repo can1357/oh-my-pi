@@ -162,7 +162,41 @@ function firstUncommitted(head: readonly string[], edits: readonly RecordedEdit[
 
 /** Changed regions between two line lists, in order (equal runs omitted). */
 export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
-	return emptySideRegions(a, b) ?? runRegions(diffLineRuns(a.join("\n"), b.join("\n")));
+	if (a === b) return [];
+	// Myers matches the common prefix before exploring any edits.
+	const shorter = Math.min(a.length, b.length);
+	let start = 0;
+	while (start < shorter && a[start] === b[start]) start++;
+	if (start === shorter) {
+		return a.length === b.length ? [] : [{ i1: start, i2: a.length, j1: start, j2: b.length }];
+	}
+
+	let i2 = a.length;
+	let j2 = b.length;
+	while (i2 > start && j2 > start && a[i2 - 1] === b[j2 - 1]) {
+		i2--;
+		j2--;
+	}
+	const seen = new Set<string>();
+	for (let i = start; i < i2; i++) seen.add(a[i]);
+	let shared = false;
+	for (let j = start; j < j2 && !shared; j++) shared = seen.has(b[j]);
+	if (i2 < a.length) {
+		for (let j = start; j < j2; j++) seen.add(b[j]);
+		// Trim the suffix only at a line absent from both middles. A match across that
+		// boundary must skip its first suffix line and cannot tie matching the whole suffix.
+		// Keep any ambiguous repeated lines in the diff so Myers still picks their positions.
+		while (i2 < a.length && seen.has(a[i2])) {
+			shared = true;
+			i2++;
+			j2++;
+		}
+	}
+	// Without a possible match in the middle, every edit script is one changed region.
+	if (!shared) return [{ i1: start, i2, j1: start, j2 }];
+	const old = (start === 0 && i2 === a.length ? a : a.slice(start, i2)).join("\n");
+	const now = (start === 0 && j2 === b.length ? b : b.slice(start, j2)).join("\n");
+	return runRegions(diffLineRuns(old, now), start);
 }
 
 /**
@@ -186,10 +220,10 @@ function emptySideRegions(a: readonly string[], b: readonly string[]): Region[] 
 	return a.length === 0 && b.length === 0 ? [] : [{ i1: 0, i2: a.length, j1: 0, j2: b.length }];
 }
 
-function runRegions(runs: readonly DiffRun[]): Region[] {
+function runRegions(runs: readonly DiffRun[], start = 0): Region[] {
 	const regions: Region[] = [];
-	let i = 0;
-	let j = 0;
+	let i = start;
+	let j = start;
 	let open: Region | undefined;
 	for (const run of runs) {
 		if (!run.added && !run.removed) {

@@ -21,7 +21,7 @@ import {
 	shiftAudioAtoms,
 	shiftImageAtoms,
 } from "../../atoms";
-import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName } from "../../secrets/detect";
+import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName, secretEnds } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
@@ -209,11 +209,6 @@ function holdUntilSettled(hold: PasteHold): PasteHold {
 /** Longest a pasted video's probe and preview may take before its path lands as text instead. */
 const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
-/** Choices for a value the paste detector flagged; cancelling picks the session-only one. */
-const PASTED_SECRET_SESSION = "Protect for this session";
-const PASTED_SECRET_SAVE = "Save as named secret";
-const PASTED_SECRET_PLAIN = "Not a secret";
-
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
 	sink: ImagePasteSink;
@@ -266,6 +261,12 @@ function parseBtwShortcutInput(text: string): string | undefined {
 	return trimmed[0] === "?" && trimmed[1] !== "?" ? trimmed.slice(1).trim() : undefined;
 }
 
+/** Whether the draft leads with `!!` or `$$`: a shell run kept from the model. */
+function excludedShellRun(text: string): boolean {
+	const trimmed = text.trimStart();
+	return trimmed.startsWith("!!") || trimmed.startsWith("$$");
+}
+
 function parsePythonCommandInput(text: string): { code: string; isExcluded: boolean } | undefined {
 	const trimmed = text.trimStart();
 	const prefixLength = pythonCommandPrefixLength(trimmed);
@@ -273,6 +274,28 @@ function parsePythonCommandInput(text: string): { code: string; isExcluded: bool
 	const code = trimmed.slice(prefixLength).trim();
 	if (prefixLength === 1 && looksLikePastedShellPrompt(code)) return undefined;
 	return { code, isExcluded: prefixLength === 2 };
+}
+
+/**
+ * Whether the draft opens with a collapsed paste. Its submitted text then starts with the
+ * paste's content, so a leading `!` or `$ ` (Markdown's `![alt](url)`) was pasted, not typed:
+ * the composer showed no shell or Python mode for it.
+ */
+function opensWithPaste(richText: RichText | undefined): boolean {
+	if (richText === undefined) return false;
+	for (const part of flattenRichText(richText)) {
+		if (typeof part === "string" || part.type === "md") {
+			if ((typeof part === "string" ? part : part.data).trim()) return false;
+			continue;
+		}
+		return part.type === "paste";
+	}
+	return false;
+}
+
+/** Whether a submitted draft runs as a `!` shell or `$` Python command rather than going out as a message. */
+function isCommandDraft(text: string, richText: RichText | undefined): boolean {
+	return (text.startsWith("!") || parsePythonCommandInput(text) !== undefined) && !opensWithPaste(richText);
 }
 
 /** Run a teardown abort that must never throw (Esc / Ctrl+C path). A thrown
@@ -443,9 +466,12 @@ export class InputController {
 			if (event.type === "agent_end") turnEnded.abort();
 		});
 		this.ctx
-			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
-				signal: turnEnded.signal,
-			})
+			.showHookConfirm(
+				"Stop current turn?",
+				"This interrupts the agent's running turn.",
+				{ signal: turnEnded.signal },
+				{ kind: "user" },
+			)
 			.then(
 				yes => {
 					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
@@ -538,46 +564,28 @@ export class InputController {
 					);
 				} else {
 					const progress = total > 1 ? ` (${decided.size + 1}/${total})` : "";
-					const choice = await this.ctx.showHookSelector(
-						`Secret detected (${span.label}, ${span.value.length} chars)${progress}`,
-						[
-							{ label: PASTED_SECRET_SESSION, description: "Hide it from the model until this session ends" },
-							{ label: PASTED_SECRET_SAVE, description: "Store it as @s:<name> for later sessions too" },
-							{ label: PASTED_SECRET_PLAIN, description: "Paste it as ordinary text the model can read" },
-						],
-						{
-							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
+					const answer = await this.ctx.showSecretPastePrompt({
+						title: `Secret detected${progress}`,
+						secret: { kind: span.label, length: span.value.length, ...secretEnds(span.value) },
+						validate: name => {
+							if (!store) return "Can't save here; clear the name";
+							if (!normalizeSecretId(name)) return "Letters, digits, . - _";
+							if (isUnsafeSecretName(name, span.value)) return "Name gives the secret away";
+							return undefined;
 						},
-						{ kind: "user" },
-					);
+					});
 					if (session.sessionId !== sessionId) return [];
-					if (choice === PASTED_SECRET_PLAIN) {
+					if (answer?.kind === "plain") {
 						decided.set(span.value, undefined);
 						continue;
 					}
-					const name =
-						choice === PASTED_SECRET_SAVE
-							? await this.ctx.showHookInput(
-									"Name to save for @s:<name>, or Esc / blank for session-only",
-									span.suggestedName ?? "e.g. stripe-api-key",
-									undefined,
-									{ kind: "user" },
-								)
-							: undefined;
-					if (session.sessionId !== sessionId) return [];
-					let id = name?.trim() ? normalizeSecretId(name) : undefined;
-					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
-						this.ctx.showWarning("Invalid or unsafe secret name — using a session-only secret");
-						id = undefined;
-					}
-					if (id && !store) {
-						this.ctx.showWarning("Saved secret storage is unavailable — using a session-only secret");
-						id = undefined;
-					}
+					let id = answer?.name ? normalizeSecretId(answer.name) : undefined;
 					if (id && store?.has(id) && store.get(id) !== span.value) {
 						const overwrite = await this.ctx.showHookConfirm(
 							"Overwrite secret?",
 							`Secret "@s:${id}" already exists. Replace its stored value?`,
+							undefined,
+							{ kind: "user" },
 						);
 						if (session.sessionId !== sessionId) return [];
 						if (!overwrite) id = undefined;
@@ -1325,6 +1333,7 @@ export class InputController {
 	#onDraftChange(text: string): void {
 		if (text === this.#draftText) return;
 		const wasComposing = (this.#draftText ?? "").trim() !== "";
+		const wasExcluded = excludedShellRun(this.#draftText ?? "");
 		this.#draftText = text;
 		// Typing signals an imminent turn; refresh the API connection now so
 		// the handshake overlaps composition instead of delaying the send.
@@ -1343,6 +1352,9 @@ export class InputController {
 			wasBtwMode !== this.ctx.isBtwMode
 		) {
 			this.ctx.updateEditorBorderColor();
+		} else if ((this.ctx.isBashMode || this.ctx.isPythonMode) && wasExcluded !== excludedShellRun(text)) {
+			// `!` ↔ `!!` (or `$` ↔ `$$`) keeps the mode but flips whether its run reaches the model.
+			this.ctx.syncComposerState();
 		}
 	}
 
@@ -1587,12 +1599,7 @@ export class InputController {
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.isBtwFocused &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1605,12 +1612,7 @@ export class InputController {
 
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.tangentFocus !== undefined &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parsePythonCommandInput(text) === undefined
-			) {
+			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
@@ -1786,7 +1788,7 @@ export class InputController {
 					this.ctx.composer.setText("");
 					return;
 				}
-				if (text.startsWith("!") || parsePythonCommandInput(text)) {
+				if (isCommandDraft(text, richText)) {
 					this.ctx.showStatus("Local execution is host-only during a collab session");
 					this.ctx.composer.setText("");
 					return;
@@ -1844,7 +1846,8 @@ export class InputController {
 			}
 
 			// Handle bash command (! for normal, !! for excluded from context)
-			if (text.startsWith("!")) {
+			const pastedSigil = opensWithPaste(richText);
+			if (text.startsWith("!") && !pastedSigil) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
@@ -1865,7 +1868,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = parsePythonCommandInput(text);
+			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(text);
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -2203,7 +2206,7 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
+		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -2305,12 +2308,14 @@ export class InputController {
 			}
 			return true;
 		}
-		this.ctx.showHookConfirm("Clear the prompt?", "This discards the current draft.").then(
-			yes => {
-				if (yes) this.ctx.clearEditor();
-			},
-			error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
-		);
+		this.ctx
+			.showHookConfirm("Clear the prompt?", "This discards the current draft.", undefined, { kind: "user" })
+			.then(
+				yes => {
+					if (yes) this.ctx.clearEditor();
+				},
+				error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
+			);
 		return true;
 	}
 
@@ -2344,12 +2349,14 @@ export class InputController {
 			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`, feedback.hint);
 			return true;
 		}
-		this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(
-			confirmed => {
-				if (confirmed) void this.ctx.shutdown();
-			},
-			error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
-		);
+		this.ctx
+			.showHookConfirm("Exit omp?", "This ends the session and its running work.", undefined, { kind: "user" })
+			.then(
+				confirmed => {
+					if (confirmed) void this.ctx.shutdown();
+				},
+				error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
+			);
 		return true;
 	}
 
@@ -2578,8 +2585,7 @@ export class InputController {
 		}
 		const live = this.ctx.viewSession.requests?.live;
 		if (!live) this.ctx.showStatus("No request in flight");
-		else if (live.restart()) this.ctx.showStatus("Aborting the request to retry it");
-		else this.ctx.showStatus("The request is already being aborted");
+		else if (!live.restart()) this.ctx.showStatus("The request is already being aborted");
 	}
 
 	/**
@@ -2733,15 +2739,15 @@ export class InputController {
 		}
 
 		this.ctx.updatePendingMessagesDisplay();
-		if (queuedCount === messages.length) {
+		// A message sent right away shows in the transcript; only the ones left waiting need a status.
+		const waiting = startImmediately ? queuedCount - 1 : queuedCount;
+		if (queuedCount === messages.length && waiting > 0) {
 			this.ctx.showStatus(
 				startImmediately
-					? queuedCount === 1
-						? "Sent queued message"
-						: `Sent first message; queued ${queuedCount - 1} for later yields`
-					: queuedCount === 1
+					? `Sent first message; queued ${waiting} for later yields`
+					: waiting === 1
 						? "Queued message for when the agent yields"
-						: `Queued ${queuedCount} messages for when the agent yields`,
+						: `Queued ${waiting} messages for when the agent yields`,
 				feedback.state,
 			);
 		}
@@ -3737,12 +3743,16 @@ export class InputController {
 			choice = await this.ctx.showHookSelector(
 				`Pasted ${lineCount} lines`,
 				[
-					{ label: WRAPPED_BLOCK, description: "Wrap the text in <attachment> tags, collapsed to a chip" },
+					{
+						label: WRAPPED_BLOCK,
+						description: "Wrap the text in <attachment> tags, collapsed to a chip",
+						icon: "code",
+					},
 					...(typeof content === "string"
-						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file" }]
+						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file", icon: "file" }]
 						: []),
-					{ label: INLINE, description: "Collapse the text to an inline chip" },
-					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed" },
+					{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
+					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
 				],
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
