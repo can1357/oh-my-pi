@@ -711,6 +711,11 @@ export function resultRows(
 	if (!custom)
 		lines.push(...outputSection(cx, outcome.output, cp, OUTPUT_COLLAPSED, OUTPUT_EXPANDED, outcome.missingYield));
 	lines.push(...deferred);
+	if (result.workerResult) {
+		// The worker's claim, labeled apart from the run's own completed/failed status.
+		const workerStatus = result.workerResult.report.status;
+		lines.push([...cp, seg(`Worker report: ${workerStatus}`, workerStatus === "completed" ? "success" : "warning")]);
+	}
 	const settledOk = !aborted && result.exitCode === 0;
 	if (result.patchPath && result.hasRootChanges !== false && settledOk) {
 		lines.push([...cp, seg(truncate(`Patch: ${replaceTabs(shortenPath(result.patchPath))}`, ARTIFACT_WIDTH), "dim")]);

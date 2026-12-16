@@ -152,6 +152,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { validateWorkerResult, workerResultModeOfSchema } from "../worker-result";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -890,7 +891,9 @@ function buildSchemaViolationOutcome(
 export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): FinalizeSubprocessOutputResult {
 	let { rawOutput, exitCode, stderr } = args;
 	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
-	const mode = args.outputSchemaMode ?? "permissive";
+	// A worker report is only ever a strictly validated yield: never a permissive override, never parsed prose.
+	const workerReport = workerResultModeOfSchema(outputSchema) !== undefined;
+	const mode = workerReport ? "strict" : (args.outputSchemaMode ?? "permissive");
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
 	let structuredOutput: StructuredSubagentOutput | undefined;
@@ -993,7 +996,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 			exitCode = 1;
 		}
 	} else {
-		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted;
+		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted && !workerReport;
 		const { normalized: normalizedSchema, error: schemaError } = normalizeSchema(outputSchema);
 		const hasOutputSchema = normalizedSchema !== undefined && !schemaError;
 		const fallback = allowFallback ? resolveFallbackCompletion(rawOutput, outputSchema) : null;
@@ -3482,7 +3485,15 @@ async function driveSessionToResult(
 		}
 	} catch (err) {
 		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded()) {
-			exitCode = 0;
+			// A terminal yield normally stops the turn itself. That abort can also
+			// race a provider failure and bypass the normal last-message check.
+			const last = session.getLastAssistantMessage();
+			if (last?.stopReason === "error") {
+				exitCode = 1;
+				error = attributeSubagentError(last.errorMessage, last);
+			} else {
+				exitCode = 0;
+			}
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
@@ -3616,6 +3627,31 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	rawOutput = finalized.rawOutput;
 	exitCode = finalized.exitCode;
 	stderr = finalized.stderr;
+	// An opted-in worker report counts only from a run that itself succeeded through a valid yield;
+	// a transport failure, abort, or timeout never becomes a report. Rejection fails the run.
+	const workerResultMode = workerResultModeOfSchema(args.outputSchema);
+	let workerResult: SingleResult["workerResult"];
+	const reportOutput = finalized.structuredOutput;
+	if (
+		workerResultMode !== undefined &&
+		reportOutput?.status === "valid" &&
+		exitCode === 0 &&
+		finalized.hasYield &&
+		!finalized.abortedViaYield &&
+		!done.aborted &&
+		!signal?.aborted &&
+		!monitor.runtimeLimitExceeded()
+	) {
+		try {
+			const report = await validateWorkerResult(reportOutput.data, workerResultMode, signal);
+			workerResult = { mode: workerResultMode, report };
+		} catch (error) {
+			const message = `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`;
+			finalized = { ...finalized, structuredOutput: { ...reportOutput, status: "invalid", error: message } };
+			exitCode = 1;
+			stderr = message;
+		}
+	}
 	// Salvage for cancelled/aborted children that produced no completed output:
 	// surface the last assistant text + stats instead of "(no output)" so the
 	// parent doesn't redo work the child already finished.
@@ -3774,6 +3810,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		stderr,
 		truncated: Boolean(truncated),
 		...(finalized.structuredOutput ? { structuredOutput: finalized.structuredOutput } : {}),
+		...(workerResult ? { workerResult } : {}),
 		durationMs: Date.now() - args.startTime,
 		tokens: progress.tokens,
 		requests: progress.requests,

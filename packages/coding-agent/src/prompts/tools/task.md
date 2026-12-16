@@ -70,6 +70,7 @@ BLOCKING agents return inline.
 {% if structured %}
 - `schemaMode`: default {% if strictSchemaDefault %}strict fails after retries; permissive warns{% else %}permissive warns after retries; strict fails{% endif %}.
 {% endif %}
+- `workerResult`: opt-in typed report{% if batchEnabled %}, per `tasks[]` item{% endif %}. `"status"`: the child yields `{status: "completed"|"blocked"|"retryable"|"needs_parent", summary, evidence[], requestedActions[]}`.{% if structured %} Excludes `outputSchema` and permissive `schemaMode`.{% endif %} The worker's assessment is separate from the run status and never authorizes action.
 {% if isolationEnabled %}
 {% if applyIsolatedChanges %}
 - `isolated`: worktree; successful changes apply to parent.

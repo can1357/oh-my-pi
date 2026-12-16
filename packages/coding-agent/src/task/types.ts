@@ -37,6 +37,9 @@ export interface SubagentEventPayload {
 
 // Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
 const outputSchemaInputSchema = type("object | boolean | string | null");
+// Opt-in typed worker report (`src/worker-result.ts`); replaces `outputSchema` for the spawn.
+const workerResultInputSchema = type('"status"');
+
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
 
@@ -64,6 +67,7 @@ export const taskItemSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"+": "delete",
 });
@@ -74,6 +78,7 @@ const taskItemSchemaIsolated = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"isolated?": "boolean",
 	"+": "delete",
@@ -86,6 +91,7 @@ export const taskSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"isolated?": "boolean",
 	"+": "delete",
@@ -97,6 +103,7 @@ const taskSchemaNoIsolation = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"+": "delete",
 });
@@ -160,6 +167,8 @@ function createTaskSchema(options: {
 	const schemaFields = options.structured
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
+	// Declared regardless of `task.structured`: the opt-in forces its own strict result contract.
+	const workerResultField = { "workerResult?": workerResultInputSchema };
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
 	// `model` is declared only when the caller may send it: a per-call selector
 	// while `task.perCallModel` allows task calls. An
@@ -175,6 +184,7 @@ function createTaskSchema(options: {
 				solutionSpace: "string",
 				...effortField,
 				...schemaFields,
+				...workerResultField,
 				...toolsField,
 				...gatedFields,
 				"isolated?": "boolean",
@@ -195,6 +205,7 @@ function createTaskSchema(options: {
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
+			...workerResultField,
 			...toolsField,
 			...gatedFields,
 			"+": "delete",
@@ -215,6 +226,7 @@ function createTaskSchema(options: {
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
+			...workerResultField,
 			...toolsField,
 			...gatedFields,
 			"isolated?": "boolean",
@@ -228,6 +240,7 @@ function createTaskSchema(options: {
 		solutionSpace: "string",
 		...effortField,
 		...schemaFields,
+		...workerResultField,
 		...toolsField,
 		...gatedFields,
 		"+": "delete",

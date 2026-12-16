@@ -91,6 +91,9 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			workerResult: result.workerResult
+				? { mode: result.workerResult.mode, status: result.workerResult.report.status }
+				: undefined,
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
 				label: escapeHarnessTags(job.label),
