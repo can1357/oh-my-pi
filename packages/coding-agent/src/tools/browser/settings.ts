@@ -12,7 +12,7 @@ export const cfgBrowserEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Browser",
-		description: "Enable the browser eval prelude for scripted browser automation",
+		description: "Enable the browser eval prelude and the headless browser fallback for URL reads",
 	},
 });
 

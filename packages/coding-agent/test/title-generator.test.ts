@@ -7,6 +7,7 @@ import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/config/spinner-interval";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import titleSystemPrompt from "../src/prompts/system/title-system.md" with { type: "text" };
 import {
 	disposeTerminalTitleState,
 	generateSessionTitle,
@@ -287,6 +288,52 @@ describe("title generator", () => {
 			"Fix resolver errors",
 		);
 		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
+	});
+
+	/** An example title the default title prompt shows, read from the prompt so its wording can change. */
+	const promptExampleTitle = (() => {
+		const titles = Array.from(titleSystemPrompt.matchAll(/<title>([^<\n]+)<\/title>/g), match => match[1]);
+		const example = titles.find(title => title !== "none" && !title.includes("words"));
+		if (!example) throw new Error("Expected an example title in title-system.md");
+		return example;
+	})();
+
+	it("tries the next title model when a reply copies a title-prompt example", async () => {
+		const primary = anthropic("claude-haiku-4-5");
+		const fallback = sonnet();
+		const complete = mockComplete(model =>
+			textReply(
+				model.id === primary.id
+					? `<title>${promptExampleTitle.toLowerCase()}</title>`
+					: "<title>Fix resolver errors</title>",
+			),
+		);
+		const settings = Settings.isolated({ modelRoles: { tiny: ref(primary), smol: ref(fallback) } });
+
+		expect(await generateSessionTitle("Investigate resolver errors", registry([primary, fallback]), settings)).toBe(
+			"Fix resolver errors",
+		);
+		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
+	});
+
+	it.each([
+		["discards", undefined, null],
+		["keeps, under a custom prompt,", "Name it in 1-3 words.", promptExampleTitle],
+	])("%s a local tiny title equal to a title-prompt example", async (_label, customPrompt, expected) => {
+		const localModel = bundled("local", "lfm2.5-230m");
+		vi.spyOn(tinyTitleClient, "generate").mockResolvedValue(promptExampleTitle);
+
+		expect(
+			await generateSessionTitle(
+				"<chat>\n<user>\nlist open PRs\n</user>\n</chat>",
+				registry([localModel]),
+				tinySettings(localModel),
+				undefined,
+				undefined,
+				undefined,
+				customPrompt,
+			),
+		).toBe(expected);
 	});
 
 	it.each([
