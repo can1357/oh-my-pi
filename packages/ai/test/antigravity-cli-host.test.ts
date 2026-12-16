@@ -307,6 +307,10 @@ describe("AgyHost idle stop", () => {
 			const parked = await harness.step([request], host, [READ_TOOL]);
 			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 			await expect(harness.step([user("é".repeat(75_000))], host)).rejects.toThrow(/conversation replay/);
+			// Without the parked step's tools, even a matching transcript needs a replay.
+			const moved = [request, parked.output, readResult(parked, "é".repeat(75_000))];
+			await expect(harness.step(moved, host)).rejects.toThrow(/conversation replay/);
+			expect(host.exceedsReplayTextLimit(moved)).toBe(true);
 			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 			expect(harness.transports[0].closed).toBe(false);
 			const next = await harness.step([request, parked.output, readResult(parked, "done")], host, [READ_TOOL]);

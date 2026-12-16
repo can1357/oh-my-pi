@@ -213,6 +213,29 @@ describe("antigravity-cli toolResultDelivery", () => {
 });
 
 describe("antigravity-cli replayPrompt", () => {
+	it("excludes a retained live prefix once shake prunes a rewritten tool result", () => {
+		const prefix = turn();
+		prefix[0] = user("x".repeat(170_000));
+		const answer = prefix.at(-1);
+		if (answer?.role !== "assistant") throw new Error("Expected a completed turn");
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "live",
+			digest: transcriptDigest(prefix),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const ledger = { entries: ledgerEntries(prefix) };
+		const next = user("Check the next file");
+		const messages = [...prefix, next];
+		messages[2] = toolResultMessage("agy_1", "image description");
+		expect(exceedsReplayTextLimit(messages, ledger)).toBe(true);
+
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		expect(planTurn(messages, ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+		expect(exceedsReplayTextLimit(messages)).toBe(true);
+		expect(exceedsReplayTextLimit(messages, ledger)).toBe(false);
+	});
+
 	it("charges the checkpoint prefix again when compaction changes it", () => {
 		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
 		const prefix = [user("é".repeat(80_000)), answer];

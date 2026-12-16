@@ -80,6 +80,13 @@ export type TurnPlan =
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+	return reusableTurn(messages, ledger) ?? { kind: "fresh", replay: [...messages] };
+}
+
+function reusableTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+): Exclude<TurnPlan, { kind: "fresh" }> | undefined {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -98,10 +105,6 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
-	return restorePlan(messages) ?? { kind: "fresh", replay: [...messages] };
-}
-
-function restorePlan(messages: readonly Message[]): Extract<TurnPlan, { kind: "restore" }> | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -189,9 +192,10 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	return blocks;
 }
 
-/** Check a rewritten transcript before retrying, allowing for a still-valid checkpoint prefix. */
-export function exceedsReplayTextLimit(messages: readonly Message[]): boolean {
-	return measureReplay(restorePlan(messages)?.replay ?? messages).bytes > REPLAY_TEXT_LIMIT;
+/** A live resume sends input directly. Only fresh and restored turns go through replayPrompt. */
+export function exceedsReplayTextLimit(messages: readonly Message[], ledger?: Ledger): boolean {
+	const plan = reusableTurn(messages, ledger);
+	return plan?.kind !== "resume" && measureReplay(plan?.replay ?? messages).bytes > REPLAY_TEXT_LIMIT;
 }
 
 function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {

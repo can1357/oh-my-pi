@@ -67,12 +67,11 @@ import type {
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import {
-	exceedsReplayTextLimit,
-	ReplayTextLimitError,
-	transcriptDigest,
-} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+	antigravityCliReplayedDigests,
+	antigravityCliReplayExceedsLimit,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { ReplayTextLimitError, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -5781,7 +5780,7 @@ export class SessionMaintenance {
 		signal.throwIfAborted();
 		const wireMessages = await this.#host.agent.projectProviderMessages(messages, signal);
 		signal.throwIfAborted();
-		return exceedsReplayTextLimit(wireMessages);
+		return antigravityCliReplayExceedsLimit(wireMessages, this.#host.providerSessionState, this.#host.sessionId());
 	}
 
 	/**

@@ -125,6 +125,37 @@ function logInspection(tail?: string): Message[] {
 	return messages;
 }
 
+it("retries with only the follow-up when shake restores the live conversation", async () => {
+	const request = userMessage("x".repeat(90_000));
+	const call = assistantMessage(model, [{ type: "toolCall", id: "old", name: "read", arguments: { path: "old" } }]);
+	const answer = assistantMessage(model, [{ type: "text", text: "continued" }]);
+	const recent = userMessage("more text\n".repeat(9_000));
+	const rewritten = toolResult("old", "read", "old log\n".repeat(9_000));
+	const { host, session, prompts, compactions, shakeRetries } = createReplaySession(
+		[request, call, rewritten, answer, recent, answer],
+		{ "compaction.methodOrder": ["shake"] },
+	);
+	session.providerSessionState.set(`antigravity-acp:test:${session.sessionId}`, host);
+	try {
+		const original = [request, call, toolResult("old", "read", "original")];
+		for (const messages of [original, [...original, answer, recent]]) {
+			await host.step(model, { messages }, {}, new StepWriter(model, new AssistantMessageEventStream()));
+		}
+		const liveId = host.conversationId;
+		const followUp = "Check the next file";
+		await session.prompt(followUp);
+		await session.waitForIdle();
+		expect(compactions).toEqual(["shake"]);
+		expect(shakeRetries).toEqual([true]);
+		expect(host.conversationId).toBe(liveId);
+		expect(prompts).toHaveLength(3);
+		expect(prompts[2]).toEqual([{ type: "text", text: followUp }]);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	} finally {
+		host.close();
+	}
+});
+
 it("leaves history intact when a pending GLM call and result alone exceed the replay budget", async () => {
 	const messages = [
 		...logInspection(),

@@ -43,6 +43,7 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	exceedsReplayTextLimit,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
@@ -168,6 +169,8 @@ interface PendingCall {
 	call: ToolCall;
 	/** Meaningful once the call is the host's parked call; queued siblings stay `parked`. */
 	state: "parked" | "cancelling" | "detached";
+	/** A rejected step's configuration still applies when projecting its compacted retry. */
+	requestMoved?: boolean;
 	settle(output: McpToolOutput): void;
 	/** Armed when agy issued the call, since agy's MCP deadline runs from then. */
 	expiry: AgyTimer;
@@ -254,6 +257,17 @@ export class AgyHost implements ProviderSessionState {
 		return digests;
 	}
 
+	#resumableLedger(): Ledger | undefined {
+		if (!this.#conversation || (this.#ledger?.pendingToolCallId !== undefined && !this.#pending)) return undefined;
+		if (this.#pending?.requestMoved && this.#pending.state !== "detached") return undefined;
+		return this.#ledger;
+	}
+
+	/** Check a compacted retry against the retained conversation without starting or forking it. */
+	exceedsReplayTextLimit(messages: readonly Message[]): boolean {
+		return exceedsReplayTextLimit(messages, this.#resumableLedger());
+	}
+
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
@@ -285,20 +299,14 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			let plan = planTurn(context.messages, this.#ledger);
-			const parkedTurnMoves =
-				this.#pending?.state !== "detached" &&
-				this.#pending !== undefined &&
-				(processMoves ||
+			if (this.#pending) {
+				this.#pending.requestMoved =
+					processMoves ||
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
-					this.#conversation.requestedEffort !== options.reasoning);
-			if (
-				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
-			) {
-				plan = planTurn(context.messages, undefined);
+					this.#conversation.requestedEffort !== options.reasoning;
 			}
+			let plan = planTurn(context.messages, this.#resumableLedger());
 			// Validate before abandoning a parked turn or replacing its live conversation.
 			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			let loadId: string | undefined;

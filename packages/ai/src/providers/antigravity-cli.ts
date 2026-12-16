@@ -7,11 +7,12 @@
 import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
-import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
+import type { Context, Message, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
+import { exceedsReplayTextLimit } from "./antigravity-cli/reconcile";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
@@ -37,6 +38,12 @@ function isSessionKey(key: string, sessionId: string): boolean {
 	return key.startsWith("antigravity-acp:") && key.endsWith(`:${sessionId}`);
 }
 
+function retainedHost(sessions: ReadonlyMap<string, ProviderSessionState>, sessionId: string): AgyHost | undefined {
+	for (const [key, state] of sessions) {
+		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state;
+	}
+}
+
 /** Fingerprints of messages already held by this session's active Antigravity conversation. */
 export function antigravityCliReplayedDigests(
 	model: Model | undefined,
@@ -44,10 +51,16 @@ export function antigravityCliReplayedDigests(
 	sessionId: string,
 ): ReadonlySet<string> | undefined {
 	if (model?.api !== "antigravity-acp") return undefined;
-	for (const [key, state] of sessions) {
-		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state.replayedDigests();
-	}
-	return undefined;
+	return retainedHost(sessions, sessionId)?.replayedDigests();
+}
+
+/** Project the next replay using this session's host, or just durable checkpoints after a restart. */
+export function antigravityCliReplayExceedsLimit(
+	messages: readonly Message[],
+	sessions: ReadonlyMap<string, ProviderSessionState>,
+	sessionId: string,
+): boolean {
+	return retainedHost(sessions, sessionId)?.exceedsReplayTextLimit(messages) ?? exceedsReplayTextLimit(messages);
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
