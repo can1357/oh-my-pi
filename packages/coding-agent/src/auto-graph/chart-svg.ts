@@ -1676,7 +1676,7 @@ function drawHistogram(spec: RenderSpec): Layer {
 			const color = SERIES[index % SERIES.length]!;
 			parts.push(barRect(x, y, width, plotBottom - y, color, context ? RECEDE + 0.15 : 1));
 			const figure = pointText(entry, at);
-			if (measure(figure, labelSize) <= columnWidth + (single ? 0 : 4))
+			if (measure(figure, labelSize) <= columnWidth)
 				parts.push(
 					text(x + width / 2, y - 8, figure, {
 						size: labelSize,

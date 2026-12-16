@@ -1676,6 +1676,30 @@ describe("chart width", () => {
 		expect(title!.content.endsWith("…")).toBe(true);
 	});
 
+	it("skips histogram figures that cannot fit between adjacent distribution columns", () => {
+		const patterns = [
+			[1, 2, 3],
+			[2, 3, 1],
+			[3, 1, 2],
+		];
+		const table = analyzeTable(
+			["Bucket", "Dist A", "Dist B", "Dist C"],
+			Array.from({ length: 24 }, (_, at) => [
+				`${at * 5}–${at * 5 + 4}`,
+				...patterns.map(pattern => String(pattern[at % 3])),
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("histogram");
+		const spec = buildChart(table, plan)!;
+		const figures = (svg: string) =>
+			[...svg.matchAll(/<text ([^>]*)>([1-3])<\/text>/g)].filter(
+				([, attrs]) => attrs!.includes('font-size="10"') && attrs!.includes('text-anchor="middle"'),
+			);
+		expect(figures(renderChartSvg(spec))).toHaveLength(72);
+		expect(figures(renderChartSvg(spec, { width: 320 }))).toHaveLength(0);
+	});
+
 	it("keeps Sankey node names and totals inside a narrow viewport", () => {
 		const table = analyzeTable(
 			["From", "To", "Jobs"],
