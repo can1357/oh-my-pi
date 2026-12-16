@@ -340,3 +340,8 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   started with the bash tool's `name` stay up until teardown instead of
   stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
   wins.
+- **The agent is told its real time limit.** When Harbor enforces an agent
+  timeout other than the task's own (`--timeout-multiplier`,
+  `-- --agent-timeout-multiplier`), the instruction ends with a note
+  (`agent/time-budget-note.md`) stating the enforced limit in seconds; default
+  runs send the instruction unchanged.
