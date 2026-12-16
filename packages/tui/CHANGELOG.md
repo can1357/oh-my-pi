@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- An `<overlay>` can anchor to a node itself (`anchor={{ node, side }}`), so an overlay opened on the layer can sit above a node in another region.
+- An `<overlay>`'s child keyed `end` is drawn at its title row's end in Tern.
+
 ### Changed
 
 - Short `elapsed` times in the terminal now read like Tern's (`0.9s`, `4m 05s`, `1h 02m`) instead of `950ms`, `4m 5s` and `1h 2m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
