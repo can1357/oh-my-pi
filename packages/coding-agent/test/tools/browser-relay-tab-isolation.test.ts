@@ -526,7 +526,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it.each([
-		{ discarded: false, outcome: "reads the same document through two workers under different names" },
+		{ discarded: false, outcome: "reads the same document under different names and after policy changes" },
 		{ discarded: true, outcome: "leaves a tab discarded during the first probe unselected" },
 	])(
 		"after a stalled Relay page probe, $outcome",
@@ -562,6 +562,23 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 					const alias = await open("stalled-probe-alias", { target: url });
 					expect(alias.tab.targetId).toBe(opened.tab.targetId);
 					expect((await run(alias.name, "return await tab.title();")).returnValue).toBe("Original document");
+					await releaseTab(alias.name);
+
+					const dialogs = await open("stalled-probe", { target: url, dialogs: "accept" });
+					expect(dialogs.tab.targetId).toBe(opened.tab.targetId);
+					const confirmed = await run(
+						dialogs.name,
+						"return await page.evaluate(() => confirm('Still connected?'));",
+					);
+					expect(confirmed.returnValue).toBeTrue();
+
+					const domains = await open("stalled-probe", {
+						target: url,
+						dialogs: "accept",
+						allowedDomains: ["127.0.0.1"],
+					});
+					expect(domains.tab.targetId).toBe(opened.tab.targetId);
+					expect((await run(domains.name, "return await tab.title();")).returnValue).toBe("Original document");
 				}
 				expect(target.url()).toBe(url);
 				expect((await fixture.browser.pages()).length).toBe(count);

@@ -504,7 +504,6 @@ export interface PickTargetOptions {
 	matcher?: string;
 	/** Relay /json endpoint; enables metadata-first target selection. */
 	relayJson?: string;
-	hasLiveRelayTab?: (targetId: string) => boolean;
 	signal?: AbortSignal;
 }
 
@@ -515,6 +514,7 @@ const RELAY_JSON_TIMEOUT_MS = 3_000;
 // A tab opened outside omp reaches the relay's /json, and gets its URL, a few ms after Chrome reports it created.
 const RELAY_MATCH_SETTLE_MS = 2_000;
 const RELAY_MATCH_POLL_MS = 100;
+const recoveredRelayTargets = new WeakSet<Target>();
 
 async function abortable<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
 	try {
@@ -787,8 +787,6 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 			const selected = pageEntries.length > 0 ? selectRelayEntry(pageEntries, options) : null;
 			if (selected) {
 				const explicitlySelected = !!matcher && isAdoptableRelayEntry(selected);
-				// A live worker already has the page, even if the supervisor's Page promise stalled on its first open.
-				if (explicitlySelected && options.hasLiveRelayTab?.(selected.id)) return selected.id;
 				const isSelected = (t: Target) => (t as Target & { _targetId?: string })._targetId === selected.id;
 				const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
 				let target = browser.targets().find(isSelected);
@@ -808,6 +806,7 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 						throw error;
 					}
 				}
+				if (explicitlySelected && recoveredRelayTargets.has(target)) return selected.id;
 				const canActivate = explicitlySelected && selected.active === "false";
 				const remainingAttachMs = attachDeadline - Date.now();
 				const page = await attachPageWithTimeout(
@@ -825,7 +824,8 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 							{ timeout: RELAY_JSON_TIMEOUT_MS },
 						),
 					);
-					// The worker attaches over a fresh connection rather than reusing Puppeteer's stalled page promise.
+					// This Target can keep its stalled Page promise even after all workers on it have closed.
+					recoveredRelayTargets.add(target);
 					return selected.id;
 				}
 				throw new ToolError("Selected tab is not ready; retry after it loads");
