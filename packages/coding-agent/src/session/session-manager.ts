@@ -4280,6 +4280,23 @@ export class SessionManager {
 		return { ...copied, entries, entryCount: entries.length, lastEntry, revision: this.#bodyRevision };
 	}
 
+	#assertMoveSourceCurrent(file: string): void {
+		const baseline = this.#publishedIdentity;
+		if (!baseline || this.#expectedDiskSize === null) return;
+		const current = this.#journalIdentity(file);
+		if (!current) return;
+		if (current.ino === baseline.ino && current.dev === baseline.dev && current.size === this.#expectedDiskSize) {
+			if (current.mtimeNs === baseline.mtimeNs && !this.#claimRebound()) return;
+			const snapshot = this.#storage.readTextSync?.(file);
+			if (snapshot !== undefined && this.#foreignEntriesIn(snapshot)?.length === 0) {
+				baseline.mtimeNs = current.mtimeNs;
+				this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
+				return;
+			}
+		}
+		throw new SessionMoveRefusedError(`Cannot move session "${file}": the journal changed. Nothing was moved.`);
+	}
+
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -4342,6 +4359,7 @@ export class SessionManager {
 					`Cannot move session "${oldSessionFile}": ownership was lost. Nothing was moved.`,
 				);
 			}
+			this.#assertMoveSourceCurrent(oldSessionFile);
 			if (
 				destination &&
 				destination.id !== this.#sessionId &&
@@ -4361,6 +4379,9 @@ export class SessionManager {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
+			}
+			if (this.#storage.isSessionClaimLost?.(this.#sessionId) || this.#claimRebound()) {
+				this.#assertMoveSourceCurrent(this.#sessionFile);
 			}
 			if (expectedSessionFile && path.resolve(this.#sessionFile) !== path.resolve(expectedSessionFile)) {
 				await claimDestination(expectedSessionFile);

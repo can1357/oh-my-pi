@@ -441,6 +441,37 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it.each(["replacement", "in-place edit", "cwd-only move"])(
+		"refuses to rebase a peer %s onto stale history on the first move after restart",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-move-revised-");
+			const root = await fs.promises.realpath(dir.path());
+			const manager = SessionManager.create(root, root, new FileSessionStorage());
+			const { file, id, original, artifacts, target } = await prepareMove(manager, root);
+			const edited = original.replace("before", "after!");
+			try {
+				expect(edited).not.toBe(original);
+				expect(Buffer.byteLength(edited)).toBe(Buffer.byteLength(original));
+				const peer = await daemon.restart();
+				await expectPeerCanClaim(peer, `session:${id}`, async () => {
+					if (kind === "replacement") new FileSessionStorage().writeTextSync(file, edited);
+					else await fs.promises.writeFile(file, edited);
+				});
+				const destination = kind === "cwd-only move" ? root : target;
+				await expect(manager.moveTo(target, destination)).rejects.toBeInstanceOf(SessionMoveRefusedError);
+				expect(manager.getCwd()).toBe(root);
+				expect(manager.getSessionFile()).toBe(file);
+				expect(await fs.promises.readdir(target)).toEqual([]);
+				expect(await Bun.file(path.join(artifacts, "1.bash.log")).text()).toBe("tool output");
+			} finally {
+				await manager.close();
+			}
+			expect(await Bun.file(file).text()).toBe(edited);
+		},
+		30_000,
+	);
+
 	it("moves the journal and artifacts after reclaiming an uncontested source", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-move-");
@@ -448,6 +479,7 @@ describe("session leases after a daemon restart", () => {
 		const manager = SessionManager.create(root, root, new FileSessionStorage());
 		try {
 			const { file, id, artifacts, target } = await prepareMove(manager, root);
+			await manager.setSessionName("Renamed before restart", "user");
 			await daemon.restart();
 			await manager.moveTo(target, target);
 
@@ -456,6 +488,7 @@ describe("session leases after a daemon restart", () => {
 			expect(manager.getSessionFile()).toBe(moved);
 			expect(await Bun.file(file).exists()).toBe(false);
 			expect(journal(await Bun.file(moved).text())).toEqual({ id, continuationOf: undefined, turns: ["before"] });
+			expect(manager.getSessionName()).toBe("Renamed before restart");
 			const movedArtifact = path.join(target, path.basename(artifacts), "1.bash.log");
 			expect(await Bun.file(movedArtifact).text()).toBe("tool output");
 			expect(await Bun.file(path.join(artifacts, "1.bash.log")).exists()).toBe(false);
