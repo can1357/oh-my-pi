@@ -12,6 +12,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { STTController, type SttCallbacks, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { cfgSttKeepLoaded } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { readLines, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 class FakeController implements RpcDictationController {
@@ -51,7 +52,10 @@ class FakeController implements RpcDictationController {
 	}
 }
 
-function harness<C extends RpcDictationController>(controller: C, session = {} as AgentSession) {
+function harness<C extends RpcDictationController>(
+	controller: C,
+	session = { settings: Settings.isolated() } as AgentSession,
+) {
 	const frames: RpcDictationFrame[] = [];
 	const bridge = new RpcDictationBridge(
 		session,
@@ -297,6 +301,50 @@ describe("RpcDictationBridge", () => {
 		});
 		expect(await stopping).toEqual({ text: "please review this submit." });
 		expect(frames.at(-1)).toEqual(end("cloud", "please review this submit."));
+	});
+
+	test("applies keepLoaded=false from watched config and cancels a pending warm without another dictation", async () => {
+		const settings = Settings.isolated({ "stt.enabled": true, "stt.keepLoaded": true });
+		settings.setModelRole("dictation", "local/whisper-base");
+		const model = getBundledModel("local", "whisper-base");
+		const registry = {
+			getError: () => undefined,
+			getAvailable: () => [model],
+			getAll: () => [model],
+			resolver: vi.fn(() => vi.fn().mockResolvedValue("test-key")),
+		};
+		const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;
+		const signals: AbortSignal[] = [];
+		const sync = vi.spyOn(asr.sttClient, "syncKeepLoaded").mockImplementation(() => {});
+		vi.spyOn(asr.sttClient, "warmModel").mockImplementation((_key, options) => {
+			if (options?.signal) signals.push(options.signal);
+			const { promise, reject } = Promise.withResolvers<boolean>();
+			options?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+				once: true,
+			});
+			return promise;
+		});
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		const nextTurn = (): Promise<void> => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			return promise;
+		};
+		const { bridge } = harness(new FakeController(), session);
+		try {
+			bridge.warm();
+			expect(sync).toHaveBeenCalledWith(true);
+			for (let i = 0; i < 5 && signals.length === 0; i++) await nextTurn();
+			expect(signals).toHaveLength(1);
+			expect(signals[0]?.aborted).toBe(false);
+
+			cfgSttKeepLoaded.override(settings, false);
+			for (let i = 0; i < 5 && !sync.mock.calls.some(call => call[0] === false); i++) await nextTurn();
+			expect(sync).toHaveBeenCalledWith(false);
+			expect(signals[0]?.aborted).toBe(true);
+		} finally {
+			bridge.dispose();
+		}
 	});
 });
 

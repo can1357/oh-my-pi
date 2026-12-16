@@ -488,8 +488,9 @@ export class ModelWorkerHost<
 	 * A newer client opening an idle kept worker spawned by an older build returns a conditional replacement for
 	 * it: the worker runs the spawning client's code and may not know the models or messages this build uses. The
 	 * daemon rechecks the unit generation and idle state atomically, so a unit that became leased or replaced in
-	 * the meantime is adopted as it is. Answers undefined when the daemon speaks an older speech protocol or the
-	 * worker is not stale.
+	 * the meantime is adopted as it is. An absent spawn build is legacy too: an idle worker from a pre-feature
+	 * client is replaced instead of remaining pinned without warm support. Answers undefined when the daemon
+	 * speaks an older speech protocol or the worker is not stale.
 	 */
 	async #shouldReplace(daemon: DaemonClient, key: string, capability: number): Promise<OpenRequest["replaceIf"]> {
 		if (this.#options.smoke || capability < SPEECH_MODULE_VERSION) return undefined;
@@ -510,7 +511,7 @@ export class ModelWorkerHost<
 			const info = await daemon.call<{ build?: string }>(SPEECH_MODULE_KIND, SPEECH_INFO_METHOD, undefined, {
 				unit: existing.id,
 			});
-			if (info.build === undefined || compareDaemonBuilds(daemonBuildId(), info.build) <= 0) return undefined;
+			if (info.build !== undefined && compareDaemonBuilds(daemonBuildId(), info.build) <= 0) return undefined;
 			return { id: existing.id, generation: existing.generation };
 		} catch (error) {
 			logger.debug(`${this.#options.name}: could not inspect the existing worker`, {

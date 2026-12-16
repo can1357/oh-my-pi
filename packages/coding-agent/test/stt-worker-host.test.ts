@@ -68,7 +68,13 @@ interface FakeDaemon {
 }
 
 function fakeDaemon(
-	options: { version?: number; build?: string; units?: UnitSnapshot[]; keepGate?: Promise<void> } = {},
+	options: {
+		version?: number;
+		build?: string;
+		units?: UnitSnapshot[];
+		keepGate?: Promise<void>;
+		unknownBuild?: boolean;
+	} = {},
 ): FakeDaemon {
 	const openRequests: OpenRequest[] = [];
 	const keepCalls: { keepLoaded: boolean; unitId: string }[] = [];
@@ -150,7 +156,9 @@ function fakeDaemon(
 		release: async () => {},
 		call: async (module: string, method: string, params: unknown, opts?: { unit?: unknown }) => {
 			const unitId = String(opts?.unit ?? "");
-			if (method === SPEECH_INFO_METHOD) return { build: options.build ?? daemonBuildId() };
+			if (method === SPEECH_INFO_METHOD) {
+				return { build: options.unknownBuild ? undefined : (options.build ?? daemonBuildId()) };
+			}
 			if (method === SPEECH_KEEP_METHOD) {
 				const keepLoaded =
 					params !== null && typeof params === "object" && "keepLoaded" in params ? params.keepLoaded : undefined;
@@ -203,6 +211,7 @@ function startClient(options?: {
 	build?: string;
 	units?: UnitSnapshot[];
 	keepGate?: Promise<void>;
+	unknownBuild?: boolean;
 }): SttClient {
 	if (options) fake = fakeDaemon(options);
 	vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(fake.client);
@@ -285,6 +294,26 @@ describe("speech worker host", () => {
 		expect(fake.openRequests[0]?.replaceIf).toBeUndefined();
 		await second.terminate();
 		await ping2;
+	}, 30_000);
+
+	it("replaces an idle kept worker whose spawn build is unknown, but adopts a leased one", async () => {
+		const idle = snapshot({
+			policy: { hold: "persist", idleMs: 15 * 60_000, onIdle: "stop", restart: "no", survive: "none" },
+			leases: 0,
+		});
+		const client = startClient({ units: [idle], unknownBuild: true });
+		await client.ping(5_000);
+		expect(fake.openRequests[0]?.replaceIf).toEqual({ id: "u1", generation: "g1" });
+		await client.terminate();
+
+		const leased = snapshot({
+			policy: { hold: "persist", idleMs: 15 * 60_000, onIdle: "stop", restart: "no", survive: "none" },
+			leases: 1,
+		});
+		const second = startClient({ units: [leased], unknownBuild: true });
+		await second.ping(5_000);
+		expect(fake.openRequests[0]?.replaceIf).toBeUndefined();
+		await second.terminate();
 	}, 30_000);
 
 	it("notifies and opens a fresh unit after the worker tunnel closes before the daemon reconnects", async () => {

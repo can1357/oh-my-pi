@@ -43,9 +43,10 @@ export class RpcDictationBridge {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcDictationFrame) => void;
 	readonly #createController: RpcDictationControllerFactory;
-	/** Cancels the startup warm-up of the dictation model. */
-	readonly #warming = new AbortController();
+	/** Cancels the warm-up in flight when the settings change, the worker is lost, or the bridge is disposed. */
+	#warming: AbortController | undefined;
 	readonly #offWorkerLost: () => void;
+	readonly #offSettings: Array<() => void> = [];
 	#capture: Capture | undefined;
 	#disposed = false;
 
@@ -61,6 +62,10 @@ export class RpcDictationBridge {
 		this.#offWorkerLost = sttClient.onWorkerLost(() => {
 			if (!this.#disposed) this.warm();
 		});
+		this.#offSettings.push(
+			cfgSttEnabled.listen(session.settings, () => this.warm()),
+			cfgSttKeepLoaded.listen(session.settings, () => this.warm()),
+		);
 	}
 
 	get active(): boolean {
@@ -72,9 +77,18 @@ export class RpcDictationBridge {
 	 * first capture is warm. Fire and forget: a warm-up that fails is only logged.
 	 */
 	warm(): void {
+		if (this.#disposed) return;
+		this.#warming?.abort();
+		this.#warming = undefined;
 		const { settings } = this.#session;
-		if (this.#disposed || !cfgSttEnabled.get(settings) || !cfgSttKeepLoaded.get(settings)) return;
-		void warmDictationModel(dictationDependencies(this.#session), this.#warming.signal);
+		const keepLoaded = cfgSttKeepLoaded.get(settings);
+		// A watched config change applies even without another dictation: turning keepLoaded off must restore the
+		// worker's idle policy now, not at the next capture or after this RPC session exits.
+		sttClient.syncKeepLoaded(keepLoaded);
+		if (!cfgSttEnabled.get(settings) || !keepLoaded) return;
+		const warming = new AbortController();
+		this.#warming = warming;
+		void warmDictationModel(dictationDependencies(this.#session), warming.signal);
 	}
 
 	/** Resolves only when the microphone is recording; stopping a pending start cancels it. */
@@ -194,7 +208,9 @@ export class RpcDictationBridge {
 	dispose(): void {
 		this.#disposed = true;
 		this.#offWorkerLost();
-		this.#warming.abort();
+		for (const off of this.#offSettings) off();
+		this.#warming?.abort();
+		this.#warming = undefined;
 		const capture = this.#capture;
 		if (!capture) return;
 		capture.stopping = true;
