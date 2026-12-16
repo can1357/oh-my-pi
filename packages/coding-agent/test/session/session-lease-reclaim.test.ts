@@ -1191,6 +1191,32 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
+	it("keeps a peer journal separate if a rebound rewrite cannot read the retained history", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-unreadable-history-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, original } = await openJournal(manager);
+			const peer = await daemon.restart();
+			await expectPeerCanClaim(peer, `session:${id}`, async () => {
+				await fs.promises.utimes(file, 1, 1);
+			});
+			spyOn(storage, "readTextSync").mockImplementationOnce(() => {
+				throw new Error("Cannot read retained history");
+			});
+			await manager.rewriteEntries();
+			await manager.flush();
+			expect(await Bun.file(file).text()).toBe(original);
+			expect(journal(await Bun.file(manager.getSessionFile()!).text())).toMatchObject({
+				continuationOf: id,
+				turns: ["before"],
+			});
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
 	it("continues separately when the replacement has a different history", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-diverged-history-");

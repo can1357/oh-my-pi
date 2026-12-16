@@ -2448,7 +2448,13 @@ export class SessionManager {
 	}
 
 	#matchesRetainedJournal(file: string): boolean {
-		const snapshot = this.#storage.readTextSync?.(file);
+		let snapshot: string | undefined;
+		try {
+			snapshot = this.#storage.readTextSync?.(file);
+		} catch (error) {
+			logger.debug("Cannot verify retained session history", { error: toError(error).message });
+			return false;
+		}
 		return snapshot !== undefined && readColdTransiently(() => this.#foreignEntriesIn(snapshot))?.length === 0;
 	}
 
