@@ -2330,6 +2330,24 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET, MINI, MINI]);
 	});
 
+	it("keeps a scoped subagent's startup fallback when its retry primary is outside enabledModels", async () => {
+		const { session, requested } = h.fallback({
+			model: MINI,
+			chains: { slow: [SONNET, MINI] },
+			roles: { slow: SONNET },
+			settings: { ...COOLDOWN_REVERT, enabledModels: [MINI] },
+			session: {
+				modelFallbackScopedToEnabledModels: true,
+				initialRetryFallback: { role: "slow", originalSelector: SONNET, originalThinkingLevel: undefined },
+			},
+		});
+
+		await turn(session, "Stay on the allowed fallback instead of restoring the excluded primary");
+
+		expect(requested).toEqual([MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+	});
+
 	it("keeps a scoped subagent on a Fireworks Fast model when its base model is outside enabledModels", async () => {
 		const fast = "fireworks/kimi-k3-fast";
 		const { session, requested } = h.fallback({

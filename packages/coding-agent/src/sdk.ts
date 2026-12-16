@@ -3837,13 +3837,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				enabledPatterns,
 				settings,
 			);
+			// A scoped subagent canonicalizes each selector inside the scope: resolved against the full
+			// registry, a bare id could bind to an excluded copy and hide an allowed one with the same id.
+			const expansionRegistry =
+				enabledPatterns.length === 0
+					? modelRegistry
+					: {
+							getAll: () => allEnabledModels,
+							getAvailable: () => availableModels,
+							hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+						};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
 						cliModel: trimmedSelector,
-						modelRegistry,
+						modelRegistry: expansionRegistry,
 						settings,
 						preferences: matchPreferences,
 					});

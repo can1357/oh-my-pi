@@ -459,6 +459,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain("not found");
 	});
 
+	test.each(["blocked", "allowed"])(
+		"binds a deferred bare subagent selector to its in-scope match (%s provider registered first)",
+		async first => {
+			const sharedProvider =
+				(name: string): ExtensionFactory =>
+				pi => {
+					pi.registerProvider(`${name}-provider`, {
+						baseUrl: "https://runtime.example.com/v1",
+						apiKey: "RUNTIME_KEY",
+						api: "openai-completions",
+						models: [inlineModel("shared-model")],
+					});
+				};
+			const order = first === "blocked" ? ["blocked", "allowed"] : ["allowed", "blocked"];
+			const { session } = await deferred("shared-model", {
+				extensions: order.map(sharedProvider),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["allowed-provider/shared-model"] }),
+			});
+			expect(modelKey(session.model)).toBe("allowed-provider/shared-model");
+		},
+	);
+
 	test.each([
 		{ name: "deferred subagent candidates skip a forbidden model", taskDepth: 1, model: RUNTIME_FALLBACK },
 		{ name: "explicit top-level deferred selectors ignore the model cycling scope", taskDepth: 0, model: RUNTIME },
