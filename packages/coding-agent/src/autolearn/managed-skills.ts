@@ -196,31 +196,27 @@ export interface WriteManagedSkillInput {
 	origin: ManagedSkillOrigin;
 }
 
-const LEADING_FRONTMATTER = /^\uFEFF?\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
-
 /**
  * Strip the `---` frontmatter blocks a body leads with. Callers often include one
  * although the tool generates it, which would leave the stored file with two.
- * Only a block that parses as a YAML mapping carrying a skill metadata key
- * (`name`, `description`, or the provenance key) counts, so a body opening with
- * a horizontal rule (even one followed by a `Key: value` Setext heading) keeps
- * it. The stripped blocks' values are discarded: the explicit `name` and
- * `description` (or the stored ones on `update`) always win.
+ * Blocks go through the shared `parseFrontmatter` (with its recovery), and only
+ * one carrying a skill metadata key (`name`, `description`, or the provenance
+ * key) counts, so a body opening with a horizontal rule (even one followed by a
+ * `Key: value` Setext heading) keeps it. The stripped blocks' values are
+ * discarded: the explicit `name` and `description` (or the stored ones on
+ * `update`) always win.
  */
 export function stripBodyFrontmatter(raw: string): string {
 	let body = raw;
 	for (;;) {
-		const match = LEADING_FRONTMATTER.exec(body);
-		if (!match) break;
-		let parsed: unknown;
-		try {
-			parsed = YAML.parse(match[1]);
-		} catch {
-			break;
-		}
-		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) break;
-		if (!("name" in parsed || "description" in parsed || MANAGED_SKILL_PROVENANCE_KEY in parsed)) break;
-		body = body.slice(match[0].length);
+		const parsed = parseFrontmatter(body.replace(/^\uFEFF?\s*/, ""), {
+			rawKeys: true,
+			level: "off",
+			normalize: false,
+		});
+		const keys = parsed.frontmatter;
+		if (!("name" in keys || "description" in keys || MANAGED_SKILL_PROVENANCE_KEY in keys)) break;
+		body = parsed.body;
 	}
 	return body;
 }
@@ -392,7 +388,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			// and keep any field the call left out. Read through the checked handle so a path
 			// swap cannot feed it another file.
 			// `normalize: false` keeps the stored body's line endings byte-for-byte when
-			// it is carried forward unchanged.
+			// it is carried forward unchanged; a leading HTML comment is still repaired.
 			const stored = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
 				source: file,
 				rawKeys: true,

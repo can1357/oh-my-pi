@@ -119,7 +119,7 @@ export interface FrontmatterOptions {
 	/**
 	 * Attempt lenient recovery of near-miss input before failing: quote
 	 * ambiguous plain scalars, replace tabs with spaces, and strip leading HTML
-	 * comments ahead of the opening delimiter. Default `true`. Spec-conformant
+	 * comments ahead of the opening delimiter (also with `normalize: false`). Default `true`. Spec-conformant
 	 * loaders set `false` so malformed input is rejected instead of silently
 	 * repaired (CRLF newline normalization still applies).
 	 */
@@ -155,7 +155,7 @@ export function parseFrontmatter(
 	const frontmatter: Record<string, unknown> = { ...fallback };
 
 	const newlineNormalized = normalize ? content.replace(/\r\n?/g, "\n") : content;
-	const repairHtmlComments = normalize && repair;
+	const repairHtmlComments = repair;
 	const normalized = repairHtmlComments ? stripLeadingHtmlComments(newlineNormalized) : newlineNormalized;
 	if (!normalized.startsWith("---")) {
 		return { frontmatter, body: normalized };

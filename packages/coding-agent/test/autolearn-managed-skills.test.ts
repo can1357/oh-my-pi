@@ -283,32 +283,44 @@ describe("managed-skills primitives", () => {
 			expect(parseFrontmatter(raw, { source: "test" }).frontmatter.description).toBe("New.");
 		});
 
-		it("partial updates keep the stored field the call leaves out", async () => {
-			await writeManagedSkill({
-				origin,
-				action: "create",
-				name: "foo",
-				description: "When to foo.",
-				body: "# Foo\nv1",
-			});
-
-			await writeManagedSkill({ origin, action: "update", name: "foo", description: "When fooing." });
-			let parsed = await parseSkill("foo");
-			expect(parsed.frontmatter.description).toBe("When fooing.");
-			expect(parsed.body).toBe("# Foo\nv1");
-
-			await writeManagedSkill({ origin, action: "update", name: "foo", body: "# Foo\nv2" });
-			parsed = await parseSkill("foo");
-			expect(parsed.frontmatter.description).toBe("When fooing.");
-			expect(parsed.body).toBe("# Foo\nv2");
-
+		it("rejects an update without fields, a create missing one, and an update of a missing skill", async () => {
+			await write("create", "foo");
 			await expect(writeManagedSkill({ origin, action: "update", name: "foo" })).rejects.toThrow(/requires/);
 			await expect(writeManagedSkill({ origin, action: "create", name: "baz", body: "b" })).rejects.toThrow(
 				/requires both/,
 			);
+			expect(await exists(skillFile("baz"))).toBe(false);
 			await expect(writeManagedSkill({ origin, action: "update", name: "missing", body: "b" })).rejects.toThrow(
 				/does not exist/,
 			);
+		});
+
+		it("strips a body frontmatter block whose metadata needs the shared parser's recovery", async () => {
+			const body = "---\nname: foo\ndescription: Optimize: keep scar tissue.\n---\n\n# Foo";
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Explicit.", body });
+			const parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Explicit.");
+			expect(parsed.body).toBe("# Foo");
+		});
+
+		it("partial updates of a stored skill whose frontmatter follows an HTML comment keep its header", async () => {
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Old.", body: "# Foo\nv1" });
+			const file = skillFile("foo");
+			await Bun.write(file, `<!-- exported -->\n${await Bun.file(file).text()}`);
+			const created = await storedProvenance("foo");
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "# Foo\nv2" });
+			let parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Old.");
+			expect(parsed.body).toBe("# Foo\nv2");
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "New." });
+			const raw = await Bun.file(file).text();
+			expect(raw.match(/^---$/gm)).toHaveLength(2);
+			parsed = parseFrontmatter(raw, { source: "test" });
+			expect(parsed.frontmatter.description).toBe("New.");
+			expect(parsed.body).toBe("# Foo\nv2");
+			expect((await storedProvenance("foo"))?.created).toBe(created?.created);
 		});
 
 		it.each([

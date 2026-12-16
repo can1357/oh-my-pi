@@ -42,3 +42,11 @@ it("ignores leading and frontmatter comments while preserving body comments", ()
 	expect(result.body).toBe(body);
 	expect(parseFrontmatter(`${body}\n`, {}).body).toBe(`${body}\n`);
 });
+
+it("repairs a leading HTML comment without normalizing the body's line endings", () => {
+	const result = parseFrontmatter("<!-- exported -->\r\n---\r\nname: x\r\n---\r\nStep one.\r\nStep two.\r\n", {
+		normalize: false,
+	});
+	expect(result.frontmatter).toEqual({ name: "x" });
+	expect(result.body).toBe("Step one.\r\nStep two.");
+});

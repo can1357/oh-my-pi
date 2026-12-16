@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `parseFrontmatter` with `normalize: false` still skips HTML comments before the opening `---` instead of treating the whole file as body ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed
