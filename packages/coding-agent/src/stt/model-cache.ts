@@ -75,12 +75,17 @@ export async function sttModelFilesCached(spec: SttModelSpec): Promise<boolean> 
 		// only one shard reads as not-cached and the caller takes the foreground
 		// download path with progress instead of silently fetching mid-recording.
 		const onnxFiles = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		const encoder = onnxFiles.find(file => file.startsWith("encoder") && file.endsWith(".onnx"));
-		const decoder = onnxFiles.find(file => file.startsWith("decoder") && file.endsWith(".onnx"));
-		if (encoder === undefined || decoder === undefined) return false;
-		return (
-			(await filePresentNonEmpty(path.join(repoDir, "onnx", encoder))) &&
-			(await filePresentNonEmpty(path.join(repoDir, "onnx", decoder)))
+		const encoders = onnxFiles.filter(file => file.startsWith("encoder") && file.endsWith(".onnx"));
+		const decoders = onnxFiles.filter(file => file.startsWith("decoder") && file.endsWith(".onnx"));
+		if (encoders.length === 0 || decoders.length === 0) return false;
+		// Any non-empty encoder/decoder shard counts: another precision's empty or interrupted file must not reject
+		// a complete cache for the selected dtype.
+		const hasEncoder = (
+			await Promise.all(encoders.map(file => filePresentNonEmpty(path.join(repoDir, "onnx", file))))
+		).some(Boolean);
+		if (!hasEncoder) return false;
+		return (await Promise.all(decoders.map(file => filePresentNonEmpty(path.join(repoDir, "onnx", file))))).some(
+			Boolean,
 		);
 	} catch {
 		return false;

@@ -70,6 +70,27 @@ describe("isSttModelCached completeness", () => {
 		expect(await downloader.isSttModelCached(model)).toBe(false);
 	});
 
+	it("accepts a complete q8 Whisper cache when another precision has an empty shard", async () => {
+		const spec = getSttModelSpec("whisper-base")!;
+		const dir = path.join(cacheDir, spec.repo);
+		for (const file of [
+			"config.json",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"preprocessor_config.json",
+			"onnx/encoder_model.onnx",
+			"onnx/decoder_model_merged.onnx",
+		]) {
+			await touch(path.join(dir, file));
+		}
+		await Bun.write(path.join(dir, "onnx/encoder_model.onnx"), "");
+		await Bun.write(path.join(dir, "onnx/decoder_model_merged.onnx"), "");
+		await touch(path.join(dir, "onnx/encoder_model_quantized.onnx"));
+		await touch(path.join(dir, "onnx/decoder_model_merged_quantized.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+		expect(await sttModelWarmFilesPresent(spec, { dtype: "q8", device: "cpu" })).toBe(true);
+	});
+
 	it("requires tokenizer/processor files and the selected dtype shards for Whisper warm-up", async () => {
 		const spec = getSttModelSpec("whisper-base")!;
 		const dir = path.join(cacheDir, spec.repo);
