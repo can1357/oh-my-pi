@@ -36,16 +36,20 @@ import {
 import agentDefinition from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
+	appendLedger,
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	locateConversation,
 	readConversationCheckpoint,
+	readLedger,
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
+	latestConversationId,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
@@ -73,6 +77,8 @@ const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
+	/** Account-scoped agy configuration and conversation directory; a session's conversation follows it. */
+	geminiDir: string;
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
@@ -187,13 +193,16 @@ interface Turn {
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
-	readonly #geminiDir: string;
+	#geminiDir = "";
 	readonly #options: Required<AgyHostOptions>;
-	readonly #ownedConversations = new Set<string>();
+	/** Conversations this host created, by the account directory holding them. */
+	readonly #ownedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
 	#ledger: Ledger | undefined;
+	/** Ledger entries already recorded on disk for a conversation. */
+	#recorded: { conversationId: string; entries: number } | undefined;
 	#pending: PendingCall | undefined;
 	/** Sibling calls from the parked call's model response, in agy's order; omp receives each as its own step. */
 	readonly #queued: PendingCall[] = [];
@@ -214,9 +223,7 @@ export class AgyHost implements ProviderSessionState {
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	/** geminiDir is the account-scoped agy configuration and conversation directory. */
-	constructor(geminiDir: string, options: AgyHostOptions = {}) {
-		this.#geminiDir = geminiDir;
+	constructor(options: AgyHostOptions = {}) {
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
@@ -268,6 +275,8 @@ export class AgyHost implements ProviderSessionState {
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
+		// A new account directory also changes the credential, which restarts agy there.
+		this.#geminiDir = options.geminiDir;
 		const onAbort = () => {
 			step.aborted = true;
 			this.#fail(new Error("Request was aborted"));
@@ -284,7 +293,15 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
+			const reattached = !this.#ledger && this.#reattach(context.messages);
 			let plan = planTurn(context.messages, this.#ledger);
+			if (reattached && plan.kind === "resume") {
+				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
+				const exact = planTurn(context.messages, undefined);
+				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
+					plan = exact;
+				}
+			}
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
@@ -292,9 +309,10 @@ export class AgyHost implements ProviderSessionState {
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
+			// A loaded conversation owes a tool result only to its parked call; a reloaded one takes it late.
 			if (
 				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
+				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
@@ -314,20 +332,19 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
 				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					const { checkpoint, digest } = plan;
+					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
 				} catch {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: [...context.messages] };
 				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
-					await this.#setup(this.#loadConversation(loadId, system, systemKey, cwd));
+					await this.#setup(this.#loadConversation(this.#claim(loadId), system, systemKey, cwd));
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
@@ -343,7 +360,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
 				);
 				conversationStorePath(this.#geminiDir, created.sessionId);
-				this.#ownedConversations.add(created.sessionId);
+				this.#own(created.sessionId);
 				this.#conversation = {
 					id: created.sessionId,
 					systemKey,
@@ -359,7 +376,7 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
-				if (plan.toolResult && pending?.state === "detached") {
+				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
@@ -422,7 +439,7 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		);
-		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+		await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
 		this.#ownedConversations.clear();
 	}
 
@@ -565,6 +582,62 @@ export class AgyHost implements ProviderSessionState {
 		if (conversation?.loaded) {
 			await this.#requireProcess().connection.closeSession({ sessionId: conversation.id });
 			conversation.loaded = false;
+		}
+	}
+
+	/**
+	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
+	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
+	 * The store may also hold the input of a prompt that failed after the ledger was recorded;
+	 * resuming then delivers that input again.
+	 */
+	#reattach(messages: readonly Message[]): boolean {
+		const id = latestConversationId(messages);
+		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
+		// step failed before any published step named it.
+		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return false;
+		let ledger: Ledger | undefined;
+		try {
+			const from = locateConversation(this.#geminiDir, id);
+			ledger = from ? readLedger(from, id) : undefined;
+		} catch (error) {
+			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
+		}
+		if (!ledger) return false;
+		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
+		this.#ledger = ledger;
+		this.#recorded = { conversationId: id, entries: ledger.entries.length };
+		return true;
+	}
+
+	/**
+	 * The conversation to load for `id`. Only a conversation this host created in the current account
+	 * directory loads in place; any other copy is forked in whole, so a rotated account or another session
+	 * sharing the transcript never writes the same store.
+	 */
+	#claim(id: string): string {
+		if (this.#ownedConversations.get(id) === this.#geminiDir) return id;
+		const from = locateConversation(this.#geminiDir, id);
+		if (!from) throw new Error("Antigravity CLI conversation store is missing");
+		return this.#own(forkConversation(from, id, this.#geminiDir));
+	}
+
+	#own(id: string): string {
+		this.#ownedConversations.set(id, this.#geminiDir);
+		return id;
+	}
+
+	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
+	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
+		const ledger: Ledger = { entries: ledgerEntries(transcript), pendingToolCallId };
+		this.#ledger = ledger;
+		const recorded = this.#recorded?.conversationId === conversationId ? this.#recorded.entries : 0;
+		try {
+			appendLedger(this.#geminiDir, conversationId, ledger, recorded);
+			this.#recorded = { conversationId, entries: ledger.entries.length };
+		} catch (error) {
+			this.#recorded = undefined;
+			logger.debug("Antigravity CLI ledger was not recorded", { error: String(error) });
 		}
 	}
 
@@ -804,7 +877,7 @@ export class AgyHost implements ProviderSessionState {
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id };
+		this.#commitLedger(conversationId, transcript, pending.call.id);
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.
 		if (pending.expired) this.#detach(pending);
@@ -949,7 +1022,7 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			checkpoint,
 		});
-		this.#ledger = { entries: ledgerEntries(transcript) };
+		this.#commitLedger(turn.conversationId, transcript);
 		step.done.resolve();
 	}
 
