@@ -10,6 +10,7 @@ import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as actJudge from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
 import {
@@ -846,7 +847,7 @@ describe("computer prelude", () => {
 		expect(status(["press", "cmd+s"])).toBe('desktop.press("cmd+s")');
 	});
 
-	it("routes run, capabilities, images, and cancellation inputs through one host controller", async () => {
+	it("routes run, images, and cancellation inputs through one host controller", async () => {
 		const calls: Array<{ code: string; timeoutMs: number; snapshot: ComputerSessionSnapshot; signal?: AbortSignal }> =
 			[];
 		const session = toolSession();
@@ -863,9 +864,6 @@ describe("computer prelude", () => {
 					screenshots: [],
 					capabilities,
 				};
-			},
-			async capabilities() {
-				return capabilities;
 			},
 		}));
 		const abort = new AbortController();
@@ -914,7 +912,23 @@ describe("computer prelude", () => {
 			prelude.invoke({ action: "run", code: "await desktop.windows()" }, { ...context, signal: cancelled.signal }),
 		).rejects.toMatchObject({ name: "ToolAbortError" });
 		expect(calls).toHaveLength(4);
-		expect((await prelude.invoke({ action: "capabilities" }, context)).details).toEqual(capabilities);
+	});
+
+	it("returns capabilities without displaying a second copy", async () => {
+		const session = toolSession();
+		const prelude = createComputerPrelude(session, () => ({
+			...IDLE_CONTROLLER,
+			async capabilities() {
+				return capabilities;
+			},
+		}));
+		const output: unknown[] = [];
+		const run = jsRealm(prelude, session, {
+			log: text => output.push(text),
+			onResult: result => output.push(...result.content),
+		});
+		expect(await run("computer.capabilities()")).toEqual(capabilities);
+		expect(output).toEqual([]);
 	});
 
 	it("installs a frozen JavaScript facade with handle proxies, runs, direct values, and display text", async () => {
@@ -1244,17 +1258,11 @@ describe("computer prelude", () => {
 			return el.role;
 		})()`);
 		expect(role).toBe("button");
-		expect(native.axCalls).toEqual([
-			["axNode", "e1"],
+		expect(native.axCalls.filter(entry => entry[0] !== "axNode")).toEqual([
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-			["axNode", "e1"],
 			["axClick", "e1", { button: "right", count: 2 }],
-			["axNode", "e1"],
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
 		]);
 
@@ -1276,6 +1284,65 @@ describe("computer prelude", () => {
 			["axKeyChord", "e1", ["shift", "tab"], {}],
 			["axPerform", "e1", "press"],
 		]);
+	});
+
+	it("uses the chosen window's metadata and AX tree to act on a control", async () => {
+		const native = new FakeNativeSession();
+		native.axSnapshot = async () => ({ text: '- button "Continue" [ref=e1]' });
+		let pressed = false;
+		native.axPerform = async (ref, action) => {
+			pressed = ref === "e1" && action === "press";
+		};
+		vi.spyOn(actJudge, "pickTarget").mockImplementation(async (_session, { page, candidates }) => {
+			const button = candidates.find(({ label }) => label === "Continue");
+			if (!button || page.app !== windowFixture.app || page.title !== windowFixture.title)
+				throw new Error("Cannot pick without the intended window and its button");
+			return {
+				...button,
+				probability: 1,
+				margin: 1,
+				acted: null,
+				alternatives: [],
+				candidates: candidates.length,
+			};
+		});
+		const session = toolSession({ "act.enabled": "on" });
+		const prelude = workerPrelude(session, native);
+		const result = await prelude.invoke(
+			{ action: "act", window: windowFixture.id, intent: "Continue" },
+			{ session, toolCallId: "computer-act" },
+		);
+		expect(result.details).toMatchObject({ value: { ref: "e1", acted: "press" } });
+		expect(pressed).toBe(true);
+	});
+
+	it("lets a chain use a live ref for input without waiting for a separate properties read", async () => {
+		const native = new FakeNativeSession();
+		let text = "";
+		native.axSelectText = async (_ref, selected) => ({
+			start: 5,
+			length: selected.length,
+			text: selected,
+			focused: true,
+		});
+		native.axType = async (_ref, typed) => {
+			text = typed;
+		};
+		native.axPerform = async () => {
+			text += "!";
+		};
+		native.axNode = async () => {
+			if (!text.endsWith("!")) throw new Error("element properties are still updating");
+			return { ...axNode, value: text };
+		};
+		const result = await worker(native).value(`
+			const el = desktop.ref("e1");
+			const selected = await el.selectText("before");
+			await el.type("after");
+			await el.press();
+			return { selected: selected.text, value: await el.value() };
+		`);
+		expect(result).toEqual({ selected: "before", value: "after!" });
 	});
 
 	it("double-clicks JavaScript elements and names the element call made on find()'s array", async () => {
@@ -1350,13 +1417,7 @@ describe("computer prelude", () => {
 		expect(lines[2]).toBe("False False");
 		expect(lines[3]).toStartWith("['e1'] [<");
 		expect(lines[4]).toBe("list list");
-		expect(native.axCalls.slice(0, 5)).toEqual([
-			["axNode", "e1"],
-			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
-			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-		]);
+		expect(native.of("axPerform")).toEqual([["axPerform", "e1", "press"]]);
 		expect(native.of("axClick")).toEqual([
 			["axClick", "e1", { count: 2 }],
 			["axClick", "e1", { button: "right", count: 2 }],
@@ -1945,18 +2006,40 @@ describe("computer worker round trips", () => {
 			expect(note).not.toContain("no running app");
 		});
 
-		it("says a retained handle's window is gone and how to pick it again, not a generic miss", async () => {
-			// A prelude handle's call re-resolves by id, as this rendered call does.
+		it("gives retained AX, ref, and screenshot calls the same recovery when their window closes", async () => {
 			const native = new FakeNativeSession();
+			const run = jsWorker(native);
+			await run(
+				"(async () => { globalThis.win = await computer.window(42); globalThis.button = win.ref('e1'); })()",
+			);
 			native.listWindows = async () => desktopWindows.filter(window => window.id !== "42");
-			const code = renderComputerCall([
-				{ method: "window", args: ["42"] },
-				{ method: "screenshot", args: [] },
-			]);
-			const [lead, ...rest] = (await worker(native).error(code)).message.split("\n");
+			native.axSnapshot = async id => {
+				throw new Error(`WindowNotFound: window '${id}' was not found`);
+			};
+			native.axFind = async id => {
+				throw new Error(`WindowNotFound: window id ${JSON.stringify(id)}: target vanished`);
+			};
+			native.axNode = async () => {
+				throw new Error('WindowNotFound: window id "42": the element window is unavailable');
+			};
+
+			const message = async (code: string): Promise<string> => {
+				try {
+					await run(code);
+				} catch (error) {
+					if (error instanceof Error) return error.message;
+					throw error;
+				}
+				throw new Error(`Expected ${code} to reject`);
+			};
+			const screenshotMiss = await message("win.screenshot()");
+			const [lead, ...rest] = screenshotMiss.split("\n");
 			expect(lead).toStartWith("window 42 is not listed: it closed");
 			expect(lead).toContain("computer.windows({ app })");
 			expect(rest).toContain('- Finder: 7 "Downloads"');
+			for (const code of ["win.ax()", "win.find({ role: 'button' })", "button.bounds()"]) {
+				expect(await message(code)).toBe(screenshotMiss);
+			}
 		});
 
 		it("names apps.open on macOS as showing a running app's window, with no window open, and in read-only runs", async () => {
@@ -3980,6 +4063,22 @@ describe("menu.items beneath a named menu", () => {
 		const entries = await worker(native).value(`return await (await desktop.window("42")).menu.items(${menu})`);
 		return (entries as Array<{ path: string[] }>).map(entry => entry.path.join("/"));
 	}
+
+	it("uses the Quartz tree when available and still reads only one level for the bar", async () => {
+		class QuartzMenuSession extends MenuSession {
+			override backend = "quartz";
+			async menuTree(target: string, path: string[], limit: number) {
+				if (target !== "42" || path.join("/") !== "Edit" || limit !== 150) {
+					throw new Error("unexpected tree request");
+				}
+				return [item(path, "Insert", true), item([...path, "Insert"], "Date")];
+			}
+		}
+
+		const native = new QuartzMenuSession();
+		expect(await items(native)).toEqual(["Edit/Insert", "Edit/Insert/Date"]);
+		expect(await items(native, "")).toEqual(["Edit", "View"]);
+	});
 
 	it("lists descendants depth-first, stops expansion after an unreadable submenu retaining siblings, and keeps the bar one level", async () => {
 		const native = new MenuSession();

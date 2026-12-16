@@ -63,6 +63,33 @@ describe("ModelPicker", () => {
 		for (const picker of openPickers.splice(0)) picker.dispose();
 	});
 
+	test.each(["silver wren", "test/silver wren", "test/route-b"])("shows display names and switches by %s", query => {
+		const first = testModel({
+			provider: "anthropic",
+			id: "route-a",
+			name: "Bright Finch with Long Context and Extended Thinking",
+		});
+		const second = testModel({ id: "route-b", name: "Silver Wren" });
+		const { picker, text, onPick } = createPicker({
+			models: [first, second],
+			scoped: true,
+			picker: { currentSelector: "anthropic/route-a" },
+		});
+
+		expect(text()).toContain(`${first.name} Anthropic`);
+		expect(text()).toContain(`${second.name} test`);
+		expect(picker.render().join("\n")).toContain(currentTheme().style("dim", "  Anthropic"));
+		expect(picker.lines(52).find(line => line.includes("Bright Finch"))).toContain(
+			`${currentTheme().symbols.ellipsis}  Anthropic`,
+		);
+
+		picker.handleInput(query);
+		expect(text()).toContain("Silver Wren");
+		expect(text()).toContain("test/route-b");
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[second, "test/route-b", {}]]);
+	});
+
 	test("shows kind-role metadata only on accepted model kinds", () => {
 		const image = testModel({ id: "image-model", api: "openai-images", kind: "image" });
 		const { picker, text } = createPicker({

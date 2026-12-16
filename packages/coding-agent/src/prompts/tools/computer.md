@@ -22,13 +22,13 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - A handle stays bound to its window id. When that window closes its calls throw `window N is not listed`:
     pick the intended window again with `computer.windows({app})`, never a lookalike by title.
 {% if act %}
-- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree in a few hundred milliseconds, then presses it, or types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
-  - Use it for tedious navigation through several known steps: settings panes, sidebars, menus, chains of links or buttons. Loop over the steps in one call instead of an `ax()` read and a turn per step:
+- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree, then presses it, types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
+  - Use it for navigation through known steps: settings panes, sidebars, menus, links or buttons. Loop over the steps in one cell instead of spending a model turn per step:
     `for (const step of ["Network", "Wi-Fi", "Details…"]) await win.act(step);`.
   - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
   - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. An unsure pick gets a second look with a screenshot of the window: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
   - Holding a ref already, call `win.ref(ref).press()`; for controls absent from AX, use pixels.
-- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5). Name the value rather than its locale-specific spelling unless exact formatting matters.
 {% endif %}
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
@@ -98,7 +98,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - When pixels are needed, `captureScoped({purpose})` asks locally for one exact window or named display and returns an `observationId`. Never invent an ID, widen to the whole screen, or retry a refusal.
   - `win.frames(id,{purpose,count})` samples that target (metadata by default). `win.axDelta(previousGeneration?, options?)` reads AX changes; Python: `win.ax_delta`.
   - `const {ids:[canvas]} = await win.canvas(id,{op:"create"})`. Append one `mark` with `{op:"add",canvas,mark}` or a batch in stacking order with `{op:"addMany",canvas,marks}`; send a drawing as a few batches, not thousands of adds. A batch is atomic and returns its new IDs in order; a presented canvas reveals it mark by mark within a second. Limits: 16,384 marks and 262,144 path points per canvas (label glyph outlines count), 2,048 points per path, 8 MiB of JSON per command, 16 canvases per session.
-  - Marks: `rect`/`box`/`fill` take `x,y,width,height`; paths take `points:[[x,y],…]` (`line` takes two points, `angle` three; `polyline`/`freehand`/`marker` draw connected strokes). `circle`/`arc` take `center:[x,y],radius`; `arc` also takes `start,sweep` in clockwise degrees. `text`/`label`/`platter` take `at:[x,y],text` and optional `size,bold,italic,background,padding`. Colors (`color`, `fillColor`, `background`) are `[r,g,b,a]` bytes. `strokeWidth` is 0.25–256 px; `0` on `rect`/`box`/`circle` draws only its `fillColor`.
+  - Marks name their shape in `kind` (`{kind:"rect",x,y,width,height,color}`): `rect`/`box`/`fill` take `x,y,width,height`; paths take `points:[[x,y],…]` (`line` takes two points, `angle` three; `polyline`/`freehand`/`marker` draw connected strokes). `circle`/`arc` take `center:[x,y],radius`; `arc` also takes `start,sweep` in clockwise degrees. `text`/`label`/`platter` take `at:[x,y],text` and optional `size,bold,italic,background,padding`. Colors (`color`, `fillColor`, `background`) are `[r,g,b,a]` bytes. `strokeWidth` is 0.25–256 px; `0` on `rect`/`box`/`circle` draws only its `fillColor`.
   - `win.renderCanvas(id,canvas)` displays only the transparent annotation layer, not a screenshot. Use `{includePixels:true}` to return PNG bytes in `dataBase64` instead. `win.canvases(id)` lists scenes and reports which is presented.
   - `await win.presentCanvas(id,canvas,{durationMs?})` resolves to `{canvas, presented: true, durationMs}` once the click-through overlay is placed. It survives a successful call and normal turn completion; don't sleep to keep it visible. Later edits animate (`preview` to grow a stroke, then `commit`). The default is 60 seconds, maximum 600 seconds. Dismissal, replacement, window movement or closure, an interrupt, or a local confirmation ends it; a failed call does not.
   - `win.gesture(id,{purpose,steps:[{op:"startDrag",x,y},{op:"advance",x:endX,y:endY}]})` submits the approved sequence then releases. To inspect during a hold, `const {handle}=await win.startGesture(id,{purpose,steps})`; `win.advanceGesture(handle)` sends only the next approved step, `win.refreshGesture(handle)` reads/rebinds on the same window, and `win.finishGesture(handle)` releases. A native receipt is not effect verification.
@@ -131,6 +131,9 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - Helpers: `value`, `setValue`, `selectText`, `bounds`, `attributes`, `actions`, `perform`,
     `press` (no argument: native press; `press("enter")`: a key chord in that element),
     `type(text)`, `click({button?, count?, modifiers?})`, `doubleClick`, `focus`, `parent`, `children`.
+  - `await el.attributes()` maps names to strings. On macOS, use `JSON.parse` (Python: `json.loads`) on boxed
+    ranges (`location`, `length`), points (`x`, `y`), sizes (`width`, `height`), rectangles (`x`, `y`, `width`, `height`),
+    and error codes (`error`). Non-finite coordinates decode to `null`.
   - `ref("e5")` helpers chain without an inner await: `await win.ref("e5").click({count: 2})`.
 - macOS: `await el.selectText(text, {prefix?, suffix?, select?: "text" | "start" | "end"})` selects text in a text element's value
   (or places a caret before/after it) without focus change or keystrokes, and returns the selection read back `{start, length, text, focused}` in UTF-16 units.
@@ -284,6 +287,7 @@ await win.click(120, 48, button="right")
   - The user's edits stand: NEVER undo or retype over them.
   - Wait for the user to pause, read that window again (`win.ax()`, `win.observe()` or `win.screenshot()`) once,
     and reconsider the next step from what it shows. NEVER loop the refused call.
+- On macOS, input to a background app typically takes at least half a second to protect the user's focus. Batch known steps in one `computer.run` or cell, and send a string with one `type(text)` instead of separate key calls.
 - After changing the UI, verify the expected state with fresh AX evidence or a screenshot.
   The first read of a window after input to it waits briefly for its UI to settle; a slower change still needs `wait`.
   In a run, use `wait(predicate, {timeout, interval, label})` for a specific state rather than assuming a fixed sleep means success.

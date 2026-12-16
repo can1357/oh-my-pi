@@ -2910,6 +2910,14 @@ export class SessionTools {
 		});
 	}
 
+	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */
+	rediscoverSkills(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			await this.#rediscoverSkills();
+			this.#host.notifyCommandMetadataChanged();
+		});
+	}
+
 	async #rediscoverSkills(): Promise<void> {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
