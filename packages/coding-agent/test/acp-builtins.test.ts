@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { PROVENANCE_LABELS, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
@@ -335,34 +335,45 @@ describe("ACP builtin slash commands", () => {
 	});
 
 	it.each([
-		{ overlayYaml: "extendedContext: true\n", cmd: "/extended-context off", effective: true, state: "on" },
+		{ name: "an overlay value", layer: "overlay", overlay: "extendedContext: true\n", cmd: "off", effective: true },
 		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
-		{ overlayYaml: "extendedContext: null\n", cmd: "/extended-context on", effective: false, state: "off" },
-	])(
-		"names the overlay that keeps extended context $state after $cmd",
-		async ({ overlayYaml, cmd, effective, state }) => {
-			using tempDir = TempDir.createSync("pi-extended-context-overlay-");
-			const overlay = tempDir.join("overlay.yml");
-			await Bun.write(overlay, overlayYaml);
-			// Ambient overlays would join the layers under test.
-			const previousConfigFiles = process.env.PI_CONFIG_FILES;
-			delete process.env.PI_CONFIG_FILES;
-			try {
-				const { output, runtime } = createRuntime();
-				runtime.settings = await Settings.loadReadOnly({
-					agentDir: tempDir.join("agent"),
-					cwd: tempDir.path(),
-					configFiles: [overlay],
-				});
-				expect(await run(cmd, runtime)).toEqual(CONSUMED);
-				expect(cfgExtendedContext.get(runtime.settings)).toBe(effective);
-				expect(output).toEqual([`Extended context stays ${state}: the --config overlay overrides it.`]);
-			} finally {
-				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
-				else process.env.PI_CONFIG_FILES = previousConfigFiles;
-			}
+		{ name: "an overlay null", layer: "overlay", overlay: "extendedContext: null\n", cmd: "on", effective: false },
+		{ name: "a project value", layer: "project", project: "extendedContext: true\n", cmd: "off", effective: true },
+		{
+			name: "an overlay over a project value",
+			layer: "overlay",
+			overlay: "extendedContext: true\n",
+			project: "extendedContext: false\n",
+			cmd: "off",
+			effective: true,
 		},
-	);
+	] as const)("names the layer that keeps extended context: $name", async row => {
+		using tempDir = TempDir.createSync("pi-extended-context-shadowed-");
+		const cwd = tempDir.join("project");
+		const overlay = tempDir.join("overlay.yml");
+		if (row.overlay) await Bun.write(overlay, row.overlay);
+		if (row.project) await Bun.write(path.join(cwd, ".omp", "config.yml"), row.project);
+		// Ambient overlays would join the layers under test.
+		const previousConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		try {
+			const { output, runtime } = createRuntime();
+			runtime.settings = await Settings.loadReadOnly({
+				agentDir: tempDir.join("agent"),
+				cwd,
+				configFiles: row.overlay ? [overlay] : [],
+			});
+			expect(await run(`/extended-context ${row.cmd}`, runtime)).toEqual(CONSUMED);
+			expect(cfgExtendedContext.get(runtime.settings)).toBe(row.effective);
+			// The reply reports the global write and the layer that keeps the old state here.
+			expect(output).toHaveLength(1);
+			expect(output[0]).toContain(PROVENANCE_LABELS.global);
+			expect(output[0]).toContain(`${PROVENANCE_LABELS[row.layer]} keeps it ${row.effective ? "on" : "off"}`);
+		} finally {
+			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+			else process.env.PI_CONFIG_FILES = previousConfigFiles;
+		}
+	});
 
 	it("forces a tool and returns remaining prompt text", async () => {
 		const { output, runtime, session } = createRuntime();
