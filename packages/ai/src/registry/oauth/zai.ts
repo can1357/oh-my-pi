@@ -49,8 +49,8 @@ function isSuccessCode(code: unknown): boolean {
 /**
  * GETs `url`, or POSTs `body` as JSON when given, and returns the payload of
  * Z.ai's `{ code, msg, data, success }` envelope (bodies without one pass
- * through). Biz endpoints signal success with `code: 200` / `success: true`,
- * others with `code: 0`. A rejected token arrives either as HTTP 401 or as
+ * through). Success is `code` 0 or 200 (number or string), per ZCode's shared
+ * success-code contract. A rejected token arrives either as HTTP 401 or as
  * HTTP 200 with `code: 401`; both are `definitive`, so the stored login is
  * disabled whatever the message says instead of being retried.
  */
@@ -193,7 +193,7 @@ async function issueProjectToken(bizToken: string, ctx: BizContext): Promise<Pro
 		clientVersion: ZCODE_CLIENT_VERSION,
 	})) as { enable?: unknown; accessToken?: unknown; expiresIn?: unknown } | undefined;
 	if (issued?.enable === false) {
-		throw new AIError.OAuthError("Z.ai project tokens are disabled for this account", { kind, provider: "zai" });
+		throw new AIError.OAuthError("Z.ai declined to issue a project token (enable=false)", { kind, provider: "zai" });
 	}
 	const access = trimmedString(issued?.accessToken);
 	const expiresIn = issued?.expiresIn;
