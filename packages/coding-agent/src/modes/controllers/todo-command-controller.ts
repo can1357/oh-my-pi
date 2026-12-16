@@ -14,9 +14,11 @@ import {
 	titleCaseWords,
 	tokenize,
 } from "../../slash-commands/helpers/todo";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 const USAGE = [
 	"Usage: /todo <verb> [args]",
@@ -57,12 +59,13 @@ export class TodoCommandController {
 
 	/**
 	 * True latest todo state for the user-facing /todo verbs. Reads from session
-	 * entries or falls back to the active session state.
+	 * entries or falls back to the session's state; `session` defaults to the
+	 * main session the editing verbs commit to.
 	 */
-	#currentPhases(): TodoPhase[] {
-		const fromEntries = getLatestTodoPhasesFromEntries(this.ctx.sessionManager.getBranch());
+	#currentPhases(session: AgentViewSession = this.ctx.session): TodoPhase[] {
+		const fromEntries = getLatestTodoPhasesFromEntries(session.sessionManager.getBranch());
 		if (fromEntries.length > 0) return fromEntries;
-		return this.ctx.session.getTodoPhases();
+		return session.getTodoPhases();
 	}
 
 	async handleTodoCommand(args: string): Promise<void> {
@@ -87,7 +90,7 @@ export class TodoCommandController {
 				await this.#editInExternalEditor();
 				return;
 			case "copy":
-				this.#copyMarkdown();
+				await this.#copyMarkdown();
 				return;
 			case "export":
 				await this.#exportToFile(rest);
@@ -119,8 +122,9 @@ export class TodoCommandController {
 		}
 	}
 
+	/** Bare `/todo`: the viewed session's list (a focused subagent's, else main's). */
 	#showCurrent(): void {
-		const phases = this.#currentPhases();
+		const phases = this.#currentPhases(this.ctx.viewSession);
 		if (phases.length === 0) {
 			this.ctx.showStatus("No todos. Use /todo append <task> to start one.");
 			return;
@@ -128,15 +132,15 @@ export class TodoCommandController {
 		this.ctx.showStatus(phasesToMarkdown(phases).trimEnd());
 	}
 
-	#copyMarkdown(): void {
+	async #copyMarkdown(): Promise<void> {
 		const phases = this.#currentPhases();
 		if (phases.length === 0) {
 			this.ctx.showWarning("No todos to copy.");
 			return;
 		}
 		try {
-			copyToClipboard(phasesToMarkdown(phases));
-			this.ctx.showStatus("Copied todos as Markdown to clipboard.");
+			await copyToClipboard(phasesToMarkdown(phases));
+			this.ctx.showStatus("Copied todos as Markdown to clipboard.", feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -155,7 +159,7 @@ export class TodoCommandController {
 		try {
 			const target = this.#resolveTodoPath(rest);
 			await fs.writeFile(target, phasesToMarkdown(phases), "utf8");
-			this.ctx.showStatus(`Wrote todos to ${target}`);
+			this.ctx.showStatus(`Wrote todos to ${target}`, feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(`Failed to write todos: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -224,7 +228,7 @@ export class TodoCommandController {
 		});
 
 		this.#commit(next, `/todo append → ${targetPhase.name}`);
-		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
+		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`, feedback.state);
 	}
 
 	// ------------------------------------------------------------- start / done / drop / rm
@@ -246,7 +250,7 @@ export class TodoCommandController {
 			return;
 		}
 		this.#commit(phases, `/todo start ${hit.task.content}`);
-		this.ctx.showStatus(`Started: ${hit.task.content}`);
+		this.ctx.showStatus(`Started: ${hit.task.content}`, feedback.state);
 	}
 
 	#mutateStatus(rest: string, target: "completed" | "abandoned"): void {
@@ -263,7 +267,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo ${op} (all)`);
-			this.ctx.showStatus(`Marked all tasks ${target}.`);
+			this.ctx.showStatus(`Marked all tasks ${target}.`, feedback.state);
 			return;
 		}
 
@@ -275,7 +279,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
-			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`);
+			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
 
@@ -287,7 +291,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
-			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`);
+			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`, feedback.state);
 			return;
 		}
 
@@ -299,7 +303,7 @@ export class TodoCommandController {
 		const trimmed = rest.trim();
 		if (!trimmed) {
 			this.#commit([], "/todo rm (all)", { removed: true });
-			this.ctx.showStatus("Cleared all todos.");
+			this.ctx.showStatus("Cleared all todos.", feedback.state);
 			return;
 		}
 		const taskHit = findTaskFuzzy(current, trimmed);
@@ -310,7 +314,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
-			this.ctx.showStatus(`Removed: ${taskHit.task.content}`);
+			this.ctx.showStatus(`Removed: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
 		const phaseHit = findPhaseFuzzy(current, trimmed);
@@ -321,7 +325,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
-			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`);
+			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`, feedback.state);
 			return;
 		}
 		this.ctx.showError(`No task or phase matched "${trimmed}".`);
