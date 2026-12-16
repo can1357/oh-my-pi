@@ -1920,6 +1920,7 @@ export class SessionManager {
 			!(error instanceof SessionWriteConflictError) ||
 			error.expectedSize === null ||
 			!sessionFile ||
+			(error.actualSize === null && this.#storage.hasDirectorySync?.(path.dirname(sessionFile)) === false) ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
 			this.#released ||

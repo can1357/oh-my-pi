@@ -1455,6 +1455,21 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
+	it("does not recreate a deleted journal directory when retrying a rebound rewrite", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-deleted-rewrite-");
+		const sessionDir = dir.join("sessions");
+		const manager = SessionManager.create(dir.path(), sessionDir, new FileSessionStorage());
+		try {
+			await openJournal(manager);
+			await daemon.restart(() => fs.promises.rm(sessionDir, { recursive: true }));
+			await expect(manager.rewriteEntries()).rejects.toThrow("found missing");
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+		expect(fs.existsSync(sessionDir)).toBe(false);
+	}, 30_000);
+
 	it("keeps a deleted journal directory deleted after a lease loss", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-deleted-journal-");
