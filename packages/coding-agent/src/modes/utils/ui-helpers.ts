@@ -1763,7 +1763,11 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
+			// Input queued since the flush began (or put back behind it) stays queued after the batch.
+			this.ctx.compactionQueuedMessages = [
+				...batch,
+				...this.ctx.compactionQueuedMessages.filter(message => !queuedMessages.includes(message)),
+			];
 			reportFailure(batch.length, error);
 		};
 

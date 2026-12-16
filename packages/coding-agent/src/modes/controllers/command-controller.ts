@@ -45,7 +45,7 @@ import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
-import type { InteractiveModeContext } from "../../modes/types";
+import type { CompactionQueuedMessage, InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
 import { richTextToLlmText } from "../../atoms";
 import { continuesConversation, conversationPosition } from "../utils/conversation-position";
@@ -2313,6 +2313,7 @@ export class CommandController {
 
 	async #watchQueuedSteps(): Promise<void> {
 		const session = this.ctx.session;
+		let lastStep: readonly CompactionQueuedMessage[] = [];
 		while (this.ctx.queuedStepsOrigin) {
 			await session.waitForIdle();
 			await this.ctx.waitForSubmissionDispatches();
@@ -2329,6 +2330,12 @@ export class CommandController {
 			const held = this.ctx.compactionQueuedMessages;
 			if (held.length === 0) {
 				this.ctx.queuedStepsOrigin = undefined;
+				return;
+			}
+			// The previous step's prompt failed after the flush returned (it is not awaited): the flush put
+			// that step back ahead of the rest, so running it again would repeat its commands.
+			if (lastStep.includes(held[0]!)) {
+				this.ctx.restoreCompactionQueueToEditor("Queued steps returned to the editor");
 				return;
 			}
 			if (!continuesConversation(this.ctx.sessionManager, origin)) {
@@ -2358,6 +2365,7 @@ export class CommandController {
 				return;
 			}
 			if (this.ctx.compactionQueuedMessages.length === 0) return;
+			lastStep = step;
 			// The commands may have moved the conversation on (`/new`, `/resume`): the rest follows it.
 			this.ctx.queuedStepsOrigin = conversationPosition(this.ctx.sessionManager);
 			this.ctx.updatePendingMessagesDisplay();

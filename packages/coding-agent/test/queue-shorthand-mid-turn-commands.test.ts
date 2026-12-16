@@ -62,7 +62,8 @@ describe("queue shorthand sent while a turn streams", () => {
 		});
 		authStorage = await AuthStorage.create(":memory:");
 		const modelRegistry = new ModelRegistry(authStorage);
-		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async () => "test-key");
+		let apiKey = async (): Promise<string | undefined> => "test-key";
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(() => apiKey());
 		const sessionManager = SessionManager.inMemory();
 		const events: string[] = [];
 		const runtime = new ExtensionRuntime();
@@ -91,8 +92,9 @@ describe("queue shorthand sent while a turn streams", () => {
 		live.setFollowUpMode("one-at-a-time", false);
 
 		const showError = vi.fn();
+		const composer = new Composer();
 		const ctx = {
-			composer: new Composer(),
+			composer,
 			session: live,
 			viewSession: live,
 			sessionManager: live.sessionManager,
@@ -151,7 +153,10 @@ describe("queue shorthand sent while a turn streams", () => {
 			await live.waitForAdmittedSubmissions();
 			await live.waitForIdle();
 		};
-		return { mock, events, showError, queueMidTurn, finishTurn, live };
+		const setApiKey = (key: () => Promise<string | undefined>) => {
+			apiKey = key;
+		};
+		return { mock, events, showError, composer, queueMidTurn, finishTurn, setApiKey };
 	}
 
 	it("runs a read-only builtin at once and applies the others when the turn yields", async () => {
@@ -176,5 +181,40 @@ describe("queue shorthand sent while a turn streams", () => {
 		await finishTurn();
 		expect(events).toEqual(["note hi streaming=false"]);
 		expect(requestedPrompts(mock)).toEqual(["ITEM ONE", "ITEM THREE"]);
+	});
+
+	it("holds a read-only builtin listed after a held step until that step ran", async () => {
+		const { mock, events, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. /hotkeys\n3. ITEM THREE");
+		expect(events).toEqual([]);
+
+		await finishTurn();
+		expect(events).toEqual(["goal ship it streaming=false", "hotkeys streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual(["ITEM THREE"]);
+	});
+
+	it("keeps later input behind the held steps", async () => {
+		const { mock, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO");
+		await queueMidTurn("=> LATER");
+
+		await finishTurn();
+		await finishTurn();
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO", "LATER"]);
+	});
+
+	it("returns a failed step and every step after it to the editor", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn, setApiKey } = await setup();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note hi\n4. ITEM FOUR");
+		setApiKey(async () => undefined);
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		const restored = composer.text();
+		for (const step of ["ITEM TWO", "/note hi", "ITEM FOUR"]) expect(restored).toContain(step);
 	});
 });

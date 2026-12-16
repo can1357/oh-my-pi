@@ -2708,7 +2708,7 @@ export class InputController {
 			let held = 0;
 			while (queuedCount < messages.length) {
 				const item = messages[queuedCount]!;
-				if (await this.#runReadOnlyQueuedCommand(item.text)) {
+				if (!this.ctx.queuedStepsOrigin && (await this.#runReadOnlyQueuedCommand(item.text))) {
 					queuedCount++;
 					continue;
 				}
