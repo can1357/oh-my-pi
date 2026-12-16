@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
-import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
+import { evaluateAccountPause, OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
@@ -785,7 +785,7 @@ export type UsagePolicyDiagnostics = {
 function computePolicyDiagnostics(
 	provider: string,
 	identity: OAuthAccountIdentity,
-	limits: UsageLimit[] | undefined,
+	report: UsageReport | undefined,
 	options: UsagePolicyDiagnosticsOptions,
 ): UsagePolicyDiagnostics {
 	const policy = options.getAccountPolicy(provider, identity);
@@ -798,7 +798,7 @@ function computePolicyDiagnostics(
 	// A `sharedGroup` row is one subpool's quota and a shared row naming a
 	// `modelId` is one model's meter (Codex Spark), not account-wide windows;
 	// a provider that marks no account-wide window keeps every row.
-	const reported = limits ?? [];
+	const reported = report?.limits ?? [];
 	const accountWide = reported.filter(
 		limit =>
 			limit.scope.shared === true && limit.scope.sharedGroup === undefined && limit.scope.modelId === undefined,
@@ -813,6 +813,14 @@ function computePolicyDiagnostics(
 	const usedFractions = pool
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined && Number.isFinite(fraction));
+	const hardPauseVerdict = report
+		? evaluateAccountPause({
+				policy,
+				usage: { ...report, limits: pool },
+				rankingContext: {},
+				nowMs: report.fetchedAt,
+			})
+		: undefined;
 	const base = {
 		priority: policy?.priority ?? 0,
 		reservePct,
@@ -823,21 +831,17 @@ function computePolicyDiagnostics(
 		...(scopedExhausted.length === 0 ? {} : { scopedExhausted }),
 	} as const;
 	if (usedFractions.length === 0) {
-		const state = exhausted ? (policy?.allowExtraUsage === false ? "hard-paused" : "exhausted") : "unknown";
+		const state = hardPauseVerdict ? "hard-paused" : exhausted ? "exhausted" : "unknown";
 		return { ...base, state };
 	}
 	const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
-	const hardReserveTripped =
-		policy?.hardReservePct !== undefined && isWithinUsageReserve(remainingFraction, policy.hardReservePct / 100);
-	const extraUsageBlocked = policy?.allowExtraUsage === false && (exhausted || remainingFraction <= 0);
-	const state =
-		extraUsageBlocked || hardReserveTripped
-			? "hard-paused"
-			: exhausted || remainingFraction <= 0
-				? "exhausted"
-				: isWithinUsageReserve(remainingFraction, reservePct / 100)
-					? "inside-reserve"
-					: "eligible";
+	const state = hardPauseVerdict
+		? "hard-paused"
+		: exhausted || remainingFraction <= 0
+			? "exhausted"
+			: isWithinUsageReserve(remainingFraction, reservePct / 100)
+				? "inside-reserve"
+				: "eligible";
 	// Rounded exactly as the text view prints it (`toFixed(1)`), so JSON carries 9 rather than 8.999999999999996.
 	return { ...base, state, remainingPct: Number((remainingFraction * 100).toFixed(1)) };
 }
@@ -885,12 +889,7 @@ export function annotateUsagePolicy(
 			enabled.has(report.provider)
 				? {
 						...report,
-						policy: computePolicyDiagnostics(
-							report.provider,
-							usageReportIdentity(report),
-							report.limits,
-							options,
-						),
+						policy: computePolicyDiagnostics(report.provider, usageReportIdentity(report), report, options),
 					}
 				: report,
 		),
@@ -1045,7 +1044,7 @@ export function formatUsageBreakdown(
 			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction, pause)}`);
 			if (policyOptions && policyProviders.has(provider)) {
 				lines.push(
-					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
+					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report, policyOptions), report.limits))}`,
 				);
 			}
 			if (report.limits.length === 0) {

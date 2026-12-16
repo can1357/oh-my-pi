@@ -9,6 +9,7 @@ import {
 	type UsageReport,
 	nextUsageResetAtMs,
 } from "@oh-my-pi/pi-ai";
+import { evaluateAccountPause } from "@oh-my-pi/pi-ai/auth-storage";
 import { ConfigurationError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -578,9 +579,49 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 			},
 		];
 		expect(nextUsageResetAtMs(multiWindowWeeklyExhausted, nowMs)).toBe(sevenDayReset);
+
+		// Credit-funded Codex accounts label a spent 100% allowance `warning` because
+		// paid credits still allow overage. Auto-resume and no-extra-usage must still
+		// target the spent weekly window reset rather than an earlier unspent 5h reset.
+		const multiWindowCreditOverage = [
+			{
+				id: "openai-codex:primary",
+				label: "5h",
+				scope: { provider: "openai-codex", shared: true, windowId: "5h" },
+				window: { id: "5h", label: "5h", durationMs: 5 * 3_600_000, resetsAt: fiveHourReset },
+				amount: { unit: "percent" as const, usedFraction: 0.2 },
+				status: "ok" as const,
+			},
+			{
+				id: "openai-codex:secondary",
+				label: "7d",
+				scope: { provider: "openai-codex", shared: true, windowId: "7d" },
+				window: { id: "7d", label: "7d", durationMs: 7 * 86_400_000, resetsAt: sevenDayReset },
+				amount: { unit: "percent" as const, usedFraction: 1 },
+				status: "warning" as const,
+			},
+		];
+		expect(nextUsageResetAtMs(multiWindowCreditOverage, nowMs)).toBe(sevenDayReset);
+		const creditVerdict = evaluateAccountPause({
+			policy: { provider: "openai-codex", account: { email: "codex@example.com" }, allowExtraUsage: false },
+			usage: {
+				provider: "openai-codex",
+				fetchedAt: nowMs,
+				limits: multiWindowCreditOverage,
+				metadata: { email: "codex@example.com" },
+			},
+			rankingContext: {},
+			nowMs,
+		});
+		expect(creditVerdict?.kind).toBe("no-extra-usage");
+		expect(creditVerdict?.untilMs).toBe(sevenDayReset);
 	});
 
 	it("excludes paused accounts from CredentialHealth.model() so usageAwareFallback sees reserve/depleted state", async () => {
+		const prevApiKey = process.env.ANTHROPIC_API_KEY;
+		const prevOAuthToken = process.env.ANTHROPIC_OAUTH_TOKEN;
+		delete process.env.ANTHROPIC_API_KEY;
+		delete process.env.ANTHROPIC_OAUTH_TOKEN;
 		const auth = await AuthStorage.create(":memory:");
 		try {
 			const credA = oauth("account-a@example.com", "token-a", "account-a@example.com");
@@ -652,6 +693,103 @@ describe("AuthStorage account pauses and hard policy conditions", () => {
 			expect(afterThreshold.accounts.find(a => a.credentialId === rowA.id)?.state).toBe("depleted");
 		} finally {
 			auth.close();
+			if (prevApiKey !== undefined) process.env.ANTHROPIC_API_KEY = prevApiKey;
+			else delete process.env.ANTHROPIC_API_KEY;
+			if (prevOAuthToken !== undefined) process.env.ANTHROPIC_OAUTH_TOKEN = prevOAuthToken;
+			else delete process.env.ANTHROPIC_OAUTH_TOKEN;
+		}
+	});
+
+	it("accounts for API-key and env fallbacks in CredentialHealth.model() when every OAuth account is paused", async () => {
+		const prevApiKey = process.env.ANTHROPIC_API_KEY;
+		const prevOAuthToken = process.env.ANTHROPIC_OAUTH_TOKEN;
+		delete process.env.ANTHROPIC_API_KEY;
+		delete process.env.ANTHROPIC_OAUTH_TOKEN;
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const credA = oauth("account-a@example.com", "token-a", "account-a@example.com");
+			await auth.credentials.set("anthropic", [
+				credA,
+				{ type: "api_key", key: "sk-ant-login-key", source: "login" },
+			]);
+			const rows = auth.credentials.snapshot().credentials;
+			const oauthRow = rows.find(e => e.credential.type === "oauth")!;
+			const loginKeyRow = rows.find(e => e.credential.type === "api_key")!;
+
+			const reports: Record<string, UsageReport> = {
+				"account-a@example.com": makeReport("account-a@example.com", 0.2, { status: "ok" }),
+			};
+			auth.usage.setProvider("anthropic", mockUsageProvider(reports));
+			await auth.usage.reports({ provider: "anthropic" });
+
+			// Pause the only OAuth account: unrestricted sessions fall back to the login API key
+			// (health is "unknown", not "depleted"), while restricted sessions remain "depleted".
+			auth.pauses.set({
+				credentialId: oauthRow.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused oauth",
+			});
+			const unrestricted = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(unrestricted.state).toBe("unknown");
+
+			auth.sessions.restrict("anthropic", "restricted-session", ["account:account-a@example.com"]);
+			const restricted = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				sessionId: "restricted-session",
+				reserveFraction: 0.2,
+			});
+			expect(restricted.state).toBe("depleted");
+
+			// Pausing the login API key too leaves no fallback -> "depleted".
+			auth.pauses.set({
+				credentialId: loginKeyRow.id,
+				startsAtMs: 0,
+				untilMs: null,
+				reason: "paused login api key",
+			});
+			const allPaused = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(allPaused.state).toBe("depleted");
+
+			// An env fallback unblocks unrestricted sessions, but still keeps restricted sessions depleted.
+			process.env.ANTHROPIC_API_KEY = "sk-ant-env-fallback";
+			const withEnv = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(withEnv.state).toBe("unknown");
+			const restrictedWithEnv = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				sessionId: "restricted-session",
+				reserveFraction: 0.2,
+			});
+			expect(restrictedWithEnv.state).toBe("depleted");
+
+			// Unpausing OAuth when its quota is exhausted (not paused) still reports "depleted"
+			// because KeyCascade stays in the OAuth stratum rather than falling back to API keys.
+			delete process.env.ANTHROPIC_API_KEY;
+			auth.pauses.clear(oauthRow.id);
+			auth.pauses.clear(loginKeyRow.id);
+			reports["account-a@example.com"] = makeReport("account-a@example.com", 1, { status: "exhausted" });
+			await auth.usage.invalidate("anthropic");
+			await auth.usage.reports({ provider: "anthropic" });
+			const unpausedExhausted = await auth.health.model("anthropic", {
+				modelId: "claude-sonnet-4-5",
+				reserveFraction: 0.2,
+			});
+			expect(unpausedExhausted.state).toBe("depleted");
+		} finally {
+			auth.close();
+			if (prevApiKey !== undefined) process.env.ANTHROPIC_API_KEY = prevApiKey;
+			else delete process.env.ANTHROPIC_API_KEY;
+			if (prevOAuthToken !== undefined) process.env.ANTHROPIC_OAUTH_TOKEN = prevOAuthToken;
+			else delete process.env.ANTHROPIC_OAUTH_TOKEN;
 		}
 	});
 });

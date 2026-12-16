@@ -179,4 +179,49 @@ describe("omp usage paused display and hard policy diagnostics", () => {
 			remainingPct: 15,
 		});
 	});
+
+	it("marks spend-only accounts with allowExtraUsage: false as hard-paused in text and JSON policy diagnostics", () => {
+		const spendOnlyReport: UsageReport = {
+			provider: "anthropic",
+			fetchedAt: NOW,
+			limits: [
+				{
+					id: "anthropic:extra-usage",
+					label: "Claude Extra Usage",
+					scope: { provider: "anthropic", windowId: "extra" },
+					amount: { used: 10, limit: 100, remaining: 90, usedFraction: 0.1, remainingFraction: 0.9, unit: "usd" },
+					status: "ok",
+				},
+			],
+			metadata: { email: "spend-only@example.com", spendOnly: true },
+		};
+		const accounts: UsageAccountIdentity[] = [
+			{ provider: "anthropic", type: "oauth", email: "spend-only@example.com" },
+		];
+		const policyOptions: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: (_provider, identity) =>
+				identity.email === "spend-only@example.com"
+					? {
+							provider: "anthropic",
+							account: { email: "spend-only@example.com" },
+							allowExtraUsage: false,
+						}
+					: undefined,
+		};
+
+		const annotated = annotateUsagePolicy([spendOnlyReport], [], accounts, policyOptions);
+		expect(annotated.reports[0]?.policy).toMatchObject({
+			allowExtraUsage: false,
+			state: "hard-paused",
+			remainingPct: 90,
+		});
+
+		const rendered = stripVTControlCharacters(
+			formatUsageBreakdown([spendOnlyReport], accounts, NOW, undefined, [], policyOptions),
+		);
+		expect(rendered).toContain("no extra usage");
+		expect(rendered).toContain("hard-paused");
+		expect(rendered).not.toContain("· eligible ·");
+	});
 });

@@ -1,14 +1,14 @@
 import type { CredentialRankingContext, CredentialRankingStrategy, UsageLimit, UsageReport } from "../usage";
-import { isWithinUsageReserve } from "../usage";
+import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import type { AuthAccountPolicy, PausesApi, StoredCredentialPause } from "./types";
 import {
 	isCurrentUsageLimit,
+	isUsageLimitExhausted,
 	isUsageLimitReached,
 	remainingUsageFraction,
 	reserveUsageLimits,
-	usageResetAtMs,
 } from "./usage-report";
 
 /** Reason an account is currently excluded from routing by a pause or hard policy condition. */
@@ -41,6 +41,35 @@ export function isPauseScheduled(pause: StoredCredentialPause | undefined, nowMs
 	return nowMs < pause.startsAtMs && (pause.untilMs === null || pause.startsAtMs < pause.untilMs);
 }
 
+/**
+ * Whether a window's included allowance is fully spent, even when paid credits
+ * keep the routing status at `warning` instead of `exhausted`.
+ */
+function isUsageLimitSpent(limit: UsageLimit): boolean {
+	if (isUsageLimitExhausted(limit)) return true;
+	const usedFraction = resolveUsedFraction(limit);
+	if (usedFraction !== undefined && usedFraction >= 1) return true;
+	const amount = limit.amount;
+	if (amount.remainingFraction !== undefined && amount.remainingFraction <= 0) return true;
+	if (amount.remaining !== undefined && amount.remaining <= 0) return true;
+	if (amount.used !== undefined && amount.limit !== undefined && amount.used >= amount.limit) return true;
+	return false;
+}
+
+/** Latest future reset among currently exhausted or fully-spent allowance windows. */
+function spentUsageResetAtMs(limits: readonly UsageLimit[], nowMs: number): number | undefined {
+	const candidates: number[] = [];
+	for (const limit of limits) {
+		if (!isUsageLimitSpent(limit)) continue;
+		const resetsAt = limit.window?.resetsAt;
+		if (typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > nowMs) {
+			candidates.push(resetsAt);
+		}
+	}
+	if (candidates.length === 0) return undefined;
+	return Math.max(...candidates);
+}
+
 /** Earliest future reset time across a report's current limits, for `--until reset` and hard-stop messages. */
 export function nextUsageResetAtMs(
 	limits: readonly UsageLimit[],
@@ -48,7 +77,7 @@ export function nextUsageResetAtMs(
 	options?: { preferExhausted?: boolean },
 ): number | undefined {
 	if (options?.preferExhausted !== false) {
-		const exhaustedReset = usageResetAtMs([...limits], nowMs);
+		const exhaustedReset = spentUsageResetAtMs(limits, nowMs);
 		if (exhaustedReset !== undefined) return exhaustedReset;
 	}
 	const futureResets: number[] = [];
@@ -120,7 +149,7 @@ export function evaluateAccountPause(args: {
 				reason: spendOnly
 					? "allowExtraUsage is false on a spend-only account"
 					: "included quota exhausted (allowExtraUsage is false)",
-				untilMs: usageResetAtMs(currentLimits, nowMs) ?? null,
+				untilMs: spentUsageResetAtMs(currentLimits, nowMs) ?? null,
 			};
 		}
 	}
