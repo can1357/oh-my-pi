@@ -224,4 +224,61 @@ describe("InputController rich paste over the large-paste threshold", () => {
 			" ",
 		]);
 	});
+
+	it("lets a paste reach the secret-naming dialog its own rich paste opened", async () => {
+		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+		const t = createContext({ threshold: 50, wired: true });
+		Object.assign(t.ctx, {
+			settings: Settings.isolated({ "paste.largeMenuThreshold": 50, "secrets.enabled": "auto" }),
+		});
+		Object.assign(t.session, { userSecretStore: Promise.resolve(undefined), obfuscator: undefined });
+		const pasted: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			pasted.push(text);
+			return true;
+		});
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		const osc = (...packets: [string, string?][]) => {
+			for (const [metadata, payload] of packets)
+				t.input.dispatch(t.ctx, {
+					type: "osc",
+					raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+				});
+		};
+		const read = (mime: string, body: string) => {
+			osc(["type=read:status=OK"], [`type=read:status=DATA:mime=${b64(".")}`, b64(mime)], ["type=read:status=DONE"]);
+			osc(
+				["type=read:status=OK"],
+				[`type=read:status=DATA:mime=${b64(mime)}`, b64(body)],
+				["type=read:status=DONE"],
+			);
+		};
+		const named = Promise.withResolvers<void>();
+		Object.assign(t.ctx, {
+			showSecretPastePrompt: async () => {
+				const dialog = fakeNode("input");
+				Object.assign(t.ctx, { hookInput: { node: dialog, closed: false } });
+				t.setFocused(dialog);
+				t.fn.shell.paste.mockImplementationOnce(text => {
+					pasted.push(`dialog:${text}`);
+					named.resolve();
+					return true;
+				});
+				read("text/plain", "deploy-key");
+				await named.promise;
+				Object.assign(t.ctx, { hookInput: undefined });
+				t.setFocused(null);
+				return { kind: "plain" };
+			},
+		});
+		const html =
+			`<div style="white-space: pre-wrap">${credential}\n${head}\n<img src="data:image/png;base64,${picture}">\n${tail}</div>`.replaceAll(
+				"\n",
+				"<br>",
+			);
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		read("text/html", html);
+		await attached;
+		expect(pasted).toEqual(["dialog:deploy-key"]);
+	});
 });

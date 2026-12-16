@@ -862,6 +862,35 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(order).toEqual(["paste:second", "key:x"]);
 	});
 
+	it("replays a key typed before a queued enhanced paste ahead of it", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = createContext();
+		const order: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			order.push(`paste:${text}`);
+			return true;
+		});
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+			},
+		});
+		const second = nextCall(t.fn.shell.paste);
+		new InputController(t.ctx).setupKeyHandlers();
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		osc(
+			t,
+			["type=read:status=OK"],
+			DATA("text/html", base64(`<p>first</p><img src="data:image/png;base64,${picture}">`)),
+			["type=read:status=DONE"],
+		);
+		// Typed while the HTML paste checks its images, before the second paste completes.
+		t.press("x");
+		enhancedTextPaste(t, "second");
+		await second;
+		expect(order).toEqual(["key:x", "paste:second"]);
+	});
+
 	it("drops an enhanced paste queued behind an HTML paste when Escape cancels both", async () => {
 		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
 		const t = createContext();
@@ -890,8 +919,6 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		t.press("x");
 		t.press("escape");
 		await Promise.all([cancelled, replayed.promise]);
-		// A dropped paste emits nothing to await: one macrotask drains the queued handover's microtasks.
-		await Bun.sleep(0);
 		expect(t.fn.showStatus).toHaveBeenCalledWith("Paste cancelled");
 		expect(order).toEqual(["key:x"]);
 	});

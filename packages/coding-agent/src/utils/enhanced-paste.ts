@@ -60,12 +60,6 @@ export interface EnhancedPasteHandlers {
 	 * when the system clipboard is unreachable (remote session), so the unsupported status shows.
 	 */
 	pasteNative(): boolean;
-	/**
-	 * Hold key and paste input while a completed paste waits behind an earlier one: `release` lets it
-	 * through once the waiting paste has been handed over, and a paste whose hold the user cancelled
-	 * (`signal` aborted, Esc or Ctrl+C) is dropped instead of landing after the input it let through.
-	 */
-	holdInput?(): { release(): void; readonly signal: AbortSignal };
 }
 
 export function isOsc5522Packet(data: string): boolean {
@@ -121,8 +115,6 @@ function choosePasteMime(
 export class EnhancedPasteController {
 	#state: PasteState | undefined;
 	#handlers: EnhancedPasteHandlers;
-	/** The earliest completed paste still being placed (see {@link #deliver}). */
-	#pending: Promise<void> | undefined;
 
 	constructor(handlers: EnhancedPasteHandlers) {
 		this.#handlers = handlers;
@@ -236,54 +228,18 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (state.kind === "text") {
-			const text = bytes.toString("utf8");
-			await this.#deliver(() => this.#handlers.pasteText(text));
+			this.#handlers.pasteText(bytes.toString("utf8"));
 			return;
 		}
 		if (state.kind === "html") {
-			const html = bytes.toString("utf8");
-			await this.#deliver(() => this.#handlers.pasteHtml(html));
+			await this.#handlers.pasteHtml(bytes.toString("utf8"));
 			return;
 		}
 		if (state.kind === "richText") {
-			const json = bytes.toString("utf8");
-			await this.#deliver(() => this.#handlers.pasteRichText?.(json));
+			await this.#handlers.pasteRichText?.(bytes.toString("utf8"));
 			return;
 		}
 		state.image?.resolve({ type: "image", data: bytes.toString("base64"), mimeType: state.mimeType });
-	}
-
-	/**
-	 * Hand one completed paste over once every earlier one has been placed: an HTML paste awaits
-	 * its image checks before it reserves any text or chips, and a later paste must not overtake it.
-	 * With nothing pending the handover runs at once; a queued paste holds later input meanwhile, so
-	 * keys typed after it land after it, and cancelling that hold drops it.
-	 */
-	#deliver(paste: () => void | Promise<void>): void | Promise<void> {
-		const previous = this.#pending;
-		let run: void | Promise<void>;
-		if (previous) {
-			const hold = this.#handlers.holdInput?.();
-			run = previous.then(() => {
-				try {
-					if (!hold?.signal.aborted) return paste();
-				} finally {
-					hold?.release();
-				}
-			});
-		} else {
-			run = paste();
-		}
-		if (!(run instanceof Promise)) return;
-		const settled = run.then(
-			() => {},
-			() => {},
-		);
-		this.#pending = settled;
-		void settled.then(() => {
-			if (this.#pending === settled) this.#pending = undefined;
-		});
-		return run;
 	}
 
 	#finishListing(state: PasteListingState): void {
@@ -310,10 +266,7 @@ export class EnhancedPasteController {
 		this.#state = reading;
 		if (selected.kind === "image") {
 			reading.image = Promise.withResolvers<ImageContent | null>();
-			const image = reading.image.promise;
-			void this.#deliver(() => {
-				void this.#handlers.pasteImage(image, selected.mimeType);
-			});
+			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);
 		}
 
 		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
