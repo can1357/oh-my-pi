@@ -178,6 +178,21 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
+	it("restores the pre-plan model and thinking level when /new leaves plan mode on a plan-role model", async () => {
+		await createHarness({ settings: { "compaction.enabled": false } });
+		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5:high");
+		await init();
+		session.setThinkingLevel(Effort.Low);
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+
+		expect(await session.newSession()).toBe(true);
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+	});
+
 	it("keeps a mid-plan model change when no plan role is configured", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });
 		await mode.handlePlanModeCommand();

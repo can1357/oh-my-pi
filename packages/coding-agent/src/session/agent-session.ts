@@ -15137,7 +15137,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
 			// thinking level captured above, while the live fallback keeps reverting by its own policy.
 			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
-			const carriedModel = fallbackPrimary ?? this.model;
+			// Plan mode's model is transient: a transcript recording no model makes the mode reconciliation below
+			// restore the pre-plan selection, so it is neither recorded nor seeded.
+			const carriedModel = this.#planModeState?.enabled ? undefined : (fallbackPrimary ?? this.model);
 			if (carriedModel)
 				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), newSessionRole);
 			if (fallbackPrimary && fallbackThinking)
