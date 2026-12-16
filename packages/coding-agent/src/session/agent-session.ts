@@ -138,6 +138,8 @@ import {
 	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
+	maskAtoms,
+	unmaskAtoms,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	SessionAtomRefs,
@@ -4169,6 +4171,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#agentId;
 	}
 
+	/** `"sub"` for a task subagent's session, else `"main"`. */
+	get agentKind(): "main" | "sub" {
+		return this.#agentKind;
+	}
+
 	/** Main session whose tree work spawned by this session joins. */
 	getSpawnRootSessionId(): string | undefined {
 		return this.#evalToolSession ? spawnRootSessionId(this.#evalToolSession) : this.sessionId;
@@ -7944,15 +7951,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * `/refresh`: applies what the head would render now (held settings, skills, tools, and disk edits
-	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
+	 * `/reload` on this session alone: reload its skills and commands, then {@link foldHead}. With
+	 * `keepCache` the reload only proposes the new head (held while the cache is warm) and returns false.
 	 */
-	async foldHead(): Promise<boolean> {
-		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
-		resetCapabilities();
-		if (!(await this.#tools.liveHeadDiffers())) return false;
-		await this.forceHeadFold();
-		return true;
+	async reloadContext(keepCache = false): Promise<boolean> {
+		if (!keepCache) return await this.foldHead(() => this.refreshSkillsAndCommands());
+		await this.refreshSkillsAndCommands();
+		return false;
+	}
+
+	/**
+	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
+	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
+	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 */
+	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
+		const registry = this.#agentRegistry;
+		const result = { reloaded: 0, changed: 0, failed: [] as string[] };
+		if (!registry || !this.#agentId) return result;
+		const refs = registry.list();
+		const byId = new Map(refs.map(ref => [ref.id, ref]));
+		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
+		const descends = (ref: AgentRef): boolean => {
+			const seen = new Set<string>([ref.id]);
+			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
+				if (parent === this.#agentId) return true;
+				seen.add(parent);
+			}
+			return false;
+		};
+		for (const ref of refs) {
+			const session = ref.session;
+			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			try {
+				if (await session.reloadContext(keepCache)) result.changed++;
+				result.reloaded++;
+			} catch (error) {
+				logger.warn("Subagent refresh failed", { id: ref.id, error: String(error) });
+				result.failed.push(ref.id);
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * `/reload`: applies what the head would render now (held settings, skills, tools, and disk edits
+	 * no event reported: prompt files, context files, rules, skills) as a forced fold, after `reload`
+	 * (the runtime's plugin/agent/command/MCP reload). False when the head the model gets is unchanged.
+	 * `reload` owns skill rediscovery, which also drops the discovery read cache that hides disk edits;
+	 * the default does only that.
+	 */
+	async foldHead(reload: () => Promise<void> = () => this.#tools.rediscoverSkills()): Promise<boolean> {
+		const before = this.#tools.committedHead;
+		// A reload may itself fold the head when a fold is free; the hash comparison below reports that.
+		await reload();
+		if (await this.#tools.liveHeadDiffers()) {
+			await this.forceHeadFold();
+			return true;
+		}
+		const after = this.#tools.committedHead;
+		return before?.promptHash !== after?.promptHash || before?.toolsHash !== after?.toolsHash;
 	}
 
 	/**
@@ -10995,6 +11053,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
+	/**
+	 * Expand `text` — typed as `richText` describes, or a command's rewrite of it — keeping the atoms
+	 * the user chose explicitly: they are masked so the expansion cannot mangle or re-resolve them.
+	 * Text that `expand` leaves as typed keeps its whole document.
+	 */
+	#expandKeepingAtoms(
+		text: string,
+		typed: string,
+		richText: readonly RichTextPart[] | undefined,
+		expand: (text: string) => string,
+	): { text: string; richText: readonly RichTextPart[] | undefined } {
+		if (richText === undefined) return { text: expand(text), richText: undefined };
+		// Commands and templates only expand `/…` text; a typed prompt has nothing to rewrite.
+		if (text === typed && !text.startsWith("/")) return { text, richText };
+		// The command name stays visible to the expander; only its arguments are masked.
+		const argsStart = text.startsWith("/") ? text.indexOf(" ") : 0;
+		const masked = argsStart === -1 ? undefined : maskAtoms(text, richText, argsStart);
+		const input = masked?.text ?? text;
+		const expanded = expand(input);
+		if (expanded === input && text === typed) return { text, richText };
+		if (!masked) return { text: expanded, richText: undefined };
+		const parts = unmaskAtoms(expanded, masked.atoms);
+		return { text: richTextToLlmText(parts), richText: parts };
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -11092,20 +11175,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					text = customResult;
 				}
 			}
-
-			// Try file-based slash commands (markdown files from commands/ directories)
-			// Only if text still starts with "/" (wasn't transformed by custom command)
-			if (text.startsWith("/")) {
-				text = expandSlashCommand(text, this.#slashCommands);
-			}
 		}
 
-		// Expand file-based prompt templates if requested
-		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+		// File-based slash commands (markdown files from commands/ directories), only while the text
+		// still starts with "/" (not transformed away by a custom command), then prompt templates.
+		const expanded = this.#expandKeepingAtoms(
+			text,
+			typedText,
+			options?.synthetic ? undefined : options?.richText,
+			value => {
+				if (!expandPromptTemplates) return value;
+				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
+				return expandPromptTemplate(command, [...this.#promptTemplates]);
+			},
+		);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
-			templated,
-			options?.synthetic || templated !== typedText ? undefined : options?.richText,
+			expanded.text,
+			expanded.richText,
 			!options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
@@ -12194,7 +12281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: () => this.refreshSkillsAndCommands(),
 		});
 		return true;
 	}
@@ -12396,14 +12483,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expanded = this.#expandKeepingAtoms(text, text, options?.richText, value =>
+			expandPromptTemplate(value, [...this.#promptTemplates]),
+		);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		const preparing = this.#queueUserMessage(expanded, images, "steer", {
+		const preparing = this.#queueUserMessage(expanded.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
-			richText: expanded === text ? options?.richText : undefined,
+			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
@@ -12460,16 +12549,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expandedText =
-			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expand = (value: string) =>
+			options?.expandPromptTemplates === false ? value : expandPromptTemplate(value, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image follow-up measures
 		// from the operator's submission.
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
-			await this.#queueUserMessage(expandedText, images, "followUp", {
+			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
+			await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
-				richText: expandedText === text ? options?.richText : undefined,
+				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
@@ -12481,7 +12571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -12849,9 +12939,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
-			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
-			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
+			const expanded = this.#expandKeepingAtoms(
+				text,
+				text,
+				typeof draft === "string" ? undefined : draft.richText,
+				value => expandPromptTemplate(value, [...this.#promptTemplates]),
+			);
+			const input = await this.#prepareUserInput(expanded.text, expanded.richText, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
@@ -19611,7 +19705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Refresh the project context prompt advisor sessions run against after
-	 * context files change on `/reload-plugins`. Rebuilds live advisor runtimes so
+	 * context files change on `/reload keep`. Rebuilds live advisor runtimes so
 	 * they stop evaluating turns against stale `AGENTS.md` instructions.
 	 */
 	setAdvisorContextPrompt(contextPrompt: string | undefined): void {
