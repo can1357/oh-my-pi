@@ -23,6 +23,7 @@
 
 - A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
+- `queue_update` now announces a queue change made while the session was detached from its agent, such as a queued prompt taken back during a foreground compaction or a queue dropped by `/new`, once the session reconnects, and re-announces the settled queue at that reconnect if it was read meanwhile, so a guest welcomed mid-compaction cannot keep an intermediate list; before, RPC clients and collab guests kept showing the old queue until the next change ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
 - Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
 - `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
 

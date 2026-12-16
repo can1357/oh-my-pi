@@ -289,6 +289,38 @@ describe("AgentSession queue_update events", () => {
 		expect(updates).toEqual([]);
 	});
 
+	it("re-announces the queue at reconnect when a consumer read it while the session was detached, though it nets out unchanged", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		const compacting = session.compact();
+		await parked;
+		session.agent.followUp({ role: "user", content: "comes and goes", timestamp: Date.now() });
+		// What a collab host does when a guest joins mid-compaction: reads a queue the session never announced,
+		// so a net-zero reconnect must still tell that reader what the queue settled on.
+		expect(session.getQueuedMessageTexts().followUp).toEqual(["comes and goes"]);
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "comes and goes", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([EMPTY]);
+	});
+
+	it("announces nothing when a queue change during a foreground compaction nets out unchanged and nobody read it", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		// A read while connected must not count: only one taken while detached can hold an unannounced queue.
+		expect(session.getQueuedMessageTexts().followUp).toEqual([]);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		const compacting = session.compact();
+		await parked;
+		session.agent.followUp({ role: "user", content: "comes and goes", timestamp: Date.now() });
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "comes and goes", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([]);
+	});
+
 	it.each(["steering", "followUp"] as const)(
 		"announces the withdrawal of the last message of a %s queue the session was handed with its agent",
 		async queue => {
