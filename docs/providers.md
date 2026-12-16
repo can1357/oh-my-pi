@@ -162,7 +162,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `zhipu-coding-plan`              | `ZHIPU_API_KEY`                                                                     |
 | `umans`                          | `UMANS_AI_CODING_PLAN_API_KEY`                                                      |
 | `qianfan`                        | `QIANFAN_API_KEY`                                                                   |
-| `qianfan-token-plan-personal`    | `QIANFAN_TOKEN_PLAN_PERSONAL_API_KEY` (personal subscription key, not the general API key) |
+| `qianfan-token-plan-personal`    | `QIANFAN_TOKEN_PLAN_PERSONAL_API_KEY`                                                |
 | `qwen-portal`                    | `QWEN_OAUTH_TOKEN`, then `QWEN_PORTAL_API_KEY`                                      |
 | `refuseless`                     | `REFUSELESS_API_KEY`                                                                |
 | `synthetic`                      | `SYNTHETIC_API_KEY`                                                                 |

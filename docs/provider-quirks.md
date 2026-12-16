@@ -1784,6 +1784,11 @@ Qianfan (Baidu Cloud) provides access to Baidu's hosted model family via an Open
 - **Model Options**: `qianfanModelManagerOptions` (`packages/catalog/src/provider-models/openai-compat.ts`) constructs `openai-completions` options bound to `https://qianfan.baidubce.com/v2` via `createSimpleOpenAICompletionsOptions`.
 - **Bundled Models**: Static model specifications in `packages/catalog/src/models.json` define Qianfan models (e.g. `deepseek-v3.2` with `reasoning: true` and `baseUrl: "https://qianfan.baidubce.com/v2"`).
 
+## Qianfan Token Plan (Personal) (`qianfan-token-plan-personal`)
+
+- **Endpoint and credentials**: Both login validation and inference use `https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions`. In `/login`, select Qianfan → Qianfan Token Plan (Personal), or set `QIANFAN_TOKEN_PLAN_PERSONAL_API_KEY`. Copy the key from **My Subscriptions**; it is not interchangeable with the general Qianfan API key. See the [Baidu subscription guide](https://cloud.baidu.com/doc/qianfan/s/Dmrabu8b6).
+- **Models**: `qianfan-code-latest` follows the model selected in the Baidu console, so OMP does not expose model-specific thinking controls for that alias. Select `glm-5.3` or `glm-5.3-flash` to pin the backend. Both models always think: OMP sends `thinking.type: "enabled"` without `reasoning_effort`, following the [Baidu thinking guide](https://cloud.baidu.com/doc/qianfan-api/s/5mwsodmx3).
+
 ## Otari (`otari`)
 
 Otari is an AI gateway and control plane that routes requests to upstream model providers on a workspace's behalf over an OpenAI-compatible Chat Completions interface at `https://api.otari.ai/api/v1`.

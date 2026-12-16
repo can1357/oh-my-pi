@@ -3,6 +3,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
 import { getProviderDefinition } from "../src/registry/registry";
+import { streamSimple } from "../src/stream";
 import type { FetchImpl } from "../src/types";
 import { chatSse, jsonResponse, recordingFetch } from "./helpers/tai12";
 import { userMessage } from "./helpers/uai7";
@@ -40,11 +41,34 @@ test.each([
 	expect(JSON.parse(String(turn.inits[0]?.body)).model).toBe(id);
 });
 
-test("does not retry a personal key rejected by the general login against the personal endpoint", async () => {
-	const code = "token_plan_person_api_key_not_allowed";
-	const probe = recordingFetch(() => jsonResponse(401, { error: { code } }));
-	await expect(login("qianfan", "personal-key", probe.fetch)).rejects.toMatchObject({ code });
-	expect(probe.urls).toEqual([generalUrl]);
+test.each([401, 403])("personal login rejects a credential denied by the subscription endpoint (%i)", async status => {
+	const probe = recordingFetch(() => jsonResponse(status, { error: { message: "Subscription key required" } }));
+	await expect(login(personal, "general-key", probe.fetch)).rejects.toMatchObject({ status });
+	expect(probe.urls).toEqual([personalUrl]);
+});
+
+test.each(["glm-5.3", "glm-5.3-flash"])("%s uses Qianfan's mandatory thinking wire format", async id => {
+	for (const disableReasoning of [false, true]) {
+		const turn = recordingFetch(() => chatSse("ready"));
+		const result = await streamSimple(
+			getBundledModel<"openai-completions">(personal, id),
+			{ systemPrompt: "Be concise.", messages: [userMessage("ping")] },
+			{ apiKey: "personal-key", fetch: turn.fetch, reasoning: "high", disableReasoning, maxTokens: 256 },
+		).result();
+
+		expect(result.content).toContainEqual({ type: "text", text: "ready" });
+		expect(turn.urls).toEqual([personalUrl]);
+		const body = JSON.parse(String(turn.inits[0]?.body));
+		expect(body).toMatchObject({
+			model: id,
+			messages: [{ role: "system", content: "Be concise." }, { role: "user" }],
+			thinking: { type: "enabled" },
+			max_tokens: 256,
+		});
+		for (const field of ["store", "reasoning_effort", "enable_thinking", "max_completion_tokens"]) {
+			expect(body).not.toHaveProperty(field);
+		}
+	}
 });
 
 test("does not substitute the OpenAI API key for a missing personal subscription key", () => {

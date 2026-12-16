@@ -273,13 +273,19 @@ function applyCoreWeaveProjectHeader(headers: Record<string, string>): void {
 	}
 }
 
+// Subscription endpoints must never receive the generic OpenAI bearer.
+const EXPLICIT_OPENAI_COMPAT_KEY_PROVIDERS: Record<string, true> = {
+	"alibaba-token-plan": true,
+	"qianfan-token-plan-personal": true,
+};
+
 export function resolveOpenAIRequestSetup(
 	model: OpenAIRequestSetupModel,
 	options: OpenAIRequestSetupOptions,
 ): OpenAIRequestSetup {
 	let apiKey = options.apiKey;
 	if (!apiKey) {
-		if (model.provider === "qianfan-token-plan-personal") {
+		if (Object.hasOwn(EXPLICIT_OPENAI_COMPAT_KEY_PROVIDERS, model.provider)) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
 		if (!$env.OPENAI_API_KEY) {
@@ -351,12 +357,6 @@ export function resolveOpenAIRequestSetup(
 	}
 
 	if (model.provider === "alibaba-token-plan") {
-		// Require an explicitly resolved Token Plan credential. The generic
-		// `$env.OPENAI_API_KEY` fallback above matches the broad `sk-*` token
-		// grammar and would otherwise be sent to QwenCloud as bearer material.
-		if (!options.apiKey) {
-			throw new AIError.MissingApiKeyError("alibaba-token-plan");
-		}
 		const credential = parseAlibabaTokenPlanCredential(rawApiKey);
 		if (!credential) throw new AIError.ConfigurationError("Invalid QwenCloud Token Plan credential");
 		apiKey = credential.token;

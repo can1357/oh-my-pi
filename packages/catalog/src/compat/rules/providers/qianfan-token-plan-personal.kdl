@@ -29,4 +29,19 @@ provider "qianfan-token-plan-personal" {
 
 	supports-store #false
 	supports-developer-role #false
+	max-tokens-field "max_tokens"
+
+	// Baidu documents thinking.type=enabled for both GLM models, but does not
+	// list them for reasoning_effort or allow disabling thinking.
+	// https://cloud.baidu.com/doc/qianfan-api/s/5mwsodmx3
+	models "glm-5.3" "glm-5.3-flash" {
+		thinking-efforts "high"
+		thinking-default-level "high"
+		supports-reasoning-params #false
+		extra-body {
+			thinking {
+				type "enabled"
+			}
+		}
+	}
 }
