@@ -150,6 +150,12 @@ function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): numb
 	return close;
 }
 
+/** An inline code span standing in prose: `from` at its opening backticks, `to` just past its closing run. */
+export interface CodeSpan {
+	readonly from: number;
+	readonly to: number;
+}
+
 /**
  * Return a copy of `text` with identical length (indices map 1:1) where every
  * character inside a non-prose region is replaced by a space. Non-prose regions
@@ -158,8 +164,17 @@ function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): numb
  * that could open such a region is returned unchanged.
  */
 export function maskNonProse(text: string): string {
+	return splitNonProse(text).prose;
+}
+
+/**
+ * {@link maskNonProse}'s copy of `text` as `prose`, with the inline code spans it blanked that
+ * stand in prose (never inside fenced code or HTML) as `codeSpans`, in text order.
+ */
+export function splitNonProse(text: string): { readonly prose: string; readonly codeSpans: readonly CodeSpan[] } {
+	const codeSpans: CodeSpan[] = [];
 	if (!text.includes("`") && !text.includes("<") && !text.includes("~~~")) {
-		return text;
+		return { prose: text, codeSpans };
 	}
 	const n = text.length;
 	const masked = new Uint8Array(n);
@@ -203,6 +218,7 @@ export function maskNonProse(text: string): string {
 			const close = findBacktickClose(text, runEnd, n, runEnd - i, masked);
 			if (close >= 0) {
 				for (let p = i; p < close; p++) masked[p] = 1;
+				codeSpans.push({ from: i, to: close });
 				i = close;
 			} else {
 				i = runEnd;
@@ -221,7 +237,7 @@ export function maskNonProse(text: string): string {
 	for (let p = 0; p < n; p++) {
 		if (masked[p] && arr[p] !== "\n") arr[p] = " ";
 	}
-	return arr.join("");
+	return { prose: arr.join(""), codeSpans };
 }
 
 /**

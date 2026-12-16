@@ -6,13 +6,16 @@ import * as path from "node:path";
 import { type ProtoMessage, pb } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { AgySessionStore, defaultAgyAppDataDir } from "../src/session/agy-session-store";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
-import { persistForeignSession } from "../src/session/foreign-session-import";
+import { foreignSessionListings, persistForeignSession } from "../src/session/foreign-session-import";
+import type { ForeignSessionInfo } from "../src/session/foreign-session-store";
 import { buildSessionContext } from "../src/session/session-context";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
+import { getLatestTodoPhasesFromEntries } from "../src/tools/todo";
 
 let tempRoot: string;
 let claudeRoot: string;
@@ -61,6 +64,17 @@ const assistantOf = (manager: SessionManager) => {
 	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing imported assistant");
 	return entry.message;
 };
+
+const toolResults = (manager: SessionManager) =>
+	manager
+		.getEntries()
+		.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+const assistants = (manager: SessionManager) =>
+	manager
+		.getEntries()
+		.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []));
+const toolCalls = (messages: AssistantMessage[]) =>
+	messages.flatMap(message => message.content.filter((block): block is ToolCall => block.type === "toolCall"));
 
 async function createClaudeFixture() {
 	const cwd = path.join(tempRoot, "project-with-hyphen");
@@ -130,6 +144,127 @@ async function loadClaudeModelHistory(models: string[]): Promise<SessionManager>
 }
 
 describe("ClaudeSessionStore", () => {
+	it("imports a ! command and its streams as one native bash execution on the branch that ran it", async () => {
+		const file = await writeJsonl(path.join(tempRoot, "shell.jsonl"), [
+			claudeUser([
+				{ type: "text", text: "Compare this output" },
+				{ type: "text", text: "<bash-input> printf '<a>&b\\n'</bash-input>" },
+			]),
+			{ type: "attachment", uuid: "attachment", parentUuid: "u" },
+			claudeUser("<bash-stdout><a>&b\n</bash-stdout><bash-stderr>warning\n</bash-stderr>", {
+				uuid: "out",
+				parentUuid: "attachment",
+			}),
+			claudeUser("Explain <bash-input> here, don't run it.", { uuid: "follow", parentUuid: "out" }),
+			claudeUser("Branched before completion", { uuid: "fork", parentUuid: "u" }),
+			claudeUser("<bash-stdout>orphaned output</bash-stdout>", { uuid: "orphan", parentUuid: "fork" }),
+			claudeUser("<bash-stderr>Command failed: missing executable</bash-stderr>", { uuid: "err", parentUuid: "u" }),
+			claudeUser("[Request interrupted by user]", { uuid: "cancel", parentUuid: "u" }),
+			claudeUser("<bash-input>true</bash-input>", { uuid: "silent", parentUuid: "cancel" }),
+			claudeUser("<bash-stdout></bash-stdout><bash-stderr></bash-stderr>", { uuid: "empty", parentUuid: "silent" }),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "shell",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+		const entries = manager.getEntries();
+		const runs = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "bashExecution" ? [entry.message] : [],
+		);
+		expect(runs.map(run => [run.command, run.output, run.cancelled, run.exitCode])).toEqual([
+			[" printf '<a>&b\\n'", "", false, undefined],
+			[" printf '<a>&b\\n'", "<a>&b\nwarning\n", false, undefined],
+			[" printf '<a>&b\\n'", "Command failed: missing executable", false, undefined],
+			[" printf '<a>&b\\n'", "", true, undefined],
+			["true", "", false, undefined],
+		]);
+		const follow = entries.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string",
+		);
+		if (!follow) throw new Error("Missing follow-up prompt");
+		expect(buildSessionContext(entries, follow.id).messages).toMatchObject([
+			{ role: "user", content: [{ type: "text", text: "Compare this output" }] },
+			{ role: "bashExecution", output: "<a>&b\nwarning\n" },
+			{ role: "user", content: "Explain <bash-input> here, don't run it." },
+		]);
+		const orphan = entries.find(entry => entry.type === "custom_message" && entry.customType === "claude-context");
+		if (!orphan) throw new Error("Missing orphaned output");
+		expect(buildSessionContext(entries, orphan.id).messages).toMatchObject([
+			{ role: "user" },
+			{ role: "bashExecution", output: "" },
+			{ role: "user", content: "Branched before completion" },
+			{
+				role: "custom",
+				display: false,
+				content: [{ type: "text", text: "<bash-stdout>orphaned output</bash-stdout>" }],
+			},
+		]);
+		expect(manager.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"user",
+			"bashExecution",
+			"bashExecution",
+		]);
+	});
+
+	it("hides what Claude Code added to user turns, which the model keeps, and shows commands run with arguments", async () => {
+		const file = await writeJsonl(path.join(tempRoot, "claude-harness.jsonl"), [
+			claudeUser(
+				"<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>",
+				{ uuid: "c1" },
+			),
+			claudeUser("<local-command-stdout>Set model to opus</local-command-stdout>", { uuid: "c2", parentUuid: "c1" }),
+			claudeUser(
+				"<command-message>notion</command-message>\n<command-name>/notion</command-name>\n<command-args>draft notes</command-args>",
+				{ uuid: "c3", parentUuid: "c2" },
+			),
+			claudeUser([{ type: "text", text: "Base directory for this skill: /skills/notion" }], {
+				uuid: "c4",
+				parentUuid: "c3",
+				isMeta: true,
+			}),
+			claudeUser(
+				[
+					{ type: "text", text: "<ide_opened_file>The user opened a.ts in the IDE.</ide_opened_file>" },
+					{ type: "text", text: "fix the bug" },
+				],
+				{ uuid: "c5", parentUuid: "c4" },
+			),
+			claudeUser("<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>", {
+				uuid: "c6",
+				parentUuid: "c5",
+			}),
+			claudeUser("why does this prompt quote <system-reminder> tags?", { uuid: "c7", parentUuid: "c6" }),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "harness",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		const prompts = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
+		expect(prompts).toEqual([
+			"/notion draft notes",
+			[{ type: "text", text: "fix the bug" }],
+			"why does this prompt quote <system-reminder> tags?",
+		]);
+		const hidden = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
+		// The /model record, its output, the expanded skill, the IDE note and the task notification.
+		expect(hidden.map(entry => [entry.customType, entry.display])).toEqual(Array(5).fill(["claude-context", false]));
+		const context = JSON.stringify(buildSessionContext(manager.getEntries()).messages);
+		expect(context).toContain("Base directory for this skill");
+		expect(context).toContain("<task-notification>");
+	});
+
 	it("uses current history metadata and converts linked messages in memory", async () => {
 		const { info, store } = await createClaudeFixture();
 		expect(info).toMatchObject({
@@ -391,6 +526,37 @@ describe("CodexSessionStore", () => {
 	});
 });
 
+it("lists and imports zstd-compressed Codex rollouts, also by the plain name Codex's index keeps", async () => {
+	const root = path.join(tempRoot, ".codex");
+	const id = "55555555-5555-4555-8555-555555555555";
+	const rollout = path.join(root, "sessions", "2026", "10", "29", `rollout-2026-10-29T21-06-02-${id}.jsonl`);
+	const records = [
+		{ timestamp: "2026-10-29T21:06:02.000Z", type: "session_meta", payload: { id, cwd: path.join(tempRoot, "zst") } },
+		{
+			timestamp: "2026-10-29T21:06:03.000Z",
+			type: "response_item",
+			payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Compressed prompt" }] },
+		},
+	];
+	await fs.mkdir(path.dirname(rollout), { recursive: true });
+	await Bun.write(
+		`${rollout}.zst`,
+		Bun.zstdCompressSync(`${records.map(record => JSON.stringify(record)).join("\n")}\n`),
+	);
+
+	const store = new CodexSessionStore(root);
+	const [info] = await store.list();
+	expect(info).toMatchObject({ id, path: `${rollout}.zst` });
+	for (const file of [info!.path, rollout]) {
+		const manager = await store.load({ ...info!, path: file });
+		expect(manager.getEntries()).toContainEqual(
+			expect.objectContaining({
+				message: expect.objectContaining({ role: "user", content: [{ type: "text", text: "Compressed prompt" }] }),
+			}),
+		);
+	}
+});
+
 describe("AgySessionStore", () => {
 	const agyRoot = () => path.join(tempRoot, ".gemini", "antigravity-cli");
 	const agyLogs = (id: string) => path.join(agyRoot(), "brain", id, ".system_generated", "logs");
@@ -534,14 +700,6 @@ describe("AgySessionStore", () => {
 
 	const transcriptEntries = (manager: SessionManager) =>
 		manager.getEntries().filter(entry => entry.type !== "title_change");
-	const toolResults = (manager: SessionManager) =>
-		manager
-			.getEntries()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
-	const assistants = (manager: SessionManager) =>
-		manager
-			.getEntries()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []));
 
 	it("lists what agy lists: hides subagents, workflow agents and side questions, keeps forks and unsynced conversations", async () => {
 		const workspace = path.join(tempRoot, "agy-work");
@@ -634,17 +792,12 @@ describe("AgySessionStore", () => {
 		expect(planner?.content).toEqual([
 			{ type: "thinking", thinking: "Plan the listing" },
 			{ type: "text", text: "Listing now." },
-			{
-				type: "toolCall",
-				id: "agy-1-0",
-				name: "run_command",
-				arguments: { CommandLine: "ls", WaitMsBeforeAsync: 5000 },
-			},
-			{ type: "toolCall", id: "agy-1-1", name: "read_file", arguments: { Path: "missing.txt" } },
+			{ type: "toolCall", id: "agy-1-0", name: "bash", arguments: { command: "ls" } },
+			{ type: "toolCall", id: "agy-1-1", name: "read", arguments: { path: "missing.txt" } },
 		]);
 		expect(planner).toMatchObject({ stopReason: "toolUse", usage: { input: 100, output: 20, cacheRead: 5 } });
 		expect(toolResults(manager).map(result => [result.toolCallId, result.isError, result.content])).toEqual([
-			["agy-1-0", false, [{ type: "text", text: "Command exited with code 0." }]],
+			["agy-1-0", false, [{ type: "text", text: "(no output, exit code 0)" }]],
 			["agy-1-1", true, [{ type: "text", text: "file not found" }]],
 		]);
 		expect(failure).toMatchObject({ stopReason: "error", errorMessage: "HTTP 429" });
@@ -842,20 +995,75 @@ describe("AgySessionStore", () => {
 			[
 				agyStep(0, "USER_INPUT", { content: "check the build" }),
 				agyStep(1, "PLANNER_RESPONSE", {
-					tool_calls: [{ name: "run_command", args: { CommandLine: '"bun check"', WaitMsBeforeAsync: "5000" } }],
+					tool_calls: [
+						{ name: "run_command", args: { CommandLine: '"bun check"', WaitMsBeforeAsync: "5000" } },
+						{ name: "read_file", args: { Path: '"a.ts"', StartLine: "3", EndLine: "5" } },
+					],
 				}),
 			],
 			"transcript.jsonl",
 		);
 		expect(manager.getCwd()).toBe(workspace);
 		expect(assistantOf(manager).content).toEqual([
+			{ type: "toolCall", id: "agy-1-0", name: "bash", arguments: { command: "bun check" } },
+			{ type: "toolCall", id: "agy-1-1", name: "read", arguments: { path: "a.ts:3-5" } },
+		]);
+	});
+
+	it("imports agy commands, reads and edits as omp's bash, read and edit with their results", async () => {
+		const manager = await loadOnly([
+			agyStep(0, "USER_INPUT", { content: "go" }),
+			agyStep(1, "PLANNER_RESPONSE", {
+				tool_calls: [
+					{ name: "run_command", args: { CommandLine: "make", WaitMsBeforeAsync: 5000, toolSummary: "Build" } },
+					{ name: "read_file", args: { Path: "/w/a.ts", StartLine: 3, EndLine: 4 } },
+					{ name: "edit_file", args: { Path: "/w/a.ts", Target: "beta", Replacement: "gamma" } },
+					{ name: "run_command", args: { CommandLine: "false" } },
+				],
+			}),
+			agyStep(2, "GENERIC", {
+				content: "Created At: a\nCommand exited with code 0.\n\nCommand output:\nok\r\ndone\r\n",
+			}),
+			agyStep(3, "GENERIC", { content: "Created At: a\nShowing lines 3-4 of 9\n3: alpha\n4: beta" }),
+			agyStep(4, "GENERIC", {
+				content: "Created At: a\nMade 1 replacement in /w/a.ts starting at line 4 (+1/-1 lines).",
+			}),
+			agyStep(5, "GENERIC", {
+				content: "Created At: a\nCommand exited with code 1.\n\nNo output from the command.",
+			}),
+		]);
+		expect(assistants(manager)[0]?.content).toEqual([
+			{ type: "toolCall", id: "agy-1-0", name: "bash", arguments: { i: "Build", command: "make" }, intent: "Build" },
+			{ type: "toolCall", id: "agy-1-1", name: "read", arguments: { path: "/w/a.ts:3-4" } },
 			{
 				type: "toolCall",
-				id: "agy-1-0",
-				name: "run_command",
-				arguments: { CommandLine: "bun check", WaitMsBeforeAsync: 5000 },
+				id: "agy-1-2",
+				name: "edit",
+				arguments: { path: "/w/a.ts", old_string: "beta", new_string: "gamma" },
 			},
+			{ type: "toolCall", id: "agy-1-3", name: "bash", arguments: { command: "false" } },
 		]);
+		const [command, read, edit, failed] = toolResults(manager);
+		expect(command).toMatchObject({
+			toolName: "bash",
+			isError: false,
+			content: [{ type: "text", text: "ok\ndone\n" }],
+		});
+		expect(read).toMatchObject({
+			toolName: "read",
+			content: [{ type: "text", text: "3:alpha\n4:beta" }],
+			details: { displayContent: { text: "alpha\nbeta", startLine: 3 } },
+		});
+		// The diff lands on the line agy reported, not the replaced text's own first line.
+		expect(edit).toMatchObject({
+			toolName: "edit",
+			details: { path: "/w/a.ts", diff: "-4|beta\n+4|gamma", firstChangedLine: 4 },
+		});
+		expect(failed).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: "(no output)\n\n[exit code 1]" }],
+			details: { exitCode: 1 },
+		});
 	});
 
 	it("roots at ANTIGRAVITY_GEMINI_DIR when agy exports it", () => {
@@ -955,4 +1163,445 @@ it("does not claim the destination was Claude's source when the transcript recor
 	} finally {
 		await reopened.close();
 	}
+});
+
+describe("imported tool calls", () => {
+	it("turns Claude's tools into omp's, with exit codes, read lines, edit diffs and the todo list", async () => {
+		const file = await writeJsonl(path.join(tempRoot, "claude-tools.jsonl"), [
+			claudeUser("go", { uuid: "u0" }),
+			{
+				type: "assistant",
+				uuid: "a1",
+				parentUuid: "u0",
+				timestamp: "2026-01-01T00:00:01.000Z",
+				message: {
+					model: "claude-sonnet-4-5",
+					stop_reason: "tool_use",
+					content: [
+						{
+							type: "tool_use",
+							id: "bash",
+							name: "Bash",
+							input: { command: "make", description: "Build", timeout: 120_000 },
+						},
+						{ type: "tool_use", id: "read", name: "Read", input: { file_path: "/w/a.ts", offset: 3, limit: 2 } },
+						{
+							type: "tool_use",
+							id: "edit",
+							name: "Edit",
+							input: { file_path: "/w/a.ts", old_string: "beta", new_string: "gamma" },
+						},
+						{
+							type: "tool_use",
+							id: "todo",
+							name: "TodoWrite",
+							input: {
+								todos: [
+									{ content: "Build", status: "completed", activeForm: "Building" },
+									{ content: "Ship", status: "in_progress", activeForm: "Shipping" },
+								],
+							},
+						},
+						{ type: "tool_use", id: "mcp", name: "mcp__github__create_issue", input: { title: "x" } },
+						{ type: "tool_use", id: "plan", name: "ExitPlanMode", input: { plan: "p" } },
+					],
+				},
+			},
+			claudeUser([{ type: "tool_result", tool_use_id: "bash", is_error: true, content: "Exit code 2\nno rule" }], {
+				uuid: "r1",
+				parentUuid: "a1",
+			}),
+			claudeUser(
+				[
+					{
+						type: "tool_result",
+						tool_use_id: "read",
+						content: "3\talpha\n4\tbeta\n\n<system-reminder>\nharness note\n</system-reminder>",
+					},
+				],
+				{ uuid: "r2", parentUuid: "r1" },
+			),
+			claudeUser([{ type: "tool_result", tool_use_id: "edit", content: "The file /w/a.ts has been updated." }], {
+				uuid: "r3",
+				parentUuid: "r2",
+				toolUseResult: {
+					filePath: "/w/a.ts",
+					structuredPatch: [
+						{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" alpha", "-beta", "+gamma"] },
+					],
+				},
+			}),
+			claudeUser([{ type: "tool_result", tool_use_id: "todo", content: "Todos have been modified." }], {
+				uuid: "r4",
+				parentUuid: "r3",
+			}),
+			claudeUser([{ type: "tool_result", tool_use_id: "mcp", content: "created" }], {
+				uuid: "r5",
+				parentUuid: "r4",
+			}),
+			claudeUser([{ type: "tool_result", tool_use_id: "plan", content: "approved" }], {
+				uuid: "r6",
+				parentUuid: "r5",
+			}),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "tools",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		expect(toolCalls(assistants(manager)).map(call => [call.name, call.arguments])).toEqual([
+			["bash", { i: "Build", command: "make", timeout: 120 }],
+			["read", { path: "/w/a.ts:3-4" }],
+			["edit", { path: "/w/a.ts", old_string: "beta", new_string: "gamma" }],
+			["todo", { op: "init", list: [{ phase: "Tasks", items: ["Build", "Ship"] }] }],
+			["mcp__github_create_issue", { title: "x" }],
+			// No omp counterpart: the call stays Claude's.
+			["ExitPlanMode", { plan: "p" }],
+		]);
+		const [bash, read, edit, , mcp, plan] = toolResults(manager);
+		expect(bash).toMatchObject({
+			toolName: "bash",
+			isError: true,
+			content: [{ type: "text", text: "no rule\n\n[exit code 2]" }],
+			details: { exitCode: 2, timeoutSeconds: 120 },
+		});
+		// Claude's `N\t` prefixes and harness note give way to omp's numbering.
+		expect(read).toMatchObject({
+			content: [{ type: "text", text: "3:alpha\n4:beta" }],
+			details: { displayContent: { text: "alpha\nbeta", startLine: 3 } },
+		});
+		expect(edit).toMatchObject({
+			details: { path: "/w/a.ts", diff: " 3|alpha\n-4|beta\n+4|gamma", firstChangedLine: 4 },
+		});
+		expect(mcp?.toolName).toBe("mcp__github_create_issue");
+		expect(plan).toMatchObject({ toolName: "ExitPlanMode", content: [{ type: "text", text: "approved" }] });
+		// Resuming the import resumes Claude's todo list where it stood.
+		expect(getLatestTodoPhasesFromEntries(manager.getEntries())).toEqual([
+			{
+				name: "Tasks",
+				tasks: [
+					{ content: "Build", status: "completed" },
+					{ content: "Ship", status: "in_progress" },
+				],
+			},
+		]);
+	});
+
+	it("turns Codex shells, patches and plans into omp's bash, edit and todo", async () => {
+		const cwd = path.join(tempRoot, "codex-tools");
+		const records: Array<[string, Record<string, unknown>]> = [
+			["session_meta", { id: "codex-tools", cwd }],
+			["turn_context", { model: "gpt-5.3-codex" }],
+			["response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Fix" }] }],
+			[
+				"response_item",
+				{
+					type: "function_call",
+					call_id: "shell",
+					name: "shell",
+					arguments: JSON.stringify({ command: ["bash", "-lc", "make test"], workdir: "/w", timeout_ms: 1500 }),
+				},
+			],
+			[
+				"response_item",
+				{
+					type: "function_call_output",
+					call_id: "shell",
+					output: "Exit code: 1\nWall time: 0.5 seconds\nOutput:\nFAIL",
+				},
+			],
+			[
+				"response_item",
+				{
+					type: "function_call",
+					call_id: "exec",
+					name: "exec_command",
+					arguments: JSON.stringify({ cmd: "git status" }),
+				},
+			],
+			[
+				"response_item",
+				{
+					type: "function_call_output",
+					call_id: "exec",
+					output:
+						"Chunk ID: 1\nWall time: 0.0100 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\nclean",
+				},
+			],
+			[
+				"response_item",
+				{
+					type: "custom_tool_call",
+					call_id: "patch",
+					name: "apply_patch",
+					input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch",
+				},
+			],
+			[
+				"event_msg",
+				{
+					type: "patch_apply_end",
+					call_id: "patch",
+					success: true,
+					changes: {
+						"/w/a.ts": { type: "update", unified_diff: "@@ -2,2 +2,2 @@\n keep\n-old\n+new\n", move_path: null },
+					},
+				},
+			],
+			["response_item", { type: "custom_tool_call_output", call_id: "patch", output: "Success. Updated a.ts" }],
+			[
+				"response_item",
+				{
+					type: "function_call",
+					call_id: "plan",
+					name: "update_plan",
+					arguments: JSON.stringify({ plan: [{ step: "Fix", status: "in_progress" }] }),
+				},
+			],
+			["response_item", { type: "function_call_output", call_id: "plan", output: "Plan updated" }],
+		];
+		const file = await writeJsonl(
+			path.join(tempRoot, ".codex", "sessions", "rollout-codex-tools.jsonl"),
+			records.map(([type, payload], second) => ({
+				timestamp: new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString(),
+				type,
+				payload,
+			})),
+		);
+		const manager = await new CodexSessionStore(path.join(tempRoot, ".codex")).load({
+			source: "codex",
+			id: "codex-tools",
+			path: file,
+			cwd,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		const calls = toolCalls(assistants(manager));
+		expect(calls.map(call => [call.name, call.arguments])).toEqual([
+			["bash", { command: "make test", cwd: "/w", timeout: 2 }],
+			["bash", { command: "git status" }],
+			["edit", { input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" }],
+			["todo", { op: "init", list: [{ phase: "Tasks", items: ["Fix"] }] }],
+		]);
+		// Replayed to Codex, the patch is still its `apply_patch` custom tool.
+		expect(calls[2]?.customWireName).toBe("apply_patch");
+		const [shell, exec, patch] = toolResults(manager);
+		expect(shell).toMatchObject({
+			toolName: "bash",
+			isError: true,
+			content: [{ type: "text", text: "FAIL\n\n[exit code 1]" }],
+			details: { exitCode: 1, wallTimeMs: 500, timeoutSeconds: 2 },
+		});
+		expect(exec).toMatchObject({
+			isError: false,
+			content: [{ type: "text", text: "clean" }],
+			details: { wallTimeMs: 10 },
+		});
+		expect(exec?.details).not.toHaveProperty("exitCode");
+		expect(patch).toMatchObject({
+			toolName: "edit",
+			content: [{ type: "text", text: "Success. Updated a.ts" }],
+			details: { path: "/w/a.ts", diff: " 2|keep\n-3|old\n+3|new", firstChangedLine: 3, op: "update" },
+		});
+		expect(getLatestTodoPhasesFromEntries(manager.getEntries())).toEqual([
+			{ name: "Tasks", tasks: [{ content: "Fix", status: "in_progress" }] },
+		]);
+	});
+
+	it("reads newer Codex rollouts: turn items repeat no message, and a code-mode script becomes an eval cell", async () => {
+		const cwd = path.join(tempRoot, "codex-items");
+		const item = (value: Record<string, unknown>) => ({ type: "item_completed", turn_id: "t1", item: value });
+		const scriptOutput = (status: string, text: string) => [
+			{ type: "input_text", text: `Script ${status}\nWall time 0.3 seconds\nOutput:\n` },
+			{ type: "input_text", text },
+		];
+		const records: Array<[string, Record<string, unknown>]> = [
+			["session_meta", { id: "codex-items", cwd }],
+			["turn_context", { model: "gpt-6.1-sol" }],
+			[
+				"response_item",
+				{
+					type: "message",
+					role: "user",
+					content: [
+						{ type: "input_text", text: "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>" },
+					],
+				},
+			],
+			["response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Play music\n" }] }],
+			["event_msg", item({ type: "UserMessage", id: "u1", content: [{ type: "text", text: "Play music\n" }] })],
+			["event_msg", item({ type: "Reasoning", id: "rs_1", summary_text: ["Find a player"], raw_content: [] })],
+			[
+				"response_item",
+				{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "Find a player" }] },
+			],
+			["event_msg", item({ type: "AgentMessage", id: "msg_1", content: [{ type: "Text", text: "Looking." }] })],
+			[
+				"response_item",
+				{ type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Looking." }] },
+			],
+			[
+				"response_item",
+				{
+					type: "custom_tool_call",
+					call_id: "script",
+					name: "exec",
+					input: 'text(await tools.exec_command({cmd: "ls"}));',
+				},
+			],
+			[
+				"event_msg",
+				item({
+					type: "CommandExecution",
+					id: "exec-1",
+					command: ["/bin/zsh", "-lc", "ls"],
+					status: "completed",
+					aggregated_output: "a.mp3",
+					exit_code: 0,
+				}),
+			],
+			[
+				"event_msg",
+				item({
+					type: "McpToolCall",
+					id: "exec-2",
+					server: "codex_apps",
+					tool: "search",
+					arguments: { q: "lofi" },
+					status: "completed",
+					result: { content: [{ type: "text", text: "found" }] },
+				}),
+			],
+			["event_msg", item({ type: "Extension", kind: "web.search", id: "exec-3", query: "lofi girl" })],
+			[
+				"response_item",
+				{ type: "custom_tool_call_output", call_id: "script", output: scriptOutput("completed", "a.mp3") },
+			],
+			["response_item", { type: "custom_tool_call", call_id: "broken", name: "exec", input: "nope()" }],
+			[
+				"response_item",
+				{
+					type: "custom_tool_call_output",
+					call_id: "broken",
+					output: scriptOutput("failed", "ReferenceError: nope"),
+				},
+			],
+			// A turn item no response item holds: the only record of that reply.
+			["event_msg", item({ type: "AgentMessage", id: "msg_2", content: [{ type: "Text", text: "Playing now." }] })],
+		];
+		const file = await writeJsonl(
+			path.join(tempRoot, ".codex", "sessions", "rollout-codex-items.jsonl"),
+			records.map(([type, payload], ordinal) => ({
+				timestamp: new Date(Date.UTC(2026, 9, 21, 0, 0, ordinal)).toISOString(),
+				ordinal,
+				type,
+				payload,
+			})),
+		);
+		const manager = await new CodexSessionStore(path.join(tempRoot, ".codex")).load({
+			source: "codex",
+			id: "codex-items",
+			path: file,
+			cwd,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		const messages = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
+			.map(message =>
+				message.role === "toolResult"
+					? `result:${message.toolName}`
+					: message.role === "assistant"
+						? message.content.map(block => block.type).join("+")
+						: message.role,
+			);
+		expect(messages).toEqual([
+			"user",
+			"thinking",
+			"text",
+			"toolCall",
+			"result:eval",
+			"toolCall",
+			"result:eval",
+			"text",
+		]);
+		// Context Codex injected as a user message is no prompt: the transcript hides it, the model still has it.
+		expect(manager.getEntries().filter(entry => entry.type === "custom_message")).toMatchObject([
+			{
+				customType: "codex-context",
+				display: false,
+				content: [{ type: "text", text: "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>" }],
+			},
+		]);
+		expect(
+			buildSessionContext(manager.getEntries()).messages.some(message =>
+				JSON.stringify(message).includes("<environment_context>"),
+			),
+		).toBe(true);
+		const [script, broken] = toolCalls(assistants(manager));
+		// A code-mode script replays as omp's own eval, not as Codex's `exec` custom tool.
+		expect(script).toEqual({
+			type: "toolCall",
+			id: "script",
+			name: "eval",
+			arguments: { language: "js", code: 'text(await tools.exec_command({cmd: "ls"}));' },
+		});
+		expect(broken?.name).toBe("eval");
+		const [ran, failed] = toolResults(manager);
+		expect(ran).toMatchObject({
+			isError: false,
+			content: [{ type: "text", text: "a.mp3" }],
+			details: {
+				cells: [
+					{
+						language: "js",
+						status: "complete",
+						durationMs: 300,
+						output: "a.mp3",
+						statusEvents: [
+							{ op: "run", cmd: "ls", code: 0, output: "a.mp3" },
+							{ op: "mcp__codex_apps_search", chars: 5 },
+							{ op: "web_search", query: "lofi girl" },
+						],
+					},
+				],
+			},
+		});
+		expect(failed).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: "ReferenceError: nope" }],
+			details: { isError: true, cells: [{ status: "error" }] },
+		});
+		expect(failed?.details).not.toHaveProperty("cells.0.statusEvents");
+	});
+});
+
+it("lists foreign sessions recorded in the launch folder first, every session behind Tab", async () => {
+	const here = path.join(tempRoot, "here");
+	await fs.mkdir(here);
+	const session = (id: string, cwd: string): ForeignSessionInfo => ({
+		source: "claude",
+		id,
+		path: path.join(tempRoot, `${id}.jsonl`),
+		cwd,
+		created: new Date(0),
+		modified: new Date(0),
+	});
+	const { folder, all } = foreignSessionListings(
+		[
+			session("local", `${here}${path.sep}`),
+			session("elsewhere", path.join(tempRoot, "there")),
+			session("nested", path.join(here, "sub")),
+		],
+		here,
+	);
+	expect(folder.map(row => row.id)).toEqual(["local"]);
+	expect(all.map(row => row.id)).toEqual(["local", "elsewhere", "nested"]);
 });
