@@ -62,13 +62,20 @@ describe("SessionManager rewrite EPERM fallback", () => {
 
 	it("preserves the original EPERM as the thrown error's cause when rollback also fails", async () => {
 		const storage = new FailingRenameStorage();
-		const { session } = await diskSession(storage);
+		const { session, file } = await diskSession(storage);
+		const original = fs.readFileSync(file, "utf8");
 		storage.tempFailures = Number.POSITIVE_INFINITY;
 
 		const link = spyOn(fs, "linkSync").mockImplementationOnce(() => {
 			throw fsError("EPERM", "No hard links");
 		});
-		const copy = spyOn(fs, "copyFileSync").mockImplementationOnce(() => {
+		const realWriteFileSync = fs.writeFileSync;
+		let rollbackWriteFailed = false;
+		const write = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+			if (typeof file !== "number" || rollbackWriteFailed) return realWriteFileSync(file, data, options);
+			rollbackWriteFailed = true;
+			if (!Buffer.isBuffer(data)) throw new Error("rollback copies raw bytes");
+			realWriteFileSync(file, data.subarray(0, 5));
 			throw fsError("EIO", "EIO rollback");
 		});
 		const thrown = (await session
@@ -76,12 +83,18 @@ describe("SessionManager rewrite EPERM fallback", () => {
 			.catch((err: unknown) => err)
 			.finally(() => {
 				link.mockRestore();
-				copy.mockRestore();
+				write.mockRestore();
 			})) as Error;
 		expect(thrown).toBeInstanceOf(Error);
 		expect(thrown.message).toContain("EIO rollback");
 		expect(thrown.message).toContain("EPERM retry");
 		expect((thrown.cause as Error).message).toContain("EPERM original");
+		expect(fs.existsSync(file)).toBe(false);
+		expect(storage.backupPath).toBeString();
+		expect(fs.readFileSync(storage.backupPath!, "utf8")).toBe(original);
+		await recoverOrphanedBackups(dir, storage);
+		expect(fs.readFileSync(file, "utf8")).toBe(original);
+		expect(leftovers()).toEqual([]);
 	});
 });
 

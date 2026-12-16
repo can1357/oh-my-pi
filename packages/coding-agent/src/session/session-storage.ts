@@ -8,6 +8,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { publishStagedFileSync } from "../utils/atomic-file";
 import {
 	claimLease,
 	enrollLocalLease,
@@ -1120,22 +1121,12 @@ export class FileSessionStorage implements SessionStorage {
 				return;
 			}
 		}
-		try {
-			fs.linkSync(backupPath, targetPath);
-		} catch (err) {
-			if (hasFsCode(err, "EEXIST") || fs.existsSync(targetPath)) {
-				logger.warn("Kept EPERM backup beside a recreated peer journal", {
-					sessionFile: targetPath,
-					backupPath,
-				});
-				return;
-			}
-			try {
-				fs.copyFileSync(backupPath, targetPath, fs.constants.COPYFILE_EXCL);
-			} catch (copyError) {
-				if (hasFsCode(copyError, "EEXIST")) return;
-				throw copyError;
-			}
+		if (!publishStagedFileSync(backupPath, targetPath)) {
+			logger.warn("Kept EPERM backup beside a recreated peer journal", {
+				sessionFile: targetPath,
+				backupPath,
+			});
+			return;
 		}
 		try {
 			fs.unlinkSync(backupPath);
