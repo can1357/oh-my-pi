@@ -54,6 +54,7 @@ const runtime = headlessRuntime();
 const isRoot = process.getuid?.() === 0;
 /** Builds the shared-library fixture; the import test is skipped without it. */
 const cc = Bun.which("cc");
+const cxx = Bun.which("c++");
 
 interface ExecResult {
 	output: string;
@@ -115,6 +116,13 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 		const src = tmp.join("src");
 		await Bun.write(path.join(src, "dep.c"), "int dep_fn(int x) { return x * 3; }\n");
 		await Bun.write(path.join(src, "dep.map"), "DEP_1 { global: dep_fn; local: *; };\n");
+		// This translation unit's static dep_fn cannot satisfy fix.c's import.
+		await Bun.write(
+			path.join(src, "local.c"),
+			`static int dep_fn(int x) { return x - 3; }
+int local_use(int x) { return dep_fn(x); }
+`,
+		);
 		await Bun.write(
 			path.join(src, "fix.c"),
 			`#include <stdio.h>
@@ -131,10 +139,10 @@ int api(const char *s) { return helper(dep_fn(puts(s))); }
 		}
 		// The import slot is reached by a call from direct and by a bare jump from tail.
 		await $`${cc} -shared -fPIC -O0 -Wl,--version-script=dep.map -o libdep.so dep.c`.cwd(src).quiet();
-		await $`${cc} -c -fPIC -O0 -o fix.o fix.c`.cwd(src).quiet();
+		await $`${cc} -c -fPIC -O0 fix.c local.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O0 -fno-plt -o direct.o direct.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O2 -fno-plt -fcf-protection=none -o tail.o tail.c`.cwd(src).quiet();
-		await $`${cc} -shared -o libfix.so fix.o direct.o tail.o -L. -ldep`.cwd(src).quiet();
+		await $`${cc} -shared -o libfix.so fix.o local.o direct.o tail.o -L. -ldep`.cwd(src).quiet();
 		return path.join(src, "libfix.so");
 	}
 
@@ -287,6 +295,12 @@ missing`;
 				/function prototype/,
 			);
 			const data = `0x${dataStart}`;
+			await expect(worker.request("set_type", { target: data, decl: "int bogus(int)" })).rejects.toThrow(
+				/not a function start/,
+			);
+			await worker.request("set_type", { target: data, decl: "int (*)(int)" });
+			expect((await exec(worker, `resolve('data_${dataStart}') == ${data}`)).value).toBe("True");
+			expect((await exec(worker, `name_of('${edited[1]}') == name_of('0x${edited[0]}')`)).value).toBe("True");
 			expect(await worker.request("set_type", { target: data, decl: "uint32_t" })).toEqual({
 				ea: data,
 				type: "uint32_t",
@@ -298,7 +312,22 @@ missing`;
 			});
 			const inside = entryAddresses[1];
 			if (!inside) throw new Error("_start has a single instruction");
-			expect(await worker.request("make_function", { target: `0x${inside}` })).toEqual({
+			for (const [method, params] of [
+				["set_type", { decl: "int wrong(int)" }],
+				["rename", { name: "wrong" }],
+			] as const) {
+				await expect(worker.request(method, { target: `0x${inside}`, ...params })).rejects.toThrow(
+					/function start 0x/,
+				);
+			}
+			expect((await exec(worker, `bv.get_data_var_at(0x${inside}) is None`)).value).toBe("True");
+			await expect(worker.request("make_function", { target: `0x${inside}` })).rejects.toThrow(
+				/inside _start.*force/,
+			);
+			expect(await view(worker, "asm", "_start")).toBe(entryAsm);
+			expect((await exec(worker, `make_function('omp_global')`)).error).toContain("data or non-executable");
+			expect((await exec(worker, `bv.get_function_at(${data}) is None`)).value).toBe("True");
+			expect(await worker.request("make_function", { target: `0x${inside}`, force: true })).toEqual({
 				ea: `0x${inside}`,
 				name: `sub_${inside}`,
 			});
@@ -419,6 +448,99 @@ missing`;
 		TEST_TIMEOUT_MS,
 	);
 
+	it.skipIf(!cxx)(
+		"refuses ambiguous edits and collisions, but accepts exact addresses and demangled searches",
+		async () => {
+			if (!cxx) throw new Error("no C++ compiler");
+			const src = tmp.join("src");
+			await Bun.write(
+				path.join(src, "a.cpp"),
+				`static int scale(int n) { return n * 2; }
+namespace shop {
+int pack(int count) { return count + 4; }
+double pack(double weight) { return weight + 1.5; }
+}
+int second(int);
+int main() { return scale(1) + second(2); }`,
+			);
+			await Bun.write(
+				path.join(src, "b.cpp"),
+				`static int scale(int n) { return n * 3; }
+int second(int n) { return scale(n); }`,
+			);
+			await $`${cxx} -O0 -o labels a.cpp b.cpp`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "labels"));
+			expect((await exec(worker, `len(functions('^shop::pack$'))`)).value).toBe("2");
+			await expect(view(worker, "xrefs", "shop::pack")).rejects.toThrow(/ambiguous.*0x[\da-f]+, 0x/);
+			const ambiguous = { target: "scale", text: "which one?" };
+			await expect(worker.request("comment", ambiguous)).rejects.toThrow(/ambiguous.*0x[\da-f]+, 0x/);
+			await expect(worker.request("rename", { target: "main", name: "second" })).rejects.toThrow(/already exists/);
+			const addresses = await exec(
+				worker,
+				`a, b = [ea for ea, name in functions('scale')]
+comment(b, 'second only')
+func(a).comment, func(b).comment, func('main').name`,
+			);
+			expect(addresses.value).toBe("('', 'second only', 'main')");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"keeps a static definition distinct from a same-named import when editing by name",
+		async () => {
+			const { worker } = await store(await buildLibrary());
+			const targets = await exec(
+				worker,
+				`targets = [ea for ea, name in functions('^dep_fn$')]
+print(', '.join(hex(ea) for ea in targets))
+sorted(callers(ea) for ea in targets)`,
+			);
+			expect(targets.value).toBe("[['api'], ['local_use']]");
+			await expect(worker.request("comment", { target: "dep_fn", text: "ambiguous" })).rejects.toThrow(
+				targets.output.trim(),
+			);
+			expect((await exec(worker, "[func(ea).comment for ea in targets]")).value).toBe("['', '']");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"protects the interior of typed data even in executable code and allows unclaimed code there",
+		async () => {
+			const { worker } = await store(await buildLibrary());
+			const setup = await exec(
+				worker,
+				`f = func('local_use')
+start = f.start
+bv.remove_user_function(f)
+wait_analysis()
+set_type(start, 'uint32_t')
+inside = start + 1
+assert bv.is_offset_executable(inside) and bv.is_offset_code_semantics(inside)
+assert not bv.get_functions_containing(inside) and bv.get_string_at(inside) is None
+assert bv.get_data_var_at(inside).address == start
+print(hex(inside))`,
+			);
+			expect(setup.error).toBeNull();
+			await expect(worker.request("make_function", { target: setup.output.trim() })).rejects.toThrow(/data.*force/);
+			const restored = await exec(
+				worker,
+				`assert bv.get_function_at(inside) is None
+bv.undefine_user_data_var(start)
+wait_analysis()
+assert bv.get_function_at(start) is None
+make_function(start)['ea'] == hex(start) and bv.get_function_at(start).start == start`,
+			);
+			expect(restored.error).toBeNull();
+			expect(restored.value).toBe("True");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it.skipIf(!cc)(
 		"resolves imports and distinguishes calls through the PLT and import slot",
 		async () => {
@@ -428,6 +550,9 @@ missing`;
 			const imports = await view(worker, "imports");
 			const names = imports.split("\n").map(line => line.replace(/^0x[0-9a-f]+ {2}/, ""));
 			expect(names).toContain("puts");
+			const bare = await exec(worker, `imports('^puts$')`);
+			expect(bare.value).toContain("'puts'");
+			expect((await exec(worker, `imports('^!puts$')`)).value).toBe(bare.value);
 			// Binary Ninja also keeps the import as `dep_fn@DEP_1`.
 			expect(names.filter(name => name.startsWith("dep_fn"))).toEqual(["dep_fn"]);
 			// The PLT entry of the library's own `helper` is typed as an import.
