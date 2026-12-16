@@ -3167,15 +3167,18 @@ export class TurnRecovery {
 		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
 		// last served turn even while the warmer keeps the entry alive. A fallback that cannot serve holds
 		// nothing: recovery suppressed it (it failed since), or it has no credential left, which the prompt's
-		// own key check would fail on before anything could suppress it.
+		// own key check would fail on before anything could suppress it. An account-pooled session reports
+		// that last case as a MissingApiKeyError; an abort still rejects through.
 		if (revertPolicy === "cache-expiry" && !this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
 			const warmUntil = this.#host.servedPromptCacheExpiry?.();
-			if (
-				warmUntil !== undefined &&
-				Date.now() < warmUntil &&
-				(await this.#host.modelRegistry.getApiKey(currentModel, this.#host.sessionId(), { signal }))
-			) {
-				return false;
+			if (warmUntil !== undefined && Date.now() < warmUntil) {
+				const fallbackKey = await this.#host.modelRegistry
+					.getApiKey(currentModel, this.#host.sessionId(), { signal })
+					.catch((error: unknown) => {
+						if (error instanceof AIError.MissingApiKeyError) return undefined;
+						throw error;
+					});
+				if (fallbackKey) return false;
 			}
 		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.

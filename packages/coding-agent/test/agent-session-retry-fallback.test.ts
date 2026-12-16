@@ -1137,6 +1137,30 @@ describe("AgentSession retry fallback", () => {
 			}
 		});
 
+		it("leaves a fallback whose account pool has no account left even while its prompt cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			// A pool-restricted session rejects, rather than returns nothing, once the fallback's last
+			// permitted account is gone; the recovered primary must still be restored.
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			const spy = vi
+				.spyOn(h.registry, "getApiKey")
+				.mockImplementation((model, sessionId, options) =>
+					model.provider === "anthropic"
+						? Promise.reject(
+								new AIError.MissingApiKeyError(
+									model.provider,
+									`No API key for provider: ${model.provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
+								),
+							)
+						: getApiKey(model, sessionId, options),
+				);
+			try {
+				expect(await run.promptAfter(1_000, "Primary recovered, fallback pool empty: revert")).toEqual([MINI]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");
 
