@@ -31,7 +31,7 @@ const noCodexLogin = {
 const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer() {
+function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
@@ -53,15 +53,23 @@ function realtimeServer() {
 			return new Response("not found", { status: 404 });
 		},
 		websocket: {
-			message(_socket, data) {
+			message(socket, data) {
 				message.resolve(String(data));
+				onMessage?.(
+					JSON.parse(String(data)).type,
+					event => socket.send(JSON.stringify(event)),
+					() => socket.close(),
+				);
 			},
 		},
 	});
 	return { server, calls, offers, upgrades, firstMessage: message.promise };
 }
 
-function endpointTransport(endpoint: LiveEndpoint): LiveTransport {
+function endpointTransport(
+	endpoint: LiveEndpoint,
+	options: Partial<Pick<LiveTransportOptions, "callbacks" | "signal">> = {},
+): LiveTransport {
 	return new LiveTransport({
 		authStorage: noCodexLogin,
 		endpoint,
@@ -70,6 +78,7 @@ function endpointTransport(endpoint: LiveEndpoint): LiveTransport {
 		voice: "marin",
 		sdpOffer: "v=0 offer",
 		callbacks,
+		...options,
 	});
 }
 
@@ -136,6 +145,68 @@ describe("live endpoint credentials", () => {
 		const literal = Settings.isolated({ "live.endpoint": "http://127.0.0.1:8080/v1", "live.apiKey": "sk-local" });
 		expect(await resolveLiveEndpoint(literal)).toEqual({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: "sk-local" });
 	});
+});
+
+describe("live sideband usage", () => {
+	test.each(["final", "timeout", "disconnect", "error", "abort"] as const)(
+		"retains the right cumulative snapshot on %s",
+		async ending => {
+			const seen = Promise.withResolvers<void>();
+			const requestedClose = Promise.withResolvers<void>();
+			const abort = new AbortController();
+			const local = realtimeServer((type, send, close) => {
+				if (type === "session.update") {
+					send({ type: "session.usage.updated", usage: { seconds: 6, active_seconds: 6 } });
+					send({ type: "session.usage.updated", usage: { seconds: 10 } });
+					send({ type: "session.started", session: { id: "local" } });
+				} else if (type === "session.close") {
+					requestedClose.resolve();
+					switch (ending) {
+						case "final":
+							send({ type: "session.closed", usage: { seconds: 12, active_seconds: 9, paused_seconds: 3 } });
+							send({ type: "session.usage.updated", usage: { seconds: 14 } });
+							break;
+						case "disconnect":
+							close();
+							break;
+						case "error":
+							send({ type: "error", message: "unsupported command" });
+							break;
+					}
+				}
+			});
+			const transport = endpointTransport(
+				{ baseUrl: `http://127.0.0.1:${local.server.port}/v1/`, apiKey: undefined },
+				{
+					signal: abort.signal,
+					callbacks: {
+						...callbacks,
+						onEvent: event => {
+							if (event.type === "session.started") seen.resolve();
+						},
+					},
+				},
+			);
+			try {
+				await transport.connect();
+				await seen.promise;
+				expect(transport.usage).toEqual({ usage: { seconds: 10 }, final: false });
+
+				const closing = transport.close(true);
+				await requestedClose.promise;
+				if (ending === "abort") abort.abort();
+				await closing;
+				expect(transport.usage).toEqual(
+					ending === "final"
+						? { usage: { seconds: 12, active_seconds: 9, paused_seconds: 3 }, final: true }
+						: { usage: { seconds: 10 }, final: false },
+				);
+			} finally {
+				await transport.close();
+				local.server.stop(true);
+			}
+		},
+	);
 });
 
 describe("live transport on a custom endpoint", () => {
@@ -209,8 +280,9 @@ describe("live transport without an endpoint", () => {
 });
 
 describe("live session offline mode", () => {
-	function controllerFor(settings: Settings): { controller: LiveSessionController; endpoints: unknown[] } {
+	function controllerFor(settings: Settings) {
 		const endpoints: unknown[] = [];
+		const usageEntries: object[] = [];
 		// bun's spyOn types a class export's implementation as `never`; a plain constructible function suffices.
 		const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 			mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
@@ -222,6 +294,7 @@ describe("live session offline mode", () => {
 				setMuted: async () => {},
 				send: async () => {},
 				close: async () => {},
+				usage: { usage: { seconds: 23 }, final: false },
 				sdpAnswer: "v=0 answer",
 			};
 		});
@@ -231,7 +304,12 @@ describe("live session offline mode", () => {
 			settings,
 			sessionId: "s1",
 			messages: [],
-			sessionManager: { appendCustomEntry: () => "" },
+			sessionManager: {
+				appendCustomEntry: (_type: string, data: { event?: string }) => {
+					if (data.event === "usage") usageEntries.push(data);
+					return "";
+				},
+			},
 			subscribe: () => () => {},
 			sendCustomMessage: async () => {},
 		} as unknown as LiveSessionControllerOptions["session"];
@@ -241,15 +319,25 @@ describe("live session offline mode", () => {
 			sdpOffer: "v=0 offer",
 			callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 		});
-		return { controller, endpoints };
+		return { controller, endpoints, usageEntries };
 	}
 
 	test("allows an explicitly configured live endpoint", async () => {
 		const settings = Settings.isolated({ "models.offline": true, "live.endpoint": "http://127.0.0.1:8080/v1" });
-		const { controller, endpoints } = controllerFor(settings);
+		const { controller, endpoints, usageEntries } = controllerFor(settings);
 		await controller.start();
 		expect(endpoints).toEqual([{ baseUrl: "http://127.0.0.1:8080/v1" }]);
 		await controller.stop();
+		expect(usageEntries).toEqual([
+			{
+				event: "usage",
+				callId: expect.any(String),
+				mediaIndex: 1,
+				provider: "custom",
+				usage: { seconds: 23 },
+				final: false,
+			},
+		]);
 	});
 
 	test("still requires the openai-codex provider without one", async () => {

@@ -17,7 +17,6 @@ import agentUpdateTemplate from "./prompts/agent-update.md" with { type: "text" 
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
 import {
 	buildDelegationContextAppend,
-	buildSessionClose,
 	buildLiveInitialItems,
 	buildSessionContextAppend,
 	chunkLiveContext,
@@ -32,6 +31,7 @@ import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio"
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
 import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
@@ -186,6 +186,8 @@ export class LiveSessionController {
 	 */
 	readonly #connectAbort = new AbortController();
 	readonly #callId = Symbol("live voice call");
+	readonly #callRecordId = crypto.randomUUID();
+	#mediaIndex = 0;
 	readonly #remoteAudio: RemoteAudioEndpoints;
 	readonly #hostDevices: () => HostAudioDevices;
 	readonly #requestedRoute: LiveRoute | undefined;
@@ -322,7 +324,12 @@ export class LiveSessionController {
 				model: LIVE_MODEL,
 			});
 			this.#callRecorded = true;
-			this.#persist(LIVE_CALL_ENTRY_TYPE, { event: "start", voice: this.#voiceInUse, model: LIVE_MODEL });
+			this.#persist(LIVE_CALL_ENTRY_TYPE, {
+				event: "start",
+				callId: this.#callRecordId,
+				voice: this.#voiceInUse,
+				model: LIVE_MODEL,
+			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
 		} catch (cause) {
@@ -480,6 +487,7 @@ export class LiveSessionController {
 			},
 		});
 		this.#transport = transport;
+		this.#mediaIndex += 1;
 		this.#route = route;
 		await transport.connect();
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped while connecting.");
@@ -496,33 +504,44 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * Closes the current media: the remote viewer's peer, then the Codex call and its native peer
-	 * (sending `session.close` when `sendClose`; `beforeClose` runs just before the transport closes).
+	 * Collect the provider's final usage while the viewer's media peer is still attached.
 	 * Returns the first failure; a remote close that fails is only logged (its owner may be gone).
 	 */
-	async #closeMedia(sendClose: boolean, beforeClose?: () => void): Promise<Error | undefined> {
+	async #closeMedia(graceful: boolean): Promise<Error | undefined> {
 		let failure: Error | undefined;
 		const remoteCall = this.#remoteCall;
+		const transport = this.#transport;
+		const mediaIndex = this.#mediaIndex;
 		this.#remoteCall = undefined;
+		this.#transport = undefined;
+		if (transport) {
+			try {
+				await transport.close(graceful);
+			} catch (cause) {
+				failure = toError(cause);
+			}
+			const report = transport.usage;
+			if (report) {
+				try {
+					const provider = this.#endpoint ? "custom" : "codex";
+					const estimate = provider === "codex" ? estimateCodexLiveVoiceCost(report.usage.seconds) : undefined;
+					this.#persist(LIVE_CALL_ENTRY_TYPE, {
+						event: "usage",
+						callId: this.#callRecordId,
+						mediaIndex,
+						provider,
+						...report,
+						...(estimate ? { estimate } : {}),
+					});
+				} catch (cause) {
+					failure ??= toError(cause);
+				}
+			}
+		}
 		if (remoteCall) {
 			await this.#remoteAudio.close(remoteCall).catch((cause: unknown) => {
 				logger.debug("Closing the remote live audio failed", { error: toError(cause).message });
 			});
-		}
-		const transport = this.#transport;
-		this.#transport = undefined;
-		if (transport) {
-			try {
-				if (sendClose) await transport.send(buildSessionClose());
-			} catch (cause) {
-				failure ??= toError(cause);
-			}
-			try {
-				beforeClose?.();
-				await transport.close();
-			} catch (cause) {
-				failure ??= toError(cause);
-			}
 		}
 		return failure;
 	}
@@ -532,6 +551,8 @@ export class LiveSessionController {
 		logger.info("Live route", { route: description, reason });
 		this.#persist(LIVE_CALL_ENTRY_TYPE, {
 			event: "route",
+			callId: this.#callRecordId,
+			mediaIndex: this.#mediaIndex,
 			voice: this.#voiceInUse,
 			model: LIVE_MODEL,
 			route: description,
@@ -583,6 +604,7 @@ export class LiveSessionController {
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (
 			this.#phase === "connecting" ||
+			this.#switchingRoute ||
 			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
 		) {
 			this.#transportAbort.abort();
@@ -594,7 +616,8 @@ export class LiveSessionController {
 		const sendClose =
 			!this.#transportAbort.signal.aborted &&
 			(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex");
-		let cleanupError = await this.#closeMedia(sendClose, () => this.#transportAbort.abort());
+		let cleanupError = await this.#closeMedia(sendClose);
+		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
 		logger.info("Live call stopped", { reason: error ? "error" : "ended", error: error?.message });
@@ -602,6 +625,7 @@ export class LiveSessionController {
 			try {
 				this.#persist(LIVE_CALL_ENTRY_TYPE, {
 					event: "end",
+					callId: this.#callRecordId,
 					voice: this.#voiceInUse,
 					model: LIVE_MODEL,
 					...(error ? { error: error.message } : {}),

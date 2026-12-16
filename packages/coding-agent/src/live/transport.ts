@@ -10,9 +10,11 @@ import { generateCodexAttestation } from "./attestation";
 import {
 	buildLiveSessionPayload,
 	buildLiveSessionUpdate,
+	buildSessionClose,
 	type LiveClientMessage,
 	type LiveInitialItem,
 	type LiveServerEvent,
+	type LiveUsage,
 	parseLiveServerEvent,
 } from "./protocol";
 import { cfgLiveApiKey, cfgLiveEndpoint } from "./settings";
@@ -24,6 +26,9 @@ const VOICES_URL = `${CODEX_BASE_URL}/settings/voices?voice_mode=wingman`;
 const MAX_ERROR_BODY_LENGTH = 2_048;
 const SIDEBAND_CONNECT_ATTEMPTS = 5;
 const SIDEBAND_CONNECT_TIMEOUT_MS = 15_000;
+const SIDEBAND_USAGE_TIMEOUT_MS = 1_000;
+/** Realtime-compatible endpoints may not implement GPT-Live graceful close. */
+const SIDEBAND_UNADVERTISED_USAGE_TIMEOUT_MS = 250;
 const LIVE_PROVIDER = "openai-codex";
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
@@ -253,6 +258,8 @@ export class LiveTransport {
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
+	#usage: { usage: LiveUsage; final: boolean } | undefined;
+	#finishUsageWait: (() => void) | undefined;
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
@@ -262,6 +269,7 @@ export class LiveTransport {
 		this.#options = options;
 		this.#label = options.endpoint ? "Live endpoint" : "Codex live";
 		this.#abortListener = () => {
+			this.#finishUsageWait?.();
 			void this.close();
 		};
 		if (!options.signal?.aborted) options.signal?.addEventListener("abort", this.#abortListener, { once: true });
@@ -275,6 +283,11 @@ export class LiveTransport {
 	/** Voice id the call was opened with, once signaled; unset when the account's selected voice is used. */
 	get voice(): string | undefined {
 		return this.#voice;
+	}
+
+	/** Latest provider snapshot; only a valid `session.closed` report confirms a final total. */
+	get usage(): { usage: LiveUsage; final: boolean } | undefined {
+		return this.#usage;
 	}
 
 	/** Establish the media peer, signal the call, and wait for the data channel or sideband. */
@@ -582,6 +595,7 @@ export class LiveTransport {
 			}
 			if (this.#sideband !== socket) return;
 			this.#sideband = undefined;
+			this.#finishUsageWait?.();
 			if (this.#state === "connecting" || this.#state === "connected") {
 				const detail = event.reason ? `: ${event.reason}` : "";
 				this.#reportFailure(`${this.#label} sideband closed (${event.code})${detail}`);
@@ -601,18 +615,35 @@ export class LiveTransport {
 	}
 
 	#handleSidebandEvent(payload: string): void {
-		if (this.#state === "closing" || this.#state === "closed") return;
+		if (this.#state === "closed") return;
 		const event = parseLiveServerEvent(payload);
-		if (!event) return;
-		try {
-			this.#options.callbacks.onEvent(event);
-		} catch {}
+		if (event) this.#dispatchEvent(event);
 	}
 
 	#handleServerEvent(payload: string): void {
-		if (this.#state === "closing" || this.#state === "closed") return;
+		if (this.#state === "closed") return;
 		const event = parseLiveServerEvent(payload);
-		if (!event || (this.#sideband?.readyState === WebSocket.OPEN && event.type !== "error")) return;
+		// Prefer a single source for cumulative updates, but a final snapshot can come from either channel.
+		if (
+			event &&
+			(event.type === "error" || event.type === "session.closed" || this.#sideband?.readyState !== WebSocket.OPEN)
+		) {
+			this.#dispatchEvent(event);
+		}
+	}
+
+	#dispatchEvent(event: LiveServerEvent): void {
+		if (event.type === "session.usage.updated" || event.type === "session.closed") {
+			if (!this.#usage?.final) {
+				this.#usage = { usage: event.usage, final: event.type === "session.closed" };
+			}
+			if (event.type === "session.closed") this.#finishUsageWait?.();
+			return;
+		}
+		if (this.#state === "closing") {
+			if (event.type === "error") this.#finishUsageWait?.();
+			return;
+		}
 		try {
 			this.#options.callbacks.onEvent(event);
 		} catch {}
@@ -627,6 +658,10 @@ export class LiveTransport {
 	}
 
 	#reportFailure(message: string): void {
+		if (this.#state === "closing") {
+			this.#finishUsageWait?.();
+			return;
+		}
 		if ((this.#state !== "connecting" && this.#state !== "connected") || this.#unexpectedFailureReported) {
 			return;
 		}
@@ -656,30 +691,52 @@ export class LiveTransport {
 		if (this.#state === "connected") this.#peer?.setMuted(muted);
 	}
 
-	/** Stop sideband signaling and the native WebRTC media peer. Safe to call repeatedly. */
-	close(): Promise<void> {
+	/** Optionally ask the server for final usage before tearing down both connections. */
+	close(graceful = false): Promise<void> {
 		if (this.#closePromise) return this.#closePromise;
+		const shouldRequestFinal = graceful && this.#state === "connected" && !this.#options.signal?.aborted;
 		this.#state = "closing";
-		const operation = this.#close();
-		this.#closePromise = operation;
-		return operation;
+		this.#closePromise = this.#close(shouldRequestFinal);
+		return this.#closePromise;
 	}
 
-	async #close(): Promise<void> {
-		this.#options.signal?.removeEventListener("abort", this.#abortListener);
+	async #requestFinalUsage(sideband: Bun.WebSocket): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#finishUsageWait = resolve;
+		const timeout = setTimeout(
+			resolve,
+			this.#options.endpoint && !this.#usage ? SIDEBAND_UNADVERTISED_USAGE_TIMEOUT_MS : SIDEBAND_USAGE_TIMEOUT_MS,
+		);
+		try {
+			sideband.send(JSON.stringify(buildSessionClose()));
+			await promise;
+		} finally {
+			clearTimeout(timeout);
+			this.#finishUsageWait = undefined;
+		}
+	}
+
+	async #close(shouldRequestFinal: boolean): Promise<void> {
 		const sideband = this.#sideband;
 		const peer = this.#peer;
-		this.#sideband = undefined;
-		this.#peer = undefined;
-		if (sideband && (sideband.readyState === WebSocket.OPEN || sideband.readyState === WebSocket.CONNECTING)) {
-			sideband.close(1000, "done");
+		try {
+			if (shouldRequestFinal && !this.#usage?.final && sideband?.readyState === WebSocket.OPEN) {
+				await this.#requestFinalUsage(sideband);
+			}
+		} finally {
+			this.#options.signal?.removeEventListener("abort", this.#abortListener);
+			this.#sideband = undefined;
+			this.#peer = undefined;
+			this.#state = "closed";
+			if (sideband && (sideband.readyState === WebSocket.OPEN || sideband.readyState === WebSocket.CONNECTING)) {
+				sideband.close(1000, "done");
+			}
+			if (peer) {
+				try {
+					await peer.close();
+				} catch {}
+				logger.info("Live audio stats", { ...peer.stats() });
+			}
 		}
-		if (peer) {
-			try {
-				await peer.close();
-			} catch {}
-			logger.info("Live audio stats", { ...peer.stats() });
-		}
-		this.#state = "closed";
 	}
 }

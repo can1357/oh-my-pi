@@ -12,10 +12,18 @@
  */
 import type { JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import "../../styles/apps/live-visualizer/look";
-import { callEnergy, type LiveCallModel, meterValue, PHASE_COLORS, PHASE_ICONS, PHASE_TONES } from "./model";
 import { formatTooltipKey } from "../../keys/hints";
-import { ActionButton } from "../../overlays/panels/common";
+import { ActionButton, IconButton } from "../../overlays/panels/common";
+import "../../styles/apps/live-visualizer/look";
+import {
+	callEnergy,
+	type LiveCallModel,
+	LIVE_DEVICE_ICONS,
+	meterValue,
+	PHASE_COLORS,
+	PHASE_ICONS,
+	PHASE_TONES,
+} from "./model";
 
 export interface LiveVisualizerProps {
 	readonly model: LiveCallModel;
@@ -103,12 +111,19 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				{status}
 				<spacer grow={1} />
-				<ActionButton id="mic" label="Mic" title={() => deviceTitle("Microphone", "input", "i")} keys={["i"]} />
-				<ActionButton
-					id="speaker"
-					label="Speaker"
+				<IconButton
+					nodeKey="mic"
+					name={LIVE_DEVICE_ICONS.input}
+					act="mic"
+					aria="Choose microphone"
+					title={() => deviceTitle("Microphone", "input", "i")}
+				/>
+				<IconButton
+					nodeKey="speaker"
+					name={LIVE_DEVICE_ICONS.output}
+					act="speaker"
+					aria="Choose speaker"
 					title={() => deviceTitle("Speaker", "output", "o")}
-					keys={["o"]}
 				/>
 				<ActionButton
 					id="mute"

@@ -7,6 +7,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import type { LiveDeviceKind } from "../../../live/routes";
 import { SelectSheet } from "../../overlays/pickers/select-sheet";
+import { LIVE_DEVICE_ICONS } from "./model";
 
 export interface LiveDevicePickerProps {
 	readonly kind: LiveDeviceKind;
@@ -21,7 +22,7 @@ export function LiveDevicePicker(props: LiveDevicePickerProps): JSXNode {
 	return (
 		<SelectSheet
 			title={input ? "Microphone" : "Speaker"}
-			icon={input ? "mic" : "volume-2"}
+			icon={LIVE_DEVICE_ICONS[props.kind]}
 			noun="devices"
 			items={props.items}
 			current={props.current}
