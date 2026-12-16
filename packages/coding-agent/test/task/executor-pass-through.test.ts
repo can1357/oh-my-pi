@@ -100,7 +100,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded?.preloadedCustomToolPaths).toBe(sources.preloadedCustomToolPaths);
 	});
 
-	it("derives child tool grants: empty and absent declarations, wait for background work, peers for writers", async () => {
+	it("derives child tool grants: empty and absent declarations, wait for background work, peers for writers and read-only agents", async () => {
 		const spy = mockCreateAgentSession(yieldingSession().session);
 		const emptyFields = parseAgentFields({ name: "quiet", description: "desc", tools: [] });
 		const absentFields = parseAgentFields({ name: "default", description: "desc" });
@@ -108,7 +108,9 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		const cases = [
 			{ agent: { ...taskAgent, ...emptyFields }, tools: [] },
 			{ agent: { ...taskAgent, ...absentFields }, tools: undefined },
-			{ agent: { ...taskAgent, tools: ["read", "grep", "glob"] }, tools: ["read", "grep", "glob"], peers: false },
+			// Read-only agents get the agent://-only write (createTools), so they need
+			// their own ID and the peer roster to address the lead.
+			{ agent: { ...taskAgent, tools: ["read", "grep", "glob"] }, tools: ["read", "grep", "glob"], peers: true },
 			{
 				agent: { ...taskAgent, tools: ["read", "write", "bash"] },
 				tools: ["read", "write", "bash", "wait"],
@@ -120,7 +122,18 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 				tools: ["read", "task", "wait"],
 				peers: false,
 			},
-			{ agent: { ...taskAgent, tools: ["read", "bash"] }, restrictToolNames: true, tools: ["read", "bash"] },
+			{
+				agent: { ...taskAgent, tools: ["read", "bash"] },
+				restrictToolNames: true,
+				tools: ["read", "bash"],
+			},
+			// Restricted read-only lists own their exact capability set: no synthetic write, no peers.
+			{
+				agent: { ...taskAgent, tools: ["read", "grep"] },
+				restrictToolNames: true,
+				tools: ["read", "grep"],
+				peers: false,
+			},
 		];
 
 		for (const [index, { tools, peers, ...options }] of cases.entries()) {

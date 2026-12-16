@@ -74,9 +74,15 @@ describe("createTools", () => {
 	});
 
 	it.each<[string, Partial<ToolSession>, Record<string, unknown>, string[], string[]]>([
-		["normalizes legacy names", {}, { "astGrep.enabled": false }, ["search", "glob", "grep"], ["grep", "glob"]],
+		[
+			"normalizes legacy names",
+			{},
+			{ "astGrep.enabled": false },
+			["search", "glob", "grep"],
+			["grep", "glob", "write"],
+		],
 		["lowercases a requested subset", {}, {}, ["Read", "Write"], ["read", "write"]],
-		["includes hidden tools when requested", {}, {}, ["yield"], ["yield"]],
+		["includes hidden tools when requested", {}, {}, ["yield"], ["yield", "write"]],
 		[
 			"excludes lsp when the session disables LSP",
 			{ enableLsp: false },
@@ -84,14 +90,20 @@ describe("createTools", () => {
 			["read", "lsp", "write"],
 			["read", "write"],
 		],
-		["drops ask when ask.enabled is false", { hasUI: true }, { "ask.enabled": false }, ["ask", "read"], ["read"]],
+		[
+			"drops ask when ask.enabled is false",
+			{ hasUI: true },
+			{ "ask.enabled": false },
+			["ask", "read"],
+			["read", "write"],
+		],
 		["drops a requested disabled builtin", {}, { "bash.enabled": false }, ["bash", "read"], ["read"]],
 		[
 			"auto-includes goal in active goal mode",
 			{ getGoalModeState: activeGoal },
 			{ "goal.enabled": true },
 			["read"],
-			["read", "goal"],
+			["read", "goal", "write"],
 		],
 		[
 			"does not widen a restricted list for an active goal",
@@ -207,7 +219,7 @@ describe("createTools", () => {
 
 	it("presents report_issue top-level without bash and as a command with it when Auto-QA is on", async () => {
 		const topLevel = createTestSession({}, { "dev.autoqa": true });
-		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "report_issue"]);
+		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "write", "report_issue"]);
 		expect(topLevel.toolCommands).toBeUndefined();
 
 		const withBash = createTestSession({}, { "dev.autoqa": true });

@@ -406,7 +406,8 @@ import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/bu
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
-import { isIrcEnabled } from "./irc/messaging";
+import { isIrcEnabled, isSessionIrcEnabled } from "./irc/messaging";
+import { isReadOnlyToolNames } from "./task/read-only-policy";
 import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
@@ -3036,6 +3037,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			allowRestrictedExtensionTools,
+			agentOnlyWrite: undefined,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -4628,6 +4630,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolSession.toolCommands?.mountedNames.clear();
 			toolSession.toolCommands = undefined;
 		};
+		const ensureNativeAgentReplyWrite = async (): Promise<boolean> => {
+			if (builtInRegistryToolNames.has("write")) return true;
+			let native = nativeToolsByName.get("write");
+			if (!native) {
+				const writeTool = await logger.time("createTools:write:agent-transport", BUILTIN_TOOLS.write, toolSession);
+				if (!writeTool) return false;
+				native = wrapToolWithMetaNotice(writeTool);
+				nativeToolsByName.set("write", native);
+			}
+			toolRegistry.set("write", new ExtensionToolWrapper(native, extensionRunner) as Tool);
+			builtInRegistryToolNames.add("write");
+			return true;
+		};
+
 		// Settings-gated tools follow live settings: `AgentSession.reconcileBuiltinTools`
 		// (run on every gating setting change) calls this under the registry lock.
 		// Built-ins re-run the shared `createTools` plan, so explicit lists, restricted
@@ -4635,6 +4651,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// extension tool keeps its registry slot and only its native backing changes.
 		const reconcileSettingsGatedTools = async (
 			isBuiltIn: (name: string) => boolean,
+			isRuntimeSelected?: (name: string) => boolean,
 		): Promise<SettingsGatedToolDelta> => {
 			const plan = await resolveBuiltinToolPlan(toolSession, options.toolNames);
 			const planned = new Set(plan.names);
@@ -4673,6 +4690,36 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			removed.push(...custom.removed);
 			for (const entry of custom.added) {
 				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true });
+			}
+			// A read-only agent's synthetic agent:// `write` reply transport is gated on
+			// messaging availability, which a gating-setting change (e.g.
+			// task.maxRecursionDepth or task.peerMessaging) can toggle. Mirror createTools'
+			// classification here unless a runtime caller explicitly selected full `write`.
+			if (!restrictToolNames && plan.requestedTools !== undefined) {
+				const declaredTools =
+					options.toolNames === undefined
+						? undefined
+						: normalizeToolNames(options.toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+				const messagingAvailable = toolSession.enableIrc !== false && isSessionIrcEnabled(toolSession);
+				const runtimeWriteSelected = isRuntimeSelected?.("write") === true;
+				const agentOnly =
+					!runtimeWriteSelected &&
+					!plan.requestedTools.includes("write") &&
+					isReadOnlyToolNames(declaredTools) &&
+					messagingAvailable;
+				const wasAgentOnly = toolSession.agentOnlyWrite === true;
+				if (agentOnly !== wasAgentOnly) {
+					toolSession.agentOnlyWrite = agentOnly ? true : undefined;
+					if (agentOnly) {
+						if ((await ensureNativeAgentReplyWrite()) && !added.some(entry => entry.name === "write")) {
+							added.push({ name: "write", builtIn: true, activate: true });
+						}
+					} else if (builtInRegistryToolNames.has("write") && !runtimeWriteSelected) {
+						toolRegistry.delete("write");
+						builtInRegistryToolNames.delete("write");
+						if (!removed.includes("write")) removed.push("write");
+					}
+				}
 			}
 			syncToolCommandState();
 			return { added, removed, toolCommands: toolSession.toolCommands };
@@ -4786,7 +4833,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// while this predicate revokes before the await and rolls back on failure.
 				allowDirectFileMutation: () =>
 					(editWasGranted && toolSession.isToolActive?.("edit") === true) ||
-					(toolSession.isToolActive?.("write") === true && toolRegistry.has("write")),
+					(toolSession.isToolActive?.("write") === true &&
+						toolRegistry.has("write") &&
+						toolSession.agentOnlyWrite !== true),
 			});
 		};
 
@@ -5250,6 +5299,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
+			}
+		}
+		// A read-only agent's synthetic agent:// `write` (see createTools) is the
+		// reply transport: it must be active even though the explicit list omits it.
+		// Only the native tool qualifies as that gated transport, so if an extension
+		// replaced `write` (hidden/defaultInactive) retain the native restricted
+		// transport instead so the peer roster the prompt renders stays backed by
+		// a real reply tool.
+		if (toolSession.agentOnlyWrite === true && !initialToolNames.includes("write")) {
+			if ((await ensureNativeAgentReplyWrite()) && toolRegistry.has("write")) {
+				initialToolNames.push("write");
 			}
 		}
 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
@@ -5962,6 +6022,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// they mount no tool commands. Images are inlined,
 			// and the provider boundary handles text-only advisor models.
 			toolCommands: undefined,
+			// Advisors use their own configured tool slate, so a selected write is always full.
+			agentOnlyWrite: undefined,
 			// Each slate binds its own predicate in `create`. The primary's active
 			// set, and the callback that mutates it, are not advisor state.
 			isToolActive: undefined,
@@ -6218,6 +6280,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
+			isAgentOnlyWrite: () => toolSession.agentOnlyWrite === true,
+			setAgentOnlyWrite: enabled => {
+				toolSession.agentOnlyWrite = enabled ? true : undefined;
+			},
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
 			getMcpServerInstructions: () => {
@@ -6422,6 +6488,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
 				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
+				// A hidden or defaultInactive extension named `write` must never override
+				// or deactivate a read-only agent's native agent:// reply transport.
+				if (
+					toolSession.agentOnlyWrite === true &&
+					name === "write" &&
+					(registered.definition.defaultInactive || registered.definition.hidden) &&
+					!explicitlyRequested
+				) {
+					return;
+				}
 				// Restricted callers own the active list: an admitted late tool joins the
 				// registry but activates only when named or already enabled.
 				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;

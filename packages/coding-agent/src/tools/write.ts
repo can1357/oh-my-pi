@@ -45,7 +45,9 @@ import {
 	cfgLspRequestTimeout,
 	cfgOperatorLspSources,
 } from "../lsp/settings";
+import { isSubagentToolSession } from "../irc/messaging";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
+import writeAgentOnlyDescription from "../prompts/tools/write-agent-only.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
@@ -432,6 +434,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 	readonly label = "Write";
 	get description(): string {
+		if (this.session.agentOnlyWrite === true) {
+			return prompt.render(writeAgentOnlyDescription, { subagent: isSubagentToolSession(this.session) });
+		}
 		// The archive/SQLite target grammar lives in `help://read/sources`; inline it when that doc is unreachable.
 		return prompt.render(writeDescription, { readActive: docTopicsReadable(this.session) });
 	}
@@ -628,6 +633,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
+		if (this.session.agentOnlyWrite === true && target?.url.protocol !== "agent:") {
+			const yieldHint =
+				this.session.isToolActive?.("yield") === true
+					? " To deliver results to the caller, return the content in `yield` instead."
+					: "";
+			throw new ToolError(
+				`This \`write\` tool is limited to agent:// messages: call it with path \`agent://<id>\` and the message text in \`content\`. Filesystem paths and other internal URLs are refused.${yieldHint}`,
+			);
+		}
 		const policy = target?.spec.write;
 		// Coordination writes touch no files, so neither file gate applies to them.
 		const touchesNoFiles =

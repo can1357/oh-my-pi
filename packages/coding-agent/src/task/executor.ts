@@ -127,6 +127,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
+import { isReadOnlyToolNames } from "./read-only-policy";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
 import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
@@ -5596,7 +5597,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const ircEnabled =
 		options.enableIrc !== false &&
 		isIrcEnabled(subagentSettings, childDepth) &&
-		(toolNames === undefined || toolNames.includes("write"));
+		(toolNames === undefined ||
+			toolNames.includes("write") ||
+			// Read-only agents get a synthetic agent://-only `write` (createTools),
+			// i.e. outbound IRC, so their prompt needs the own-ID and # Peers roster.
+			(!options.restrictToolNames && isReadOnlyToolNames(toolNames)));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
