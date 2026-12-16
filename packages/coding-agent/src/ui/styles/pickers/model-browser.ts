@@ -25,6 +25,7 @@ import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type DetailView,
 	type ModelBrowserState,
@@ -45,7 +46,7 @@ export const MODEL_LIST_TOP = 2;
 const PERF_TPS_MIN_WIDTH = 76;
 /** Row width from which it also shows time-to-first-token. */
 const PERF_FULL_MIN_WIDTH = 96;
-/** Narrowest id cell kept before price, then context, drop. */
+/** Minimum name space to keep when adding optional row metadata. */
 const MIN_NAME_WIDTH = 16;
 
 /**
@@ -147,7 +148,10 @@ function modelRow(
 	if (!row) return `  ${theme.style("muted", "─".repeat(Math.max(0, width - 4)))}  `;
 	const symbols = theme.symbols;
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
-	const provider = view.showProvider && row.displayName === undefined ? theme.style("dim", `${row.provider}/`) : "";
+	const providerPrefix =
+		view.providerPlacement === "prefix" && row.displayName === undefined
+			? theme.style("dim", `${providerDisplayName(row.provider)}/`)
+			: "";
 	const label = row.displayName ?? row.id;
 	const name = row.labelColor
 		? theme.fg(row.labelColor, label)
@@ -165,7 +169,16 @@ function modelRow(
 	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(row.cost, columns.cost)));
 	const used = columnsWidth([columns.intelligence, columns.perf, columns.ctx, columns.cost]);
 	const available = Math.max(1, width - used - (cells.length > 0 ? 1 : 0));
-	const left = truncate(`${prefix}${provider}${name}${current}${over}`, available, symbols.ellipsis);
+	let title = name;
+	if (view.providerPlacement === "suffix") {
+		const provider = `  ${providerDisplayName(row.provider)}`;
+		const nameWidth =
+			available - visibleWidth(prefix) - visibleWidth(provider) - visibleWidth(current) - visibleWidth(over);
+		if (nameWidth >= MIN_NAME_WIDTH || nameWidth >= visibleWidth(label)) {
+			title = `${truncate(name, nameWidth, symbols.ellipsis)}${theme.style("dim", provider)}`;
+		}
+	}
+	const left = truncate(`${prefix}${providerPrefix}${title}${current}${over}`, available, symbols.ellipsis);
 	const gap = " ".repeat(Math.max(0, available - visibleWidth(left)));
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
 	if (row.overContext) {
@@ -184,7 +197,7 @@ function detailRows(theme: Theme, detail: DetailView | undefined, width: number)
 	const facts = truncate(theme.style("muted", `  ${detail.facts.join(" · ")}`), width, symbols.ellipsis);
 	if (detail.overContext) {
 		const [session, window] = detail.overContext;
-		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts with current model, then switches`;
+		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts before the next turn`;
 		return [facts, truncate(theme.style("warning", warning), width, symbols.ellipsis)];
 	}
 	const chips: string[] = [];

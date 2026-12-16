@@ -4,6 +4,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { sessionIdFromContent } from "../session/session-header-id";
@@ -14,7 +15,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
-import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
+import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
@@ -608,7 +609,7 @@ async function registerPersistedSubagentsFromDir(
 		if (!shouldContinue()) return;
 		const name =
 			typeof entry === "string" ? directChildKeyName(resolvedDir, entry) : entry.isFile() ? entry.name : undefined;
-		if (!name?.endsWith(".jsonl") || name.includes(".bak")) continue;
+		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) continue;
 		const sessionFile = typeof entry === "string" ? entry : path.join(dir, name);
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
