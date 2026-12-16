@@ -702,8 +702,9 @@ export class FleetThreads<Block> implements FleetView {
 					(structured ? structuredSummary(structured) : reportLine(report)) ||
 					plainLine(session?.progress?.recentOutput ?? []) ||
 					reportLine(text.split("\n"));
-		// A report cut to its preview points at the agent's full output.
-		const fullOutput = FULL_OUTPUT.exec(text)?.[1];
+		// A report cut to its preview points at the agent's full output; a whole `<output>` may quote a
+		// preview of its own, which names no output of this run.
+		const fullOutput = envelope(text, ["output"]).length === 0 ? FULL_OUTPUT.exec(text)?.[1] : undefined;
 		const textBody = (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
 		const body = structured
 			? JSON.stringify(structured, null, 2)

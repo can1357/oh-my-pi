@@ -794,6 +794,22 @@ describe("receipts", () => {
 		expect(details.report).toContain("agent://Digest");
 	});
 
+	it("point no complete report at a full output a preview it quotes names", () => {
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Quoter", status, { type: "task", agentId: "Quoter", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Quoter" agent="task" status="completed" duration="3s">\n<output>\nA cut result looks like:\n<preview full-output="agent://Example">…</preview>\n</output>\n</task-result>`,
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details.report).toContain('<preview full-output="agent://Example">');
+		expect(details.report).not.toContain("Full output:");
+	});
+
 	it("lead an accepted output that failed its schema with the validation error", () => {
 		const data = { verdict: "clean" };
 		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
