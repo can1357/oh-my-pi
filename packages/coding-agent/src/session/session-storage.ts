@@ -1401,6 +1401,22 @@ export class FileSessionStorage implements SessionStorage {
 		}
 		// Best-effort: a busy dashboard store never fails the delete itself.
 		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
+
+		// Listing would restore an orphaned EPERM backup even if the primary was already gone.
+		const base = path.basename(sessionPath);
+		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
+			const stem = path.basename(bak, ".bak");
+			if (stem.slice(0, stem.lastIndexOf(".")) !== base) continue;
+			try {
+				await fsp.unlink(bak);
+			} catch (err) {
+				if (isEnoent(err)) continue;
+				logger.warn("Failed to remove stale session backup during delete", {
+					path: bak,
+					error: toError(err).message,
+				});
+			}
+		}
 		if (alreadyGone) throw alreadyGone;
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
@@ -1418,23 +1434,6 @@ export class FileSessionStorage implements SessionStorage {
 					cause: error,
 				},
 			);
-		}
-
-		// Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`): the
-		// picker scan would otherwise resurrect the deleted session from the
-		// newest stale backup (#11499). Best-effort — a locked file warns
-		// instead of failing the delete the user asked for.
-		const base = path.basename(sessionPath);
-		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
-			if (!path.basename(bak).startsWith(`${base}.`)) continue;
-			try {
-				await fsp.unlink(bak);
-			} catch (err) {
-				logger.warn("Failed to remove stale session backup during delete", {
-					path: bak,
-					error: toError(err).message,
-				});
-			}
 		}
 	}
 }
