@@ -40,7 +40,7 @@ async function astEdit(overrides: Partial<ToolSession> = {}) {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			// Tool command mounting (default-on) would turn ast_edit into a bash command.
-			settings: Settings.isolated({ "tools.commands": false }),
+			settings: Settings.isolated({ "edit.mode": "hashline", "tools.commands": false }),
 			getToolChoiceQueue: () => queue,
 			buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
 			steer: () => {},

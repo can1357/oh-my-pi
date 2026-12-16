@@ -11,6 +11,9 @@ import { shortenEmbeddedPaths } from "./render-utils";
  */
 export const STEP_CAPTION_MAX_WIDTH = 120;
 
+/** Leads a step caption in the accent color so the italic caption reads apart from transcript prose. */
+export const STEP_SUMMARY_MARKER = "›";
+
 /** The first `n` UTF-16 units of `text`, one fewer when the cut would split a surrogate pair. */
 export function safeHead(text: string, n: number): string {
 	if (text.length <= n) return text;

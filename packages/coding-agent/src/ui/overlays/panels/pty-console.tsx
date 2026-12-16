@@ -3,7 +3,9 @@
  * The interactive console: a program on a pseudo-terminal the user drives
  * (`bash` with `pty`). The head names the command and its state, the body is
  * the PTY screen replayed on a headless terminal, and the footer says keys go
- * to the program; escape force-kills it while it runs.
+ * to the program; escape force-kills it while it runs. In Tern the footer also
+ * minimizes the sheet: the program runs on behind a line among the turn's job
+ * lines (`src/ui/dock/jobs.tsx`) that shows the console again or force-kills it.
  *
  * {@link PtyConsoleModel} owns the screen: the runner feeds it the program's
  * output and reads `cursorAfterText()` for its input-wait heuristic; keys and
@@ -39,6 +41,7 @@ const SHEET_COLS = 8;
 /** Rows the head, footer and frame take around the screen. */
 const FRAME_ROWS = 4;
 const KILL_ACTION = "kill";
+const MINIMIZE_ACTION = "minimize";
 
 const CURSOR_KEYS: Readonly<Record<string, string>> = {
 	up: "A",
@@ -219,8 +222,12 @@ export const CONSOLE_SHEET: SheetAttributes = {
 };
 
 /** The console view (its host keeps the model {@link PtyConsoleModel.fit fitted} to the terminal). */
-export function PtyConsole(props: { readonly model: PtyConsoleModel }): JSXNode {
-	const { model } = props;
+export function PtyConsole(props: {
+	readonly model: PtyConsoleModel;
+	/** Hide the sheet while the program runs on (offered while it runs, when set). */
+	readonly onMinimize?: () => void;
+}): JSXNode {
+	const { model, onMinimize } = props;
 	// Tern's sheet names the console in its head and fixes the screen to the PTY grid.
 	const native = nativeRendering();
 	return (
@@ -237,6 +244,7 @@ export function PtyConsole(props: { readonly model: PtyConsoleModel }): JSXNode 
 			onPaste={paste => model.paste(paste.text)}
 			onAction={act => {
 				if (act === KILL_ACTION) model.kill();
+				else if (act === MINIMIZE_ACTION) onMinimize?.();
 			}}
 		>
 			<row key="head" gap="sm" align="baseline" justify="between">
@@ -273,8 +281,16 @@ export function PtyConsole(props: { readonly model: PtyConsoleModel }): JSXNode 
 			{() =>
 				model.state() === "running" ? (
 					<row key="footer" role="omp.actions" align="center" gap="sm">
-						<text spans={[{ s: "dim", t: "Input forwarded to PTY" }]} />
+						<text spans={[{ s: "dim", t: native ? "Keys go to the program" : "Input forwarded to PTY" }]} />
 						<spacer grow={1} />
+						{onMinimize ? (
+							<ActionButton
+								nodeKey="minimize"
+								id={MINIMIZE_ACTION}
+								label="Minimize"
+								title="Hide the console; the program keeps running"
+							/>
+						) : null}
 						<ActionButton
 							nodeKey="kill"
 							id={KILL_ACTION}

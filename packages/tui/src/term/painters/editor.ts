@@ -323,6 +323,8 @@ export type EditorTerm = {
 	readonly caret?: "block" | "underline" | "none";
 	/** The caret after a row's last character: a bar glyph (default), an inverse blank, or nothing. */
 	readonly caretEnd?: "bar" | "block" | "none";
+	/** A node that forwards edits to this field; its focus also shows the terminal cursor here. */
+	readonly caretFocus?: UiNode;
 	/** The placeholder the terminal shows instead of `placeholder`; null shows none. */
 	readonly placeholder?: TspText | null;
 	/** The selection drawn instead of `anchor`…`cursor`, as `[from, to)` (Vim's inclusive visual modes). */
@@ -536,7 +538,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const term = props.term;
 	const text = props.text ?? "";
 	const caret = caretOf(props);
-	const focused = cx.focused(node);
+	const focused = cx.focused(node) || (term?.caretFocus !== undefined && cx.focused(term.caretFocus));
 	const editable = props.readonly !== true;
 
 	const promptText = props.prompt === undefined ? "" : styledSpans(theme, props.prompt);
