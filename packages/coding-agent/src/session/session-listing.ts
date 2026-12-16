@@ -631,6 +631,9 @@ async function readSessionOrigin(file: string, storage: SessionStorage): Promise
 	}
 }
 
+/** Receives a session file that exists but could not be read; the listing omits it. */
+export type SessionReadErrorHandler = (file: string, error: unknown) => void;
+
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
  * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
@@ -641,12 +644,14 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
-	} catch {
+	} catch (error) {
 		// Missing/unstatable file: no stat identity to cache under.
+		if (!isEnoent(error)) onReadError?.(file, error);
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
@@ -796,7 +801,8 @@ async function scanSessionFile(
 		// callers can never mutate the shared cached object.
 		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
-	} catch {
+	} catch (error) {
+		if (!isEnoent(error)) onReadError?.(file, error);
 		return undefined;
 	}
 }
@@ -825,8 +831,11 @@ async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo[]> {
-	const sessions = await mapSessionFiles(files, file => scanSessionFile(file, storage, withStatus));
+	const sessions = await mapSessionFiles(files, file =>
+		scanSessionFile(file, storage, withStatus, undefined, onReadError),
+	);
 	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
 }
 
@@ -930,10 +939,11 @@ async function scanSessionDirReadOnly(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = storage.listFilesSync(sessionDir, "*.jsonl");
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, withStatus, onReadError);
 	} catch {
 		return [];
 	}
@@ -949,9 +959,14 @@ export async function listSessions(sessionDir: string, storage: SessionStorage):
 
 /**
  * List sessions without repairing orphaned backups or mutating the directory.
+ * A session file that cannot be read is omitted and passed to `onReadError`.
  */
-export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return scanSessionDirReadOnly(sessionDir, storage, true);
+export function listSessionsReadOnly(
+	sessionDir: string,
+	storage: SessionStorage,
+	onReadError?: SessionReadErrorHandler,
+): Promise<SessionInfo[]> {
+	return scanSessionDirReadOnly(sessionDir, storage, true, onReadError);
 }
 
 /** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
