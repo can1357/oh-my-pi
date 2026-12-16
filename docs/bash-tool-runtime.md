@@ -233,6 +233,8 @@ The standard library includes `PATH_add`, `dotenv`, `watch_file`, `require_allow
 
 Successful environments are cached per environment file. Process environment changes, changes to direnv configuration, and changes to watched files (including same-second edits and removal or creation of allow/deny files) invalidate the cache. Preflight applies the diff without changing OMP's own process environment.
 
+The host's `NODE_CHANNEL_FD` and `NODE_CHANNEL_SERIALIZATION_MODE` describe its own IPC worker channel and must not be inherited by tool-call children. The child-shell environment, embedded shell host import, PTY command builder, and direnv preflight baseline strip these markers without changing the host environment or removing unrelated variables. Matching is case-insensitive on Windows and exact on POSIX. PTY caller-supplied environment values are still applied after inherited markers are removed.
+
 If the selected shell includes `bash`, it attempts `getOrCreateSnapshot()`:
 
 - snapshot captures aliases/functions/options from user rc,
