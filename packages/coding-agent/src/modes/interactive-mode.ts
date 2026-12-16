@@ -7372,7 +7372,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/** A sheet closed: forget its handle and hand keys to the visible editor-area owner (#3349). */
+	/**
+	 * A sheet closed: forget its handle. The overlay stack gives the keys back, to a prompt that asked
+	 * for them while the sheet hid it (#3349) or to whatever held them before.
+	 */
 	#onSheetClosed(sheet: "info" | "jobs" | "spotlight"): void {
 		if (sheet === "info") this.#sessionInfoOverlayHandle = undefined;
 		else if (sheet === "spotlight") this.#spotlightSheetHandle = undefined;
@@ -7381,7 +7384,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearInterval(this.#jobsSheetTimer);
 			this.#jobsSheetTimer = undefined;
 		}
-		this.#selectorController.focusActiveEditorArea();
 	}
 
 	#hideSessionInfo(): void {
