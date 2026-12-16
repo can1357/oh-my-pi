@@ -12,7 +12,7 @@ import {
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
 import type { TspChartPoint } from "@oh-my-pi/pi-wire";
-import { connectedProviderName } from "../chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	formatCostLeg,
 	heldRolesByModel,
@@ -311,7 +311,7 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 			price,
 			int,
 			...(tps !== undefined ? { tps } : {}),
-			providers: [...new Set(routes.map(({ item }) => connectedProviderName(item.provider)))],
+			providers: [...new Set(routes.map(({ item }) => providerDisplayName(item.provider)))],
 			routes: routes.map(({ item }) => item.selector),
 		});
 	}

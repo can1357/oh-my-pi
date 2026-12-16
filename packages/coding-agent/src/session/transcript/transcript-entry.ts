@@ -1,11 +1,14 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { ImageContent, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type CustomMessage,
 	type CustomMessageContent,
 	isCustomMessageContent,
 	isUserTurnInitiator,
+	LIVE_TRANSCRIPT_ENTRY_TYPE,
+	type LiveTranscriptMessage,
 	normalizeCustomMessagePayload,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
@@ -50,6 +53,31 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 		attribution,
 		normalized.excludeFromContext,
 	);
+}
+
+/** Restore voice metadata for session replay without making it a selectable/replayable agent turn. */
+export function liveTranscriptEntryMessage(data: unknown, timestamp: string): LiveTranscriptMessage | undefined {
+	if (!isRecord(data)) return undefined;
+	const { role, text, delegationId } = data;
+	if (
+		(role !== "user" && role !== "assistant") ||
+		typeof text !== "string" ||
+		!text.trim() ||
+		(delegationId !== undefined && typeof delegationId !== "string")
+	) {
+		return undefined;
+	}
+	const at = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+	if (!Number.isFinite(at)) return undefined;
+	return {
+		role: "custom",
+		customType: LIVE_TRANSCRIPT_ENTRY_TYPE,
+		content: text,
+		details: role,
+		display: true,
+		excludeFromContext: true,
+		timestamp: at,
+	};
 }
 
 /** Restore the message represented by a transcript entry. */
