@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added the `minimax` web-search grounding for MiniMax Token Plan models (`minimax-code`, `minimax-code-cn`) ([#22107](https://github.com/can1357/oh-my-pi/pull/22107) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
