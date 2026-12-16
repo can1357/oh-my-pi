@@ -1,7 +1,7 @@
 import { expect, it, spyOn } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useSessionHarness } from "./helpers/agent-session-9";
@@ -15,7 +15,7 @@ function setup(sessionManager = SessionManager.create(h.dir.path(), h.dir.path()
 		session,
 		sessionManager,
 		/** Emit `message_end` for `message`, let persistence settle, and return the branch's message entries. */
-		async persist(message: AgentMessage) {
+		async persist(message: Message) {
 			session.agent.emitExternalEvent({ type: "message_end", message });
 			await session.waitForIdle();
 			return sessionManager.getBranch().filter(e => e.type === "message");
@@ -178,17 +178,14 @@ it("persists a mid-run turn whose key was superseded by two announced identity e
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Missing bundled model");
 	let networkAttempts = 0;
-	const agent = new Agent({
-		initialState: { model, systemPrompt: [], tools: [] },
-		streamFn: () => {
-			networkAttempts++;
-			throw new Error("Unexpected provider request");
-		},
-	});
-	const setOnTurnEnd = spyOn(agent, "setOnTurnEnd");
+	const setOnTurnEnd = spyOn(Agent.prototype, "setOnTurnEnd");
 	try {
-		const { session } = h.create({
-			agent,
+		const { session, agent } = h.create({
+			model,
+			streamFn: () => {
+				networkAttempts++;
+				throw new Error("Unexpected provider request");
+			},
 			sessionManager,
 			settings: {
 				"compaction.enabled": true,
