@@ -3,7 +3,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema, isEnotdir, logger, resolveEquivalentPath, standardizeProjectPath } from "@oh-my-pi/pi-utils";
+import {
+	initializeSqliteSchema,
+	isEnotdir,
+	logger,
+	resolveEquivalentPath,
+	standardizeProjectPath,
+} from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;

@@ -671,12 +671,13 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		try {
 			// Checkouts that share one session folder (`--session-dir`): every startup records all its sessions again,
 			// from the cwd their headers name.
-			const startup = (): void =>
+			const startup = (): void => {
 				upsertThreads(db, [
 					{ id: "in-main", updatedAt: 1000, rolloutPath: "/main.jsonl", cwd: main, sourceKind: "cli" },
 					{ id: "extracted", updatedAt: 1001, rolloutPath: "/x.jsonl", cwd: worktree, sourceKind: "cli" },
 					{ id: "waiting", updatedAt: 1002, rolloutPath: "/w.jsonl", cwd: worktree, sourceKind: "cli" },
 				]);
+			};
 			startup();
 			db.run(
 				"INSERT INTO stage1_outputs VALUES ('extracted', 1001, 'worktree memory', 'worktree summary', null, 999)",

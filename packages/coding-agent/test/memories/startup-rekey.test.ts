@@ -11,7 +11,12 @@ import {
 	saveLearnedLesson,
 	startMemoryStartupTask,
 } from "@oh-my-pi/pi-coding-agent/memories";
-import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb, upsertThreads } from "@oh-my-pi/pi-coding-agent/memories/storage";
+import {
+	closeMemoryDb,
+	listStage1OutputsForGlobal,
+	openMemoryDb,
+	upsertThreads,
+} from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -143,9 +148,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
 			const updatedAt = Math.floor(Date.now() / 1000) - 120;
-			upsertThreads(db, [
-				{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" },
-			]);
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
 			db.run(
 				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
 				["thread-w", updatedAt, updatedAt],
@@ -156,14 +159,18 @@ describe("memory startup takes in the threads an older version filed under a wor
 		await saveLearnedLesson(agentDir, worktree, { content: "Lesson from A's worktree" });
 		const settings = Settings.isolated({ "memory.backend": "local" });
 		const synthetic = path.join(main, "service");
-		expect(await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)).toContain("Lesson from A's worktree");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)).toContain(
+			"Lesson from A's worktree",
+		);
 		initRepository(path.join(synthetic, ".git"));
 		const complete = vi.spyOn(ai, "completeSimple");
 
 		await startInMain();
 
 		expect(complete).not.toHaveBeenCalled();
-		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Lesson from A's worktree");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain(
+			"Lesson from A's worktree",
+		);
 		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
 			"Lesson from A's worktree",
 		);

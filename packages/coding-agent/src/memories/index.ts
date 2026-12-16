@@ -387,7 +387,7 @@ export async function clearMemoryData(agentDir: string, cwd: string): Promise<vo
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
 		const moves = clearMemoryDataInDb(db, cwd);
-	await migrateLearnedLessons(agentDir, moves);
+		await migrateLearnedLessons(agentDir, moves);
 	} finally {
 		closeMemoryDb(db);
 	}
