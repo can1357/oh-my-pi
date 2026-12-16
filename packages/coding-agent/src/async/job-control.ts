@@ -15,6 +15,7 @@ import {
 	type AsyncJobManagerApi,
 	type AsyncJobType,
 	agentProgress,
+	agentProgressEstimate,
 	type EvictedJob,
 } from "./job-manager";
 
@@ -264,15 +265,7 @@ function readJobs(
 					resolvedThinkingLevel = parseConfiguredThinkingLevel(thinkingValue);
 				}
 				advisor = progressRecord?.advisor === true;
-				const completionValue = progressRecord?.completionPercent;
-				if (typeof completionValue === "number" && Number.isFinite(completionValue)) {
-					completionPercent = completionValue;
-				}
-				const stageValue = progressRecord?.stage;
-				if (typeof stageValue === "string") {
-					const trimmed = stageValue.trim();
-					if (trimmed) stage = trimmed;
-				}
+				({ completionPercent, stage } = agentProgressEstimate(progressRecord));
 				requests = finiteNumber(progressRecord?.requests);
 				cost = finiteNumber(progressRecord?.cost);
 				contextTokens = finiteNumber(progressRecord?.contextTokens);
