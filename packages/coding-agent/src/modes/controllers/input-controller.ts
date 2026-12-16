@@ -1073,15 +1073,8 @@ export class InputController {
 		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
 			const id = event.key.id;
 			if (id === "escape" || id === "ctrl+c") {
-				// Cancels the pastes that hold input, queued enhanced pastes included: unloaded paths
-				// land as text, and held keys resume.
-				for (let i = this.#heldInput.length - 1; i >= 0; i--) {
-					const held = this.#heldInput[i]!;
-					if (typeof held !== "function") continue;
-					this.#heldInput.splice(i, 1);
-					this.#handoverReservations.get(held)?.();
-					this.#handoverReservations.delete(held);
-				}
+				// Cancels the pastes that hold input: unloaded paths land as text, and held input
+				// (keys, bracketed and enhanced pastes alike) resumes.
 				for (const abort of this.#imagePasteAborts) abort.abort();
 				return true;
 			}
@@ -3464,7 +3457,8 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				let n = 0;
+				// Numbered as the composer will number their chips, after the draft's own images.
+				let n = this.ctx.composer.pendingImages.length;
 				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
 				const lineCount = text.split("\n").length;
 				if (collapsesPaste(text) && this.#largePasteOpensMenu(lineCount)) {

@@ -891,7 +891,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(order).toEqual(["key:x", "paste:second"]);
 	});
 
-	it("drops an enhanced paste queued behind an HTML paste when Escape cancels both", async () => {
+	it("replays an enhanced paste queued behind an HTML paste that Escape cancels, as a bracketed paste", async () => {
 		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
 		const t = createContext();
 		const order: string[] = [];
@@ -907,6 +907,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 			},
 		});
 		const cancelled = nextCall(t.fn.showStatus);
+		const second = nextCall(t.fn.shell.paste);
 		new InputController(t.ctx).setupKeyHandlers();
 		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
 		osc(
@@ -918,9 +919,9 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		enhancedTextPaste(t, "second");
 		t.press("x");
 		t.press("escape");
-		await Promise.all([cancelled, replayed.promise]);
+		await Promise.all([cancelled, second, replayed.promise]);
 		expect(t.fn.showStatus).toHaveBeenCalledWith("Paste cancelled");
-		expect(order).toEqual(["key:x"]);
+		expect(order).toEqual(["paste:second", "key:x"]);
 	});
 
 	it("drops an HTML paste's text when the prompt it started in loses focus while its images are checked", async () => {

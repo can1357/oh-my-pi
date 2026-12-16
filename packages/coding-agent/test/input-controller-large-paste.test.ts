@@ -226,6 +226,25 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		]);
 	});
 
+	it("numbers its image markers after the images the draft already holds, as their chips are", async () => {
+		const t = createContext({ threshold: 50, wired: true });
+		t.editor.attachImage({ type: "image", data: picture, mimeType: "image/png" });
+		t.showHookSelector.mockImplementation(async () => "Paste inline");
+		const attachImage = vi.spyOn(t.editor, "attachImage");
+		const attached = nextCall(attachImage);
+		pasteHtml(t);
+		await attached;
+
+		expect(t.editor.richText()).toEqual([
+			expect.objectContaining({ type: "image", n: 1 }),
+			" ",
+			{ type: "paste", n: 1, content: `${head}\n[image 2]\n${tail}` },
+			" ",
+			expect.objectContaining({ type: "image", n: 2 }),
+			" ",
+		]);
+	});
+
 	it("lets a paste reach the secret-naming dialog its own rich paste opened", async () => {
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 		const t = createContext({ threshold: 50, wired: true });
