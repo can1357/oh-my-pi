@@ -257,3 +257,4 @@ Output is streamed through `OutputSink` in `packages/coding-agent/src/tools/stre
 - `PI_PYTHON_SKIP_CHECK=1` — bypass Python preflight/warm checks
 - `PI_PYTHON_INTEGRATION=1` — enable gated integration tests that spawn a real Python
 - `PI_PYTHON_IPC_TRACE=1` — log NDJSON frames exchanged with the runner subprocess
+- `PI_TEST_SUBAGENT_MEMORY_HELPERS=<count>` — enable the gated memory test of that many concurrent subagents, each holding the Python kernel its first eval started (`packages/coding-agent/test/subagent-memory.integration.test.ts`; its 4 GiB verdict is for 100)
