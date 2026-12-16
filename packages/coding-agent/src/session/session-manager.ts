@@ -4824,8 +4824,8 @@ export class SessionManager {
 	 *
 	 * The record is written as soon as the request completes, so a compaction
 	 * that is later discarded still bills what it spent. It follows the branch
-	 * that issued the request, but only across ordinary descendant turns — see
-	 * {@link #canFollowCurrentBranch}.
+	 * that issued the request, but only across ordinary descendant turns with
+	 * no branch navigation in between — see {@link #canFollowCurrentBranch}.
 	 *
 	 * @param initiatingParentId Branch the request was issued against; defaults
 	 * to the current leaf.
@@ -4839,8 +4839,15 @@ export class SessionManager {
 			sessionId: this.getSessionId(),
 			parentId: initiatingParentId === undefined ? this.getLeafId() : initiatingParentId,
 		};
+		// A branch navigation since creation ends the branch this request was
+		// issued on, even when the issuing parent is still an ancestor of the
+		// new branch's tip: a late record must park at its issuing parent
+		// rather than attach to the branch the user navigated to.
+		const branchNavigationRevision = this.#branchNavigationRevision;
 		return usage => {
-			this.appendModelUsage(usage, owner, { followCurrentBranch: true });
+			this.appendModelUsage(usage, owner, {
+				followCurrentBranch: this.#branchNavigationRevision === branchNavigationRevision,
+			});
 		};
 	}
 

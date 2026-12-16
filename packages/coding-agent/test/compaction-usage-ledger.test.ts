@@ -413,4 +413,31 @@ describe("usage observer branch placement", () => {
 		expect(entry?.parentId).toBe(issuingParentId);
 		expect(entry?.activeLeafId).toBe(otherBranchLeafId);
 	});
+
+	it("parks the record at its issuing parent when navigation returns to a descendant of it", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "first question", timestamp: 1 });
+		const issuingParentId = manager.appendMessage({ role: "user", content: "second question", timestamp: 2 });
+		const observe = manager.createUsageObserver();
+		// The user navigates back to the issuing parent and continues on a new
+		// branch below it. The issuing parent is still an ancestor of the new
+		// tip, but the navigation ended the branch the request belonged to:
+		// the late record parks at the issuing parent instead of attaching
+		// to the new branch.
+		manager.branch(issuingParentId);
+		const newTipId = manager.appendMessage({ role: "user", content: "other branch", timestamp: 3 });
+
+		observe({
+			purpose: "compaction:summary",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "stop",
+			usage: OBSERVED_USAGE,
+		});
+
+		const entry = usageEntry(manager);
+		expect(entry?.parentId).toBe(issuingParentId);
+		expect(entry?.activeLeafId).toBe(newTipId);
+	});
 });

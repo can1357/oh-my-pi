@@ -72,11 +72,25 @@ export function parseResponsesUsage(raw: unknown, model: Model): RemoteCompactio
 		prompt_cache_miss_tokens: nullableNumberField(raw, "prompt_cache_miss_tokens"),
 	};
 	if (inputDetails) {
+		const cacheWriteDetails = detailsField(inputDetails, "cache_write_tokens_details");
 		payload.input_tokens_details = {
 			cached_tokens: nullableNumberField(inputDetails, "cached_tokens"),
 			cache_write_tokens: nullableNumberField(inputDetails, "cache_write_tokens"),
+			cache_write_tokens_details: cacheWriteDetails
+				? {
+						ttl_30m_tokens: nullableNumberField(cacheWriteDetails, "ttl_30m_tokens"),
+						ttl_12h_tokens: nullableNumberField(cacheWriteDetails, "ttl_12h_tokens"),
+					}
+				: undefined,
 			orchestration_input_tokens: nullableNumberField(inputDetails, "orchestration_input_tokens"),
 			orchestration_input_cached_tokens: nullableNumberField(inputDetails, "orchestration_input_cached_tokens"),
+		};
+	}
+	const topLevelCacheWriteDetails = detailsField(raw, "cache_write_tokens_details");
+	if (topLevelCacheWriteDetails) {
+		payload.cache_write_tokens_details = {
+			ttl_30m_tokens: nullableNumberField(topLevelCacheWriteDetails, "ttl_30m_tokens"),
+			ttl_12h_tokens: nullableNumberField(topLevelCacheWriteDetails, "ttl_12h_tokens"),
 		};
 	}
 	if (outputDetails) {

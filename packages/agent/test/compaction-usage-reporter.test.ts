@@ -17,6 +17,7 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	generateHandoffFromContext,
 	handoffRejection,
+	parseResponsesUsage,
 	reportRemoteCompactionUsage,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
@@ -151,6 +152,54 @@ describe("compaction usage reporter", () => {
 		expect(observed[0].stopReason).toBe("error");
 		expect(observed[0].errorMessage).toBe("provider wrote no payload");
 		expect(observed[0].usage).toBe(briefed);
+	});
+
+	test("records a remote attempt under its remoteCompaction model overrides", () => {
+		const observed: CompactionRequestUsage[] = [];
+		const model = buildModel<"openai-responses">({
+			id: "gpt-5",
+			name: "GPT-5",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400_000,
+			maxTokens: 128_000,
+			remoteCompaction: { enabled: true, api: "openai-codex-responses", model: "gpt-5-compact" },
+		});
+		reportRemoteCompactionUsage(
+			{ onUsage: usage => observed.push(usage) },
+			model,
+			{ ...ZERO_USAGE, input: 10, output: 5, totalTokens: 15 },
+			COMPACTION_USAGE_PURPOSES.remote,
+		);
+
+		expect(observed).toHaveLength(1);
+		expect(observed[0].api).toBe("openai-codex-responses");
+		expect(observed[0].provider).toBe("openai");
+		expect(observed[0].model).toBe("gpt-5-compact");
+	});
+
+	test("forwards the TTL cache-write breakdown into responses accounting", () => {
+		// Without the forwarded `cache_write_tokens_details`, the TTL buckets
+		// record as zero and the same tokens price as fresh input.
+		const usage = parseResponsesUsage(
+			{
+				input_tokens: 1_000,
+				output_tokens: 50,
+				input_tokens_details: {
+					cached_tokens: 200,
+					cache_write_tokens_details: { ttl_30m_tokens: 300, ttl_12h_tokens: 100 },
+				},
+			},
+			makeModel(),
+		);
+
+		expect(usage?.cacheWrite).toBe(400);
+		expect(usage?.input).toBe(400);
+		expect(usage?.cacheRead).toBe(200);
 	});
 });
 

@@ -662,6 +662,66 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(wire).not.toContain("unusable replacement");
 	});
 
+	it("bills advisor overflow compaction to the advisor ledger only", async () => {
+		// The advisor's compaction bypasses its Agent, so both the local
+		// (`onUsage`) and remote (`onRemoteUsage`) spend must land in the
+		// advisor ledger alone. Journaling into the primary transcript too
+		// counted the same spend in both ledgers.
+		const { advisor, advisorMock, modelRegistry } = createHarness();
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		advisor.state.messages.push(
+			{ role: "user", content: "original-private-advisor-decision", timestamp: Date.now() - 3_000 },
+			usageAnchor(advisorMock, Date.now() - 2_000),
+			usageAnchor(advisorMock, Date.now() - 1_000),
+		);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(
+			async (preparation, _model, _resolver, _instructions, _signal, options) => {
+				options?.onUsage?.({
+					purpose: "compaction:summary",
+					api: "anthropic",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, total: 2 },
+					},
+					stopReason: "stop",
+				});
+				options?.onRemoteUsage?.({
+					role: "assistant",
+					content: [],
+					api: "openai-codex-responses",
+					provider: "openai",
+					model: "gpt-5-compact",
+					usage: {
+						input: 20,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 25,
+						cost: { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, total: 3 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				});
+				return { summary: "advisor summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 42 };
+			},
+		);
+
+		await session.prompt("review despite advisor compaction billing");
+
+		expect(compactSpy).toHaveBeenCalled();
+		expect(session.getAdvisorCost()).toBeCloseTo(5, 8);
+		const primaryCompactions = session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "model_usage" && entry.purpose.startsWith("compaction"));
+		expect(primaryCompactions).toHaveLength(0);
+	});
+
 	type Candidate = "native" | "same" | "cross";
 	it.each<{
 		name: string;

@@ -16,6 +16,7 @@ import {
 	type CompactionRequestUsage,
 	type CompactionResult,
 	compact,
+	COMPACTION_USAGE_PURPOSES,
 	compactionContextTokens,
 	createCompactionSummaryMessage,
 	estimateTranscriptTokens,
@@ -120,7 +121,6 @@ import {
 	isUserTurnInitiator,
 	replaceLiveMessages,
 } from "./messages";
-import { journalCompletion } from "./model-usage-journal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	calculateRetryBackoffDelayMs,
@@ -2895,11 +2895,13 @@ export class SessionAdvisors {
 		// Instrument the advisor's overflow-compaction one-shot like the primary
 		// compaction path so the advisor model's maintenance call also emits spans.
 		const telemetry = resolveTelemetry(agent.telemetry, advisorProviderSessionId);
-		// Billed to the primary session; the summary stays in the advisor's own history.
-		const journal = journalCompletion(this.#host.sessionManager, {
-			purpose: "compaction:advisor",
-			usageOnly: true,
-		});
+		// Billed to the advisor's own ledger only (see the `onUsage` /
+		// `onRemoteUsage` handlers below): journaling into the primary
+		// transcript as well would count the same spend in both ledgers.
+		const recordAdvisorCompactionUsage = (usage: CompactionRequestUsage): void => {
+			advisor.recorder.recordUsage(usage);
+			this.#recordAdvisorUsageCost(advisor, usage);
+		};
 
 		const codexCompaction = this.#host.createCodexCompactionContext({
 			trigger: "auto",
@@ -2957,21 +2959,24 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
-							journal?.(message);
-							return message;
-						},
+						completeImpl: (requestModel, requestContext, requestOptions) =>
+							completeSimple(requestModel, requestContext, requestOptions),
 						// The advisor's overflow compaction bypasses the advisor
 						// `Agent`, so its spend reaches neither the advisor cost map
 						// nor the advisor transcript. Report it like any other
-						// advisor call.
-						onUsage: usage => {
-							advisor.recorder.recordUsage(usage);
-							this.#recordAdvisorUsageCost(advisor, usage);
-						},
-						onRemoteUsage: journal,
+						// advisor call — and only there: the primary transcript
+						// must not journal it too.
+						onUsage: recordAdvisorCompactionUsage,
+						onRemoteUsage: message =>
+							recordAdvisorCompactionUsage({
+								purpose: COMPACTION_USAGE_PURPOSES.remote,
+								api: message.api,
+								provider: message.provider,
+								model: message.model,
+								usage: message.usage,
+								stopReason: message.stopReason,
+								errorMessage: message.errorMessage,
+							}),
 					},
 				);
 				break;

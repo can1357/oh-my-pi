@@ -13,6 +13,7 @@
  */
 
 import type { AssistantMessage, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import { remoteCompactionPolicyModel } from "./compaction-v2-streaming";
 import type { RemoteCompactionUsage } from "./remote-usage";
 
 /**
@@ -125,9 +126,14 @@ export function reportRemoteCompactionUsage(
 	failure?: string,
 ): void {
 	if (!options?.onUsage || !reported) return;
+	// Record the effective remote-compaction identity (`remoteCompaction.api` /
+	// `remoteCompaction.model` overrides), not the active model's: a model
+	// override never reaches the wire under its own id, so billing it there
+	// would misattribute the spend.
+	const target = remoteCompactionPolicyModel(model);
 	options.onUsage(
 		compactionUsageRecord(
-			{ api: model.api, provider: model.provider, model: model.id, usage: reported, stopReason: "stop" },
+			{ api: target.api, provider: model.provider, model: target.id, usage: reported, stopReason: "stop" },
 			purpose,
 			failure,
 		),
