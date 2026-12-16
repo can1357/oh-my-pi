@@ -158,6 +158,8 @@ export class TtsrCoordinator {
 	#runSuspension: TtsrSuspension | undefined;
 	/** What `/ttsr suspend` suspends until `/ttsr resume` or the transcript is replaced. */
 	#sessionSuspension: TtsrSuspension | undefined;
+	/** An assistant message is streaming: between its `message_start` and `message_end`. */
+	#messageOpen = false;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
@@ -204,12 +206,13 @@ export class TtsrCoordinator {
 	}
 
 	/**
-	 * Applies a change that can end suspensions. A rule it frees stays held back until the open stream
-	 * ends: that stream's buffered text was produced while the rule was suspended.
+	 * Applies a change that can end suspensions. A rule it frees while an assistant message streams stays
+	 * held back until that message ends: its buffered text was produced while the rule was suspended.
+	 * With no message open, nothing is buffered from the suspension and freed rules apply at once.
 	 */
 	#lifting(change: () => void): void {
 		const manager = this.#manager;
-		const held = manager?.getRules().filter(rule => this.isSuspended(rule.name));
+		const held = this.#messageOpen ? manager?.getRules().filter(rule => this.isSuspended(rule.name)) : undefined;
 		change();
 		const freed = held?.filter(rule => !this.isSuspended(rule.name)).map(rule => rule.name);
 		if (freed && freed.length > 0) manager?.holdUntilStreamEnd(freed);
@@ -305,6 +308,7 @@ export class TtsrCoordinator {
 	 * it, text from the earlier response would combine with the later one.
 	 */
 	onAssistantMessageStart(): void {
+		this.#messageOpen = true;
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
 		this.#toolStreams.clear();
@@ -447,6 +451,9 @@ export class TtsrCoordinator {
 		this.#settleUnendedStreams(message);
 		this.#queueDeferredInjectionIfNeeded(message);
 		this.#judgeCompletedMessage(message);
+		// The checks above were the held message's last: calls issued after it see resumed rules.
+		this.#messageOpen = false;
+		this.#manager?.releaseHeldRules();
 	}
 
 	/**

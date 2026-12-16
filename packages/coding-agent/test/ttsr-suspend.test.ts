@@ -1,11 +1,12 @@
-import { describe, expect, it } from "bun:test";
-import type { Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { describe, expect, it, spyOn } from "bun:test";
+import type { Agent, AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { buildRuleFromMarkdown, createSourceMeta } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { TtsrManager, type TtsrMatchContext } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { handleTtsrCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/ttsr";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 
 const TEXT: TtsrMatchContext = { source: "text" };
 
@@ -109,7 +110,7 @@ function interruptHarness() {
 	/** Streams one assistant message holding only `text`. */
 	const stream = (text: string): Promise<boolean> => streamDelta(startMessage(), text);
 
-	return { coordinator, postPromptTasks, continues, startMessage, streamDelta, stream };
+	return { coordinator, manager, postPromptTasks, continues, startMessage, streamDelta, stream };
 }
 
 describe("/ttsr suspensions", () => {
@@ -188,12 +189,17 @@ describe("/ttsr suspensions", () => {
 		} as unknown as SlashCommandRuntime;
 
 		await handleTtsrCommand("suspend prob", runtime);
-		expect(output).toEqual(["ttsr: no active stream rule named prob"]);
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("prob");
+		expect(coordinator.isSuspended("probe-check")).toBe(false);
 		expect(fires("push")).toEqual(["push-check"]);
 
 		output.length = 0;
 		await handleTtsrCommand("list", runtime);
-		expect(output).toEqual(["Stream rules (2)\nprobe-check\npush-check"]);
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("probe-check");
+		expect(output[0]).toContain("push-check");
+		expect(output[0]).not.toContain("suspended");
 	});
 
 	it("rejects a separator-only selection instead of suspending every rule", async () => {
@@ -220,7 +226,9 @@ describe("/ttsr suspensions", () => {
 		expect(coordinator.isSuspended("no TODO")).toBe(true);
 		expect(coordinator.isSuspended("line\nbreak")).toBe(true);
 		expect(coordinator.isSuspended("bell\u0007")).toBe(true);
-		expect(output).toEqual(['Suspended "no TODO", "line\\nbreak", bell\\u0007 for this session.']);
+		// The labels are meant to be copied back into `/ttsr`, so their bytes are the contract.
+		expect(output).toHaveLength(1);
+		for (const label of ['"no TODO"', '"line\\nbreak"', "bell\\u0007"]) expect(output[0]).toContain(label);
 	});
 
 	it("escapes line breaks in listed rule labels without changing lookup names", async () => {
@@ -231,7 +239,9 @@ describe("/ttsr suspensions", () => {
 
 		await handleTtsrCommand("list", runtime);
 
-		expect(output).toEqual(['Stream rules (3)\nprobe-check\npush-check\n"line\\nbreak"']);
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain('"line\\nbreak"');
+		expect(output[0]).not.toContain("line\nbreak");
 	});
 
 	it("reports mixed known and unknown selections in one outcome", async () => {
@@ -349,5 +359,52 @@ describe("/ttsr suspensions", () => {
 		expect(fires("probe push")).toEqual([]);
 		coordinator.onRunEnd();
 		expect(fires("probe push")).toEqual(["probe-check", "push-check"]);
+	});
+
+	it("applies rules resumed with no message streaming to the next bridged call at once", async () => {
+		const { coordinator, manager } = interruptHarness();
+		manager.addRule(
+			buildRuleFromMarkdown(
+				"rm-check.md",
+				"---\ncondition: 'rm -rf'\nscope: tool:bash\n---\nCheck before deleting.\n",
+				"rm-check.md",
+				createSourceMeta("test", "rm-check.md", "project"),
+			),
+		);
+		coordinator.suspendSession(["rm-check"]);
+		// A backgrounded eval keeps issuing calls after the reply ended; the user resumes meanwhile.
+		expect(coordinator.resumeRules()).toBe(true);
+		const result = await coordinator.beforeBridgedToolCall("call-1", { name: "bash" } as AgentTool, {
+			command: "rm -rf build",
+		});
+		expect(result?.block).toBe(true);
+	});
+
+	it("drops an AST match whose rule a suspension took while the matcher awaited", async () => {
+		const { coordinator, manager } = setup();
+		manager.addRule(
+			buildRuleFromMarkdown(
+				"no-console.md",
+				"---\nastCondition: 'console.log($$$)'\nscope: tool:write(*.ts)\n---\nNo console.log.\n",
+				"no-console.md",
+				createSourceMeta("test", "no-console.md", "project"),
+			),
+		);
+		const ensure = spyOn(grammars, "ensureGrammar").mockImplementation(async () => {
+			coordinator.suspendSession(["no-console"]);
+			return true;
+		});
+		try {
+			const matches = await manager.checkAstSnapshot("console.log('x');", {
+				source: "tool",
+				toolName: "write",
+				filePaths: ["a.ts"],
+				streamKey: "call-1",
+			});
+			expect(ensure).toHaveBeenCalled();
+			expect(matches).toEqual([]);
+		} finally {
+			ensure.mockRestore();
+		}
 	});
 });

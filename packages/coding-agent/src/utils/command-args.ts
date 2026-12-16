@@ -1,3 +1,19 @@
+/** Options for {@link parseCommandArgs}. */
+export interface CommandArgsOptions {
+	/** Shell-style quoting and escapes; throws on an unterminated quote or trailing backslash. */
+	strict?: boolean;
+	/** Characters that also separate arguments, besides spaces and tabs (`","` for comma lists). */
+	separators?: string;
+	/**
+	 * With `strict`: outside single quotes, `\n`, `\r`, `\t` and `\uXXXX` decode as in JSON and a
+	 * backslash takes any other character literally, so a JSON-escaped label reads back exactly.
+	 * Throws on a malformed `\u` escape.
+	 */
+	jsonEscapes?: boolean;
+}
+
+const JSON_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+
 /**
  * Split command arguments on spaces/tabs.
  *
@@ -6,7 +22,7 @@
  * stays one argument; `don't stop` splits into `don't`, `stop`). `strict` applies shell-style
  * quoting and escapes instead and throws on an unterminated quote or trailing backslash.
  */
-export function parseCommandArgs(argsString: string, options?: { strict?: boolean }): string[] {
+export function parseCommandArgs(argsString: string, options?: CommandArgsOptions): string[] {
 	const args: string[] = [];
 	let current = "";
 	let inQuote: string | null = null;
@@ -17,6 +33,19 @@ export function parseCommandArgs(argsString: string, options?: { strict?: boolea
 		if (options?.strict && char === "\\" && inQuote !== "'") {
 			const next = argsString[i + 1];
 			if (next === undefined) throw new Error("Incomplete command escape.");
+			if (options.jsonEscapes) {
+				if (next === "u") {
+					const hex = argsString.slice(i + 2, i + 6);
+					if (!/^[0-9a-f]{4}$/i.test(hex)) throw new Error("Malformed \\u command escape.");
+					current += String.fromCharCode(Number.parseInt(hex, 16));
+					i += 5;
+				} else {
+					current += JSON_ESCAPES[next] ?? next;
+					i++;
+				}
+				started = true;
+				continue;
+			}
 			if (inQuote === null || next === '"' || next === "\\" || next === "$" || next === "`") {
 				current += next;
 				started = true;
@@ -38,7 +67,7 @@ export function parseCommandArgs(argsString: string, options?: { strict?: boolea
 			current += close === -1 ? char : argsString.slice(i + 1, close);
 			started = true;
 			if (close !== -1) i = close;
-		} else if (char === " " || char === "\t") {
+		} else if (char === " " || char === "\t" || options?.separators?.includes(char)) {
 			if (current || (options?.strict && started)) {
 				args.push(current);
 			}

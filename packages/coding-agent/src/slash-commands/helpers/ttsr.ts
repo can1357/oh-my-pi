@@ -3,6 +3,7 @@
  * slash command, never the model, so a suspension cannot be agent-authored.
  */
 import { pickedNone, type TtsrRuleState } from "../../session/ttsr-coordinator";
+import { parseCommandArgs } from "../../utils/command-args";
 import type { SlashCommandResult, SlashCommandRuntime } from "../types";
 import { commandConsumed, parseSubcommand, usage } from "./parse";
 
@@ -32,63 +33,18 @@ function formatRuleLabel(name: string): string {
 }
 
 /**
- * Splits rule arguments on whitespace or commas, with quotes and backslash escapes for exact names.
- * Empty input means every rule; separator-only or unterminated input is malformed, not empty.
+ * Splits rule arguments on whitespace or commas, with quotes and JSON-style escapes for exact names
+ * (the labels {@link formatRuleLabel} prints). Empty input means every rule; separator-only,
+ * unterminated or malformed input is undefined, not empty.
  */
 function parseRuleNames(rest: string): string[] | undefined {
 	if (rest.length === 0) return [];
-	const names: string[] = [];
-	let current = "";
-	let quote: '"' | "'" | undefined;
-	let escaped = false;
-	let hasToken = false;
-	const flush = (): void => {
-		if (!hasToken) return;
-		names.push(current);
-		current = "";
-		hasToken = false;
-	};
-	const chars = [...rest];
-	for (let i = 0; i < chars.length; i++) {
-		const char = chars[i];
-		if (escaped) {
-			if (char === "n") current += "\n";
-			else if (char === "r") current += "\r";
-			else if (char === "t") current += "\t";
-			else if (char === "u") {
-				const hex = chars.slice(i + 1, i + 5).join("");
-				if (!/^[0-9a-f]{4}$/i.test(hex)) return undefined;
-				current += String.fromCharCode(Number.parseInt(hex, 16));
-				i += 4;
-			} else current += char;
-			escaped = false;
-			hasToken = true;
-			continue;
-		}
-		if (char === "\\") {
-			escaped = true;
-			hasToken = true;
-			continue;
-		}
-		if (quote !== undefined) {
-			if (char === quote) quote = undefined;
-			else current += char;
-			continue;
-		}
-		if (char === '"' || char === "'") {
-			quote = char;
-			hasToken = true;
-			continue;
-		}
-		if (char === "," || /\s/.test(char)) {
-			flush();
-			continue;
-		}
-		current += char;
-		hasToken = true;
+	let names: string[];
+	try {
+		names = parseCommandArgs(rest, { strict: true, separators: ",", jsonEscapes: true });
+	} catch {
+		return undefined;
 	}
-	if (escaped || quote !== undefined) return undefined;
-	flush();
 	if (names.length === 0 || names.some(name => name.length === 0)) return undefined;
 	return names;
 }

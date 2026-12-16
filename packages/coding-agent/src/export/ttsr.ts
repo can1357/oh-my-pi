@@ -612,6 +612,11 @@ export class TtsrManager {
 		for (const name of ruleNames) this.#heldUntilStreamEnd.add(name);
 	}
 
+	/** The held stream ended: rules {@link holdUntilStreamEnd} kept back match new output again. */
+	releaseHeldRules(): void {
+		this.#heldUntilStreamEnd.clear();
+	}
+
 	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
 	#canTrigger(rule: Rule): boolean {
 		if (this.#suspended?.(rule) || this.#heldUntilStreamEnd.has(rule.name)) return false;
@@ -971,7 +976,8 @@ export class TtsrManager {
 				});
 			}
 		}
-		return matches;
+		// A `/ttsr suspend` may land while the matcher awaits: what it suspends now must not fire.
+		return matches.filter(rule => this.#canTrigger(rule));
 	}
 
 	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
@@ -1186,7 +1192,7 @@ export class TtsrManager {
 	resetBuffer(): void {
 		this.#buffers.clear();
 		this.#lastAstSnapshots.clear();
-		this.#heldUntilStreamEnd.clear();
+		this.releaseHeldRules();
 	}
 
 	/** Clear only one tool stream's transient matcher state. */
