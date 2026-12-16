@@ -199,6 +199,8 @@ const MIN_BAR_ROOM = 16;
 const MIN_VALUE_PLOT = 200;
 /** Least plot width a stacked chart keeps beside its label column and total rail. */
 const MIN_STACKED_PLOT = 80;
+/** Least plot width a line chart keeps beside its tick and end-label gutters. */
+const MIN_LINE_PLOT = 80;
 /** Most a signed plot's figure column may take on either side of the plot, as a share of the viewport. */
 const SIGNED_FIGURE_SHARE = 1 / 4;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
@@ -2476,10 +2478,16 @@ function drawTimeline(spec: RenderSpec): Layer {
 	// Axis over the strip: tick labels and short ticks, the strip itself the baseline.
 	const unit = duration ? (to >= 7200 ? 3600 : to >= 120 ? 60 : 1) : 1;
 	const step = niceStep(span / unit / 5) * unit;
-	for (const tick of stepTicks(Math.ceil(from / step) * step, to + 1e-9, step)) {
+	const ticks = stepTicks(Math.ceil(from / step) * step, to + 1e-9, step);
+	const tickLabels = ticks.map(tick => formatValue(Number(tick.toPrecision(12)), entry.dim, entry.unit, to));
+	const widest = Math.max(0, ...tickLabels.map(label => measure(label, TICK_SIZE)));
+	const tickGap = ((right - left) / span) * step;
+	const labelEvery = Math.max(1, Math.ceil((widest + 4) / Math.max(1, tickGap)));
+	for (const [index, tick] of ticks.entries()) {
 		const x = at(tick);
-		const label = formatValue(Number(tick.toPrecision(12)), entry.dim, entry.unit, to);
+		const label = tickLabels[index]!;
 		parts.push(rule(x, 12, x, stripTop - 2));
+		if (index % labelEvery !== 0) continue;
 		// The first tick sits at the margin: its label starts there rather than hanging off the canvas.
 		const edge = x - measure(label, TICK_SIZE) / 2 < 2;
 		parts.push(
@@ -3749,6 +3757,8 @@ const MAX_SLOPE_HEIGHT = 300;
 const MAX_SLOPE_LABEL = 230;
 /** Least plot width between a slope chart's stage gutters. */
 const MIN_SLOPE_PLOT = 80;
+/** Least horizontal room a slope stage heading takes before the viewport is rejected. */
+const MIN_SLOPE_HEADING_GAP = 24;
 
 /** Categories ending on one figure at a stage, labelled once (`haiku, gemini, glm  2`). */
 interface StageLabel {
@@ -3825,6 +3835,12 @@ function drawSlope(spec: RenderSpec): Layer {
 	const x0 = PAD + leftWidth + 12;
 	const x1 = spec.width - PAD - rightWidth - 12;
 	requireChartWidth(spec.width, spec.width - (x1 - x0) + MIN_SLOPE_PLOT, "this slope chart's stage labels and plot");
+	const stageGap = (x1 - x0) / (series.length - 1);
+	requireChartWidth(
+		spec.width,
+		spec.width - (x1 - x0) + (series.length - 1) * MIN_SLOPE_HEADING_GAP,
+		"this slope chart's stage headings",
+	);
 	const xs = series.map((_, index) => x0 + (index / (series.length - 1)) * (x1 - x0));
 	const plotTop = 30;
 	const plotHeight = Math.min(MAX_SLOPE_HEIGHT, Math.max(MIN_SLOPE_HEIGHT, categories.length * SLOPE_ROW));
@@ -3835,7 +3851,13 @@ function drawSlope(spec: RenderSpec): Layer {
 	const parts: string[] = [];
 	series.forEach((entry, index) => {
 		parts.push(rule(xs[index]!, plotTop - 10, xs[index]!, plotBottom + 6));
-		parts.push(text(xs[index]!, 8, clip(entry.name, 24), { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
+		parts.push(
+			text(xs[index]!, 8, fitText(entry.name, stageGap, TICK_SIZE), {
+				size: TICK_SIZE,
+				fill: "muted",
+				anchor: "middle",
+			}),
+		);
 	});
 	// Lines first, emphasized ones last so they cross over the rest; dots over every line.
 	const order = categories.map((_, at) => at).sort((a, b) => Number(strong.has(a)) - Number(strong.has(b)));
@@ -4336,6 +4358,11 @@ function drawLine(spec: RenderSpec): Layer {
 	);
 	const left = PAD + tickWidth + 8;
 	const right = spec.width - PAD - Math.min(direct ? 230 : 120, endWidth + 10);
+	requireChartWidth(
+		spec.width,
+		left + PAD + (spec.width - PAD - right) + MIN_LINE_PLOT,
+		"this line chart's tick and end-label gutters",
+	);
 	const xScale = x
 		? valueScale(x.values, left, right, { zero: false })
 		: {

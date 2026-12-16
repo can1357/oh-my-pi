@@ -1313,4 +1313,102 @@ describe("chart width", () => {
 			else expect(x + nameWidth + totalWidth).toBeLessThanOrEqual(320);
 		}
 	});
+
+	it("rejects a line viewport whose tick and end-label gutters leave no plot", () => {
+		const table = analyzeTable(
+			["Date", "Buffer retained", "Heap retained"],
+			[
+				["2026-01-01", "-950.00 ± 10.00 MiB", "-960.00 ± 10.00 MiB"],
+				["2026-01-02", "-960.00 ± 10.00 MiB", "-970.00 ± 10.00 MiB"],
+				["2026-01-03", "-970.00 ± 10.00 MiB", "-980.00 ± 10.00 MiB"],
+				["2026-01-04", "-980.00 ± 10.00 MiB", "-990.00 ± 10.00 MiB"],
+				["2026-01-05", "-1000.00 ± 10.00 MiB", "-995.00 ± 10.00 MiB"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("line");
+		const spec = buildChart(table, plan)!;
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 402 });
+		expect(svg).toContain('viewBox="0 0 402 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		expect(outside(svg)).toEqual([]);
+	});
+
+	it("fits slope stage headings to the available stage spacing", () => {
+		const table = analyzeTable(
+			["Model", "Baseline", "Iteration 1", "Iteration 2", "Iteration 3"],
+			[
+				["Alpha", "10 ms", "8 ms", "6 ms", "4 ms"],
+				["Beta", "12 ms", "11 ms", "9 ms", "7 ms"],
+				["Gamma", "14 ms", "13 ms", "12 ms", "11 ms"],
+				["Delta", "15 ms", "16 ms", "17 ms", "18 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("slope");
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec, { width: 366 });
+		expect(svg).toContain('viewBox="0 0 366 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		expect(outside(svg)).toEqual([]);
+		const headings = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+			.filter(({ attrs }) => attrs.includes('text-anchor="middle"') && attrs.includes('font-size="11"'))
+			.map(({ attrs, content }) => ({ x: Number(/x="([\d.]+)"/.exec(attrs)![1]), content }));
+		const advances: Record<string, number> = {
+			B: 0.69,
+			a: 0.64,
+			s: 0.4,
+			e: 0.36,
+			l: 0.98,
+			i: 0.28,
+			n: 0.62,
+			I: 0.3,
+			t: 0.64,
+			r: 0.53,
+			o: 0.64,
+			"…": 1,
+		};
+		const width = (text: string) => [...text].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		for (const [at, heading] of headings.entries()) {
+			if (at === 0) continue;
+			const previous = headings[at - 1]!;
+			expect(heading.x - previous.x).toBeGreaterThanOrEqual(
+				(width(heading.content) + width(previous.content)) / 2 - 0.01,
+			);
+		}
+	});
+
+	it("thins timeline tick labels to fit the remaining plot width", () => {
+		const table = analyzeTable(
+			["Phase", "Duration"],
+			[
+				["Setup", "90 ms"],
+				["Work", "180 ms"],
+				["Cleanup", "270 ms"],
+				["Verify", "360 ms"],
+				["Total", "900.00 ± 100.00 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("timeline");
+		const spec = buildChart(table, plan)!;
+		const ticks = (width: number) =>
+			[...renderChartSvg(spec, { width }).matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
+				.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+				.filter(({ attrs, content }) => attrs.includes('font-size="11"') && /^\d[\d,.]*ms$/.test(content))
+				.map(({ attrs, content }) => ({ x: Number(/x="([\d.]+)"/.exec(attrs)![1]), content }));
+		const narrow = ticks(320);
+		expect(narrow.length).toBeLessThan(5);
+		expect(narrow.length).toBeGreaterThan(0);
+		for (const [at, tick] of narrow.entries()) {
+			if (at === 0) continue;
+			const previous = narrow[at - 1]!;
+			const width = (text: string) =>
+				[...text].reduce((sum, char) => sum + (char === "m" ? 0.99 : char === "s" ? 0.64 : 0.64), 0) * 11;
+			expect(tick.x - previous.x).toBeGreaterThanOrEqual((width(tick.content) + width(previous.content)) / 2 - 0.01);
+		}
+		expect(ticks(720)).toHaveLength(5);
+	});
 });
