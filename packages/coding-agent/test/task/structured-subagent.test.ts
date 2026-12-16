@@ -887,7 +887,7 @@ describe("per-call model preflight", () => {
 	it("settles a canceled role call while model discovery is still running", async () => {
 		mockDiscovery(AGENT);
 		const perCall = perCallSession({ config: REVIEW });
-		Object.assign(perCall.modelRegistry!, { awaitBackgroundRefresh: () => new Promise<void>(() => {}) });
+		Object.assign(perCall.modelRegistry!, { awaitBackgroundRefresh: () => Promise.withResolvers<void>().promise });
 		const controller = new AbortController();
 		const pending = resolveEffectiveSubagentPolicy(
 			request({ session: perCall, perCallModel: "@review", signal: controller.signal }),

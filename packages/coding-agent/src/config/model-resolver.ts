@@ -26,7 +26,7 @@ import type { ModelSpeed } from "./service-tier";
 
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -2059,6 +2059,10 @@ export function sessionModelDiscoveryProviders(
  * `exactOnly` lists (per-call `model` candidates) walk their own candidates
  * for working credentials even without a parent pattern, matching each one
  * exactly; they never fall back to a model outside the list.
+ *
+ * `getApiKey` is the key callback the child session will use (an SDK host's
+ * own resolver). When set, credentials are probed through it instead of the
+ * registry, so the probe judges the same credential source the child calls.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2066,7 +2070,11 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: {
+		exactOnly?: boolean;
+		allowedProvider?: string | null;
+		getApiKey?: (model: Model<Api>) => Promise<ApiKey | undefined> | ApiKey | undefined;
+	},
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -2097,16 +2105,19 @@ export async function resolveModelOverrideWithAuthFallback(
 
 	// A pool-restricted session throws when none of its accounts can serve a provider: that candidate
 	// just has no working credentials, and the restriction itself stays in force for the session.
-	const keyFor = async (model: Model<Api>): Promise<string | undefined> => {
+	const credentialFor = async (model: Model<Api>): Promise<"authenticated" | "keyless" | "missing"> => {
+		let key: ApiKey | undefined;
 		try {
-			return await modelRegistry.getApiKey(model, sessionId);
+			key = options?.getApiKey ? await options.getApiKey(model) : await modelRegistry.getApiKey(model, sessionId);
 		} catch (error) {
-			if (error instanceof MissingApiKeyError) return undefined;
+			if (error instanceof MissingApiKeyError) return "missing";
 			throw error;
 		}
+		// A host resolver function settles the key per request; supplying one is the credential.
+		if (typeof key === "function" || isAuthenticated(key)) return "authenticated";
+		return key === kNoAuth ? "keyless" : "missing";
 	};
-	const primaryKey = await keyFor(primary.model);
-	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
+	if ((await credentialFor(primary.model)) !== "missing") {
 		return { ...primary, authFallbackUsed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
@@ -2117,8 +2128,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	for (const pattern of candidatePatterns) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await keyFor(candidate.model);
-		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
+		if ((await credentialFor(candidate.model)) !== "missing") {
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
@@ -2133,7 +2143,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (modelsAreEqual(fallback.model, primary.model)) {
 		return { ...primary, authFallbackUsed: false };
 	}
-	if (!isAuthenticated(await keyFor(fallback.model))) {
+	if ((await credentialFor(fallback.model)) !== "authenticated") {
 		return { ...primary, authFallbackUsed: false };
 	}
 

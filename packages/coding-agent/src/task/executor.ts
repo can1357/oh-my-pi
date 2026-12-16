@@ -5762,7 +5762,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					probeScope?.registry(modelRegistry) ?? modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{ exactOnly: !!options.perCallModelGrants, allowedProvider, getApiKey: options.getApiKey },
 				).finally(() => probeScope?.release()),
 			);
 			if (cfgOffline.get(settings) && !model) {

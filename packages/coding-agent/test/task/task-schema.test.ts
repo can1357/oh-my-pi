@@ -185,7 +185,7 @@ describe("task spawn validation", () => {
 			modelRegistry: {
 				getAll: () => [target],
 				getAvailable: () => [target],
-				awaitBackgroundRefresh: () => new Promise<void>(() => {}),
+				awaitBackgroundRefresh: () => Promise.withResolvers<void>().promise,
 				isBackgroundRefreshPending: () => true,
 			},
 		});

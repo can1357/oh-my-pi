@@ -695,6 +695,25 @@ describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
 		);
 		expect(resolved.model).toBe(later);
 	});
+
+	test("probes candidates through the child's host key callback, not the registry", async () => {
+		const [primary, later] = mockModels;
+		const registryKey = vi.fn(async (model: Model, _sessionId?: string) => {
+			throw new Error(`registry OAuth refresh failed for ${model.provider}`);
+		});
+		const hostKey = vi.fn((model: Model) => (model === later ? "host-key" : undefined));
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey: registryKey },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: hostKey },
+		);
+		expect(resolved.model).toBe(later);
+		expect(registryKey).not.toHaveBeenCalled();
+		expect(hostKey.mock.calls.map(([model]) => model)).toEqual([primary, later]);
+	});
 });
 
 describe("resolveModelOverrideWithAuthFallback", () => {
