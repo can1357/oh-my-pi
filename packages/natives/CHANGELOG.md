@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- On Windows, moving the agent cursor over a window no longer dismisses its annotations or prevents new ones from appearing ([#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz))
 - The `diff` builtin accepts options between its two file operands, such as `diff -u --label a one.txt --label b -` ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm))
 - Fixed Windows `computer` clicks on a WPF button behind other windows being refused or rerun in takeover: unless another window covers the point, the click runs the button's `Click` through its default action and leaves the window behind, as `press()` does ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz))
 
