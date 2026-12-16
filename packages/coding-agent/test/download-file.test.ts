@@ -67,4 +67,22 @@ describe("tool asset downloads", () => {
 		// Four attempts, each cut after its first chunk instead of buffering the 64 MiB page.
 		expect(pulled).toBeLessThan(16 * chunk.length);
 	});
+
+	it("cuts a capped retryable error body without awaiting a cancellation that never settles", async () => {
+		using tempDir = TempDir.createSync("@omp-tool-download-retry-cancel-");
+		const fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new Uint8Array(64 * 1024 + 1));
+					},
+					cancel: () => new Promise<void>(() => {}),
+				}),
+				{ status: 503, headers: { "retry-after": "0" } },
+			);
+
+		await expect(
+			downloadFile("https://example.test/tool.bin", tempDir.join("tool.bin"), { maxBytes: 1024, fetch }),
+		).rejects.toThrow("Failed to download: 503");
+	});
 });

@@ -9,9 +9,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, FetchInput } from "../blob-broker/uploader-runtime";
-import { DownloadRefusedError, DownloadTooLargeError, downloadFile, readPrefix } from "../downloads/file";
+import { DownloadRefusedError, DownloadTooLargeError, downloadFile } from "../downloads/file";
 import { ToolError } from "../tools/tool-errors";
 import { parseXUrl, xHandle } from "../web/x";
 import { readUrlHref } from "../tools/details/fetch";
@@ -196,7 +197,7 @@ async function fetchMediaFollowing(
 		const response = await fetchImpl(current, { ...init, redirect: "manual" });
 		const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
 		if (location === null) return { response, url: current };
-		await response.body?.cancel().catch(() => undefined);
+		void response.body?.cancel().catch(() => undefined);
 		if (hops >= MAX_MEDIA_REDIRECTS)
 			throw new DownloadRefusedError(`the media of ${post.url} redirects too many times`);
 		current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
@@ -299,10 +300,10 @@ async function localizeHls(
 			deps,
 		);
 		if (!response.ok || !response.body) {
-			await response.body?.cancel().catch(() => undefined);
+			void response.body?.cancel().catch(() => undefined);
 			throw new Error(`${new URL(remote).host} answered HTTP ${response.status} for the playlist`);
 		}
-		const bytes = await readPrefix(response.body, Math.min(MAX_HLS_PLAYLIST_BYTES, budget) + 1);
+		const { bytes } = (await readBoundedBody(response, Math.min(MAX_HLS_PLAYLIST_BYTES, budget) + 1, { signal }))!;
 		if (bytes.length > budget) throw tooLarge(post, maxBytes);
 		if (bytes.length > MAX_HLS_PLAYLIST_BYTES) throw new Error(`the playlist of ${post.url} is too large`);
 		// Charged before its entries are fetched, so a deep or wide manifest runs out of budget before it descends.
@@ -336,7 +337,7 @@ async function fetchJson(url: string, signal: AbortSignal | undefined, deps: Soc
 		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 	});
 	if (!response.ok) {
-		await response.body?.cancel().catch(() => undefined);
+		void response.body?.cancel().catch(() => undefined);
 		throw new Error(`${new URL(url).host} answered HTTP ${response.status}`);
 	}
 	return response.json();

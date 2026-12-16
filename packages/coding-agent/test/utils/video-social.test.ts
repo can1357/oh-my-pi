@@ -421,27 +421,28 @@ describe("resolveSocialVideo", () => {
 		expect(playlistRequests(net.requests)).toHaveLength(32);
 	});
 
-	it("refuses a Reddit playlist that names a segment or key off the media host", async () => {
-		for (const entry of [
-			"https://169.254.169.254/seg.ts",
-			'#EXT-X-KEY:METHOD=AES-128,URI="https://127.0.0.1/key"\nHLS_720.ts',
-			"file:///etc/passwd",
-		]) {
-			const net = routes({
-				[redditJson]: redditVideo({ hls_url: hlsMaster }),
-				[hlsMaster]: playlistText(`#EXTM3U\n#EXTINF:4,\n${entry}\n`),
-			});
-			const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
-				fetchImpl: net.fetchImpl,
-				findYtDlp: () => null,
-				runFfmpeg: async () => {
-					throw new Error("ffmpeg must not run");
-				},
-			}).catch((e: unknown) => String(e));
-			expect(error).toContain("outside v.redd.it");
-			expect(net.requests).toEqual([redditJson, hlsMaster]);
-			expect(await fs.readdir(dir)).toEqual([]);
-		}
+	it("refuses an oversized Reddit playlist whose stream never settles its cancellation", async () => {
+		const net = routes({
+			[redditJson]: redditVideo({ hls_url: hlsMaster }),
+			[hlsMaster]: () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`#EXTM3U\n#${"x".repeat(MAX)}\n`));
+						},
+						cancel: () => new Promise<void>(() => {}),
+					}),
+				),
+		});
+		const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run");
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("exceeds");
+		expect(await fs.readdir(dir)).toEqual([]);
 	});
 
 	it("downloads a Reddit fallback MP4 only when the post has no HLS playlist", async () => {

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { fetchWithRetry, isRetryableStatus, ptree } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 
 const TOOL_DOWNLOAD_TIMEOUT_MS = 120_000;
 
@@ -86,24 +87,6 @@ export interface DownloadFileOptions {
 /** The most of a retryable error body a capped download keeps for the retry hint (`Retry-After`, error text). */
 const RETRY_BODY_MAX_BYTES = 64 * 1024;
 
-/** At most `limit` bytes from the start of `body`; the rest is cancelled unread. */
-export async function readPrefix(body: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array> {
-	const reader = body.getReader();
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	try {
-		while (size < limit) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			chunks.push(value.subarray(0, limit - size));
-			size += Math.min(value.byteLength, limit - size);
-		}
-	} finally {
-		await reader.cancel().catch(() => {});
-	}
-	return Buffer.concat(chunks);
-}
-
 /**
  * Download a tool asset without handing the streaming Response to Bun.write.
  * Transient failures (5xx, 408, 429, network errors) are retried within `timeoutMs`; a {@link DownloadRefusedError}
@@ -120,7 +103,9 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 			: async (input, init) => {
 					const response = await fetch(input, init);
 					if (!isRetryableStatus(response.status) || !response.body) return response;
-					return new Response(await readPrefix(response.body, RETRY_BODY_MAX_BYTES), {
+					// Never awaits the cancellation of the rest, which a misbehaving stream may never settle.
+					const prefix = await readBoundedBody(response, RETRY_BODY_MAX_BYTES, { signal: downloadSignal });
+					return new Response(prefix?.bytes, {
 						status: response.status,
 						statusText: response.statusText,
 						headers: response.headers,
@@ -144,7 +129,7 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 		const total = Number.isFinite(length) && length > 0 ? length : undefined;
 		const tooLarge = () => new DownloadTooLargeError(`Download exceeds ${maxBytes} bytes: ${url}`);
 		if (maxBytes !== undefined && total !== undefined && total > maxBytes) {
-			await response.body.cancel().catch(() => {});
+			void response.body.cancel().catch(() => {});
 			throw tooLarge();
 		}
 		let loaded = 0;
