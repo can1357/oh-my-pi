@@ -140,6 +140,10 @@ export class BashRunner {
 					isSessionCurrent: () => this.#host.sessionManager.getSessionId() === target.sessionId,
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
+					allocateArtifact: async () => {
+						const destination = target.destination ?? (await target.pending);
+						return (await destination?.manager.allocateArtifactPath()) ?? {};
+					},
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
 					env: {
 						...shellEnv,

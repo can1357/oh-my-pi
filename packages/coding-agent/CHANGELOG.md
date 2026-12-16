@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Truncated output from user-entered `!` commands and direct RPC `bash` now has a session log, linked in the TUI and identified by `artifactId` in RPC ([#23205](https://github.com/can1357/oh-my-pi/issues/23205)).
 - The Eval tool description says that images a nested `tool.<name>()` call returns attach when the call returns, even without printing ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm))
 - A daemon upgrade no longer stalls when an omp process stops reading (for example one suspended with Ctrl-Z); the stalled daemon refused every request, so `/new`, `/fork` and `/wt` failed with `Session lease claim timed out` until it was killed.
 - `/new`, `/fork` and `/wt` no longer fail while the daemon restarts: the session opens at once and takes its lease from the restarted daemon.
