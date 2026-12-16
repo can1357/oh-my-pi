@@ -2,24 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getMemoryRoot, startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
 import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { expectedScopeKey } from "../helpers/memory-scope";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import { initRepository, linkWorktree } from "../helpers/worktree-layout";
 
-function answer(payload: object): AssistantMessage {
-	return {
-		stopReason: "end_turn",
-		content: [{ type: "text", text: JSON.stringify(payload) }],
-		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
-	} as unknown as AssistantMessage;
-}
+const answer = (payload: object) => createAssistantMessage(JSON.stringify(payload));
 
 describe("memory startup takes in the threads an older version filed under a worktree path", () => {
 	let temp: TempDir;

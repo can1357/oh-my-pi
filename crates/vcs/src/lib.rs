@@ -341,7 +341,7 @@ fn detect_with_backends(
 	match discover_git(dir)? {
 		Some(repo)
 			if is_strict_descendant(repo.root(), jj.root())
-				|| (!prefer_jj_tie && repo.root() == jj.root()) =>
+				|| (!prefer_jj_tie && !is_strict_descendant(jj.root(), repo.root())) =>
 		{
 			Ok(Some(Repo::Git(Arc::new(repo))))
 		},
@@ -553,6 +553,27 @@ mod tests {
 		fs::create_dir_all(jj_inner.join(".jj/repo")).unwrap();
 		assert!(matches!(detect(&jj_inner).unwrap(), Some(Repo::Jj(_))));
 		assert!(matches!(detect_for_display(&jj_inner).unwrap(), Some(Repo::Jj(_))));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn detection_prefers_a_resolved_git_root_over_an_unrelated_spelled_jj_root() {
+		let temp = tempfile::tempdir().unwrap();
+		let jj = temp.path().join("jj");
+		let git = temp.path().join("other-git");
+		fs::create_dir_all(jj.join(".jj/repo")).unwrap();
+		fs::create_dir_all(git.join("src")).unwrap();
+		init_git(&git);
+		let link = jj.join("link");
+		std::os::unix::fs::symlink(git.join("src"), &link).unwrap();
+
+		for found in [detect(&link), detect_with_git_dirs(&link)] {
+			let found = found.unwrap().expect("resolved Git repository");
+			assert!(
+				matches!(&found, Repo::Git(repo) if repo.root() == git),
+				"unrelated spelled jj root displaced resolved Git: {found:?}"
+			);
+		}
 	}
 
 	#[test]
