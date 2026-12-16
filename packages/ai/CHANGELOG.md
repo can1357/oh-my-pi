@@ -11,6 +11,7 @@
 ### Fixed
 
 - Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
+- Antigravity CLI turns no longer fail with "requested a tool outside the active step" when agy's tool-call notification arrives more than 2 seconds after the call itself; the error now names which check rejected the call
 - OpenAI "your prompt was flagged as potentially violating our usage policy" refusals now end the request instead of being resent, including when a gateway relays them as a 5xx ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
