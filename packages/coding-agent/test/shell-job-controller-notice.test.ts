@@ -73,7 +73,7 @@ describe("shell job notices for redirect-only jobs", () => {
 		"completion notice carries no redirected file content",
 		async () => {
 			const { dir, row, waitForFileLines, notice, cleanup } = await redirectedJob(
-				`(printf '${SECRET}\\n' > out.txt; until test -e finish; do sleep 0.02; done) & echo started`,
+				`(printf 'redirected-%s\\n' secret-22911 > out.txt; until test -e finish; do sleep 0.02; done) & echo started`,
 			);
 			try {
 				await waitForFileLines();
@@ -93,7 +93,7 @@ describe("shell job notices for redirect-only jobs", () => {
 		"cancellation notice carries no redirected file content",
 		async () => {
 			const { manager, row, waitForFileLines, notice, cleanup } = await redirectedJob(
-				`(printf '${SECRET}\\n' > out.txt; sleep 30) & echo started`,
+				`(printf 'redirected-%s\\n' secret-22911 > out.txt; sleep 30) & echo started`,
 			);
 			try {
 				await waitForFileLines();
