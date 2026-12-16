@@ -170,7 +170,7 @@ import {
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 } from "./session-storage";
-import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { parseTitleSlotLine, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	additionalWorkspaceDirectories,
 	normalizeSessionWorkspace,
@@ -647,7 +647,7 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 }
 
 /** Complete incomplete assistant usage in loaded history; returns how many messages were repaired. */
-function normalizeLoadedUsage(entries: SessionEntry[]): number {
+function normalizeLoadedUsage(entries: readonly FileEntry[]): number {
 	let repaired = 0;
 	for (const entry of entries) {
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
@@ -1252,7 +1252,15 @@ interface SessionManagerStateSnapshot {
 	expectedDiskSize: number | null;
 	journalGeneration: number | undefined;
 	publishedIdentity:
-		| { ino: bigint; dev: bigint; entryCount: number; loadedSlot?: string; mtimeNs?: bigint }
+		| {
+				ino: bigint;
+				dev: bigint;
+				entryCount: number;
+				header: SessionHeader;
+				loadedSlot?: string;
+				mtimeNs?: bigint;
+				adoptedLeaf?: string | null;
+		  }
 		| undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1295,6 +1303,7 @@ interface SessionBodyStamp {
 	entries: readonly SessionEntry[];
 	entryCount: number;
 	lastEntry: SessionEntry | undefined;
+	adoptedLeaf?: string | null;
 	revision: number;
 	/** Serialized title slot and header lines. */
 	prefix: string;
@@ -1747,7 +1756,9 @@ export class SessionManager {
 		const map = (value: string): string => remapMovePath(value, paths);
 		if (this.#sessionFile) {
 			this.#sessionFile = map(this.#sessionFile);
+			const loadedSlot = this.#publishedIdentity?.loadedSlot;
 			this.#recordJournalBaseline(this.#sessionFile);
+			if (this.#publishedIdentity) this.#publishedIdentity.loadedSlot = loadedSlot;
 			this.#expectedDiskSize = this.#storage.existsSync(this.#sessionFile)
 				? this.#storage.statSync(this.#sessionFile).size
 				: null;
@@ -1882,7 +1893,10 @@ export class SessionManager {
 				const slot = peekFileSync(this.#sessionFile, SESSION_TITLE_SLOT_BYTES, bytes =>
 					new TextDecoder().decode(bytes),
 				);
-				if (slot !== baseline.loadedSlot) return "replaced";
+				if (slot !== baseline.loadedSlot) {
+					const parsed = parseTitleSlotLine(slot);
+					if (!parsed || serializeTitleSlot(parsed) !== baseline.loadedSlot) return "replaced";
+				}
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
@@ -1923,13 +1937,22 @@ export class SessionManager {
 		);
 	}
 
+	#matchesJournalHeader({ entries, invalidHeader, titleSlot }: SessionLoadResult): boolean {
+		const header = entries[0];
+		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return false;
+		const baseline = this.#publishedIdentity?.header ?? this.#header;
+		if (!titleSlot) return !this.#hasTitleSlot && Bun.deepEquals(header, baseline);
+		if (!this.#hasTitleSlot || serializeTitleSlot(titleSlot) !== this.#titleSlotLine()) return false;
+		return Bun.deepEquals(header, { ...baseline, title: header.title, titleSource: header.titleSource });
+	}
+
 	/** The entries the journal holds that this manager does not, or undefined on divergence. */
 	#foreignEntriesIn(snapshot: string | Buffer): SessionEntry[] | undefined {
 		const content = typeof snapshot === "string" ? snapshot : snapshot.toString("utf8");
-		const { entries, invalidHeader, titleSlot } = parseSessionContent(content);
-		const header = entries[0];
-		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
-		if (titleSlot && !content.startsWith(this.#titleSlotLine())) return undefined;
+		const parsed = parseSessionContent(content);
+		if (!this.#matchesJournalHeader(parsed)) return undefined;
+		const { entries } = parsed;
+		normalizeLoadedUsage(entries);
 		const current = this.#sessionFile && this.#journalIdentity(this.#sessionFile);
 		const replaced =
 			current &&
@@ -1978,6 +2001,7 @@ export class SessionManager {
 		}
 		this.#index.setLeaf(leaf);
 		if (this.#sessionFile) this.#recordJournalBaseline(this.#sessionFile, retained + adopted);
+		if (adopted && !pending && this.#publishedIdentity) this.#publishedIdentity.adoptedLeaf = leaf;
 		this.#expectedDiskSize = diskSize;
 		if (adopted > 0)
 			logger.warn("Kept session entries another writer added", { sessionFile: this.#sessionFile, adopted });
@@ -2428,12 +2452,17 @@ export class SessionManager {
 		);
 	}
 
-	#recordJournalBaseline(file: string, entryCount = this.#entries.length): void {
+	#recordJournalBaseline(
+		file: string,
+		entryCount = this.#entries.length,
+		header = this.#publishedIdentity?.header ?? this.#header,
+	): void {
 		const identity = this.#journalIdentity(file);
 		this.#publishedIdentity = identity && {
 			ino: identity.ino,
 			dev: identity.dev,
 			mtimeNs: identity.mtimeNs,
+			header: { ...header },
 			entryCount,
 		};
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
@@ -2467,8 +2496,13 @@ export class SessionManager {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
 	}
 
-	#recordFullRewrite(sessionFile: string, bytes: number, { entryCount, lastEntry }: SessionBodyStamp): void {
-		this.#recordJournalBaseline(sessionFile, entryCount);
+	#recordFullRewrite(
+		sessionFile: string,
+		bytes: number,
+		{ entryCount, lastEntry, adoptedLeaf }: SessionBodyStamp,
+	): void {
+		if (lastEntry && adoptedLeaf !== undefined) lastEntry.activeLeafId = adoptedLeaf;
+		this.#recordJournalBaseline(sessionFile, entryCount, this.#header);
 		this.#landedRewrite = { sessionFile, entryCount, lastEntry };
 		this.#expectedDiskSize = bytes;
 		this.#unpublishedRefusedRewrite = false;
@@ -2533,6 +2567,8 @@ export class SessionManager {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
 		const entries = this.#entries;
+		const adoptedLeaf =
+			this.#publishedIdentity?.entryCount === entries.length ? this.#publishedIdentity.adoptedLeaf : undefined;
 		const lines: SessionLine[] = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		// A fork's history is its source's: copy those lines, serializing only entries recorded since.
@@ -2552,7 +2588,12 @@ export class SessionManager {
 		withLoopPhase("session.rewrite", () =>
 			readColdTransiently(() => {
 				for (let index = first; index < entries.length; index++) {
-					const line = this.#lineFor(entries[index]);
+					const entry = entries[index];
+					const line = this.#lineFor(
+						adoptedLeaf !== undefined && index === entries.length - 1
+							? { ...entry, activeLeafId: adoptedLeaf }
+							: entry,
+					);
 					bytes += Buffer.byteLength(line, "utf8");
 					lines.push(line);
 				}
@@ -2562,6 +2603,7 @@ export class SessionManager {
 			entries,
 			entryCount: entries.length,
 			lastEntry: entries.at(-1),
+			adoptedLeaf,
 			revision: this.#bodyRevision,
 			prefix: titleLine + headerLine,
 		};
@@ -3090,9 +3132,11 @@ export class SessionManager {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.readTextSync) return false;
 		const content = this.#storage.readTextSync(file);
-		if (!content.endsWith("\n") || !content.startsWith(this.#titleSlotLine() + this.#lineFor(this.#header)))
-			return false;
-		const { entries, malformedRecords } = parseSessionContent(content);
+		if (!content.endsWith("\n")) return false;
+		const parsed = parseSessionContent(content);
+		if (!this.#matchesJournalHeader(parsed)) return false;
+		const { entries, malformedRecords } = parsed;
+		normalizeLoadedUsage(entries);
 		const retained = this.#entries.length - pending.length;
 		if (malformedRecords || entries.length < retained + 1) return false;
 		const requireSamePrefix = !this.#claimRebound();
@@ -3986,6 +4030,7 @@ export class SessionManager {
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
 		this.#publishedIdentity = loaded.sourceIdentity && {
 			...loaded.sourceIdentity,
+			header: { ...header },
 			entryCount: this.#entries.length,
 			loadedSlot: titleSlot && serializeTitleSlot(titleSlot),
 		};

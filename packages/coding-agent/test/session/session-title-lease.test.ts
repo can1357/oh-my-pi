@@ -109,6 +109,42 @@ describe("queued session titles across lease loss", () => {
 		30_000,
 	);
 
+	it.each(["clone", "reopen", "restored", "long title"])(
+		"keeps an in-place rename on its journal for a %s writer",
+		async mode => {
+			const owner = SessionManager.create(dirs.cwd);
+			let writer = owner;
+			try {
+				await owner.setSessionName("earlier name", "auto");
+				await owner.ensureOnDisk();
+				const file = owner.getSessionFile()!;
+				const id = owner.getSessionId();
+				const title = mode === "long title" ? "제목".repeat(100) : "updated title";
+				expect(await owner.setSessionName(title, "user")).toBe(true);
+				await owner.flush();
+				const original = await Bun.file(file).text();
+				if (mode === "clone") writer = owner.cloneCurrentSession();
+				else if (mode === "restored") owner.restoreState(owner.captureState());
+				else await owner.close();
+				const notices: SessionPersistenceNotice[] = [];
+				writer.onPersistenceNotice(notice => notices.push(notice));
+				const next = writer.appendMessage({ role: "user", content: "after rename", timestamp: 2 });
+				await writer.flush();
+				expect(writer.getSessionFile()).toBe(file);
+				expect(writer.getSessionId()).toBe(id);
+				expect(notices).toEqual([]);
+				const saved = await Bun.file(file).text();
+				expect(saved.startsWith(original)).toBe(true);
+				const parsed = parseSessionContent(saved);
+				expect(parsed.entries.at(-1)).toMatchObject({ id: next, message: { content: "after rename" } });
+				expect(parsed.entries.at(-2)).toMatchObject({ type: TITLE_CHANGE_ENTRY_TYPE, title, source: "user" });
+			} finally {
+				if (writer !== owner) await writer.close();
+				await owner.close();
+			}
+		},
+	);
+
 	it.each(["in-place", "full rewrite"])("does not acknowledge a title still queued at seal: %s", async mode => {
 		const manager = SessionManager.create(dirs.cwd);
 		await manager.ensureOnDisk();

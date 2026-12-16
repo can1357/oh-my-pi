@@ -637,6 +637,71 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		},
 	);
 
+	it.each(["rewrite", "append"])("keeps a peer's non-title header changes intact during %s", async operation => {
+		using dir = TempDir.createSync("omp-new-workspace-");
+		const { file, sessionId } = await createSession(dir.path());
+		const reader = await openFile(file, dir.path());
+		const lines = (await fs.readFile(file, "utf8")).split("\n");
+		lines[1] = JSON.stringify({ ...JSON.parse(lines[1]), additionalDirectories: [dir.join("other")] });
+		const changed = lines.join("\n");
+		await fs.writeFile(file, changed);
+		try {
+			if (operation === "append") reader.appendMessage(userTurn("local"));
+			else await reader.rewriteEntries();
+			await reader.flush();
+			expect(await fs.readFile(file, "utf8")).toBe(changed);
+			expect(reader.getHeader()?.continuationOf).toBe(sessionId);
+		} finally {
+			await reader.close();
+		}
+	});
+
+	it.each(["legacy", "reordered slot", "reordered header", "moved project"])(
+		"recognizes its own journal metadata after %s",
+		async mode => {
+			using dir = TempDir.createSync("omp-journal-layout-");
+			const { file } = await createSession(dir.path());
+			const lines = (await fs.readFile(file, "utf8")).split("\n");
+			if (mode === "legacy") lines.shift();
+			else if (mode !== "moved project") {
+				const index = mode === "reordered slot" ? 0 : 1;
+				lines[index] = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(lines[index])).reverse()));
+			}
+			await fs.writeFile(file, lines.join("\n"));
+			const reader = await openFile(file, dir.path());
+			let journal = file;
+			try {
+				if (mode === "moved project") {
+					const dest = dir.join("moved");
+					await fs.mkdir(dest);
+					journal = path.join(dest, path.basename(file));
+					await reader.freezeProjectJournal();
+					try {
+						await fs.rename(file, journal);
+						reader.adoptProjectJournal([{ from: dir.path(), to: dest }]);
+					} finally {
+						reader.thawProjectJournal();
+					}
+				}
+				const peer = {
+					type: "message",
+					id: "other",
+					parentId: reader.getLeafId(),
+					timestamp: "2026-01-01T00:00:00Z",
+					message: userTurn("peer turn"),
+				};
+				await fs.appendFile(journal, JSON.stringify(peer) + "\n");
+				reader.appendMessage(userTurn("ours"));
+				await reader.flush();
+				expect(fileOf(reader)).toBe(journal);
+				expect(userTurnsOf(reader.getEntries())).toEqual([before, "peer turn", "ours"]);
+			} finally {
+				await reader.close();
+			}
+			await expectResumedBranch(journal, dir.path(), [before, "ours"]);
+		},
+	);
+
 	it("preserves peer changes when a journal is revised and grows in place", async () => {
 		using dir = TempDir.createSync("omp-in-place-growth-");
 		const { file } = await createSession(dir.path());
@@ -692,6 +757,36 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		if (operation === "append") expect(await fs.readFile(fileOf(reader), "utf8")).toContain("new turn");
 	});
 
+	it("preserves the loaded title across project adoption before a peer changes only the slot", async () => {
+		using dir = TempDir.createSync("omp-title-adoption-");
+		const { file } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		const next = dir.join("moved");
+		await fs.mkdir(next);
+		const moved = path.join(next, path.basename(file));
+		try {
+			await manager.freezeProjectJournal();
+			try {
+				await fs.rename(file, moved);
+				manager.adoptProjectJournal([{ from: dir.path(), to: next }]);
+			} finally {
+				manager.thawProjectJournal();
+			}
+			await new FileSessionStorage().updateSessionTitle(moved, {
+				title: "peer rename",
+				source: "user",
+				updatedAt: new Date().toISOString(),
+			});
+			const peer = await fs.readFile(moved, "utf8");
+			await manager.rewriteEntries();
+			await manager.flush();
+			expect(await fs.readFile(moved, "utf8")).toBe(peer);
+			expect(fileOf(manager)).not.toBe(moved);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("preserves a slot-only rename before the reader's first rewrite", async () => {
 		using dir = TempDir.createSync("omp-slot-only-");
 		const { file } = await createSession(dir.path());
@@ -720,6 +815,64 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reader.rewriteEntries();
 		await reader.close();
 		expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.source).toBe("user");
+	});
+
+	it.each(["append", "rewrite"])(
+		"matches normalized assistant usage to its own journal during %s",
+		async operation => {
+			using dir = TempDir.createSync("omp-normalized-usage-");
+			const { file } = await createSession(dir.path());
+			const preceding = parseSessionContent(await fs.readFile(file, "utf8")).entries.at(-1)!;
+			const reply = {
+				type: "message",
+				id: "reply",
+				parentId: preceding.id,
+				timestamp: "2026-01-01T00:00:00Z",
+				message: { ...assistant("reply"), usage: { input: 17 } },
+			};
+			await fs.appendFile(file, JSON.stringify(reply) + "\n");
+			const manager = await openFile(file, dir.path());
+			const peer = await openFile(file, dir.path());
+			const peerId = peer.appendMessage(userTurn("peer"));
+			await peer.close();
+			try {
+				if (operation === "append") manager.appendMessage(userTurn("local"));
+				else await manager.rewriteEntries();
+				await manager.flush();
+				expect(fileOf(manager)).toBe(file);
+				expect(manager.getEntry(peerId)).toMatchObject({ message: { content: "peer" } });
+				expect(manager.getEntry("reply")).toMatchObject({ message: { usage: { input: 17, totalTokens: 17 } } });
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
+	it("rejects genuine changes to normalized usage while retaining the local branch", async () => {
+		using dir = TempDir.createSync("omp-usage-mismatch-");
+		const { file } = await createSession(dir.path());
+		const header = await fs.readFile(file, "utf8");
+		const row = (input: number) =>
+			JSON.stringify({
+				type: "message",
+				id: "reply",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00Z",
+				message: { ...assistant("reply"), usage: { input } },
+			}) + "\n";
+		await fs.appendFile(file, row(17));
+		const reader = await openFile(file, dir.path());
+		const peer = header + row(108);
+		try {
+			await fs.writeFile(file, peer);
+			reader.appendMessage(userTurn("ours"));
+			await reader.flush();
+			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(fileOf(reader)).not.toBe(file);
+			expect(reader.getEntry("reply")).toMatchObject({ message: { usage: { input: 17 } } });
+		} finally {
+			await reader.close();
+		}
 	});
 
 	it("keeps appends on the original path for an unchanged long title", async () => {
@@ -790,6 +943,49 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			return super.writeTextAtomic(fpath, content, options);
 		}
 	}
+
+	it.each([1, 2])("preserves the active branch on resume after %i peer additions during rewrite", async count => {
+		using dir = TempDir.createSync("omp-replay-branch-");
+		const { file } = await createSession(dir.path());
+		const storage = new RacedStorage();
+		const manager = await openFile(file, dir.path(), storage);
+		const peer = new FileSessionStorage().openWriter(file);
+		let remaining = count;
+		let parentId = manager.getLeafId();
+		storage.raced = file;
+		storage.race = () => {
+			if (remaining <= 0) return;
+			const id = "peer" + remaining--;
+			peer.appendSync!(
+				JSON.stringify({
+					type: "message",
+					id,
+					parentId,
+					timestamp: "2026-01-01T00:00:00Z",
+					message: userTurn(id),
+				}) + "\n",
+			);
+			parentId = id;
+		};
+		try {
+			await manager.rewriteEntries();
+			expect(fileOf(manager)).toBe(file);
+			expect(userTurnsOf(manager.getBranch())).toEqual([before]);
+		} finally {
+			await peer.close();
+			await manager.close();
+		}
+		const resumed = await openFile(file, dir.path());
+		try {
+			expect(userTurnsOf(resumed.getBranch())).toEqual([before]);
+			expect(userTurnsOf(resumed.getEntries())).toEqual([
+				before,
+				...Array.from({ length: count }, (_, i) => "peer" + (count - i)),
+			]);
+		} finally {
+			await resumed.close();
+		}
+	});
 
 	it("does not count an uncommitted local turn as durable on a second conflict", async () => {
 		using dir = TempDir.createSync("omp-two-appends-");
