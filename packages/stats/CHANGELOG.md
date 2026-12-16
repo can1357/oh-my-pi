@@ -5,6 +5,13 @@
 ### Fixed
 
 - Fixed the Spotlight page charging a fetch-back turn the cache-write premium on context the next request reads back and would have written anyway ([#19898](https://github.com/can1357/oh-my-pi/pull/19898) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Fixed uneven trend chart alignment across tiles in the same row of the stats overview, including tiles without hints ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed
