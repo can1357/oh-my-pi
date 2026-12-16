@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Explicit prompt-policy refusals from OpenAI and Codex ("your prompt was flagged as potentially violating our usage policy", "this content was flagged for possible cybersecurity risk", `Request blocked. (code=invalid_request_error)`) are now terminal: they no longer trigger transport retries, credential refresh or rotation to a sibling account, even when a gateway wraps them in a 403 or 5xx, and they carry `stopDetails.category: "provider_policy"`. The auth gateway answers them with 400 and `x-should-retry: false`
+- Explicit prompt-policy refusals from OpenAI and Codex ("your prompt was flagged as potentially violating our usage policy", "this content was flagged for possible cybersecurity risk", `Request blocked. (code=invalid_request_error)`) are now terminal: they no longer trigger transport retries, credential refresh or rotation to a sibling account, even when a gateway wraps them in a 403 or 5xx, and they carry `stopDetails.category: "provider_policy"`. The auth gateway answers them with 400 and `x-should-retry: false` ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
 - Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
 
 ## [19.7.0] - 2026-12-15
