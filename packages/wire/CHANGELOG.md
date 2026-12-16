@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added collab capability negotiation (`hello.capabilities`, `welcome.capabilities`) and the read-only `control` guest capability: the `control` and `control-reply` frames, `CollabCapability`, `CollabControlOp`, `CollabControlResult`, `CollabModelInfo` and `CollabCommandInfo` ([#23178](https://github.com/can1357/oh-my-pi/pull/23178) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

@@ -10,6 +10,8 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
+	CollabCapability,
+	CollabControlResult,
 	CollabUiRequest,
 	GuestFrame,
 	Participant,
@@ -29,6 +31,11 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
 
 export type {
+	CollabCapability,
+	CollabCommandInfo,
+	CollabControlOp,
+	CollabControlResult,
+	CollabModelInfo,
 	CollabPromptDetails,
 	CollabUiRequest,
 	CollabUiRequestDraft,
@@ -81,6 +88,8 @@ export type CollabFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** The capabilities the guest asked for in `hello.capabilities` that this host grants it. */
+			capabilities?: CollabCapability[];
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -100,6 +109,9 @@ export type CollabFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	/** Targeted answer to `control`. */
+	| { t: "control-reply"; reqId: number; ok: true; result: CollabControlResult }
+	| { t: "control-reply"; reqId: number; ok: false; error: string }
 	/**
 	 * Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying.
 	 * `file`: the identity of the file read, absent on an error or a start-over.
