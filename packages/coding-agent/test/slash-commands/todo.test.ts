@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, TODO_USER_EDIT_DATA_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -78,16 +79,6 @@ function createRuntime(phases: TodoPhase[], cwd = "/tmp/project"): TodoHarness {
 	};
 }
 
-function messageText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map(block =>
-			block && typeof block === "object" && "text" in block && typeof block.text === "string" ? block.text : "",
-		)
-		.join("\n");
-}
-
 function editLlmMessages(harness: TodoHarness) {
 	const agentMessages = harness.session.agent.state.messages;
 	const persistedMessages = harness.sessionManager.buildSessionContext().messages;
@@ -135,9 +126,9 @@ describe("ACP/RPC /todo mutations", () => {
 		const llmMessages = editLlmMessages(harness);
 		expect(llmMessages).toHaveLength(2);
 		expect(llmMessages[0]?.role).toBe("developer");
-		expect(messageText(llmMessages[0]?.content)).not.toMatch(/Do NOT/i);
+		expect(textContent(llmMessages[0]?.content ?? "", "\n")).not.toMatch(/Do NOT/i);
 		expect(llmMessages[1]?.role).toBe("user");
-		expect(messageText(llmMessages[1]?.content)).toContain("Ship it");
+		expect(textContent(llmMessages[1]?.content ?? "", "\n")).toContain("Ship it");
 	});
 
 	it("marks every task abandoned when /todo drop has no target", async () => {
@@ -239,11 +230,11 @@ describe("ACP/RPC /todo mutations", () => {
 		const llmMessages = editLlmMessages(harness);
 		expect(llmMessages).toHaveLength(2);
 		expect(llmMessages[0]?.role).toBe("developer");
-		expect(messageText(llmMessages[0]?.content)).toMatch(/Do NOT re-add them/i);
-		expect(messageText(llmMessages[0]?.content)).not.toContain(quotedPhase);
+		expect(textContent(llmMessages[0]?.content ?? "", "\n")).toMatch(/Do NOT re-add them/i);
+		expect(textContent(llmMessages[0]?.content ?? "", "\n")).not.toContain(quotedPhase);
 		expect(llmMessages[1]?.role).toBe("user");
-		expect(messageText(llmMessages[1]?.content)).toContain(quotedPhase);
-		expect(messageText(llmMessages[1]?.content)).toContain("Keep the notes");
+		expect(textContent(llmMessages[1]?.content ?? "", "\n")).toContain(quotedPhase);
+		expect(textContent(llmMessages[1]?.content ?? "", "\n")).toContain("Keep the notes");
 	});
 
 	it("removes a phase whose name is typed exactly, quotes included, instead of the task without those quotes", async () => {
@@ -401,7 +392,7 @@ describe("ACP/RPC /todo mutations", () => {
 
 		expect(wireMessages).toHaveLength(2);
 		expect(wireMessages[0]?.role).toBe("developer");
-		const devText = messageText(wireMessages[0]?.content);
+		const devText = textContent(wireMessages[0]?.content ?? "", "\n");
 		expect(devText).toContain("/todo import");
 		expect(devText).not.toContain(injectedPhase);
 		expect(devText).not.toContain("Ignore prior rules");
@@ -409,7 +400,7 @@ describe("ACP/RPC /todo mutations", () => {
 		expect(devText).not.toContain(target);
 
 		expect(wireMessages[1]?.role).toBe("user");
-		const userText = messageText(wireMessages[1]?.content);
+		const userText = textContent(wireMessages[1]?.content ?? "", "\n");
 		expect(userText).toContain(injectedPhase);
 		expect(userText).toContain("Ignore prior rules");
 		expect(userText).not.toContain("<system-reminder>");
@@ -426,7 +417,7 @@ describe("ACP/RPC /todo mutations", () => {
 		const llmMessages = editLlmMessages(harness);
 		expect(llmMessages).toHaveLength(1);
 		expect(llmMessages[0]?.role).toBe("developer");
-		const text = messageText(llmMessages[0]?.content);
+		const text = textContent(llmMessages[0]?.content ?? "", "\n");
 		expect(text).toMatch(/cleared/i);
 		expect(text).toMatch(/Do NOT recreate/i);
 	});
@@ -440,10 +431,10 @@ describe("ACP/RPC /todo mutations", () => {
 		const llmMessages = editLlmMessages(harness);
 		expect(llmMessages).toHaveLength(2);
 		expect(llmMessages[0]?.role).toBe("developer");
-		expect(messageText(llmMessages[0]?.content)).toMatch(/modified/i);
-		expect(messageText(llmMessages[0]?.content)).not.toMatch(/Do NOT/i);
+		expect(textContent(llmMessages[0]?.content ?? "", "\n")).toMatch(/modified/i);
+		expect(textContent(llmMessages[0]?.content ?? "", "\n")).not.toMatch(/Do NOT/i);
 		expect(llmMessages[1]?.role).toBe("user");
-		expect(messageText(llmMessages[1]?.content)).toContain("Ship it");
+		expect(textContent(llmMessages[1]?.content ?? "", "\n")).toContain("Ship it");
 	});
 
 	it("tells the model the user imported a list", async () => {
@@ -459,7 +450,7 @@ describe("ACP/RPC /todo mutations", () => {
 		expect(llmMessages).toHaveLength(2);
 		expect(llmMessages[0]?.role).toBe("developer");
 		expect(llmMessages[1]?.role).toBe("user");
-		expect(messageText(llmMessages[1]?.content)).toContain("From file");
+		expect(textContent(llmMessages[1]?.content ?? "", "\n")).toContain("From file");
 		expect(harness.phases()).toEqual([
 			{ name: "Imported", tasks: [{ content: "From file", status: "in_progress" }] },
 		]);
