@@ -34,7 +34,14 @@ import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	formatDuration,
+	formatNumber,
+	formatPercent,
+	getProjectDir,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { ModelRegistry } from "../config/model-registry";
@@ -380,15 +387,11 @@ function formatReportIdentity(
 }
 
 /**
- * `capped 7d 61% >= 60% until 2026-11-09 12:00 (in 2d4h)`. The account is back once every capped window has
+ * `capped 7d 61.0% >= 60% until 2026-11-09 12:00 (in 2d4h)`. The account is back once every capped window has
  * reset; the lift time is left out while any capped window reports no reset.
  */
 function describeCaps(breaches: readonly UsageCapBreach[], nowMs: number): string {
-	const parts = breaches.map(breach => {
-		const rounded = Math.round(breach.usedFraction * 1000) / 10;
-		const used = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-		return `${breach.window} ${used}% >= ${breach.capPct}%`;
-	});
+	const parts = breaches.map(breach => `${breach.window} ${formatPercent(breach.usedFraction)} >= ${breach.capPct}%`);
 	const liftsAt = usageCapLiftsAt(breaches);
 	let until = "";
 	if (liftsAt !== undefined) {
