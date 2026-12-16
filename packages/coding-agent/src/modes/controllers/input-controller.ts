@@ -414,6 +414,8 @@ export class InputController {
 	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
 	 */
 	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	/** Queued enhanced-paste handovers holding the composer's submissions until they run ({@link #afterHeldInput}). */
+	readonly #handoverReservations = new Map<() => void, () => void>();
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
@@ -1074,7 +1076,11 @@ export class InputController {
 				// Cancels the pastes that hold input, queued enhanced pastes included: unloaded paths
 				// land as text, and held keys resume.
 				for (let i = this.#heldInput.length - 1; i >= 0; i--) {
-					if (typeof this.#heldInput[i] === "function") this.#heldInput.splice(i, 1);
+					const held = this.#heldInput[i]!;
+					if (typeof held !== "function") continue;
+					this.#heldInput.splice(i, 1);
+					this.#handoverReservations.get(held)?.();
+					this.#handoverReservations.delete(held);
 				}
 				for (const abort of this.#imagePasteAborts) abort.abort();
 				return true;
@@ -1085,10 +1091,26 @@ export class InputController {
 
 	/**
 	 * Hand a completed enhanced paste over now, or after the input held before it: it lands in
-	 * arrival order with keys, and reaches a protected paste's own dialog at once, as keys do.
+	 * arrival order with keys, and reaches a protected paste's own dialog at once, as keys do. A
+	 * queued handover holds the composer's submissions, so a Send click waits until it is placed.
 	 */
 	#afterHeldInput(paste: () => void): void {
-		if (!this.#holdIfHeld(paste)) paste();
+		const handover = (): void => {
+			const reserved = this.#handoverReservations.get(handover);
+			this.#handoverReservations.delete(handover);
+			try {
+				paste();
+			} finally {
+				reserved?.();
+			}
+		};
+		// Queued ahead of any submission still waiting: a Send click after it waits until it is placed.
+		const reserves = !this.ctx.composer.waitingForAttachments();
+		if (!this.#holdIfHeld(handover)) {
+			paste();
+			return;
+		}
+		if (reserves) this.#handoverReservations.set(handover, this.ctx.composer.reserveAttachments());
 	}
 
 	/** Queue `entry` behind the held input when input is held (see {@link #holdInput}). */
@@ -1143,7 +1165,10 @@ export class InputController {
 	#replayHeldInput(): void {
 		const composer = this.ctx.composer;
 		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
-			if (composer.waitingForAttachments()) {
+			const next = this.#heldInput[0]!;
+			// A handover queued before the submission it holds goes first; later input waits for that submission.
+			const aheadOfSubmit = typeof next === "function" && this.#handoverReservations.has(next);
+			if (!aheadOfSubmit && composer.waitingForAttachments()) {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
 			}
@@ -1498,7 +1523,7 @@ export class InputController {
 				showStatus: message => this.ctx.showStatus(message),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
-					void this.handleImagePaste();
+					this.#afterHeldInput(() => void this.handleImagePaste());
 					return true;
 				},
 			});

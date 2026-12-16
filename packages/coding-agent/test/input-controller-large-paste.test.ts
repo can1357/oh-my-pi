@@ -343,4 +343,50 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		expect(input.text).toContain("see");
 		expect(input.images).toEqual([expect.objectContaining({ data: picture, mimeType: "image/png" })]);
 	});
+
+	it("holds a Send click behind an enhanced paste queued during an HTML paste's image check", async () => {
+		const t = createContext({ wired: true });
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		t.controller.setupEditorSubmitHandler();
+		// Pastes reach the composer field as the shell delivers them.
+		t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
+		t.editor.setText("draft ");
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		enhancedPaste(t, "text/plain", " second");
+		t.editor.submit();
+		await submitted;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(input.text).toContain("first");
+		expect(input.text).toContain("second");
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("places a native-fallback paste after an HTML paste still checking its images", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		const readImage = vi.fn(async () => ({ data: Buffer.from(picture, "base64"), mimeType: "image/png" }));
+		new InputController(t.ctx, { readImage, readText: async () => "" }).setupKeyHandlers();
+		// The draft text as each chip goes in: the HTML paste's text lands before either image.
+		const draftAtAttach: string[] = [];
+		const both = Promise.withResolvers<void>();
+		const attach = t.editor.attachImage.bind(t.editor);
+		vi.spyOn(t.editor, "attachImage").mockImplementation((...args) => {
+			draftAtAttach.push(t.editor.text().trim());
+			if (draftAtAttach.length === 2) both.resolve();
+			return attach(...args);
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		// A TIFF-only listing (a macOS screenshot) falls back to the native clipboard reader.
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		await both.promise;
+		expect(readImage).toHaveBeenCalledTimes(1);
+		expect(draftAtAttach[0]).toBe("first");
+	});
 });
