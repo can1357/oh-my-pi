@@ -346,7 +346,7 @@ function saveShadowingLayer(
 	return undefined;
 }
 
-/** Layer whose empty list or `null` drops the global entries of `setting`, a list that merges. */
+/** For `setting`, a list that merges, the layer that replaces its global entries ({@link Settings.listReplacedBy}). */
 function mergedListReplacedBy(setting: AnySetting, settings: Settings): SettingProvenance | undefined {
 	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
 	return merge === "prepend" || merge === "append" ? settings.listReplacedBy(setting) : undefined;

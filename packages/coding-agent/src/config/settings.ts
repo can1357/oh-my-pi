@@ -216,28 +216,19 @@ export interface SettingsOptions {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Get a nested value from an object by path segments.
+ * Get a nested value from an object by path segments. With `nullGroup`, a `null` on a group above the
+ * key reads as `null`, since it unsets everything in the group, instead of `undefined`.
  */
-function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
+function getByPath(obj: RawSettings, segments: readonly string[], nullGroup = false): unknown {
 	let current: unknown = obj;
 	for (const segment of segments) {
+		if (current === null && nullGroup) return null;
 		if (current === null || current === undefined || typeof current !== "object") {
 			return undefined;
 		}
 		current = (current as Record<string, unknown>)[segment];
 	}
 	return current;
-}
-
-/** Whether `obj` sets the value at `segments`: a value, or a `null` on it or on a group above it, which unsets it. */
-function holdsPath(obj: RawSettings, segments: readonly string[]): boolean {
-	let current: unknown = obj;
-	for (const segment of segments) {
-		if (current === null) return true;
-		if (current === undefined || typeof current !== "object") return false;
-		current = (current as Record<string, unknown>)[segment];
-	}
-	return current !== undefined;
 }
 
 /**
@@ -1348,9 +1339,9 @@ export class Settings {
 	 */
 	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
 		const segments = setting.segments;
-		if (holdsPath(this.#overrides, segments)) return "runtime";
-		if (holdsPath(this.#configOverlay, segments)) return "overlay";
-		if (holdsPath(projectLayerForMerge(this.#project), segments)) return "project";
+		if (getByPath(this.#overrides, segments, true) !== undefined) return "runtime";
+		if (getByPath(this.#configOverlay, segments, true) !== undefined) return "overlay";
+		if (getByPath(projectLayerForMerge(this.#project), segments, true) !== undefined) return "project";
 		return undefined;
 	}
 
@@ -1366,9 +1357,8 @@ export class Settings {
 			["overlay", this.#configOverlay],
 			["project", projectLayerForMerge(this.#project)],
 		] as const) {
-			const value = getByPath(values, segments);
-			const nulledGroup = value === undefined && holdsPath(values, segments);
-			if (value === null || nulledGroup || (Array.isArray(value) && value.length === 0)) return layer;
+			const value = getByPath(values, segments, true);
+			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
 		}
 		return this.#parent?.listReplacedBy(setting);
 	}
