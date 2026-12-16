@@ -614,6 +614,8 @@ export interface CompiledAuthProvider {
 	name: string;
 	env?: { vars: string[] } | { hook: string };
 	allowsMissingApiKey?: boolean;
+	/** Whether OpenAI-compatible requests may fall back to OPENAI_API_KEY (defaults to true). */
+	openaiApiKeyFallback?: boolean;
 	/** Login-sourced API keys use the provider's subscription quota rather than metered billing. */
 	loginSubscription?: boolean;
 	/**

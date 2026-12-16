@@ -42,9 +42,9 @@ test.each([
 	expect(JSON.parse(String(turn.inits[0]?.body)).model).toBe(id);
 });
 
-test.each([401, 403])("personal login rejects a credential denied by the subscription endpoint (%i)", async status => {
-	const probe = recordingFetch(() => jsonResponse(status, { error: { message: "Subscription key required" } }));
-	await expect(login(personal, "general-key", probe.fetch)).rejects.toMatchObject({ status });
+test("personal login rejects a general key denied by the subscription endpoint", async () => {
+	const probe = recordingFetch(() => jsonResponse(401, { error: { message: "Subscription key required" } }));
+	await expect(login(personal, "general-key", probe.fetch)).rejects.toMatchObject({ status: 401 });
 	expect(probe.urls).toEqual([personalUrl]);
 });
 

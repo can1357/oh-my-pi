@@ -1,5 +1,6 @@
 auth "qianfan-token-plan-personal" {
 	name "Qianfan Token Plan (Personal)"
+	openai-api-key-fallback #false
 	login "api-key" {
 		auth-url "https://console.bce.baidu.com/qianfan/resource/token-plan"
 		instructions "Copy your personal Token Plan API key from My Subscriptions"

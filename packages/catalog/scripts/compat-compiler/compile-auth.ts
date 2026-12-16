@@ -769,6 +769,9 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "allows-missing-api-key":
 				result.allowsMissingApiKey = singleBool(child);
 				break;
+			case "openai-api-key-fallback":
+				result.openaiApiKeyFallback = singleBool(child);
+				break;
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;

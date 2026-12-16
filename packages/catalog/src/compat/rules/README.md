@@ -431,6 +431,7 @@ auth "anthropic" {
     expiry "jwt-or-never"                        // session-JWT expiry policy
     result "api-key"                             // OAuth login persists only credentials.access as a plain API key
     allows-missing-api-key #true
+    openai-api-key-fallback #false               // disallow the legacy OPENAI_API_KEY fallback in the OpenAI-compatible transport
     org-scoped-identity #true                   // qualify credential/report identity by org (one email can have multiple subscriptions)
     oauth-token-env "PROVIDER_OAUTH_TOKEN"      // dedicated OAuth bearer env vars, excluding borrowed API-key aliases in provider env
     native-auth-api "bedrock-converse-stream"     // provider transport resolves auth; scan plans pin this API without secrets

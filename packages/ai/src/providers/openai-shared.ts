@@ -24,6 +24,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -274,19 +275,13 @@ function applyCoreWeaveProjectHeader(headers: Record<string, string>): void {
 	}
 }
 
-// Subscription endpoints must never receive the generic OpenAI bearer.
-const EXPLICIT_OPENAI_COMPAT_KEY_PROVIDERS: Record<string, true> = {
-	"alibaba-token-plan": true,
-	"qianfan-token-plan-personal": true,
-};
-
 export function resolveOpenAIRequestSetup(
 	model: OpenAIRequestSetupModel,
 	options: OpenAIRequestSetupOptions,
 ): OpenAIRequestSetup {
 	let apiKey = options.apiKey;
 	if (!apiKey) {
-		if (Object.hasOwn(EXPLICIT_OPENAI_COMPAT_KEY_PROVIDERS, model.provider)) {
+		if (authPolicyFor(model.provider)?.openaiApiKeyFallback === false) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
 		if (!$env.OPENAI_API_KEY) {
