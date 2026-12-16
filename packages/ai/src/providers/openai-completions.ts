@@ -1472,12 +1472,25 @@ const streamOpenAICompletionsOnce = (
 			// cumulative-snapshot hosts, so snapshots feed the hold once.
 			let heldEncryptedReasoning: string | undefined;
 			let heldEncryptedReasoningField: ReasoningField | undefined;
+			// Cross-frame mirror offsets into the held buffer, per field: a
+			// mirrored copy arriving in later frames (same or differently
+			// chunked) is already-covered held text, not a continuation.
+			const heldMirrorOffsets: Partial<Record<ReasoningField, number>> = {};
+			const resetHeldMirrorOffsets = (): void => {
+				for (const key of Object.keys(heldMirrorOffsets)) delete heldMirrorOffsets[key as ReasoningField];
+			};
+			// Once the `rt1.<digits>.` header is complete, only the new delta's
+			// body characters need checking — rescanning the whole buffer per
+			// fragment makes long traces quadratic.
+			const traceHeaderComplete = /^rt1\.\d+\./;
+			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
 			const flushHeldEncryptedReasoning = (): void => {
 				const held = heldEncryptedReasoning;
 				const field = heldEncryptedReasoningField;
 				if (held === undefined || field === undefined) return;
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningField = undefined;
+				resetHeldMirrorOffsets();
 				if (isEncryptedReasoningTrace(held)) {
 					thinkingStream.boundary();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
@@ -1492,18 +1505,40 @@ const streamOpenAICompletionsOnce = (
 					thinkingStream.push(field, delta);
 					return;
 				}
-				let next = (heldEncryptedReasoning ?? "") + delta;
+				const held = heldEncryptedReasoning;
+				let add = delta;
+				if (held !== undefined && field !== heldEncryptedReasoningField) {
+					const offset = heldMirrorOffsets[field] ?? 0;
+					if (held.startsWith(add, offset)) {
+						heldMirrorOffsets[field] = offset + add.length;
+						return;
+					}
+					const remaining = held.slice(offset);
+					if (add.startsWith(remaining)) {
+						// Mirror catch-up extending past the held text: only the
+						// suffix beyond it is new.
+						add = add.slice(remaining.length);
+						if (!add) return;
+					}
+				}
+				if (held !== undefined && traceHeaderComplete.test(held) && traceBodyChars.test(add)) {
+					if (!firstTokenTime) firstTokenTime = performance.now();
+					heldEncryptedReasoning = held + add;
+					heldEncryptedReasoningField = field;
+					return;
+				}
+				let next = (held ?? "") + add;
 				if (isEncryptedReasoningTracePrefix(next)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = next;
 					heldEncryptedReasoningField = field;
 					return;
 				}
-				if (heldEncryptedReasoning !== undefined && isEncryptedReasoningTrace(heldEncryptedReasoning)) {
+				if (held !== undefined && isEncryptedReasoningTrace(held)) {
 					// A complete trace seals before any non-extending delta —
 					// falling through would render the ciphertext as thinking.
 					flushHeldEncryptedReasoning();
-					next = delta;
+					next = add;
 					if (isEncryptedReasoningTracePrefix(next)) {
 						if (!firstTokenTime) firstTokenTime = performance.now();
 						heldEncryptedReasoning = next;
@@ -1513,6 +1548,7 @@ const streamOpenAICompletionsOnce = (
 				}
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningField = undefined;
+				resetHeldMirrorOffsets();
 				thinkingStream.push(field, next);
 			};
 

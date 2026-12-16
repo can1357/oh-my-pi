@@ -370,6 +370,43 @@ describe("openai-completions encrypted reasoning traces", () => {
 		expect(JSON.stringify(assistant)).not.toContain(trace);
 	});
 
+	it("ignores a whole-trace mirror arriving under another field in a later frame", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning_content: trace },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("ignores a differently-chunked mirror arriving under another field in later frames", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning_content: "rt1.0.QUJD" },
+			{ reasoning_content: "REVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("keeps a non-cumulative field switch as a continuation, not a mirror", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.0.QUJD" },
+			{ reasoning: "REVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
 	it("seals a complete held trace before a following plain reasoning delta instead of rendering it", async () => {
 		const { result } = await scriptedChat(model, { reasoning: "low" }, [
 			{ reasoning: trace },

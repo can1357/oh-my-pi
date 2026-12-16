@@ -794,7 +794,7 @@ export function encodeStream(
 							break;
 						}
 
-						case "done":
+						case "done": {
 							finishReason =
 								event.reason === "toolUse"
 									? "tool_calls"
@@ -803,11 +803,22 @@ export function encodeStream(
 										: hasToolCalls
 											? "tool_calls"
 											: "stop";
+							// Redacted blocks never stream as deltas; preserve them
+							// opaquely so downstream clients keep the replayable
+							// payload without rendering it as thinking text.
+							for (const block of event.message.content) {
+								if (block.type !== "redactedThinking") continue;
+								writeSse(
+									controller,
+									baseChunk({ thinking_blocks: [{ type: "redacted_thinking", data: block.data }] }, null),
+								);
+							}
 							writeSse(controller, baseChunk({}, finishReason));
 							if (includeUsage) writeUsage(controller, event.message);
 							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
 							controller.close();
 							return;
+						}
 
 						case "error": {
 							const msg = event.error.errorMessage ?? "stream error";

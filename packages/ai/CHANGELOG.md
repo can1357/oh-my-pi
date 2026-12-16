@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Handle encrypted thinking traces from the SubQ provider so they no longer render as visible thinking text ([#23108](https://github.com/can1357/oh-my-pi/pull/23108) by [@RONNCC](https://github.com/RONNCC)).
+- Added `compat.encryptedReasoningTrace` to store SubQ `rt1` reasoning traces as redacted thinking instead of visible text ([#23108](https://github.com/can1357/oh-my-pi/pull/23108) by [@RONNCC](https://github.com/RONNCC)).
 
 ## [19.7.0] - 2026-12-15
 

@@ -372,6 +372,26 @@ describe("auth-gateway openai-chat: encodeStream", () => {
 		expect(chunks.at(-1)?.choices[0]).toEqual({ index: 0, delta: {}, logprobs: null, finish_reason: "tool_calls" });
 	});
 
+	it("preserves redacted thinking blocks opaquely at stream end instead of dropping them", async () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const message = chatAssistant([
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "done" },
+		]);
+		const { chunks } = await encodeChunks([
+			{ type: "text_delta", contentIndex: 1, delta: "done", partial: message },
+			{ type: "done", reason: "stop", message },
+		]);
+		const deltas = chunks.map(chunk => chunk.choices[0].delta);
+		expect(deltas).toContainEqual(
+			expect.objectContaining({ thinking_blocks: [{ type: "redacted_thinking", data: trace }] }),
+		);
+		expect(
+			deltas.some(delta => typeof delta.reasoning_content === "string" && delta.reasoning_content.includes("rt1")),
+		).toBe(false);
+		expect(chunks.at(-1)?.choices[0].finish_reason).toBe("stop");
+	});
+
 	it("emits settled tool arguments when the provider streams no argument deltas", async () => {
 		const message = chatAssistant(
 			[{ type: "toolCall", id: "call-weather", name: "get_weather", arguments: { city: "Paris" } }],
