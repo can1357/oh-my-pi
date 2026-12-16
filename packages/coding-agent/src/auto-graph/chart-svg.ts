@@ -1637,6 +1637,8 @@ function drawHistogram(spec: RenderSpec): Layer {
 	const plotBottom = plotTop + HISTOGRAM_HEIGHT;
 	const scale = valueScale(values, plotBottom, plotTop, { zero: true, unit });
 	const binWidth = (right - left) / categories.length;
+	// Below 24 units per bin, label every nth bin at the effective width that leaves each label inside its lane.
+	const labelEvery = Math.max(1, Math.ceil(24 / binWidth));
 	const single = series.length === 1;
 	const inner = single ? binWidth - 3 : binWidth * (1 - BIN_GAP);
 	const columnWidth = inner / series.length;
@@ -1674,14 +1676,15 @@ function drawHistogram(spec: RenderSpec): Layer {
 					}),
 				);
 		});
-		parts.push(
-			text(left + (at + 0.5) * binWidth, plotBottom + 13, fitText(name, binWidth - 4, TICK_SIZE), {
-				size: TICK_SIZE,
-				fill: strong.has(at) ? "fg" : "muted",
-				weight: strong.has(at) ? 600 : undefined,
-				anchor: "middle",
-			}),
-		);
+		if (at % labelEvery === 0)
+			parts.push(
+				text(left + (at + 0.5) * binWidth, plotBottom + 13, fitText(name, labelEvery * binWidth - 4, TICK_SIZE), {
+					size: TICK_SIZE,
+					fill: strong.has(at) ? "fg" : "muted",
+					weight: strong.has(at) ? 600 : undefined,
+					anchor: "middle",
+				}),
+			);
 	});
 	let height = plotBottom + 22;
 	if (spec.axis) {
@@ -2696,6 +2699,8 @@ function clockText(seconds: number): string {
 const SANKEY_BEND = 0.46;
 const SANKEY_NODE_WIDTH = 10;
 const SANKEY_LABEL_GAP = 8;
+/** Least room a Sankey node name gets beside its total before the total yields to it. */
+const MIN_SANKEY_NAME_ROOM = 24;
 /** Verdicts in evidence comparisons have the same colors as status words. */
 const SANKEY_VERDICTS = new Map([
 	["supported", "pass"],
@@ -2777,17 +2782,22 @@ function drawSankey(spec: RenderSpec): Layer {
 			const nodeY = middle - node.height / 2;
 			y += node.slot + spacing;
 			nodes.push(rect(nodeX, nodeY, SANKEY_NODE_WIDTH, node.height, color(at), 1, Math.min(3, node.height / 2)));
-			const totalText = fitText(node.figure, side.gutter / SEMIBOLD_WIDTH, LABEL_SIZE);
-			const room = side.gutter - measure(totalText, LABEL_SIZE) * SEMIBOLD_WIDTH - 4;
-			let name = fitText(node.name, room, LABEL_SIZE);
+			const initialTotal = fitText(node.figure, side.gutter / SEMIBOLD_WIDTH, LABEL_SIZE);
+			const room = side.gutter - measure(initialTotal, LABEL_SIZE) * SEMIBOLD_WIDTH - 4;
+			const sharesName = room < MIN_SANKEY_NAME_ROOM;
+			const nameRoom = sharesName ? Math.min(measure(node.name, LABEL_SIZE), side.gutter / 2) : room;
+			let name = fitText(node.name, nameRoom, LABEL_SIZE);
 			if (name !== node.name) {
 				for (let chars = name.length; chars >= 7; chars--) {
 					const candidate = clipMiddle(node.name, chars);
-					if (measure(candidate, LABEL_SIZE) > room) continue;
+					if (measure(candidate, LABEL_SIZE) > nameRoom) continue;
 					name = candidate;
 					break;
 				}
 			}
+			const totalText = sharesName
+				? fitText(node.figure, (side.gutter - measure(name, LABEL_SIZE) - 4) / SEMIBOLD_WIDTH, LABEL_SIZE)
+				: initialTotal;
 			labels.push(
 				text(labelX, middle, [{ content: `${name} ` }, { content: totalText, weight: 600 }], {
 					fill: "fg",
@@ -2989,6 +2999,8 @@ function drawCalendar(spec: RenderSpec): Layer {
 const MIN_HEAT_CELL_WIDTH = 32;
 /** Least font size a heatmap figure shrinks to before clipping. */
 const MIN_HEAT_FONT_SIZE = 8;
+/** Least figure text room a bar-grid column keeps so fitText cannot spill into the next column. */
+const MIN_GRID_FIGURE_ROOM = 24;
 
 /**
  * A matrix of rows by series. `heat`: tinted cells on one sequential ramp of
@@ -3001,8 +3013,14 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	const { series } = spec;
 	const heat = style === "heat";
 	const strong = strongCategories(spec);
-	const labelLimit = heat ? spec.width - 2 * PAD - 10 - series.length * MIN_HEAT_CELL_WIDTH : Infinity;
-	if (heat) requireChartWidth(spec.width, spec.width - labelLimit, "this heatmap's series columns");
+	const labelLimit = heat
+		? spec.width - 2 * PAD - 10 - series.length * MIN_HEAT_CELL_WIDTH
+		: spec.width - 2 * PAD - 10 - series.length * (MIN_BAR_ROOM + FIGURE_GAP + MIN_GRID_FIGURE_ROOM);
+	requireChartWidth(
+		spec.width,
+		spec.width - labelLimit,
+		heat ? "this heatmap's series columns" : "this small-multiples chart's bars and figures",
+	);
 	const layout = categoryLayout(spec, strong, labelLimit);
 	const left = PAD + layout.width + 10;
 	const count = spec.categories.length;

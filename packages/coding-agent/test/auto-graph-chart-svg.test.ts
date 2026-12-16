@@ -1227,4 +1227,90 @@ describe("chart width", () => {
 		};
 		expect(() => renderChartSvg(crowded, { width: 320 })).toThrow(RangeError);
 	});
+
+	it("rejects a bar-grid viewport that cannot fit its bars and figure columns", () => {
+		const table = analyzeTable(
+			["Implementation", "Startup", "Memory", "Compile", "Peak", "Requests", "Disk"],
+			Array.from({ length: 14 }, (_, at) => [
+				`A very long implementation name for row ${at} that fills the label column`,
+				`${100 + at} ms`,
+				`${200 + at} MiB`,
+				`${300 + at} ms`,
+				`${400 + at} MiB`,
+				`${500 + at} ms`,
+				`${600 + at} MiB`,
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: false });
+		const spec = buildChart(table, plan)!;
+		expect(spec.series).toHaveLength(6);
+		expect(spec.categories).toHaveLength(14);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 382 });
+		expect(svg).toContain('viewBox="0 0 382 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		expect(outside(svg)).toEqual([]);
+	});
+
+	it("thins histogram bin labels to fit narrow bin spacing", () => {
+		const table = analyzeTable(
+			["Latency", "Requests"],
+			Array.from({ length: 24 }, (_, at) => [`${at * 5}–${at * 5 + 4}`, String(at === 0 ? 1234 : 100 + at * 10)]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("histogram");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 320 });
+		expect(svg).toContain('viewBox="0 0 320 ');
+		const labels = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+			.filter(
+				({ attrs, content }) =>
+					attrs.includes('text-anchor="middle"') && attrs.includes('font-size="11"') && /…|–/.test(content),
+			)
+			.map(({ attrs, content }) => ({ x: Number(/x="([\d.]+)"/.exec(attrs)![1]), content }));
+		expect(labels.length).toBeLessThan(24);
+		expect(labels.length).toBeGreaterThan(0);
+		for (const [at, label] of labels.entries()) {
+			if (at === 0) continue;
+			const previous = labels[at - 1]!;
+			const width = (text: string) =>
+				[...text].reduce((sum, char) => sum + (char === "…" || char === "–" ? 1 : 0.64), 0) * 11;
+			expect(label.x - previous.x).toBeGreaterThanOrEqual(
+				(width(label.content) + width(previous.content)) / 2 - 0.01,
+			);
+		}
+	});
+
+	it("keeps Sankey node names and totals inside a narrow viewport", () => {
+		const table = analyzeTable(
+			["From", "To", "Jobs"],
+			[
+				["Queued", "Waiting", "33333333 jobs"],
+				["Queued", "Running", "1000000 jobs"],
+				["Queued", "Retrying", "2000000 jobs"],
+				["Retrying", "Running", "3000000 jobs"],
+				["Running", "Done", "4000000 jobs"],
+				["Retrying", "Done", "5000000 jobs"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("sankey");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 320 });
+		expect(svg).toContain('viewBox="0 0 320 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+		const labels = [
+			...svg.matchAll(
+				/<text x="([\d.]+)" y="[\d.]+" fill="var\(--fg\)"(?: text-anchor="(start|end)")?>(?:([^<]*)(?:<tspan font-weight="600">([^<]*)<\/tspan>)?<\/text>)/g,
+			),
+		].map(([, x, anchor, name, total]) => ({ x: Number(x), anchor, name: name ?? "", total: total ?? "" }));
+		for (const { x, anchor, name, total } of labels) {
+			const nameWidth =
+				[...name].reduce((sum, char) => sum + (char === "…" ? 1 : char === " " ? 0.32 : 0.64), 0) * 13;
+			const totalWidth =
+				[...total].reduce((sum, char) => sum + (char === "…" ? 1 : char === "," ? 0.32 : 0.64), 0) * 13 * 1.25;
+			if (anchor?.includes("end")) expect(x - nameWidth - totalWidth).toBeGreaterThanOrEqual(0);
+			else expect(x + nameWidth + totalWidth).toBeLessThanOrEqual(320);
+		}
+	});
 });
