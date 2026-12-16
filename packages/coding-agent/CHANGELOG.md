@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
