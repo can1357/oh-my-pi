@@ -14,9 +14,8 @@
  */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { $which, isRecord, ptree, readBoundedBody, truncate } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, ptree, readBoundedBody, TempDir, truncate } from "@oh-my-pi/pi-utils";
 import { ensureLeanToolchain } from "./lean-toolchain";
 
 export interface LeanProofArtifact {
@@ -495,17 +494,23 @@ async function prepareRun(sandbox: LeanSandbox, toolchain: string | undefined): 
 			],
 		};
 	}
-	const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-lean-")));
-	const realToolchain = await fs.realpath(toolchain);
-	const lean = path.join(realToolchain, "bin", "lean");
-	return {
-		label: "sandbox-exec",
-		env: { PATH: "/usr/bin:/bin", HOME: scratch, TMPDIR: scratch },
-		cwd: scratch,
-		cleanup: () => fs.rm(scratch, { recursive: true, force: true }).catch(() => {}),
-		abandon: async () => {},
-		argv: [sandbox.sandboxExec, "-p", sandboxExecProfile(lean, realToolchain, scratch), lean, ...leanArgs],
-	};
+	const temp = await TempDir.create("omp-lean-");
+	try {
+		const scratch = await fs.realpath(temp.path());
+		const realToolchain = await fs.realpath(toolchain);
+		const lean = path.join(realToolchain, "bin", "lean");
+		return {
+			label: "sandbox-exec",
+			env: { PATH: "/usr/bin:/bin", HOME: scratch, TMPDIR: scratch },
+			cwd: scratch,
+			cleanup: () => temp[Symbol.asyncDispose](),
+			abandon: async () => {},
+			argv: [sandbox.sandboxExec, "-p", sandboxExecProfile(lean, realToolchain, scratch), lean, ...leanArgs],
+		};
+	} catch (error) {
+		await temp[Symbol.asyncDispose]();
+		throw error;
+	}
 }
 
 /**

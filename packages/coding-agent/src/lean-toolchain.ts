@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getLeanToolchainDir, withFileLock } from "@oh-my-pi/pi-utils";
+import { getLeanToolchainDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import { type ByteSource, fileByteSource, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { withDownload } from "./downloads/activity";
 import { downloadFile } from "./downloads/file";
@@ -139,32 +139,28 @@ export async function ensureLeanToolchain(options: EnsureLeanToolchainOptions = 
 		path.join(root, "install"),
 		async () => {
 			if (await Bun.file(ready).exists()) return installDir;
-			const work = await fs.mkdtemp(path.join(root, ".install-"));
-			try {
-				const archive = path.join(work, `${release.name}.tar.zst`);
-				const staged = path.join(work, release.name);
-				await withDownload(`Lean ${LEAN_VERSION}`, async tracker => {
-					await downloadFile(release.url, archive, {
-						signal: options.signal,
-						timeoutMs: DOWNLOAD_TIMEOUT_MS,
-						onProgress: (loaded, total) => tracker.update({ loaded, total }),
-					});
-					tracker.update({ detail: "verifying checksum" });
-					await verifyChecksum(archive, release.sha256, options.signal);
-					tracker.update({ detail: "extracting" });
-					await extractToolchain(archive, release.name, staged, options.signal);
+			await using work = await TempDir.create(path.join(root, ".install-"));
+			const archive = work.join(`${release.name}.tar.zst`);
+			const staged = work.join(release.name);
+			await withDownload(`Lean ${LEAN_VERSION}`, async tracker => {
+				await downloadFile(release.url, archive, {
+					signal: options.signal,
+					timeoutMs: DOWNLOAD_TIMEOUT_MS,
+					onProgress: (loaded, total) => tracker.update({ loaded, total }),
 				});
-				// A cancelled install publishes nothing: the staged tree is dropped with `work`.
-				options.signal?.throwIfAborted();
-				// The marker lands before the rename, so the install directory appears complete or not at all.
-				await Bun.write(path.join(staged, READY_MARKER), `${release.sha256}\n`);
-				options.signal?.throwIfAborted();
-				await fs.rm(installDir, { recursive: true, force: true });
-				await fs.rename(staged, installDir);
-				return installDir;
-			} finally {
-				await fs.rm(work, { recursive: true, force: true });
-			}
+				tracker.update({ detail: "verifying checksum" });
+				await verifyChecksum(archive, release.sha256, options.signal);
+				tracker.update({ detail: "extracting" });
+				await extractToolchain(archive, release.name, staged, options.signal);
+			});
+			// A cancelled install publishes nothing: the staged tree is dropped with `work`.
+			options.signal?.throwIfAborted();
+			// The marker lands before the rename, so the install directory appears complete or not at all.
+			await Bun.write(path.join(staged, READY_MARKER), `${release.sha256}\n`);
+			options.signal?.throwIfAborted();
+			await fs.rm(installDir, { recursive: true, force: true });
+			await fs.rename(staged, installDir);
+			return installDir;
 		},
 		{ ...INSTALL_LOCK_OPTIONS, signal: options.signal },
 	);

@@ -229,6 +229,19 @@ describe("checkLeanProof local sandboxes", () => {
 		expect(rules).toContain("(deny network*)");
 		expect(rules).toContain(`(allow process-exec* (literal "${lean}"))`);
 	});
+	it("removes the sandbox-exec scratch directory when the run cannot be prepared", async () => {
+		const fake = fakeDocker("ok");
+		const scratches = () => fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-lean-"));
+		const before = scratches();
+		await expect(
+			checkLeanProof(TOY, undefined, {
+				sandbox: { kind: "sandbox-exec", sandboxExec: fake.sandbox.docker },
+				toolchain: path.join(dir, "missing-toolchain"),
+			}),
+		).rejects.toThrow();
+		expect(fake.calls()).toEqual([]);
+		expect(scratches()).toEqual(before);
+	});
 });
 
 describe("Lean sandbox detection", () => {
