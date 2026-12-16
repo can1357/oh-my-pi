@@ -537,17 +537,28 @@ const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
 
 const STEP_YEARS = new RegExp(STEP_YEAR.source, "gi");
 
+/** A word of date or time text besides a month's name: digits and their separators, a weekday, `am`/`pm`, a zone. */
+const DATE_WORD = /^(?:[\d:.,/+-]+|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?|[ap]\.?m\.?|utc|gmt|z)$/i;
+
+const MONTH_WORD = new RegExp(`^${MONTH_NAME}\\.?,?$`, "i");
+
 /**
  * The longest leading words of a date `header` that read as a date (`2026-01-02 18:00` in `2026-01-02 18:00 Revenue`).
- * It stops before a parenthesis: `Date.parse` skips parenthesized text as a comment, which would swallow the measure
- * in `2026-01-02 (Revenue)`.
+ * Only date and time words count: `Date.parse` reads a measure as more of the date (`Margin` as March, `(Revenue)` as a
+ * comment), so a header's date ends at its first other word, and a month name only names the month of a date that
+ * has written none.
  */
 function leadingDate(header: string): string | undefined {
-	const paren = header.indexOf("(");
-	const text = paren === -1 ? header : header.slice(0, paren).trimEnd();
-	const ends = Array.from(text.matchAll(/\s+|$/g), space => space.index);
-	for (let at = ends.length - 1; at >= 0; at--) {
-		const date = text.slice(0, ends[at]);
+	const words = header.trim().split(/\s+/);
+	let end = 0;
+	let month = /^\d{4}-\d{2}/.test(words[0] ?? "");
+	for (const word of words) {
+		if (MONTH_WORD.test(word) && !month) month = true;
+		else if (!DATE_WORD.test(word)) break;
+		end++;
+	}
+	for (; end > 0; end--) {
+		const date = words.slice(0, end).join(" ");
 		if (Number.isFinite(Date.parse(date))) return date;
 	}
 	return undefined;

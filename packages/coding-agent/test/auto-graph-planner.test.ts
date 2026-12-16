@@ -95,6 +95,13 @@ describe("local guess", () => {
 		expect(lines(["Region", "Q1 Revenue", "Q1 Profit", "Q2 Revenue", "Q2 Profit"], regions)).toBe(false);
 		const dated = ["2026-01-01 (Revenue)", "2026-01-02 (Profit)", "2026-01-03 (Revenue)", "2026-01-04 (Profit)"];
 		expect(lines(["Region", ...dated], regions)).toBe(false);
+		const margins = [
+			["Widgets", "10%", "30%", "20%", "40%"],
+			["Gadgets", "12%", "28%", "22%", "38%"],
+			["Gizmos", "8%", "26%", "18%", "36%"],
+		];
+		const suffixed = ["2026-01-01 Margin", "2026-01-03 Margin", "2026-01-02 Margin", "2026-01-04 Margin"];
+		expect(lines(["Product", ...suffixed], margins)).toBe(false);
 		const retention = [
 			["North", "40", "42", "44", "46"],
 			["South", "38", "40", "41", "43"],
