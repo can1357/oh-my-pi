@@ -20,11 +20,7 @@ import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-b
 import type { FetchImpl } from "../blob-broker/uploader-runtime";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import {
-	extractExplicitThinkingSelector,
-	getModelMatchPreferences,
-	resolveModelRoleValue,
-} from "../config/model-resolver";
+import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import { acceptsVideoChat } from "../config/model-roles";
 import videoQuestionClipTemplate from "../prompts/tools/video-question-clip.md" with { type: "text" };
 import videoQuestionSystemPromptTemplate from "../prompts/tools/video-question-system.md" with { type: "text" };
@@ -90,6 +86,8 @@ export type VideoQuestionSource =
 export interface ResolvedVideoQuestionModel {
 	model: Model<Api>;
 	selectedPattern: string | undefined;
+	/** Thinking level of the configured entry that matched, so an ordered role never falls back to its first entry's level. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 /** Text and accounting returned by one video question. */
@@ -207,8 +205,14 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 		const resolved = resolveModelRoleValue(pattern, candidates, {
 			settings: session.settings,
 			matchPreferences,
-		}).model;
-		if (resolved) return { model: resolved, selectedPattern: pattern };
+		});
+		if (resolved.model) {
+			return {
+				model: resolved.model,
+				selectedPattern: pattern,
+				thinkingLevel: concreteThinkingLevel(resolved.thinkingLevel),
+			};
+		}
 	}
 	const activeProvider = session.getActiveModel?.()?.provider;
 	const model = candidates.find(candidate => candidate.provider === activeProvider) ?? candidates[0];
@@ -417,17 +421,9 @@ export async function askVideoQuestion(
 	signal: AbortSignal | undefined,
 	deps: VideoQuestionDeps = {},
 ): Promise<VideoQuestionResult> {
-	const { model, selectedPattern } = resolved;
-	const configuredThinking = concreteThinkingLevel(
-		extractExplicitThinkingSelector(selectedPattern, session.settings, {
-			isLiteralModelId: (provider, id) =>
-				provider !== undefined
-					? model.provider === provider && model.id === id
-					: model.id.toLowerCase() === id.toLowerCase(),
-		}),
-	);
+	const { model, selectedPattern, thinkingLevel } = resolved;
 	// An unset level sends MINIMAL thinking suppression, which some Gemini SKUs reject; always ask for a real level.
-	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking ?? ThinkingLevel.Low));
+	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, thinkingLevel ?? ThinkingLevel.Low));
 
 	const cleanup: Cleanup[] = [];
 	try {
