@@ -162,6 +162,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		ownerId: job.ownerId,
 		agentId: job.agentId,
 		agentOutputPublished: job.agentOutputPublished,
+		taskSummary: job.taskSummary,
 		queued: job.queued,
 		foreground: job.foreground,
 		foregroundWindowSpent: job.foregroundWindowSpent,
