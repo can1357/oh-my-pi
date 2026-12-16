@@ -242,6 +242,8 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 function enrollOffline(client: LeaseBridge): void {
 	// A bridge already lost never sent this claim. It charges no budget.
 	if (client.lost) return;
+	// Claims made through this connection die with it. Requeue them if it drops mid-pass.
+	const enrolled: [HeldLease, string][] = [];
 	for (const [lease, endpoint] of offline) {
 		if (endpoint !== client.endpoint) continue;
 		try {
@@ -250,7 +252,12 @@ function enrollOffline(client: LeaseBridge): void {
 				params: { profile: lease.profile, key: lease.key, session: lease.session },
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+			if (!granted) {
+				// A definitive refusal must fence even if the connection drops right after the reply.
+				failEnrollment(lease, new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`));
+				offline.delete(lease);
+				continue;
+			}
 			lease.client = client;
 		} catch (error) {
 			// A lost connection refused nothing, and the daemon dropped any claim it made. The
@@ -261,21 +268,35 @@ function enrollOffline(client: LeaseBridge): void {
 					`Lost the daemon connection while enrolling an offline session lease (attempt ${lostEnrollments} of ${MAX_LOST_ENROLLMENTS}); retrying`,
 					{ error: error instanceof Error ? error.message : String(error) },
 				);
+				let fenced: string | undefined;
 				if (lostEnrollments >= MAX_LOST_ENROLLMENTS) {
+					fenced = lease.profile;
 					logger.error(
 						`Session lease enrollment lost its daemon connection ${lostEnrollments} times; fencing ${lease.profile}`,
 					);
 					failEnrollment(lease, error);
 					offline.delete(lease);
-					// The fenced lease left the queue; drain it fully so a later
+					// The profile is fenced. Its remaining queued leases must not keep blocking on the same endpoint.
+					const pending = [...offline];
+					for (const [queued] of pending) {
+						if (queued.profile !== fenced) continue;
+						failEnrollment(queued, error);
+						offline.delete(queued);
+					}
+					// The fenced lease left the queue. Drain it fully so a later
 					// offline session does not inherit the exhausted budget.
 					stopEmptyRetry();
+				}
+				for (const [claimed, address] of enrolled) {
+					claimed.client = undefined;
+					if (claimed.profile !== fenced) offline.set(claimed, address);
 				}
 				return;
 			}
 			failEnrollment(lease, error);
 		}
 		offline.delete(lease);
+		enrolled.push([lease, endpoint]);
 	}
 	lostEnrollments = 0;
 }
