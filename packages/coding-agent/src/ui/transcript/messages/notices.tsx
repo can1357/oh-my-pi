@@ -8,7 +8,7 @@
  *   color, or draws the notice's own terminal rows.
  * - `StatusBlock`: rows of colored parts in the terminal; natively each row
  *   is a notice row and body rows join the row before them.
- * - `StatusNotice`: a status toast natively, a styled line in the terminal.
+ * - `StatusNotice`: a result, receipt or state echo; always a styled line in a text terminal.
  * - `MessageNotice`: a severity-toned card (or an inline section) natively,
  *   an inverse box in the terminal; `TtsrNotice` and `TodoReminder` build on it.
  *
@@ -20,6 +20,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
+import type { StatusDelivery } from "../../../modes/view-model/chrome/status-notice";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
@@ -152,10 +153,7 @@ export function StatusBlock(props: { rows: readonly StatusRow[] }): JSXNode {
 	);
 }
 
-/** How long a status toast stays (ms). */
-const STATUS_TOAST_TTL = 2400;
-
-/** A transient status line: a toast natively (unless `toast` is false), a styled line in the transcript. */
+/** Project a status onto the host without making the ANSI transcript depend on its delivery. */
 export function StatusNotice(props: {
 	/** The message (may carry SGR styling). */
 	message: string;
@@ -163,17 +161,20 @@ export function StatusNotice(props: {
 	color?: string;
 	/** An action the toast offers (Undo). */
 	action?: { act: string; label: string };
-	/** Show it as a toast natively (default true). */
-	toast?: boolean;
+	/** The native treatment selected by the status policy. */
+	delivery: StatusDelivery;
 	onAction?: (act: string) => void;
 }): JSXNode {
 	const term = { message: props.message, color: props.color };
+	if (props.delivery === "terminal") return <col role="omp.toast.status" hidden={nativeRendering} term={term} />;
+	if (props.delivery === "inline") {
+		return <Notice tone="info" message={ansiSpans(props.message)} term={{ status: term }} />;
+	}
 	const text = stripEscapes(props.message);
-	// Kept out of native toasts, the line still shows in the terminal transcript.
-	if (props.toast === false) return <col role="omp.toast.status" hidden={nativeRendering} term={term} />;
 	return props.action ? (
 		<toast
 			role="omp.toast.status"
+			tone={props.delivery}
 			text={text}
 			action={props.action.act}
 			label={props.action.label}
@@ -181,7 +182,7 @@ export function StatusNotice(props: {
 			onAction={act => props.onAction?.(act)}
 		/>
 	) : (
-		<toast role="omp.toast.status" text={text} ttl={STATUS_TOAST_TTL} term={term} />
+		<toast role="omp.toast.status" tone={props.delivery} text={text} term={term} />
 	);
 }
 
@@ -304,6 +305,7 @@ export function TangentResult(props: { details?: Partial<TanResultDetails>; tang
 			{() => (
 				<TanNote
 					card={{
+						key: name,
 						id: name,
 						status: failed ? "failed" : "done",
 						work: details?.work ?? "",

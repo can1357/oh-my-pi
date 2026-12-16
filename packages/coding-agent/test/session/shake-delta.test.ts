@@ -132,7 +132,7 @@ it("replays compacted excerpts after journal reload without stamping full elisio
 	expect(projected.message.prunedAt).toBeUndefined();
 });
 
-it("replays live plans against the clipped bytes of a persisted result, argument, and text span", () => {
+it("replays live plans against the clipped bytes of a persisted result and text span", () => {
 	using dir = TempDir.createSync("shake-delta-");
 	const blobs = new BlobStore(dir.path());
 	const text = "0123456789".repeat(90_000);
@@ -150,20 +150,10 @@ it("replays live plans against the clipped bytes of a persisted result, argument
 			content: [{ type: "text", text }],
 		},
 	};
-	const assistant: SessionMessageEntry = {
-		type: "message",
-		id: "assistant",
-		parentId: "result",
-		timestamp,
-		message: {
-			...assistantMsg(""),
-			content: [{ type: "toolCall", id: "c", name: "read", arguments: { input: text } }],
-		},
-	};
 	const user: SessionMessageEntry = {
 		type: "message",
 		id: "user",
-		parentId: "assistant",
+		parentId: "result",
 		timestamp,
 		message: { role: "user", content: text, timestamp: 2 },
 	};
@@ -188,20 +178,6 @@ it("replays live plans against the clipped bytes of a persisted result, argument
 	const delta = shakePlanDelta([
 		resultItem,
 		plan(
-			{
-				...base,
-				kind: "toolCallArg",
-				entry: assistant,
-				blockIndex: 0,
-				argKey: "input",
-				toolCallId: "c",
-				toolName: "read",
-				toolArgsSummary: "",
-				originalText: text,
-			},
-			"elided",
-		),
-		plan(
 			{ ...base, kind: "prose", entry: user, blockIndex: -1, start: 0, end: text.length, originalText: text },
 			"brief",
 		),
@@ -218,16 +194,48 @@ it("replays live plans against the clipped bytes of a persisted result, argument
 			"block",
 		),
 	]);
-	const raw = [result, assistant, user, suffix, event("mark", "suffix", delta)];
+	const raw = [result, user, suffix, event("mark", "suffix", delta)];
 	const disk: SessionEntry[] = raw.map(entry => JSON.parse(JSON.stringify(prepareEntryForPersistence(entry, blobs))));
-	const persistedUser = disk[2];
+	const persistedUser = disk[1];
 	if (persistedUser.type !== "message" || persistedUser.message.role !== "user") throw new Error("Expected user");
 	expect(persistedUser.message.content).toContain(TRUNCATION_NOTICE);
 	const projected = projectShakeBranch(disk);
 	expect(projected[0]).toMatchObject({ message: { content: [{ type: "text", text: compacted }] } });
-	expect(projected[1]).toMatchObject({ message: { content: [{ type: "toolCall", arguments: { input: "elided" } }] } });
-	expect(projected[2]).toMatchObject({ message: { content: "brief" } });
-	expect(projected[3]).toMatchObject({ message: { content: `012345block${TRUNCATION_NOTICE}` } });
+	expect(projected[1]).toMatchObject({ message: { content: "brief" } });
+	expect(projected[2]).toMatchObject({ message: { content: `012345block${TRUNCATION_NOTICE}` } });
+});
+
+it("never writes a legacy argument op's placeholder into a replayed tool call", () => {
+	const input = "@@:open src/app.ts\n".repeat(200);
+	const assistant: SessionMessageEntry = {
+		type: "message",
+		id: "a",
+		parentId: null,
+		timestamp,
+		message: { ...assistantMsg(""), content: [{ type: "toolCall", id: "c", name: "edit", arguments: { input } }] },
+	};
+	const legacyOp = {
+		kind: "toolCallArg",
+		entryId: "a",
+		blockIndex: 0,
+		argKey: "input",
+		toolCallId: "c",
+		tokens: 1_000,
+		digest: Bun.hash.wyhash(input, 0n).toString(16),
+		replacement: "[shaken ~1000 tokens — recover: local://1.log (region 1)]",
+		replacementTokens: 16,
+		level: "elide",
+	};
+	const legacy: SessionEntry = {
+		type: "custom",
+		customType: SHAKE_DELTA_TYPE,
+		id: "legacy",
+		parentId: "a",
+		timestamp,
+		data: { at: 1, ops: [legacyOp] },
+	};
+	const [view] = projectShakeBranch([assistant, legacy]);
+	expect(view).toMatchObject({ message: { content: [{ type: "toolCall", arguments: { input } }] } });
 });
 
 it("carries a shifted persistence cutoff into the next live plan", () => {

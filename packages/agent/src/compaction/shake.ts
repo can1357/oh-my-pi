@@ -4,7 +4,7 @@
  * `shake` reduces live context progressively in relevance order:
  * 1. Dead-weight elision (useless tool results, superseded file reads).
  * 2. Structural compaction (head/tail + structural anchors + recovery pointer)
- *    on low-relevance tool results, oversized tool-call arguments, and blocks.
+ *    on low-relevance tool results and blocks.
  * 3. Full elision of low-relevance regions, followed (when `targetTokens` is
  *    set and still over budget) by paired `(toolCall, toolResult)` exchange
  *    collapse so skeleton framing from irrelevant turns never starves
@@ -16,6 +16,11 @@
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
  * whole, never compacted, since signed reasoning cannot be rewritten in place.
+ *
+ * Tool-call arguments are never rewritten in place: the model copies its own
+ * past calls, placeholders included, into new ones. An oversized call input is
+ * reclaimed only by collapsing its whole `(toolCall, toolResult)` exchange into
+ * a stub pair (emptied call + harness note in the result).
  *
  * Relevance scores may come from an external contextual ranker (such as
  * Spotlight given a followup query) or fall back to deterministic algorithmic
@@ -71,7 +76,7 @@ export interface ShakeConfig {
 	 * stops as soon as estimated context `<= targetTokens`.
 	 */
 	targetTokens?: number;
-	/** Minimum token size for an oversized string argument inside a `toolCall` (e.g. `write.content`, `edit.input`, `bash.command`). */
+	/** Tokens in one string argument (e.g. `write.content`, `edit.input`) that make its exchange collapsible without a token budget. */
 	toolCallArgMinTokens?: number;
 	/** Minimum token size for non-tail prose text blocks eligible in Stage 4 deep trim. */
 	proseMinTokens?: number;
@@ -144,7 +149,7 @@ function collapsedExchangeNote(toolName: string, replacement: string): string {
 	const recoverMatch = /— recover: ([^\s]+)/.exec(replacement);
 	return `[collapsed 1 tool call (${toolName})${recoverMatch ? ` — recover: ${recoverMatch[1]}` : ""}]`;
 }
-/** Default minimum tokens for an oversized string argument on a `toolCall` block. */
+/** Default {@link ShakeConfig.toolCallArgMinTokens}. */
 const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
 /** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
 const DEFAULT_PROSE_MIN_TOKENS = 600;
@@ -185,24 +190,12 @@ export interface ToolResultShakeRegion extends ShakeRegionBase {
 	superseded: boolean;
 }
 
-/** An oversized string value inside a `toolCall.arguments` object (e.g. `write.content`, `edit.input`, `bash.command`). */
-export interface ToolCallArgShakeRegion extends ShakeRegionBase {
-	kind: "toolCallArg";
-	entry: SessionMessageEntry;
-	toolCallId: string;
-	toolName: string;
-	toolArgsSummary: string;
-	/** Index of the `toolCall` block in `assistant.content`. */
-	blockIndex: number;
-	/** Key inside `toolCall.arguments` whose string value is compacted/elided. */
-	argKey: string;
-}
-
 /**
  * A paired `(toolCall, toolResult)` exchange that can be collapsed atomically
- * out of LLM context under tight budgets (eliding the `toolCall` arguments in
- * `assistantEntry` and rewriting the paired `toolResult` into a compact note;
- * see {@link applyCollapsedExchanges}).
+ * out of LLM context (emptying the `toolCall` arguments in `assistantEntry` and
+ * rewriting the paired `toolResult` into a compact note; see
+ * {@link applyCollapsedExchanges}). Every exchange is a candidate under a token
+ * budget; without one, only exchanges whose call input is oversized.
  */
 export interface ToolExchangeCollapseRegion extends ShakeRegionBase {
 	kind: "toolExchange";
@@ -257,7 +250,6 @@ export interface ThinkingShakeRegion extends ShakeRegionBase {
 
 export type ShakeRegion =
 	| ToolResultShakeRegion
-	| ToolCallArgShakeRegion
 	| ToolExchangeCollapseRegion
 	| BlockShakeRegion
 	| ProseShakeRegion
@@ -268,8 +260,6 @@ export function shakeRegionKey(region: ShakeRegion): string {
 	switch (region.kind) {
 		case "toolResult":
 			return `${region.entryIndex}:toolResult`;
-		case "toolCallArg":
-			return `${region.entryIndex}:toolCallArg:${region.blockIndex}:${region.argKey}`;
 		case "toolExchange":
 			return `${region.entryIndex}:toolExchange:${region.toolCallId}`;
 		case "block":
@@ -366,6 +356,18 @@ function summarizeToolArgs(call: ToolCall | undefined): string {
 		return clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
 	}
 	return "";
+}
+
+/** Whether one string argument of `call` reaches `minTokens`, making its exchange collapsible without a budget. */
+function hasOversizedInput(call: ToolCall, tokenizer: Tokenizer, minTokens: number): boolean {
+	for (const key in call.arguments) {
+		const value = call.arguments[key];
+		// The character floor skips tokenizing values that cannot reach `minTokens`.
+		if (typeof value === "string" && value.length >= minTokens * 2 && tokenizer.countTokens(value) >= minTokens) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /** Strip trailing `:line-range` / `:raw` read selectors to obtain the base file path for supersession checks. */
@@ -527,50 +529,6 @@ function pushThinkingRegion(
 	});
 }
 
-function collectToolCallArgRegions(
-	entry: SessionMessageEntry,
-	entryIndex: number,
-	turnIndex: number,
-	inProtectTail: boolean,
-	tokenizer: Tokenizer,
-	config: ShakeConfig,
-	out: ShakeRegion[],
-): void {
-	const message = entry.message;
-	if (message.role !== "assistant") return;
-	const minTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
-	for (let bi = 0; bi < message.content.length; bi++) {
-		const block = message.content[bi];
-		if (block.type !== "toolCall" || !block.arguments || typeof block.arguments !== "object") continue;
-		const args = block.arguments as Record<string, unknown>;
-		const summary = summarizeToolArgs(block);
-		for (const argKey in args) {
-			const rawValue = args[argKey];
-			// Keep small identifier/path fields intact so the model always knows which file/target was touched.
-			if (argKey === "path" || argKey === "file" || typeof rawValue !== "string") continue;
-			if (rawValue.startsWith("[shaken ~") || rawValue.includes("compacted (~")) continue;
-			if (rawValue.length < minTokens * 2) continue;
-			const tokens = tokenizer.countTokens(rawValue);
-			if (tokens < minTokens) continue;
-			out.push({
-				kind: "toolCallArg",
-				entry,
-				entryIndex,
-				turnIndex,
-				inProtectTail,
-				toolCallId: block.id,
-				toolName: block.name,
-				toolArgsSummary: summary,
-				blockIndex: bi,
-				argKey,
-				tokens,
-				originalText: rawValue,
-				label: `${block.name}.${argKey}`,
-			});
-		}
-	}
-}
-
 function collectMessageTextRegions(
 	entry: SessionMessageEntry | CustomMessageEntry,
 	entryIndex: number,
@@ -579,7 +537,6 @@ function collectMessageTextRegions(
 	tokenizer: Tokenizer,
 	config: ShakeConfig,
 	includeProse: boolean,
-	includeToolCallArgs: boolean,
 	out: ShakeRegion[],
 ): void {
 	if (entry.type === "message") {
@@ -602,9 +559,6 @@ function collectMessageTextRegions(
 						out,
 					);
 				}
-			}
-			if (includeToolCallArgs) {
-				collectToolCallArgRegions(entry, entryIndex, turnIndex, inProtectTail, tokenizer, config, out);
 			}
 			return;
 		}
@@ -686,6 +640,9 @@ function scanContentBlocks(
 	}
 }
 
+/** Which paired exchanges become collapse candidates: none, those with an oversized call input, or all. */
+type ExchangeCandidates = "none" | "oversizedInput" | "all";
+
 interface BranchScan {
 	boundaryIndex: number;
 	totalTokens: number;
@@ -702,8 +659,7 @@ function scanBranchRegions(
 	options: {
 		includeProtectedTail: boolean;
 		includeProse: boolean;
-		includeToolCallArgs: boolean;
-		includeToolExchanges: boolean;
+		toolExchanges: ExchangeCandidates;
 		includeThinking: boolean;
 	},
 ): BranchScan {
@@ -767,6 +723,7 @@ function scanBranchRegions(
 	const toolCallsById = collectToolCallsById(entries);
 	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCallsById);
 	const thinkingSavings = options.includeThinking ? config.thinkingSavings : undefined;
+	const minInputTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
 	const regions: ShakeRegion[] = [];
 
 	for (let i = boundaryIndex; i < n; i++) {
@@ -806,14 +763,15 @@ function scanBranchRegions(
 				});
 			}
 
-			// Paired exchange collapse candidate (budgeted deep reduction only).
-			// Skip results with non-text content (images) or assistant turns bound to a native providerPayload.
-			if (options.includeToolExchanges && !hasNonTextContent) {
+			// Paired exchange collapse candidate. Skip results with non-text content (images)
+			// or assistant turns bound to a native providerPayload.
+			if (options.toolExchanges !== "none" && !hasNonTextContent) {
 				const owner = callOwnerById.get(toolResult.toolCallId);
 				if (
 					owner &&
 					owner.entry.message.role === "assistant" &&
-					owner.entry.message.providerPayload === undefined
+					owner.entry.message.providerPayload === undefined &&
+					(options.toolExchanges === "all" || hasOversizedInput(owner.call, tokenizer, minInputTokens))
 				) {
 					const callJson = JSON.stringify(owner.call.arguments ?? {});
 					const callTokens = tokenizer.countTokens(`${owner.call.name}(${callJson})`) + 14;
@@ -860,7 +818,6 @@ function scanBranchRegions(
 				tokenizer,
 				config,
 				options.includeProse,
-				options.includeToolCallArgs,
 				regions,
 			);
 		}
@@ -891,8 +848,7 @@ export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenize
 	const { regions } = scanBranchRegions(entries, tokenizer, config, {
 		includeProtectedTail: false,
 		includeProse: false,
-		includeToolCallArgs: false,
-		includeToolExchanges: false,
+		toolExchanges: "none",
 		includeThinking: false,
 	});
 	let savings = 0;
@@ -903,9 +859,9 @@ export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenize
 
 /**
  * Collect every rankable candidate region after `keepBoundaryId`, including
- * oversized `toolCall` arguments, assistant thinking (when the config measures
- * it), Stage 4 prose candidates, budgeted paired `toolExchange` candidates, and
- * regions inside `protectTokens` (flagged with
+ * assistant thinking (when the config measures it), Stage 4 prose candidates,
+ * paired `toolExchange` candidates (all when budgeted, otherwise those with an
+ * oversized call input), and regions inside `protectTokens` (flagged with
  * `inProtectTail: true`). Used by external contextual rankers (Spotlight) and
  * budget-targeted progressive trimming.
  */
@@ -918,8 +874,7 @@ export function collectAllShakeRegions(
 	return scanBranchRegions(entries, tokenizer, config, {
 		includeProtectedTail: true,
 		includeProse: budgeted,
-		includeToolCallArgs: true,
-		includeToolExchanges: budgeted,
+		toolExchanges: budgeted ? "all" : "oversizedInput",
 		includeThinking: true,
 	}).regions;
 }
@@ -955,8 +910,6 @@ export function scoreShakeRegionsAlgorithmically(
 		if (region.kind === "toolResult" || region.kind === "toolExchange") {
 			if (region.isError) kindBonus = 0.25;
 			else if (region.toolName === "edit" || region.toolName === "write") kindBonus = 0.15;
-		} else if (region.kind === "toolCallArg") {
-			kindBonus = region.toolName === "edit" || region.toolName === "write" ? 0.1 : 0.02;
 		} else if (region.kind === "block") {
 			kindBonus = region.label === "user" ? 0.14 : 0.06;
 		} else if (region.kind === "prose") {
@@ -1001,8 +954,8 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  * When `config.targetTokens` is set, escalates in ascending relevance order and
  * stops the instant estimated context `<= config.targetTokens`:
  * - Stage 1: Dead-weight elision (`useless`, `superseded` file reads).
- * - Stage 2a → 3a: Low-relevance (`score < 0.55`) tool results, oversized
- *   tool-call arguments, and blocks compacted then elided.
+ * - Stage 2a → 3a: Low-relevance (`score < 0.55`) tool results and blocks
+ *   compacted then elided.
  * - Stage 3.5a: Low-relevance paired `(toolCall, toolResult)` exchanges
  *   collapsed atomically so placeholder framing never starves relevant turns.
  * - Stage 2b → 3b → 3.5b: Only if still over budget, compact/elide/collapse
@@ -1014,8 +967,9 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  * - If `config.compactStage === false` (e.g. overflow rescue), elides all
  *   eligible non-protected tool results and blocks.
  * - Otherwise (default `/shake elide`), elides dead-weight, thinking, and the
- *   lowest-ranked 70% of the other eligible regions (including oversized
- *   tool-call arguments) while structurally compacting the top-ranked 30%.
+ *   lowest-ranked 70% of the other eligible regions (collapsing exchanges whose
+ *   call input is oversized) while structurally compacting the top-ranked 30%
+ *   (and leaving their oversized-input exchanges verbatim).
  */
 export function planProgressiveShake(
 	entries: SessionEntry[],
@@ -1030,8 +984,13 @@ export function planProgressiveShake(
 	const scan = scanBranchRegions(entries, tokenizer, config, {
 		includeProtectedTail: budgeted,
 		includeProse: budgeted && !options.toolResultsOnly,
-		includeToolCallArgs: allowCompactStage && !options.toolResultsOnly,
-		includeToolExchanges: budgeted && !options.toolResultsOnly,
+		toolExchanges: options.toolResultsOnly
+			? "none"
+			: budgeted
+				? "all"
+				: allowCompactStage
+					? "oversizedInput"
+					: "none",
 		includeThinking: !options.toolResultsOnly,
 	});
 	const empty: ProgressiveShakePlan = {
@@ -1092,8 +1051,8 @@ export function planProgressiveShake(
 	}
 	const decisions = new Map<ShakeRegion, Decision>();
 	const blockDecisionsBySlot = new Map<string, ShakeRegion[]>();
-	// Track toolResult / toolCallArg decisions by toolCallId so paired toolExchange collapse
-	// supersedes them cleanly without double-counting tokens or mutating collapsed calls.
+	// Track toolResult decisions by toolCallId so paired toolExchange collapse
+	// supersedes them cleanly without double-counting tokens or mutating collapsed results.
 	const decisionsByToolCallId = new Map<string, ShakeRegion[]>();
 	const collapsedToolCallIds = new Set<string>();
 	let currentTokens = scan.totalTokens;
@@ -1110,12 +1069,7 @@ export function planProgressiveShake(
 
 	const applyElide = (region: ShakeRegion, stage: 1 | 3 | 4): boolean => {
 		if (region.kind === "toolExchange") return false;
-		if (
-			(region.kind === "toolResult" || region.kind === "toolCallArg") &&
-			collapsedToolCallIds.has(region.toolCallId)
-		) {
-			return false;
-		}
+		if (region.kind === "toolResult" && collapsedToolCallIds.has(region.toolCallId)) return false;
 		const prev = decisions.get(region);
 		if (prev?.level === "elide") return false;
 		const placeholder = elisionText(region, 1, options.artifactId);
@@ -1150,7 +1104,7 @@ export function planProgressiveShake(
 			} else {
 				blockDecisionsBySlot.set(key, [region]);
 			}
-		} else if (region.kind === "toolResult" || region.kind === "toolCallArg") {
+		} else if (region.kind === "toolResult") {
 			registerToolCallDecision(region.toolCallId, region);
 		}
 		currentTokens = Math.max(0, currentTokens - (newSaved - prevSaved));
@@ -1162,12 +1116,7 @@ export function planProgressiveShake(
 		if (!allowCompactStage || decisions.has(region) || region.kind === "toolExchange" || region.kind === "thinking") {
 			return false;
 		}
-		if (
-			(region.kind === "toolResult" || region.kind === "toolCallArg") &&
-			collapsedToolCallIds.has(region.toolCallId)
-		) {
-			return false;
-		}
+		if (region.kind === "toolResult" && collapsedToolCallIds.has(region.toolCallId)) return false;
 		const compacted = compactShakeText(region.originalText, {
 			footer: omitted => shakeCompactFooter(omitted, region.tokens, 1, options.artifactId),
 		});
@@ -1196,7 +1145,7 @@ export function planProgressiveShake(
 			const list = blockDecisionsBySlot.get(key);
 			if (list) list.push(region);
 			else blockDecisionsBySlot.set(key, [region]);
-		} else if (region.kind === "toolResult" || region.kind === "toolCallArg") {
+		} else if (region.kind === "toolResult") {
 			registerToolCallDecision(region.toolCallId, region);
 		}
 		currentTokens = Math.max(0, currentTokens - saved);
@@ -1206,7 +1155,7 @@ export function planProgressiveShake(
 
 	const applyCollapseExchange = (region: ToolExchangeCollapseRegion, stage: 3 | 4): boolean => {
 		if (collapsedToolCallIds.has(region.toolCallId)) return false;
-		// Credit back any earlier partial toolResult/toolCallArg decisions on this exact toolCallId.
+		// Credit back any earlier toolResult decision on this exact toolCallId.
 		const priorParts = decisionsByToolCallId.get(region.toolCallId) ?? [];
 		let priorSaved = 0;
 		for (const part of priorParts) {
@@ -1370,17 +1319,25 @@ export function planProgressiveShake(
 			for (const region of regular) applyElide(region, 3);
 		} else {
 			// Thinking cannot be compacted, so it is always elided and the kept share ranks only the rest.
-			const compactable: ShakeRegion[] = [];
+			// Oversized-input exchanges rank alongside: the shed share collapses them, the kept share
+			// leaves them verbatim (a call's arguments are never compacted).
+			const ranked: ShakeRegion[] = [...exchangesOutsideTail];
 			for (const region of regular) {
 				if (region.kind === "thinking") applyElide(region, 3);
-				else compactable.push(region);
+				else ranked.push(region);
 			}
+			ranked.sort(byShedOrder);
 			const keepCompactCount =
-				compactable.length >= 3 ? Math.max(1, Math.round(compactable.length * UNBUDGETED_COMPACT_TOP_FRACTION)) : 0;
-			const elideCount = Math.max(0, compactable.length - keepCompactCount);
-			for (let i = 0; i < elideCount; i++) applyElide(compactable[i], 3);
-			for (let i = elideCount; i < compactable.length; i++) {
-				if (!applyCompact(compactable[i], 2)) applyElide(compactable[i], 3);
+				ranked.length >= 3 ? Math.max(1, Math.round(ranked.length * UNBUDGETED_COMPACT_TOP_FRACTION)) : 0;
+			const elideCount = Math.max(0, ranked.length - keepCompactCount);
+			for (let i = 0; i < elideCount; i++) {
+				const region = ranked[i];
+				if (region.kind === "toolExchange") applyCollapseExchange(region, 3);
+				else applyElide(region, 3);
+			}
+			for (let i = elideCount; i < ranked.length; i++) {
+				const region = ranked[i];
+				if (region.kind !== "toolExchange" && !applyCompact(region, 2)) applyElide(region, 3);
 			}
 		}
 	}
@@ -1429,7 +1386,7 @@ export function planProgressiveShake(
 		if (region.kind === "toolResult" || region.kind === "toolExchange") {
 			if (effectiveLevel === "compact") toolResultsCompacted++;
 			else toolResultsDropped++;
-		} else if (region.kind === "block" || region.kind === "toolCallArg") {
+		} else if (region.kind === "block") {
 			if (effectiveLevel === "compact") blocksCompacted++;
 			else blocksDropped++;
 		} else if (region.kind === "thinking") {
@@ -1521,7 +1478,6 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
 /** Projection needs only location, token accounting and tool-pair identity. */
 export type ShakeApplicationRegion =
 	| Pick<ToolResultShakeRegion, "kind" | "entry">
-	| Pick<ToolCallArgShakeRegion, "kind" | "entry" | "blockIndex" | "argKey" | "tokens">
 	| Pick<ToolExchangeCollapseRegion, "kind" | "entry" | "assistantEntry" | "toolCallId" | "toolName" | "callTokens">
 	| Pick<BlockShakeRegion | ProseShakeRegion, "kind" | "entry" | "blockIndex" | "start" | "end" | "tokens">
 	| Pick<ThinkingShakeRegion, "kind" | "entry">;
@@ -1532,8 +1488,6 @@ export type ShakeApplicationRegion =
  * - `toolResult`: replaces its first non-empty text block with `replacement`,
  *   removes other text blocks, preserves non-text blocks, and stamps `prunedAt`
  *   on full elision (`level === "elide"`).
- * - `toolCallArg`: replaces the oversized string argument in `toolCall.arguments`
- *   while keeping `id`, `name`, and short metadata keys (e.g. `path`) intact.
  * - `toolExchange`: keeps the paired `toolCall` on `assistantEntry` with elided
  *   arguments and rewrites the paired `toolResult` content to a compact note.
  *   The note must live in the **tool result** (harness voice), never in the
@@ -1566,18 +1520,6 @@ export function applyShakeRegion(
 		message.content = kept;
 		if (level === "elide") message.prunedAt = now;
 		invalidateMessageCache(message as AgentMessage);
-		return;
-	}
-	if (region.kind === "toolCallArg") {
-		const message = region.entry.message as AssistantMessage;
-		const block = message.content[region.blockIndex];
-		if (block?.type !== "toolCall" || !block.arguments || typeof block.arguments !== "object") return;
-		message.content[region.blockIndex] = {
-			...block,
-			arguments: { ...block.arguments, [region.argKey]: replacement },
-		};
-		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
-		invalidateMessageCache(message);
 		return;
 	}
 	if (region.kind === "toolExchange") {
