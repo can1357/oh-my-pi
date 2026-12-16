@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import * as fs from "node:fs/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -21,8 +22,11 @@ import type { DaemonCompletionEvent } from "@oh-my-pi/pi-coding-agent/daemon/pro
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
+import { sessionResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
@@ -34,6 +38,7 @@ import {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -1099,4 +1104,76 @@ describe("async result batch messages", () => {
 		const oldConsumerDetails: { jobs: Array<{ jobId: string; label?: string }> } = completed!.details!;
 		expect(oldConsumerDetails.jobs.map(job => `${job.jobId}:${job.label ?? ""}`)).toEqual(["render-job:render task"]);
 	});
+});
+
+it("agent:// follows a continuation after a live project move remaps the shared launch root", async () => {
+	await using temp = await TempDir.create("omp-agent-move-");
+	const registry = AgentRegistry.global();
+	try {
+		const rootFile = path.join(temp.path(), "session.jsonl");
+		const launch = rootFile.slice(0, -6);
+		const continuation = path.join(temp.path(), "next");
+		const movedRootFile = path.join(temp.path(), "session-moved.jsonl");
+		const movedLaunch = movedRootFile.slice(0, -6);
+		const movedContinuation = path.join(temp.path(), "next-moved");
+		const paths = [
+			{ from: launch, to: movedLaunch },
+			{ from: rootFile, to: movedRootFile },
+			{ from: continuation, to: movedContinuation },
+		];
+		const parent = new ArtifactManager(path.join(launch, "local"), launch);
+		const sessionManager = SessionManager.inMemory(temp.path());
+		sessionManager.adoptArtifactManager(parent);
+		const { settings } = await startSession({ agentId: "Reader", sessionManager });
+		registry.register({ id: "Main", displayName: "main", kind: "main", session: null, sessionFile: rootFile });
+		registry.register({
+			id: "Reader",
+			displayName: "reader",
+			kind: "sub",
+			parentId: "Main",
+			session,
+			sessionFile: path.join(launch, "Reader.jsonl"),
+		});
+		attachIrcWakeTurnMonitor(session, {
+			id: "Reader",
+			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+			artifactsDir: launch,
+		});
+		await fs.mkdir(launch, { recursive: true });
+		await fs.mkdir(continuation, { recursive: true });
+		await Bun.write(rootFile, "");
+		await Bun.write(path.join(launch, "Worker.md"), "original report");
+		await Bun.write(path.join(launch, "Worker.json"), '{"answer":"original"}');
+		await Bun.write(path.join(continuation, "Worker.md"), "revised report");
+		await Bun.write(path.join(continuation, "Worker.json"), '{"answer":"revised"}');
+		const context = () =>
+			sessionResolveContext({
+				cwd: temp.path(),
+				hasUI: false,
+				settings,
+				taskDepth: 1,
+				getSessionFile: () => registry.get("Reader")?.sessionFile ?? null,
+				getAgentSession: () => session,
+				getArtifactsDir: () => parent.sessionDir,
+				getArtifactManager: () => parent,
+				getSessionSpawns: () => "*",
+			});
+		const handler = new AgentProtocolHandler();
+		const url = parseInternalUrl("agent://Worker");
+		const field = parseInternalUrl("agent://Worker/answer");
+		parent.adoptContinuation(path.join(continuation, "local"), continuation, Promise.resolve());
+		expect((await handler.resolve(url, context())).content).toBe("revised report");
+		await fs.rename(launch, movedLaunch);
+		await fs.rename(continuation, movedContinuation);
+		await fs.rename(rootFile, movedRootFile);
+		parent.adoptProjectPaths(paths);
+		registry.adoptProjectPaths("agent-session-move-test", paths);
+		session.adoptProjectReferences(paths);
+		expect(await handler.locate(url, context())).toBe(path.join(movedContinuation, "Worker.md"));
+		expect((await handler.resolve(url, context())).content).toBe("revised report");
+		expect((await handler.resolve(field, context())).content).toBe("revised");
+	} finally {
+		registry.unregister("Reader");
+		registry.unregister("Main");
+	}
 });

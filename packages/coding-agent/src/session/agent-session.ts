@@ -247,6 +247,7 @@ import {
 	type LocalProtocolOptions,
 	resolveLocalRoot,
 	sessionLocalProtocolOptions,
+	sessionResultDirectories,
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage } from "../irc/irc-types";
@@ -15423,6 +15424,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferencePath = map(this.#planReferencePath);
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
+		const resultDirectory = sessionResultDirectories.get(this);
+		if (resultDirectory) resultDirectory.dir = map(resultDirectory.dir);
 		this.#projectMoveScope?.adopt(paths);
 	}
 

@@ -774,8 +774,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// launch root can move ahead of that tree, never a pinned local:// root.
 		const caller = context?.session?.getAgentSession?.();
 		const binding = caller && sessionResultDirectories.get(caller);
-		const active = binding && binding.dir === preferredDir ? liveResultDirectory(binding) : undefined;
-		const activeDir = active && active !== preferredDir ? active : undefined;
+		let activeDir: string | undefined;
+		if (binding?.parent && binding.dir === preferredDir) {
+			try {
+				await binding.parent.waitForReady?.();
+				const active = liveResultDirectory(binding);
+				if (active !== preferredDir) activeDir = active;
+			} catch {
+				// A closed parent link leaves only the caller's pinned transcript roots.
+			}
+		}
 		if (!storage) {
 			const dirs = artifactsDirsFromRegistry({ preferredDir });
 			if (activeDir) {

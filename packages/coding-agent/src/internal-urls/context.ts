@@ -14,9 +14,9 @@ import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 
-/** Only a result directory shared at launch follows its parent across continuations. */
+/** Shared launch paths follow the parent. Project moves update the same binding retained for revival. */
 export interface AgentResultDirectory {
-	readonly dir: string;
+	dir: string;
 	readonly parent?: ArtifactManagerApi;
 }
 

@@ -189,6 +189,28 @@ async function runSharedRootCase({
 	expect(await handler.locate(url, context)).toBe(path.join(follows ? next : rootArtifactsDir, "Worker.md"));
 	expect((await handler.resolve(url, context)).content).toBe(follows ? "revised report" : "original report");
 	expect((await handler.resolve(field, context)).content).toBe(follows ? "revised" : "original");
+	if (follows) {
+		const latest = dir.join("latest");
+		const copy = Promise.withResolvers<void>();
+		parent.adoptContinuation(path.join(latest, "local"), latest, copy.promise);
+		const started = Promise.withResolvers<void>();
+		const ready = parent.waitForReady.bind(parent);
+		parent.waitForReady = () => {
+			started.resolve();
+			return ready();
+		};
+		const locating = handler.locate(url, context);
+		const resolving = handler.resolve(field, context);
+		try {
+			await Promise.race([started.promise, locating]);
+			await fs.cp(next, latest, { recursive: true });
+		} finally {
+			copy.resolve();
+		}
+		expect(await locating).toBe(path.join(latest, "Worker.md"));
+		expect((await resolving).content).toBe("revised");
+		expect((await handler.resolve(url, context)).content).toBe("revised report");
+	}
 	if (custom) {
 		expect(
 			(await handler.resolve(field, { sessionFile: transcript, sessionStorage: storage, agentRegistry: registry }))
