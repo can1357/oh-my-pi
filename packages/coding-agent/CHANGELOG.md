@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- An account chosen with `/session pin` now stays pinned after `/clear` and when the session is resumed in a new process; the session file records that the pin was explicit ([#23192](https://github.com/can1357/oh-my-pi/issues/23192))
 - The Eval tool description says that images a nested `tool.<name>()` call returns attach when the call returns, even without printing ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm))
 - A daemon upgrade no longer stalls when an omp process stops reading (for example one suspended with Ctrl-Z); the stalled daemon refused every request, so `/new`, `/fork` and `/wt` failed with `Session lease claim timed out` until it was killed.
 - `/new`, `/fork` and `/wt` no longer fail while the daemon restarts: the session opens at once and takes its lease from the restarted daemon.

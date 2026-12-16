@@ -2,7 +2,12 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
-import { credentialPinHash, recordCredentialPin, seedCredentialPins } from "../src/session/credential-pin";
+import {
+	credentialPinHash,
+	recordCredentialPin,
+	recordCredentialUnpin,
+	seedCredentialPins,
+} from "../src/session/credential-pin";
 import { SessionManager } from "../src/session/session-manager";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
@@ -164,5 +169,38 @@ describe("credential pins", () => {
 		expect(entries).toHaveLength(1);
 		const identity = storage.oauth.identity("anthropic", sessionId);
 		expect(manager.getCredentialPins().get("anthropic")?.hash).toBe(credentialPinHash("anthropic", identity!));
+	});
+
+	test("an explicit pin is restored as explicit from the session file; unpinning records it as automatic", async () => {
+		const manager = SessionManager.create(tempDir.path(), tempDir.path());
+		manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		manager.appendMessage(assistantMessage("anthropic", Date.now()));
+		const sessionId = manager.getSessionId();
+		const accountB = storage.oauth.accounts("anthropic", sessionId).find(a => a.accountId === "account-b")!;
+		storage.sessions.pin("anthropic", sessionId, accountB.credentialId, { restoredAtMs: Date.now() });
+		recordCredentialPin(storage, manager, sessionId, "anthropic");
+		// Same account, now chosen by the user: a new entry records the explicitness change.
+		storage.sessions.pin("anthropic", sessionId, accountB.credentialId);
+		recordCredentialPin(storage, manager, sessionId, "anthropic");
+		expect(manager.getBranch().filter(entry => entry.type === "credential_pin")).toHaveLength(2);
+		await manager.flush();
+
+		// A fresh process (no live sticky) resumes the file hours later.
+		const reopened = await SessionManager.open(manager.getSessionFile()!);
+		const resumedStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		await resumedStore.saveOAuth("anthropic", mintOAuthCredential("a"));
+		await resumedStore.saveOAuth("anthropic", mintOAuthCredential("b"));
+		const resumed = new AuthStorage(resumedStore);
+		await resumed.credentials.reload();
+		seedCredentialPins(resumed, reopened, sessionId);
+		expect(resumed.sessions.sticky?.("anthropic", sessionId)?.explicit).toBe(true);
+		expect(resumed.oauth.identity("anthropic", sessionId)?.accountId).toBe("account-b");
+
+		// Unpinning records the account as automatic again, so a later resume does not re-pin it.
+		recordCredentialUnpin(reopened, "anthropic");
+		expect(reopened.getCredentialPins().get("anthropic")).toMatchObject({
+			hash: expect.any(String),
+			explicit: false,
+		});
 	});
 });

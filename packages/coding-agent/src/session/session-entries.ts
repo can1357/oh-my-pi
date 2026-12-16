@@ -457,6 +457,8 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	provider: string;
 	/** `credentialPinHash()` of the serving account's identity + scope tuple. */
 	hash: string;
+	/** Set when the user chose the account (`/session pin`); restored as an explicit pin, which never goes cold. */
+	explicit?: true;
 }
 
 /**
