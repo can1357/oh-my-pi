@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -588,11 +589,14 @@ export class SessionStatsTracker {
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

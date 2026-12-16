@@ -502,6 +502,23 @@ export interface ProviderRetry {
 	delayMs: number;
 }
 
+/**
+ * A sticky serialization change a provider made for the rest of its provider
+ * session (e.g. strict tools disabled after a grammar 400): later requests for
+ * unchanged input serialize to different bytes than earlier ones. Reported
+ * through {@link StreamOptions.onProviderLatch} once, when the latch flips.
+ */
+export interface ProviderLatch {
+	/** `Model.provider` of the request that flipped the latch. */
+	provider: string;
+	/** `Model.api` of the request that flipped the latch. */
+	api: string;
+	/** `Model.id` of the request that flipped the latch. */
+	modelId: string;
+	/** Latch identifier, e.g. `"strict-tools"`, `"thinking-replay"`, `"cache-control"`, `"native-history"`. */
+	name: string;
+}
+
 export interface ProviderResponseMetadata {
 	status: number;
 	headers: Record<string, string>;
@@ -728,6 +745,14 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Gemini: stream function-call arguments as they are generated, on models whose
+	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
+	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
+	 * calls with long arguments as `malformed_tool_call` far more often. Ignored
+	 * elsewhere.
+	 */
+	streamFunctionCallArguments?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's
@@ -861,6 +886,15 @@ export interface StreamOptions {
 	 * retries. Diagnostic only: providers ignore observer failures.
 	 */
 	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Optional observer of sticky provider-session serialization changes: called
+	 * once when a provider flips a latch that alters the bytes of later requests
+	 * for unchanged input (see {@link ProviderLatch}). Only reported when the
+	 * latch persists past the request (in `providerSessionState` or the reply's
+	 * persisted provider payload). Diagnostic only: providers ignore observer
+	 * failures.
+	 */
+	onProviderLatch?: (latch: ProviderLatch) => void;
 	/**
 	 * Aborting this signal ends the request the way the stream idle watchdog does:
 	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
@@ -1613,7 +1647,30 @@ export interface DeveloperMessage {
 	userInitiated?: boolean;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/**
+	 * Set only on the message the OpenAI Responses provider inserts for a developer-role
+	 * `additional_tools` input item (see {@link ResponsesToolControls}); never stored.
+	 */
+	additionalTools?: Tool[];
 	timestamp: number; // Unix timestamp in milliseconds
+}
+
+/**
+ * The tool declaration an OpenAI Responses request kept stable (`supportsAdditionalTools`),
+ * recorded on its response so later requests over the same transcript replay a byte-identical
+ * prefix: top-level `tools` stays `declared`, and tools enabled since ride `additional_tools`
+ * items at the position each was first sent. Source tool names, not wire names.
+ */
+export interface ResponsesToolControls {
+	/**
+	 * `context.messages.length` of the request that produced this response, i.e. the response's
+	 * own index. A record found at another index belongs to a rewritten history and is not replayed.
+	 */
+	messageIndex: number;
+	/** Top-level `tools` in wire order. */
+	declared: string[];
+	/** Tools this request added in an `additional_tools` item placed right before its response. */
+	added: string[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1804,6 +1861,8 @@ export interface AssistantMessage {
 	 * requests over the same transcript replay a byte-identical prefix.
 	 */
 	requestControls?: AnthropicRequestControls;
+	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
+	responsesToolControls?: ResponsesToolControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
@@ -2148,6 +2207,12 @@ export type ToolExample<TArgs = Record<string, unknown>> =
 	| ToolCompareExample<TArgs>
 	| ToolNoteExample;
 
+/** The grammar a custom (freeform) tool's raw input follows; see {@link Tool.customFormat}. */
+export interface CustomToolFormat {
+	syntax: "lark" | "regex";
+	definition: string;
+}
+
 export interface Tool<TParameters extends TSchema = TSchema> {
 	name: string;
 	description: string;
@@ -2163,7 +2228,7 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 * this tool as `{type: "custom", format: {type: "grammar", …}}` instead of a
 	 * JSON function tool. Other providers ignore the field.
 	 */
-	customFormat?: { syntax: "lark" | "regex"; definition: string };
+	customFormat?: CustomToolFormat;
 	/**
 	 * Optional wire-level name used when this tool is emitted as a custom tool
 	 * (e.g. OpenAI's `{type: "custom"}` shape). Models trained on specific tool

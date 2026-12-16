@@ -49,7 +49,7 @@ import { messageBlock, readTranscriptPresentation } from "../../session/transcri
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
-import { isWaitingPollDetails } from "../../tools/details/wait";
+import { isOpenWaitDetails } from "../../tools/details/wait";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -153,7 +153,7 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
-	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
@@ -400,8 +400,8 @@ export class TranscriptPresenter {
 
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		const { display } = this.#host;
-		// A reply reacts on the prompt right above it; a later reply has another before it.
-		const reactionTarget = this.#reactionTarget;
+		// Spoken replies never take the coding agent's pending prompt reaction.
+		const reactionTarget = options?.spoken ? undefined : this.#reactionTarget;
 		const transcript = this.#host.shell.transcript;
 		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
 		const offset = options?.contentOffset;
@@ -414,7 +414,7 @@ export class TranscriptPresenter {
 					view.finalized.peek() &&
 					!view.transient.peek() &&
 					view.model.contentOffset === options?.contentOffset &&
-					view.model.tone === options?.tone &&
+					view.model.spoken === options?.spoken &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
@@ -424,7 +424,7 @@ export class TranscriptPresenter {
 			if (block) {
 				const entry = this.transcriptEntry(block) as Extract<TranscriptEntry, { kind: "assistant" }>;
 				const { view } = entry;
-				this.#reuseAssistantReaction(block);
+				if (!options?.spoken) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
 				view.request.set(undefined);
@@ -445,7 +445,7 @@ export class TranscriptPresenter {
 				};
 			}
 		}
-		this.#pendingReaction = undefined;
+		if (!options?.spoken) this.#pendingReaction = undefined;
 		if (reactionTarget) reactionTarget.consumed = true;
 		const reaction: EntryTagged[typeof kAssistantReaction] = reactionTarget
 			? { target: reactionTarget, emoji: undefined }
@@ -485,7 +485,7 @@ export class TranscriptPresenter {
 			tableCharts: display.tableCharts,
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
-			...(options?.tone ? { tone: options.tone } : {}),
+			spoken: options?.spoken,
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
 			cacheInvalidation: signals.cacheInvalidation,
@@ -719,7 +719,7 @@ export class TranscriptPresenter {
 				return !(
 					call.facts.sealed() &&
 					!result.isError &&
-					((call.name === "wait" && isWaitingPollDetails(result.details)) ||
+					((call.name === "wait" && isOpenWaitDetails(result.details)) ||
 						(call.name === "todo" && isRecord(result.details) && Array.isArray(result.details.phases)))
 				);
 			});
@@ -888,7 +888,7 @@ export class TranscriptPresenter {
 		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
-			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
+			if (spec.name === "wait" && result.isError !== true && isOpenWaitDetails(result.details)) return;
 			this.#settle(block);
 		};
 		return {

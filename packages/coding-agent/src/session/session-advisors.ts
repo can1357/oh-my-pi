@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
-	AppendOnlyContextManager,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -551,6 +550,8 @@ export interface SessionAdvisorsHost {
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
+	/** `options` reporting latches flipped in {@link providerSessionState} to the session (`AgentSession.observeProviderLatches`). */
+	observeProviderLatches(options: SimpleStreamOptions): SimpleStreamOptions;
 	/** Per-model WebSocket preference from the live transport settings (Codex and standard Responses). */
 	preferWebsockets(model: Model): boolean | undefined;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -1471,7 +1472,6 @@ export class SessionAdvisors {
 				? `${primaryProviderSessionId}-advisor-${slug}`
 				: `${primaryProviderSessionId}-advisor`;
 			const advisorProviderSessionId = this.#advisorProviderSessionId(slug);
-			const appendOnlyContext = new AppendOnlyContextManager();
 
 			// Thread the primary's telemetry into the advisor loop so the advisor
 			// model's GenAI spans + usage/cost hooks fire stamped with the local advisor
@@ -1559,9 +1559,10 @@ export class SessionAdvisors {
 				) {
 					throw new Error("Advisor model is outside the active provider under --offline.");
 				}
-				// Read per request so transport setting changes reach existing advisors.
+				// Read per request so transport setting changes reach existing advisors. Advisors share the
+				// session's provider state, so a latch they flip there reaches the session too.
 				const options = {
-					...streamOptions,
+					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
@@ -1585,7 +1586,6 @@ export class SessionAdvisors {
 					thinkingLevel: toReasoningEffort(advisorThinkingLevel),
 					tools: advisorLoopTools,
 				},
-				appendOnlyContext,
 				sessionId: advisorProviderSessionId,
 				promptCacheKey: advisorPromptCacheKey,
 				providerSessionState: this.#host.providerSessionState,
@@ -1637,6 +1637,8 @@ export class SessionAdvisors {
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
+			// Pin the advisor's own request head: its tool slate and model are final here.
+			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
@@ -1725,7 +1727,7 @@ export class SessionAdvisors {
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
 					advisorAgent.reset();
-					appendOnlyContext.log.clear();
+					advisorAgent.commitWireTools();
 				},
 				rollbackTo: count => {
 					// Drop the failed user batch + synthetic assistant-error turn
@@ -1742,7 +1744,6 @@ export class SessionAdvisors {
 							summary.advisorUsageAnchorStartIndex = count;
 						}
 					}
-					appendOnlyContext.resetSyncCursor();
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
@@ -2171,7 +2172,7 @@ export class SessionAdvisors {
 		advisor.agent.setModel(model);
 		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
 		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
+		advisor.agent.commitWireTools();
 		advisor.model = model;
 		advisor.thinkingLevel = nextThinkingLevel;
 		return nextThinkingLevel;
@@ -2195,8 +2196,8 @@ export class SessionAdvisors {
 	 * primary turn's level, or the build-time default while the primary is off.
 	 *
 	 * Deliberately not {@link #setAdvisorModel}: the model is unchanged, and that
-	 * path invalidates the append-only context, which would throw away the
-	 * advisor's cached prefix on every turn. Only the effort moves here.
+	 * path rebuilds the advisor, which would throw away its cached prefix on
+	 * every turn. Only the effort moves here.
 	 */
 	#retuneAutoThinkingAdvisors(): void {
 		const requested = this.#autoAdvisorThinkingLevel();
@@ -3194,7 +3195,7 @@ export class SessionAdvisors {
 	 * prompts. Unlike {@link setContextPrompt} this never rebuilds live
 	 * runtimes: hindsight/mnemopi refresh their instructions on every turn
 	 * (per-turn recall snippets), and tearing the advisor down each time would
-	 * drop its append-only context and prompt cache. Live advisors pick the new
+	 * drop its prompt cache. Live advisors pick the new
 	 * value up at the next natural runtime build (compaction, reset, toggle).
 	 */
 	setMemoryPrompt(memoryPrompt: string | undefined): void {

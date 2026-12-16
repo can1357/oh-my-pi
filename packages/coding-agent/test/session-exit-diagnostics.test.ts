@@ -199,7 +199,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
-		await using daemon = await IsolatedDaemon.running();
+		await using _daemon = await IsolatedDaemon.running();
 		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");
 		const creator = SessionManager.create(dir.path(), dir.path());
 		creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });

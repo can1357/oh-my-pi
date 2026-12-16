@@ -4,6 +4,7 @@
  * `<provider>/<credential id>` target, and map a redeem outcome code to a
  * human message.
  */
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "../../session/auth-storage";
 import type { ResetUsageAccount } from "../../modes/view-model/overlays/reset-usage-selector";
@@ -11,13 +12,6 @@ import { summarizeUsageResetCredits } from "../../session/usage-display";
 
 const CODEX_PROVIDER_ID = "openai-codex";
 const CLAUDE_PROVIDER_ID = "anthropic";
-
-/** Provider name shown beside each exact saved-reset account option. */
-export function formatResetProviderName(provider: string): string {
-	if (provider === CODEX_PROVIDER_ID) return "Codex";
-	if (provider === CLAUDE_PROVIDER_ID) return "Claude";
-	return provider;
-}
 
 /** Strip control characters and fold line breaks so stored or provider text stays on one line. */
 export function oneLine(value: string): string {
@@ -115,7 +109,7 @@ export function formatResetUsageAccountLine(account: ResetUsageAccount): string 
 /** Map one account's live reset status to a selector row. */
 export function toResetUsageAccount(status: ResetCreditAccountStatus): ResetUsageAccount {
 	const provider = status.provider;
-	const providerLabel = formatResetProviderName(provider);
+	const providerLabel = providerDisplayName(provider);
 	const credit = status.nextCreditId
 		? status.credits.find(candidate => candidate.id === status.nextCreditId)
 		: (status.credits.find(candidate => candidate.usable !== false) ?? status.credits[0]);
@@ -171,7 +165,7 @@ export function toResetUsageAccounts(statuses: ResetCreditAccountStatus[]): Rese
 
 /** Human-facing summary of a redeem outcome for status lines and ACP output. */
 export function describeRedeemOutcome(outcome: ResetCreditRedeemOutcome, label: string): string {
-	const provider = outcome.provider ? ` (${formatResetProviderName(outcome.provider)})` : "";
+	const provider = outcome.provider ? ` (${providerDisplayName(outcome.provider)})` : "";
 	const reason = outcome.reason ? ` — ${outcome.reason}` : "";
 	switch (outcome.code) {
 		case "reset": {
