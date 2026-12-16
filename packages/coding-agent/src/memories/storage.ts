@@ -200,7 +200,8 @@ CREATE TABLE IF NOT EXISTS threads (
 	updated_at INTEGER NOT NULL,
 	rollout_path TEXT NOT NULL,
 	cwd TEXT NOT NULL,
-	source_kind TEXT NOT NULL
+	source_kind TEXT NOT NULL,
+	source_cwd TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stage1_outputs (
@@ -236,7 +237,13 @@ export function openMemoryDb(dbPath: string): Database {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.exec("PRAGMA busy_timeout = 5000");
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-		initializeSqliteSchema(db, () => db.exec(MEMORY_SCHEMA));
+		initializeSqliteSchema(db, () => {
+			db.exec(MEMORY_SCHEMA);
+			const columns = db.prepare<{ name: string }, []>("PRAGMA table_info(threads)").all();
+			if (!columns.some(column => column.name === "source_cwd")) {
+				db.run("ALTER TABLE threads ADD COLUMN source_cwd TEXT");
+			}
+		});
 	} catch (error) {
 		db.close();
 		throw error;
@@ -282,13 +289,14 @@ export function clearMemoryData(db: Database, cwd: string): void {
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
 	if (threads.length === 0) return;
 	const stmt = db.prepare(`
-INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	rollout_path = excluded.rollout_path,
 	cwd = excluded.cwd,
-	source_kind = excluded.source_kind
+	source_kind = excluded.source_kind,
+	source_cwd = excluded.source_cwd
 `);
 	const stored = db.prepare<{ cwd: string; sourceUpdatedAt: number | null }, [string]>(`
 SELECT t.cwd AS cwd, o.source_updated_at AS sourceUpdatedAt
@@ -317,7 +325,7 @@ WHERE t.id = ?
 				before && before.cwd !== filedUnder
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind);
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
 			if (movedWork !== null) {
 				markMovedOutput(db, filedUnder, movedWork);
 			}
@@ -336,25 +344,42 @@ WHERE t.id = ?
  * checkout's scope yet stay out of its listing, and that consolidation would run without them. They move onto the
  * primary checkout's scope with the rules of {@link upsertThreads}: a directory that is gone keeps its filing, and a
  * move marks the target scope's consolidation dirty for the extracted output or the pending consolidation it carries.
- * Rows under their own scope are not written, and each distinct stored cwd is resolved once, not once per row.
+ * Rows under their own scope are not written, and each distinct source cwd is resolved once, not once per row.
+ * `source_cwd` is the header cwd that produced a row's scope; a synthetic destination that later becomes another
+ * repository's worktree is therefore never mistaken for the original source. Legacy rows have no provenance until
+ * their first move, which records the cwd they were filed under as their source.
  */
 export function rekeyStoredThreads(db: Database): void {
-	const moves: Array<[from: string, to: string]> = [];
-	for (const { cwd } of db.prepare<{ cwd: string }, []>("SELECT DISTINCT cwd FROM threads").all()) {
-		const scope = normalizeScopeCwd(cwd);
-		if (scope !== cwd) moves.push([cwd, scope]);
+	const moves: Array<[from: string, to: string, source: string, storedSource: string | null]> = [];
+	const rows = db
+		.prepare<{ cwd: string; sourceCwd: string | null }, []>(
+			"SELECT DISTINCT cwd, source_cwd AS sourceCwd FROM threads",
+		)
+		.all();
+	const scopes = new Map<string, string>();
+	for (const { cwd, sourceCwd } of rows) {
+		const source = sourceCwd ?? cwd;
+		// As in upsertThreads, a source that is gone cannot be re-rooted and keeps its filing.
+		if (sourceCwd !== null && !fs.existsSync(source)) continue;
+		let scope = scopes.get(source);
+		if (scope === undefined) {
+			scope = normalizeScopeCwd(source);
+			scopes.set(source, scope);
+		}
+		if (scope !== cwd) moves.push([cwd, scope, source, sourceCwd]);
 	}
 	if (moves.length === 0) return;
-	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string]>(`
+	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string, string | null]>(`
 SELECT MAX(o.source_updated_at) AS sourceUpdatedAt
 FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
-WHERE t.cwd = ?
+WHERE t.cwd = ? AND t.source_cwd IS ?
 `);
-	const move = db.prepare("UPDATE threads SET cwd = ? WHERE cwd = ?");
+	const move = db.prepare("UPDATE threads SET cwd = ?, source_cwd = ? WHERE cwd = ? AND source_cwd IS ?");
 	const tx = db.transaction(() => {
-		for (const [from, to] of moves) {
-			const movedWork = newestOutput.get(from)?.sourceUpdatedAt ?? pendingScopeConsolidation(db, from) ?? null;
-			move.run(to, from);
+		for (const [from, to, source, storedSource] of moves) {
+			const movedWork =
+				newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? pendingScopeConsolidation(db, from) ?? null;
+			move.run(to, source, from, storedSource);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
 	});

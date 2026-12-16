@@ -13,6 +13,7 @@
 ### Fixed
 
 - On Windows, local memory takes a project folder spelled with forward slashes (`C:/repos/app`, as an embedding may create a session) and the same folder spelled with backslashes as one project; they were two scopes over one memory folder, so the consolidation of one overwrote the other's. Windows 8.3 aliases anywhere in a worktree cwd are also expanded before its path is transferred to the primary checkout, so an aliased worktree folder shares the primary folder's scope ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+- Re-keying stored local-memory threads retains the session's original cwd, so a repository created later at a synthetic primary-checkout path cannot claim another repository's threads or extracted outputs ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.7.1] - 2026-12-17
 

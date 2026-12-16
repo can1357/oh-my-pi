@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -81,7 +81,9 @@ function writeDuringLookup(db: Database, other: Database): () => string {
 	let result = "not attempted";
 	afterScopeLookup(db, () => {
 		try {
-			other.run("INSERT INTO threads VALUES ('other', 1, '/other.jsonl', '/elsewhere', 'cli')");
+			other.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('other', 1, '/other.jsonl', '/elsewhere', 'cli')",
+			);
 			result = "committed";
 		} catch (error) {
 			result = isSqliteBusyError(error) ? "refused" : `failed: ${error}`;
@@ -806,7 +808,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			const db = openMemoryDb(":memory:");
 			try {
 				// A thread an earlier version filed under the worktree's own path, already extracted.
-				db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+					[worktree],
+				);
 				db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
 				if (consolidatedAt !== undefined) {
 					enqueueGlobalWatermark(db, consolidatedAt, main);
@@ -835,7 +840,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			upsertThreads(db, [{ id: "in-main", updatedAt: 2000, rolloutPath: "/m.jsonl", cwd: main, sourceKind: "cli" }]);
 			db.run("INSERT INTO stage1_outputs VALUES ('in-main', 2000, 'main memory', 'main summary', null, 999)");
 			// A thread an earlier version filed under the worktree's own path: its output is older than the one above.
-			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+				[worktree],
+			);
 			db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
 			enqueueGlobalWatermark(db, 2000, main);
 
@@ -883,7 +891,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				enqueueGlobalWatermark(db, 2000, main);
 				for (const nowSec of attempts) failConsolidation(db, main, nowSec, delaySec);
 				// A thread an earlier version filed under the worktree's own path, extracted before that newer output.
-				db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+					[worktree],
+				);
 				db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
 
 				// A startup that finds nothing moved does not give the consolidation another chance.
@@ -917,7 +928,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				// An older version filed the thread under the worktree's own path and keyed the consolidation by that cwd. Stage
 				// 1 found nothing to keep (no output row), yet the scope may still owe a cleanup: an empty-input run removes a
 				// summary its threads no longer produce.
-				db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+					[worktree],
+				);
 				db.run(
 					"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', ?, ?, ?)",
 					["memory_consolidate_global", `global:${worktree}`, 3, inputWatermark, lastSuccessWatermark],
@@ -939,7 +953,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		try {
 			enqueueGlobalWatermark(db, 1000, main);
 			consolidate(db, main, 5000);
-			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+				[worktree],
+			);
 			db.run(
 				"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', ?, ?, ?)",
 				["memory_consolidate_global", `global:${worktree}`, 3, 2000, 1500],
@@ -983,7 +1000,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		try {
 			// An upgrade can clear the primary checkout before any startup has run the migration. The old row already has an
 			// extracted output, so moving it would dirty the shared consolidation without reading the rollout again.
-			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('old', 1000, '/old.jsonl', ?, 'cli')",
+				[worktree],
+			);
 			db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
 
 			clearMemoryData(db, main);
@@ -994,6 +1014,44 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				outputs: listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory),
 				consolidation: claimKind(db, main, 6000),
 			}).toEqual({ threads: [], outputs: [], consolidation: "skipped_not_dirty" });
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("re-keys a synthetic scope from its original cwd when another repository claims that path", () => {
+		const file = temp.join("provenance.db");
+		const legacy = new Database(file);
+		legacy.exec(`CREATE TABLE threads (
+			id TEXT PRIMARY KEY,
+			updated_at INTEGER NOT NULL,
+			rollout_path TEXT NOT NULL,
+			cwd TEXT NOT NULL,
+			source_kind TEXT NOT NULL
+		)`);
+		legacy.close();
+		const db = openMemoryDb(file);
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [{ id: "a", updatedAt: 1000, rolloutPath: "/a.jsonl", cwd: source, sourceKind: "cli" }]);
+			expect(db.query("SELECT cwd FROM threads WHERE id = 'a'").get()).toEqual({ cwd: synthetic });
+			db.run("INSERT INTO stage1_outputs VALUES ('a', 1000, 'A memory', 'A summary', null, 999)");
+
+			// The synthetic destination was absent when A was recorded. It is now a registered
+			// worktree of B, but A's original source still exists and has not moved.
+			const bMain = path.join(root, "projects", "b-app");
+			initRepository(path.join(bMain, ".git"));
+			linkWorktree(path.join(bMain, ".git"), synthetic);
+			const bScope = bMain;
+			rekeyStoredThreads(db);
+
+			expect(db.query("SELECT cwd FROM threads WHERE id = 'a'").get()).toEqual({ cwd: source });
+			expect(listStage1OutputsForGlobal(db, 100, bScope)).toEqual([]);
+			clearMemoryData(db, bScope);
+			expect(db.query("SELECT cwd FROM threads WHERE id = 'a'").get()).toEqual({ cwd: source });
+			expect(listStage1OutputsForGlobal(db, 100, source).map(output => output.rawMemory)).toEqual(["A memory"]);
 		} finally {
 			closeMemoryDb(db);
 		}
@@ -1013,7 +1071,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				["in-notes", notes],
 			];
 			for (const [id, cwd] of filings) {
-				db.run("INSERT INTO threads VALUES (?, 1000, '/t.jsonl', ?, 'cli')", [id, cwd]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, '/t.jsonl', ?, 'cli')",
+					[id, cwd],
+				);
 			}
 
 			rekeyStoredThreads(db);
@@ -1041,7 +1102,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 				["in-main", expectedScopeKey(main)],
 				["in-removed", expectedScopeKey(path.join(root, "worktrees", "removed"))],
 			]) {
-				db.run("INSERT INTO threads VALUES (?, 1000, '/t.jsonl', ?, 'cli')", [id, cwd]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, '/t.jsonl', ?, 'cli')",
+					[id, cwd],
+				);
 			}
 			db.exec("PRAGMA busy_timeout = 0");
 			// Every startup runs the pass, and other sessions write to the same database at the same time.
@@ -1049,7 +1113,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			// The competing writer really holds the write lock: a write from `db` would be refused at once.
 			let refused: unknown;
 			try {
-				db.run("INSERT INTO threads VALUES ('probe', 1, '/probe.jsonl', ?, 'cli')", [expectedScopeKey(main)]);
+				db.run(
+					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('probe', 1, '/probe.jsonl', ?, 'cli')",
+					[expectedScopeKey(main)],
+				);
 			} catch (error) {
 				refused = error;
 			}
@@ -1076,7 +1143,10 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const other = openMemoryDb(file);
 		const otherWrite = writeDuringLookup(db, other);
 		try {
-			db.run("INSERT INTO threads VALUES ('in-worktree', 1000, '/w.jsonl', ?, 'cli')", [worktree]);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('in-worktree', 1000, '/w.jsonl', ?, 'cli')",
+				[worktree],
+			);
 
 			rekeyStoredThreads(db);
 
