@@ -91,14 +91,17 @@ export class IsolatedDaemon {
 
 	/** Kill the daemon, wait for lease loss, and disconnect; the daemon stays down. */
 	async stop(): Promise<void> {
+		if (process.env[DAEMON_DIR_ENV] === this.dir) await this.#stopOwnedDaemon();
+	}
+
+	async #stopOwnedDaemon(): Promise<number | undefined> {
 		try {
-			// The probe follows the env: never act on another harness's daemon.
-			if (process.env[DAEMON_DIR_ENV] !== this.dir) return;
-			const probe = await probeDaemon();
+			const probe = await probeDaemon({ strict: true });
 			if (!probe) return;
 			const pid = probe.welcome.daemon.pid;
-			this.track(pid);
 			probe.close();
+			if (process.env[DAEMON_DIR_ENV] !== this.dir) return;
+			this.track(pid);
 			const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
 			if (!witness) throw new Error("Could not acquire a restart witness");
 			try {
@@ -119,16 +122,22 @@ export class IsolatedDaemon {
 			} finally {
 				witness.release();
 			}
+			return pid;
 		} finally {
-			await closeDaemonClient();
+			if (process.env[DAEMON_DIR_ENV] === this.dir) await closeDaemonClient();
 		}
 	}
 
 	/** Kill the daemon, wait for lease loss, optionally act while stopped, then reconnect. */
 	async restart(whileStopped?: () => Promise<void>): Promise<DaemonClient> {
-		await this.stop();
+		if (process.env[DAEMON_DIR_ENV] !== this.dir) throw new Error("Cannot restart daemon in a different harness");
+		const stopped = await this.#stopOwnedDaemon();
+		if (stopped === undefined) throw new Error("No running test daemon to restart");
 		await whileStopped?.();
-		return this.peer();
+		if (process.env[DAEMON_DIR_ENV] !== this.dir) throw new Error("Cannot restart daemon in a different harness");
+		const client = await this.peer();
+		if (client.welcome.daemon.pid === stopped) throw new Error("Restart did not replace the test daemon");
+		return client;
 	}
 
 	[Symbol.asyncDispose](): Promise<void> {
@@ -142,7 +151,7 @@ export class IsolatedDaemon {
 
 	async dispose(): Promise<void> {
 		try {
-			await closeDaemonClient();
+			if (process.env[DAEMON_DIR_ENV] === this.dir) await closeDaemonClient();
 			// A dispose that outlived its test must never reach another test's daemon,
 			// or the user's: the probe follows the env, so only probe while it is ours.
 			const probe = process.env[DAEMON_DIR_ENV] === this.dir ? await probeDaemon() : undefined;

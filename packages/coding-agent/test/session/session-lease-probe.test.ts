@@ -52,6 +52,23 @@ describe("session lease bridge", () => {
 		expect(fs.readdirSync(daemon.dir)).toEqual([]);
 	});
 
+	it("rejects restart from a harness that does not own the daemon dir, leaving the active daemon untouched", async () => {
+		await using wrong = await IsolatedDaemon.create();
+		await using active = await IsolatedDaemon.running();
+		const client = await active.peer();
+		const { pid } = client.welcome.daemon;
+		let ranWhileStopped = false;
+		await expect(
+			wrong.restart(async () => {
+				ranWhileStopped = true;
+			}),
+		).rejects.toThrow("Cannot restart daemon");
+		expect(ranWhileStopped).toBe(false);
+		await wrong.stop();
+		expect(await daemonClient()).toBe(client);
+		await expect(client.request({ op: "ping" })).resolves.toMatchObject({ pid });
+	}, 30_000);
+
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
 		using dir = TempDir.createSync("omp-lease-offline-");
