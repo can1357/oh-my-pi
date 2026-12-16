@@ -18762,6 +18762,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.sessions.pin(provider, this.sessionId, credentialId)) return false;
 		recordCredentialPin(authStorage, this.sessionManager, this.sessionId, provider);
+		this.#releasePreRotationAffinity(provider);
 		return true;
 	}
 
@@ -18778,7 +18779,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (sessions.sticky && sessions.sticky(provider, this.sessionId)?.explicit !== true) return false;
 		if (!sessions.release(provider, this.sessionId)) return false;
 		recordCredentialUnpin(this.sessionManager, provider);
+		this.#releasePreRotationAffinity(provider);
 		return true;
+	}
+
+	/** Drop affinity that predates a pin edit so it cannot override the journal on resume. */
+	#releasePreRotationAffinity(provider: string): void {
+		if (!this.#freshProviderSessionId) return;
+		const resumeId = this.#providerSessionId ?? this.sessionManager.getSessionId();
+		this.#modelRegistry.authStorage.sessions.release(provider, resumeId);
 	}
 
 	/**
