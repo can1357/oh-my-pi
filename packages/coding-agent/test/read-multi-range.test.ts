@@ -13,7 +13,7 @@ import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 	return fileToolSession(cwd, {
-		settings: Settings.isolated({ "read.summarize.enabled": false }),
+		settings: Settings.isolated({ "edit.mode": "hashline", "read.summarize.enabled": false }),
 		getClientBridge: bridge ? () => bridge : undefined,
 	});
 }

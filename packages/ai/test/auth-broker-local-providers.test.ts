@@ -92,11 +92,8 @@ describe("logins an auth broker stores but does not serve", () => {
 		const usageUrls: string[] = [];
 		const usageFetch = Object.assign(
 			async (input: string | URL | Request) => {
-				const url = String(input);
-				usageUrls.push(url);
-				return url.includes(":getUsagePerUserQuota")
-					? Response.json({ quotaItems: [{ type: "TOKENS", resetTime: "2026-12-09T08:00:00Z" }] })
-					: new Response("Not Found", { status: 404 });
+				usageUrls.push(String(input));
+				return Response.json({ remainingPercentage: 0 });
 			},
 			{ preconnect: fetch.preconnect },
 		);
@@ -112,8 +109,8 @@ describe("logins an auth broker stores but does not serve", () => {
 			const reports = await storage.usage.reports({ provider: "google-ai-ultra" });
 
 			// The broker never sees this login; only a local probe can have produced the spent allowance.
-			expect(usageUrls.some(url => url.includes("/v1alpha/models/"))).toBe(true);
-			expect(new Set(reports?.[0]?.limits.map(limit => limit.status))).toEqual(new Set(["exhausted"]));
+			expect(usageUrls).toEqual(["https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota"]);
+			expect(reports?.[0]?.limits.map(limit => limit.status)).toEqual(["exhausted"]);
 		} finally {
 			storage.close();
 		}
