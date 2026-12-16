@@ -777,7 +777,7 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
-	it.each(["partial", "peer", "close failure", "busy", "busy peer"])(
+	it.each(["partial", "peer", "close failure", "busy", "busy twice", "busy peer", "busy twice then peer"])(
 		"cleans up only its own failed exclusive copy: %s",
 		async state => {
 			using dir = TempDir.createSync("omp-raced-copy-");
@@ -789,11 +789,11 @@ describe("continuation artifacts", () => {
 			});
 			let writing: number | undefined;
 			const unlink = fs.unlinkSync.bind(fs);
-			let busy = state.startsWith("busy");
+			let blocks = state.startsWith("busy twice") ? 2 : state.startsWith("busy") ? 1 : 0;
 			const remove = spyOn(fs, "unlinkSync").mockImplementation(file => {
-				if (file === destination && busy) {
-					busy = false;
-					if (state === "busy peer") {
+				if (file === destination && blocks > 0) {
+					blocks--;
+					if (blocks === 0 && state.endsWith("peer")) {
 						fs.writeFileSync(destination + ".new", "peer");
 						fs.renameSync(destination + ".new", destination);
 					}

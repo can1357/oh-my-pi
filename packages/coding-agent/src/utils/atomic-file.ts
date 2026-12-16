@@ -81,7 +81,7 @@ function discardReservedFile(file: string, reserved: fs.BigIntStats): void {
 			return;
 		} catch (error) {
 			if (isEnoent(error)) return;
-			if (attempt === 0 && hasFsCode(error, "EBUSY")) continue;
+			if (attempt < 2 && hasFsCode(error, "EBUSY")) continue;
 			logger.warn("Failed to remove unpublished copy", { file, error: toError(error).message });
 			return;
 		}
