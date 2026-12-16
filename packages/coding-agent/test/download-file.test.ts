@@ -85,4 +85,23 @@ describe("tool asset downloads", () => {
 			downloadFile("https://example.test/tool.bin", tempDir.join("tool.bin"), { maxBytes: 1024, fetch }),
 		).rejects.toThrow("Failed to download: 503");
 	});
+
+	it("refuses an oversized body and removes the partial file without awaiting a cancellation that never settles", async () => {
+		using tempDir = TempDir.createSync("@omp-tool-download-cap-cancel-");
+		const dest = tempDir.join("tool.bin");
+		const fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new Uint8Array(2));
+					},
+					cancel: () => Promise.withResolvers<void>().promise,
+				}),
+			);
+
+		await expect(downloadFile("https://example.test/tool.bin", dest, { maxBytes: 1, fetch })).rejects.toThrow(
+			"Download exceeds 1 bytes: https://example.test/tool.bin",
+		);
+		expect(await Bun.file(dest).exists()).toBe(false);
+	});
 });

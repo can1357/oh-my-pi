@@ -55,7 +55,8 @@ async function writeResponseBody(
 		completed = true;
 	} finally {
 		if (!completed) {
-			await reader.cancel().catch(() => {});
+			// Never awaits the cancellation, which a misbehaving stream may never settle: the file is released either way.
+			void reader.cancel().catch(() => {});
 			await Promise.resolve(sink.end()).catch(() => {});
 			await fs.promises.rm(dest, { force: true }).catch(() => {});
 		}
