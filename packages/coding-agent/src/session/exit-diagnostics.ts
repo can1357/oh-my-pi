@@ -136,23 +136,30 @@ function readSavedQueueCount(entry: SessionEntry): number | undefined {
 
 /**
  * `entries` without the user messages a closing process saved for the input it never delivered
- * (`AgentSession.dispose`): the `count` user messages that follow its {@link SAVED_QUEUE_CUSTOM_TYPE} entry are
- * skipped, their non-user companions stay. No prompt of a turn started them: they end no tool batch, and the batch
- * the close cut off is still the last one. Sessions without the marker have nothing saved.
+ * (`AgentSession.dispose`): the `count` user messages that precede each {@link SAVED_QUEUE_CUSTOM_TYPE} entry are
+ * dropped, their non-user companions stay. The marker is postfix, so a branch cut inside the saved records has no
+ * marker and leaves them as ordinary prompts; no prompt of a turn started them, so they end no tool batch, and the
+ * batch the close cut off is still the last one. Sessions without the marker have nothing saved.
  */
 function withoutSavedQueue(entries: readonly SessionEntry[]): readonly SessionEntry[] {
-	let remaining = 0;
 	let kept: SessionEntry[] | undefined;
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index]!;
 		const count = readSavedQueueCount(entry);
-		if (count !== undefined) remaining = count;
-		else if (remaining > 0 && entry.type === "message" && entry.message.role === "user") {
-			kept ??= entries.slice(0, index);
-			remaining--;
+		if (count === undefined) {
+			kept?.push(entry);
 			continue;
 		}
-		kept?.push(entry);
+		if (kept) kept.push(entry);
+		else kept = entries.slice(0, index + 1);
+		let remaining = count;
+		for (let i = kept.length - 2; i >= 0 && remaining > 0; i--) {
+			const candidate = kept[i]!;
+			if (candidate.type === "message" && candidate.message.role === "user") {
+				kept.splice(i, 1);
+				remaining--;
+			}
+		}
 	}
 	return kept ?? entries;
 }

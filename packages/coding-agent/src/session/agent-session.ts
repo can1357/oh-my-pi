@@ -8800,16 +8800,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUp.filter(message => !recorded.has(message)),
 		);
 		const records = [...steering, ...followUp].filter(message => recorded.has(message));
-		this.sessionManager.appendCustomEntry(SAVED_QUEUE_CUSTOM_TYPE, {
-			count: records.filter(message => message.role === "user").length,
-		});
 		this.#recordWithoutTurn(records);
-		// The transcript is sealed next: wait for the records to reach it, and for the file to exist (a session whose
-		// run produced no assistant message has none).
+		const savedUsers = records.filter(message => message.role === "user").length;
+		// The transcript is sealed next: wait for the records to reach it, mark the saved user messages after them, and
+		// make sure the file exists (a session whose run produced no assistant message has none). The marker is postfix,
+		// so a branch cut inside the saved records leaves them as ordinary prompts rather than stripping a later one.
 		try {
 			await withTimeout(
 				(async () => {
 					await this.#messageEndPersistenceTail;
+					this.sessionManager.appendCustomEntry(SAVED_QUEUE_CUSTOM_TYPE, { count: savedUsers });
+					await this.sessionManager.flush();
 					await this.sessionManager.ensureOnDisk();
 				})(),
 				timeoutMs,
@@ -11135,6 +11136,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
 		const submittedAt = options?.submittedAt ?? Date.now();
+		// A prompt submitted while the session is closing is refused at dispatch even if the close settles while its
+		// preparation was awaited.
+		const closingAtSubmission = this.#closing;
 		// Client-ownership reservation: claimed before the first await so a
 		// steer landing anywhere in dispatch preprocessing (maintenance wait,
 		// command expansion, image normalization) parks instead of being
@@ -11157,9 +11161,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release)
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, closingAtSubmission);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, closingAtSubmission);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11320,14 +11325,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		closingAtSubmission: boolean,
 	): Promise<boolean> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
-		// The queues were recorded at close: a prompt queued or started now would be lost, so it is dropped
+		// The queues were recorded at close: a prompt queued or started then would be lost, so it is dropped
 		// and its host told, as one an abort superseded.
-		if (this.#closing) {
+		if (this.#closing || closingAtSubmission) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;

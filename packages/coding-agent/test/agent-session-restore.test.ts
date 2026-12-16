@@ -54,7 +54,7 @@ type Step = Message | ((manager: SessionManager) => void);
 
 const signalExit = { reason: "sighup", kind: "signal", recordedAt: new Date().toISOString() };
 const exit: Step = m => void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, signalExit);
-/** A saved-queue marker: the next `count` user messages are the queue a closing process recorded. */
+/** A postfix saved-queue marker: the `count` user messages right before it are the queue a closing process recorded. */
 const savedQueue =
 	(count: number): Step =>
 	m =>
@@ -279,8 +279,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 				exit,
 				toolResult("call_1", "probe", "cut off", { isError: true }),
 				abort(),
-				savedQueue(1),
 				user("use the new API instead"),
+				savedQueue(1),
 			),
 			[probeTool(() => {})],
 			[reply("waiting on Cut")],
@@ -299,8 +299,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			startMarker("call_1", "probe"),
 			toolResult("call_1", "probe", "cut off", { isError: true }),
 			exit,
-			savedQueue(1),
 			user("use the new API instead"),
+			savedQueue(1),
 			user("a later real prompt"),
 			assistantMessage(model, [{ type: "text", text: "later answer" }]),
 		);
@@ -316,8 +316,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			startMarker("call_1", "probe"),
 			toolResult("call_1", "probe", "cut off", { isError: true }),
 			exit,
-			savedQueue(1),
 			user("use the new API instead"),
+			savedQueue(1),
 			user("a later real prompt"),
 			toolResult("call_2", "probe", "later result"),
 		);
@@ -332,8 +332,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			call("call_1", "probe", { value: "again" }),
 			startMarker("call_1", "probe"),
 			exit,
-			savedQueue(1),
 			user("use the new API instead"),
+			savedQueue(1),
 		);
 		const entries = manager.getBranch();
 		expect(continuingFromLastBatch(entries, { call_1: ["Cut"] })).toEqual(["Cut"]);
@@ -345,8 +345,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			user("fan out"),
 			call("call_1", "probe", { value: "spawn" }),
 			exit,
-			savedQueue(1),
 			user("use the new API instead"),
+			savedQueue(1),
 		);
 		const { session, mock } = open(manager, [], [reply("first reply"), reply("second reply")]);
 		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"] })).resolves.toBe(true);

@@ -510,6 +510,11 @@ Nothing is continued when the last turn finished, failed, or the user interrupte
 it, or when a normal exit was recorded after it (the user quit with it
 interrupted). A session whose close saved queued user messages ends with those
 unanswered messages after the exit, so `--restore` answers them as the next turn.
+A saved user message also puts a prompt after the interrupted tool batch, so
+`toolReplayStart()` declines direct replay even when no call of that batch
+started; with a queued follow-up, `/restart` sends the combined history to the
+model instead of replaying the batch first. That is intended: the saved message
+is answered as the next turn, as any unanswered tail is.
 `--restore` is interactive only, takes no prompt, and cannot be
 combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
