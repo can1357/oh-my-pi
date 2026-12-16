@@ -815,7 +815,7 @@ describe("AgentSession shake", () => {
 			const conversationId = crypto.randomUUID();
 			const prompts: ContentBlock[][] = [];
 			const stopped = Promise.withResolvers<number>();
-			const host = new AgyHost(tempDir.path(), {
+			const host = new AgyHost({
 				startTransport: async options => {
 					const connection: AgyConnection = {
 						signal: new AbortController().signal,
@@ -841,11 +841,11 @@ describe("AgentSession shake", () => {
 					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
 				},
 			});
-			session.agent.providerSessionState?.set(`antigravity-acp:test:${session.sessionId}`, host);
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
 			const step = async () => {
 				const writer = new StepWriter(model, new AssistantMessageEventStream());
 				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
-				await host.step(model, { messages }, {}, writer);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
 				return writer.output;
 			};
 			try {
