@@ -2609,6 +2609,8 @@ type SessionState struct {
 	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
 	FastModeEnabled       bool     `json:"fastModeEnabled"`
 	FastModeActive        bool     `json:"fastModeActive"`
+	// Fast can be turned on for the active model and reaches its requests: an Anthropic-compatible host receives it when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`), otherwise `set_fast_mode` refuses to enable it. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	FastModeSupported *bool `json:"fastModeSupported,omitempty"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2657,6 +2659,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
+	d.optional("fastModeSupported", &out.FastModeSupported)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)

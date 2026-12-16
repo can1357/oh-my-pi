@@ -527,6 +527,8 @@ export interface SessionState {
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
+	/** Fast can be turned on for the active model and reaches its requests: an Anthropic-compatible host receives it when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`), otherwise `set_fast_mode` refuses to enable it. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown. */
+	fastModeSupported?: boolean;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */

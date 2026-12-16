@@ -146,6 +146,31 @@ it.each([
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
 });
 
+const withCompat = (model: ReturnType<typeof m>, compat: { fastMode?: boolean; firstPartyProvider?: boolean }) => ({
+	...model,
+	compat,
+});
+
+it.each([
+	[withCompat(anthropic, { firstPartyProvider: false }), false],
+	[withCompat(anthropic, { firstPartyProvider: true }), true],
+	[withCompat(m("claude-proxy", "anthropic-messages", "claude-opus-4-6"), { fastMode: true }), true],
+	[withCompat(m("claude-proxy", "anthropic-messages", "claude-opus-4-6"), { firstPartyProvider: true }), true],
+	[withCompat(m("claude-proxy", "anthropic-messages", "claude-opus-4-6"), { firstPartyProvider: false }), false],
+	[anthropic, true],
+	[m("claude-proxy", "anthropic-messages", "claude-opus-4-6"), false],
+] as const)("follows resolved Anthropic compat for Fast on $provider", (model, realized) => {
+	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
+});
+
+it("counts Fast on a first-party Anthropic alias as premium", () => {
+	const alias = withCompat(m("anthropic-alias", "anthropic-messages", "claude-opus-4-6"), {
+		firstPartyProvider: true,
+	});
+	expect(realizesPriorityServiceTier("priority", alias)).toBe(true);
+	expect(getPremiumServiceTierRequests("priority", alias)).toBe(1);
+});
+
 it.each([
 	["ultrafast", openai, 1, 1],
 	["ultrafast", codex, 0, 1],

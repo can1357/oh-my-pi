@@ -9,10 +9,12 @@
 
 ### Added
 
+- `get_state` reports `fastModeSupported`: whether Fast can be turned on for the active model and reaches its requests
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
 
 ### Changed
 
+- `/fast` and `set_fast_mode` refuse to enable Fast on hosts that never receive it: an Anthropic-compatible host gets Fast when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`)
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
 
 ### Added

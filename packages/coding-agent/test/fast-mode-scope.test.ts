@@ -5,6 +5,7 @@ import type { Api, Model, ModelSpec, ProviderSessionState, ServiceTierByFamily }
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { supportedModelSpeeds } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -70,7 +71,7 @@ describe("/fast targets the current model's service-tier family", () => {
 	const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	function tierModel(
 		spec: Pick<ModelSpec<Api>, "id" | "api" | "provider" | "baseUrl"> &
-			Pick<ModelSpec<Api>, "requestModelId" | "priorityLane" | "serviceTiers">,
+			Pick<ModelSpec<Api>, "requestModelId" | "priorityLane" | "serviceTiers" | "compat">,
 	) {
 		return buildModel({
 			name: spec.id,
@@ -200,6 +201,44 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.setFastMode(true)).toBe(false);
 		expect(session.serviceTierByFamily).toEqual({});
 		expect(session.isFastModeActive()).toBe(false);
+	});
+
+	it("lets Fast chosen on another OpenAI model be turned off on a Codex model that cannot turn it on", () => {
+		const session = createSession(codexModel(["ultrafast"]), Settings.isolated(), { openai: "priority" });
+		expect(session.isFastModeSupported()).toBe(false);
+		expect(session.isFastModeEnabled()).toBe(true);
+		expect(session.setFastMode(false)).toBe(true);
+		expect(session.isFastModeEnabled()).toBe(false);
+		expect(session.setFastMode(true)).toBe(false);
+	});
+
+	it("refuses Fast on an Anthropic-compatible host that does not realize priority", () => {
+		const proxied = tierModel({
+			id: "claude-sonnet-4-5",
+			api: "anthropic-messages",
+			provider: "claude-proxy",
+			baseUrl: "https://claude-proxy.example/v1",
+		});
+		const session = createSession(proxied);
+		expect(session.isFastModeSupported()).toBe(false);
+		expect(session.setFastMode(true)).toBe(false);
+		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it("keeps Fast on an Anthropic-compatible host whose compat marks it first-party", () => {
+		const aliased = tierModel({
+			id: "claude-sonnet-4-5",
+			api: "anthropic-messages",
+			provider: "anthropic-alias",
+			baseUrl: "https://api.anthropic.com",
+			compat: { firstPartyProvider: true },
+		});
+		expect(supportedModelSpeeds(aliased)).toContain("fast");
+		const session = createSession(aliased);
+		expect(session.isFastModeSupported()).toBe(true);
+		expect(session.setModelSpeed("fast")).toBe(true);
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		expect(session.isFastModeActive()).toBe(true);
 	});
 
 	it("keeps /fast on a Codex model whose discovered tier list is empty", async () => {

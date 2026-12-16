@@ -169,7 +169,10 @@ export type ServiceTierFamily = (typeof SERVICE_TIER_FAMILIES)[number];
 export type ServiceTierByFamily = Partial<Record<ServiceTierFamily, ServiceTier>>;
 
 type ServiceTierModel = Pick<Model, "provider" | "api" | "identity"> &
-	Partial<Pick<Model, "serviceTiers" | "priorityLane">>;
+	Partial<Pick<Model, "serviceTiers" | "priorityLane">> & {
+		/** Resolved Anthropic compat the encoder reads; absent on slim models (stats rebuilds, bare fixtures). */
+		compat?: Model["compat"] | { fastMode?: boolean; firstPartyProvider?: boolean };
+	};
 // The service-tier matrix below intentionally stays in TypeScript rather than
 // the KDL compat tree: `shouldSendServiceTier` accepts bare provider strings
 // (agent telemetry, google-shared header placement) and the stats parser
@@ -338,7 +341,10 @@ export function serviceTierOffersByAccount(
 
 /**
  * True when `priority` will actually be realized on the wire for `model`.
- * Direct Anthropic realizes fast mode; OpenAI/Google/Fireworks emit the
+ * Anthropic Messages models follow the encoder's own rule when their resolved
+ * compat is present: Fast is sent when compat forces it (`fastMode`) or marks
+ * the host first-party (`firstPartyProvider`). A model without compat falls back
+ * to the provider (direct Anthropic realizes fast mode). OpenAI/Google/Fireworks emit the
  * service-tier field; OpenRouter realizes it only for its OpenAI- and
  * Google-family upstreams; Devin routes to the model's fast lane.
  * Bedrock/Vertex Claude and OpenRouter Anthropic models do not realize
@@ -349,6 +355,11 @@ export function realizesPriorityServiceTier(
 	model: ServiceTierModel,
 ): boolean {
 	if (serviceTier !== "priority") return false;
+	if (model.api === "anthropic-messages" && model.compat) {
+		// Mirrors the encoder's `wantsAnthropicFastMode` with the tier already `priority`.
+		const compat = model.compat as Pick<Model<"anthropic-messages">["compat"], "fastMode" | "firstPartyProvider">;
+		return compat.fastMode === true || compat.firstPartyProvider === true;
+	}
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -394,8 +405,11 @@ export function getPremiumServiceTierRequests(
 	// A served tier is proof it reached the wire, so the realization gate only
 	// applies to requested-tier inference.
 	if (!options?.served && !realizesPriorityServiceTier(serviceTier, model)) return 0;
+	// A first-party Anthropic alias bills Fast like the direct provider.
 	return provider === "openai" ||
 		provider === "openai-codex" ||
+		(model.api === "anthropic-messages" &&
+			(model.compat as Model<"anthropic-messages">["compat"] | undefined)?.firstPartyProvider === true) ||
 		provider === "anthropic" ||
 		provider === "google" ||
 		provider === "google-vertex"
