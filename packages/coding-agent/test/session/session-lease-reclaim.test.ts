@@ -842,9 +842,14 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
-	it.each(["revised", "after!", "edited"])(
-		"recovers the first manager after a second manager rewrites the journal to %s",
-		async revision => {
+	it.each([
+		{ revision: "revised", extend: false },
+		{ revision: "after!", extend: false },
+		{ revision: "edited", extend: false },
+		{ revision: "revised", extend: true },
+	])(
+		"recovers the first manager after a second manager rewrites the journal to $revision (append: $extend)",
+		async ({ revision, extend }) => {
 			await using daemon = await IsolatedDaemon.running();
 			using dir = TempDir.createSync("omp-two-managers-");
 			const storage = new FileSessionStorage();
@@ -861,6 +866,7 @@ describe("session leases after a daemon restart", () => {
 					if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
 					entry.message.content = revision;
 					await second.rewriteEntries();
+					if (extend) second.appendMessage({ role: "user", content: "from second", timestamp: 2 });
 					second.flushSync();
 
 					first.appendMessage({ role: "user", content: "from first", timestamp: 3 });
@@ -870,7 +876,9 @@ describe("session leases after a daemon restart", () => {
 					expect(saved.turns).toContain(revision);
 					expect(saved.turns).toContain("from first");
 					await first.rewriteEntries();
-					expect(journal(await Bun.file(file).text()).turns).toEqual([revision, "from first"]);
+					expect(journal(await Bun.file(file).text()).turns).toEqual(
+						extend ? [revision, "from second", "from first"] : [revision, "from first"],
+					);
 				} finally {
 					await second.close();
 				}

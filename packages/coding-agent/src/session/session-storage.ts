@@ -165,10 +165,8 @@ export class SessionFileMissingError extends Error {
 }
 
 /**
- * The session path stopped naming this writer's inode across a lease loss:
- * another writer replaced the journal while the publish binding was lost or
- * rebound by someone else. The descriptor must not append into the
- * replacement; the caller decides from session ownership whether the same
+ * The session path stopped naming this writer's inode. The descriptor must not
+ * append into the replacement; the caller decides whether the same
  * session legitimately rewrote the journal (republish) or a foreign session
  * replaced it (continue elsewhere).
  */
@@ -176,7 +174,7 @@ export class SessionFileReplacedError extends Error {
 	readonly path: string;
 
 	constructor(path: string) {
-		super(`Session file was replaced while its publish lease was lost: ${path}`);
+		super(`Session file was replaced: ${path}`);
 		this.name = "SessionFileReplacedError";
 		this.path = path;
 	}
@@ -523,6 +521,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
+		if (this.#lease) throw new SessionFileReplacedError(this.#fpath);
 		const nextFd = openExistingJournal(this.#fpath);
 		writerRegistry.unregister(this);
 		try {

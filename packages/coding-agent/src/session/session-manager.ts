@@ -1251,7 +1251,9 @@ interface SessionManagerStateSnapshot {
 	sessionFile: string | undefined;
 	expectedDiskSize: number | null;
 	journalGeneration: number | undefined;
-	publishedIdentity: { ino: bigint; dev: bigint; entryCount: number; loadedSlot?: string } | undefined;
+	publishedIdentity:
+		| { ino: bigint; dev: bigint; entryCount: number; loadedSlot?: string; mtimeNs?: bigint }
+		| undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
@@ -1959,6 +1961,8 @@ export class SessionManager {
 	 */
 	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
 		const leaf = this.#index.leafId();
+		const retained = this.#publishedIdentity?.entryCount ?? this.#entries.length;
+		const pending = foreign.length && retained < this.#entries.length ? this.#entries.splice(retained) : undefined;
 		let adopted = 0;
 		for (const entry of foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -1967,8 +1971,13 @@ export class SessionManager {
 			this.#index.insert(entry);
 			adopted++;
 		}
+		if (pending) {
+			for (const entry of pending) this.#entries.push(entry);
+			this.#index.rebuild(this.#entries);
+			this.#bodyRevision++;
+		}
 		this.#index.setLeaf(leaf);
-		if (this.#sessionFile) this.#recordJournalBaseline(this.#sessionFile);
+		if (this.#sessionFile) this.#recordJournalBaseline(this.#sessionFile, retained + adopted);
 		this.#expectedDiskSize = diskSize;
 		if (adopted > 0)
 			logger.warn("Kept session entries another writer added", { sessionFile: this.#sessionFile, adopted });
@@ -2382,7 +2391,7 @@ export class SessionManager {
 	#journalIdentity(file: string) {
 		if (!(this.#storage instanceof FileSessionStorage)) return undefined;
 		const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-		return stat && { ino: stat.ino, dev: stat.dev, size: Number(stat.size) };
+		return stat && { ino: stat.ino, dev: stat.dev, size: Number(stat.size), mtimeNs: stat.mtimeNs };
 	}
 
 	#rewriteContinuationReason(): SessionPersistenceNotice["reason"] | undefined {
@@ -2416,7 +2425,12 @@ export class SessionManager {
 
 	#recordJournalBaseline(file: string, entryCount = this.#entries.length): void {
 		const identity = this.#journalIdentity(file);
-		this.#publishedIdentity = identity && { ino: identity.ino, dev: identity.dev, entryCount };
+		this.#publishedIdentity = identity && {
+			ino: identity.ino,
+			dev: identity.dev,
+			mtimeNs: identity.mtimeNs,
+			entryCount,
+		};
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 	}
 
@@ -2438,7 +2452,10 @@ export class SessionManager {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
 	#recordDurableAppend(line: string): void {
-		if (this.#publishedIdentity) this.#publishedIdentity.entryCount = this.#entries.length;
+		if (this.#publishedIdentity) {
+			this.#publishedIdentity.entryCount = this.#entries.length;
+			this.#publishedIdentity.mtimeNs = undefined;
+		}
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
 	}
 
@@ -3069,16 +3086,21 @@ export class SessionManager {
 			return false;
 		const { entries, malformedRecords } = parseSessionContent(content);
 		const retained = this.#entries.length - pending.length;
-		if (malformedRecords || entries.length !== retained + 1) return false;
+		if (malformedRecords || entries.length < retained + 1) return false;
+		const requireSamePrefix = !this.#claimRebound();
 		for (let i = 0; i < retained; i++) {
 			const previous = this.#entries[i];
 			const replacement = entries[i + 1];
 			if (
 				replacement.type !== previous.type ||
 				replacement.id !== previous.id ||
-				replacement.parentId !== previous.parentId
+				replacement.parentId !== previous.parentId ||
+				(requireSamePrefix && this.#lineFor(previous) !== this.#lineFor(replacement))
 			)
 				return false;
+		}
+		for (let i = retained + 1; i < entries.length; i++) {
+			if (entries[i].type === "session" || this.#index.has(entries[i].id)) return false;
 		}
 		resolveBlobRefsInEntriesSync(entries, this.#blobs);
 		const history = entries.slice(1) as SessionEntry[];
@@ -3119,6 +3141,8 @@ export class SessionManager {
 					const current = this.#journalIdentity(this.#sessionFile);
 					unreconciled ||=
 						this.#claimRebound() ||
+						current?.size !== this.#expectedDiskSize ||
+						current?.mtimeNs !== this.#publishedIdentity.mtimeNs ||
 						current?.ino !== this.#publishedIdentity.ino ||
 						current.dev !== this.#publishedIdentity.dev;
 				}
@@ -4854,6 +4878,7 @@ export class SessionManager {
 			// during shutdown and leak it past close. A later write reclaims it.
 			SessionManager.#giveUpClaim(this.#sessionClaim);
 			this.#sessionClaim = undefined;
+			this.#journalGeneration = undefined;
 			for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
 			this.#switchClaims.clear();
 		}

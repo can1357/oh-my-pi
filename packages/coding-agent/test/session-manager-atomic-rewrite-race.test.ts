@@ -467,6 +467,176 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	async function expectResumedBranch(file: string, dir: string, turns: string[]) {
+		const resumed = await openFile(file, dir);
+		try {
+			expect(userTurnsOf(resumed.getBranch())).toEqual(turns);
+			expect(resumed.captureState().expectedDiskSize).toBe((await fs.stat(file)).size);
+		} finally {
+			await resumed.close();
+		}
+	}
+
+	it.each(["held descriptor", "closed descriptor"])(
+		"isolates a different session replacing a %s without a restart",
+		async mode => {
+			using dir = TempDir.createSync("omp-replaced-claim-");
+			const { file, sessionId } = await createSession(dir.path());
+			const manager = await openFile(file, dir.path());
+			manager.appendMessage(userTurn("my first append"));
+			if (mode === "closed descriptor") await manager.rewriteEntries();
+			const sibling = await createSession(dir.path());
+			const original = await fs.readFile(sibling.file);
+			if (mode === "held descriptor") await fs.rename(sibling.file, file);
+			else await fs.writeFile(file, original);
+			try {
+				manager.appendMessage(userTurn("my next append"));
+				await manager.flush();
+				expect(await fs.readFile(file)).toEqual(original);
+				expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+				const saved = parseSessionContent(await fs.readFile(fileOf(manager), "utf8"));
+				expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([
+					before,
+					"my first append",
+					"my next append",
+				]);
+			} finally {
+				await manager.close();
+			}
+			await expectResumedBranch(fileOf(manager), dir.path(), [before, "my first append", "my next append"]);
+		},
+	);
+
+	it("retains concurrent append-only entries before opening its writer", async () => {
+		using dir = TempDir.createSync("omp-reader-append-");
+		const { file } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		const peer = await openFile(file, dir.path());
+		peer.appendMessage(userTurn("concurrent turn"));
+		await peer.close();
+		try {
+			manager.appendMessage(userTurn("my next append"));
+			await manager.flush();
+			expect(manager.getSessionFile()).toBe(file);
+			expect(manager.captureState().expectedDiskSize).toBe((await fs.stat(file)).size);
+			const saved = parseSessionContent(await fs.readFile(file, "utf8"));
+			expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([
+				before,
+				"concurrent turn",
+				"my next append",
+			]);
+		} finally {
+			await manager.close();
+		}
+		await expectResumedBranch(file, dir.path(), [before, "my next append"]);
+	});
+
+	it.each([
+		["append", "native"],
+		["rewrite", "native"],
+		["append", "read"],
+		["rewrite", "read"],
+		["append", "stat"],
+		["rewrite", "stat"],
+		["rewrite", "racing read"],
+		["append", "file subclass"],
+		["rewrite", "file subclass"],
+	] as const)("reconciles raw bytes after a torn UTF-8 tail on %s (wrapped: %s)", async (operation, wrapped) => {
+		using dir = TempDir.createSync("omp-torn-utf8-");
+		const { file } = await createSession(dir.path());
+		await fs.appendFile(file, Buffer.from([0xc3]));
+		class MeasuredStorage extends FileSessionStorage {
+			override statSync(file: string) {
+				return super.statSync(file);
+			}
+		}
+		const storage = wrapped === "file subclass" ? new MeasuredStorage() : new FileSessionStorage();
+		if (wrapped === "stat") storage.statSync = storage.statSync.bind(storage);
+		if (wrapped === "read") {
+			storage.readText = storage.readText.bind(storage);
+			storage.readTextSync = storage.readTextSync.bind(storage);
+		}
+		const manager = await openFile(file, dir.path(), storage);
+		const peer = {
+			type: "message",
+			id: "peer",
+			parentId: null,
+			timestamp: "2026-01-01T00:00:00Z",
+			message: userTurn("kept peer"),
+		};
+		await fs.appendFile(file, "\n" + JSON.stringify(peer) + "\n");
+		if (wrapped === "racing read") {
+			const read = storage.readText.bind(storage);
+			storage.readText = async file => {
+				storage.readText = read;
+				const snapshot = await read(file);
+				await fs.appendFile(file, JSON.stringify({ ...peer, id: "later", message: userTurn("later peer") }) + "\n");
+				return snapshot;
+			};
+		}
+		try {
+			if (operation === "rewrite") await manager.rewriteEntries();
+			else manager.appendMessage(userTurn("local"));
+			await manager.flush();
+			expect(fileOf(manager)).toBe(file);
+			const body = parseSessionContent(await fs.readFile(file, "utf8"));
+			expect(body.malformedRecords).toBe(0);
+			const expected = operation === "rewrite" ? [before, "kept peer"] : [before, "local", "kept peer"];
+			if (wrapped === "racing read") expected.push("later peer");
+			expect(userTurnsOf(body.entries.slice(1) as SessionEntry[]).sort()).toEqual(expected.sort());
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it.each(["longer", "equal length", "after rewrite", "after close", "replaced", "replaced with extra turn"])(
+		"does not append to edited history without a lease rebind: %s",
+		async kind => {
+			using dir = TempDir.createSync("omp-in-place-append-");
+			const { file, sessionId } = await createSession(dir.path());
+			const manager = await openFile(file, dir.path());
+			if (kind === "after rewrite") await manager.rewriteEntries();
+			if (kind === "after close") {
+				manager.appendCustomEntry("kept entry", { status: "settled" });
+				await manager.close();
+			}
+			const changed =
+				kind !== "longer" && kind !== "replaced with extra turn"
+					? "x".repeat(before.length)
+					: "the peer expanded this turn in place";
+			let peer = (await fs.readFile(file, "utf8")).replace(before, changed);
+			if (kind === "replaced with extra turn") {
+				peer +=
+					JSON.stringify({
+						type: "message",
+						id: "other",
+						parentId: null,
+						timestamp: "2026-01-01T00:00:00Z",
+						message: userTurn("peer added"),
+					}) + "\n";
+			}
+			if (kind === "replaced" || kind === "replaced with extra turn") {
+				await fs.writeFile(file + ".other", peer);
+				await fs.rename(file + ".other", file);
+			} else {
+				await fs.writeFile(file, peer);
+				await fs.utimes(file, 1, 1);
+			}
+			try {
+				manager.appendMessage(userTurn("new local turn"));
+				await manager.flush();
+				expect(await fs.readFile(file, "utf8")).toBe(peer);
+				expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+				const saved = parseSessionContent(await fs.readFile(fileOf(manager), "utf8"));
+				expect(saved.entries[0]).toMatchObject({ type: "session", continuationOf: sessionId });
+				expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual([before, "new local turn"]);
+			} finally {
+				await manager.close();
+			}
+			await expectResumedBranch(fileOf(manager), dir.path(), [before, "new local turn"]);
+		},
+	);
+
 	it("preserves peer changes when a journal is revised and grows in place", async () => {
 		using dir = TempDir.createSync("omp-in-place-growth-");
 		const { file } = await createSession(dir.path());
@@ -620,6 +790,49 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			return super.writeTextAtomic(fpath, content, options);
 		}
 	}
+
+	it("does not count an uncommitted local turn as durable on a second conflict", async () => {
+		using dir = TempDir.createSync("omp-two-appends-");
+		const { file } = await createSession(dir.path());
+		await fs.appendFile(file, "{malformed\n");
+		const storage = new FileSessionStorage();
+		const manager = await openFile(file, dir.path(), storage);
+		const peer = new FileSessionStorage().openWriter(file);
+		const write = storage.writeTextSync.bind(storage);
+		const racing = ["first peer", "second peer"];
+		storage.writeTextSync = (p, body, options) => {
+			const next = racing.shift();
+			if (next)
+				peer.appendSync!(
+					JSON.stringify({
+						type: "message",
+						id: next,
+						parentId: null,
+						timestamp: "2026-01-01T00:00:00Z",
+						message: userTurn(next),
+					}) + "\n",
+				);
+			write(p, body, options);
+		};
+		try {
+			manager.appendMessage(userTurn("pending local"));
+			await manager.flush();
+			expect(fileOf(manager)).toBe(file);
+			const saved = userTurnsOf(
+				parseSessionContent(await fs.readFile(file, "utf8")).entries.slice(1) as SessionEntry[],
+			);
+			expect(saved.sort()).toEqual([before, "pending local", "first peer", "second peer"].sort());
+		} finally {
+			await peer.close();
+			await manager.close();
+		}
+		const resumed = await openFile(file, dir.path());
+		try {
+			expect(userTurnsOf(resumed.getBranch())).toEqual([before, "pending local"]);
+		} finally {
+			await resumed.close();
+		}
+	});
 
 	it("moves to a sibling instead of re-serializing forever when a writer without the lease races every retry", async () => {
 		using tempDir = TempDir.createSync("omp-session-rewrite-raced-");
