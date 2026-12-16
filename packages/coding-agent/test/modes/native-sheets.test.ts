@@ -413,20 +413,19 @@ describe("sheets Tern draws", () => {
 			});
 			// The console's body names its id in `ref`.
 			const find = (node: TspNode): string | undefined =>
-				(node.p as { ref?: string } | undefined)?.ref === ref
-					? node.id
-					: node.c?.map(find).find(found => found !== undefined);
+				node.k === "col" && node.p?.ref === ref ? node.id : node.c?.map(find).find(found => found !== undefined);
 			const id = ui
 				.surface()
 				.layer.map(node => find(ui.tree(node.id)))
-				.find(found => found !== undefined)!;
-			expect(id).toBeDefined();
+				.find(found => found !== undefined);
+			if (id === undefined) throw new Error(`no console node with ref ${ref}`);
+			if (model === undefined) throw new Error("the console sheet did not open");
 			const close = async () => {
 				finish?.();
 				await shown;
 				closed();
 			};
-			return { id, model: model!, close };
+			return { id, model, close };
 		};
 		const act = (id: string, name: string, value?: string) =>
 			ui.send({ ev: "action", sf: ui.sf, id, act: name, ...(value === undefined ? {} : { value }) });

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- TSP: the body col of an `omp.overlay.console` sheet carries the console's id as `ref` (the job line's `console-N`) and takes an `input=<id>` action, whose `value` goes to the program as a paste while it runs. The act carries the id, not `value`, because `value` carries the text and node ids name positions: an action for a closed console cannot reach a later sheet in the same place ([#23156](https://github.com/can1357/oh-my-pi/pull/23156) by [@enieuwy](https://github.com/enieuwy))
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
