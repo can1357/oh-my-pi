@@ -2653,9 +2653,7 @@ export class SessionManager {
 		if (this.#relocationOwnershipLost()) {
 			// Defer the write instead of rewriting a journal a peer now owns;
 			// the entry stays for the post-move rewrite.
-			this.#fileIsCurrent = false;
-			this.#rewriteRequired = true;
-			this.#unpublishedRefusedRewrite = true;
+			this.#deferRefusedRewrite();
 			return;
 		}
 
@@ -2901,9 +2899,7 @@ export class SessionManager {
 					// no superseding rewrite owns durability: nothing published.
 					// Stay non-current; the next write continues lease-lost with
 					// every entry still in memory.
-					this.#fileIsCurrent = false;
-					this.#rewriteRequired = true;
-					this.#unpublishedRefusedRewrite = true;
+					this.#deferRefusedRewrite();
 					return false;
 				}
 				this.#recordFullRewrite(sessionFile, body.bytes, body.stamp);
@@ -3056,7 +3052,7 @@ export class SessionManager {
 			this.#rewriteSynchronously();
 			return;
 		}
-		if (this.#continueIfUnowned()) return;
+		if (this.#continueOnConflict()) return;
 
 		// Hot path: write the entry directly on the writer, outside the async disk
 		// chain. A mid-close writer leaves `#writer` undefined, so `#appendWriter`
@@ -3064,21 +3060,17 @@ export class SessionManager {
 		this.#appendEntriesToWriter([entry]);
 	}
 
-	#continueIfUnowned(): boolean {
-		const reason = this.#continuationReason();
-		if (!reason) return false;
+	#deferRefusedRewrite(): void {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#unpublishedRefusedRewrite = true;
-		this.#rewriteSynchronously(reason);
-		return true;
 	}
 
-	#continueAfterReplacement(): void {
-		this.#fileIsCurrent = false;
-		this.#rewriteRequired = true;
-		this.#unpublishedRefusedRewrite = true;
-		this.#rewriteSynchronously("replaced");
+	#continueOnConflict(reason = this.#continuationReason()): boolean {
+		if (!reason) return false;
+		this.#deferRefusedRewrite();
+		this.#rewriteSynchronously(reason);
+		return true;
 	}
 
 	#reconcileReopenedJournal(pending: readonly SessionEntry[]): boolean {
@@ -3134,7 +3126,7 @@ export class SessionManager {
 					return;
 				}
 				const generation = writer.bindingGeneration?.();
-				if (generation !== undefined && this.#continueIfUnowned()) return;
+				if (generation !== undefined && this.#continueOnConflict()) return;
 				if (opening && this.#publishedIdentity && this.#sessionFile) {
 					const current = this.#journalIdentity(this.#sessionFile);
 					unreconciled ||=
@@ -3144,18 +3136,18 @@ export class SessionManager {
 				}
 				if (unreconciled) {
 					if (!this.#reconcileReopenedJournal(entries)) {
-						this.#continueAfterReplacement();
+						this.#continueOnConflict("replaced");
 						return;
 					}
 					unreconciled = false;
 				}
 				writer.appendSync(text);
-				if (generation !== undefined && writer.bindingGeneration?.() !== generation && this.#continueIfUnowned())
+				if (generation !== undefined && writer.bindingGeneration?.() !== generation && this.#continueOnConflict())
 					return;
 				this.#recordDurableAppend(text);
 				return;
 			} catch (error) {
-				if (this.#continueIfUnowned()) return;
+				if (this.#continueOnConflict()) return;
 				if (
 					attempt === 0 &&
 					error instanceof SessionFileReplacedError &&
@@ -3169,7 +3161,7 @@ export class SessionManager {
 				}
 				if (unreconciled || (attempt !== 0 && error instanceof SessionFileReplacedError)) {
 					logger.debug("Cannot reconcile replaced session journal", { error: toError(error).message });
-					this.#continueAfterReplacement();
+					this.#continueOnConflict("replaced");
 					return;
 				}
 				this.#fileIsCurrent = false;
@@ -3305,9 +3297,7 @@ export class SessionManager {
 					}
 					if (this.#released || this.#diskEpoch !== epoch) return;
 					if (moveRefused) {
-						this.#fileIsCurrent = false;
-						this.#rewriteRequired = true;
-						this.#unpublishedRefusedRewrite = true;
+						this.#deferRefusedRewrite();
 						return;
 					}
 					if (loss) this.#moveOffSessionFile(loss);
