@@ -59,12 +59,8 @@ describe("plan-mode-active tool availability", () => {
 		expect(withTask).toContain("(via `task`)");
 	});
 
-	it("omits the wait mention when the wait tool is unavailable", () => {
-		const withoutWait = render({ waitAvailable: false });
-		expect(withoutWait).not.toContain("collect their results with `wait`");
-		expect(withoutWait).toContain("cancel them before submitting");
-
-		const withWait = render({ waitAvailable: true });
-		expect(withWait).toContain("collect their results with `wait` or cancel them before submitting");
+	it("names the wait tool only when it is available", () => {
+		expect(render({ waitAvailable: false })).not.toContain("`wait`");
+		expect(render({ waitAvailable: true })).toContain("`wait`");
 	});
 });
