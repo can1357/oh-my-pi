@@ -36,6 +36,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
@@ -719,6 +720,41 @@ async function leaseArtifacts(
 	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
 }
 
+/** The two holders of a temporary artifacts directory; each release runs once and resolves after any removal it caused. */
+interface TemporaryArtifactHolds {
+	/** The run's result, which advertises `agent://<id>` until it is delivered. */
+	releaseResult: () => Promise<void>;
+	/** The agent, whose transcript (`<id>.jsonl`) lives there for as long as it can be revived. */
+	releaseAgent: () => Promise<void>;
+}
+
+/**
+ * Remove a temporary lease only once both its result and its agent let go of it. A kept-alive agent parks
+ * after its result is delivered; deleting the directory with the result would leave the parked agent with a
+ * transcript path that no longer exists, so a later message could not revive it.
+ */
+function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
+	let holders = 2;
+	let removal: Promise<void> | undefined;
+	const holder = (): (() => Promise<void>) => {
+		let released = false;
+		return () => {
+			if (!released) {
+				released = true;
+				holders--;
+				if (holders === 0) {
+					removal = (async () => {
+						await fs.rm(lease.artifactsDir, { recursive: true, force: true });
+						lease.unregister?.();
+					})();
+				}
+			}
+			return removal ?? Promise.resolve();
+		};
+	};
+	return { releaseResult: holder(), releaseAgent: holder() };
+}
+
 /**
  * Agents are rediscovered on every spawn, but the session's skill list is
  * fixed at startup. Rediscover skills once when an agent autoloads a skill the
@@ -1017,6 +1053,8 @@ function describeSalvagedWork(result: SingleResult): string {
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
+	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1037,11 +1075,15 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
+		agentId = id;
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
+		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
+		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
+		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1161,30 +1203,31 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
-		const shouldRetainArtifacts =
-			request.detached === true ||
-			retainSalvagedArtifact ||
-			(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
-			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-		const cleanupArtifacts = async (): Promise<void> => {
-			await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-			lease.unregister?.();
-		};
-		if (shouldCleanup) {
-			if (deferredCleanup) {
-				trackLateCleanup(deferredCleanup.then(cleanupArtifacts), {
-					resource: "artifacts",
-					artifactsDir: lease.artifactsDir,
-				});
-			} else {
-				await cleanupArtifacts();
+		if (temporaryHolds) {
+			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
+			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
+				await temporaryHolds.releaseAgent();
 			}
-		} else if (lease.temporary && request.onArtifactsRetained) {
-			// Retained rather than cleaned up now: the caller (e.g. an async
-			// job body) owns disposing it once the retained handle is no
-			// longer needed, instead of it leaking for the process lifetime.
-			request.onArtifactsRetained(cleanupArtifacts);
+			const shouldRetainArtifacts =
+				request.detached === true ||
+				retainSalvagedArtifact ||
+				(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
+				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
+			if (!shouldRetainArtifacts) {
+				if (deferredCleanup) {
+					trackLateCleanup(deferredCleanup.then(temporaryHolds.releaseResult), {
+						resource: "artifacts",
+						artifactsDir: lease.artifactsDir,
+					});
+				} else {
+					await temporaryHolds.releaseResult();
+				}
+			} else if (request.onArtifactsRetained) {
+				// Retained rather than cleaned up now: the caller (e.g. an async
+				// job body) owns disposing it once the retained handle is no
+				// longer needed, instead of it leaking for the process lifetime.
+				request.onArtifactsRetained(temporaryHolds.releaseResult);
+			}
 		}
 	}
 }

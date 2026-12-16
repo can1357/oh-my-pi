@@ -49,6 +49,8 @@
 - A long paste whose text starts with `!` or `$ ` (such as Markdown opening with an image) is sent as a message instead of running its lines in the shell or Python ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
+- With `--no-session`, a parked subagent wakes when messaged through `agent://<id>`; previously its transcript was deleted soon after its result was delivered, so the message failed with `is not running. ENOENT` and `agent://<id>` showed no output.
+- In eval, `write("agent://<id>", …)` (and other writes through the write tool) now throws when delivery fails; previously it returned the path as if the message had been sent.
 
 ## [19.7.0] - 2026-12-15
 
