@@ -176,6 +176,25 @@ function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate |
 	}
 }
 
+function sessionLoadResult(
+	entries: FileEntry[],
+	titleSlot: SessionTitleUpdate | undefined,
+	malformedRecords: number,
+	sourceSize: number,
+): SessionLoadResult {
+	return {
+		entries,
+		titleSlot,
+		malformedRecords,
+		sourceSize,
+		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+	};
+}
+
+function sourceIdentity(stat: fs.BigIntStats, bodyHash: Bun.CryptoHasher) {
+	return { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs, bodyHash };
+}
+
 function sessionContentReader(content: string, sourceSize?: number) {
 	const { body, slot } = splitTitleSlot(content);
 	let malformedRecords = 0;
@@ -186,13 +205,7 @@ function sessionContentReader(content: string, sourceSize?: number) {
 		},
 		result(entries: FileEntry[]): SessionLoadResult {
 			applyTitleSlot(entries[0], slot);
-			return {
-				entries,
-				titleSlot: slot,
-				malformedRecords,
-				sourceSize: sourceSize ?? Buffer.byteLength(content, "utf8"),
-				invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
-			};
+			return sessionLoadResult(entries, slot, malformedRecords, sourceSize ?? Buffer.byteLength(content, "utf8"));
 		},
 	};
 }
@@ -583,13 +596,7 @@ async function loadEntriesFromFileStreamSource(
 			},
 		},
 	);
-	return {
-		entries,
-		titleSlot,
-		malformedRecords,
-		sourceSize: bytesConsumed,
-		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
-	};
+	return sessionLoadResult(entries, titleSlot, malformedRecords, bytesConsumed);
 }
 /** Exported for testing — the ≥8MiB streaming path (works on any file size). */
 export async function loadEntriesFromFileStream(
@@ -620,7 +627,7 @@ async function readOpenedSession(handle: fs.promises.FileHandle, stat: fs.BigInt
 	const bodyHash = new Bun.CryptoHasher("sha256");
 	if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
 		const loaded = await loadEntriesFromFileStreamSource({ handle, stat, bodyHash }, { throwIfMissing: true });
-		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs, bodyHash };
+		loaded.sourceIdentity = sourceIdentity(stat, bodyHash);
 		return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 	}
 	const buffer = Buffer.allocUnsafe(size);
@@ -633,7 +640,7 @@ async function readOpenedSession(handle: fs.promises.FileHandle, stat: fs.BigInt
 	const bytes = buffer.subarray(0, offset);
 	const loaded = await parseStoredSession(bytes.toString("utf8"), offset);
 	bodyHash.update(loaded.titleSlot ? bytes.subarray(bytes.indexOf(0x0a) + 1) : bytes);
-	loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs, bodyHash };
+	loaded.sourceIdentity = sourceIdentity(stat, bodyHash);
 	return loaded;
 }
 
@@ -711,7 +718,7 @@ async function loadWrappedFile(filePath: string, storage: SessionStorage): Promi
 		const bodyHash = new Bun.CryptoHasher("sha256").update(
 			loaded.titleSlot ? content.slice(content.indexOf("\n") + 1) : content,
 		);
-		loaded.sourceIdentity = { ino: snapshot.ino, dev: snapshot.dev, mtimeNs: snapshot.mtimeNs, bodyHash };
+		loaded.sourceIdentity = sourceIdentity(snapshot, bodyHash);
 		return loaded;
 	} finally {
 		await handle.close();
