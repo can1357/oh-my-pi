@@ -25,6 +25,46 @@ const MIN_COMMAND_MS = 5_000;
 /** A command word that is its own literal text: nothing to unquote, expand or glob. */
 const LITERAL_WORD = /^[\w./+@%:,-]+$/;
 
+/**
+ * The newest live command from the authored script, or its last completed command in a settled trace. A stage
+ * of a pipeline of simple commands stands for the whole pipeline: its stages start and end together, and the
+ * last to start or end is usually a filter (`head -30`), not the command doing the work.
+ */
+export function shellStep(trace: ShellTrace | undefined): string | undefined {
+	if (!trace) return undefined;
+	let at = 0;
+	let nodes: readonly ShellTraceNode[] = [];
+	let id = -1;
+	let latest = -1;
+	for (const unit of trace.units) {
+		// Runtime-generated units can contain expanded secrets. Show their caller, never their source.
+		if (unit.callout || unit.runner || unit.at === undefined) continue;
+		for (const [n, node] of unit.nodes.entries()) {
+			if (node.k !== "simple" || node.res === "function") continue;
+			const order = trace.status === undefined ? (node.live ? node.at : undefined) : node.end_seq;
+			if (order === undefined || order <= latest) continue;
+			at = unit.at;
+			nodes = unit.nodes;
+			id = n;
+			latest = order;
+		}
+	}
+	if (id < 0) return undefined;
+	const step = pipelineOf(nodes, id);
+	return Buffer.from(trace.script).toString("utf8", at + step.lo, at + step.hi);
+}
+
+/**
+ * Simple command `id` of `nodes`, or the pipeline it is a stage of when every stage is a simple command. A
+ * compound stage (`for … done | tail -5`) would turn the step into the whole loop, so its pipeline keeps the command.
+ */
+function pipelineOf(nodes: readonly ShellTraceNode[], id: number): ShellTraceNode {
+	const command = nodes[id]!;
+	const pipe = command.p;
+	if (pipe === undefined || nodes[pipe]!.k !== "pipeline") return command;
+	return nodes.some(node => node.p === pipe && node.k !== "simple") ? command : nodes[pipe]!;
+}
+
 /** Keep the longest finished invocation and the oldest live candidate, regardless of iteration count. */
 export function traceCommands(trace: ShellTrace, runStartMs: number): TspTapeCommand[] {
 	const minimumNs = MIN_COMMAND_MS * 1e6;

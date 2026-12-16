@@ -1,3 +1,4 @@
+import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { messageTexts } from "../context";
 import type { CallContext, ShapedTool } from "../types";
@@ -22,17 +23,34 @@ interface SeenKeys {
 
 const emptySeen = (): Seen => ({ lines: new Set(), pairs: new Set() });
 
+interface SeenMessage extends SeenKeys {
+	message: Message;
+	version: number;
+}
+
+/** Keys from the projected context, independent of provisional keys noted while sibling calls are running. */
+interface SeenContext extends Seen {
+	messages: SeenMessage[];
+	calls: Set<string>;
+	results: Set<string>;
+}
+
+const emptyContext = (): SeenContext => ({
+	...emptySeen(),
+	messages: [],
+	calls: new Set(),
+	results: new Set(),
+});
+
 /**
  * Per-session shaping state. Every result is decided once, at arrival; this is what later results read:
  * what the agent has already seen, what cuts hid, which code spans were folded.
  */
 export interface ShapeState {
-	/**
-	 * Lines already in the agent's context, and their order: task, its words, commands, earlier results. Rebuilt
-	 * from the model's context before each result ({@link syncSeen}), so lines that left it (compaction, a prune, a
-	 * clear, another branch) no longer count.
-	 */
-	seen: Seen;
+	/** What the model's current message history contains, updated by {@link syncSeen}. */
+	context: SeenContext;
+	/** What calls have shown since their results were last projected into the context. */
+	provisional: Seen;
 	/**
 	 * Keys noted per call whose result is not in the context yet (a sibling call of the same turn): they stay seen
 	 * across a {@link syncSeen} until the call's result lands there or the call leaves the context.
@@ -58,7 +76,8 @@ export interface ShapeState {
 
 export function newShapeState(): ShapeState {
 	return {
-		seen: emptySeen(),
+		context: emptyContext(),
+		provisional: emptySeen(),
 		pending: new Map(),
 		names: new Set(),
 		words: new Set(),
@@ -70,13 +89,9 @@ export function newShapeState(): ShapeState {
 	};
 }
 
-/**
- * Seen keys of one message of the context, kept on it: the context keeps its messages until it rewrites them. The
- * property is not enumerable, so a clone spread from the message with other content (an elided result) starts without.
- */
+// A non-enumerable tag stays off projected replacements; an in-place prune/shake bumps the owner's version.
 const kSeenKeys = Symbol("spotlight.seenKeys");
-
-type KeyedMessage = Message & { [kSeenKeys]?: SeenKeys };
+type KeyedMessage = Message & { [kSeenKeys]?: SeenMessage };
 
 function seenKeys(text: string, out: SeenKeys = { lines: [], pairs: [] }): SeenKeys {
 	let prev: string | undefined;
@@ -94,43 +109,46 @@ function addKeys(seen: Seen, keys: SeenKeys): void {
 	for (const pair of keys.pairs) seen.pairs.add(pair);
 }
 
-/**
- * Rebuilds what the agent has seen from the model's context as it stands (`messages`, as sent to the model): the
- * text of every message in it ({@link messageTexts}) and the lines noted for calls whose results have not landed yet.
- * Whatever left the context (a compaction, a prune or elision of old results, a clear, a move to another branch) no
- * longer counts, so its lines never collapse to "as shown before". Each call shaped resyncs first.
- */
+/** Extend the seen index on append. A shortened or rewritten prefix invalidates the index, even in the same array. */
 export function syncSeen(state: ShapeState, messages: readonly Message[]): void {
-	const seen = emptySeen();
-	const calls = new Set<string>();
-	const results = new Set<string>();
-	for (const message of messages) {
-		const keyed = message as KeyedMessage;
-		let keys = keyed[kSeenKeys];
-		if (!keys) {
-			keys = { lines: [], pairs: [] };
+	let context = state.context;
+	if (
+		context.messages.length > messages.length ||
+		context.messages.some(
+			({ message, version }, i) => message !== messages[i] || version !== messageEstimateVersion(message),
+		)
+	) {
+		context = state.context = emptyContext();
+	}
+	for (let i = context.messages.length; i < messages.length; i++) {
+		const message: KeyedMessage = messages[i];
+		const version = messageEstimateVersion(message);
+		let keys = message[kSeenKeys];
+		if (!keys || keys.version !== version) {
+			keys = { message, version, lines: [], pairs: [] };
 			for (const text of messageTexts(message)) seenKeys(text, keys);
-			if (Object.isExtensible(keyed)) Object.defineProperty(keyed, kSeenKeys, { value: keys });
+			if (Object.isExtensible(message))
+				Object.defineProperty(message, kSeenKeys, { value: keys, configurable: true });
 		}
-		addKeys(seen, keys);
-		if (message.role === "toolResult") results.add(message.toolCallId);
+		context.messages.push(keys);
+		addKeys(context, keys);
+		if (message.role === "toolResult") context.results.add(message.toolCallId);
 		else if (message.role === "assistant") {
-			for (const block of message.content) if (block.type === "toolCall") calls.add(block.id);
+			for (const block of message.content) if (block.type === "toolCall") context.calls.add(block.id);
 		}
 	}
+
+	state.provisional.lines.clear();
+	state.provisional.pairs.clear();
 	for (const [id, keys] of state.pending) {
-		if (results.has(id) || !calls.has(id)) {
-			state.pending.delete(id);
-			continue;
-		}
-		addKeys(seen, keys);
+		if (context.results.has(id) || !context.calls.has(id)) state.pending.delete(id);
+		else addKeys(state.provisional, keys);
 	}
-	state.seen = seen;
 }
 
 function addSeen(state: ShapeState, text: string, toolCallId: string | undefined): SeenKeys {
 	const keys = seenKeys(text);
-	addKeys(state.seen, keys);
+	addKeys(state.provisional, keys);
 	if (toolCallId === undefined || (keys.lines.length === 0 && keys.pairs.length === 0)) return keys;
 	const pending = state.pending.get(toolCallId);
 	if (!pending) state.pending.set(toolCallId, keys);
