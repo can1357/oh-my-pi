@@ -403,41 +403,47 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
-	it("saves appends made during journal rollback to the restored source", async () => {
-		const { session, oldFile, oldArtifacts } = await customSession();
-		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
-		const destinationDir = path.join(testAgentDir, "destination");
-		const destination = path.join(destinationDir, path.basename(oldFile));
-		const rename = fs.promises.rename.bind(fs.promises);
-		const rollbackStarted = Promise.withResolvers<void>();
-		const resumeRollback = Promise.withResolvers<void>();
-		let paused = false;
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldArtifacts) throw fsError("EACCES", "artifact move denied");
-			const result = await rename(from, to);
-			if (!paused && from.toString() === destination) {
-				paused = true;
-				rollbackStarted.resolve();
-				await resumeRollback.promise;
+	it.each([false, true])(
+		"saves appends made during journal rollback to the restored source (reused destination: %s)",
+		async reused => {
+			const { session, oldFile, oldArtifacts } = await customSession();
+			await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+			const destinationDir = path.join(testAgentDir, "destination");
+			const destination = path.join(destinationDir, path.basename(oldFile));
+			const rename = fs.promises.rename.bind(fs.promises);
+			const foreign = "other journal".padEnd(fs.statSync(oldFile).size, "x");
+			const rollbackStarted = Promise.withResolvers<void>();
+			const resumeRollback = Promise.withResolvers<void>();
+			let paused = false;
+			const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+				if (from.toString() === oldArtifacts) throw fsError("EACCES", "artifact move denied");
+				const result = await rename(from, to);
+				if (!paused && from.toString() === destination) {
+					paused = true;
+					rollbackStarted.resolve();
+					await resumeRollback.promise;
+				}
+				return result;
+			});
+
+			const moving = session.moveTo(cwdB, destinationDir);
+			moving.catch(() => undefined);
+			try {
+				await rollbackStarted.promise;
+				if (reused) await Bun.write(destination, foreign);
+				session.appendMessage({ role: "user", content: "during rollback", timestamp: 2 });
+				resumeRollback.resolve();
+				await expect(moving).rejects.toThrow("artifact move denied");
+			} finally {
+				resumeRollback.resolve();
+				renameSpy.mockRestore();
 			}
-			return result;
-		});
 
-		const moving = session.moveTo(cwdB, destinationDir);
-		moving.catch(() => undefined);
-		try {
-			await rollbackStarted.promise;
-			session.appendMessage({ role: "user", content: "during rollback", timestamp: 2 });
-			resumeRollback.resolve();
-			await expect(moving).rejects.toThrow("artifact move denied");
-		} finally {
-			resumeRollback.resolve();
-			renameSpy.mockRestore();
-		}
-
-		expect(hasUserMessage(await loadEntriesFromFile(oldFile), "during rollback")).toBe(true);
-		await session.close();
-	});
+			if (reused) expect(await Bun.file(destination).text()).toBe(foreign);
+			expect(hasUserMessage(await loadEntriesFromFile(oldFile), "during rollback")).toBe(true);
+			await session.close();
+		},
+	);
 
 	it("does not write to a recreated source during the rename acknowledgement window", async () => {
 		const { session, oldFile } = await customSession();

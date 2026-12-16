@@ -2648,45 +2648,16 @@ export class SessionManager {
 	#liveRelocationWritePath(): string | null {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
-		// Once the rename lands the destination is the only live path, even if
-		// a foreign journal later reappears at the vacated source.
-		if (relocating.moved) {
-			// A rollback may have restored the source while this state still
-			// points at the destination: prefer the path that actually exists.
-			if (!this.#storage.existsSync(relocating.dest) && this.#storage.existsSync(relocating.source)) {
-				return relocating.source;
-			}
-			return relocating.dest;
-		}
-		if (this.#storage.existsSync(relocating.source)) {
-			// The rename can have landed before its acknowledgement while moved
-			// is still false: a recreated foreign journal must not win by path.
-			if (!relocating.sourceIdentity) return relocating.source;
-			try {
-				const stat = fs.statSync(relocating.source, { bigint: true });
-				if (stat.ino === relocating.sourceIdentity.ino && stat.dev === relocating.sourceIdentity.dev) {
-					return relocating.source;
-				}
-				// Identity mismatch means either an own rewrite replaced the
-				// source inode (identity now stale, source still ours) or the
-				// rename landed and the source was recreated foreign. Only a
-				// destination carrying the recorded inode proves the rename
-				// landed; anything else keeps the source.
-				if (this.#storage.existsSync(relocating.dest)) {
-					const destStat = fs.statSync(relocating.dest, { bigint: true });
-					if (destStat.ino === relocating.sourceIdentity.ino && destStat.dev === relocating.sourceIdentity.dev) {
-						return relocating.dest;
-					}
-				}
-				return relocating.source;
-			} catch {
-				// Vanished between checks: the destination decides below.
-			}
-		}
-		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
-		// Rename in flight with neither path visible (rare cross-device edge):
-		// fall back to destination so we do not recreate a vacated source.
-		return relocating.dest;
+		const { source, dest, moved, sourceIdentity } = relocating;
+		const current = moved ? dest : source;
+		const other = moved ? source : dest;
+		if (!this.#storage.existsSync(current)) return this.#storage.existsSync(other) ? other : dest;
+		if (!sourceIdentity || !this.#storage.existsSync(other)) return current;
+		const carriesJournal = (file: string) => {
+			const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+			return stat?.ino === sourceIdentity.ino && stat.dev === sourceIdentity.dev;
+		};
+		return !carriesJournal(current) && carriesJournal(other) ? other : current;
 	}
 
 	/**
