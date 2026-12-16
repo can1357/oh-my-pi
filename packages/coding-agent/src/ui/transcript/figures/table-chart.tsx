@@ -34,7 +34,13 @@ export function tableChartSvg(markdown: string): string | undefined {
 	);
 	const plan = planChart(analysis);
 	const spec = plan ? buildChart(analysis, plan) : undefined;
-	return spec ? renderChartSvg(spec) : undefined;
+	if (!spec) return undefined;
+	try {
+		return renderChartSvg(spec);
+	} catch (error) {
+		if (error instanceof RangeError) return undefined;
+		throw error;
+	}
 }
 
 /** See the module docs. */

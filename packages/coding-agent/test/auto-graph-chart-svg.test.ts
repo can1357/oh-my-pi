@@ -1411,4 +1411,46 @@ describe("chart width", () => {
 		}
 		expect(ticks(720)).toHaveLength(5);
 	});
+
+	it("rejects a timeline viewport whose total rail leaves no plot", () => {
+		const table = analyzeTable(
+			["Phase", "Duration"],
+			[
+				["Setup", "1h"],
+				["Work", "2h"],
+				["Cleanup", "3h"],
+				["Verify", "4h"],
+				["Total", "36,000,000,000,000 ± 1,000,000,000,000 ns"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("timeline");
+		const spec = buildChart(table, plan)!;
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 720 });
+		expect(svg).toContain('viewBox="0 0 720 ');
+		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
+	});
+
+	it("keeps slope endpoint headings inside a wide viewport", () => {
+		const table = analyzeTable(
+			["Model", "Baseline measured using the standard implementation", "Iteration 1", "Iteration 2"],
+			[
+				["Alpha", "10 ms", "8 ms", "6 ms"],
+				["Beta", "12 ms", "11 ms", "9 ms"],
+				["Gamma", "14 ms", "13 ms", "12 ms"],
+				["Delta", "15 ms", "16 ms", "17 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("slope");
+		const svg = renderChartSvg(buildChart(table, plan)!, { width: 1300 });
+		expect(svg).toContain('viewBox="0 0 1300 ');
+		const first = [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs)![1]), content: content! }))
+			.find(({ content }) => content.startsWith("Baseline"));
+		expect(first).toBeDefined();
+		const estimatedWidth = first!.content.length * 0.5 * 11;
+		expect(first!.x - estimatedWidth / 2).toBeGreaterThanOrEqual(0);
+	});
 });

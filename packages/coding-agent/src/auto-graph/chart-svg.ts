@@ -201,6 +201,8 @@ const MIN_VALUE_PLOT = 200;
 const MIN_STACKED_PLOT = 80;
 /** Least plot width a line chart keeps beside its tick and end-label gutters. */
 const MIN_LINE_PLOT = 80;
+/** Least plot width a timeline keeps beside its total rail. */
+const MIN_TIMELINE_PLOT = 80;
 /** Most a signed plot's figure column may take on either side of the plot, as a share of the viewport. */
 const SIGNED_FIGURE_SHARE = 1 / 4;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
@@ -2431,6 +2433,11 @@ function drawTimeline(spec: RenderSpec): Layer {
 	const endText = spec.x ? format(to) : spec.total?.point.text || format(spec.total?.point.value ?? to);
 	const left = PAD;
 	const right = spec.width - PAD - measure(endText, TICK_SIZE) * SEMIBOLD_WIDTH - 8;
+	requireChartWidth(
+		spec.width,
+		left + PAD + (spec.width - PAD - right) + MIN_TIMELINE_PLOT,
+		"this timeline's total rail and plot",
+	);
 	const at = (value: number) => left + ((value - from) / span) * (right - left);
 
 	// Stretches: named groups as one, loose rows on their own.
@@ -3851,8 +3858,14 @@ function drawSlope(spec: RenderSpec): Layer {
 	const parts: string[] = [];
 	series.forEach((entry, index) => {
 		parts.push(rule(xs[index]!, plotTop - 10, xs[index]!, plotBottom + 6));
+		const edgeRoom =
+			index === 0
+				? 2 * (xs[0]! - PAD)
+				: index === series.length - 1
+					? 2 * (spec.width - PAD - xs.at(-1)!)
+					: stageGap;
 		parts.push(
-			text(xs[index]!, 8, fitText(entry.name, stageGap, TICK_SIZE), {
+			text(xs[index]!, 8, fitText(entry.name, Math.min(stageGap, edgeRoom), TICK_SIZE), {
 				size: TICK_SIZE,
 				fill: "muted",
 				anchor: "middle",

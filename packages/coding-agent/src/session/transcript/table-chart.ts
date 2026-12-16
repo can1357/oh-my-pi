@@ -223,7 +223,13 @@ function chartEntry(table: Tokens.Table): ChartEntry {
 function drawChart(analysis: TableAnalysis, plan: ChartPlan, guessed = false): string | null {
 	const spec = buildChart(analysis, plan);
 	if (!spec || (guessed && !worthCharting(spec))) return null;
-	return renderChartSvg(spec);
+	try {
+		return renderChartSvg(spec);
+	} catch (error) {
+		// A chart that cannot fit its viewport is optional decoration: leave the original table as prose.
+		if (error instanceof RangeError) return null;
+		throw error;
+	}
 }
 
 /**
