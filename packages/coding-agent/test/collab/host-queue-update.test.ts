@@ -7,14 +7,14 @@
  * own terminal took back during a foreground compaction after that compaction has ended.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import {
 	MAX_QUEUED_MESSAGES_BYTES,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	replicationByteLength,
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
+import { hostContext, joinRawGuest, linkWriteToken, runDeferred, startHost } from "../helpers/tcodingagen21";
 import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { CUT_MARKER, listsWereCut, type QueuedMessageLists, queueEncodingTo } from "./helpers/queued-messages";
@@ -223,6 +223,50 @@ it("drops the last message of a queue the session was handed with its agent from
 	await waitFor(() => queues(guest).at(-1)?.followUp.length === 0, "the guest never saw the withdrawal");
 	expect(queues(guest).at(-1)).toEqual(EMPTY);
 	expect((await welcomedWith(host.viewLink, "late")).queue).toEqual(EMPTY);
+});
+
+it("drops a prompt a welcome sampled mid-compaction from the settled state and later welcomes, though the queue nets out unchanged", async () => {
+	const { session, sessionManager, parked, release } = await createParkedCompactionSession();
+	const host = await startHost(hostContext({ session, sessionManager }));
+
+	const compacting = session.compact();
+	await parked;
+	// Enqueued while the compaction has the session's queue listener off: no queue_update announces it, and the
+	// welcome of the first guest to join samples and caches a queue the session never emitted.
+	session.agent.followUp({ role: "user", content: "sampled mid-compaction", timestamp: Date.now() });
+	const guest = await join(host.link, "mid-compaction");
+	await waitFor(() => queues(guest).length > 0, "the guest got no welcome");
+	expect(queues(guest).at(-1)).toEqual({ steering: [], followUp: ["sampled mid-compaction"], liveSteered: 0 });
+
+	expect(session.popLastQueuedMessage()).toMatchObject({ text: "sampled mid-compaction", queue: "followUp" });
+	const seen = guest.length;
+	release();
+	await compacting;
+	await waitFor(
+		() => guest.slice(seen).some(frame => frame.t === "state" && frame.state.isCompacting === false),
+		"the guest never saw the compaction end",
+	);
+
+	expect(queues(guest).at(-1)).toEqual(EMPTY);
+	expect((await welcomedWith(host.viewLink, "after")).queue).toEqual(EMPTY);
+	// A guest that asks for a fresh welcome (the resync path) starts from the empty queue too.
+	const resyncing = await joinRawGuest(host.link, { name: "resync" });
+	await resyncing.expect("welcome");
+	resyncing.send({ t: "hello", proto: COLLAB_PROTO, name: "resync", writeToken: linkWriteToken(host.link) });
+	expect((await resyncing.until("welcome")).state.queuedMessages).toEqual(EMPTY);
+});
+
+it("welcomes a guest with the empty queue after a compaction whose queue came and went with no guest attached", async () => {
+	const { session, sessionManager, parked, release } = await createParkedCompactionSession();
+	const host = await startHost(hostContext({ session, sessionManager }));
+	const compacting = session.compact();
+	await parked;
+	session.agent.followUp({ role: "user", content: "never sampled", timestamp: Date.now() });
+	expect(session.popLastQueuedMessage()).toMatchObject({ text: "never sampled", queue: "followUp" });
+	release();
+	await compacting;
+
+	expect((await welcomedWith(host.link, "after")).queue).toEqual(EMPTY);
 });
 
 it("sends a queue that encodes to exactly the limit as it is, and cuts one a byte over", async () => {

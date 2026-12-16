@@ -315,7 +315,8 @@ export class CollabHost {
 	/**
 	 * The bounded queue the next `state` carries; read from the session again only after a `queue_update`, not on
 	 * every poll. The session announces every change to its displayable queue, one made while it was detached from
-	 * its agent (during a foreground compaction, say) included, once it reconnects.
+	 * its agent (during a foreground compaction, say) included, once it reconnects, and re-announces at that
+	 * reconnect if the queue was read meanwhile: a welcome that sampled an intermediate queue cannot keep it.
 	 */
 	#queuedMessages: CollabSessionState["queuedMessages"];
 	#stateDebounce: Timer | null = null;
