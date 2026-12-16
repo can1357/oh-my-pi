@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	AuthStorage,
@@ -101,6 +102,19 @@ describe("disabled credential tombstones", () => {
 		expect(remote).toEqual([tombstone]);
 		// Tombstones are display-only: no token bytes may leak through them.
 		expect(JSON.stringify([local, remote])).not.toMatch(/access-dead|refresh-dead/);
+	});
+
+	test("recomputes a persisted pre-org tombstone key from its readable credential", async () => {
+		const id = await saveDisabled("anthropic", { ...mintOAuth("user@example.test"), orgId: "org-team" });
+		const db = new Database(temp.join("agent.db"));
+		try {
+			db.run("UPDATE auth_credentials SET identity_key = ? WHERE id = ?", ["email:user@example.test", id]);
+		} finally {
+			db.close();
+		}
+
+		const [summary] = await store.listDisabledCredentials("anthropic");
+		expect(summary?.identityKey).toBe("email:user@example.test|org:org-team");
 	});
 
 	test("account pool filters disabled tombstones by provider and stored OAuth identity", async () => {
