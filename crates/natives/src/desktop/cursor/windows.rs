@@ -1,0 +1,265 @@
+//! The Windows overlay: a layered, transparent, topmost tool window that
+//! never activates, excluded from capture with `WDA_EXCLUDEFROMCAPTURE`.
+//! Coordinates are per-monitor physical pixels, as the Win32 input backend
+//! posts them.
+
+use std::{
+	mem::size_of,
+	ptr::{null, null_mut},
+};
+
+use windows_sys::{
+	Win32::{
+		Foundation::{HWND, POINT, SIZE},
+		Graphics::Gdi::*,
+		UI::{
+			HiDpi::{
+				DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+				SetThreadDpiAwarenessContext,
+			},
+			WindowsAndMessaging::*,
+		},
+	},
+	core::w,
+};
+
+use super::{CoreResult, Frame, Surface, sprite};
+use crate::desktop::DesktopError;
+
+pub(super) const fn available(_: Option<&str>) -> bool {
+	true
+}
+
+fn fail(what: &str) -> DesktopError {
+	DesktopError::window_unavailable(format!(
+		"agent cursor cannot {what}: {}",
+		std::io::Error::last_os_error()
+	))
+}
+
+pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
+	// SAFETY: DPI awareness is confined to the cursor's own thread, which
+	// creates, pumps and destroys this window. No activation, focus or hook.
+	unsafe {
+		if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
+			return Err(fail("set its DPI awareness"));
+		}
+		let hwnd = CreateWindowExW(
+			WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+			w!("STATIC"),
+			w!("Pi agent cursor"),
+			WS_POPUP | WS_DISABLED,
+			0,
+			0,
+			1,
+			1,
+			null_mut(),
+			null_mut(),
+			null_mut(),
+			null(),
+		);
+		if hwnd.is_null() {
+			return Err(fail("create its window"));
+		}
+		let dc = CreateCompatibleDC(null_mut());
+		if dc.is_null() {
+			DestroyWindow(hwnd);
+			return Err(fail("create its DC"));
+		}
+		let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+		let mut animations = 1i32;
+		let reduced =
+			SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animations).cast(), 0) != 0
+				&& animations == 0;
+		Ok(Box::new(Overlay {
+			hwnd,
+			dc,
+			bitmap: null_mut(),
+			old: null_mut(),
+			bits: null_mut(),
+			side: 0,
+			pixels: Vec::new(),
+			drawn: None,
+			visible: false,
+			excluded,
+			reduced,
+		}))
+	}
+}
+
+struct Overlay {
+	hwnd:     HWND,
+	dc:       HDC,
+	bitmap:   HBITMAP,
+	old:      HGDIOBJ,
+	bits:     *mut core::ffi::c_void,
+	side:     u32,
+	pixels:   Vec<u8>,
+	/// The frame last rendered into the bitmap (ignoring position) and its
+	/// scale, to skip identical redraws while only gliding.
+	drawn:    Option<(Frame, f64)>,
+	visible:  bool,
+	excluded: bool,
+	reduced:  bool,
+}
+
+impl Overlay {
+	/// Pixels per point on the monitor at `(x, y)`.
+	fn scale_at(x: i32, y: i32) -> f64 {
+		// SAFETY: Monitor handles are opaque and validated by the API; the
+		// DPI outputs are stack integers.
+		unsafe {
+			let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+			let (mut dx, mut dy) = (96, 96);
+			if monitor.is_null() || GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0
+			{
+				1.0
+			} else {
+				f64::from(dx) / 96.0
+			}
+		}
+	}
+
+	/// A top-down 32bpp DIB of `side` pixels selected into the DC.
+	fn resize(&mut self, side: u32) -> CoreResult<()> {
+		if self.side == side && !self.bitmap.is_null() {
+			return Ok(());
+		}
+		let info = BITMAPINFO {
+			bmiHeader: BITMAPINFOHEADER {
+				biSize: size_of::<BITMAPINFOHEADER>() as u32,
+				biWidth: side as i32,
+				biHeight: -(side as i32),
+				biPlanes: 1,
+				biBitCount: 32,
+				biCompression: BI_RGB,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		// SAFETY: The DC is ours; the previous bitmap is deselected before it
+		// is deleted, and the new one stays selected until replaced or dropped.
+		unsafe {
+			let mut bits = null_mut();
+			let bitmap = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+			if bitmap.is_null() || bits.is_null() {
+				return Err(fail("create its bitmap"));
+			}
+			let old = SelectObject(self.dc, bitmap);
+			if self.bitmap.is_null() {
+				self.old = old;
+			} else {
+				DeleteObject(self.bitmap);
+			}
+			self.bitmap = bitmap;
+			self.bits = bits;
+		}
+		self.side = side;
+		self.drawn = None;
+		Ok(())
+	}
+}
+
+impl Surface for Overlay {
+	fn show(&mut self, frame: &Frame) -> CoreResult<()> {
+		let (x, y) = (frame.x.round() as i32, frame.y.round() as i32);
+		let scale = Self::scale_at(x, y);
+		self.resize(sprite::side(scale))?;
+		let unchanged = self.drawn.is_some_and(|(drawn, drawn_scale)| {
+			drawn_scale == scale && drawn.press == frame.press && drawn.ripples == frame.ripples
+		});
+		if !unchanged {
+			// Opacity goes to SourceConstantAlpha, not into the pixels.
+			sprite::render(&Frame { opacity: 1.0, ..*frame }, scale, &mut self.pixels);
+			// SAFETY: The DIB holds exactly side² BGRA pixels, as rendered.
+			unsafe {
+				std::ptr::copy_nonoverlapping(
+					self.pixels.as_ptr(),
+					self.bits.cast::<u8>(),
+					self.pixels.len(),
+				);
+			}
+			self.drawn = Some((*frame, scale));
+		}
+		let offset = (sprite::HOTSPOT * scale).round() as i32;
+		let blend = BLENDFUNCTION {
+			BlendOp:             AC_SRC_OVER as u8,
+			BlendFlags:          0,
+			SourceConstantAlpha: (frame.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+			AlphaFormat:         AC_SRC_ALPHA as u8,
+		};
+		// SAFETY: Window and DC are ours, on this thread; the bitmap is selected.
+		unsafe {
+			if UpdateLayeredWindow(
+				self.hwnd,
+				null_mut(),
+				&POINT { x: x - offset, y: y - offset },
+				&SIZE { cx: self.side as i32, cy: self.side as i32 },
+				self.dc,
+				&POINT { x: 0, y: 0 },
+				0,
+				&blend,
+				ULW_ALPHA,
+			) == 0
+			{
+				return Err(fail("draw"));
+			}
+			// Stay above windows raised since, without activating.
+			SetWindowPos(
+				self.hwnd,
+				HWND_TOPMOST,
+				0,
+				0,
+				0,
+				0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+			);
+		}
+		self.visible = true;
+		Ok(())
+	}
+
+	fn hide(&mut self) -> CoreResult<()> {
+		// SAFETY: Our window, on its own thread.
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
+		self.visible = false;
+		Ok(())
+	}
+
+	fn reduced_motion(&self) -> bool {
+		self.reduced
+	}
+
+	fn capture_excluded(&self) -> bool {
+		self.excluded
+	}
+
+	fn pump(&mut self) {
+		// SAFETY: Drains only this thread's queue; the window never takes
+		// input, so only paint and system messages arrive.
+		unsafe {
+			let mut msg = MSG::default();
+			while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+		}
+	}
+}
+
+impl Drop for Overlay {
+	fn drop(&mut self) {
+		// SAFETY: Destroyed on the thread that created them; the original
+		// selection is restored before the bitmap is deleted.
+		unsafe {
+			if !self.bitmap.is_null() {
+				SelectObject(self.dc, self.old);
+				DeleteObject(self.bitmap);
+			}
+			DeleteDC(self.dc);
+			DestroyWindow(self.hwnd);
+		}
+	}
+}

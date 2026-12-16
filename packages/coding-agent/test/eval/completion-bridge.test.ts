@@ -277,6 +277,12 @@ describe("runEvalCompletion", () => {
 		slow("explicit :off", [makeReasoningModel("x")], "p/x:off", undefined, { disabled: true }),
 		slow(":auto", [makeReasoningModel("x")], "p/x:auto", Effort.High),
 		slow("bare selector", [makeReasoningModel("x")], "p/x", Effort.High),
+		slow(
+			"slow fallback uses the highest ordinary depth, never Persistent",
+			[makeReasoningModel("x", [Effort.Low, Effort.Persistent])],
+			"p/x",
+			Effort.Low,
+		),
 		slow("literal :max model id", [makeReasoningModel("slow:max")], "p/slow:max", Effort.High),
 		...["p/slow:max", "P/Slow:max", "P/slow:max"].map(selector =>
 			slow(`case-insensitive literal ${selector}`, [makeReasoningModel("Slow:max")], selector, Effort.High),

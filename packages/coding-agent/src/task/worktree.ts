@@ -178,7 +178,8 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
  * with an actionable error instead of trapping the host.
  *
  * The staged and unstaged diffs are rendered under this budget inside the
- * native renderer (`diffText({ maxBytes })`): their size is unknowable before
+ * native renderer: `maxInputBytes` refuses before loading blobs past it, and
+ * `maxBytes` stops the patch output at it. Output size is unknowable before
  * rendering and can dwarf the working tree itself (index-vs-HEAD of a jj
  * conflict commit exported to git spans every conflict side), so the cap has
  * to stop the renderer rather than measure its output afterwards. The budget
@@ -263,11 +264,21 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 	let staged: string;
 	let unstaged: string;
 	try {
-		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes });
+		staged = await repo.diffText({
+			binary: true,
+			cached: true,
+			maxBytes: budgetBytes,
+			maxInputBytes: budgetBytes,
+		});
 		// The renderer's cap and the budget are UTF-8 bytes; a render that
 		// succeeded is at most `budgetBytes` of them, so the remainder is never
 		// negative.
-		unstaged = await repo.diffText({ binary: true, maxBytes: budgetBytes - Buffer.byteLength(staged) });
+		const remainingBudget = budgetBytes - Buffer.byteLength(staged);
+		unstaged = await repo.diffText({
+			binary: true,
+			maxBytes: remainingBudget,
+			maxInputBytes: remainingBudget,
+		});
 	} catch (error) {
 		if (vcs.isVcsError(error) && error.code === "OutputTooLarge") {
 			throw new IsolationBaselineTooLargeError(repoRoot, undefined, budgetBytes);

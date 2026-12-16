@@ -36,6 +36,7 @@ import {
 	SKIP_THOUGHT_SIGNATURE,
 } from "../google-shared";
 import type { Content, GenerateContentResponse, Part } from "../google-types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
@@ -263,7 +264,7 @@ function toGeminiContents(
 			if (typeof message.content === "string") {
 				if (message.content) parts.push({ text: message.content });
 			} else {
-				for (const block of message.content) {
+				for (const block of flattenFallbackMediaBlocks(message.content)) {
 					if (block.type === "text" && block.text) parts.push({ text: block.text });
 					else if (block.type === "image")
 						parts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
@@ -309,7 +310,7 @@ function toGeminiContents(
 		}
 		const textParts: string[] = [];
 		const binaryParts: Part[] = [];
-		for (const block of message.content) {
+		for (const block of flattenFallbackMediaBlocks(message.content)) {
 			if (block.type === "text" && block.text) textParts.push(block.text);
 			else if (block.type === "image")
 				binaryParts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });

@@ -125,6 +125,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
+	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
+	#externalReload: Promise<boolean> | undefined;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -179,10 +181,29 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
+	 *
+	 * The store reports a commit once, to the first poll that asks. A poll made
+	 * while that poll is still reloading waits for its reload (and then polls
+	 * again) instead of returning `false` over a half-reloaded pool.
 	 */
 	async poll(): Promise<boolean> {
+		const inFlight = this.#externalReload;
+		if (inFlight) {
+			const reloaded = await inFlight;
+			return (await this.poll()) || reloaded;
+		}
 		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
 		if (!pollExternalChanges?.()) return false;
+		const reload = this.#reloadExternalCommit();
+		this.#externalReload = reload;
+		try {
+			return await reload;
+		} finally {
+			if (this.#externalReload === reload) this.#externalReload = undefined;
+		}
+	}
+
+	async #reloadExternalCommit(): Promise<boolean> {
 		const previousGeneration = this.#generation;
 		await this.reload();
 		if (this.#generation === previousGeneration) this.bump("external-store");

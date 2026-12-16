@@ -240,21 +240,27 @@ describe("computeProviderWindowStats", () => {
 			makeLimit("copilot:premium", used, { provider: "github-copilot", tier, durationMs: 30 * DAY }),
 		]);
 	const codex = (...limits: UsageLimit[]) => [makeReport("openai-codex", "codex@example.test", limits)];
-	/** A Google AI Ultra account: its share of each Gemini 4 model's untimed allowance, by model name. */
-	const ultra = (email: string, used: Record<string, number>) =>
-		makeReport(
-			"google-ai-ultra",
-			email,
-			Object.entries(used).map(([label, fraction]) => ({
-				...makeLimit(`gemini-4-${label.toLowerCase()}:tokens`, fraction, {
-					label,
-					provider: "google-ai-ultra",
-					modelId: `gemini-4-${label.toLowerCase()}`,
-					windowId: "allowance",
-				}),
-				window: { id: "allowance", label: "Allowance" },
-			})),
-		);
+
+	it("counts a model's 100% share as part of one partly used monthly allowance", () => {
+		const provider = "google-ai-ultra";
+		const reports = [
+			makeReport(provider, "a@example.test", [
+				{
+					...makeLimit("monthly", 0.051, { provider, label: "Monthly allowance", windowId: "monthly" }),
+					window: { id: "monthly", label: "Monthly" },
+					modelUsages: [{ modelId: "gemini-4-neon", usedPercentage: 100 }],
+				},
+			]),
+		];
+		const text = breakdown(reports, [
+			{ provider, type: "oauth", email: "a@example.test" },
+			{ provider, type: "oauth", email: "offline@example.test" },
+		]);
+		expect(limitRows(text)).toEqual(["● Monthly allowance 5.1% used (94.9% remaining)"]);
+		expect(text).toMatch(/Share of usage by model:\s+gemini-4-neon: 100%/);
+		expect(text).toContain("Monthly → 0.051/1 account");
+		expect(text).toContain("offline@example.test — Usage temporarily unavailable");
+	});
 
 	it.each<[string, UsageReport[], unknown[][], string[]?]>([
 		[
@@ -328,16 +334,6 @@ describe("computeProviderWindowStats", () => {
 				["7d", "spark", 1, 0.1, 0.9],
 			],
 			["5h (Chat) → 0.20/1", "5h (Spark) → 0.80/1"],
-		],
-		[
-			// A model spent on one account is half that model's pool, not a whole account's quota.
-			"meters each Google AI Ultra model's allowance apart",
-			[ultra("a@example.test", { Carbon: 1, Neon: 1 }), ultra("b@example.test", { Carbon: 0, Neon: 1 })],
-			[
-				["Allowance", "gemini-4-carbon", 2, 1, 1],
-				["Allowance", "gemini-4-neon", 2, 2, 0],
-			],
-			["Carbon → 1.00/2 accounts", "Neon → 2.00/2 accounts"],
 		],
 		[
 			"ignores limits without a resolvable fraction",
@@ -896,7 +892,7 @@ describe("formatUsageBreakdown", () => {
 		const base = claudeResetReport({ "anthropic:5h": 0.6 }, [cedarGrant("cedar", 6 * HOUR)]);
 		const notice = (email: string) => claimResetExpiryNotice([{ ...base, metadata: { email } }], NOW, () => true)!;
 		expect(notice("evil\u001b[2J\n\tname@example.test")).toBe(
-			"Saved Claude reset on evil name@example.test expires in 6h · /usage",
+			"Saved Anthropic reset on evil name@example.test expires in 6h · /usage",
 		);
 		const long = notice(`${"a".repeat(78)}😀😀@example.test`);
 		expect(long.isWellFormed()).toBe(true);
@@ -1442,9 +1438,9 @@ describe("omp usage reset", () => {
 		const { team, spare, claude } = credentialIds();
 		await reset();
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`[Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
-		expect(text).toContain(`spare@example.test [Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
-		expect(text).toContain(`dev@example.test · Acme Corp [Claude · anthropic/${claude}]: 1 saved, 1 usable now`);
+		expect(text).toContain(`[OpenAI Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
+		expect(text).toContain(`spare@example.test [OpenAI Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
+		expect(text).toContain(`dev@example.test · Acme Corp [Anthropic · anthropic/${claude}]: 1 saved, 1 usable now`);
 		expect(text).toContain("omp usage reset <provider>/<credential id>");
 		expect(consumes()).toEqual([]);
 		expect(process.exitCode).toBe(0);
@@ -1507,8 +1503,8 @@ describe("omp usage reset", () => {
 	}
 
 	it.each([
-		["", false, "Reset applied for de* (Codex)"],
-		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (Codex)"],
+		["", false, "Reset applied for de* (OpenAI Codex)"],
+		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (OpenAI Codex)"],
 	])("spends on the stored account, not the masked label, under --redact%s", async (_case, matching, message) => {
 		if (matching) await storeIdentitiesMatchingIds();
 		await reset({ target: `codex/${credentialIds().team}`, redact: true });
@@ -1525,8 +1521,8 @@ describe("omp usage reset", () => {
 		const { team, claude } = credentialIds();
 		await reset({ redact: true });
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`de* · co* [Codex · openai-codex/${team}]`);
-		expect(text).toContain(`de* · sa* [Claude · anthropic/${claude}]`);
+		expect(text).toContain(`de* · co* [OpenAI Codex · openai-codex/${team}]`);
+		expect(text).toContain(`de* · sa* [Anthropic · anthropic/${claude}]`);
 	});
 
 	it("keeps provider, credit and grant ids canonical in a --redact JSON listing when identities match them", async () => {
@@ -1627,13 +1623,13 @@ describe("omp usage reset", () => {
 		[
 			"the named Codex account's soonest-expiring credit",
 			"codex/team",
-			"Reset applied for dev@example.test (Codex)",
+			"Reset applied for dev@example.test (OpenAI Codex)",
 			["/backend-api/wham/rate-limit-reset-credits/consume", "Bearer codex-team", "credit-soon"],
 		],
 		[
 			"the listed Claude grant through the claude alias",
 			"claude/claude",
-			"Reset applied for dev@example.test · Acme Corp (Claude)",
+			"Reset applied for dev@example.test · Acme Corp (Anthropic)",
 			["/api/organizations/org-claude/reset_rate_limits", "Bearer claude-max", "saved-reset"],
 		],
 	])("spends %s", async (_name, target, message, request) => {
@@ -1808,12 +1804,12 @@ describe("omp usage reset", () => {
 	});
 
 	it.each<[string, Record<string, "unavailable" | "stall">, "team" | "spare", string]>([
-		["no usable reset", {}, "spare", "spare@example.test [Codex]: no saved resets usable right now"],
+		["no usable reset", {}, "spare", "spare@example.test [OpenAI Codex]: no saved resets usable right now"],
 		[
 			"a failed listing",
 			{ "Bearer codex-spare": "unavailable" },
 			"spare",
-			"spare@example.test [Codex]: saved resets unavailable (Failed to load saved resets)",
+			"spare@example.test [OpenAI Codex]: saved resets unavailable (Failed to load saved resets)",
 		],
 		[
 			"a listing that never answers",
@@ -1883,7 +1879,7 @@ describe("omp usage reset", () => {
 			useUsageEnv(clientStorage);
 			const [account] = clientStorage.oauth.accounts("openai-codex");
 			await reset({ target: `codex/${account?.credentialId}` });
-			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (Codex)");
+			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (OpenAI Codex)");
 			expect(consumes().map(request => [request.bearer, request.body?.credit_id])).toEqual([
 				["Bearer broker-codex", "credit-soon"],
 			]);

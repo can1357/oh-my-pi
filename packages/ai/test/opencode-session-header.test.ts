@@ -402,8 +402,19 @@ describe("generic x-session-id fallback", () => {
 		const headers = setupHeaders(proxy("openai-completions"), { sessionId: "session-1" });
 		expect(headers["x-session-id"]).toBe("session-1");
 		expect(headers["session-id"]).toBeUndefined();
-		const side = setupHeaders(proxy("openai-completions"), { sessionId: "parent:side:1", parentSessionId: "parent" });
+		const side = setupHeaders(proxy("openai-completions"), {
+			sessionId: "parent:side:1",
+			affinitySessionId: "parent",
+		});
 		expect(side["x-session-id"]).toBe("parent");
+	});
+
+	it("routes OpenAI-backend chat completions side requests by the parent's session-id", async () => {
+		const gateway = model("openai-completions", "openai", "gpt-4o-mini", "https://gateway.example/v1");
+		const [side] = await wireHeaders(gateway, [{ sessionId: "parent:side:1", parentSessionId: "parent" }]);
+		expect(side.get("session-id")).toBe("parent");
+		expect(side.get("thread-id")).toBe("parent:side:1");
+		expect(side.get("x-client-request-id")).toBe("parent:side:1");
 	});
 
 	it("keeps a caller-set x-session-id", () => {
@@ -454,23 +465,28 @@ describe("generic x-session-id fallback", () => {
 // the side request lands on a worker without its KV cache.
 describe("side request affinity on the OpenCode session header", () => {
 	const side = { sessionId: "parent:side:1", parentSessionId: "parent" };
+	// Request-setup builders take the routing session already resolved from `parentSessionId`.
+	const routed = { sessionId: side.sessionId, affinitySessionId: "parent" };
 
 	it("routes a side request to the parent conversation on Go Completions, Go Responses and Zen", async () => {
-		const [headers] = await wireHeaders(goCompletions("deepseek-v4.1-flash"), [
+		const [headers, uncached] = await wireHeaders(goCompletions("deepseek-v4.1-flash"), [
 			{ ...side, promptCacheKey: "parent" },
+			{ ...side, cacheRetention: "none" },
 		]);
 		expect(headers.get(SESSION)).toBe("parent");
+		// Caching off: nothing to reuse, so the side request keeps its own route.
+		expect(uncached.get(SESSION)).toBe(side.sessionId);
 		for (const target of [goMuse("muse-spark-1.3"), zenMuse()]) {
-			expect(setupHeaders(target, side)[SESSION]).toBe("parent");
+			expect(setupHeaders(target, routed)[SESSION]).toBe("parent");
 		}
 	});
 
 	it("keeps the shared family key over the parent on an opted-in Go lane", () => {
-		expect(setupHeaders(goMuse(), { ...side, ...FAMILY })[SESSION]).toBe("parent:task");
+		expect(setupHeaders(goMuse(), { ...routed, ...FAMILY })[SESSION]).toBe("parent:task");
 	});
 
 	it("routes by the parent on OpenCode Anthropic while the Claude session header keeps the side id", () => {
-		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...side });
+		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...routed });
 		expect(options.defaultHeaders[SESSION]).toBe("parent");
 		expect(options.defaultHeaders["X-Claude-Code-Session-Id"]).toBe("parent:side:1");
 	});
