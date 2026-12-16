@@ -1508,7 +1508,7 @@ describe("ACP agent", () => {
 		await Bun.write(path.join(harness.cwdA, ".omp", "config.yml"), "extensions:\n  - ./other\n");
 		await Bun.write(
 			path.join(harness.cwdB, ".omp", "config.yml"),
-			"extensions:\n  - ./fleet\ndisabledExtensions:\n  - extension-module:hello\n",
+			"extensions:\n  - ./fleet\ndisabledExtensions:\n  - extension-module:fleet\n",
 		);
 		cfgExtensions.set(Settings.instance, [other]);
 
@@ -1516,14 +1516,14 @@ describe("ACP agent", () => {
 		const ids = (result.extensions as Array<{ id: string }>).map(extension => extension.id);
 		expect(result.extensions).toContainEqual(
 			expect.objectContaining({
-				id: "extension-module:hello",
+				id: "extension-module:fleet",
 				path: path.join(target, "hello.ts"),
 				state: "disabled",
 				disabledReason: "item-disabled",
 				source: expect.objectContaining({ level: "project" }),
 			}),
 		);
-		expect(ids).not.toContain("extension-module:wrong");
+		expect(ids).not.toContain("extension-module:other");
 	});
 
 	const steer = (harness: AgentHarness, params: unknown) =>

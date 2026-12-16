@@ -36,7 +36,7 @@ import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
-import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
+import { countDeclaredPluginExtensions, getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
@@ -690,6 +690,13 @@ async function discoverHooksInPackageRoot(root: string): Promise<string[]> {
 export interface PackageExtensionModule {
 	/** Entry file; a missing configured path keeps its resolved spelling so the loader reports it. */
 	path: string;
+	/**
+	 * Toggle name (`extension-module:<name>`): the declaring package's name, plus
+	 * the entry's stem when that package declares several; else path-derived.
+	 */
+	name: string;
+	/** Declaring package's manifest description. */
+	description?: string;
 	/** Plugin install scope, or the provenance of the configured paths. */
 	level: "user" | "project";
 	/**
@@ -697,6 +704,16 @@ export interface PackageExtensionModule {
 	 * False for configured file paths, which load regardless of that list.
 	 */
 	toggleable: boolean;
+}
+
+/**
+ * Toggle name of `entry` from a package declaring `declared` extension entries
+ * that resolve to `files` files. Appends the entry's stem whenever the package
+ * may contribute several modules, judged by its whole declaration (every
+ * feature, enabled or not) so toggling a feature never renames another entry.
+ */
+function packageModuleName(packageName: string, entry: string, counts: { declared: number; files: number }): string {
+	return counts.declared > 1 || counts.files > 1 ? `${packageName}/${getExtensionNameFromPath(entry)}` : packageName;
 }
 
 /**
@@ -714,8 +731,17 @@ export async function listPackageExtensionModules(
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
 		for (const plugin of await getEnabledPlugins(cwd)) {
-			for (const entry of resolvePluginExtensionPaths(plugin)) {
-				modules.push({ path: entry, level: plugin.scope, toggleable: true });
+			const entries = resolvePluginExtensionPaths(plugin);
+			const packageName = plugin.manifest.name || plugin.name;
+			const counts = { declared: countDeclaredPluginExtensions(plugin.manifest), files: entries.length };
+			for (const entry of entries) {
+				modules.push({
+					path: entry,
+					name: packageModuleName(packageName, entry, counts),
+					description: plugin.manifest.description,
+					level: plugin.scope,
+					toggleable: true,
+				});
 			}
 		}
 	}
@@ -732,13 +758,23 @@ export async function listPackageExtensionModules(
 		}
 
 		if (stat?.isDirectory()) {
-			for (const entry of resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files) {
-				modules.push({ path: entry, level, toggleable: true });
+			const { files, packages } = resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS);
+			for (const entry of files) {
+				const pkg = packages.find(candidate => candidate.files.includes(entry));
+				modules.push({
+					path: entry,
+					name: pkg
+						? packageModuleName(pkg.name, entry, { declared: pkg.declared, files: pkg.files.length })
+						: getExtensionNameFromPath(entry),
+					description: pkg?.description,
+					level,
+					toggleable: true,
+				});
 			}
 			continue;
 		}
 
-		modules.push({ path: resolved, level, toggleable: false });
+		modules.push({ path: resolved, name: getExtensionNameFromPath(resolved), level, toggleable: false });
 	}
 	return modules;
 }
@@ -831,7 +867,7 @@ export async function discoverExtensionPaths(
 	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
 	// paths. Configured file paths bypass the disabled-name filter.
 	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
-		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
+		if (module.toggleable && isDisabledName(module.name)) continue;
 		await addPath(module.path);
 	}
 

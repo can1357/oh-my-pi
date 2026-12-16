@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+- `/extensions` names plugin and package extension modules after their package (`omp.name`, else the `package.json` name, plus the entry name when a package declares several) and shows `omp.description`, so plugins whose entry is `src/index.ts` or `extension/index.ts` no longer share one row name and toggle. Re-disable such modules once: `disabledExtensions` entries like `extension-module:src` no longer match them ([#23139](https://github.com/can1357/oh-my-pi/issues/23139)).
 
 ### Changed
 

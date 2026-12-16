@@ -13,7 +13,7 @@ import {
 import { discoverExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { type ExtensionState, isShadowedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
-import { useTempHome, writeFiles } from "../helpers/tcodingagen30-discovery-plugins";
+import { clearDiscoveryCaches, useTempHome, writeFiles } from "../helpers/tcodingagen30-discovery-plugins";
 
 describe("disabledExtensions runtime filtering", () => {
 	const ctx = useTempHome("omp-disabled-ext-home-");
@@ -103,14 +103,14 @@ describe("disabledExtensions runtime filtering", () => {
 		try {
 			const rows = await moduleRows([]);
 			expect(rows.map(row => [row.id, row.path, row.source.provider, row.source.level, row.state])).toEqual([
-				["extension-module:hello", hello, "omp-plugins", "project", "active"],
+				["extension-module:fleet", hello, "omp-plugins", "project", "active"],
 			]);
 		} finally {
 			enableProvider("omp-plugins");
 		}
 
 		// The row id removes the module from the load set; the configured file path always loads (no row).
-		const disabledIds = ["extension-module:hello"];
+		const disabledIds = ["extension-module:fleet"];
 		const [disabledRow] = await moduleRows(disabledIds);
 		expect([disabledRow?.state, disabledRow?.disabledReason]).toEqual(["disabled", "item-disabled"]);
 		const loaded = await discoverExtensionPaths([...roots.configured], project, disabledIds);
@@ -139,14 +139,94 @@ describe("disabledExtensions runtime filtering", () => {
 				.map(row => row.id);
 
 		// Hook discovery adds the file first, so the module id cannot unload it: no row.
-		expect(await discoverExtensionPaths([fleet], project, ["extension-module:guard"])).toContain(guard);
+		expect(await discoverExtensionPaths([fleet], project, ["extension-module:fleet"])).toContain(guard);
 		expect(await moduleIds([])).toEqual([]);
 
 		// With the hook disabled, only the package lane loads the file and the module id gates it.
 		const hookOff = ["hook:pre:guard:guard.ts"];
-		expect(await moduleIds(hookOff)).toEqual(["extension-module:guard"]);
-		expect(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).not.toContain(
+		expect(await moduleIds(hookOff)).toEqual(["extension-module:fleet"]);
+		expect(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:fleet"])).not.toContain(
 			guard,
 		);
+	});
+
+	test("names installed plugin modules after their package so same-named entries toggle apart (#23139)", async () => {
+		// The project plugin root keeps the fixture under the temp home, whatever XDG says.
+		const pluginRoot = path.join(project, ".omp", "plugins");
+		const modules = path.join(pluginRoot, "node_modules");
+		const caveman = path.join(modules, "omp-caveman", "src", "index.ts");
+		const tips = path.join(modules, "omp-you-should-know", "src", "index.ts");
+		const multi = ["extension/index.ts", "extra.ts"].map(entry => path.join(modules, "multi", entry));
+		const manifest = (name: string, omp: Record<string, unknown>) => JSON.stringify({ name, version: "1.0.0", omp });
+		await writeFiles(pluginRoot, {
+			"package.json": JSON.stringify({
+				dependencies: { "omp-caveman": "1.0.0", "omp-you-should-know": "1.0.0", multi: "1.0.0" },
+			}),
+			"node_modules/omp-caveman/package.json": manifest("omp-caveman", { extensions: ["./src/index.ts"] }),
+			"node_modules/omp-you-should-know/package.json": manifest("omp-you-should-know", {
+				name: "ysk",
+				description: "Shortcut tips",
+				extensions: ["./src/index.ts"],
+			}),
+			"node_modules/multi/package.json": manifest("multi", { extensions: ["./extension/index.ts", "./extra.ts"] }),
+			...Object.fromEntries(
+				[caveman, tips, ...multi].map(file => [path.relative(pluginRoot, file), "export default () => {};\n"]),
+			),
+		});
+		const roots: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
+
+		const disabledIds = ["extension-module:omp-caveman"];
+		const rows = (await loadAllExtensions(project, disabledIds, roots)).filter(
+			row => row.kind === "extension-module",
+		);
+		expect(rows.map(row => [row.id, row.description, row.state])).toEqual([
+			["extension-module:omp-caveman", undefined, "disabled"],
+			["extension-module:ysk", "Shortcut tips", "active"],
+			["extension-module:multi/extension", undefined, "active"],
+			["extension-module:multi/extra", undefined, "active"],
+		]);
+
+		const loaded = await discoverExtensionPaths([], project, disabledIds);
+		expect(loaded).not.toContain(caveman);
+		expect(loaded).toEqual(expect.arrayContaining([tips, ...multi]));
+	});
+
+	test("keeps a plugin module's id when an optional feature adds a sibling entry", async () => {
+		const pluginRoot = path.join(project, ".omp", "plugins");
+		const extra = path.join(pluginRoot, "node_modules", "feat", "extra.ts");
+		const omp = { extensions: ["./base.ts"], features: { extra: { extensions: ["./extra.ts"] } } };
+		await writeFiles(pluginRoot, {
+			"package.json": JSON.stringify({ dependencies: { feat: "1.0.0" } }),
+			"node_modules/feat/package.json": JSON.stringify({ name: "feat", version: "1.0.0", omp }),
+			"node_modules/feat/base.ts": "export default () => {};\n",
+			"node_modules/feat/extra.ts": "export default () => {};\n",
+		});
+		const roots: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
+		const disabledIds = ["extension-module:feat/base"];
+		const state = async () => ({
+			rows: (await loadAllExtensions(project, disabledIds, roots))
+				.filter(row => row.kind === "extension-module")
+				.map(row => [row.id, row.state]),
+			loaded: (await discoverExtensionPaths([], project, disabledIds)).filter(file => file.includes("feat")),
+		});
+
+		// Feature off: the base entry alone still carries the stem, so the id survives enabling it.
+		expect(await state()).toEqual({ rows: [["extension-module:feat/base", "disabled"]], loaded: [] });
+
+		await Bun.write(
+			path.join(pluginRoot, "omp-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { feat: { version: "1.0.0", enabled: true, enabledFeatures: ["extra"] } },
+				settings: {},
+			}),
+		);
+		clearDiscoveryCaches();
+		expect(await state()).toEqual({
+			rows: [
+				["extension-module:feat/base", "disabled"],
+				["extension-module:feat/extra", "active"],
+			],
+			loaded: [extra],
+		});
 	});
 });
