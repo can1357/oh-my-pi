@@ -5,8 +5,13 @@ import * as ai from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getMemoryRoot, startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
-import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
+import {
+	buildMemoryToolDeveloperInstructions,
+	getMemoryRoot,
+	saveLearnedLesson,
+	startMemoryStartupTask,
+} from "@oh-my-pi/pi-coding-agent/memories";
+import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb, upsertThreads } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -122,6 +127,47 @@ describe("memory startup takes in the threads an older version filed under a wor
 		});
 		await settled.promise;
 	}
+
+	it("moves captured lessons back to the originating scope when the synthetic destination becomes independent", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		fs.writeFileSync(
+			rollout,
+			[
+				{ type: "session", id: "thread-w", cwd: worktree },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			const updatedAt = Math.floor(Date.now() / 1000) - 120;
+			upsertThreads(db, [
+				{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" },
+			]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Lesson from A's worktree" });
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const synthetic = path.join(main, "service");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)).toContain("Lesson from A's worktree");
+		initRepository(path.join(synthetic, ".git"));
+		const complete = vi.spyOn(ai, "completeSimple");
+
+		await startInMain();
+
+		expect(complete).not.toHaveBeenCalled();
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Lesson from A's worktree");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
+			"Lesson from A's worktree",
+		);
+	});
 
 	it.each([
 		["not extracted yet", false],

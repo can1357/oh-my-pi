@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
+import * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -44,6 +44,7 @@ import {
 	enqueueGlobalWatermark,
 	heartbeatGlobalJob,
 	listStage1OutputsForGlobal,
+	type MemoryScopeMove,
 	type MemoryThread,
 	markGlobalPhase2Failed,
 	markGlobalPhase2FailedUnowned,
@@ -385,7 +386,8 @@ export async function buildMemoryToolDeveloperInstructions(
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-		clearMemoryDataInDb(db, cwd);
+		const moves = clearMemoryDataInDb(db, cwd);
+	await migrateLearnedLessons(agentDir, moves);
 	} finally {
 		closeMemoryDb(db);
 	}
@@ -446,9 +448,10 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	try {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
-		upsertThreads(db, threads);
+		const moves = upsertThreads(db, threads);
 		// The claims below and the listing of phase 2 read every row, not only the ones this checkout's session folder gave.
-		rekeyStoredThreads(db);
+		moves.push(...rekeyStoredThreads(db));
+		await migrateLearnedLessons(agentDir, moves);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -1522,8 +1525,12 @@ function loadMemoryConfig(settings: Settings): MemoryRuntimeConfig {
 	};
 }
 
+function getMemoryRootForScope(agentDir: string, scope: string): string {
+	return path.join(getMemoriesDir(agentDir), encodeProjectPath(scope));
+}
+
 export function getMemoryRoot(agentDir: string, cwd: string): string {
-	return path.join(getMemoriesDir(agentDir), encodeProjectPath(normalizeScopeCwd(cwd)));
+	return getMemoryRootForScope(agentDir, normalizeScopeCwd(cwd));
 }
 
 /**
@@ -1646,6 +1653,55 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 		}
 	}
 	await Bun.write(filePath, `${out.join("\n")}\n`);
+}
+
+/** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
+async function migrateLearnedLessons(agentDir: string, moves: MemoryScopeMove[]): Promise<void> {
+	const seen = new Set<string>();
+	for (const { from, to } of moves) {
+		const key = `${from}\0${to}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const sourceRoot = getMemoryRootForScope(agentDir, from);
+		const targetRoot = getMemoryRootForScope(agentDir, to);
+		if (sourceRoot === targetRoot) continue;
+		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
+		const target = path.join(targetRoot, LEARNED_LESSONS_FILE);
+		try {
+			if (!fsNode.existsSync(source)) continue;
+			// Both writers and migration hold the same per-file locks. Take them in path order so two
+			// processes moving lessons in opposite directions cannot deadlock.
+			const [first, second] = [source, target].sort();
+			await fs.mkdir(path.dirname(target), { recursive: true });
+			await withFileLock(first, () =>
+				withFileLock(second, async () => {
+					if (!fsNode.existsSync(source)) return;
+					if (!fsNode.existsSync(target)) {
+						await fs.rename(source, target);
+						return;
+					}
+					const lines = (await Bun.file(source).text()).split("\n");
+					for (const line of lines) {
+						if (line.trimStart().startsWith("- ")) await appendLearnedLine(target, line);
+					}
+					// Preserve hand-written prose too. Managed lesson lines go through the normal dedupe/cap path.
+					const targetText = await Bun.file(target).text();
+					const targetLines = new Set(targetText.split("\n"));
+					const prose = lines.filter(
+						line => line.trim() && !line.trimStart().startsWith("- ") && !targetLines.has(line),
+					);
+					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${targetText}`);
+					await fs.rm(source);
+				}),
+			);
+		} catch (error) {
+			logger.warn("Captured lessons could not be moved with their memory scope", {
+				scope: from,
+				destination: to,
+				error: String(error),
+			});
+		}
+	}
 }
 
 /**

@@ -238,6 +238,14 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("keeps sharing on macOS when a destination prefix is a regular file", () => {
+		const source = path.join(worktree, "api", "src");
+		fs.mkdirSync(source, { recursive: true });
+		fs.writeFileSync(path.join(main, "api"), "the other branch has a file here");
+
+		expect(normalizeScopeCwd(source, "darwin")).toBe(expectedScopeKey(path.join(main, "api", "src"), "darwin"));
+	});
+
 	it("spells the scope the way a session in the primary checkout spells its directory", () => {
 		// A repository records its checkout by the 8.3 alias (`APPLIC~1`), a session in it is in `application`. The alias is a
 		// link here and GetLongPathNameW is stood in for: like the real call, it keeps the spelling of a path that is not there.

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema, logger, resolveEquivalentPath, standardizeProjectPath } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, isEnotdir, logger, resolveEquivalentPath, standardizeProjectPath } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -11,6 +11,11 @@ export interface MemoryThread {
 	rolloutPath: string;
 	cwd: string;
 	sourceKind: string;
+}
+
+export interface MemoryScopeMove {
+	from: string;
+	to: string;
 }
 
 export interface Stage1OutputRow {
@@ -123,7 +128,16 @@ function primaryFolderPath(primaryRoot: string, prefix: string, platform: NodeJS
 	let current = primaryRoot;
 	for (let index = 0; index < components.length; index++) {
 		const component = components[index];
-		const entries = fs.readdirSync(current);
+		let entries: string[];
+		try {
+			entries = fs.readdirSync(current);
+		} catch (error) {
+			if (!isEnotdir(error)) throw error;
+			// Another branch has a regular file here. Like a missing component, it
+			// cannot provide casing for the remaining suffix, but it does not break sharing.
+			spelling.push(...components.slice(index));
+			break;
+		}
 		let match = entries.find(entry => entry === component);
 		if (match === undefined && fs.existsSync(path.join(current, component))) {
 			const matches = entries.filter(entry => entry.toLowerCase() === component.toLowerCase());
@@ -266,8 +280,8 @@ export function closeMemoryDb(db: Database): void {
  * the scoped deletes miss them, and the next startup's re-key pass would move their threads and extracted outputs back
  * into the scope that was just cleared.
  */
-export function clearMemoryData(db: Database, cwd: string): void {
-	rekeyStoredThreads(db);
+export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
+	const moves = rekeyStoredThreads(db);
 	const scope = normalizeScopeCwd(cwd);
 	const clear = db.transaction(() => {
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)").run(scope);
@@ -279,6 +293,7 @@ export function clearMemoryData(db: Database, cwd: string): void {
 		db.prepare("DELETE FROM threads WHERE cwd = ?").run(scope);
 	});
 	clear();
+	return moves;
 }
 
 /**
@@ -286,8 +301,8 @@ export function clearMemoryData(db: Database, cwd: string): void {
  * whose directory is gone keeps the scope it was filed under, and a thread that moves into another scope marks that
  * scope's consolidation dirty: for its extracted output, or for a consolidation still pending under the scope it left.
  */
-export function upsertThreads(db: Database, threads: MemoryThread[]): void {
-	if (threads.length === 0) return;
+export function upsertThreads(db: Database, threads: MemoryThread[]): MemoryScopeMove[] {
+	if (threads.length === 0) return [];
 	const stmt = db.prepare(`
 INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd)
 VALUES (?, ?, ?, ?, ?, ?)
@@ -305,6 +320,7 @@ WHERE t.id = ?
 `);
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
 	const scopes = new Map<string, string>();
+	const scopeMoves: MemoryScopeMove[] = [];
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
 			let scope = scopes.get(row.cwd);
@@ -325,6 +341,7 @@ WHERE t.id = ?
 				before && before.cwd !== filedUnder
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
+			if (before && before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder });
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
 			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
 				markMovedOutputAtKey(db, before.cwd, `global:${before.cwd}`, before.sourceUpdatedAt);
@@ -338,6 +355,7 @@ WHERE t.id = ?
 	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
 	// since the read (SQLITE_BUSY_SNAPSHOT). IMMEDIATE takes the write lock first and waits for it like any other write.
 	tx.immediate(threads);
+	return scopeMoves;
 }
 
 /**
@@ -352,7 +370,7 @@ WHERE t.id = ?
  * repository's worktree is therefore never mistaken for the original source. Legacy rows have no provenance until
  * their first move, which records the cwd they were filed under as their source.
  */
-export function rekeyStoredThreads(db: Database): void {
+export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
 	const moves: Array<[from: string, to: string, source: string, storedSource: string | null]> = [];
 	const rows = db
 		.prepare<{ cwd: string; sourceCwd: string | null }, []>(
@@ -371,7 +389,7 @@ export function rekeyStoredThreads(db: Database): void {
 		}
 		if (scope !== cwd) moves.push([cwd, scope, source, sourceCwd]);
 	}
-	if (moves.length === 0) return;
+	if (moves.length === 0) return [];
 	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string, string | null]>(`
 SELECT MAX(o.source_updated_at) AS sourceUpdatedAt
 FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
@@ -389,6 +407,7 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
 	tx.immediate();
+	return moves.map(([from, to]) => ({ from, to }));
 }
 
 function ensureStage1Job(db: Database, threadId: string): void {
