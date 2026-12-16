@@ -159,6 +159,33 @@ it("logs out a manually disabled account with its provider, so enable cannot res
 	}
 });
 
+it("keeps a parked identity-less login when an import adds another identity-less login", async () => {
+	using dir = TempDir.createSync("omp-auth-import-anon-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const anonymous = (tag: string): OAuthCredential => ({
+		type: "oauth",
+		access: `anon-access-${tag}`,
+		refresh: `anon-refresh-${tag}`,
+		expires: 1_900_000_000_000,
+	});
+	try {
+		const [parked] = await store.upsertAuthCredential("anon-provider", anonymous("a"));
+		expect(store.disableAuthCredentialManually(parked!.id)).toBe("disabled");
+
+		const doc = parseAuthExport(
+			JSON.stringify({ version: 1, credentials: [{ provider: "anon-provider", credential: anonymous("b") }] }),
+		);
+		await importAuthCredentials(store, doc);
+
+		expect(store.enableAuthCredential(parked!.id)).toBe(true);
+		expect(store.listAuthCredentials("anon-provider").map(row => row.credential)).toEqual(
+			expect.arrayContaining([anonymous("a"), anonymous("b")]),
+		);
+	} finally {
+		store.close();
+	}
+});
+
 it("matches a #<row id> selector exactly, so #1 never enables row #10", async () => {
 	const enabled: number[] = [];
 	const store = {

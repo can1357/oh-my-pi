@@ -1893,7 +1893,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 
 		const result = replace(provider, credentials);
-		this.#purgeSupersededDisabledRows(provider, result);
+		this.#purgeSupersededDisabledRows(provider);
 		this.#purgeAnonymousOAuthTombstones(provider, result);
 		return result;
 	}
@@ -1932,7 +1932,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 
 		const result = upsert(provider, credential);
-		this.#purgeSupersededDisabledRows(provider, result);
+		this.#purgeSupersededDisabledRows(provider);
 		return result;
 	}
 
@@ -1940,50 +1940,59 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Hard-deletes disabled rows for a provider when an active replacement exists.
 	 * OAuth credentials match by identity key; API keys match by provider and type.
 	 * Disabled rows without an active same-type replacement remain recoverable.
+	 *
+	 * The active rows are read again inside an immediate transaction, not taken from
+	 * the caller. A caller's snapshot can predate a concurrent disable of the same
+	 * row, and the purge would then hard-delete the login that was just parked.
 	 */
-	#purgeSupersededDisabledRows(provider: string, activeRows: StoredAuthCredential[]): void {
+	#purgeSupersededDisabledRows(provider: string): void {
 		try {
-			let hasActiveApiKey = false;
-			const activeIdentityKeys = new Set<string>();
-			const activeOAuthCredentials: AuthCredential[] = [];
-			for (const row of activeRows) {
-				if (row.credential.type === "api_key") {
-					hasActiveApiKey = true;
-					continue;
-				}
-				activeOAuthCredentials.push(row.credential);
-				const identityKey = resolveCredentialIdentityKey(provider, row.credential);
-				if (identityKey) activeIdentityKeys.add(identityKey);
-			}
-			if (!hasActiveApiKey && activeIdentityKeys.size === 0) return;
-
-			for (const row of this.#disabledRows(provider)) {
-				if (hasActiveApiKey && row.credential_type === "api_key") {
-					this.#hardDeleteStmt.run(row.id);
-					continue;
-				}
-				const identityKey = resolveRowCredentialIdentityKey(provider, row);
-				if (identityKey && activeIdentityKeys.has(identityKey)) {
-					this.#hardDeleteStmt.run(row.id);
-					continue;
-				}
-				// Exact key equality misses a tombstone whose key predates a format
-				// the active row now uses (pre-org `<b>` vs `<b>|org:<o>`). An active
-				// credential that WOULD have replaced this row had it still been
-				// active supersedes its tombstone too, so mirror the replacement
-				// matcher rather than restating a weaker rule. The one-way upgrade
-				// and shared-workspace guards in matchesReplacementCredential carry
-				// over, so this never over-deletes another member's or subscription's
-				// row.
-				const disabledCredential = deserializeCredential(row);
-				if (disabledCredential === null) continue;
-				const superseded = activeOAuthCredentials.some(active =>
-					matchesReplacementCredential(provider, disabledCredential, identityKey, active),
-				);
-				if (superseded) this.#hardDeleteStmt.run(row.id);
-			}
+			this.#db.transaction(() => this.#purgeSupersededDisabledRowsNow(provider)).immediate();
 		} catch {
 			// Best-effort cleanup; don't let it break the main operation
+		}
+	}
+
+	#purgeSupersededDisabledRowsNow(provider: string): void {
+		const activeRows = this.listAuthCredentials(provider);
+		let hasActiveApiKey = false;
+		const activeIdentityKeys = new Set<string>();
+		const activeOAuthCredentials: AuthCredential[] = [];
+		for (const row of activeRows) {
+			if (row.credential.type === "api_key") {
+				hasActiveApiKey = true;
+				continue;
+			}
+			activeOAuthCredentials.push(row.credential);
+			const identityKey = resolveCredentialIdentityKey(provider, row.credential);
+			if (identityKey) activeIdentityKeys.add(identityKey);
+		}
+		if (!hasActiveApiKey && activeIdentityKeys.size === 0) return;
+
+		for (const row of this.#disabledRows(provider)) {
+			if (hasActiveApiKey && row.credential_type === "api_key") {
+				this.#hardDeleteStmt.run(row.id);
+				continue;
+			}
+			const identityKey = resolveRowCredentialIdentityKey(provider, row);
+			if (identityKey && activeIdentityKeys.has(identityKey)) {
+				this.#hardDeleteStmt.run(row.id);
+				continue;
+			}
+			// Exact key equality misses a tombstone whose key predates a format
+			// the active row now uses (pre-org `<b>` vs `<b>|org:<o>`). An active
+			// credential that WOULD have replaced this row had it still been
+			// active supersedes its tombstone too, so mirror the replacement
+			// matcher rather than restating a weaker rule. The one-way upgrade
+			// and shared-workspace guards in matchesReplacementCredential carry
+			// over, so this never over-deletes another member's or subscription's
+			// row.
+			const disabledCredential = deserializeCredential(row);
+			if (disabledCredential === null) continue;
+			const superseded = activeOAuthCredentials.some(active =>
+				matchesReplacementCredential(provider, disabledCredential, identityKey, active),
+			);
+			if (superseded) this.#hardDeleteStmt.run(row.id);
 		}
 	}
 
@@ -2003,6 +2012,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		try {
 			for (const row of this.#listDisabledByProviderStmt.all(provider) as AuthRow[]) {
 				if (row.credential_type === "api_key") continue;
+				// A manually parked login is not a tombstone: only logout removes it.
+				if (row.disabled_cause === MANUAL_DISABLED_CAUSE) continue;
 				if (resolveRowCredentialIdentityKey(provider, row) === null) this.#hardDeleteStmt.run(row.id);
 			}
 		} catch {
@@ -2024,7 +2035,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (row && storesSerializedCredential(row, serialized)) return;
 			this.#updateRow(id, serialized);
 			if (provider) {
-				this.#purgeSupersededDisabledRows(provider, this.listAuthCredentials(provider));
+				this.#purgeSupersededDisabledRows(provider);
 			}
 		} catch {
 			// Ignore update failures
@@ -2066,7 +2077,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			})
 			.immediate();
 		if (rewrittenProvider) {
-			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
+			this.#purgeSupersededDisabledRows(rewrittenProvider);
 		}
 		return matched;
 	}
