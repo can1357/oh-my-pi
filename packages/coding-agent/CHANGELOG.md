@@ -63,7 +63,7 @@
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
 - `/refresh` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload-plugins` and `/refresh` reload skills and custom commands in print mode; previously they did nothing there.
-- A session that finds an older, busy daemon asks it to upgrade once, then waits 5 seconds before asking again and doubles the wait up to 5 minutes. It used to ask on every lease probe, about once a second. A probe still connects each time and uses a daemon that supports leases as soon as one answers.
+- A session that finds an older, busy daemon asks it to upgrade once, then waits 5 seconds before asking again and doubles the wait up to 5 minutes. It used to ask on every lease probe, about once a second. A probe still connects each time and uses a daemon that supports leases as soon as one answers ([#23086](https://github.com/can1357/oh-my-pi/pull/23086) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.7.0] - 2026-12-15
 
