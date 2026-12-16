@@ -2575,9 +2575,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						const kind = normalizedScheme === "ssh" ? "SSH file" : "file";
 						throw new ToolError(`JSON selectors require a regular ${kind}, not a directory.`);
 					}
-					const content =
-						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(this.session, { url: peeled.path, content, selector }, peeled.sel, signal, programmatic);
+					// A binary Git blob (an image or PDF) keeps its media route below; jq reads only text.
+					if (normalizedScheme === "ssh" || typeof resource.content === "string") {
+						const content =
+							typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
+						return readJson(
+							this.session,
+							{ url: peeled.path, content, selector },
+							peeled.sel,
+							signal,
+							programmatic,
+						);
+					}
 				}
 			}
 			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
@@ -2599,8 +2608,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 				} else {
 					// Only a located file can take this selector, not a virtual view of a file-backed scheme.
-					const query = splitJsonQueryTarget(url);
-					const selector = query && parseUrlJsonSelector(target.url, query.queryString);
+					// Like a plain file, it ignores query keys that are not selector keys.
+					const query = target.url.hash ? null : splitJsonQueryTarget(url);
+					const selector = query && parseJsonSelector(query.queryString);
 					located = {
 						url,
 						path: target.path,

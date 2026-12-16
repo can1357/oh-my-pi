@@ -137,6 +137,9 @@ describe("JSON selector target admission", () => {
 		const result = await locatedTool.execute("local-backup", { path: uri });
 		expect(textOf(result)).toBe("true");
 		expect(result.details?.meta?.source).toEqual({ type: "internal", value: uri });
+		// Like a plain file, an unrelated key does not turn the selector off.
+		const extra = await locatedTool.execute("local-backup-extra-key", { path: `${uri}&note=1` });
+		expect(textOf(extra)).toBe("true");
 
 		if (process.platform !== "win32") {
 			const literalUri = "local://literal.json%3Fq=.ok";

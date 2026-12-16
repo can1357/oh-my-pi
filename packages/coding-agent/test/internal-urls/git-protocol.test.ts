@@ -323,6 +323,14 @@ describe("GitProtocolHandler", () => {
 			expect(result.content).toContainEqual({ type: "text", text: fixture });
 		});
 
+		it("keeps a binary blob's image route when the URL carries a JSON selector", async () => {
+			await Bun.write(path.join(repoDir, "nested/logo.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+			git(repoDir, "add", "nested/logo.png");
+			git(repoDir, "commit", "-m", "Add binary fixture");
+			const result = await read.execute("show-binary-query", { path: "git://show/main:nested/logo.png?raw=true" });
+			expect(result.content.some(block => block.type === "image")).toBe(true);
+		});
+
 		it("retains git log's own limit query when read through the same tool", async () => {
 			const result = await read.execute("log-limit", { path: "git://log/main?limit=1" });
 			const text = result.content.find(block => block.type === "text")?.text;
