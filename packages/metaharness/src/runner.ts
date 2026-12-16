@@ -1061,12 +1061,19 @@ export interface SourceMount {
 	nodeModules: string[];
 }
 
-/** Bun version pinned by the repo's `packageManager` field. */
+/**
+ * Bun version (an `oven/bun` image tag) for the linux deps tree: the repo's
+ * `packageManager` pin, or this host's Bun when that field is a range
+ * (`bun@>=1.4.4`), which the host running the repo satisfies.
+ */
 function repoBunVersion(): string {
 	const raw = readJson(path.join(REPO_ROOT, "package.json"));
 	if (raw && typeof raw === "object") {
 		const pm = (raw as Record<string, unknown>).packageManager;
-		if (typeof pm === "string" && pm.startsWith("bun@")) return pm.slice("bun@".length);
+		if (typeof pm === "string" && pm.startsWith("bun@")) {
+			const required = pm.slice("bun@".length);
+			return /^\d+\.\d+\.\d+$/.test(required) ? required : Bun.version;
+		}
 	}
 	return "1.4.0";
 }
@@ -1470,6 +1477,7 @@ export function buildHarborEnv(
 	}
 	env.OMP_BENCH_INSTALL = cfg.install;
 	env.OMP_BENCH_VERSION = cfg.version ?? version;
+	env.OMP_BENCH_BUN_VERSION = repoBunVersion();
 	if (tarball) env.OMP_BENCH_TARBALL = tarball;
 	if (source) {
 		env.OMP_BENCH_SOURCE_DIR = SOURCE_SRC_MOUNT;
