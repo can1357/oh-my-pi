@@ -1820,6 +1820,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
+	"processDirectory",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];
@@ -4558,8 +4559,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const tool of wanted) {
 				if (toolRegistry.has(tool.name)) continue;
 				const definition = customToolToDefinition(tool);
+				// Built-ins adapted like custom tools keep built-in provenance, so the tool guard's exemptions apply.
 				const [adapted] = wrapRegisteredTools(
-					[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
+					[
+						{
+							definition,
+							extensionPath: "<sdk>",
+							sourceInfo: {
+								path: `<builtin:${tool.name}>`,
+								source: "builtin",
+								scope: "temporary",
+								origin: "top-level",
+							},
+						},
+					],
 					extensionRunner,
 				);
 				if (!adapted) continue;

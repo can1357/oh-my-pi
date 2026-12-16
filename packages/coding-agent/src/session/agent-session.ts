@@ -342,6 +342,7 @@ import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
+import { ToolGuard } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
@@ -601,7 +602,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -3411,6 +3412,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			},
 		});
+		this.#extensionRunner?.setToolGuard?.(
+			new ToolGuard({
+				settings: this.settings,
+				cwd: () => this.sessionManager.getCwd(),
+				messages: () => this.agent.state.messages,
+				judge: () => {
+					const judge = resolveJudge({
+						settings: this.settings,
+						registry: this.#modelRegistry,
+						sessionModel: this.model,
+						sessionId: this.sessionId,
+						metadataResolver: provider => this.agent.metadataForProvider(provider),
+						purpose: "tool-guard",
+						onUsage: journalJudgmentUsage(this.sessionManager),
+						telemetry: this.agent.telemetry,
+						cache: sharedJudgmentCache(),
+						costGate: this.#costGate,
+					});
+					// The judgment carries the user's requests, so it follows the session's credential redaction.
+					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+					return {
+						judge: (request, options) => withCredentialRedaction(redact, () => judge.judge(request, options)),
+					};
+				},
+				stop: reason => {
+					void this.abort({ reason });
+				},
+				isBuiltInTool: name => this.hasBuiltInTool(name),
+				sessionId: () => this.sessionManager.getSessionId(),
+				// Compaction replaces the context, not the branch: the requests stay readable there.
+				requestMessages: () =>
+					this.sessionManager.getBranch().flatMap(entry => {
+						if (entry.type === "message") return [entry.message];
+						if (entry.type !== "custom_message") return [];
+						const message = customMessageEntryMessage(entry);
+						return message ? [message] : [];
+					}),
+			}),
+		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
