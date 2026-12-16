@@ -31,6 +31,7 @@
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 - An Eval cell that ends with a commit draft call (`draft`, `only`, `take`, `drop`, `show`, `diff` or `commit`) prints nothing with `silent` and its output once without it ([#23188](https://github.com/can1357/oh-my-pi/pull/23188) by [@alphastorm](https://github.com/alphastorm))
 - Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
+- A long paste whose text starts with `!` or `$ ` (such as Markdown opening with an image) is sent as a message instead of running its lines in the shell or Python ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
 
