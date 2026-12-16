@@ -110,6 +110,8 @@ export class TtsrCoordinator {
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
+	/** Timestamp of the reply the pending abort interrupted (the retry's target). */
+	#abortTarget: number | undefined;
 	#retryToken = 0;
 	#resumePromise: Promise<void> | undefined;
 	#resumeResolve: (() => void) | undefined;
@@ -140,6 +142,11 @@ export class TtsrCoordinator {
 	/** Whether a TTSR-triggered stream abort is awaiting its continuation. */
 	get abortPending(): boolean {
 		return this.#abortPending;
+	}
+
+	/** Timestamp of the reply a pending TTSR abort interrupted; undefined while none is pending. */
+	get abortTarget(): number | undefined {
+		return this.#abortPending ? this.#abortTarget : undefined;
 	}
 
 	/** Current resume gate awaited by post-prompt recovery. */
@@ -809,6 +816,7 @@ export class TtsrCoordinator {
 		if (!shouldInterrupt) return false;
 
 		this.#abortPending = true;
+		this.#abortTarget = targetTimestamp;
 		this.#ensureResumePromise();
 		const abortReason = this.#formatAbortReason(matches);
 		this.#host.agent.abort(

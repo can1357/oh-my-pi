@@ -344,6 +344,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */
 	readonly isTtsrAbortPending: boolean;
+	/** Timestamp of the reply a pending TTSR abort interrupted; undefined while none is pending. */
+	readonly ttsrAbortTarget: number | undefined;
 	/** Whether input is queued that an interrupt would act on. */
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */

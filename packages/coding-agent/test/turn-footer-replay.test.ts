@@ -493,7 +493,9 @@ describe("rebuilt transcript turn footers", () => {
 		});
 
 		it("keeps the turn open when the rebuild runs before the rewind's reminder is saved", async () => {
-			const ctx = createInteractiveModeContext({ session: { isStreaming: true, isTtsrAbortPending: true } });
+			const ctx = createInteractiveModeContext({
+				session: { isStreaming: true, isTtsrAbortPending: true, ttsrAbortTarget: AT + 3_000 },
+			});
 			const helpers = new UiHelpers(ctx);
 			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 			const controller = new EventController(ctx);
@@ -524,7 +526,9 @@ describe("rebuilt transcript turn footers", () => {
 
 		it("keeps the turn open when a scheduled continuation's loop ended before the rewind's rerun", async () => {
 			// The aborted continuation returned and released its bracket; the coordinator's retry is still due.
-			const ctx = createInteractiveModeContext({ session: { isStreaming: false, isTtsrAbortPending: true } });
+			const ctx = createInteractiveModeContext({
+				session: { isStreaming: false, isTtsrAbortPending: true, ttsrAbortTarget: AT + 3_000 },
+			});
 			const helpers = new UiHelpers(ctx);
 			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 			const controller = new EventController(ctx);
@@ -539,7 +543,9 @@ describe("rebuilt transcript turn footers", () => {
 		});
 
 		it("keeps the turn's prompt clock across a rebuild between a continuation's loops", async () => {
-			const ctx = createInteractiveModeContext({ session: { isStreaming: false, isTtsrAbortPending: true } });
+			const ctx = createInteractiveModeContext({
+				session: { isStreaming: false, isTtsrAbortPending: true, ttsrAbortTarget: AT + 3_000 },
+			});
 			const helpers = new UiHelpers(ctx);
 			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 			const controller = new EventController(ctx);
@@ -551,6 +557,26 @@ describe("rebuilt transcript turn footers", () => {
 			// The turn ran from its prompt (AT) to the rewound reply's completion (AT + 4s).
 			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
 			expect(footers()).toEqual(["This turn: 4.0s · 315 tokens (300 in · 15 out)"]);
+		});
+
+		it("closes an older aborted reply when the pending rewind interrupted a newer, unsaved response", async () => {
+			// A bare resume after the user aborted a reply: a rule interrupts the resumed response, which is
+			// not saved yet when the rebuild runs, so the history still ends at the older aborted reply.
+			const ctx = createInteractiveModeContext({
+				session: { isStreaming: true, isTtsrAbortPending: true, ttsrAbortTarget: AT + 5_000 },
+			});
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			controller.resetTranscriptAnchors();
+			helpers.renderSessionContext({
+				messages: [user("explain", AT), { ...assistant("partial", 200, 10, AT + 1_000), stopReason: "aborted" }],
+			} as unknown as SessionContext);
+
+			// The user's abort ended that turn: its footer stays, and the resumed run is not counted into it.
+			expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
 		});
 	});
 });

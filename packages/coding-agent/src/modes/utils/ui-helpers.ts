@@ -345,10 +345,14 @@ export function imageLinksForMessage(
  * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
  * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
  * turn did end. A voice turn saved while the rerun waits is display-only and is looked past. The reminder is
- * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's rewind is
- * still `pending`.
+ * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
+ * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
  */
-function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, pending: boolean): boolean {
+function rewoundByStreamRule(
+	messages: readonly AgentMessage[],
+	index: number,
+	pendingTarget: number | undefined,
+): boolean {
 	const reply = messages[index];
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
@@ -362,7 +366,7 @@ function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, p
 			!("deliveryId" in message.details)
 		);
 	}
-	return pending;
+	return pendingTarget !== undefined && reply.timestamp === pendingTarget;
 }
 export class UiHelpers {
 	/**
@@ -903,7 +907,7 @@ export class UiHelpers {
 				// The session's pending rewind is the live branch's: a replica (any branch, no controller to
 				// settle it later) does not take it. It holds between a scheduled continuation's loops too,
 				// while nothing streams and the rerun is still due.
-				const rewound = rewoundByStreamRule(messages, i, !replica && ctx.viewSession.isTtsrAbortPending);
+				const rewound = rewoundByStreamRule(messages, i, replica ? undefined : ctx.viewSession.ttsrAbortTarget);
 				const turnSummary = turnUsage.add(
 					message,
 					rewound
