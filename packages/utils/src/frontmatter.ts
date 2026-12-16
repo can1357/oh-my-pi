@@ -119,7 +119,7 @@ export interface FrontmatterOptions {
 	/**
 	 * Attempt lenient recovery of near-miss input before failing: quote
 	 * ambiguous plain scalars, replace tabs with spaces, and strip leading HTML
-	 * comments ahead of the opening delimiter. Default `true`. Spec-conformant
+	 * comments ahead of the opening delimiter (also with `normalize: false`). Default `true`. Spec-conformant
 	 * loaders set `false` so malformed input is rejected instead of silently
 	 * repaired (CRLF newline normalization still applies).
 	 */
@@ -130,6 +130,46 @@ export interface FrontmatterOptions {
 	 * key (e.g. `allowed-tools`) is never aliased with its camelCase form.
 	 */
 	rawKeys?: boolean;
+	/**
+	 * Accept only whole-line `---` delimiters (trailing spaces allowed). Default
+	 * `false`, which matches delimiters by prefix. Callers that strip a block
+	 * destructively set it so a Markdown rule such as `----` is never read as
+	 * a delimiter.
+	 */
+	strictDelimiters?: boolean;
+}
+
+interface FrontmatterBlock {
+	metadataStart: number;
+	metadataEnd: number;
+	bodyStart: number;
+}
+
+/** Delimiters matched by prefix: `---` opens the content and the first line starting with `---` closes it. */
+function findFrontmatterBlock(content: string): FrontmatterBlock | undefined {
+	if (!content.startsWith("---")) return undefined;
+	const endIndex = content.indexOf("\n---", 3);
+	if (endIndex === -1) return undefined;
+	return { metadataStart: 4, metadataEnd: endIndex, bodyStart: endIndex + 4 };
+}
+
+const STRICT_OPENING_DELIMITER = /^---[ \t]*\r?\n/;
+const STRICT_CLOSING_DELIMITER = /\r?\n---[ \t]*(?:\r?\n|$)/g;
+
+/** Whole-line delimiters only, so a longer Markdown rule (`----`) or `---text` never counts. */
+function findStrictFrontmatterBlock(content: string): FrontmatterBlock | undefined {
+	const opening = STRICT_OPENING_DELIMITER.exec(content);
+	if (!opening) return undefined;
+	const metadataStart = opening[0].length;
+	// Start at the opening line's own newline so an empty block (`---\n---`) still closes.
+	STRICT_CLOSING_DELIMITER.lastIndex = metadataStart - (opening[0].endsWith("\r\n") ? 2 : 1);
+	const closing = STRICT_CLOSING_DELIMITER.exec(content);
+	if (!closing) return undefined;
+	return {
+		metadataStart,
+		metadataEnd: Math.max(metadataStart, closing.index),
+		bodyStart: closing.index + closing[0].length,
+	};
 }
 
 /**
@@ -148,6 +188,7 @@ export function parseFrontmatter(
 		level = "warn",
 		repair = true,
 		rawKeys = false,
+		strictDelimiters = false,
 	} = options ?? {};
 	const finalizeKeys = (fm: Record<string, unknown>): Record<string, unknown> =>
 		rawKeys ? fm : normalizeFrontmatterKeys(fm);
@@ -155,20 +196,16 @@ export function parseFrontmatter(
 	const frontmatter: Record<string, unknown> = { ...fallback };
 
 	const newlineNormalized = normalize ? content.replace(/\r\n?/g, "\n") : content;
-	const repairHtmlComments = normalize && repair;
+	const repairHtmlComments = repair;
 	const normalized = repairHtmlComments ? stripLeadingHtmlComments(newlineNormalized) : newlineNormalized;
-	if (!normalized.startsWith("---")) {
+	const block = strictDelimiters ? findStrictFrontmatterBlock(normalized) : findFrontmatterBlock(normalized);
+	if (!block) {
 		return { frontmatter, body: normalized };
 	}
 
-	const endIndex = normalized.indexOf("\n---", 3);
-	if (endIndex === -1) {
-		return { frontmatter, body: normalized };
-	}
-
-	const rawMetadata = normalized.slice(4, endIndex);
+	const rawMetadata = normalized.slice(block.metadataStart, block.metadataEnd);
 	const metadata = repairHtmlComments ? rawMetadata.replace(/<!--[\s\S]*?-->/g, "") : rawMetadata;
-	const body = normalized.slice(endIndex + 4).trim();
+	const body = normalized.slice(block.bodyStart).trim();
 
 	try {
 		const loaded = parseYamlRecord(metadata, repair);

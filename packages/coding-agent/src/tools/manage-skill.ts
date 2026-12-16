@@ -16,15 +16,23 @@ const manageSkillSchema = type({
 	action: "'create' | 'update' | 'delete'",
 	name: type("string").describe("kebab-case skill name"),
 	"description?": type("string").describe(
-		"one-line description of when to use the skill (required for create/update)",
+		"one-line description of when to use the skill (required for create; optional for update, kept when omitted)",
 	),
-	"body?": type("string").describe("the SKILL.md body in markdown, no frontmatter (required for create/update)"),
+	"body?": type("string").describe(
+		"the SKILL.md body in markdown, no frontmatter (required for create; optional for update, kept when omitted)",
+	),
 }).narrow(
 	(p, ctx) =>
 		p.action === "delete" ||
-		(p.description !== undefined && p.body !== undefined) ||
+		(p.action === "create"
+			? p.description !== undefined && p.body !== undefined
+			: p.description !== undefined || p.body !== undefined) ||
 		// A narrow, not a discriminated union: strict mode and Anthropic tool schemas need a single root object.
-		ctx.mustBe('used with both "description" and "body" for "create" and "update"'),
+		ctx.mustBe(
+			p.action === "create"
+				? 'used with both "description" and "body" for "create"'
+				: 'used with "description", "body", or both for "update"',
+		),
 );
 
 export type ManageSkillParams = typeof manageSkillSchema.infer;
@@ -57,9 +65,13 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 			};
 		}
 
-		// Unreachable past the schema narrow; proves the strings to `writeManagedSkill`.
-		if (!params.description || !params.body) {
-			throw new Error(`"${params.action}" requires both "description" and "body".`);
+		// Unreachable past the schema narrow.
+		if (params.action === "create" ? !params.description || !params.body : !params.description && !params.body) {
+			throw new Error(
+				params.action === "create"
+					? `"create" requires both "description" and "body".`
+					: `"update" requires "description", "body", or both.`,
+			);
 		}
 		// A managed skill resolves below an authored one of the same (sanitized) name, so it would never surface.
 		if (params.action === "create" && isNameClaimedByAuthoredSkill(sanitizeSkillName(params.name))) {
