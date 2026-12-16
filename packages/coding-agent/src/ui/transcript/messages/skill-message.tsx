@@ -12,14 +12,16 @@
  *
  * Terminal look: `omp.skill` (`src/ui/styles/messages/skill.ts`).
  */
-import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import type { RichTextAtom } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToMarkdownView, richTextToSpans } from "../../../atoms";
 import { buildAtomHovercard } from "../atom-hovercard";
 import { skillPromptModelRichText, type SkillPromptDetails } from "../../../session/messages";
+import type { GlowingKeyword } from "../../composer/magic-keywords";
 import { cardExpansion } from "../expansion";
 import { attachmentLinks } from "../image-links";
 import { providerTextView } from "../provider-text";
+import { keywordMarks } from "./user-message";
 
 /** What a skill row shows. */
 export interface SkillMessageProps {
@@ -29,6 +31,8 @@ export interface SkillMessageProps {
 	readonly imageLinks?: readonly (string | undefined)[];
 	readonly expanded: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
+	/** Magic keywords that glow in the draft (the enabled ones); none when absent. */
+	readonly magicKeywords?: Reactive<readonly GlowingKeyword[]>;
 }
 
 function promptText(content: SkillMessageProps["content"]): string {
@@ -94,9 +98,15 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 				prompt: text,
 				promptChips: promptView?.termChips,
 				expanded: expanded(),
+				keywords: read(props.magicKeywords) ?? [],
 			})}
 		>
-			{display.text && <md text={display.text} marks={display.marks.length ? display.marks : undefined} />}
+			{display.text && (
+				<md
+					text={display.text}
+					marks={() => keywordMarks(display, display.marks, read(props.magicKeywords) ?? [])}
+				/>
+			)}
 			<section
 				key="prompt"
 				head={[{ t: "prompt", s: "muted" }]}
