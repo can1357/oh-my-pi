@@ -1061,7 +1061,9 @@ export class UiHelpers {
 		}
 		flushPendingUsage();
 		// An idle transcript has no rerun coming; a streaming one, or a pending rewind's, may still bring it.
-		if (!ctx.viewSession.isStreaming && !ctx.viewSession.isTtsrAbortPending) turnUsage.settleRewound();
+		// A replica's history gets no later events: its tally settles here whatever the live session does.
+		const rerunDue = !replica && (ctx.viewSession.isStreaming || ctx.viewSession.isTtsrAbortPending);
+		if (!rerunDue) turnUsage.settleRewound();
 
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.
@@ -1081,8 +1083,9 @@ export class UiHelpers {
 			resolveTodoSnapshot();
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
-		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
-		if (!resume && !ctx.viewSession.isStreaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run, but a turn
+		// whose rewind's rerun is still due keeps its prompt's clock.
+		if (!resume && !rerunDue) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps

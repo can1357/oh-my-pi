@@ -419,6 +419,31 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("210 tokens")]);
 	});
+	it("closes a replica's rewound reply that no rerun followed while the live session streams", () => {
+		const ctx = createInteractiveModeContext({ session: { isStreaming: true, isTtsrAbortPending: true } });
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		// History a crash left mid-rewind: the reminder was saved, the rerun never ran.
+		const steps = helpers.replaySteps(ctx, {
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" },
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				},
+			],
+		} as unknown as SessionContext);
+		while (!steps.next().done) {}
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("210 tokens")]);
+	});
 	describe("a mid-turn rebuild while a TTSR-rewound reply awaits its rerun", () => {
 		// A running turn: one tool-use request, then a reply a stream rule rewound.
 		const runningTurn = {
@@ -511,6 +536,21 @@ describe("rebuilt transcript turn footers", () => {
 
 			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
 			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		});
+
+		it("keeps the turn's prompt clock across a rebuild between a continuation's loops", async () => {
+			const ctx = createInteractiveModeContext({ session: { isStreaming: false, isTtsrAbortPending: true } });
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			controller.resetTranscriptAnchors();
+			helpers.renderSessionContext({ messages: runningTurn.messages.slice(0, -1) } as unknown as SessionContext);
+
+			// The turn ran from its prompt (AT) to the rewound reply's completion (AT + 4s).
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual(["This turn: 4.0s · 315 tokens (300 in · 15 out)"]);
 		});
 	});
 });
