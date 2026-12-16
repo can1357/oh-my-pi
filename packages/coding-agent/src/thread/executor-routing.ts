@@ -20,8 +20,7 @@ import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { customSessionStorage } from "../session/session-storage";
-import { loadEntriesFromFile } from "../session/session-loader";
-import { extractSessionInit } from "../session/session-manager";
+import { SessionManager } from "../session/session-manager";
 import {
 	type ExecutorOptions,
 	type FollowUpTurnOptions,
@@ -183,7 +182,8 @@ function followUpRun(options: FollowUpTurnOptions): LostRun {
 /**
  * The failed result of a follow-up turn of `session` lost with its worker. A turn that names no
  * tier (a Vibe follow-up) ran on the one its spawn recorded: the worker read it from the session's
- * `session_init`, so read it from the transcript on disk here as well.
+ * `session_init`, so peek it from the transcript on disk here as well; an unreadable transcript
+ * leaves the tier unknown rather than losing the failed result.
  */
 async function lostFollowUpTurn(
 	options: FollowUpTurnOptions,
@@ -194,8 +194,8 @@ async function lostFollowUpTurn(
 	const run = followUpRun(options);
 	const file = session.sessionFile;
 	if (run.modelSelectionTier !== undefined || !file) return lostRunResult(run, error, startTime);
-	const init = extractSessionInit(await loadEntriesFromFile(file));
-	return lostRunResult({ ...run, modelSelectionTier: init?.modelSelectionTier }, error, startTime);
+	const peek = await SessionManager.peekSessionInit(file);
+	return lostRunResult({ ...run, modelSelectionTier: peek?.init?.modelSelectionTier }, error, startTime);
 }
 
 /**

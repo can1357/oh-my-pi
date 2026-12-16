@@ -533,4 +533,25 @@ describe("subagent runs routed into pooled workers", () => {
 		// A cold-revived session reads the spawn's tier from its persisted session_init, with no option passed.
 		expect(again.modelSelectionTier).toBe("agent-override");
 	});
+
+	it("still fails a lost follow-up turn when its transcript cannot be read", async () => {
+		const first = await runSubprocess(runOptions("Unread", "ping", { modelSelectionTier: "agent-override" }));
+		expect(first.output).toBe("pong");
+		const session = mirrorOf(AgentRegistry.global().get("Unread")?.session);
+		const worker = pool.forThread(session.home);
+		if (!worker) throw new Error("home worker missing");
+		const file = session.sessionFile;
+		if (!file) throw new Error("session file missing");
+
+		const turn = runSubagentFollowUpTurn({ id: "Unread", agent: AGENT, message: HANG_TASK });
+		await server.hung();
+		// A read error other than ENOENT: the transcript path is now a directory.
+		await fs.rm(file, { force: true });
+		await fs.mkdir(file);
+		worker.terminate("worker crashed: boom");
+		const failed = await turn;
+		expect(failed.exitCode).toBe(1);
+		expect(failed.error).toContain("boom");
+		expect(failed.modelSelectionTier).toBeUndefined();
+	});
 });
