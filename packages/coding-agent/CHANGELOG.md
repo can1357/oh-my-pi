@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Auto thinking now falls back to the model's default level when classification fails, instead of keeping the level the previous turn picked ([#23203](https://github.com/can1357/oh-my-pi/pull/23203) by [@Mirr0ch1](https://github.com/Mirr0ch1))
+
 ### Fixed
 
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
