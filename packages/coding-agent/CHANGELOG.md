@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore` ([#23079](https://github.com/can1357/oh-my-pi/pull/23079) by [@piqusy](https://github.com/piqusy)).
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
@@ -17,6 +14,7 @@
 
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore` ([#23079](https://github.com/can1357/oh-my-pi/pull/23079) by [@piqusy](https://github.com/piqusy)).
 
 ### Fixed
 
