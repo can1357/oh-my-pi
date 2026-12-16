@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added the `venice` web-search grounding for Venice models, so they search through Venice's search API on the model's own key ([#22108](https://github.com/can1357/oh-my-pi/pull/22108) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.7.0] - 2026-12-15
