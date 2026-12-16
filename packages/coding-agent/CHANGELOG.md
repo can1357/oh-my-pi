@@ -9,7 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- `read` returns separated line ranges faster in large files and spill logs ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- `read` returns separated line ranges faster in large files and spill logs ([#23133](https://github.com/can1357/oh-my-pi/pull/23133) by [@itskaism](https://github.com/itskaism)).
 
 ### Added
 
