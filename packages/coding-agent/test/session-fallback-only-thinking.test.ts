@@ -462,22 +462,38 @@ describe("fallback-only thinking entries", () => {
 	});
 
 	test.each([
-		{ handoff: "without a suffix", thinkingLevel: undefined },
-		{ handoff: "with a matching suffix", thinkingLevel: Effort.High },
-	])("persists a restored selector's effort across an automatic prewalk handoff $handoff", async row => {
+		{ handoff: "from a restored selector without a suffix", thinkingLevel: undefined, fromModelDefault: false },
+		{
+			handoff: "from a restored selector with a matching suffix",
+			thinkingLevel: Effort.High,
+			fromModelDefault: false,
+		},
+		{ handoff: "from a model default with a matching suffix", thinkingLevel: Effort.High, fromModelDefault: true },
+	])("persists effort across an automatic prewalk handoff $handoff", async row => {
 		freshDir();
-		const sessionManager = SessionManager.inMemory(tempDir);
-		sessionManager.appendModelChange(`${PRIMARY}:${Effort.High}`);
-		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const sessionManager = row.fromModelDefault ? fallbackOnlyTranscript() : SessionManager.inMemory(tempDir);
+		if (!row.fromModelDefault) {
+			sessionManager.appendModelChange(`${PRIMARY}:${Effort.High}`);
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		}
 		const settings = Settings.isolated({
 			defaultThinkingLevel: Effort.Low,
 			modelRoles: { default: PRIMARY },
 			"compaction.enabled": false,
 		});
 		const options = sessionOptions(sessionManager, settings);
-		const primary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		const target = options.modelRegistry.find("anthropic", "claude-sonnet-4-6");
-		if (!primary || !target) throw new Error("Expected bundled Anthropic Sonnet models");
+		const catalogPrimary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const catalogTarget = options.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+		if (!catalogPrimary?.thinking || !catalogTarget) throw new Error("Expected bundled Anthropic Sonnet models");
+		const primary = row.fromModelDefault
+			? { ...catalogPrimary, thinking: { ...catalogPrimary.thinking, defaultLevel: Effort.High } }
+			: catalogPrimary;
+		const target = row.fromModelDefault
+			? {
+					...catalogTarget,
+					thinking: catalogTarget.thinking ? { ...catalogTarget.thinking, defaultLevel: undefined } : undefined,
+				}
+			: catalogTarget;
 		const writeTool: AgentTool = {
 			name: "write",
 			label: "write",
@@ -510,7 +526,7 @@ describe("fallback-only thinking entries", () => {
 			settings,
 			modelRegistry: options.modelRegistry,
 			thinkingLevel: Effort.High,
-			thinkingLevelFromRestoredSelector: true,
+			thinkingLevelFromRestoredSelector: !row.fromModelDefault,
 			prewalk: { target, thinkingLevel: row.thinkingLevel },
 		});
 		let transcript: string;
@@ -519,7 +535,7 @@ describe("fallback-only thinking entries", () => {
 			await live.prompt("task");
 			await live.waitForIdle();
 			// The handoff keeps high live; its restorable entry must carry the effort
-			// the restored selector supplied into the log.
+			// its restored selector or explicit suffix supplied into the log.
 			expect(live.model?.id).toBe(target.id);
 			expect(live.configuredThinkingLevel()).toBe(Effort.High);
 			expect(sessionManager.getSessionLocalModelChange()).toMatchObject({
@@ -536,11 +552,12 @@ describe("fallback-only thinking entries", () => {
 		}
 
 		const reopenedManager = await SessionManager.open(transcript, path.join(tempDir, "reopen-prewalk"));
+		const reopenedOptions = sessionOptions(
+			reopenedManager,
+			Settings.isolated({ defaultThinkingLevel: Effort.Low, modelRoles: { default: PRIMARY } }),
+		);
 		const { session: reopened } = await createAgentSession(
-			sessionOptions(
-				reopenedManager,
-				Settings.isolated({ defaultThinkingLevel: Effort.Low, modelRoles: { default: PRIMARY } }),
-			),
+			row.fromModelDefault ? { ...reopenedOptions, model: target } : reopenedOptions,
 		);
 		try {
 			expect(reopened.model?.id).toBe(target.id);

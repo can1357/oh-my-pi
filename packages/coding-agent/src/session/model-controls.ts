@@ -407,7 +407,7 @@ export class ModelControls {
 			// to the effort already in effect (notably while adopting a fallback's effort).
 			// A restorable automatic switch (a prewalk suffix) must keep the level too:
 			// its model entry carries no suffix, so only a receipt preserves the effort.
-			const recordUnchanged = selection === "explicit" || (this.#restoredSelectorPending && !options?.ephemeral);
+			const recordUnchanged = selection === "explicit" || !options?.ephemeral;
 			this.setThinkingLevel(thinkingLevel, false, { recordUnchanged });
 		} else {
 			// A restorable model-only switch (`temporary` or `prewalk`) replaces the
@@ -702,9 +702,8 @@ export class ModelControls {
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
 	 * giving external readers an authoritative selection receipt before the next
 	 * user turn. Later classifications persist only changed concrete resolutions.
-	 * `recordUnchanged` marks an explicit pick: it writes that receipt even when
-	 * the level is already in effect, unless a saved entry already restores the
-	 * same selection on resume.
+	 * `recordUnchanged` writes that receipt even when the level is already in
+	 * effect, unless a saved entry already restores the same selection on resume.
 	 */
 	setThinkingLevel(
 		level: ConfiguredThinkingLevel | undefined,
