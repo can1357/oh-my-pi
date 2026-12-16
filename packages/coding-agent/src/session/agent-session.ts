@@ -4169,6 +4169,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#agentId;
 	}
 
+	/** `"sub"` for a task subagent's session, else `"main"`. */
+	get agentKind(): "main" | "sub" {
+		return this.#agentKind;
+	}
+
 	/** Main session whose tree work spawned by this session joins. */
 	getSpawnRootSessionId(): string | undefined {
 		return this.#evalToolSession ? spawnRootSessionId(this.#evalToolSession) : this.sessionId;
@@ -7941,6 +7946,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#forceHeadEvent(): void {
 		this.#forcedHeadSeq++;
 		this.#prefixEpoch++;
+	}
+
+	/** `/refresh` on this session alone: reload its skills and commands, then {@link foldHead}. */
+	refreshContext(): Promise<boolean> {
+		return this.foldHead(() => this.refreshSkillsAndCommands());
+	}
+
+	/**
+	 * `/refresh tree`: {@link AgentSessionHandle.refreshContext} on every live descendant subagent,
+	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
+	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 */
+	async refreshSubagents(): Promise<{ refreshed: number; changed: number; failed: string[] }> {
+		const registry = this.#agentRegistry;
+		const result = { refreshed: 0, changed: 0, failed: [] as string[] };
+		if (!registry || !this.#agentId) return result;
+		const refs = registry.list();
+		const byId = new Map(refs.map(ref => [ref.id, ref]));
+		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
+		const descends = (ref: AgentRef): boolean => {
+			const seen = new Set<string>([ref.id]);
+			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
+				if (parent === this.#agentId) return true;
+				seen.add(parent);
+			}
+			return false;
+		};
+		for (const ref of refs) {
+			const session = ref.session;
+			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			try {
+				if (await session.refreshContext()) result.changed++;
+				result.refreshed++;
+			} catch (error) {
+				logger.warn("Subagent refresh failed", { id: ref.id, error: String(error) });
+				result.failed.push(ref.id);
+			}
+		}
+		return result;
 	}
 
 	/**

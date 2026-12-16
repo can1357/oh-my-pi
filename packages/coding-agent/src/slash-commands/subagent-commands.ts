@@ -62,6 +62,10 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 		const { verb } = parseSubcommand(args);
 		return !verb || verb === "view" || verb === "stats" || verb === "diagnose" || verb === "queue";
 	},
+	refresh: args => {
+		const { verb, rest } = parseSubcommand(args);
+		return !verb || (verb === "tree" && !rest);
+	},
 	rename: anyArgs,
 	sampling: anyArgs,
 	session: args => {
