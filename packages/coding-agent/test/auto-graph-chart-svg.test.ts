@@ -1314,6 +1314,78 @@ describe("chart width", () => {
 		}
 	});
 
+	it("thins scatter axis labels to their measured spacing at a narrow viewport", () => {
+		const table = analyzeTable(
+			["Model", "Cost", "Throughput"],
+			[
+				["Alpha", "$3500", "1200 req/s"],
+				["Beta", "$4500", "1300 req/s"],
+				["Gamma", "$6000", "1500 req/s"],
+				["Delta", "$7500", "1700 req/s"],
+				["Epsilon", "$8500", "1900 req/s"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const spec = buildChart(table, plan)!;
+		const axisLabels = (svg: string) =>
+			[...svg.matchAll(/<text ([^>]*)>(\$[\d,]+)<\/text>/g)]
+				.filter(([, attrs]) => attrs!.includes('text-anchor="middle"'))
+				.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }));
+		const defaultLabels = axisLabels(renderChartSvg(spec));
+		expect(defaultLabels).toHaveLength(7);
+		const narrowLabels = axisLabels(renderChartSvg(spec, { width: 320 }));
+		expect(narrowLabels.length).toBeLessThan(defaultLabels.length);
+		const width = (content: string) => [...content].reduce((sum, char) => sum + (char === "," ? 0.32 : 0.64), 0) * 11;
+		for (const [at, label] of narrowLabels.entries()) {
+			const next = narrowLabels[at + 1];
+			if (next)
+				expect(next.x - label.x).toBeGreaterThanOrEqual((width(label.content) + width(next.content)) / 2 - 0.01);
+		}
+	});
+
+	it("fits an interior line peak callout to the narrow plot", () => {
+		const table = analyzeTable(
+			["Date", "Buffer retained", "Heap retained"],
+			[
+				["2026-01-01", "100 MiB", "110 MiB"],
+				["2026-01-02", "120 MiB", "120 MiB"],
+				["2026-01-03", "22,000.00 ± 100.00 MiB", "130 MiB"],
+				["2026-01-04", "140 MiB", "140 MiB"],
+				["2026-01-05", "160 MiB", "150 MiB"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("line");
+		const spec = buildChart(table, plan)!;
+		const full = "peak 22,000.00 ± 100.00 MiB";
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const svg = renderChartSvg(spec, { width: 366 });
+		const callout = [...svg.matchAll(/<text ([^>]*)>(peak [^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(callout).toBeDefined();
+		const advances: Record<string, number> = {
+			" ": 0.32,
+			p: 0.64,
+			e: 0.62,
+			a: 0.64,
+			k: 0.6,
+			",": 0.32,
+			".": 0.32,
+			"±": 0.7,
+			M: 0.87,
+			i: 0.28,
+			B: 0.69,
+			"…": 0.7,
+		};
+		const width = [...callout!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11 * 1.25;
+		expect(callout!.x - width / 2).toBeGreaterThanOrEqual(0);
+		expect(callout!.x + width / 2).toBeLessThanOrEqual(366);
+		expect(callout!.content).not.toBe(full);
+		expect(callout!.content.endsWith("…")).toBe(true);
+	});
+
 	it("rejects a line viewport whose tick and end-label gutters leave no plot", () => {
 		const table = analyzeTable(
 			["Date", "Buffer retained", "Heap retained"],

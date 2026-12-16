@@ -4470,7 +4470,7 @@ function drawLine(spec: RenderSpec): Layer {
 			for (const mark of callouts) {
 				const point = (mark.series ?? 0) === index ? entry.points[mark.category] : undefined;
 				if (!point) continue;
-				const label = clip(mark.text, MAX_CALLOUT_CHARS);
+				const label = fitText(clip(mark.text, MAX_CALLOUT_CHARS), (right - left) / SEMIBOLD_WIDTH, TICK_SIZE);
 				const half = (measure(label, TICK_SIZE) * SEMIBOLD_WIDTH) / 2;
 				const px = xAt(mark.category);
 				const py = scale.at(point.value);
@@ -4785,12 +4785,16 @@ function drawScatter(spec: RenderSpec): Layer {
 			text(left - 8, y, yFormat(tick), { size: TICK_SIZE, fill: "muted", anchor: "end" }),
 		);
 	}
+	let drawnEnd = Number.NEGATIVE_INFINITY;
 	for (const tick of xScale.ticks) {
 		const x = xAt(tick);
-		parts.push(
-			rule(x, top, x, plotBottom),
-			text(x, plotBottom + 12, xFormat(tick), { size: TICK_SIZE, fill: "muted", anchor: "middle" }),
-		);
+		const label = xFormat(tick);
+		const half = measure(label, TICK_SIZE) / 2;
+		parts.push(rule(x, top, x, plotBottom));
+		// Keep every gridline, but only labels that do not overlap the last one drawn.
+		if (x - half < drawnEnd + 4) continue;
+		parts.push(text(x, plotBottom + 12, label, { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
+		drawnEnd = x + half;
 	}
 	parts.push(
 		text(right, plotBottom + 28, axisTitle(xs, xScale.log), { size: TICK_SIZE, fill: "muted", anchor: "end" }),
