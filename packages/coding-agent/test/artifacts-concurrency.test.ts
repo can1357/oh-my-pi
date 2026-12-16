@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
@@ -21,6 +21,42 @@ it.each([[false], [true]])("first-use races keep spill IDs and content distinct 
 	expect(await read(manager, a)).toBe("A");
 	expect(await read(manager, b)).toBe("B");
 	if (old !== undefined) expect(await read(manager, old)).toBe("old");
+});
+
+it("a failed continuation copy leaves no discoverable reserved spill", async () => {
+	using dir = TempDir.createSync("omp-unpublished-spill-");
+	const manager = new ArtifactManager(dir.join("old"), null);
+	const allocation = await manager.allocatePath();
+	const next = dir.join("next");
+	await fs.mkdir(next);
+	await Bun.write(dir.join("next", "1.log"), "kept");
+	manager.adoptContinuation(next, null, Promise.resolve());
+	await fs.unlink(allocation.path);
+	await expect(allocation.finishSpill()).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await fs.readdir(next)).toEqual(["1.log"]);
+	expect(await read(manager, "1")).toBe("kept");
+});
+
+it("a copy that writes only a prefix publishes no redirected spill", async () => {
+	using dir = TempDir.createSync("omp-spill-full-");
+	const manager = new ArtifactManager(dir.join("root"), null);
+	const spill = await manager.allocatePath();
+	await Bun.write(spill.path, "complete result");
+	const next = dir.join("continued");
+	manager.adoptContinuation(next, null, Promise.resolve());
+	const fault = Object.assign(new Error("no space left"), { code: "ENOSPC" });
+	const copy = spyOn(fs, "copyFile").mockImplementation(async (_from, to) => {
+		await fs.writeFile(to, "prefix");
+		throw fault;
+	});
+	try {
+		await expect(spill.finishSpill()).rejects.toBe(fault);
+		expect(await fs.readdir(next)).toEqual([]);
+	} finally {
+		copy.mockRestore();
+	}
+	const id = await spill.finishSpill();
+	expect(await read(manager, id)).toBe("complete result");
 });
 
 it("does not clobber a model-written spill name created after scanning", async () => {

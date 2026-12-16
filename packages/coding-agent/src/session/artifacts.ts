@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import { ChangeJournal, type ChangeInput } from "../commit/selective/journal";
 import * as path from "node:path";
 import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
-import { replaceFileAtomically } from "../utils/atomic-file";
+import { publishStagedFileSync, replaceFileAtomically } from "../utils/atomic-file";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 
@@ -43,12 +43,26 @@ export async function writeArtifact(path: string, content: string): Promise<numb
 		await replaceFileAtomically(tempPath, path);
 	} catch (error) {
 		// Best-effort cleanup: the write or publication error is the one to report.
-		await fs.rm(tempPath, { force: true }).catch(cleanupError => {
-			logger.warn("Failed to remove staged artifact", { tempPath, error: toError(cleanupError).message });
-		});
+		await removeStagedArtifact(tempPath);
 		throw error;
 	}
 	return expectedBytes;
+}
+
+async function removeStagedArtifact(tempPath: string): Promise<void> {
+	await fs.rm(tempPath, { force: true }).catch(cleanupError => {
+		logger.warn("Failed to remove staged artifact", { tempPath, error: toError(cleanupError).message });
+	});
+}
+
+async function copySpill(source: string, target: string): Promise<boolean> {
+	const staging = `${target}.tmp-${crypto.randomUUID()}`;
+	try {
+		await fs.copyFile(source, staging);
+		return publishStagedFileSync(staging, target);
+	} finally {
+		await removeStagedArtifact(staging);
+	}
 }
 
 export interface SpillAllocation {
@@ -189,15 +203,17 @@ export class ArtifactManager implements ArtifactManagerApi {
 		source = location.resolve(source);
 		if (source === path.join(this.#dir, spillFileName(id))) return id;
 		using _writer = this.projectMoveWriter.enter();
-		for (;;) {
-			const target = await this.allocatePath();
-			await fs.copyFile(source, target.path);
-			if (target.path === path.join(this.#dir, spillFileName(target.id))) return target.id;
-		}
+		return (await this.#claimSpill(source)).id;
 	}
 
 	async allocatePath(): Promise<SpillAllocation> {
 		using _writer = this.projectMoveWriter.enter();
+		const { id, path: filePath } = await this.#claimSpill();
+		const location = this.#spillLocation;
+		return { id, path: filePath, finishSpill: () => this.#finishSpill(id, filePath, location) };
+	}
+
+	async #claimSpill(source?: string): Promise<{ id: string; path: string }> {
 		for (;;) {
 			const dir = this.#dir;
 			this.#initPromise ??= this.#initialize(dir);
@@ -213,12 +229,11 @@ export class ArtifactManager implements ArtifactManagerApi {
 			const id = String(this.#nextId++);
 			const filePath = path.join(dir, spillFileName(id));
 			try {
-				const handle = await fs.open(filePath, "wx");
-				await handle.close();
-				if (dir === this.#dir) {
-					const location = this.#spillLocation;
-					return { id, path: filePath, finishSpill: () => this.#finishSpill(id, filePath, location) };
-				}
+				if (source === undefined) {
+					const handle = await fs.open(filePath, "wx");
+					await handle.close();
+				} else if (!(await copySpill(source, filePath))) continue;
+				if (dir === this.#dir) return { id, path: filePath };
 			} catch (err) {
 				if (dir === this.#dir && !isEexist(err)) throw err;
 			}

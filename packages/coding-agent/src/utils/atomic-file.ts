@@ -1,6 +1,64 @@
 import * as fs from "node:fs";
 import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 
+function copyToReservedFile(from: string, fd: number): void {
+	const source = fs.openSync(from, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(Math.min(fs.fstatSync(source).size, 64 * 1024));
+		for (;;) {
+			const n = fs.readSync(source, buffer);
+			if (!n) return;
+			fs.writeFileSync(fd, buffer.subarray(0, n));
+		}
+	} finally {
+		fs.closeSync(source);
+	}
+}
+
+export function publishStagedFileSync(from: string, to: string): boolean {
+	try {
+		fs.linkSync(from, to);
+		return true;
+	} catch (error) {
+		if (isEexist(error)) return false;
+	}
+	let fd: number;
+	try {
+		fd = fs.openSync(to, "wx", 0o600);
+	} catch (error) {
+		if (isEexist(error)) return false;
+		throw error;
+	}
+	let reserved: fs.BigIntStats | undefined;
+	try {
+		try {
+			reserved = fs.fstatSync(fd, { bigint: true });
+			copyToReservedFile(from, fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		return true;
+	} catch (error) {
+		if (reserved) discardReservedFile(to, reserved);
+		throw error;
+	}
+}
+
+function discardReservedFile(file: string, reserved: fs.BigIntStats): void {
+	try {
+		const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+		if (
+			current &&
+			current.ino === reserved.ino &&
+			current.dev === reserved.dev &&
+			current.birthtimeNs === reserved.birthtimeNs
+		)
+			fs.unlinkSync(file);
+	} catch (error) {
+		if (!isEnoent(error)) logger.warn("Failed to remove unpublished copy", { file, error: toError(error).message });
+	}
+}
+
 const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
 const RENAME_RETRY_MAX_MS = 100;

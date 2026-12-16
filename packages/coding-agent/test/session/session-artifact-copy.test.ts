@@ -642,7 +642,7 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
-	it.each(["partial", "peer"])("cleans up only its own failed exclusive copy: %s", async state => {
+	it.each(["partial", "peer", "close failure"])("cleans up only its own failed exclusive copy: %s", async state => {
 		using dir = TempDir.createSync("omp-raced-copy-");
 		const destination = dir.join("dest", "result.log");
 		await Bun.write(dir.join("source", "result.log"), "source");
@@ -663,6 +663,12 @@ describe("continuation artifacts", () => {
 			}
 			unlink(file);
 		});
+		const close = fs.closeSync.bind(fs);
+		const closing = spyOn(fs, "closeSync").mockImplementation(fd => {
+			close(fd);
+			if (fd === writing && state === "close failure")
+				throw Object.assign(new Error("delayed close error"), { code: "EIO" });
+		});
 		const write = fs.writeFileSync.bind(fs);
 		const copying = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
 			if (typeof file !== "number" || !fs.existsSync(destination)) return write(file, data, options);
@@ -680,6 +686,7 @@ describe("continuation artifacts", () => {
 			else expect(fs.existsSync(destination)).toBe(false);
 		} finally {
 			copying.mockRestore();
+			closing.mockRestore();
 			link.mockRestore();
 			remove.mockRestore();
 		}

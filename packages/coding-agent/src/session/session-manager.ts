@@ -39,7 +39,7 @@ import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { moveFileAcrossDevices, publishStagedFileSync } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi, ProjectLocation, type SpillAllocation } from "./artifacts";
@@ -229,55 +229,6 @@ function fileSafeTimestamp(iso: string): string {
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	if (!sessionFile?.endsWith(".jsonl")) return null;
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
-}
-
-function copyToReservedFile(from: string, fd: number): void {
-	const source = fs.openSync(from, "r");
-	try {
-		const buffer = Buffer.allocUnsafe(Math.min(fs.fstatSync(source).size, 64 * 1024));
-		for (;;) {
-			const n = fs.readSync(source, buffer);
-			if (!n) return;
-			fs.writeFileSync(fd, buffer.subarray(0, n));
-		}
-	} finally {
-		fs.closeSync(source);
-	}
-}
-
-function publishStagedFileSync(from: string, to: string): void {
-	try {
-		fs.linkSync(from, to);
-		return;
-	} catch (error) {
-		if (isEexist(error)) return;
-	}
-	let fd: number;
-	try {
-		fd = fs.openSync(to, "wx", 0o600);
-	} catch (error) {
-		if (isEexist(error)) return;
-		throw error;
-	}
-	let partial: fs.BigIntStats | undefined;
-	try {
-		copyToReservedFile(from, fd);
-	} catch (error) {
-		partial = fs.fstatSync(fd, { bigint: true });
-		throw error;
-	} finally {
-		fs.closeSync(fd);
-		if (partial) {
-			const current = fs.lstatSync(to, { bigint: true, throwIfNoEntry: false });
-			if (
-				current &&
-				current.ino === partial.ino &&
-				current.dev === partial.dev &&
-				current.birthtimeNs === partial.birthtimeNs
-			)
-				fs.unlinkSync(to);
-		}
-	}
 }
 
 function publishStagedEntry(operation: StagedOperation): boolean {
