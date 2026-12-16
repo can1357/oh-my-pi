@@ -72,10 +72,14 @@ describe("openai-chat-transcribe runner", () => {
 		expect(body.tools).toBeUndefined();
 		expect(body.temperature).toBe(0);
 		const system = body.messages.find(message => message.role === "system" || message.role === "developer");
-		// The hints go into the user turn only; the system prompt stays the same for every recording.
-		expect(JSON.stringify(system?.content ?? "").length).toBeGreaterThan(2);
-		expect(JSON.stringify(system?.content)).not.toContain("pt-BR");
-		expect(JSON.stringify(system?.content)).not.toContain("omp-kilo-hint");
+		// The hints go into the user turn only: the system prompt of a request without them is the same.
+		await transcribeAudio(
+			getBundledModel("kilo", "nemotron-omni-transcribe"),
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+			{ apiKey: "kilo-key", fetch },
+		);
+		const unhinted = bodies[1].messages.find(message => message.role === "system" || message.role === "developer");
+		expect(system?.content).toEqual(unhinted?.content);
 		const user = body.messages.filter(message => message.role === "user");
 		expect(user).toHaveLength(1);
 		const [audio, instruction] = user[0].content as { type: string; input_audio?: unknown; text?: string }[];
