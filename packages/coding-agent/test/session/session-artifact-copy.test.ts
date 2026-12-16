@@ -10,7 +10,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
-import { openJournal } from "../fixtures/open-journal";
+import { openJournal, skewPathIdentity } from "../fixtures/open-journal";
 import { writeJsonl } from "../helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
@@ -774,55 +774,68 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
-	it.each(["partial", "peer", "close failure"])("cleans up only its own failed exclusive copy: %s", async state => {
-		using dir = TempDir.createSync("omp-raced-copy-");
-		const destination = dir.join("dest", "result.log");
-		await Bun.write(dir.join("source", "result.log"), "source");
-		const link = spyOn(fs, "linkSync").mockImplementation(() => {
-			throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
-		});
-		let writing: number | undefined;
-		const unlink = fs.unlinkSync.bind(fs);
-		const remove = spyOn(fs, "unlinkSync").mockImplementation(file => {
-			if (file === destination && writing !== undefined) {
-				let open = true;
-				try {
-					fs.fstatSync(writing);
-				} catch {
-					open = false;
+	it.each(["partial", "peer", "close failure", "busy", "busy peer"])(
+		"cleans up only its own failed exclusive copy: %s",
+		async state => {
+			using dir = TempDir.createSync("omp-raced-copy-");
+			const destination = dir.join("dest", "result.log");
+			using _skew = skewPathIdentity(destination);
+			await Bun.write(dir.join("source", "result.log"), "source");
+			const link = spyOn(fs, "linkSync").mockImplementation(() => {
+				throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+			});
+			let writing: number | undefined;
+			const unlink = fs.unlinkSync.bind(fs);
+			let busy = state.startsWith("busy");
+			const remove = spyOn(fs, "unlinkSync").mockImplementation(file => {
+				if (file === destination && busy) {
+					busy = false;
+					if (state === "busy peer") {
+						fs.writeFileSync(destination + ".new", "peer");
+						fs.renameSync(destination + ".new", destination);
+					}
+					throw Object.assign(new Error("busy"), { code: "EBUSY" });
 				}
-				if (open) throw Object.assign(new Error("file still open"), { code: "EBUSY" });
+				if (file === destination && writing !== undefined) {
+					let open = true;
+					try {
+						fs.fstatSync(writing);
+					} catch {
+						open = false;
+					}
+					if (open) throw Object.assign(new Error("file still open"), { code: "EBUSY" });
+				}
+				unlink(file);
+			});
+			const close = fs.closeSync.bind(fs);
+			const closing = spyOn(fs, "closeSync").mockImplementation(fd => {
+				close(fd);
+				if (fd === writing && state === "close failure")
+					throw Object.assign(new Error("delayed close error"), { code: "EIO" });
+			});
+			const write = fs.writeFileSync.bind(fs);
+			const copying = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+				if (typeof file !== "number" || !fs.existsSync(destination)) return write(file, data, options);
+				writing = file;
+				write(file, "incomplete");
+				if (state === "peer") {
+					write(destination + ".new", "peer");
+					fs.renameSync(destination + ".new", destination);
+				}
+				throw Object.assign(new Error("copy failed"), { code: "EIO" });
+			});
+			try {
+				await copySessionArtifacts(dir.join("source.jsonl"), dir.join("dest.jsonl"));
+				if (state.endsWith("peer")) expect(await Bun.file(destination).text()).toBe("peer");
+				else expect(fs.existsSync(destination)).toBe(false);
+			} finally {
+				copying.mockRestore();
+				closing.mockRestore();
+				link.mockRestore();
+				remove.mockRestore();
 			}
-			unlink(file);
-		});
-		const close = fs.closeSync.bind(fs);
-		const closing = spyOn(fs, "closeSync").mockImplementation(fd => {
-			close(fd);
-			if (fd === writing && state === "close failure")
-				throw Object.assign(new Error("delayed close error"), { code: "EIO" });
-		});
-		const write = fs.writeFileSync.bind(fs);
-		const copying = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
-			if (typeof file !== "number" || !fs.existsSync(destination)) return write(file, data, options);
-			writing = file;
-			write(file, "incomplete");
-			if (state === "peer") {
-				write(destination + ".new", "peer");
-				fs.renameSync(destination + ".new", destination);
-			}
-			throw Object.assign(new Error("copy failed"), { code: "EIO" });
-		});
-		try {
-			await copySessionArtifacts(dir.join("source.jsonl"), dir.join("dest.jsonl"));
-			if (state === "peer") expect(await Bun.file(destination).text()).toBe("peer");
-			else expect(fs.existsSync(destination)).toBe(false);
-		} finally {
-			copying.mockRestore();
-			closing.mockRestore();
-			link.mockRestore();
-			remove.mockRestore();
-		}
-	});
+		},
+	);
 
 	it("copies artifacts when hard links are unsupported", async () => {
 		using dir = TempDir.createSync("omp-artifacts-nolink-");

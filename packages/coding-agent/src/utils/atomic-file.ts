@@ -35,7 +35,7 @@ function copyToReservedFile(from: string, fd: number): void {
 			fs.writeFileSync(fd, buffer.subarray(0, n));
 		}
 	} finally {
-		fs.closeSync(source);
+		closeReader(source);
 	}
 }
 
@@ -68,18 +68,23 @@ export function publishStagedFileSync(from: string, to: string): boolean {
 	}
 }
 
+function stillReserved(file: string, reserved: fs.BigIntStats): boolean {
+	if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+	const current = statPathByHandle(file);
+	return current?.ino === reserved.ino && current.dev === reserved.dev && current.birthtimeNs === reserved.birthtimeNs;
+}
+
 function discardReservedFile(file: string, reserved: fs.BigIntStats): void {
-	try {
-		const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-		if (
-			current &&
-			current.ino === reserved.ino &&
-			current.dev === reserved.dev &&
-			current.birthtimeNs === reserved.birthtimeNs
-		)
-			fs.unlinkSync(file);
-	} catch (error) {
-		if (!isEnoent(error)) logger.warn("Failed to remove unpublished copy", { file, error: toError(error).message });
+	for (let attempt = 0; ; attempt++) {
+		try {
+			if (stillReserved(file, reserved)) fs.unlinkSync(file);
+			return;
+		} catch (error) {
+			if (isEnoent(error)) return;
+			if (attempt === 0 && hasFsCode(error, "EBUSY")) continue;
+			logger.warn("Failed to remove unpublished copy", { file, error: toError(error).message });
+			return;
+		}
 	}
 }
 
