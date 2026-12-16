@@ -92,6 +92,9 @@ pub(in crate::desktop) fn capture_exclusions() -> Vec<u32> {
 	WINDOWS.lock().clone()
 }
 
+#[cfg(windows)]
+pub(super) use platform::owns_window;
+
 thread_local! {
 	/// The session cursor and request token while the worker runs an element
 	/// click whose point only the backend resolves ([`announce_element_click`]).

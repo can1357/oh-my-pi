@@ -1728,6 +1728,27 @@ export class Composer {
 		);
 	}
 
+	/** The id of the chip whose preview popover is open (Tern only). */
+	readonly #chipPreview = signal<number | undefined>(undefined);
+
+	/** The chip whose preview popover is open, while it is still in the draft. */
+	previewedChip(): PositionedAttachment | undefined {
+		const id = this.#chipPreview();
+		return id === undefined ? undefined : this.chips().find(atom => atom.id === id);
+	}
+
+	/** Open the preview popover over chip `atom`, replacing any open one; close it when it is `atom`'s. */
+	previewChip(atom: PositionedAtom): void {
+		this.#chipPreview.set(this.#chipPreview.peek() === atom.id ? undefined : atom.id);
+	}
+
+	/** Close the chip preview popover; false when none was open. */
+	closeChipPreview(): boolean {
+		if (untrack(() => this.previewedChip()) === undefined) return false;
+		this.#chipPreview.set(undefined);
+		return true;
+	}
+
 	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
 	chipRanges(): readonly PositionedAtom[] {
 		return this.#document().atoms;
@@ -2546,6 +2567,8 @@ export class Composer {
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
+		// An open chip preview takes Escape before the app does (Tern overlays never take the keyboard).
+		if (getKeybindings().matches(key, "tui.select.cancel") && this.closeChipPreview()) return true;
 		for (const handler of this.#keyHandlers) if (handler(key, this)) return true;
 		return this.handleDraftKey(key);
 	}
@@ -2974,6 +2997,14 @@ export class Composer {
 		// The first frame that shows a prediction counts it as shown.
 		effect(() => {
 			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
+		});
+		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
+		// never fires for the composer, so this is what a press outside the popover there does.
+		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
+		effect(() => {
+			this.#text();
+			this.#cursor();
+			untrack(() => this.#chipPreview.set(undefined));
 		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
