@@ -6,7 +6,7 @@ import {
 	InvalidImageDataError,
 	imageDecodeFailureReason,
 } from "./image-input";
-import { peekReadableFile, readFileBytes } from "../sandbox/file-access";
+import { containedFileAccess, peekReadableFile, readFileBytes } from "../sandbox/file-access";
 import * as path from "node:path";
 import type { Context, ImageContent, Message, Model, ProviderPayload, TextContent } from "@oh-my-pi/pi-ai";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
@@ -396,8 +396,9 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 		maxBytes,
 		excludeWebP: options.excludeWebP,
 	});
-	// Kept unchanged: a terminal drawing the image may load it from the file itself.
-	if (loaded.data === data) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
+	// Kept unchanged and read in-process: a terminal drawing the image may load it from the file itself.
+	// A contained read never vouches for the path: the terminal would reopen it uncontained.
+	if (loaded.data === data && !containedFileAccess()) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
 	return loaded;
 }
 

@@ -27,12 +27,14 @@ import { SandboxRuntime, SandboxUnavailableError } from "@oh-my-pi/pi-coding-age
 import { cfgSandboxDenyRead, cfgSandboxFallback, cfgSandboxMode } from "@oh-my-pi/pi-coding-agent/sandbox/settings";
 import { sandboxHostPoolSize } from "@oh-my-pi/pi-coding-agent/sandbox/shell-client";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BlobStore, terminalBlobFiles } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { deleteFileWithFallback, isPermissionDeniedError } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { createTtsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
+import { loadImageInput } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import {
 	beginContainedSandboxTest,
@@ -142,6 +144,32 @@ describe.skipIf(!SANDBOX_BACKEND_PRESENT || !CONTAINED_SOURCE_RUNS)("contained f
 		},
 		15_000,
 	);
+
+	it("never hands a terminal the path of an image it read contained, unlike an uncontained read", async () => {
+		const pngs = [
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		].map(base64 => Buffer.from(base64, "base64"));
+		const files = terminalBlobFiles(new BlobStore(path.join(workspace, "blobs")));
+		/** What a terminal is handed for the image `png` after `load` read it from the workspace. */
+		async function handedAfter(
+			png: Buffer,
+			load: (options: Parameters<typeof loadImageInput>[0]) => Promise<unknown>,
+		) {
+			const image = path.join(workspace, `${png.length}.png`);
+			fs.writeFileSync(image, png);
+			await load({ path: image, cwd: workspace, autoResize: false });
+			const hash = new Bun.SHA256().update(png).digest("hex");
+			return { handed: await files.file(hash, png, "image/png"), image, hash };
+		}
+
+		// The terminal would reopen the path outside the container: it gets a copy of the bytes read.
+		const containedRead = await handedAfter(pngs[0], options => contained(() => loadImageInput(options)));
+		expect(containedRead.handed).toBe(path.join(workspace, "blobs", containedRead.hash));
+
+		const plainRead = await handedAfter(pngs[1], loadImageInput);
+		expect(plainRead.handed).toBe(plainRead.image);
+	});
 
 	it("refuses to read a directory as a file", async () => {
 		fs.mkdirSync(path.join(workspace, "folder"));
