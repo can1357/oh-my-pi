@@ -14,6 +14,7 @@ import {
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
+import { applyFinalizeResult, createInitialAssistantMessage } from "./assistant-stream";
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
 
@@ -234,26 +235,11 @@ async function createProviderStreamError<TApi extends Api>(
 		model: model.id,
 		abortTracker,
 	});
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: finalized.stopReason,
-		errorStatus: finalized.status,
-		errorId: finalized.id || undefined,
-		errorMessage: finalized.message,
-		timestamp: Date.now(),
-	};
+	const message = createInitialAssistantMessage(model.api, model.provider, model.id);
+	applyFinalizeResult(message, finalized);
+	// A synthesized error with no classification carries no errorId at all.
+	if (finalized.id === 0) message.errorId = undefined;
+	return message as AssistantMessage & { stopReason: "aborted" | "error" };
 }
 
 // ---------------------------------------------------------------------------

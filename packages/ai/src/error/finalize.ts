@@ -193,6 +193,22 @@ function providerDeniesRetry(
 }
 
 /**
+ * Normalize a failure text for quota judgement, shared by {@link finalize}'s blank-body path and
+ * {@link providerReportsUsageLimit}. Local request-dump lines and the retry-after hint name no
+ * quota, so they are stripped first; `cause` is what remains. `blankUsageLimit` is the blank-body
+ * quota decision: a blank 429/402 body is a usage limit on status alone, unless it named a retry
+ * window — the stripped hint makes `cause !== withoutDump`, so such a body is a throttle, not a quota.
+ */
+function normalizeFailureBody(text: string, status: number | undefined): { cause: string; blankUsageLimit: boolean } {
+	const withoutDump = stripRawHttpRequestDiagnostics(text);
+	const cause = stripRetryAfterHint(withoutDump);
+	return {
+		cause,
+		blankUsageLimit: cause === withoutDump && !cause.trim() && isUsageLimitOutcome(status, cause),
+	};
+}
+
+/**
  * Whether the provider failure a cancellation raced is an exhausted quota: its classification carries
  * {@link Flag.UsageLimit}, or a usage-limit status says nothing else — a blank 429/402 body is a limit
  * on status alone, as on {@link finalize}'s blank-body path. A blank body that names a retry window is a
@@ -207,9 +223,7 @@ function providerReportsUsageLimit(
 	try {
 		if (is(classifyProviderError(error, errorStatus, currentStatus, opts.api), Flag.UsageLimit)) return true;
 		if (!isUsageLimitStatus(currentStatus)) return false;
-		const withoutDump = stripRawHttpRequestDiagnostics(formatErrorMessageWithRetryAfter(error));
-		const cause = stripRetryAfterHint(withoutDump);
-		return cause === withoutDump && !cause.trim() && isUsageLimitOutcome(currentStatus, cause);
+		return normalizeFailureBody(formatErrorMessageWithRetryAfter(error), currentStatus).blankUsageLimit;
 	} catch {
 		return false;
 	}
@@ -262,13 +276,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
-	const withoutDump = stripRawHttpRequestDiagnostics(message);
-	const cause = stripRetryAfterHint(withoutDump);
-	let blankUsageLimit = false;
+	const { cause, blankUsageLimit } = normalizeFailureBody(message, currentStatus);
 	if (!cause.trim()) {
-		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
-		// throttle, which stays transient like a worded 429.
-		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
 	}

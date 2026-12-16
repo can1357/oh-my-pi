@@ -726,6 +726,25 @@ describe("register-builtins lazy streams", () => {
 		});
 	});
 
+	it("carries a model-scoped usage limit from the provider error onto the synthesized message", async () => {
+		setBedrockProviderModule({
+			streamBedrock: () =>
+				({
+					async *[Symbol.asyncIterator]() {
+						yield { type: "start", partial: message("stop") } as const;
+						throw AIError.markModelScopedLimit(new Error("You have reached the rate limit for this model"));
+					},
+				}) as unknown as AssistantMessageEventStream,
+		});
+
+		const result = await streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: 60_000 }).result();
+		expect(result).toMatchObject({
+			stopReason: "error",
+			errorMessage: "You have reached the rate limit for this model",
+			errorModelScoped: true,
+		});
+	});
+
 	describe("stallSignal", () => {
 		function hungProvider() {
 			const parked = Promise.withResolvers<void>();
