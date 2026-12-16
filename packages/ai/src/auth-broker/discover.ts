@@ -160,6 +160,25 @@ export function readPersistedAuthSettings(record: Readonly<Record<string, unknow
 	};
 }
 
+/** Hard per-window usage caps (`maxUsedPct`): an object of non-empty window ids to percentages in (0, 100]. */
+function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<string, number>> | undefined {
+	if (value === undefined) return undefined;
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		throw new AIError.ConfigurationError(`${path} must be an object mapping usage windows to percentages`);
+	}
+	const caps: Record<string, number> = {};
+	for (const [window, pct] of Object.entries(value)) {
+		if (window.length === 0) {
+			throw new AIError.ConfigurationError(`${path} keys must be non-empty usage window ids`);
+		}
+		if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
+			throw new AIError.ConfigurationError(`${path}.${window} must be a number above 0 and at most 100`);
+		}
+		caps[window] = pct;
+	}
+	return caps;
+}
+
 function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 	if (value === undefined) return [];
 	if (!Array.isArray(value)) {
@@ -178,7 +197,8 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 				key !== "account" &&
 				key !== "priority" &&
 				key !== "reservePct" &&
-				key !== "reclaimAbovePct",
+				key !== "reclaimAbovePct" &&
+				key !== "maxUsedPct",
 		);
 		if (unknownPolicyFields.length > 0) {
 			throw new AIError.ConfigurationError(`${path} has unknown fields: ${unknownPolicyFields.join(", ")}`);
@@ -233,6 +253,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 		) {
 			throw new AIError.ConfigurationError(`${path}.reclaimAbovePct must be a finite number`);
 		}
+		const maxUsedPct = parseMaxUsedPct(policy.maxUsedPct, `${path}.maxUsedPct`);
 
 		return {
 			provider,
@@ -245,6 +266,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
 			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
 			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),
+			...(maxUsedPct === undefined ? {} : { maxUsedPct }),
 		};
 	});
 }

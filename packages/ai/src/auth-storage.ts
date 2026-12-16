@@ -71,6 +71,7 @@ export {
 } from "./auth/sqlite-credential-store";
 export * from "./auth/store";
 export * from "./auth/types";
+export * from "./auth/usage-caps";
 
 /** Store-bound credential modules; rebuilt as a unit by {@link AuthStorage.replaceStore}. */
 interface AuthStorageModules {
