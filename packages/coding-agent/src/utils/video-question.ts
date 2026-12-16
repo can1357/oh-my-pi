@@ -14,6 +14,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, prompt, sleepLong } from "@oh-my-pi/pi-utils";
@@ -637,7 +638,10 @@ async function askAgentic(
 			{ type: "video", uri, ...(mimeType && { mime_type: mimeType }), processing: "agentic" },
 			{ type: "text", text: question },
 		],
-		...(reasoning && { generation_config: { thinking_level: reasoning } }),
+		// Gemini cannot turn thinking off; like the Interactions stream, off asks for the lowest level the model takes.
+		...(model.reasoning && {
+			generation_config: { thinking_level: reasoning ?? minimumSupportedEffort(model) },
+		}),
 		background: true,
 	};
 	const request = async (url: string, init: RequestInit): Promise<InteractionResource> => {
