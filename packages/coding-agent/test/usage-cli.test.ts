@@ -529,6 +529,48 @@ describe("usage policy diagnostics", () => {
 		expect(actual).toEqual(policy);
 		if (line) expect(breakdown([report], [], { policy: options })).toContain(line);
 	});
+
+	it("lists configured caps in the policy line and marks a reached cap with its lift time", () => {
+		const policy = {
+			provider: "anthropic",
+			account: { email: "dev@example.test" },
+			maxUsedPct: { "7d": 60 },
+		};
+		const options: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: () => policy,
+		};
+		const weekly = (used: number) =>
+			makeReport("anthropic", "dev@example.test", [
+				{
+					...makeLimit("anthropic:7d", used, { window: "7d", shared: true }),
+					window: { id: "7d", label: "7d", durationMs: SEVEN_DAYS, resetsAt: NOW + 2 * DAY },
+				},
+			]);
+
+		const breached = breakdown([weekly(0.61)], [], { now: NOW, policy: options });
+		expect(breached).toContain("caps 7d≤60%");
+		expect(breached).toMatch(/⛔ capped 7d 61% >= 60% until \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(in 2d\)/);
+
+		const calm = breakdown([weekly(0.5)], [], { now: NOW, policy: options });
+		expect(calm).toContain("caps 7d≤60%");
+		expect(calm).not.toContain("capped");
+
+		const unreported = breakdown([], [{ provider: "anthropic", type: "oauth", email: "dev@example.test" }], {
+			now: NOW,
+			policy: options,
+		});
+		expect(unreported).toContain("caps 7d≤60%");
+
+		const [annotated] = annotateUsagePolicy([weekly(0.61)], [], [], options, NOW).reports;
+		expect(annotated?.policy).toMatchObject({
+			maxUsedPct: { "7d": 60 },
+			capped: [{ window: "7d", limitId: "anthropic:7d", capPct: 60, usedFraction: 0.61, resetsAt: NOW + 2 * DAY }],
+		});
+		const [calmAnnotated] = annotateUsagePolicy([weekly(0.5)], [], [], options, NOW).reports;
+		expect(calmAnnotated?.policy?.maxUsedPct).toEqual({ "7d": 60 });
+		expect(calmAnnotated?.policy).not.toHaveProperty("capped");
+	});
 });
 
 describe("formatUsageBreakdown", () => {
