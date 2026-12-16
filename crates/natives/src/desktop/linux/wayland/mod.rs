@@ -4,7 +4,11 @@ mod pipewire;
 mod portal;
 mod xkb;
 
-use std::{cell::OnceCell, os::unix::net::UnixStream, path::PathBuf};
+use std::{
+	cell::OnceCell,
+	os::{fd::AsRawFd, unix::net::UnixStream},
+	path::PathBuf,
+};
 
 use image::RgbaImage;
 
@@ -166,7 +170,21 @@ fn compositor_pid() -> Option<u32> {
 	} else {
 		PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(display)
 	};
-	super::peer_pid(&UnixStream::connect(path).ok()?)
+	let socket = UnixStream::connect(path).ok()?;
+	let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
+	let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+	// SAFETY: `credentials` and `length` are live, correctly sized out-params
+	// for SO_PEERCRED on a connected Unix socket; the kernel keeps no pointer.
+	let status = unsafe {
+		libc::getsockopt(
+			socket.as_raw_fd(),
+			libc::SOL_SOCKET,
+			libc::SO_PEERCRED,
+			(&raw mut credentials).cast(),
+			&raw mut length,
+		)
+	};
+	(status == 0 && credentials.pid > 0).then_some(credentials.pid as u32)
 }
 
 /// The process name `/proc` reports for `pid`.

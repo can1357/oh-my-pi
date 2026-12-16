@@ -3,7 +3,7 @@ mod menus;
 pub mod wayland;
 pub mod x11;
 
-use std::{os::fd::AsRawFd, time::Duration};
+use std::time::Duration;
 
 use super::{
 	backend::Backend,
@@ -11,24 +11,6 @@ use super::{
 	error::{CoreResult, DesktopError},
 	types::DisplaySelector,
 };
-
-/// The process at the other end of a connected Unix socket.
-pub(super) fn peer_pid(socket: &impl AsRawFd) -> Option<u32> {
-	let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
-	let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-	// SAFETY: `credentials` and `length` are live, correctly sized out-params
-	// for SO_PEERCRED on a connected Unix socket; the kernel keeps no pointer.
-	let status = unsafe {
-		libc::getsockopt(
-			socket.as_raw_fd(),
-			libc::SOL_SOCKET,
-			libc::SO_PEERCRED,
-			(&raw mut credentials).cast(),
-			&raw mut length,
-		)
-	};
-	(status == 0 && credentials.pid > 0).then_some(credentials.pid as u32)
-}
 
 /// How long each click's button stays down.
 const CLICK_DELAY: Duration = Duration::from_millis(12);

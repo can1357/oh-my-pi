@@ -20,7 +20,7 @@ use x11rb::{
 };
 
 use super::{CoreResult, Frame, Surface, WINDOWS, sprite};
-use crate::desktop::{DesktopError, linux, viewer};
+use crate::desktop::{DesktopError, viewer};
 
 /// The X server's compositor repaints asynchronously after an unmap; give it
 /// a frame before a capture reads the screen.
@@ -32,12 +32,12 @@ fn xerr(e: impl std::fmt::Display) -> DesktopError {
 
 const PATH_BYTES: usize = size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path);
 
-/// An inherited listener reports its creator's PID, which can be the same
-/// for multiple X servers. Keep the kernel's address bytes and length too:
-/// abstract names start with NUL and can contain or end in NUL.
+/// The Unix address of the listener a connection reached: only one live X
+/// server can hold it. Keep the kernel's bytes and length, since abstract
+/// names start with NUL and can contain or end in NUL. A TCP display has no
+/// local identity here, so its cursor still counts as a cover.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::desktop) struct ServerId {
-	pid:  u32,
 	len:  libc::socklen_t,
 	path: [libc::c_char; PATH_BYTES],
 }
@@ -55,7 +55,7 @@ impl ServerId {
 		{
 			return None;
 		}
-		Some(Self { pid: linux::peer_pid(socket)?, len, path: addr.sun_path })
+		Some(Self { len, path: addr.sun_path })
 	}
 }
 
@@ -314,7 +314,7 @@ pub(super) mod tests {
 	use crate::desktop::cursor::Registered;
 
 	#[test]
-	fn same_creator_does_not_make_two_listeners_the_same_x_server() {
+	fn listeners_are_told_apart_by_their_exact_address() {
 		use std::os::{
 			linux::net::SocketAddrExt,
 			unix::net::{SocketAddr, UnixListener, UnixStream},
