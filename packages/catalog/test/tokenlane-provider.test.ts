@@ -129,3 +129,29 @@ test("Tokenlane keeps live effort names and disabled defaults without losing man
 		}
 	});
 });
+
+test("Tokenlane treats parameter evidence and explicit wire levels independently of family defaults", async () => {
+	const chat = { endpoints: ["/v1/chat/completions"], supported_parameters: ["tools", "reasoning"] };
+	const { fetch } = listFetch([
+		{ ...chat, id: "moonshotai/kimi-k3" },
+		{ ...chat, id: "x-ai/grok-4", reasoning: { supported_efforts: ["low", "high"] } },
+		{ ...chat, id: "org/plain", supported_parameters: ["tools"] },
+	]);
+	await withTempDir(async dir => {
+		const opts = {
+			...tokenlaneModelManagerOptions({ apiKey: "test", fetch }),
+			cacheDbPath: path.join(dir, "models.db"),
+		};
+		for (const mode of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels(opts, mode);
+			const kimi = models.find(m => m.id === "moonshotai/kimi-k3");
+			expect(kimi?.thinking?.requiresEffort).toBe(true);
+			expect(kimi?.thinking?.efforts).toContain(Effort.High);
+			const grok = models.find(m => m.id === "x-ai/grok-4");
+			expect(grok?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(grok?.compat.supportsReasoningEffort).toBe(true);
+			expect(grok?.compat.omitReasoningEffort).toBe(false);
+			expect(models.find(m => m.id === "org/plain")?.reasoning).toBe(false);
+		}
+	});
+});

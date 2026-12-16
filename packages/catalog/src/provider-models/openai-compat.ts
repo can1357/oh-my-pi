@@ -5765,8 +5765,11 @@ export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): Mod
 			const model = mapWithBundledReference(entry, defaults, reference);
 			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
 			const advertised = reasoning?.supported_efforts;
+			const hasReasoning =
+				reasoning !== undefined ||
+				(Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("reasoning"));
 			const fallback =
-				model.thinking ?? (reasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
+				model.thinking ?? (hasReasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
 			const efforts = advertised === undefined ? fallback?.efforts : knownEffortLadder(advertised);
 			const mandatory = typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort;
 			const defaultOff = !mandatory && reasoning?.default_effort === "none";
@@ -5795,7 +5798,11 @@ export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): Mod
 				compat: {
 					...model.compat,
 					...(mandatory && { reasoningDisableMode: "lowest-effort" }),
-					...(effortMap && { reasoningEffortMap: effortMap }),
+					...(effortMap && {
+						reasoningEffortMap: effortMap,
+						supportsReasoningEffort: true,
+						omitReasoningEffort: false,
+					}),
 				},
 				reasoning: !!thinking,
 				thinking,
