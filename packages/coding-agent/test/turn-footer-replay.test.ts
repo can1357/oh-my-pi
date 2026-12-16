@@ -623,6 +623,28 @@ describe("rebuilt transcript turn footers", () => {
 			expect(footers()).toEqual(["This turn: 4.0s · 315 tokens (300 in · 15 out)"]);
 		});
 
+		it("keeps the turn open on the empty aborted tail of a tool-use response the pending rewind interrupted", async () => {
+			// The rule fired after the response ended with `toolUse`: the loop unwinds through the tool and appends an
+			// empty aborted tail, while the pending rewind still names the tool-use response.
+			const ctx = createInteractiveModeContext({
+				session: { isStreaming: false, isTtsrAbortPending: true, ttsrAbortTarget: AT + 1_000 },
+			});
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			controller.resetTranscriptAnchors();
+			const tail = { ...assistant("", 100, 5, AT + 3_000), content: [], stopReason: "aborted" } as AgentMessage;
+			helpers.renderSessionContext({
+				messages: [...runningTurn.messages.slice(0, 3), tail],
+			} as unknown as SessionContext);
+			expect(footers()).toEqual([]);
+
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+		});
+
 		it("closes an older aborted reply when the pending rewind interrupted a newer, unsaved response", async () => {
 			// A bare resume after the user aborted a reply: a rule interrupts the resumed response, which is
 			// not saved yet when the rebuild runs, so the history still ends at the older aborted reply.

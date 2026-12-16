@@ -348,6 +348,7 @@ export function imageLinksForMessage(
  * dispatch breadcrumb) is looked past; a saved rewind cancellation is not. The reminder is
  * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
  * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
+ * The empty aborted tail the loop appends after a tool-use response the rewind interrupted counts as that response.
  */
 function rewoundByStreamRule(
 	messages: readonly AgentMessage[],
@@ -374,7 +375,18 @@ function rewoundByStreamRule(
 			!("deliveryId" in message.details)
 		);
 	}
-	return pendingTarget !== undefined && reply.timestamp === pendingTarget;
+	if (pendingTarget === undefined) return false;
+	if (reply.timestamp === pendingTarget) return true;
+	// A rule that fired after a response ended with `toolUse` leaves that response as the target: the loop
+	// unwinds through its tools and appends an empty aborted tail, which belongs to the same rewind.
+	if (reply.content.length > 0) return false;
+	for (let previous = index - 1; previous >= 0; previous--) {
+		const message = messages[previous];
+		if (message.role === "toolResult" || message.role === "developer") continue;
+		if (message.role === "custom" && message.excludeFromContext === true) continue;
+		return message.role === "assistant" && message.timestamp === pendingTarget;
+	}
+	return false;
 }
 export class UiHelpers {
 	/**
