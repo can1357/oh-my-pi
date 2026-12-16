@@ -29,6 +29,8 @@ export interface UsagePace {
 const ON_TRACK_TOLERANCE = 5;
 /** Float slack so `0.55 * 100` against an expected 50 still counts as on the boundary. */
 const TOLERANCE_EPSILON = 1e-9;
+/** Float slack (ms) so an exactly linear burn projects to the reset, not just before it. */
+const RESET_EPSILON_MS = 1e-3;
 
 /**
  * Linear pace for a limit at `atMs`, or undefined unless it has a known used fraction and
@@ -63,7 +65,7 @@ export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | u
 		etaMs = 0;
 	} else if (actual > 0) {
 		const projectedMs = ((100 - actual) * elapsedMs) / actual;
-		if (projectedMs < untilResetMs) etaMs = projectedMs;
+		if (projectedMs < untilResetMs - RESET_EPSILON_MS) etaMs = projectedMs;
 	}
 	return {
 		stage,
@@ -86,9 +88,18 @@ export function dualBarFractions(limit: UsageLimit, atMs: number): { used?: numb
 }
 
 /**
- * Copy of `report` with each limit's `pace` computed as of when that limit was sampled
- * (`limit.sampledAt`, else `report.fetchedAt`). Limits that are not eligible, or whose window
- * has reset by `nowMs`, lose a previously attached `pace`. The input is not mutated.
+ * Pace of a limit from a report fetched at `fetchedAt`, projected at the limit's own sample
+ * time (`limit.sampledAt`, else `fetchedAt`); undefined once its window has reset by `nowMs`.
+ */
+export function resolveSampledPace(limit: UsageLimit, fetchedAt: number, nowMs: number): UsagePace | undefined {
+	const resetsAt = limit.window?.resetsAt;
+	if (resetsAt === undefined || resetsAt <= nowMs) return undefined;
+	return computeUsagePace(limit, limit.sampledAt ?? fetchedAt);
+}
+
+/**
+ * Copy of `report` with each limit's {@link resolveSampledPace} attached as `pace`; limits
+ * without one lose a previously attached `pace`. The input is not mutated.
  */
 export function enrichReportWithPace<T extends { fetchedAt: number; limits: UsageLimit[] }>(
 	report: T,
@@ -97,9 +108,7 @@ export function enrichReportWithPace<T extends { fetchedAt: number; limits: Usag
 	return {
 		...report,
 		limits: report.limits.map(limit => {
-			const resetsAt = limit.window?.resetsAt;
-			const current = resetsAt !== undefined && resetsAt > nowMs;
-			const pace = current ? computeUsagePace(limit, limit.sampledAt ?? report.fetchedAt) : undefined;
+			const pace = resolveSampledPace(limit, report.fetchedAt, nowMs);
 			if (pace) return { ...limit, pace };
 			if (limit.pace === undefined) return limit;
 			const { pace: _expired, ...rest } = limit;

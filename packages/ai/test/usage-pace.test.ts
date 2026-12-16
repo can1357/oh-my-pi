@@ -62,6 +62,12 @@ describe("computeUsagePace", () => {
 		expect(pace?.willLastToReset).toBe(true);
 	});
 
+	it("lets an exactly linear burn last to the reset despite float rounding", () => {
+		// 7% after 21 minutes of a 5-hour window rounds its projection a hair before the reset.
+		const fiveHour = limit(0.07, 0, { durationMs: 5 * HOUR, resetsAt: NOW + 5 * HOUR - 21 * 60_000 });
+		expect(computeUsagePace(fiveHour, NOW)?.willLastToReset).toBe(true);
+	});
+
 	it("reports an ETA of zero once the allowance is spent", () => {
 		const pace = computeUsagePace(limit(1.2, 4 * HOUR), NOW);
 		expect(pace?.etaMs).toBe(0);

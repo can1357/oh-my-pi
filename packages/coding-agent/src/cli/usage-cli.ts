@@ -11,7 +11,7 @@ import {
 	ANTHROPIC_OAUTH_GRANT_TTL_MS,
 	type AuthAccountPolicy,
 	type AuthStorage,
-	computeUsagePace,
+	resolveSampledPace,
 	type DisabledCredentialSummary,
 	enrichReportWithPace,
 	type OAuthAccountIdentity,
@@ -449,12 +449,9 @@ function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number, f
 	if (resetsAt !== undefined && resetsAt > nowMs) {
 		details.push(`${limit.window?.resetLabel ?? "resets"} in ${formatDuration(resetsAt - nowMs)}`);
 	}
-	// Pace is a projection of the sample, so it is computed at the row's sample time, and
-	// dropped once the window it was measured in has reset.
-	const sampledAt = limit.sampledAt ?? fetchedAt;
-	const pace = resetsAt !== undefined && resetsAt > nowMs ? computeUsagePace(limit, sampledAt) : undefined;
+	const pace = resolveSampledPace(limit, fetchedAt, nowMs);
 	const lines = [`      ${color("●")} ${padded}  ${renderBar(limit, color, pace)}  ${chalk.dim(details.join(" · "))}`];
-	if (pace) lines.push(`        ${formatPaceLine(pace, nowMs - sampledAt)}`);
+	if (pace) lines.push(`        ${formatPaceLine(pace, nowMs - (limit.sampledAt ?? fetchedAt))}`);
 	for (const line of formatModelShares(limit)) lines.push(`        ${chalk.dim(line)}`);
 	if (limit.notes && limit.notes.length > 0) {
 		lines.push(`        ${chalk.dim(limit.notes.join(" · "))}`);
