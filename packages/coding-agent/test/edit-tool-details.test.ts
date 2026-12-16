@@ -231,7 +231,7 @@ describe.skipIf(process.platform === "win32")("EditTool move permissions", () =>
 			const destination = path.join(tempDir, "scripts", "renamed.sh");
 			await Bun.write(source, "#!/bin/sh\nprintf 'before\\n'\n");
 			await fs.chmod(source, 0o750);
-			const session = makeSession(tempDir);
+			const session = makeSession(tempDir, { "edit.mode": mode });
 			const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
 			const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
 			const params =
@@ -276,7 +276,7 @@ describe.skipIf(process.platform === "win32")("EditTool move permissions", () =>
 			await Bun.write(destination, "replaced\n");
 			await fs.chmod(destination, 0o644);
 		}
-		const session = makeSession(tempDir);
+		const session = makeSession(tempDir, { "edit.mode": "hashline" });
 		const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
 		const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
 		const chmod =
@@ -333,10 +333,10 @@ const inspectionCases: Array<{
 	{
 		mode: "sloppy",
 		args: {
-			input: "*** Edit File: sloppy.ts\n*** Find\nold\n*** Replace\nsloppy",
+			input: "@@:open sloppy.ts\n@@:find\nold\n@@:rep\nsloppy",
 		},
 		path: "sloppy.ts",
-		digest: "«\nold\n»\nsloppy",
+		digest: "@@:find\nold\n@@:rep\nsloppy",
 	},
 ];
 

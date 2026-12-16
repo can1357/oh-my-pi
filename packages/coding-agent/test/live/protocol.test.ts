@@ -37,6 +37,27 @@ describe("Frameless Bidi server events", () => {
 		});
 	});
 
+	test.each(["session.usage.updated", "session.closed"])("validates %s billable seconds", type => {
+		const usage = { seconds: 12, active_seconds: 12, paused_seconds: 0 };
+		expect(parseLiveServerEvent({ type, usage, context_window: { usage_ratio: 0.3 } })).toEqual({ type, usage });
+		expect(parseLiveServerEvent({ type, usage: { seconds: 0, paused_seconds: 0 } })).toEqual({
+			type,
+			usage: { seconds: 0, paused_seconds: 0 },
+		});
+		for (const invalid of [
+			undefined,
+			{},
+			{ seconds: "12" },
+			{ seconds: -1 },
+			{ seconds: 1.5 },
+			{ seconds: Infinity },
+			{ seconds: 1, active_seconds: null },
+			{ seconds: 1, paused_seconds: 0.5 },
+		]) {
+			expect(parseLiveServerEvent({ type, usage: invalid })).toBeNull();
+		}
+	});
+
 	test("classifies unsupported events and rejects malformed known events", () => {
 		expect(parseLiveServerEvent({ type: "rate_limits.updated", remaining: 3 })).toEqual({
 			type: "unknown",
@@ -50,10 +71,10 @@ describe("Frameless Bidi server events", () => {
 
 describe("Frameless Bidi client payloads", () => {
 	test("builds the exact live call session JSON", () => {
-		const payload = buildLiveSessionPayload("Be concise.", "marin");
+		const payload = buildLiveSessionPayload("Be concise.", { voice: "glimmer" });
 
 		expect(JSON.stringify(payload)).toBe(
-			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"marin"}},"delegation":{"type":"client"}}',
+			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"}}',
 		);
 	});
 
