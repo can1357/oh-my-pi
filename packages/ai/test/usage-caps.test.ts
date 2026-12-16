@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { evaluateUsageCaps, findUsageCap, usageCapLiftsAt } from "@oh-my-pi/pi-ai/auth-storage";
+import { evaluateUsageCaps, findUsageCap, parseMaxUsedPct, usageCapLiftsAt } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 
 const NOW = 1_800_000_000_000;
@@ -99,6 +99,22 @@ describe("findUsageCap", () => {
 		expect(findUsageCap("anthropic", { "7d": 40, "anthropic:7d": 50 }, target)).toEqual({ window: "7d", capPct: 40 });
 		expect(findUsageCap("anthropic", { "5h": 40 }, target)).toBeUndefined();
 		expect(findUsageCap("anthropic", undefined, target)).toBeUndefined();
+	});
+});
+
+describe("parseMaxUsedPct", () => {
+	it("rejects malformed caps through the shared config validator", () => {
+		const path = "auth.accountPolicies[0].maxUsedPct";
+		expect(parseMaxUsedPct(undefined, path)).toBeUndefined();
+		expect(parseMaxUsedPct({ "5h": 90, "7d": 60 }, path)).toEqual({ "5h": 90, "7d": 60 });
+		expect(() => parseMaxUsedPct("60%", path)).toThrow(
+			`${path} must be an object mapping usage windows to percentages`,
+		);
+		expect(() => parseMaxUsedPct({ "": 60 }, path)).toThrow(`${path} keys must be non-empty usage window ids`);
+		expect(() => parseMaxUsedPct({ "7d": 0 }, path)).toThrow(
+			`${path}.7d must be a finite number above 0 and at most 100`,
+		);
+		expect(() => parseMaxUsedPct({ "7d": 100.5 }, path)).toThrow("at most 100");
 	});
 });
 

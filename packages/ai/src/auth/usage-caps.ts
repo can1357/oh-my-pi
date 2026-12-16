@@ -1,8 +1,32 @@
+import * as AIError from "../error";
 import type { UsageLimit, UsageReport } from "../usage";
 import { resolveUsedFraction } from "../usage";
 
 /** Float slack so a fraction derived as `used / limit` still reaches a cap it sits exactly on. */
 const CAP_BOUNDARY_EPSILON = 1e-9;
+
+/**
+ * Validate `maxUsedPct` at `path` (e.g. `auth.accountPolicies[0].maxUsedPct`): an object of
+ * non-empty usage window ids to percentages in (0, 100]. Returns a copy of the map, or
+ * `undefined` when the field is unset. Shared by config loading and live policy updates.
+ */
+export function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<string, number>> | undefined {
+	if (value === undefined) return undefined;
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		throw new AIError.ConfigurationError(`${path} must be an object mapping usage windows to percentages`);
+	}
+	const caps: Record<string, number> = {};
+	for (const [window, pct] of Object.entries(value)) {
+		if (window.length === 0) {
+			throw new AIError.ConfigurationError(`${path} keys must be non-empty usage window ids`);
+		}
+		if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 100) {
+			throw new AIError.ConfigurationError(`${path}.${window} must be a finite number above 0 and at most 100`);
+		}
+		caps[window] = pct;
+	}
+	return caps;
+}
 
 /** One cap of {@link AuthAccountPolicy.maxUsedPct} that the account's latest usage report has reached. */
 export interface UsageCapBreach {
