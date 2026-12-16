@@ -500,9 +500,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// wait watched it) is exactly what this wait is for: return it now.
 		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
 		if (manager && undelivered.length > 0) {
-			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
+			// Every member of a waited wave, held ones too: a wave that closes during these reads is reported whole.
+			return buildJobResult(this.session, manager, "wait", [...undelivered, ...waited], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				heldAtEntry,
 				holdOpenWaves: true,
 			});
 		}
