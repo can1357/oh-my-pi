@@ -55,9 +55,18 @@ function pathSummary(args: Record<string, unknown>): string | undefined {
 	return path === undefined ? undefined : shortenPath(path);
 }
 
-function argumentsSummary(toolName: string, args: Record<string, unknown>): string {
+function argumentsSummary(toolName: string, args: Record<string, unknown>, contextNotes: boolean): string {
 	const intent = firstString(args, "intent");
 	if (intent) return intent;
+	// The built-in notebook's args are the notes: name the operation. Validation drops an optional `null`, so
+	// the tool reads.
+	if (contextNotes) {
+		return args.text === undefined || args.text === null
+			? "Read notes"
+			: args.text === ""
+				? "Clear notes"
+				: "Save notes";
+	}
 	switch (toolName) {
 		case "read":
 			return pathSummary(args) ?? "Read resource";
@@ -80,13 +89,6 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 		}
 		case "wait":
 			return "Waiting for background work or a peer";
-		case "context_notes":
-			// Validation drops an optional `null`, so the tool reads.
-			return args.text === undefined || args.text === null
-				? "Read notes"
-				: args.text === ""
-					? "Clear notes"
-					: "Save notes";
 		default: {
 			const common = pathSummary(args) ?? firstString(args, "query", "name", "task", "title");
 			if (common) return common;
@@ -100,14 +102,21 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 	}
 }
 
-/** A tool call's activity summary: its intent (`i`) when it gave one, else a short summary of its args. */
+/**
+ * A tool call's activity summary: its intent (`i`) when it gave one, else a short summary of its args. The
+ * built-in `context_notes` (`contextNotes`) names its operation instead; a same-named extension tool does not.
+ */
 export function toolCallSummary(
 	toolName: string,
 	args: unknown,
+	contextNotes = false,
 ): Pick<AgentActivityRow, "summary" | "summaryIsToolIntent"> {
 	const record = isRecord(args) ? args : {};
 	const intent = firstString(record, "i");
-	return { summary: intent ?? argumentsSummary(toolName, record), summaryIsToolIntent: intent !== undefined };
+	return {
+		summary: intent ?? argumentsSummary(toolName, record, contextNotes),
+		summaryIsToolIntent: intent !== undefined,
+	};
 }
 
 /** Stable timestamp ordering for merged activity rows. */

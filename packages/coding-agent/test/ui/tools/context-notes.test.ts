@@ -10,8 +10,8 @@ import { Settings } from "../../../src/config/settings";
 import type { ToolSession } from "../../../src/tools";
 import { ContextNotesTool } from "../../../src/tools/context-notes";
 import "../../../src/ui/tools";
-import { conciseActivityLine, ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { plainToolRows } from "./screens";
 
 const NOTE = "Goal: ship the fold.\nSECRET_NOTE_LINE stays private.";
@@ -161,8 +161,11 @@ describe("context_notes transcript card", () => {
 	});
 
 	test("a concise activity row names the operation, not the text", () => {
-		const row = (args: unknown) =>
-			conciseActivityLine({ name: "context_notes", args, status: "success", timestamp: 1 }).summary;
+		const row = (args: unknown) => {
+			const call = notesCall(args);
+			call.setPresentation("concise");
+			return text(call);
+		};
 		expect(row({ text: NOTE })).toContain("Save notes");
 		expect(row({ text: NOTE })).not.toContain("Goal: ship");
 		expect(row({})).toContain("Read notes");
@@ -339,6 +342,12 @@ describe("context_notes transcript card", () => {
 			const rows = renderTranscript(ctx, 100).join("\n");
 			expect(rows).toContain("EXTENSION_ARG");
 			expect(rows).not.toContain("Context notes");
+			// Its concise row summarizes its own arguments, not a notebook operation.
+			pending.call!.setExpanded(false);
+			contextDisplay(ctx).toolActivity.set("concise");
+			const concise = renderTranscript(ctx, 100).join("\n");
+			expect(concise).toContain("EXTENSION_ARG");
+			expect(concise).not.toContain("Save notes");
 		}
 	});
 });
