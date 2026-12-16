@@ -79,6 +79,7 @@ interface EnqueueOptions {
 /** Optimistic index entry a queued append installed, kept for failure rollback. */
 interface IndexAppend {
 	mtimeMs: number;
+	appended?: IndexEntry;
 	previous: IndexEntry | undefined;
 	/** Set when the queued op removes the path (unlink, delete, rename source). */
 	removal?: true;
@@ -123,15 +124,6 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
-	/**
-	 * Live optimistic index frames per path, oldest first. Every synchronous
-	 * index update whose backend op is still queued pushes a frame; settlement
-	 * drops it (success) or drops it and every frame queued behind it and
-	 * restores the earliest dropped frame's entry (failure). Rolling back to
-	 * the last durable entry instead of the immediately previous one keeps a
-	 * failed op in a chain from stranding later recovery rewrites on an
-	 * unreachable CAS token (rJDg).
-	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
@@ -194,10 +186,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		// A removal in flight can delete the content before its op settles (Redis deletes the
 		// file key before the metadata), so the path is unconfirmed until the removal settles.
-		if (frames.some(frame => frame.removal)) return false;
-		// The oldest live frame's previous entry is the last state the backend confirmed.
 		const confirmed = frames[0]?.previous;
-		return confirmed !== undefined && !confirmed.unconfirmed;
+		if (!confirmed || confirmed.unconfirmed) return false;
+		return confirmed.slot === this.#index.get(path)?.slot || !frames.some(frame => frame.removal);
 	}
 
 	/**
@@ -336,7 +327,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					// restore the pre-write snapshot so readers do not observe a
 					// body we never wrote.
 					if (commitGuard && !commitGuard()) {
-						this.#discardUnpublishedFrame(path, mtimeMs);
+						this.#rollbackFrame(path, mtimeMs);
 						return;
 					}
 					await this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize);
@@ -354,7 +345,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch {
 				// Preserve the original write failure; verification was unavailable.
 			}
-			this.#failFrame(path, mtimeMs);
+			this.#rollbackFrame(path, mtimeMs);
 			throw error;
 		}
 	}
@@ -378,8 +369,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#dropFrame(src, entry.mtimeMs);
 			this.#dropFrame(dst, entry.mtimeMs);
 		} catch (err) {
-			this.#failFrame(src, entry.mtimeMs);
-			this.#failFrame(dst, entry.mtimeMs);
+			this.#rollbackFrame(src, entry.mtimeMs);
+			this.#rollbackFrame(dst, entry.mtimeMs);
 			throw toError(err);
 		}
 	}
@@ -394,7 +385,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
 			this.#dropFrame(path, previous.mtimeMs);
 		} catch (err) {
-			this.#failFrame(path, previous.mtimeMs);
+			this.#rollbackFrame(path, previous.mtimeMs);
 			throw toError(err);
 		}
 	}
@@ -440,7 +431,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
-			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+			for (const [path] of previous) this.#rollbackFrame(path, sessionEntry.mtimeMs);
 			removeError = toError(err);
 			// A backend that removes the transcript before artifacts or metadata
 			// (SQL deletes one path at a time; Redis deletes file keys before
@@ -501,8 +492,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const mtimeMs = this.#allocMtimeMs();
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
-		this.#setIndex(path, size, mtimeMs);
-		return { mtimeMs, previous };
+		const appended = this.#setIndex(path, size, mtimeMs);
+		return { mtimeMs, previous, appended };
 	}
 
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
@@ -534,16 +525,18 @@ export class IndexedSessionStorage implements SessionStorage {
 		size: number,
 		mtimeMs: number,
 		title: SessionTitleUpdate | null | undefined = undefined,
-	): void {
+	): IndexEntry {
 		const current = title === undefined ? this.#index.get(path) : undefined;
-		this.#index.set(path, {
+		const entry: IndexEntry = {
 			size,
 			mtimeMs,
 			slot: current?.slot ?? { value: title ?? undefined },
 			// An append extends the current content, so it does not restore what a failed removal deleted.
 			...(current?.unconfirmed ? { unconfirmed: true } : {}),
-		});
+		};
+		this.#index.set(path, entry);
 		if (mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = mtimeMs;
+		return entry;
 	}
 
 	#allocMtimeMs(): number {
@@ -587,70 +580,39 @@ export class IndexedSessionStorage implements SessionStorage {
 		return frame ? { frame, next } : undefined;
 	}
 
-	/**
-	 * Drop the frame of an op that never published. A newer frame was queued
-	 * on top of this op's unpublished entry, so it inherits this frame's
-	 * previous entry, keeping the oldest live frame's previous durable state.
-	 */
-	#discardUnpublishedFrame(path: string, mtimeMs: number): void {
+	#rollbackFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
 		if (!dropped) return;
-		const previous = dropped.frame.previous;
+		const { frame, next } = dropped;
+		const previous =
+			frame.removal && frame.previous ? { ...frame.previous, unconfirmed: true as const } : frame.previous;
 		const current = this.#index.get(path);
-		if (!dropped.next) {
-			if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+		if (!next) {
+			if (!current || current.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
 			return;
 		}
-		const discarded = dropped.next.previous;
-		dropped.next.previous = previous;
-		if (!discarded) return;
+		const displaced = next.previous;
+		next.previous = previous;
+		if (!next.appended) return;
+		const oldSlot = next.appended.slot;
 		const slot = previous?.slot ?? { value: undefined };
-		const delta = (previous?.size ?? 0) - discarded.size;
-		const rebase = (entry: IndexEntry | undefined) => {
-			if (entry?.slot !== discarded.slot) return;
-			entry.size += delta;
-			entry.slot = slot;
-		};
-		for (const frame of this.#pendingFrames.get(path) ?? []) rebase(frame.previous);
-		rebase(current);
-	}
-
-	/**
-	 * Settle a failed optimistic frame. The frame drops; when newer frames
-	 * are still live their publishes will converge the backend past this
-	 * failure, so the next frame rebases onto this frame's previous instead
-	 * of restoring it. When no newer frame lives, restore this frame's
-	 * previous unless a newer mutation committed meanwhile: a failure that
-	 * settles outside the queue (the atomic write's gated readback) can
-	 * land after a newer write committed and dropped its frame, and
-	 * restoring then would clobber newer durable state (F1). Index mtimes
-	 * are unique per mutation, so a live entry carrying a different mtime
-	 * proves a newer commit won; an absent entry (unlink/rename-src
-	 * bookkeeping) or our own optimistic entry still restores. Rebased
-	 * chains stay exact: the oldest live frame's previous is always
-	 * durable state. A failed removal may have deleted part of the path
-	 * before it failed, so the entry it hands on is marked unconfirmed.
-	 */
-	#failFrame(path: string, mtimeMs: number): void {
-		const dropped = this.#dropFrame(path, mtimeMs);
-		if (!dropped) return;
-		const { frame: failed, next } = dropped;
-		const previous =
-			failed.removal && failed.previous ? { ...failed.previous, unconfirmed: true as const } : failed.previous;
-		if (next === undefined) {
-			const current = this.#index.get(path);
-			if (current === undefined || current.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-		} else next.previous = previous;
+		const delta = (previous?.size ?? 0) - (displaced?.size ?? 0);
+		for (const { appended } of this.#pendingFrames.get(path) ?? []) {
+			if (appended?.slot !== oldSlot) continue;
+			appended.size += delta;
+			appended.slot = slot;
+			appended.unconfirmed = previous?.unconfirmed;
+		}
 	}
 
 	/**
 	 * Settle an optimistic frame when its queued backend op settles: success
-	 * drops the frame (its entry is durable), failure folds it via #failFrame.
+	 * drops the frame (its entry is durable), failure folds it via #rollbackFrame.
 	 */
 	#trackFrame(path: string, mtimeMs: number, tracked: Promise<void>): void {
 		void tracked.then(
 			() => this.#dropFrame(path, mtimeMs),
-			() => this.#failFrame(path, mtimeMs),
+			() => this.#rollbackFrame(path, mtimeMs),
 		);
 	}
 

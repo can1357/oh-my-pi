@@ -73,9 +73,8 @@ class FakeBackend implements SessionStorageBackend {
 		if (current === undefined) throw new Error("missing session");
 		this.files.set(path, overlayTitleSlotContent(current, title));
 	}
-	// The manager paths under test never truncate, remove, or move a session.
 	truncate = unused;
-	remove = unused;
+	remove: SessionStorageBackend["remove"] = unused;
 	move = unused;
 }
 
@@ -542,6 +541,66 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	it("rebases the append that outlives a failed removal and a pending title", async () => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		const entered = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		backend.remove = async () => {
+			entered.resolve();
+			await hold.promise;
+			throw new Error("backend retained the journal");
+		};
+		const removing = storage.unlink(file);
+		const title = storage.updateSessionTitle(file, { title: "Preserved", source: "user", updatedAt: "t1" });
+		await entered.promise;
+		const writer = storage.openWriter(file);
+		writer.appendSync!("retained turn\n");
+		hold.resolve();
+		await expect(removing).rejects.toThrow("backend retained the journal");
+		await title;
+		await writer.close();
+		await storage.drain();
+		const actual = backend.files.get(file)!;
+		expect(actual).toContain("retained turn");
+		expect(storage.statSync(file).size).toBe(byteLength(actual));
+		expect(await storage.readText(file)).toBe(actual);
+		storage.writeTextSync(file, actual, { expectedSize: byteLength(actual) });
+		await manager.close();
+	});
+
+	it("rebases a later writer's append bridged past a failed append by a queued title", async () => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		const entered = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		const append = backend.append.bind(backend);
+		backend.append = async (path, line) => {
+			entered.resolve();
+			await hold.promise;
+			await append(path, line);
+		};
+		backend.failAppends = 1;
+		const writer1 = storage.openWriter(file);
+		const title = storage.updateSessionTitle(file, { title: "Bridged", source: "user", updatedAt: "t1" });
+		writer1.appendSync!("lost bridge\n");
+		await entered.promise;
+		const writer2 = storage.openWriter(file);
+		writer2.appendSync!("kept bridge\n");
+		hold.resolve();
+		await title;
+		await expect(writer1.close()).rejects.toThrow("transient backend append failure");
+		await expect(storage.drain()).rejects.toThrow("transient backend append failure");
+		await writer2.close();
+		const actual = backend.files.get(file)!;
+		expect(actual).not.toContain("lost bridge");
+		expect(actual).toContain("kept bridge");
+		expect(parseSessionContent(actual).titleSlot?.title).toBe("Bridged");
+		const size = byteLength(actual);
+		expect(storage.statSync(file).size).toBe(size);
+		storage.writeTextSync(file, actual, { expectedSize: size });
+		await storage.drain();
+		expect(backend.files.get(file)).toBe(actual);
+		await manager.close();
+	});
 	it.each(["before admission", "during publication"])(
 		"does not expose a revoked optimistic title through indexed reads: %s",
 		async timing => {
