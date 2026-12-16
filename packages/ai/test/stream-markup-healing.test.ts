@@ -26,6 +26,8 @@ interface SseChoiceDelta {
 	role?: "assistant";
 	content?: string;
 	reasoning_content?: string;
+	reasoning?: string;
+	reasoning_text?: string;
 	tool_calls?: { index: number; id?: string; type?: "function"; function?: { name?: string; arguments?: string } }[];
 }
 
@@ -168,6 +170,9 @@ describe("StreamMarkupHealing pattern selection", () => {
 		expect(pattern("ollama-cloud", "deepseek-v4-pro")).toBe("dsml");
 		expect(pattern("nanogpt", "deepseek/deepseek-v4-pro")).toBe("dsml");
 		expect(pattern("openai", "deepseek-v4-pro")).toBe("dsml");
+		// The Qwen class's chat template leaks `<tool_call><function=…>` on Ollama;
+		// the qwen scanner heals it. Other classes stay on thinking-only healing.
+		expect(pattern("ollama", "qwen3-coder:30b")).toBe("qwen");
 		expect(pattern("opencode-zen", "minimax-m3")).toBe("thinking");
 		expect(pattern("openrouter", "google/gemini-3.5-flash")).toBe("thinking");
 		expect(pattern("ollama-cloud", "gpt-oss:120b")).toBe("thinking");
@@ -186,14 +191,17 @@ describe("openai-completions leaked thinking healing", () => {
 		expect(text.trim()).toBe("Final answer.");
 	});
 
-	it("keeps healed thinking from duplicating structured reasoning", async () => {
+	it("keeps distinct structured and inline reasoning even when they start alike", async () => {
 		const result = await complete(gemini, [
-			{ reasoning_content: "structured reasoning" },
-			{ content: "```thinking\nleaked copy\n```visible" },
+			{ reasoning_content: "Check the docs." },
+			{ content: "```thinking\nCheck " },
+			{ content: "the code.\n```\nVisible." },
 		]);
-		const { text, thinking } = summarize(result);
-		expect(thinking).toBe("structured reasoning");
-		expect(text.trim()).toBe("visible");
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Check the docs.", thinkingSignature: "reasoning_content" },
+			{ type: "thinking", thinking: "Check the code.\n" },
+			{ type: "text", text: "\nVisible." },
+		]);
 	});
 
 	// Official OpenAI returns structured reasoning, so neither the provider healer nor the central wrapper
@@ -444,10 +452,111 @@ describe("StreamMarkupHealing Qwen XML pattern", () => {
 		}
 	});
 
-	it("preserves text around a complete tool-call section and drops an incomplete one", () => {
+	it("preserves text around a complete tool-call section and shows an unterminated one as text", () => {
 		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
 		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
-		expect(heal("qwen", '<tool_calls><read path="/etc/host')).toEqual({ visible: "", calls: [] });
+		const unterminated = '<tool_calls><read path="/etc/host';
+		expect(heal("qwen", unterminated)).toEqual({ visible: unterminated, calls: [] });
+	});
+});
+
+describe("StreamMarkupHealing Qwen-Coder function-call leak pattern", () => {
+	// The exact shape reported in can1357/oh-my-pi#22285: a Qwen model leaks its
+	// chat-template markup (`<tool_call><function=…><parameter=…>`) into visible
+	// text; the harness must heal it back into a real tool call.
+	const leaked =
+		"<tool_call>\n<function=bash>\n<parameter=command>\necho PROBE-COMMENT-TRICK\n</parameter>\n<parameter=timeout>15</parameter>\n</function>\n</tool_call>";
+
+	it("parses a function block with parameter children, whole or split across chunks", () => {
+		for (const { visible, calls } of healBoth("qwen", leaked)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "echo PROBE-COMMENT-TRICK", timeout: 15 }]]);
+		}
+	});
+
+	it("parses parallel calls back-to-back and tolerates doubled function close tags", () => {
+		const doubled =
+			"<tool_call>\n<function=bash>\n<parameter=command>\necho one\n</parameter>\n</function=bash>\n</function=bash>\n</tool_call><tool_call>\n<function=bash>\n<parameter=command>\necho two\n</parameter>\n</function>\n</tool_call>";
+		for (const { visible, calls } of healBoth("qwen", doubled)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([
+				["bash", { command: "echo one" }],
+				["bash", { command: "echo two" }],
+			]);
+		}
+	});
+
+	it("keeps non-JSON string values verbatim and preserves surrounding text", () => {
+		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
+		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["bash", { command: "echo PROBE-COMMENT-TRICK", timeout: 15 }],
+		]);
+		const unterminated = "<tool_call>\n<function=bash>\n<parameter=command>\necho par";
+		for (const { visible, calls } of healBoth("qwen", unterminated)) {
+			expect(visible).toBe(unterminated);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("shows a literal singular section that parses as no call as text", () => {
+		const literal = "Wrap calls like <tool_call>name and args</tool_call> in replies.";
+		for (const { visible, calls } of healBoth("qwen", literal)) {
+			expect(visible).toBe(literal);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("keeps a string-typed parameter verbatim even when it parses as JSON", () => {
+		const tools = [
+			{
+				name: "write",
+				description: "",
+				parameters: {
+					type: "object",
+					properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "number" } },
+				},
+			},
+		] as unknown as Tool[];
+		const call =
+			'<tool_call>\n<function=write>\n<parameter=path>\n123\n</parameter>\n<parameter=content>\n{"a": 1}\n</parameter>\n<parameter=mode>420</parameter>\n</function>\n</tool_call>';
+		const events = new StreamMarkupHealing({ pattern: "qwen", tools }).feedEvents(call);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["write", { path: "123", content: '{"a": 1}', mode: 420 }],
+		]);
+	});
+
+	// A parameter value may carry self-closing HTML. Scanning the singular
+	// section for `<tag/>` elements would mint phantom calls from `<br/>`/`<img …/>`.
+	it("keeps self-closing HTML inside a parameter value from becoming a phantom call", () => {
+		const html =
+			'<tool_call>\n<function=write>\n<parameter=content>\nline one<br/>line two<img src="x.png" />\n</parameter>\n</function>\n</tool_call>';
+		for (const { visible, calls } of healBoth("qwen", html)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["write", { content: 'line one<br/>line two<img src="x.png" />' }]]);
+		}
+	});
+
+	// The `qwen` class's native tool-call shape is a hermes-JSON object inside a
+	// singular `<tool_call>`; a singular section with no `<function=` block must
+	// not be swallowed as empty text.
+	it("parses a hermes-JSON call inside a singular section", () => {
+		const json = '<tool_call>\n{"name":"bash","arguments":{"command":"echo hi"}}\n</tool_call>';
+		for (const { visible, calls } of healBoth("qwen", json)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "echo hi" }]]);
+		}
+	});
+
+	// An unterminated prose block the healing pattern routes here must not lose
+	// the visible text around a complete hermes-JSON call.
+	it("keeps prose around a hermes-JSON call and drops only the call", () => {
+		const input = 'Before\n<tool_call>{"name":"read","arguments":{"path":"a"}}</tool_call>\nAfter';
+		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(input);
+		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["read", { path: "a" }],
+		]);
 	});
 });
 
@@ -456,7 +565,7 @@ describe("StreamMarkupHealing thinking pattern", () => {
 		const healing = new StreamMarkupHealing({ pattern: "thinking" });
 		expect(healing.feedEvents("visible <thin")).toEqual([{ type: "text", text: "visible " }]);
 		expect(healing.feedEvents("king>hidden</think")).toEqual([{ type: "thinking", thinking: "hidden" }]);
-		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "text", text: " answer" }]);
+		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "thinkingEnd" }, { type: "text", text: " answer" }]);
 	});
 
 	/** Visible text and recovered thinking for `chunks`; spread a string to stream per char. */
@@ -636,9 +745,75 @@ describe("Kimi K2 leaked markup healing", () => {
 		expect(calls.map(call => call.id)).toEqual(["call_structured"]);
 	});
 
-	it("does not duplicate leaked Kimi thinking when explicit reasoning is present", async () => {
-		const result = await complete(kimi, [{ reasoning_content: "plan", content: "<think>plan</think>answer" }]);
-		expect(summarize(result)).toMatchObject({ thinking: "plan", text: "answer" });
+	it.each<[string, string[]]>([
+		["explicit opener", ["<thi", "nk>Read ", "first.</think>Answer."]],
+		["template-prefilled opener", ["Read first.</th", "ink>Answer."]],
+	])("recovers thinking after a native dot placeholder (%s)", async (_name, chunks) => {
+		const target = getBundledModel<"openai-completions">("refuseless", "kimi-k3.1-pro-abliterated");
+		const events = stream(target, userContext(), {
+			apiKey: "test",
+			fetch: sseFetch([{ reasoning_content: "." }, ...contentDeltas(...chunks)]),
+		});
+		let live = "";
+		for await (const event of events) {
+			if (event.type === "thinking_delta") live += event.delta;
+		}
+		expect(live).toBe("Read first.");
+		expect(summarize(await events.result())).toMatchObject({ thinking: live, text: "Answer." });
+	});
+
+	it("preserves a leading dot when the next reasoning delta completes a word", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "." },
+			{ reasoning_content: "env is missing." },
+			{ content: "<think>.env is missing.</think>Answer." },
+		]);
+		expect(summarize(result)).toMatchObject({ thinking: ".env is missing.", text: "Answer." });
+	});
+
+	it("keeps unmarked content visible after a dot-only reasoning field", async () => {
+		const result = await complete(kimi, [{ reasoning_content: ".", content: "Ordinary answer." }]);
+		expect(summarize(result)).toMatchObject({ thinking: "", text: "Ordinary answer." });
+	});
+
+	it.each<[string, SseChoiceDelta[]]>([
+		["native first", [{ reasoning_content: "plan" }, ...contentDeltas("<think>\npl", "an\n</think>answer")]],
+		[
+			"inline first",
+			[
+				{ content: "<think>plan</think>" },
+				{ reasoning_content: "pl" },
+				{ reasoning_content: "an", content: "answer" },
+			],
+		],
+		["simultaneous", [{ reasoning_content: "plan", content: "<think>plan</think>answer" }]],
+	])("shows a mirrored Kimi trace once (%s)", async (_name, deltas) => {
+		expect(summarize(await complete(kimi, deltas))).toMatchObject({ thinking: "plan", text: "answer" });
+	});
+
+	it("does not mistake whitespace before a mirrored tag for the start of the answer", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "Plan." },
+			...contentDeltas("\n", "<think>Plan.</think>Answer."),
+		]);
+		expect(summarize(result)).toMatchObject({ thinking: "Plan.", text: "\nAnswer." });
+	});
+
+	it("hides placeholders without losing a sibling alias or a later inline section", async () => {
+		const result = await complete(kimi, [
+			{ reasoning_content: "...", reasoning: "Read.", reasoning_text: "Read." },
+			{ content: "<think>…</think><think>Check.</think>Answer." },
+		]);
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Read.", thinkingSignature: "reasoning" },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Answer." },
+		]);
+	});
+
+	it("does not attach a prior inline placeholder to a real section", async () => {
+		const result = await complete(kimi, contentDeltas("<think>.", "..</think><think>Verify.</think>Yes."));
+		expect(summarize(result)).toMatchObject({ thinking: "Verify.", text: "Yes." });
 	});
 
 	it("promotes a later healed call even if an earlier chunk had structured tool_calls", async () => {
@@ -658,10 +833,14 @@ describe("Kimi K2 leaked markup healing", () => {
 
 describe("Ollama provider DSML envelope healing", () => {
 	const deepseekCloud = model("ollama-chat", "ollama-cloud", "deepseek-v4-pro", "https://ollama.com");
-	/** Ollama NDJSON fetch: one content line per string, then a done line. */
-	const ndjsonFetch = (modelId: string, contents: string[]): FetchImpl => {
+	/** Ollama NDJSON fetch: one message per line, then a done line. */
+	const ndjsonFetch = (modelId: string, contents: (string | { thinking: string; content: string })[]): FetchImpl => {
 		const lines = [
-			...contents.map(content => ({ model: modelId, message: { role: "assistant", content }, done: false })),
+			...contents.map(content => ({
+				model: modelId,
+				message: { role: "assistant", ...(typeof content === "string" ? { content } : content) },
+				done: false,
+			})),
 			{ model: modelId, done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
 		];
 		return async () =>
@@ -687,6 +866,19 @@ describe("Ollama provider DSML envelope healing", () => {
 		expect(call?.arguments).toMatchObject(REPORTED_ARGS);
 		expect(String(call?.arguments.command)).toContain("docker run");
 		expect(result.stopReason).toBe("toolUse");
+	});
+
+	it("combines native and inline Ollama thinking without repeating a mirror", async () => {
+		const fetch = ndjsonFetch(deepseekCloud.id, [
+			{ thinking: "Plan.", content: "<think>Plan.</think>" },
+			"<think>Check.</think>Done.",
+		]);
+		const result = await stream(deepseekCloud, userContext(), { apiKey: "test-key", fetch }).result();
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Plan." },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Done." },
+		]);
 	});
 
 	it("leaves non-DeepSeek Ollama content untouched", async () => {

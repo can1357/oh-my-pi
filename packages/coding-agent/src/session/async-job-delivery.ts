@@ -70,6 +70,8 @@ type AsyncResultJobDetails = {
 	durationMs?: number;
 	/** When the job's run settled (epoch ms); with `jobId`, the run its receipt names. */
 	endTime?: number;
+	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
+	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -144,12 +146,14 @@ export function commandIdentity(command: string): string {
  * its owner's session, which never ran that work: a breadcrumb the user sees,
  * kept out of the model's context, and a hidden record linking the clone's
  * output. Neither asks the owner to act, and the record carries no report
- * body, so the owner neither resumes the tangent nor follows its next steps.
+ * body, so the owner neither resumes the tangent nor follows its next steps;
+ * the breadcrumb carries the report in full, and `usage` (the clone's spend).
  */
 export function buildTanResultMessages(
 	jobId: string,
 	job: AsyncJob,
 	request: string,
+	usage?: Pick<TanResultDetails, "cost" | "tokens">,
 ): {
 	breadcrumb: NormalizedCustomMessagePayload<TanResultDetails>;
 	record: NormalizedCustomMessagePayload<TanResultDetails>;
@@ -176,7 +180,7 @@ export function buildTanResultMessages(
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details,
+			details: { ...details, report: (failed ? job.errorText : job.resultText) ?? "", ...usage },
 		},
 		record: { customType: TAN_RESULT_MESSAGE_TYPE, content: record, display: false, attribution: "agent", details },
 	};
@@ -225,6 +229,7 @@ export function buildAsyncResultBatchMessage(
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			endTime: entry.job?.endTime,
+			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
@@ -247,6 +252,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
 			...(job.endTime !== undefined ? { endTime: job.endTime } : {}),
+			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
