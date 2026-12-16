@@ -1113,6 +1113,44 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it.each(["sibling", "fallback", "exhausted"] as const)("recovers a spent Anthropic balance: %s", async outcome => {
+		const keys = ["anthropic-key-1", "anthropic-key-2"];
+		const spent =
+			'400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}';
+		authStorage.keys.removeRuntime("anthropic");
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("anthropic", apiKeys(keys));
+		const attemptedKeys: string[] = [];
+		const { session, requested, waits } = await run({
+			pool: true,
+			settings: {
+				"retry.maxDelayMs": 1_800_000,
+				"retry.modelFallback": outcome !== "exhausted",
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { default: [GPT55] },
+			},
+			replies: ({ model, options }) => {
+				if (sel(model) === GPT55) return { content: ["answered by fallback"] };
+				const key = keyOf(options);
+				attemptedKeys.push(key);
+				if (outcome === "sibling" && key !== attemptedKeys[0]) return { content: ["answered by sibling"] };
+				return { throw: spent };
+			},
+		});
+
+		expect(attemptedKeys.sort()).toEqual(keys);
+		expect(requested).toEqual(outcome === "fallback" ? [SONNET, SONNET, GPT55] : [SONNET, SONNET]);
+		expect(Math.max(0, ...waits())).toBeLessThan(1_800_000);
+		if (outcome === "exhausted") {
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: spent });
+		} else {
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: `answered by ${outcome}` }],
+			});
+		}
+	});
+
 	it("moves a Devin session off a login whose weekly quota is spent", async () => {
 		// No usage provider: the rotation must come from the refusal alone, with no GetUserStatus call.
 		const storage = await isolatedStorage({ usageProviderResolver: () => undefined });

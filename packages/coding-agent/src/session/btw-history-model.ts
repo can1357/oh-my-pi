@@ -44,6 +44,24 @@ export function getBtwCopyText(record: BtwHistoryRecord): string | undefined {
 	return record.answer.trim() ? record.answer : undefined;
 }
 
+/**
+ * A topic's answered turns as plain text: a `Q:` paragraph (`question` gives a turn's question as shown)
+ * over its `A:` answer, turn by turn; undefined while no turn has an answer.
+ */
+export function formatBtwConversation(
+	record: BtwHistoryRecord,
+	question: (turn: BtwHistoryTurn, index: number) => string,
+): string | undefined {
+	let text = "";
+	getBtwTurns(record).forEach((turn, index) => {
+		const answer = sanitizeDisplayText(turn.answer).trim();
+		if (!answer) return;
+		if (text) text += "\n\n";
+		text += `Q: ${sanitizeDisplayText(question(turn, index)).trim()}\n\nA: ${answer}`;
+	});
+	return text || undefined;
+}
+
 const INJECT_OPEN = "<inject>";
 
 const INJECT_CLOSE = "</inject>";

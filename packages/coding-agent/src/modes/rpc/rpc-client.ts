@@ -929,7 +929,7 @@ export class RpcClient {
 	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {
+	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
 			voice: options?.voice,
@@ -947,7 +947,7 @@ export class RpcClient {
 	async liveConnect(
 		sdpOffer: string,
 		options?: { voice?: string; instructions?: string },
-	): Promise<{ voice: string; sdpAnswer: string }> {
+	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({
 			type: "live_connect",
 			sdpOffer,
