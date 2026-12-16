@@ -3017,8 +3017,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "dictation_start", "Session is changing or shutting down");
 				if (!cfgSttEnabled.get(session.settings))
 					return error(id, "dictation_start", "Speech-to-text is disabled. Enable it in settings: stt.enabled");
-				await dictationBridge.start(command.captureId);
+				await dictationBridge.start(command.captureId, command.source);
 				return success(id, "dictation_start");
+			}
+
+			case "dictation_audio": {
+				try {
+					dictationBridge.audio(command.captureId, command.data);
+					return success(id, "dictation_audio");
+				} catch (err) {
+					return error(id, "dictation_audio", err instanceof Error ? err.message : String(err));
+				}
 			}
 
 			case "dictation_stop": {

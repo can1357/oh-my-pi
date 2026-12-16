@@ -398,12 +398,23 @@
 			},
 			{
 				"name": "dictation_start",
-				"doc": "Start draft-only speech-to-text; resolves once the microphone is recording.",
+				"doc": "Start draft-only speech-to-text; resolves once the capture is recording.",
 				"params": "DictationStartParams",
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": 600000,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "dictation_audio",
+				"doc": "Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono.",
+				"params": "DictationAudioParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
 			},
@@ -2431,6 +2442,13 @@
 				"custom",
 				"mcp_prompt",
 				"file"
+			],
+			"type": "string"
+		},
+		"DictationSource": {
+			"enum": [
+				"microphone",
+				"client"
 			],
 			"type": "string"
 		},
@@ -7449,10 +7467,28 @@
 			"properties": {
 				"captureId": {
 					"type": "string"
+				},
+				"source": {
+					"$ref": "#/$defs/DictationSource"
 				}
 			},
 			"required": [
 				"captureId"
+			]
+		},
+		"DictationAudioParams": {
+			"type": "object",
+			"properties": {
+				"captureId": {
+					"type": "string"
+				},
+				"data": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"captureId",
+				"data"
 			]
 		},
 		"DictationStopResult": {

@@ -5,6 +5,8 @@ interface Request {
 	id: string;
 	type: string;
 	captureId?: string;
+	source?: string;
+	data?: string;
 }
 
 async function startClient() {
@@ -70,6 +72,19 @@ describe("RpcClient dictation deadlines", () => {
 		expect(requests[0].type).toBe(type);
 		reply(requests[0], data);
 		await expect(pending).resolves.toEqual(data);
+	});
+
+	test("client source and PCM frames are sent on the wire", async () => {
+		const { client, requests, reply } = await startClient();
+		using _client = client;
+		const start = client.dictationStart("client-cap", 600_000, "client");
+		expect(requests[0]).toMatchObject({ type: "dictation_start", captureId: "client-cap", source: "client" });
+		reply(requests[0]);
+		await expect(start).resolves.toBeUndefined();
+		const audio = client.dictationAudio("client-cap", Uint8Array.from([0, 128, 255, 0]));
+		expect(requests[1]).toMatchObject({ type: "dictation_audio", captureId: "client-cap", data: "AID/AA==" });
+		reply(requests[1]);
+		await expect(audio).resolves.toBeUndefined();
 	});
 
 	test("start caller deadline rejects explicitly and can be followed by a stop", async () => {

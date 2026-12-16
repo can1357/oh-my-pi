@@ -14,7 +14,7 @@ import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SttCallbacks, SttState, SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
+import type { CaptureFactory, CaptureHandle, SttCallbacks, SttState, SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 // Real RPC dispatch with a scripted live controller (no audio or realtime socket).
@@ -124,6 +124,10 @@ class FakeDictationController implements RpcDictationController {
 	#cancelled = false;
 	#startGate = Promise.withResolvers<void>();
 	#closed = false;
+	#clientCapture: CaptureHandle | undefined;
+	#clientSamples = 0;
+
+	constructor(readonly createCapture?: CaptureFactory) {}
 
 	async start(target: SttTarget, callbacks: SttCallbacks): Promise<void> {
 		this.#callbacks = callbacks;
@@ -133,13 +137,23 @@ class FakeDictationController implements RpcDictationController {
 		this.state = "recording";
 		callbacks.onStateChange("recording");
 		callbacks.onLevel?.(0.25);
-		target.setVolatileText("hello");
+		if (this.createCapture) {
+			this.#clientCapture = await this.createCapture((error, samples) => {
+				if (error) return;
+				this.#clientSamples += samples.length;
+				target.setVolatileText(`streamed ${this.#clientSamples}`);
+			}, new AbortController().signal);
+		} else {
+			target.setVolatileText("hello");
+		}
 	}
 
 	async stop(): Promise<void> {
 		this.#cancelled = true;
 		this.#startGate.resolve();
 		if (this.state !== "recording") return;
+		this.#clientCapture?.stop();
+		this.#clientCapture = undefined;
 		this.state = "transcribing";
 		this.#callbacks?.onStateChange("transcribing");
 		if (process.env.RPC_FAIL_DICTATION) {
@@ -148,7 +162,7 @@ class FakeDictationController implements RpcDictationController {
 			this.#callbacks?.showWarning("recognizer failed");
 			return;
 		}
-		this.#target?.commitVolatileText("hello world");
+		this.#target?.commitVolatileText(this.createCapture ? `streamed ${this.#clientSamples}` : "hello world");
 		this.state = "idle";
 		this.#callbacks?.onStateChange("idle");
 	}
@@ -159,6 +173,8 @@ class FakeDictationController implements RpcDictationController {
 		this.#closed = true;
 		this.#cancelled = true;
 		this.#startGate.resolve();
+		this.#clientCapture?.stop();
+		this.#clientCapture = undefined;
 		fs.writeFileSync(path.join(cwd, "dictation-stopped.json"), JSON.stringify({ state: this.state }));
 		this.state = "idle";
 	}
@@ -166,5 +182,5 @@ class FakeDictationController implements RpcDictationController {
 
 await runRpcMode(session, {
 	createLiveSession: options => new FakeLiveSession(options),
-	createDictationController: () => new FakeDictationController(),
+	createDictationController: (_session, createCapture) => new FakeDictationController(createCapture),
 });

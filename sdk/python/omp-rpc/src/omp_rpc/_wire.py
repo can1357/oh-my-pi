@@ -113,6 +113,11 @@ _SLASH_COMMAND_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"builtin", "ski
 _decode_slash_command_source = cast("Decoder[SlashCommandSource]", literal(_SLASH_COMMAND_SOURCE_VALUES))
 
 
+DictationSource: TypeAlias = Literal["microphone", "client"]
+_DICTATION_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"microphone", "client"})
+_decode_dictation_source = cast("Decoder[DictationSource]", literal(_DICTATION_SOURCE_VALUES))
+
+
 SubagentSubscriptionLevel: TypeAlias = Literal["off", "progress", "events"]
 """Forwarded subagent frames: none, lifecycle and progress, or also raw session events."""
 _SUBAGENT_SUBSCRIPTION_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"off", "progress", "events"})
@@ -4088,11 +4093,20 @@ class WireClient:
             params["muted"] = muted
         return required(expect_object(self._command("live_mute", params), "live_mute"), "muted", decode_bool, "live_mute")
 
-    def dictation_start(self, capture_id: str) -> None:
-        """Start draft-only speech-to-text; resolves once the microphone is recording."""
+    def dictation_start(self, capture_id: str, *, source: DictationSource | None = None) -> None:
+        """Start draft-only speech-to-text; resolves once the capture is recording."""
         params: dict[str, object] = {}
         params["captureId"] = capture_id
+        if source is not None:
+            params["source"] = source
         self._command("dictation_start", params, timeout=600)
+
+    def dictation_audio(self, capture_id: str, data: str) -> None:
+        """Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono."""
+        params: dict[str, object] = {}
+        params["captureId"] = capture_id
+        params["data"] = data
+        self._command("dictation_audio", params)
 
     def dictation_stop(self) -> str:
         """Stop and flush draft-only dictation, returning the accumulated text."""
@@ -4689,6 +4703,7 @@ __all__ = [
     "DeveloperMessage",
     "DictationEndEvent",
     "DictationLevelsEvent",
+    "DictationSource",
     "DictationStateEvent",
     "DictationTranscriptEvent",
     "EditorUiRequest",

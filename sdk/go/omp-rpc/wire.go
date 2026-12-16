@@ -2159,6 +2159,26 @@ func (v *SlashCommandSource) UnmarshalJSON(data []byte) error {
 	return unknownValue("SlashCommandSource", s)
 }
 
+type DictationSource string
+
+const (
+	DictationSourceMicrophone DictationSource = "microphone"
+	DictationSourceClient     DictationSource = "client"
+)
+
+func (v *DictationSource) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "DictationSource")
+	if err != nil {
+		return err
+	}
+	switch value := DictationSource(s); value {
+	case DictationSourceMicrophone, DictationSourceClient:
+		*v = value
+		return nil
+	}
+	return unknownValue("DictationSource", s)
+}
+
 // Forwarded subagent frames: none, lifecycle and progress, or also raw session events.
 type SubagentSubscriptionLevel string
 
@@ -9054,12 +9074,24 @@ func (c Commands) LiveMute(ctx context.Context, p LiveMuteCommand) (bool, error)
 
 // DictationStartCommand holds the parameters of "dictation_start".
 type DictationStartCommand struct {
-	CaptureID string `json:"captureId"`
+	CaptureID string           `json:"captureId"`
+	Source    *DictationSource `json:"source,omitempty"`
 }
 
-// DictationStart sends "dictation_start": Start draft-only speech-to-text; resolves once the microphone is recording.
+// DictationStart sends "dictation_start": Start draft-only speech-to-text; resolves once the capture is recording.
 func (c Commands) DictationStart(ctx context.Context, p DictationStartCommand) error {
 	return c.call(ctx, "dictation_start", p, 600*time.Second, nil)
+}
+
+// DictationAudioCommand holds the parameters of "dictation_audio".
+type DictationAudioCommand struct {
+	CaptureID string `json:"captureId"`
+	Data      string `json:"data"`
+}
+
+// DictationAudio sends "dictation_audio": Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono.
+func (c Commands) DictationAudio(ctx context.Context, p DictationAudioCommand) error {
+	return c.call(ctx, "dictation_audio", p, 0, nil)
 }
 
 // DictationStop sends "dictation_stop": Stop and flush draft-only dictation, returning the accumulated text.
