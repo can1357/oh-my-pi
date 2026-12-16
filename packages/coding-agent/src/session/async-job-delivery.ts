@@ -301,7 +301,8 @@ function recordedOutput(
 	result: string,
 	escapes: readonly number[] | undefined,
 ): AsyncResultOutput | undefined {
-	const lead = /^(?:[ \t]*\n)*/.exec(result)![0].length;
+	// A blank line is one without a non-whitespace character (`\r` included), as the renderer reads it.
+	const lead = /^(?:[^\S\n]*\n)*/.exec(result)![0].length;
 	const output = result.slice(lead).trimEnd();
 	if (output === "") return { start: 0, end: 0 };
 	if (rendered?.length !== 1) return undefined;

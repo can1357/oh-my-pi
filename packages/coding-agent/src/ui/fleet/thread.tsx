@@ -14,6 +14,7 @@
 import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
+import { PREVIEW_LIMITS } from "../../utils/render-utils";
 import { TRAY_GLYPHS } from "../dock/tray";
 import { RunOutput } from "../tools/run";
 import { cardExpansion } from "../transcript/expansion";
@@ -126,9 +127,6 @@ export function receiptText(details: Receipt): string {
 	return details.summary ? `${head}\n${details.summary}` : head;
 }
 
-/** Lines of a job's output its receipt shows before the rest folds behind "more lines". */
-const JOB_OUTPUT_PREVIEW_LINES = 10;
-
 /**
  * A finished background agent's receipt: Show (its chat) and, once it failed, Retry. A finished
  * job's receipt is one full-width heading that unfolds the output its delivery recorded (a
@@ -178,7 +176,7 @@ export function FleetReceipt(props: {
 					{() =>
 						fold?.expanded() &&
 						output !== undefined && (
-							<RunOutput output={output} role="omp.wait.output" previewLines={JOB_OUTPUT_PREVIEW_LINES} />
+							<RunOutput output={output} role="omp.wait.output" previewLines={PREVIEW_LIMITS.OUTPUT_EXPANDED} />
 						)
 					}
 				</card>

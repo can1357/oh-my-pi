@@ -29,7 +29,7 @@ import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
 import type { AsyncResultOutput } from "../../../session/async-job-delivery";
-import { unescapeHarnessTags } from "../../../session/harness-tags";
+import { escapeHarnessTags, unescapeHarnessTags } from "../../../session/harness-tags";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
@@ -229,23 +229,39 @@ interface JobMark {
 	readonly body: number;
 }
 
-/** Job `id`'s `── Job <id> (label) ──` line in a batch notice from older sessions, from `from` on. */
-function rulerMark(text: string, id: string, from: number): JobMark | undefined {
-	const needle = `── Job ${id} `;
-	for (let at = text.indexOf(needle, from); at >= 0; at = text.indexOf(needle, at + 1)) {
+/**
+ * Each place a batch notice from older sessions opens `job`'s section: its `── Job <id> (label) ──`
+ * header at a line start, as the delivery wrote it from the persisted id and label (a label may span
+ * lines), or its bare `── Job <id> ──`, which deliveries also wrote for a job with a label. A bash
+ * job's header names its whole command, which the persisted label may cut short, so any one-line
+ * `── Job <id> (…) ──` counts for it as well.
+ */
+function headerMarks(text: string, job: AsyncResultJob): JobMark[] {
+	if (job.jobId === undefined) return [];
+	const prefix = `── Job ${job.jobId} `;
+	const bare = `${prefix}──\n`;
+	const header = job.label ? `${prefix}(${escapeHarnessTags(job.label)}) ──\n` : bare;
+	const marks: JobMark[] = [];
+	for (let at = text.indexOf(prefix); at >= 0; at = text.indexOf(prefix, at + 1)) {
 		if (at > 0 && text[at - 1] !== "\n") continue;
+		const exact = text.startsWith(header, at) ? header : text.startsWith(bare, at) ? bare : undefined;
+		if (exact) {
+			marks.push({ cut: at, body: at + exact.length });
+			continue;
+		}
 		const end = text.indexOf("\n", at);
-		if (end < 0) return undefined;
-		if (text.slice(at, end).endsWith(" ──")) return { cut: at, body: end + 1 };
+		if (job.type === "bash" && end >= 0 && text[at + prefix.length] === "(" && text.startsWith(") ──", end - 4)) {
+			marks.push({ cut: at, body: end + 1 });
+		}
 	}
-	return undefined;
+	return marks;
 }
 
 /**
  * Each of `jobs`' output as a delivery notice `text` from before deliveries recorded where
  * (`prompts/tools/async-result.md`): a lone job's after the resume line, each job of a batch between
- * its own `── Job <id> ──` ruler and the next. When the notice does not mark every job, none gets
- * an output rather than risk showing another job's.
+ * its own header and the next job's. A job's output may print a header too: a job whose header, or
+ * the next job's, appears more than once gets no output rather than risk showing another job's.
  */
 function legacyOutputs(text: string, jobs: readonly AsyncResultJob[]): (string | undefined)[] {
 	const closeAt = text.lastIndexOf(NOTICE_CLOSE);
@@ -255,15 +271,14 @@ function legacyOutputs(text: string, jobs: readonly AsyncResultJob[]): (string |
 		const at = text.indexOf(RESUME_LINE);
 		return [at < 0 || at > close ? undefined : section(at + RESUME_LINE.length, close)];
 	}
-	const marks: JobMark[] = [];
-	let from = 0;
-	for (const job of jobs) {
-		const mark = job.jobId === undefined ? undefined : rulerMark(text, job.jobId, from);
-		if (!mark) return jobs.map(() => undefined);
-		marks.push(mark);
-		from = mark.body;
-	}
-	return marks.map((mark, i) => section(mark.body, Math.min(marks[i + 1]?.cut ?? close, close)));
+	const marks = jobs.map(job => headerMarks(text, job));
+	return marks.map((own, index) => {
+		const next = index + 1 < marks.length ? marks[index + 1]! : undefined;
+		if (own.length !== 1 || (next && next.length !== 1)) return undefined;
+		const body = own[0]!.body;
+		const end = Math.min(next ? next[0]!.cut : close, close);
+		return end < body ? undefined : section(body, end);
+	});
 }
 
 /** The heading a job other than a task leaves: its id over what it was for, else its label. */
