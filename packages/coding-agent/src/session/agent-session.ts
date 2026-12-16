@@ -2982,7 +2982,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			servedPromptCacheExpiry: () => this.#servedPromptCacheExpiry(),
+			servedPromptCache: () => this.#servedPromptCache(),
+			lastSettledAssistantMessage: () => this.getLastAssistantMessage(),
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -7609,20 +7610,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * When the prompt-cache entry the last served turn left lapses: the send time of the last real request
-	 * that read or wrote it plus the entry's lifetime. Undefined when the next request finds the cache cold
-	 * or the entry never expires. Warm refreshes are not counted, so the warmer cannot extend it.
+	 * The prompt-cache entry the last served turn left: when it lapses (the send time of the last real request
+	 * that read or wrote it plus the entry's lifetime) and the stored credential that served it, when known.
+	 * Undefined when the next request finds the cache cold or the entry never expires. Warm refreshes are not
+	 * counted, so the warmer cannot extend it.
 	 */
-	#servedPromptCacheExpiry(): number | undefined {
+	#servedPromptCache(): { expiresAt: number; credentialId?: number } | undefined {
 		// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
 		const status = this.getPromptCacheStatus(Date.now(), 0);
 		if (status?.state !== "warm" || status.ttlMs === undefined) return undefined;
 		// A live entry records its request's last dispatch (a replay resends it); an entry inferred from the
 		// branch counts from its newest reply that read or wrote the cache.
-		const servedAt = status.inferred
-			? this.#branchPromptCacheObservation()?.reply.timestamp
-			: this.#cacheWarmer?.confirmedEntry?.servedAt;
-		return servedAt === undefined ? undefined : servedAt + status.ttlMs;
+		if (status.inferred) {
+			const reply = this.#branchPromptCacheObservation()?.reply;
+			return reply && { expiresAt: reply.timestamp + status.ttlMs, credentialId: reply.credentialId };
+		}
+		const entry = this.#cacheWarmer?.confirmedEntry;
+		return entry && { expiresAt: entry.servedAt + status.ttlMs, credentialId: entry.credentialId };
 	}
 
 	/**

@@ -60,6 +60,7 @@ import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -1000,26 +1001,38 @@ describe("AgentSession retry fallback", () => {
 		async function fallBackWithCachedPrompt(
 			revertPolicy: "cooldown-expiry" | "cache-expiry" = "cache-expiry",
 			replayAfterMs?: number,
+			servedByCredentialId?: number,
 		) {
 			const advance = frozenClock();
 			let primaryDown = true;
 			let fallbackRejects = false;
-			// What the Anthropic wire reports for a revoked key.
-			const revokedKey = await AIError.finalize(
-				new AIError.AnthropicApiError(
-					401,
-					'401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
-					new Headers(),
-				),
-				{ api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
-			);
+			let fallbackRefuses = false;
+			// What the Anthropic API answers a revoked key with, through the real provider transport.
+			const revokedKeyFetch = (async () =>
+				Response.json(
+					{ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } },
+					{ status: 401 },
+				)) as unknown as typeof fetch;
 			const run = h.fallback({
 				model: MINI,
 				chains: [SONNET],
 				settings: { "retry.fallbackRevertPolicy": revertPolicy, "providers.cacheRetention": "short" },
 				respond: (model, { context }) => {
 					if (sel(model) === MINI && primaryDown) return RATE_LIMITED;
-					if (sel(model) === SONNET && fallbackRejects) return finalizedErrorStream(model, revokedKey);
+					if (sel(model) === SONNET && fallbackRefuses) {
+						const refusal = cyberRefusal("Classifier declined this turn.");
+						return createMockModel({ provider: model.provider, id: model.id, handler: () => refusal }).stream(
+							model,
+							context,
+							{},
+						);
+					}
+					if (sel(model) === SONNET && fallbackRejects) {
+						return streamAnthropic(model as Model<"anthropic-messages">, context, {
+							apiKey: "sk-ant-api-revoked",
+							fetch: revokedKeyFetch,
+						});
+					}
 					// What the SDK's main-loop stream wrapper does for every request.
 					run.session.startCacheWarming(model, context, {});
 					// A reply that names the model that served it confirms that model's cache entry.
@@ -1028,7 +1041,18 @@ describe("AgentSession retry fallback", () => {
 						id: model.id,
 						handler: () => ({ content: [`ok:${sel(model)}`], usage: { input: 10, cacheWrite: 1_000 } }),
 					});
-					const stream = mock.stream(model, context, {});
+					const mocked = mock.stream(model, context, {});
+					// The stream wrapper stamps the stored credential that served each reply.
+					const stream = servedByCredentialId === undefined ? mocked : new AssistantMessageEventStream();
+					if (stream !== mocked) {
+						void (async () => {
+							for await (const event of mocked) {
+								if (event.type === "done") event.message.credentialId = servedByCredentialId;
+								stream.push(event);
+							}
+							stream.end();
+						})();
+					}
 					if (replayAfterMs !== undefined && primaryDown) {
 						run.session.markPromptCacheDispatched(context);
 						advance(replayAfterMs);
@@ -1056,6 +1080,10 @@ describe("AgentSession retry fallback", () => {
 				/** Makes every later fallback request fail as a revoked key does: terminal, nothing suppressed. */
 				rejectFallback() {
 					fallbackRejects = true;
+				},
+				/** Makes every later fallback request end in a terminal classifier refusal. */
+				refuseFallback() {
+					fallbackRefuses = true;
 				},
 				/** Models requested by the latest `promptAfter`. */
 				async promptAfter(elapsedMs: number, text: string): Promise<string[]> {
@@ -1174,6 +1202,57 @@ describe("AgentSession retry fallback", () => {
 
 			expect(await run.promptAfter(1_000, "Fallback failed: revert")).toEqual([MINI]);
 		});
+
+		it("leaves a fallback whose last turn was a refusal pruned from context even while its cache is warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+			run.refuseFallback();
+			expect(await run.promptAfter(1_000, "Primary recovered, cache warm: stay")).toEqual([SONNET]);
+			// The refusal settles out of active context; only the settled-reply accessor still reports it.
+			expect(run.session.agent.state.messages.findLast(message => message.role === "assistant")).toMatchObject({
+				stopReason: "stop",
+			});
+			expect(run.session.getLastAssistantMessage()?.stopReason).toBe("error");
+
+			expect(await run.promptAfter(1_000, "Fallback refused: revert")).toEqual([MINI]);
+		});
+
+		it.each([
+			{ next: "account-b", expected: [MINI], outcome: "reverts" },
+			{ next: "account-a", expected: [SONNET], outcome: "stays" },
+		])(
+			"$outcome when the fallback's next request goes out under $next after account-a served the entry",
+			async ({ next, expected }) => {
+				const auth = h.authStorage;
+				for (const accountId of ["account-a", "account-b"]) {
+					await auth.credentials.upsert("anthropic", {
+						type: "oauth",
+						access: `${accountId}-access`,
+						refresh: `${accountId}-refresh`,
+						expires: Date.now() + 24 * 60 * 60_000,
+						accountId,
+					});
+				}
+				// A runtime key hides stored OAuth accounts; it serves the cached turn, the accounts serve after it.
+				auth.keys.removeRuntime("anthropic");
+				const accounts = new Map(
+					auth.oauth.accounts("anthropic").map(account => [account.accountId, account.credentialId]),
+				);
+				auth.keys.setRuntime("anthropic", "anthropic-test-key");
+				try {
+					const run = await fallBackWithCachedPrompt("cache-expiry", undefined, accounts.get("account-a"));
+					auth.keys.removeRuntime("anthropic");
+					// The pin is what a user's account switch records.
+					expect(run.session.pinCurrentProviderOAuthAccount(accounts.get(next)!)).toBe(true);
+
+					expect(await run.promptAfter(1_000, `Primary recovered, next request under ${next}`)).toEqual([
+						...expected,
+					]);
+				} finally {
+					auth.keys.setRuntime("anthropic", "anthropic-test-key");
+					await auth.credentials.remove("anthropic");
+				}
+			},
+		);
 
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");

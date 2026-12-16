@@ -341,11 +341,14 @@ export interface TurnRecoveryHost {
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
 	/**
-	 * When the prompt-cache entry the last served turn read or wrote lapses, counting served turns only
-	 * (not warm refreshes); undefined when the next request finds the cache cold or the entry never
-	 * expires. A host without it never holds a `cache-expiry` revert.
+	 * The prompt-cache entry the last served turn read or wrote: when it lapses, counting served turns only
+	 * (not warm refreshes), and the stored credential that served it when known. Undefined when the next
+	 * request finds the cache cold or the entry never expires. A host without it never holds a
+	 * `cache-expiry` revert.
 	 */
-	servedPromptCacheExpiry?(): number | undefined;
+	servedPromptCache?(): { expiresAt: number; credentialId?: number } | undefined;
+	/** The newest settled reply, including a terminal refusal pruned from active context at settle. */
+	lastSettledAssistantMessage?(): AssistantMessage | undefined;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -1995,11 +1998,9 @@ export class TurnRecovery {
 		return id;
 	}
 
-	/** True when the session's newest reply came from `model` and ended in an error. */
+	/** True when the session's newest settled reply came from `model` and ended in an error. */
 	#lastReplyFailedOn(model: Model): boolean {
-		const latest = this.#host.agent.state.messages.findLast(
-			(message): message is AssistantMessage => message.role === "assistant",
-		);
+		const latest = this.#host.lastSettledAssistantMessage?.();
 		return latest?.stopReason === "error" && latest.provider === model.provider && latest.model === model.id;
 	}
 
@@ -3178,20 +3179,31 @@ export class TurnRecovery {
 		// suppressed nothing (a revoked key's 401 on a chain with no later candidate), or it has no credential
 		// left, which the prompt's own key check would fail on before anything could suppress it. An
 		// account-pooled session reports that last case as a MissingApiKeyError; an abort still rejects through.
+		// Provider caches are account-scoped: when the fallback's next request would go out under another
+		// stored account than the one that served the entry, that request writes cold, so nothing holds.
 		if (
 			revertPolicy === "cache-expiry" &&
 			!this.#host.modelRegistry.isSelectorSuppressed(currentSelector) &&
 			!this.#lastReplyFailedOn(currentModel)
 		) {
-			const warmUntil = this.#host.servedPromptCacheExpiry?.();
-			if (warmUntil !== undefined && Date.now() < warmUntil) {
+			const served = this.#host.servedPromptCache?.();
+			if (served !== undefined && Date.now() < served.expiresAt) {
 				const fallbackKey = await this.#host.modelRegistry
 					.getApiKey(currentModel, this.#host.sessionId(), { signal })
 					.catch((error: unknown) => {
 						if (error instanceof AIError.MissingApiKeyError) return undefined;
 						throw error;
 					});
-				if (fallbackKey) return false;
+				// The lookup records the account the next request uses as the session's credential.
+				const nextCredentialId = this.#host.modelRegistry.authStorage.sessions.sticky?.(
+					currentModel.provider,
+					this.#host.sessionId(),
+				)?.credentialId;
+				const sameAccount =
+					served.credentialId === undefined ||
+					nextCredentialId === undefined ||
+					served.credentialId === nextCredentialId;
+				if (fallbackKey && sameAccount) return false;
 			}
 		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.

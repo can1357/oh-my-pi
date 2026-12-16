@@ -448,6 +448,8 @@ export interface ConfirmedPromptCacheEntry {
 	change?: PromptCacheChange;
 	/** A warm refresh of the entry missed the cache. */
 	refreshMissed: boolean;
+	/** Stored credential that served the confirming response; provider caches are account-scoped. */
+	credentialId?: number;
 }
 
 /**
@@ -481,6 +483,8 @@ interface TrackedCacheEntry {
 	sessionId?: string;
 	/** Provider request id of the response that confirmed the entry: the keepalive record that may hold it. */
 	requestId?: string;
+	/** Stored credential that served the confirming response. */
+	credentialId?: number;
 }
 
 /** When Anthropic's cache keepalive stops holding `entry` unless it renews again; undefined while it holds nothing. */
@@ -646,6 +650,7 @@ export class CacheWarmer {
 			change,
 			refreshMissed: entry.refreshMissed === true,
 			promptTokens: entry.promptTokens ?? 0,
+			...(entry.credentialId !== undefined ? { credentialId: entry.credentialId } : {}),
 		};
 	}
 
@@ -744,6 +749,7 @@ export class CacheWarmer {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
 				pending.requestId = message.requestId;
+				pending.credentialId = message.credentialId;
 				this.#entry = pending;
 			} else if (
 				message.stopReason !== "error" &&
