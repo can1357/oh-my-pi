@@ -12770,7 +12770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
 			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
-			await this.#queueUserMessage(expanded.text, images, "followUp", {
+			const queued = await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				richText: expanded.richText,
