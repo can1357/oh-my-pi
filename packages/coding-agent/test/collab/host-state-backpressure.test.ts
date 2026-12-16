@@ -10,12 +10,11 @@ import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { defer, hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
 import { unthrottle } from "../helpers/ucodingagen12";
+import { exactChargeErrorFrame } from "./helpers/exact-charge-frame";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { HIGH_WATER_MARK, instrumentRelay, waitFor } from "./helpers/throttled-host";
 
 const MiB = 1024 * 1024;
-/** `PENDING_SEND_OVERHEAD_BYTES` in relay-client.ts. */
-const SEND_OVERHEAD = 1024;
 
 afterEach(async () => {
 	try {
@@ -86,8 +85,7 @@ it("resends the state a backpressured send queue displaced, so an idle guest see
 
 	// Each filler is charged exactly 1 MiB of the queue's 16 MiB budget: fifteen fit beside the queued state, the
 	// sixteenth only once the state is gone, so admitting it displaces the state.
-	const wrapper = Buffer.byteLength(JSON.stringify({ t: "error", message: "" }));
-	const filler: CollabFrame = { t: "error", message: "x".repeat(MiB - SEND_OVERHEAD - wrapper) };
+	const filler = exactChargeErrorFrame(MiB);
 	for (let i = 0; i < 16; i++) expect(transport.send(filler)).toBe(true);
 
 	// The transport drains. The host resends the state it learned was displaced, and the guest ends on it.
