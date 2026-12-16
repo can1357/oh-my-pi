@@ -558,8 +558,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the entry it
-	 * replaced, the mtime and the title slot update the backend publish carries.
+	 * Index `content` at `path` and return the mtime and title for the backend publish.
 	 */
 	#indexWrite(path: string, content: string): { mtimeMs: number; title: SessionTitleUpdate | undefined } {
 		const previous = this.#index.get(path);
@@ -596,9 +595,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	#discardUnpublishedFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
 		if (!dropped) return;
+		const previous = dropped.frame.previous;
 		const current = this.#index.get(path);
-		if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, dropped.frame.previous);
-		if (dropped.next) dropped.next.previous = dropped.frame.previous;
+		if (!dropped.next) {
+			if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+			return;
+		}
+		const discarded = dropped.next.previous;
+		dropped.next.previous = previous;
+		if (!discarded) return;
+		const slot = previous?.slot ?? { value: undefined };
+		const delta = (previous?.size ?? 0) - discarded.size;
+		const rebase = (entry: IndexEntry | undefined) => {
+			if (entry?.slot !== discarded.slot) return;
+			entry.size += delta;
+			entry.slot = slot;
+		};
+		for (const frame of this.#pendingFrames.get(path) ?? []) rebase(frame.previous);
+		rebase(current);
 	}
 
 	/**

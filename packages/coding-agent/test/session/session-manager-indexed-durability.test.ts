@@ -106,7 +106,7 @@ async function setup(materialize: boolean) {
 		expect(durableSize()).toBe(byteLength(body));
 		await manager.close();
 	};
-	return { backend, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
+	return { backend, storage, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
 }
 
 describe("SessionManager + indexed backend durability", () => {
@@ -352,6 +352,76 @@ describe("SessionManager + indexed backend durability", () => {
 		await storage.drain();
 		expect(backendTitle()).toBe("Allowed");
 		expect(await indexTitle()).toBe("Allowed");
+		await manager.close();
+	});
+
+	it.each(["append", "replace"])("does not inherit a cancelled body across a later %s", async operation => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		await storage.updateSessionTitle(file, { title: "Kept", source: "user", updatedAt: "t1" });
+		const original = backend.files.get(file)!;
+		const discarded =
+			overlayTitleSlotContent(original, { title: "Discarded", source: "user", updatedAt: "t2" }) + "extra bytes\n";
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		let allowed = true;
+		const replacing = storage.writeTextAtomic(file, discarded, { commitGuard: () => allowed });
+		storage.writeTextSync(file, original);
+		await backend.writeHeld.promise;
+		const writer = storage.openWriter(file);
+		try {
+			expect(storage.statSync(file).size).toBe(byteLength(discarded));
+			writer.appendSync!("first\n");
+			writer.appendSync!("second\n");
+			if (operation === "replace")
+				storage.writeTextSync(
+					file,
+					overlayTitleSlotContent(original, { title: "New", source: "user", updatedAt: "t3" }),
+				);
+			allowed = false;
+		} finally {
+			hold.resolve();
+		}
+		await replacing;
+		await writer.close();
+		await storage.drain();
+		const actual = backend.files.get(file)!;
+		expect(parseSessionContent(actual).titleSlot?.title).toBe(operation === "replace" ? "New" : "Kept");
+		if (operation === "append") expect(actual).toBe(original + "first\nsecond\n");
+		expect(await storage.readText(file)).toBe(actual);
+		expect((await storage.readTextSlices(file, 512, 0))[0]).toBe(actual.slice(0, 512));
+		expect(storage.statSync(file).size).toBe(byteLength(actual));
+		await manager.close();
+	});
+
+	it.each(["append", "failed replacement"])("keeps an in-flight title across a subsequent %s", async operation => {
+		const { backend, storage, manager, sessionFile: file, user } = await setup(true);
+		const entered = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		const update = backend.updateSessionTitle.bind(backend);
+		backend.updateSessionTitle = async (...args) => {
+			entered.resolve();
+			await hold.promise;
+			await update(...args);
+		};
+		const title = storage.updateSessionTitle(file, { title: "Confirmed", source: "user", updatedAt: "t1" });
+		await entered.promise;
+		try {
+			if (operation === "append") user("appended");
+			else {
+				backend.failWrites = 1;
+				storage.writeTextSync(file, "failed body");
+			}
+		} finally {
+			hold.resolve();
+		}
+		await title;
+		if (operation === "failed replacement")
+			await expect(storage.drain()).rejects.toThrow("transient backend write failure");
+		else await manager.flush();
+		const actual = backend.files.get(file)!;
+		expect(parseSessionContent(actual).titleSlot?.title).toBe("Confirmed");
+		if (operation === "append") expect(actual).toContain("appended");
+		expect(await storage.readText(file)).toBe(actual);
 		await manager.close();
 	});
 
