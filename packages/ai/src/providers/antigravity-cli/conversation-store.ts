@@ -10,13 +10,62 @@ import type { Ledger, LedgerEntry } from "./reconcile";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
 const FINGERPRINT_PREFIX = "v2:";
-/** Host metadata kept beside a store; copied with it, never read by agy. */
+/** Host metadata kept beside a store, never read by agy. */
 const SIDECARS = [".checkpoints", ".ledger"];
+/** A conversation untouched this long is deleted; resuming its session falls back to a replay. */
+const CONVERSATION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+let sweepEnabled = true;
+
+/** Turn the daily sweep of idle conversations on or off for this process; hosts call it from their settings. */
+export function configureAgyConversationSweep(enabled: boolean): void {
+	sweepEnabled = enabled;
+}
 
 /** Store path of a validated ACP conversation UUID; never accepts path components. */
 export function conversationStorePath(geminiDir: string, id: string): string {
 	if (!UUID.test(id)) throw new Error("Invalid Antigravity CLI conversation id");
 	return path.join(geminiDir, "antigravity-cli", "conversations", `${id}.db`);
+}
+
+/**
+ * Delete conversations no store, WAL or ledger write touched within the retention window, across every
+ * account directory under the agy root. Runs at most once per interval for all processes sharing the root.
+ */
+export async function sweepConversations(root: string, now = Date.now()): Promise<void> {
+	if (!sweepEnabled) return;
+	const marker = path.join(root, "conversations-swept");
+	try {
+		if (now - (await fs.stat(marker)).mtimeMs < SWEEP_INTERVAL_MS) return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	await Bun.write(marker, "");
+	for (const account of await fs.readdir(root, { withFileTypes: true })) {
+		if (!account.isDirectory()) continue;
+		const geminiDir = path.join(root, account.name);
+		let files: string[];
+		try {
+			files = await fs.readdir(path.join(geminiDir, "antigravity-cli", "conversations"));
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		for (const file of files) {
+			const id = file.endsWith(".db") ? file.slice(0, -3) : undefined;
+			if (!id || !UUID.test(id)) continue;
+			const store = conversationStorePath(geminiDir, id);
+			const touched = await Promise.all(
+				["", "-wal", ".ledger"].map(suffix =>
+					fs.stat(`${store}${suffix}`).then(
+						stat => stat.mtimeMs,
+						() => 0,
+					),
+				),
+			);
+			if (now - Math.max(...touched) >= CONVERSATION_TTL_MS) await deleteConversation(geminiDir, id);
+		}
+	}
 }
 
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
