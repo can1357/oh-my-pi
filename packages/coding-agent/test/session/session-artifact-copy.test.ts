@@ -9,9 +9,10 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SESSION_LEASES_KIND } from "@oh-my-pi/pi-coding-agent/session/move-control";
 import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { openJournal, skewPathIdentity } from "../fixtures/open-journal";
 import { writeJsonl } from "../helpers/session-dirs-3";
@@ -115,6 +116,40 @@ async function expectPending<T>(operation: Promise<T>) {
 }
 
 describe("continuation artifacts", () => {
+	it.each(["journal", "adopted draft without a journal"])(
+		"serializes draft consumption, clearing and saving against a peer: %s",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-consuming-draft-");
+			const parent = SessionManager.create(dir.path(), dir.path());
+			const child = SessionManager.create(dir.path(), dir.path());
+			child.adoptArtifactManager(parent.getArtifactManager());
+			const saver = kind === "journal" ? parent : child;
+			try {
+				await saver.saveDraft("first");
+				const file = parent.getSessionFile()!;
+				const peer = await daemon.peer();
+				const claim = { profile: getSessionsDir(), key: `publish:${file}` };
+				expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+				try {
+					await expect(parent.consumeDraft()).rejects.toBeInstanceOf(SessionLockError);
+					await expect(saver.saveDraft("")).rejects.toBeInstanceOf(SessionLockError);
+					await expect(saver.saveDraft("second")).rejects.toBeInstanceOf(SessionLockError);
+				} finally {
+					await peer.call(SESSION_LEASES_KIND, "release", claim);
+				}
+				expect(await parent.consumeDraft()).toBe("first");
+				await saver.saveDraft("second");
+				expect(await parent.consumeDraft()).toBe("second");
+				expect(await parent.consumeDraft()).toBeNull();
+			} finally {
+				await child.close();
+				await parent.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["claim", "revalidation"])(
 		"fences a continuation that loses its %s while staging",
 		async loss => {

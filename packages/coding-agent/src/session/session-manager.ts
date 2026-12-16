@@ -4956,7 +4956,7 @@ export class SessionManager {
 		if (held === false && this.#storage.isSessionClaimLost?.(id)) return false;
 		if (held && (!this.#sessionClaim?.release || this.#storage.isSessionClaimShared?.(id))) return false;
 		if (this.#released) return !this.#storage.isSessionOwnedElsewhere?.(sessionFile);
-		return !this.#continuationReason();
+		return !this.#rewriteContinuationReason();
 	}
 
 	/**
@@ -5462,10 +5462,15 @@ export class SessionManager {
 		const adopted = artifacts === this.#adoptedArtifactManager;
 		if (text.length === 0) {
 			await artifacts.waitForReady?.();
-			const draftPath = artifacts.sessionDir && path.join(artifacts.sessionDir, "draft.txt");
-			if (!draftPath) return;
+			const root = artifacts.sessionDir;
+			if (!root) return;
+			const file = path.join(root, "draft.txt");
+			const storage = this.#storage;
 			try {
-				await this.#storage.unlink(draftPath);
+				if (storage instanceof FileSessionStorage && storage.unlink === FileSessionStorage.prototype.unlink) {
+					if (storage.existsSync(file))
+						storage.withSessionFileLockSync(`${root}.jsonl`, () => fs.unlinkSync(file));
+				} else await storage.unlink(file);
 			} catch (err) {
 				if (!isEnoent(err)) throw err;
 			}
@@ -5489,38 +5494,51 @@ export class SessionManager {
 		}
 		const draftPath = path.join(root, "draft.txt");
 		const journal = `${root}.jsonl`;
-		if (!this.#storage.withSessionFileLockSync || (adopted && !this.#storage.existsSync(journal))) {
+		if (!this.#storage.withSessionFileLockSync) {
 			await this.#storage.writeText(draftPath, text);
 			return;
 		}
 		this.#storage.withSessionFileLockSync(journal, () => {
-			if (!this.#storage.existsSync(journal)) throw new SessionFileMissingError(journal);
+			if (!adopted && !this.#storage.existsSync(journal)) throw new SessionFileMissingError(journal);
 			this.#storage.writeTextSync(draftPath, text);
 		});
+	}
+
+	async #takeDraft(root: string): Promise<string | null> {
+		const storage = this.#storage;
+		const file = path.join(root, "draft.txt");
+		try {
+			if (
+				storage instanceof FileSessionStorage &&
+				storage.unlink === FileSessionStorage.prototype.unlink &&
+				storage.readTextSync === FileSessionStorage.prototype.readTextSync
+			) {
+				if (!storage.existsSync(file)) return null;
+				return storage.withSessionFileLockSync(`${root}.jsonl`, () => {
+					const text = storage.readTextSync(file);
+					fs.unlinkSync(file);
+					return text;
+				});
+			}
+			const text = await storage.readText(file);
+			await storage.unlink(file);
+			return text;
+		} catch (error) {
+			if (isEnoent(error)) return null;
+			throw error;
+		}
 	}
 
 	async consumeDraft(): Promise<string | null> {
 		using _writer = this.#moveWriter.enter();
 		const artifacts = this.#artifactManagerForSession();
 		await artifacts.waitForReady?.();
-		const draftPath = artifacts.sessionDir && path.join(artifacts.sessionDir, "draft.txt");
-		if (!draftPath) return null;
-
-		let draft: string;
-		try {
-			draft = await this.#storage.readText(draftPath);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
-		}
-
-		try {
-			await this.#storage.unlink(draftPath);
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-		}
+		const root = artifacts.sessionDir;
+		if (!root) return null;
+		const draft = await this.#takeDraft(root);
 		if (
-			draftPath === this.#draftPath() &&
+			draft !== null &&
+			path.join(root, "draft.txt") === this.#draftPath() &&
 			this.#entries.every(isDraftOnlyMetadataEntry) &&
 			this.#hasDraftOnlySessionMarker()
 		)
