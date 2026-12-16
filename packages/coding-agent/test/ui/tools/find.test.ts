@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/index";
 import "../../../src/ui/tools/index";
 import { findPresenter } from "../../../src/ui/tools/find";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { toolScreenSuite } from "./presenter-corpus";
 import { plainToolRows } from "./screens";
 
@@ -40,6 +41,33 @@ test("previews of any tool fall back to the generic card when args have the wron
 		call.updateArgs(args);
 		expect(plainToolRows(call, env).join("\n")).toContain(summary);
 	}
+});
+
+test.each(["partial", "unavailable"])("find's %s fallback sends selectable source with its indentation", coverage => {
+	const snippet = "\t  return\trefreshToken(); \t";
+	const call = new ToolCall({ id: "fallback", name: "find", presenter: findPresenter, args: { query: "refresh" } });
+	call.updateResult(
+		{
+			content: [{ type: "text", text: `find ${coverage}\nauth.ts:7  ${snippet}` }],
+			details: { coverage, hits: [], lexicalFallback: [{ rel: "auth.ts", line: 7, snippet }] },
+			isError: coverage === "unavailable",
+		},
+		false,
+	);
+	createRoot(dispose => {
+		try {
+			const root = ToolBlock({ call });
+			if (!isUiNode(root)) throw new Error("Missing find result");
+			const nodes = [root];
+			for (const node of nodes) nodes.push(...node.children());
+			expect(nodes.filter(node => node.kind === "code").map(node => node.props())).toEqual([
+				expect.objectContaining({ path: "auth.ts", start: 7, text: snippet }),
+			]);
+		} finally {
+			dispose();
+			call.dispose();
+		}
+	});
 });
 
 test("find failures use one error prefix", () => {

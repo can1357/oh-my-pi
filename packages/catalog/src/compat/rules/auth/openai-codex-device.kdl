@@ -1,5 +1,6 @@
 auth "openai-codex-device" {
 	name "ChatGPT Plus/Pro (Codex, headless/device)"
+	connected-name "Codex"
 	logo "openai-codex"
 	login "custom" hook="openai-codex-device"
 	refresh {
