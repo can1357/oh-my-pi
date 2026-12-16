@@ -1533,8 +1533,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
 	 */
 	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
-	/** Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again. */
-	readonly #waveQueued = new Set<string>();
+	/**
+	 * Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again.
+	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
+	 */
+	readonly #waveQueued = new Map<string, number>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -4895,7 +4898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					member.id === job.id ||
 					(member.deliveryGroup === job.deliveryGroup &&
 						!this.#waveClaims.has(member.id) &&
-						!this.#waveQueued.has(member.id) &&
+						this.#waveQueued.get(member.id) !== member.generation &&
 						manager.isDeliveryPending(member.id) &&
 						!manager.isDeliverySuppressed(member.id)),
 			)
@@ -4926,10 +4929,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				resolve();
 				continue;
 			}
-			this.#waveQueued.add(entry.jobId);
+			const generation = members[index]!.generation;
+			this.#waveQueued.set(entry.jobId, generation);
 			this.yieldQueue
 				.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
-				.finally(() => this.#waveQueued.delete(entry.jobId))
+				.finally(() => {
+					if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+				})
 				.then(resolve, reject);
 		}
 		// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.

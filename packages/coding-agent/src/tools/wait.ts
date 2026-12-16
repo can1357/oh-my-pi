@@ -819,6 +819,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					startedAtMs,
 					settledAtEntry,
 					heldAtEntry,
+					openWaves: open,
 					elapsedTails:
 						wake === "timeout" && elapsedTails
 							? new Map(elapsedTails.jobs.map(row => [row.jobId, row]))
