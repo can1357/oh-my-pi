@@ -2009,6 +2009,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
+		writer?.assertLease?.();
 		this.#diskEpoch++;
 		const epoch = this.#diskEpoch;
 		this.#writer = undefined;
@@ -2282,6 +2283,7 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
+			this.#writer?.assertLease?.();
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
@@ -2413,6 +2415,7 @@ export class SessionManager {
 			do {
 				if (this.#diskEpoch !== epoch) return false;
 				this.#atomicRewriteDirty = false;
+<<<<<<< HEAD
 				let body: SessionFileBody | undefined;
 				if (sliced) {
 					// Before closing the writer, ordinary appends can still land on the old
@@ -2429,6 +2432,9 @@ export class SessionManager {
 				}
 
 				this.#atomicRewriteFenceEpoch = epoch;
+=======
+				this.#writer?.assertLease?.();
+>>>>>>> 6266b8bba5 (fix(coding-agent): restore the typed-reply lease rework after the main rebase)
 				await this.#closeWriterHandle();
 				if (this.#diskEpoch !== epoch) return false;
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");

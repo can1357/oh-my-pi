@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -593,3 +594,17 @@ export async function smokeTestSessionLeaseWorker(peer: DaemonClient): Promise<v
 		await peer.call(SESSION_LEASES_KIND, "release", params);
 	}
 }
+=======
+async function applyControl(control: MoveControl): Promise<void> {
+	if (control.phase === "freeze") {
+		for (const id of control.ids) {
+			if (heldKeys.get(`session:${id}`)?.rawHolders) {
+				throw new Error(`Session ${id} has an uncooperative session holder`);
+			}
+		}
+	}
+	// Storage loads the move runtime only when a move arrives.
+	const { applyMoveControl }: typeof LiveProjectMove = require("./live-project-move");
+	await applyMoveControl(control);
+}
+>>>>>>> 6266b8bba5 (fix(coding-agent): restore the typed-reply lease rework after the main rebase)
