@@ -32,8 +32,6 @@ export interface JsExecutorOptions {
 	idleTimeoutMs?: number;
 	onChunk?: (chunk: string) => Promise<void> | void;
 	onStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
@@ -175,7 +173,6 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			},
 			runState: {
 				signal,
-				onReply: options.onReply,
 				onFileChange: options.onFileChange,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,

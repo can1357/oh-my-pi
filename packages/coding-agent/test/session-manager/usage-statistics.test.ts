@@ -148,4 +148,64 @@ describe("SessionManager usage statistics", () => {
 		expect(stats).toMatchObject({ input: 1, cacheRead: 300, totalTokens: 5_942, orchestrationInput: 5_629 });
 		expect(stats.cost).toBeCloseTo(14.629, 8);
 	});
+
+	it("isolates own assistant cache counters from auxiliary model_usage and subagent task rollups", () => {
+		const session = SessionManager.inMemory();
+		const turn1 = appendAssistant(
+			session,
+			usage({ input: 200, output: 10, cacheRead: 750, cacheWrite: 50, totalTokens: 1_010, total: 0.1 }),
+		);
+		// Auxiliary judge/classifier call with 0% cache hit
+		session.appendModelUsage(
+			{
+				...modelUsage,
+				usage: usage({ input: 500, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 510, total: 0.01 }),
+			},
+			{ sessionId: session.getSessionId(), parentId: turn1 },
+		);
+		// Completed subagent task result with 0% cache hit
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: "task_cache_1",
+			toolName: "task",
+			content: [{ type: "text", text: "done" }],
+			details: {
+				usage: usage({ input: 500, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 520, total: 0.05 }),
+			},
+			isError: false,
+			timestamp: 4,
+		});
+
+		// Total accounting stays intact for billing and /usage.
+		expect(session.getUsageStatistics()).toMatchObject({ input: 1_200, cacheRead: 750, cacheWrite: 50 });
+		// Assistant-only cache counters stay at 750 / (750 + 50 + 200) = 75.00%.
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 200, cacheRead: 750, cacheWrite: 50 });
+	});
+
+	it("scopes assistant cache counters to the active branch after compaction and reset boundaries", () => {
+		const session = SessionManager.inMemory();
+		const first = appendAssistant(
+			session,
+			usage({ input: 100_000_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 100_000_100 }),
+		);
+		session.appendCompaction("compacted", undefined, first, 100_000);
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 0, cacheRead: 0, cacheWrite: 0 });
+
+		const postCompaction = appendAssistant(
+			session,
+			usage({ input: 100, output: 10, cacheRead: 900, cacheWrite: 0, totalTokens: 1_010 }),
+		);
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 100, cacheRead: 900, cacheWrite: 0 });
+
+		// Branching back to pre-compaction entry switches the active-branch counters cleanly.
+		session.branch(first);
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 100_000_000, cacheRead: 0, cacheWrite: 0 });
+
+		// Returning to the post-compaction leaf and adding a reset boundary clears the window again.
+		session.branch(postCompaction);
+		session.appendResetBoundary();
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 0, cacheRead: 0, cacheWrite: 0 });
+		appendAssistant(session, usage({ input: 50, output: 5, cacheRead: 450, cacheWrite: 0, totalTokens: 505 }));
+		expect(session.getAssistantCacheStatistics()).toEqual({ input: 50, cacheRead: 450, cacheWrite: 0 });
+	});
 });

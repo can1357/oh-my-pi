@@ -236,8 +236,8 @@ keeping the conversation you can see.
   abort it first.
 - Closes every cached provider-session state entry (server-side conversation /
   prompt-cache handles) and reports how many were pruned.
-- Mints a fresh provider session id, re-keys memory state, and invalidates the
-  append-only context so the next turn rebuilds from the local conversation.
+- Mints a fresh provider session id and re-keys memory state, so the next turn
+  rebuilds from the local conversation.
 - Leaves the local transcript, session file, and OMP session-manager identity
   unchanged; the provider-facing `AgentSession.sessionId` changes.
 
@@ -260,9 +260,9 @@ command aborts it and waits for it to stop before resetting.
   state, checkpoint/rewind and deferred tool state, and session-stop
   continuation state. It also cancels this agent's queued continuation work and
   async bash/task jobs.
-- Rotates provider-side session state, re-primes advisors, invalidates
-  append-only model context, and resets memory promotion so the next turn
-  rebuilds from the base system prompt and current project instructions.
+- Rotates provider-side session state, re-primes advisors, and resets memory
+  promotion so the next turn rebuilds from the base system prompt and current
+  project instructions.
 - Retains the session id, title, cwd, model, settings, active plan path, and
   transcript file.
 - Appends `reset_boundary` through the normal persistence pipeline. For an
@@ -390,7 +390,7 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - Like the whole-session fork, it is rejected while vibe mode is active.
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
-- When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
+- When `entryId` sits inside an assistant tool-call batch, the fork keeps the batch's recorded results on the active branch, never a sibling answer or a result beyond the current leaf. For an entry outside the active branch, the fork follows the newest recorded results. Selecting a particular result explicitly keeps that result.
 - The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), rebuilt agent messages, then `session_branch` with reason `"fork"`.
 - The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
