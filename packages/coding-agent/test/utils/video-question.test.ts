@@ -231,6 +231,19 @@ describe("askVideoQuestion", () => {
 		expect(stub.calls[0]!.options.reasoning).toBeDefined();
 	});
 
+	it("runs with the thinking level of the ordered video role entry that matched", async () => {
+		const roleSession = session([vertex, aiStudio], {
+			video: "google/gemini-missing:high,google/gemini-3.8-flash:low",
+		});
+		const resolved = resolveVideoQuestionModel(roleSession);
+		expect(`${resolved.model.provider}/${resolved.model.id}`).toBe("google/gemini-3.8-flash");
+		const stub = completion(geminiPayload);
+		await askVideoQuestion(roleSession, resolved, youtube({ start: 0, end: 10 }), "What happens?", undefined, {
+			completeImpl: stub.fn,
+		});
+		expect(stub.calls[0]!.options.reasoning).toBe("low");
+	});
+
 	it("counts probing an unclipped local video's length against the question timeout", async () => {
 		const clip = path.join(testDir, "slow.mp4");
 		await Bun.write(clip, new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]));
