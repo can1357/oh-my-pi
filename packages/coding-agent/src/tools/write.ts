@@ -136,6 +136,13 @@ async function assertNotReadSelectorMisfire(target: string, content: string, cwd
 	await assertNotEmptySelectorWrite(target, content, isMissing);
 }
 
+/** Shell-valid erase command for the session's configured shell (cmd.exe lacks `truncate` and POSIX quoting). */
+function shellEraseCommand(shellPath: string, absolutePath: string): string {
+	return path.basename(shellPath).toLowerCase() === "cmd.exe"
+		? `type nul > "${absolutePath}"`
+		: `truncate -s 0 ${quotePosixArgument(absolutePath)}`;
+}
+
 const writeSchema = type({
 	path: "string",
 	content: "string",
@@ -752,10 +759,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (existing?.isFile() && existing.size > 0 && cleanContent.length === 0) {
 				// cmd.exe lacks `truncate` and POSIX single quotes do not quote a Windows path.
 				// `type nul >` is the cmd.exe idiom for emptying a file.
-				const eraseCommand =
-					path.basename(this.session.settings.getShellConfig().shell).toLowerCase() === "cmd.exe"
-						? `type nul > "${absolutePath}"`
-						: `truncate -s 0 ${quotePosixArgument(absolutePath)}`;
+				const eraseCommand = shellEraseCommand(this.session.settings.getShellConfig().shell, absolutePath);
 				throw new ToolError(
 					`Refusing to overwrite '${displayPath}' with empty content: the file holds ${existing.size} bytes, and erasing it cannot be undone here. To empty the file on purpose, run \`${eraseCommand}\` through bash.`,
 				);
