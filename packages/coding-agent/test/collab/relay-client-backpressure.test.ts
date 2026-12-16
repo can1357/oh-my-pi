@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { generateRoomKey, importRoomKey, open, seal } from "../../src/collab/crypto";
 import { type CollabFrame, packEnvelope, unpackEnvelope } from "../../src/collab/protocol";
 import { CollabSocket } from "../../src/collab/relay-client";
+import { exactChargeErrorFrame } from "./helpers/exact-charge-frame";
 
 const ORIGINAL_WEBSOCKET = globalThis.WebSocket;
 const HIGH_WATER_MARK = 64 * 1024;
@@ -13,8 +14,6 @@ const RETIREMENT_CAP = 256;
 const PEER_SHARE = 32;
 const GREEDY = 1;
 const MiB = 1024 * 1024;
-/** `PENDING_SEND_OVERHEAD_BYTES` in relay-client.ts. */
-const SEND_OVERHEAD = 1024;
 
 let instances: BackpressuredWebSocket[] = [];
 let initialBufferedAmount = 0;
@@ -267,8 +266,7 @@ describe("CollabSocket send budget", () => {
 			({ t: "event", event: { type: "notice", level: "info", message } }) as CollabFrame;
 		const advise = (message: string) => socket.broadcastAdvisory(notice(message), () => dropped.push(message));
 		// Each filler is charged exactly 1 MiB: fifteen fit beside the advisory, the sixteenth only once it is gone.
-		const wrapper = Buffer.byteLength(JSON.stringify({ t: "error", message: "" }));
-		const filler = { t: "error", message: "x".repeat(MiB - SEND_OVERHEAD - wrapper) } as CollabFrame;
+		const filler = exactChargeErrorFrame(MiB);
 		socket.send({ t: "error", message: "head" });
 		expect(advise("displaced")).toBe(true);
 		for (let i = 0; i < 15; i++) expect(socket.send(filler)).toBe(true);
