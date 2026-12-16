@@ -5,11 +5,12 @@
 ### Added
 
 - Added an `envRemove` option to `getShellConfig()`: the listed names (none when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env, and `DEFAULT_ENV_DENYLIST` exports the provider API keys the Python kernel withholds ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+## [19.7.0] - 2026-12-15
 
 ### Fixed
 
-- `patchInputPaths` now reads apply_patch payloads wrapped in `<<EOF` … `EOF` or with an indented first file header, and skips header-shaped context lines inside an update ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
-- esbuild can now bundle `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed `patchInputPaths` to recognize affected files in `apply_patch` input wrapped in an `EOF` heredoc or starting with an indented file header, without mistaking patch context lines for file headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.6.0] - 2026-12-12
 
