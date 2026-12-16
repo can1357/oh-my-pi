@@ -534,6 +534,7 @@ function faceEnv(threads: FleetView): MessageFaceEnv {
 			throw error;
 		},
 		imageLinks: () => undefined,
+		audioFile: () => undefined,
 		skillPath: () => undefined,
 		actions: () => false,
 		hour12: () => undefined,
