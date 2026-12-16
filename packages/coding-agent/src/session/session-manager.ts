@@ -2159,6 +2159,10 @@ export class SessionManager {
 		return to;
 	}
 
+	#acceptsDiskReceipt(epoch: number): boolean {
+		return epoch === this.#diskEpoch || (this.#released && epoch + 1 === this.#diskEpoch);
+	}
+
 	#scheduleDiskWork(work: () => Promise<void>, options: DiskQueueOptions = {}): Promise<void> {
 		const epoch = options.epoch ?? this.#diskEpoch;
 		const scheduled = this.#diskTail
@@ -2170,6 +2174,7 @@ export class SessionManager {
 			});
 
 		const reported = scheduled.catch(err => {
+			if (!options.ignoreEpoch && !this.#acceptsDiskReceipt(epoch)) throw err;
 			throw this.#noteDiskFailure(err);
 		});
 		this.#diskTail = reported.catch(() => undefined);
@@ -2439,11 +2444,14 @@ export class SessionManager {
 
 		if (this.#writer?.isOpen()) return this.#writer;
 
+		const epoch = this.#diskEpoch;
 		this.#writer = this.#storage.openWriter(this.#sessionFile, {
 			flags: "a",
 			appendExistingOnly: true,
 			managed: true,
-			onError: err => this.#noteDiskFailure(err),
+			onError: err => {
+				if (this.#acceptsDiskReceipt(epoch)) this.#noteDiskFailure(err);
+			},
 		});
 		return this.#writer;
 	}
@@ -3192,7 +3200,8 @@ export class SessionManager {
 	#appendAndConfirm(writer: SessionStorageWriter, text: string): void {
 		const id = this.#sessionId;
 		const file = this.#sessionFile;
-		const current = () => id === this.#sessionId && file === this.#sessionFile;
+		const epoch = this.#diskEpoch;
+		const current = () => this.#acceptsDiskReceipt(epoch) && id === this.#sessionId && file === this.#sessionFile;
 		writer.appendSync?.(text);
 		const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
 		void confirmed
@@ -3256,7 +3265,8 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		} else if (await this.#updateTitleSlot(entry, update)) return;
 		if (this.#released && this.#sessionFile && !this.#landedRewriteHolds(this.#sessionFile, entry)) {
-			this.#noteDiskFailure(new Error("Session title changes were not saved before the journal was sealed."));
+			if (this.#storage.defersSyncPublish) this.#sealSupersededWaitingEntries = true;
+			else this.#noteDiskFailure(new Error("Session title changes were not saved before the journal was sealed."));
 		}
 	}
 
@@ -3671,6 +3681,8 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
+		this.#diskEpoch++;
+		this.#landedRewrite = undefined;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -5410,7 +5422,8 @@ export class SessionManager {
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
-		if (this.#released && this.#diskFailure) return false;
+		if (this.#index.get(entry.id) !== entry) return false;
+		if (this.#released && (this.#diskFailure || this.#sealSupersededWaitingEntries)) return false;
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.

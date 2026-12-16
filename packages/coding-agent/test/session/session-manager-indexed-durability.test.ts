@@ -111,6 +111,46 @@ async function setup(materialize: boolean) {
 }
 
 describe("SessionManager + indexed backend durability", () => {
+	it("repairs an indexed title superseded by sealing without reporting a false failure", async () => {
+		const { backend, manager, sessionFile } = await setup(true);
+		const errors: Error[] = [];
+		manager.onPersistenceError(error => errors.push(error));
+		const renaming = manager.setSessionName("last title", "user");
+		manager.seal();
+		expect(await renaming).toBe(false);
+		await manager.close();
+		const body = parseSessionContent(backend.files.get(sessionFile)!);
+		expect(body.titleSlot?.title).toBe("last title");
+		expect(body.entries.filter(entry => entry.type === "title_change")).toHaveLength(1);
+		expect(errors).toEqual([]);
+	});
+
+	it.each([false, true])(
+		"a rejected append to a rolled back session does not poison the restored writer (sealed: %s)",
+		async sealed => {
+			const { backend, manager, storage, user, sessionFile, expectDurable } = await setup(true);
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			const snapshot = manager.captureState();
+			backend.failAppends = 1;
+			user("abandoned turn");
+			manager.restoreState(snapshot);
+			if (sealed) manager.seal();
+			await expect(storage.drain()).rejects.toThrow("transient backend append failure");
+			await manager.flush();
+			expect(errors).toEqual([]);
+			if (sealed) {
+				await manager.close();
+				expect(backend.files.get(sessionFile)).not.toContain("abandoned turn");
+				return;
+			}
+			user("restored turn");
+			await manager.flush();
+			expect(backend.files.get(sessionFile)).not.toContain("abandoned turn");
+			await expectDurable("restored turn");
+		},
+	);
+
 	it("keeps the confirmed size after restoring a pending snapshot", async () => {
 		const { backend, manager, assistant, settle, expectDurable } = await setup(false);
 		const gate = Promise.withResolvers<void>();

@@ -132,6 +132,57 @@ describe("queued session titles across lease loss", () => {
 		}
 	});
 
+	it("does not run an outgoing queued title against a restored journal", async () => {
+		const manager = SessionManager.create(dirs.cwd);
+		await manager.ensureOnDisk();
+		const snapshot = manager.captureState();
+		const restored = manager.getSessionFile()!;
+		const original = await Bun.file(restored).text();
+		await manager.newSession();
+		const renamed = manager.setSessionName("abandoned", "user");
+		manager.restoreState(snapshot);
+		try {
+			expect(await renamed).toBe(false);
+			await manager.flush();
+			expect(await Bun.file(restored).text()).toBe(original);
+			expect(manager.getSessionName()).not.toBe("abandoned");
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("an old write failure cannot poison the session restored while it was in flight", async () => {
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dirs.cwd, undefined, storage);
+		await manager.ensureOnDisk();
+		const snapshot = manager.captureState();
+		await manager.newSession();
+		const writing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = storage.writeLinesAtomic.bind(storage);
+		storage.writeLinesAtomic = async () => {
+			writing.resolve();
+			await release.promise;
+			throw new Error("abandoned write failed");
+		};
+		const pending = manager.rewriteEntries();
+		try {
+			await writing.promise;
+			manager.restoreState(snapshot);
+			storage.writeLinesAtomic = original;
+			release.resolve();
+			await expect(pending).rejects.toThrow("abandoned write failed");
+			await manager.flush();
+			expect(await manager.setSessionName("restored title", "user")).toBe(true);
+			expect(parseSessionContent(await Bun.file(snapshot.sessionFile!).text()).titleSlot?.title).toBe(
+				"restored title",
+			);
+		} finally {
+			release.resolve();
+			await manager.close().catch(() => undefined);
+		}
+	});
+
 	it("acknowledges a full title rewrite sealed after publication", async () => {
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dirs.cwd, undefined, storage);
