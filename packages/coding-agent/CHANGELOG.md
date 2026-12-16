@@ -9,6 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Speculative subagent launches use less CPU while processing large streamed `task` batches ([#23157](https://github.com/can1357/oh-my-pi/pull/23157) by [@zzboat](https://github.com/zzboat)).
 
 ### Added
 
