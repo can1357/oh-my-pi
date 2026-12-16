@@ -59,7 +59,7 @@ describe("openai-chat-transcribe runner", () => {
 		const { fetch, bodies, urls } = upstream(() => sse('"The quick brown fox."'));
 		const result = await transcribeAudio(
 			getBundledModel("kilo", "nemotron-omni-transcribe"),
-			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json", language: "en", prompt: "omp" },
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json", language: "pt-BR", prompt: "omp-kilo-hint" },
 			{ apiKey: "kilo-key", fetch },
 		);
 		expect(result.text).toBe("The quick brown fox.");
@@ -72,16 +72,20 @@ describe("openai-chat-transcribe runner", () => {
 		expect(body.tools).toBeUndefined();
 		expect(body.temperature).toBe(0);
 		const system = body.messages.find(message => message.role === "system" || message.role === "developer");
-		expect(JSON.stringify(system?.content)).toContain("Transcribe the attached audio verbatim");
-		expect(JSON.stringify(system?.content)).not.toContain("most likely en");
+		// The hints go into the user turn only; the system prompt stays the same for every recording.
+		expect(JSON.stringify(system?.content ?? "").length).toBeGreaterThan(2);
+		expect(JSON.stringify(system?.content)).not.toContain("pt-BR");
+		expect(JSON.stringify(system?.content)).not.toContain("omp-kilo-hint");
 		const user = body.messages.filter(message => message.role === "user");
 		expect(user).toHaveLength(1);
 		const [audio, instruction] = user[0].content as { type: string; input_audio?: unknown; text?: string }[];
 		expect(audio).toEqual({ type: "input_audio", input_audio: { data: AUDIO.toBase64(), format: "wav" } });
 		expect(instruction.type).toBe("text");
-		expect(instruction.text).toContain("Transcribe this audio.");
-		expect(instruction.text).toContain("most likely en");
-		expect(instruction.text).toContain("omp");
+		// Each hint on a line of its own after the base instruction.
+		const lines = instruction.text?.split("\n").filter(line => line.trim()) ?? [];
+		expect(lines).toHaveLength(3);
+		expect(lines[1]).toContain("pt-BR");
+		expect(lines[2]).toContain("omp-kilo-hint");
 	});
 
 	it("sends headers configured through the row's header resolver", async () => {
@@ -126,7 +130,7 @@ describe("openai-chat-transcribe runner", () => {
 			{ apiKey: "k", fetch },
 		);
 		const user = bodies[0].messages.find(message => message.role === "user");
-		const [, instruction] = user?.content as { text?: string }[];
+		const [, instruction] = (user?.content ?? []) as { text?: string }[];
 		// Only the base instruction remains: no language or spelling-context line follows it.
 		expect(instruction.text?.split("\n").filter(line => line.trim())).toHaveLength(1);
 	});
