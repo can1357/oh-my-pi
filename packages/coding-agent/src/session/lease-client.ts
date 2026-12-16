@@ -357,9 +357,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
-	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
-	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const target = daemonTarget();
 			const client = bridge(target);
