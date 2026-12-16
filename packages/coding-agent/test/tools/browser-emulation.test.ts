@@ -61,6 +61,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser device, network, media, and clipbo
 			const deviceNames = (await call("devices")) as string[];
 			expect(deviceNames).toContain("iPhone 14");
 
+			const readLocale = () =>
+				run("return await tab.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale)");
+			await call("emulate", [{ locale: "de-DE" }]);
+			expect(await readLocale()).toBe("de-DE");
+			await call("emulate", [{ locale: null }]);
+			expect(await readLocale()).toBe("en-US");
+
 			const mediaState = await call("emulate", [{ colorScheme: "dark" }]);
 			expect(mediaState).toMatchObject({ colorScheme: "dark" });
 			expect(await run("return await tab.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches)")).toBe(

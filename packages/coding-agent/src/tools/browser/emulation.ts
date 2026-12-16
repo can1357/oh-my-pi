@@ -99,6 +99,7 @@ export class BrowserEmulationController {
 	readonly #devices: Readonly<Record<string, Device>>;
 	readonly #networkConditions: Readonly<Record<string, NetworkConditions>>;
 	readonly #baseUserAgent: string;
+	readonly #baseLocale?: string;
 	readonly #state: BrowserEmulateOptions = {};
 	readonly #permissionsByOrigin = new Map<string, Set<Permission>>();
 	#clipboardShim: string | undefined;
@@ -114,11 +115,13 @@ export class BrowserEmulationController {
 		devices: Readonly<Record<string, Device>>,
 		networkConditions: Readonly<Record<string, NetworkConditions>>,
 		baseUserAgent: string,
+		baseLocale?: string,
 	) {
 		this.#page = page;
 		this.#devices = devices;
 		this.#networkConditions = networkConditions;
 		this.#baseUserAgent = baseUserAgent;
+		this.#baseLocale = baseLocale;
 		page.on("framenavigated", this.#navigationHandler);
 	}
 
@@ -177,7 +180,7 @@ export class BrowserEmulationController {
 		if (hasOwn(state, "headers")) await page.setExtraHTTPHeaders(state.headers ?? {});
 		if (hasOwn(state, "credentials")) await page.authenticate(state.credentials);
 		if (hasOwn(state, "timezone")) await page.emulateTimezone(state.timezone ?? undefined);
-		if (hasOwn(state, "locale")) await page.emulateLocale(state.locale ?? undefined);
+		if (hasOwn(state, "locale")) await page.emulateLocale(state.locale ?? this.#baseLocale);
 		if (hasOwn(state, "cpuThrottling")) await page.emulateCPUThrottling(state.cpuThrottling);
 	}
 
