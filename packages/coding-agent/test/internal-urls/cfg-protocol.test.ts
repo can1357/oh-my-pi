@@ -245,6 +245,15 @@ describe("CfgProtocolHandler", () => {
 			url: "cfg://advisor/enabled/save",
 			content: "true",
 		},
+		// A `null` on the group unsets every setting in it, above a project value.
+		{
+			name: "value under a null group",
+			setting: cfgAdvisorEnabled,
+			overlay: { advisor: null },
+			project: { advisor: { enabled: true } },
+			url: "cfg://advisor/enabled/save",
+			content: "true",
+		},
 		// The saved rule equals the default list's last entry, so the default's suffix must not read as a merge.
 		{
 			name: "prepending list",
@@ -253,28 +262,46 @@ describe("CfgProtocolHandler", () => {
 			url: "cfg://bashInterceptor/patterns/save",
 			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
 		},
-	])("reports a saved $name an overlay's null keeps at the default", async ({ setting, overlay, url, content }) => {
-		await using dir = TempDir.createSync("omp-cfg-null-overlay-");
-		const overlayPath = path.join(dir.path(), "overlay.yml");
-		await Bun.write(overlayPath, YAML.stringify(overlay));
-		// Ambient overlays would join the layers under test.
-		const previousConfigFiles = process.env.PI_CONFIG_FILES;
-		delete process.env.PI_CONFIG_FILES;
-		const settings = await Settings.loadIsolated({
-			cwd: dir.path(),
-			agentDir: path.join(dir.path(), "agent"),
-			configFiles: [overlayPath],
-		}).finally(() => {
-			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
-			else process.env.PI_CONFIG_FILES = previousConfigFiles;
-		});
-		const asked = captureApproval(settings);
+		// The project `null` drops the global entries the overlay's rule would otherwise go in front of.
+		{
+			name: "prepending list over a project null",
+			setting: cfgBashInterceptorPatterns,
+			overlay: {
+				bashInterceptor: { patterns: [{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." }] },
+			},
+			project: { bashInterceptor: { patterns: null } },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+	])(
+		"names the overlay that keeps a saved $name from taking effect",
+		async ({ setting, overlay, project, url, content }) => {
+			await using dir = TempDir.createSync("omp-cfg-null-overlay-");
+			const cwd = path.join(dir.path(), "project");
+			const overlayPath = path.join(dir.path(), "overlay.yml");
+			await Bun.write(overlayPath, YAML.stringify(overlay));
+			if (project) await Bun.write(path.join(cwd, ".omp", "config.yml"), YAML.stringify(project));
+			// Ambient overlays would join the layers under test.
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			delete process.env.PI_CONFIG_FILES;
+			const settings = await Settings.loadIsolated({
+				cwd,
+				agentDir: path.join(dir.path(), "agent"),
+				configFiles: [overlayPath],
+			}).finally(() => {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			});
+			const asked = captureApproval(settings);
+			// The save does not change what this process sees.
+			const before = setting.get(settings);
 
-		const shadowed = await write(url, content, settings);
-		expect(asked[0]?.shadowedBy).toContain("--config overlay");
-		expect(shadowed.details?.cfg?.effective).toBeDefined();
-		expect(setting.get(settings)).toEqual(setting.default);
-	});
+			const shadowed = await write(url, content, settings);
+			expect(asked[0]?.shadowedBy).toContain("--config overlay");
+			expect(shadowed.details?.cfg?.effective).toBeDefined();
+			expect(setting.get(settings)).toEqual(before);
+		},
+	);
 
 	it("reports a saved bash.patterns list as applied under project rules that prepend to it", async () => {
 		await using dir = TempDir.createSync("omp-cfg-merged-list-");

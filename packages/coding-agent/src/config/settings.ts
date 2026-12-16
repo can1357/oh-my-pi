@@ -229,6 +229,17 @@ function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
 	return current;
 }
 
+/** Whether `obj` sets the value at `segments`: a value, or a `null` on it or on a group above it, which unsets it. */
+function holdsPath(obj: RawSettings, segments: readonly string[]): boolean {
+	let current: unknown = obj;
+	for (const segment of segments) {
+		if (current === null) return true;
+		if (current === undefined || typeof current !== "object") return false;
+		current = (current as Record<string, unknown>)[segment];
+	}
+	return current !== undefined;
+}
+
 /**
  * Set a nested value in an object by path segments.
  * Creates intermediate objects as needed, replacing whatever non-record (a malformed `[]` included) is in the way.
@@ -1331,16 +1342,16 @@ export class Settings {
 	}
 
 	/**
-	 * Highest layer above the global config that holds `setting`, with a value or with a `null` that
-	 * unsets it; `undefined` when none does. Unlike {@link getProvenance}, a `null` names its layer
-	 * instead of reading as the default. A list that merges keeps the global entries under a layer that
-	 * holds entries of its own.
+	 * Highest layer above the global config that holds `setting`: a value, or a `null` on it or on a
+	 * group above it, which unsets it; `undefined` when none does. Unlike {@link getProvenance}, a `null`
+	 * names its layer instead of reading as the default. A list that merges keeps the global entries
+	 * under a layer that holds entries of its own.
 	 */
 	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
 		const segments = setting.segments;
-		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
-		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
-		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
+		if (holdsPath(this.#overrides, segments)) return "runtime";
+		if (holdsPath(this.#configOverlay, segments)) return "overlay";
+		if (holdsPath(projectLayerForMerge(this.#project), segments)) return "project";
 		return undefined;
 	}
 

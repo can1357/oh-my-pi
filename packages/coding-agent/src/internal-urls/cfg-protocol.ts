@@ -290,12 +290,10 @@ function shadowingLayer(
 	above: readonly SettingProvenance[],
 ): SettingProvenance | undefined {
 	const provenance = setting.provenance(settings);
-	const nulledBy = provenance === "default" ? settings.globalShadowedBy(setting) : undefined;
-	const owner = nulledBy ?? provenance;
+	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
-	// A `null` replaces a merged list, so only a layer that configures entries keeps the global ones.
-	if (!nulledBy && keepsGlobalListEntries(setting, owner, effective, value)) return undefined;
+	if (keepsGlobalListEntries(setting, settings, owner, effective, value)) return undefined;
 	if (!isRecord(value) || !isRecord(effective)) {
 		return Bun.deepEquals(effective, value) ? undefined : owner;
 	}
@@ -326,7 +324,10 @@ function saveShadowingLayer(
 	const owner = setting.provenance(persistent);
 	const effective = setting.get(persistent);
 	const global = globalValue(setting, persistent);
-	if (above.includes(owner) && keepsGlobalListEntries(setting, owner, effective, global ?? setting.default)) {
+	if (
+		above.includes(owner) &&
+		keepsGlobalListEntries(setting, persistent, owner, effective, global ?? setting.default)
+	) {
 		return undefined;
 	}
 	if (owner === "env" || !above.includes(owner) || !isRecord(value) || !isRecord(effective)) {
@@ -344,16 +345,18 @@ function saveShadowingLayer(
 /**
  * Whether the project or `--config` overlay list that owns `setting` keeps `globalList` in effect:
  * a `merge: "prepend" | "append"` list adds its own entries around the global ones instead of
- * replacing them, unless it configures an empty list.
+ * replacing them, unless a layer above the global config replaces it with an empty list or `null`.
  */
 function keepsGlobalListEntries(
 	setting: AnySetting,
+	settings: Settings,
 	owner: SettingProvenance,
 	effective: unknown,
 	globalList: unknown,
 ): boolean {
 	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
 	if ((owner !== "project" && owner !== "overlay") || (merge !== "prepend" && merge !== "append")) return false;
+	if (settings.listReplacedBy(setting)) return false;
 	if (!Array.isArray(effective) || !Array.isArray(globalList) || effective.length <= globalList.length) return false;
 	const offset = merge === "prepend" ? effective.length - globalList.length : 0;
 	return globalList.every((entry, index) => Bun.deepEquals(effective[offset + index], entry));

@@ -63,14 +63,16 @@ describe("config CLI schema coverage", () => {
 	});
 
 	it.each([
-		{ overlay: "false", value: "true" },
+		{ name: "a value", overlay: "compaction:\n  enabled: false\n", value: "true" },
 		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the saved value.
-		{ overlay: "null", value: "false" },
+		{ name: "a null", overlay: "compaction:\n  enabled: null\n", value: "false" },
+		// A `null` on the group unsets every setting in it.
+		{ name: "a null group", overlay: "compaction: null\n", value: "false" },
 	])(
-		"reports the value written to config.yml and the overlay $overlay that still overrides it",
+		"reports the value written to config.yml and the overlay that still overrides it with $name",
 		async ({ overlay, value }) => {
 			const overlayPath = path.join(agentDir(), "overlay.yml");
-			await Bun.write(overlayPath, `compaction:\n  enabled: ${overlay}\n`);
+			await Bun.write(overlayPath, overlay);
 			const previousConfigFiles = process.env.PI_CONFIG_FILES;
 			process.env.PI_CONFIG_FILES = overlayPath;
 			try {
