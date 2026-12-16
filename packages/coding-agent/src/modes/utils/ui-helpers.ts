@@ -344,15 +344,16 @@ export function imageLinksForMessage(
  * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
  * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
  * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
- * turn did end. The reminder is saved only when the rerun starts, so a trailing aborted reply is rewound
- * while the session's rewind is still `pending`.
+ * turn did end. A voice turn saved while the rerun waits is display-only and is looked past. The reminder is
+ * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's rewind is
+ * still `pending`.
  */
 function rewoundByStreamRule(messages: readonly AgentMessage[], index: number, pending: boolean): boolean {
 	const reply = messages[index];
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
-		if (message.role === "toolResult" || message.role === "developer") continue;
+		if (message.role === "toolResult" || message.role === "developer" || isLiveTranscriptMessage(message)) continue;
 		return (
 			message.role === "custom" &&
 			message.customType === "ttsr-injection" &&
@@ -900,12 +901,9 @@ export class UiHelpers {
 				// A rewound reply's run goes on in its rerun, as on the live path; if none follows, the turn
 				// closes on it (a clipped replay that missed the run's start shows no totals there either).
 				// The session's pending rewind is the live branch's: a replica (any branch, no controller to
-				// settle it later) does not take it.
-				const rewound = rewoundByStreamRule(
-					messages,
-					i,
-					!replica && ctx.viewSession.isStreaming && ctx.viewSession.isTtsrAbortPending,
-				);
+				// settle it later) does not take it. It holds between a scheduled continuation's loops too,
+				// while nothing streams and the rerun is still due.
+				const rewound = rewoundByStreamRule(messages, i, !replica && ctx.viewSession.isTtsrAbortPending);
 				const turnSummary = turnUsage.add(
 					message,
 					rewound
@@ -1062,8 +1060,8 @@ export class UiHelpers {
 			}
 		}
 		flushPendingUsage();
-		// An idle transcript has no rerun coming; a streaming one may still bring it.
-		if (!ctx.viewSession.isStreaming) turnUsage.settleRewound();
+		// An idle transcript has no rerun coming; a streaming one, or a pending rewind's, may still bring it.
+		if (!ctx.viewSession.isStreaming && !ctx.viewSession.isTtsrAbortPending) turnUsage.settleRewound();
 
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.

@@ -239,6 +239,40 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
 	});
+	it("looks past a voice turn saved between a TTSR-rewound reply and its reminder", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+				// A voice turn that finished while the rerun was delayed: display-only, outside the run.
+				{
+					role: "custom",
+					customType: "live-transcript",
+					content: "still there?",
+					display: true,
+					excludeFromContext: true,
+					details: "user",
+					timestamp: AT + 1_200,
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("final", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+	});
 	it("closes the turn on a TTSR-rewound reply whose rerun never came", () => {
 		const render = (after: AgentMessage[]) => {
 			const ctx = createInteractiveModeContext();
@@ -457,6 +491,22 @@ describe("rebuilt transcript turn footers", () => {
 			// already counts both requests.
 			ctx.shell.transcript.clear();
 			helpers.renderSessionContext(runningTurn);
+			expect(footers()).toEqual([]);
+
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		});
+
+		it("keeps the turn open when a scheduled continuation's loop ended before the rewind's rerun", async () => {
+			// The aborted continuation returned and released its bracket; the coordinator's retry is still due.
+			const ctx = createInteractiveModeContext({ session: { isStreaming: false, isTtsrAbortPending: true } });
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			controller.resetTranscriptAnchors();
+			helpers.renderSessionContext({ messages: runningTurn.messages.slice(0, -1) } as unknown as SessionContext);
 			expect(footers()).toEqual([]);
 
 			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
