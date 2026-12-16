@@ -104,18 +104,15 @@ function reportText({ cachedTokens, promptTokens }: PromptCacheReport): string {
 	return `read ${read} of ~${formatNumber(promptTokens)} from cache`;
 }
 
-/**
- * How the `cache` marker shows `status`. An entry under a tracked lifetime, or a known invalidation, shows its
- * state. Otherwise omp cannot tell whether the provider still holds the prefix, so it shows what the last reply
- * read: `cached` after a read, `uncached` after none, `unverified` when the reply reported no usage.
- */
+/** The three states of the `cache` marker. */
 export type PromptCacheLook = "cached" | "uncached" | "unverified";
 
 /** Whether `status` is decided by a known invalidation or a tracked lifetime rather than the last reply's report. */
 function knownState(status: PromptCacheStatus): boolean {
-	return status.reason !== undefined || status.ttlMs !== undefined;
+	return status.reason !== undefined || status.expiresAt !== undefined;
 }
 
+/** Show known invalidations and tracked expiry first; otherwise show the last reply's cache read, if reported. */
 export function promptCacheLook(status: PromptCacheStatus): PromptCacheLook {
 	if (knownState(status)) return status.state === "warm" ? "cached" : "uncached";
 	if (!status.lastReply) return "unverified";
@@ -144,15 +141,15 @@ export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): read
 
 /** The `/session` rows, in display order; times say how long ago or ahead of `nowMs` they are. */
 export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): PromptCacheDetailRow[] {
-	const untracked = status.ttlMs === undefined;
+	const { expiresAt, ttlMs, lastReply } = status;
+	const untracked = expiresAt === undefined;
 	const tier: PromptCacheDetailRow = {
 		label: "Tier",
-		value: status.ttlMs === undefined ? "untracked" : formatDuration(status.ttlMs),
+		value: ttlMs === undefined ? "untracked" : formatDuration(ttlMs),
 	};
 	const warming: PromptCacheDetailRow[] = status.warming
 		? [{ label: "Warming", value: warmingText(status.warming, nowMs) }]
 		: [];
-	const { lastReply } = status;
 	// Without a tracked lifetime the last reply is the only evidence, so it is always listed.
 	const lastReplyRows: PromptCacheDetailRow[] = lastReply
 		? [
@@ -177,8 +174,7 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 			{ label: "Next message", value: `${resendText(status)} uncached` },
 		];
 	}
-	const { expiresAt } = status;
-	if (expiresAt === undefined) {
+	if (untracked) {
 		const look = promptCacheLook(status);
 		return [
 			look === "uncached"
