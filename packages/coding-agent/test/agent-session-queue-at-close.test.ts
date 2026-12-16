@@ -280,6 +280,45 @@ describe("AgentSession close with queued messages", () => {
 		await expect(prompting).rejects.toBeInstanceOf(PromptDroppedError);
 	});
 
+	it("drops a prompt submitted before closing when preparation finishes during close", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			entered.resolve();
+			await gate.promise;
+			return images;
+		});
+		const reachedClose = Promise.withResolvers<void>();
+		const releaseClose = Promise.withResolvers<void>();
+		const { session, sessionManager, mock } = createTestSession({
+			sessionManager: "persisted",
+			agent: { convertToLlm },
+			responses: [{ content: ["must not run"], stopReason: "stop" }],
+		});
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const close = sessionManager.close.bind(sessionManager);
+		vi.spyOn(sessionManager, "close").mockImplementation(async () => {
+			reachedClose.resolve();
+			await releaseClose.promise;
+			return close();
+		});
+		const prompting = session.prompt("submitted before close", { throwOnDrop: true });
+		await entered.promise;
+		const closing = session.dispose();
+		await reachedClose.promise;
+		try {
+			gate.resolve();
+			await expect(prompting).rejects.toBeInstanceOf(PromptDroppedError);
+			expect(dropped).toEqual(["submitted before close"]);
+			expect(mock.calls).toHaveLength(0);
+		} finally {
+			gate.resolve();
+			releaseClose.resolve();
+			await closing;
+		}
+	});
+
 	it("stops refusing prompt() once dispose() settles, even when it rejected", async () => {
 		const { session, sessionManager } = createTestSession({
 			sessionManager: "persisted",
