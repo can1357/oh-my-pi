@@ -174,6 +174,14 @@ describe("resolveVideoQuestionModel", () => {
 		expect(resolved.selectedPattern).toBe("@video");
 	});
 
+	it("falls through an unavailable first entry of an ordered video role to the next one", () => {
+		const resolved = resolveVideoQuestionModel(
+			session([vertex, aiStudio], { video: "google/gemini-missing,google/gemini-3.8-flash" }),
+		);
+		expect(`${resolved.model.provider}/${resolved.model.id}`).toBe("google/gemini-3.8-flash");
+		expect(resolved.selectedPattern).toBe("@video");
+	});
+
 	it("refuses when no Gemini model is reachable on a Google wire", () => {
 		expect(() => resolveVideoQuestionModel(session([claudeOnVertex]))).toThrow("No video-capable model is available");
 		expect(() => resolveVideoQuestionModel(session([geminiOnOpenRouter]))).toThrow(

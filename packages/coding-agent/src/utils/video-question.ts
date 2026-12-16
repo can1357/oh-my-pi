@@ -23,10 +23,9 @@ import type { FetchImpl } from "../blob-broker/uploader-runtime";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
-	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	getModelMatchPreferences,
-	resolveModelFromString,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { acceptsVideoChat } from "../config/model-roles";
 import videoQuestionClipTemplate from "../prompts/tools/video-question-clip.md" with { type: "text" };
@@ -227,17 +226,17 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 			? modelRegistry.getAvailableForProviders(new Set([offlineProvider]))
 			: [];
 
-	const matchPreferences = getModelMatchPreferences(session.settings);
-	const resolvePattern = (pattern: string | undefined): Model<Api> | undefined =>
-		pattern
-			? resolveModelFromString(expandRoleAlias(pattern, session.settings), availableModels, matchPreferences)
-			: undefined;
-
-	for (const pattern of ["@video", "@vision", "@default", activeModelPattern]) {
-		const resolved = resolvePattern(pattern);
-		if (resolved && acceptsVideoChat(resolved)) return { model: resolved, selectedPattern: pattern };
-	}
+	// The shared role resolver walks every ordered entry of a role, here over the models a video part reaches.
 	const candidates = availableModels.filter(acceptsVideoChat);
+	const matchPreferences = getModelMatchPreferences(session.settings);
+	for (const pattern of ["@video", "@vision", "@default", activeModelPattern]) {
+		if (!pattern) continue;
+		const resolved = resolveModelRoleValue(pattern, candidates, {
+			settings: session.settings,
+			matchPreferences,
+		}).model;
+		if (resolved) return { model: resolved, selectedPattern: pattern };
+	}
 	const activeProvider = session.getActiveModel?.()?.provider;
 	const model = candidates.find(candidate => candidate.provider === activeProvider) ?? candidates[0];
 	if (model) return { model, selectedPattern: undefined };
