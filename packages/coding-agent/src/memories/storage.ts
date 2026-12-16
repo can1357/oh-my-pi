@@ -109,6 +109,37 @@ function ownerOf(dir: string): VcsRepo | undefined {
 }
 
 /**
+ * The folder of the primary checkout that `prefix` names, spelled like a session there. macOS volumes are commonly
+ * case-insensitive: the worktree's `docs` and the primary checkout's `Docs` are one folder, but two SQLite keys. Read the
+ * directory entries to adopt the destination's casing without resolving symlinks. A case-sensitive volume has no such
+ * alias (`existsSync` rejects the differently-cased spelling), so it keeps every component as spelled; a missing suffix
+ * keeps its spelling too, after any existing ancestors have been matched.
+ */
+function primaryFolderPath(primaryRoot: string, prefix: string, platform: NodeJS.Platform): string {
+	const root = standardizeProjectPath(primaryRoot, platform);
+	if (platform !== "darwin") return path.resolve(root, prefix);
+	const components = prefix.split("/").filter(Boolean);
+	const spelling: string[] = [];
+	let current = primaryRoot;
+	for (let index = 0; index < components.length; index++) {
+		const component = components[index];
+		const entries = fs.readdirSync(current);
+		let match = entries.find(entry => entry === component);
+		if (match === undefined && fs.existsSync(path.join(current, component))) {
+			const matches = entries.filter(entry => entry.toLowerCase() === component.toLowerCase());
+			if (matches.length === 1) match = matches[0];
+		}
+		if (match === undefined) {
+			spelling.push(...components.slice(index));
+			break;
+		}
+		spelling.push(match);
+		current = path.join(current, match);
+	}
+	return path.resolve(root, ...spelling);
+}
+
+/**
  * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. Discovery accepts any
  * `.git` pointer, so the repository has to confirm the worktree: it lists it (`registered`). And one rule decides both
  * ends: a path belongs to the nearest repository around it ({@link ownerOf}: of either kind, a git directory stopping the
@@ -137,9 +168,7 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 		if (prefix === null) return undefined;
 		const destination = ownerOf(path.resolve(linked.primaryRoot, prefix));
 		if (!destination || path.resolve(destination.root()) !== path.resolve(linked.primaryRoot)) return undefined;
-		// The root is standardized, not the folder: a folder only the worktree has cannot be resolved, and has to be spelled
-		// the way it will be once the primary checkout has it.
-		return path.resolve(standardizeProjectPath(linked.primaryRoot, platform), prefix);
+		return primaryFolderPath(linked.primaryRoot, prefix, platform);
 	} catch (error) {
 		// A `.git` pointer that cannot be read (or is not UTF-8) makes discovery throw: the cwd keeps its own scope.
 		logger.debug("Memory scope kept the cwd: its repository could not be confirmed", { cwd, error: String(error) });
@@ -216,9 +245,12 @@ export function closeMemoryDb(db: Database): void {
  * directory, so the deletes are scoped to `cwd`: other projects keep their
  * thread rows, stage 1 outputs and jobs. `threads.cwd` holds the normalized
  * project scope, stage 1 outputs and stage 1 jobs are keyed by thread id, and
- * the consolidation job is keyed by `global:<cwd>`.
+ * the consolidation job is keyed by `global:<cwd>`. Rows filed under a legacy worktree cwd are re-keyed first: otherwise
+ * the scoped deletes miss them, and the next startup's re-key pass would move their threads and extracted outputs back
+ * into the scope that was just cleared.
  */
 export function clearMemoryData(db: Database, cwd: string): void {
+	rekeyStoredThreads(db);
 	const scope = normalizeScopeCwd(cwd);
 	const clear = db.transaction(() => {
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)").run(scope);

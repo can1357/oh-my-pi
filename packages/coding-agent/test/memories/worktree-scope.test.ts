@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories";
 import {
 	claimStage1Jobs,
+	clearMemoryData,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	listStage1OutputsForGlobal,
@@ -191,6 +192,41 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		// session was created with forward slashes.
 		const rerooted = path.win32.resolve("C:/repos/app", web);
 		expect(normalizeScopeCwd("C:/repos/app/packages/web", "win32")).toBe(normalizeScopeCwd(rerooted, "win32"));
+	});
+
+	it("uses the primary checkout's casing for destination folders only when the filesystem aliases it", () => {
+		const worktreeDocs = path.join(worktree, "docs");
+		const mainDocs = path.join(main, "Docs");
+		for (const folder of ["guide", "only-here"]) fs.mkdirSync(path.join(worktreeDocs, folder), { recursive: true });
+		fs.mkdirSync(path.join(mainDocs, "Guide"), { recursive: true });
+		const folders = ["", "guide", "only-here"];
+		const expected = ["Docs", path.join("Docs", "Guide"), path.join("Docs", "only-here")];
+
+		// On a case-sensitive volume the differently-cased destination does not exist, so every component keeps its spelling.
+		for (const platform of ["linux", "darwin"] as const) {
+			for (let index = 0; index < folders.length; index++) {
+				expect(normalizeScopeCwd(path.join(worktreeDocs, folders[index]), platform)).toBe(
+					keyOf(path.join(main, "docs", folders[index])),
+				);
+			}
+		}
+
+		// A case-insensitive macOS volume opens the lowercase spelling too. Stand in for that lookup only; the real directory
+		// entries supply the primary checkout's casing, and no symlink is resolved.
+		const existsSync = fs.existsSync;
+		const aliases = new Set([path.join(main, "docs"), path.join(mainDocs, "guide")]);
+		const exists = spyOn(fs, "existsSync").mockImplementation(
+			input => aliases.has(String(input)) || existsSync(input),
+		);
+		try {
+			for (let index = 0; index < folders.length; index++) {
+				const scope = normalizeScopeCwd(path.join(worktreeDocs, folders[index]), "darwin");
+				expect(normalizeScopeCwd(scope, "darwin")).toBe(scope);
+				expect(scope).toBe(keyOf(path.join(main, expected[index])));
+			}
+		} finally {
+			exists.mockRestore();
+		}
 	});
 
 	it("spells the scope the way a session in the primary checkout spells its directory", () => {
@@ -798,6 +834,27 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			expect(otherWrite()).toBe("refused");
 		} finally {
 			closeMemoryDb(other);
+			closeMemoryDb(db);
+		}
+	});
+
+	it("clears legacy worktree rows before re-keying can restore them into the shared scope", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			// An upgrade can clear the primary checkout before any startup has run the migration. The old row already has an
+			// extracted output, so moving it would dirty the shared consolidation without reading the rollout again.
+			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
+
+			clearMemoryData(db, main);
+			rekeyStoredThreads(db);
+
+			expect({
+				threads: db.query("SELECT id, cwd FROM threads").all(),
+				outputs: listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory),
+				consolidation: claimKind(db, main, 6000),
+			}).toEqual({ threads: [], outputs: [], consolidation: "skipped_not_dirty" });
+		} finally {
 			closeMemoryDb(db);
 		}
 	});
