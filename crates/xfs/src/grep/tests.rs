@@ -1,12 +1,13 @@
 use std::{
 	fmt::Write as _,
 	fs,
+	hint::black_box,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::mpsc;
@@ -263,6 +264,113 @@ fn multiline_matches_merge_adjacent_lines_into_blocks() {
 			.match_count,
 		2
 	);
+}
+
+#[test]
+fn multiline_hits_extend_blocks_only_when_they_touch_another_line() {
+	for (pattern, doc, expected) in [
+		(r"x\n?", "xxxx", &[(1, "xxxx")][..]),
+		(r"x\n?", "xxxx\n", &[(1, "xxxx")]),
+		(r"x\n?", "xx\r\nxx\r\ngap\r\nxx\r\n", &[(1, "xx\r\nxx"), (4, "xx")]),
+		(r"x|y\nz", "xxy\nz\ngap\nx", &[(1, "xxy\nz"), (4, "x")]),
+		(r"x\n|^", "x\nnext", &[(1, "x\nnext")]),
+		(r"x\n|^", "x\nnext\n", &[(1, "x\nnext")]),
+		(r"x(?=x|\nz)", "xx\nz\nx", &[(1, "xx")]),
+		("x", "xx\nxx", &[(1, "xx"), (2, "xx")]),
+	] {
+		let engine = Engine::compile(pattern, false, true).expect("compile");
+		for mode in [Mode::Content, Mode::Count] {
+			let opts = SearchOptions { multiline: true, mode, ..SearchOptions::default() };
+			let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+			assert_eq!(res.match_count, expected.len() as u64, "{pattern} on {doc:?}");
+			assert!(!res.limit_reached);
+			let found: Vec<_> = res
+				.matches
+				.iter()
+				.map(|m| (m.line, m.text.as_str()))
+				.collect();
+			let want = if mode == Mode::Content { expected } else { &[] };
+			assert_eq!(found, want, "{pattern} on {doc:?}");
+		}
+	}
+}
+
+#[test]
+fn multiline_pages_count_blocks_and_keep_context_around_the_selected_block() {
+	let engine = Engine::compile(r"x\n?", false, true).expect("compile");
+	let doc = "xx\nskip\nlead\néxxxxxxxxxx\r\ntail\nxx\nend\nxx\n";
+	for mode in [Mode::Content, Mode::Count] {
+		let opts = SearchOptions {
+			multiline: true,
+			mode,
+			before: 1,
+			after: 1,
+			offset: 1,
+			max_count: Some(1),
+			max_columns: Some(8),
+		};
+		let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+		assert_eq!((res.match_count, res.limit_reached), (3, true));
+		if mode == Mode::Count {
+			assert!(res.matches.is_empty());
+			continue;
+		}
+		let [m] = &res.matches[..] else {
+			panic!("expected one block")
+		};
+		assert_eq!((m.line, m.column, m.truncated, m.text.as_str()), (4, Some(2), true, "éxxx..."));
+		assert_eq!(m.before, [ContextLine { line: 3, text: "lead".to_owned() }]);
+		assert_eq!(m.after, [ContextLine { line: 5, text: "tail".to_owned() }]);
+	}
+}
+
+#[test]
+#[ignore = "release benchmark for multiline block boundaries"]
+fn bench_dense_multiline_bounds() {
+	let engine = Engine::compile(r"x\n?", false, true).expect("compile");
+	let count = SearchOptions { multiline: true, mode: Mode::Count, ..SearchOptions::default() };
+	let capped = SearchOptions { multiline: true, max_count: Some(1), ..SearchOptions::default() };
+	let mut previous = [None; 4];
+	for kib in [8, 16, 32, 64] {
+		let size = kib * 1024;
+		let dense = vec![b'x'; size];
+		let mut sparse = vec![b'a'; size];
+		sparse[size / 2] = b'x';
+		let short = b"x\n".repeat(size / 2);
+		let cases = [
+			("dense", &dense, &count, 1),
+			("sparse", &sparse, &count, 256),
+			("short", &short, &count, 1),
+			("capped", &dense, &capped, 1),
+		];
+		for ((name, doc, opts, runs), prev) in cases.into_iter().zip(&mut previous) {
+			let run = || search(&engine, black_box(doc), opts).expect("search");
+			let warm = run();
+			assert_eq!(warm.match_count, 1);
+			assert_eq!(warm.limit_reached, opts.max_count.is_some());
+			assert_eq!(warm.matches.len(), usize::from(opts.mode == Mode::Content));
+			let mut samples = [0.0; 7];
+			for sample in &mut samples {
+				let start = Instant::now();
+				for _ in 0..runs {
+					black_box(run());
+				}
+				*sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(runs);
+			}
+			samples.sort_unstable_by(f64::total_cmp);
+			let median = samples[samples.len() / 2];
+			let ratio = prev
+				.replace(median)
+				.map_or_else(|| "-".to_owned(), |p| format!("{:.2}", median / p));
+			println!(
+				"{name} {kib} KiB: 7x{runs} {median:.0} ns/search [{:.0}, {:.0}], {:.2} ns/byte, \
+				 doubling={ratio}",
+				samples[0],
+				samples[samples.len() - 1],
+				median / size as f64
+			);
+		}
+	}
 }
 
 #[test]
