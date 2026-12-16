@@ -25,7 +25,12 @@ function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): T
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "astGrep.enabled": true, "astEdit.enabled": true, "tools.commands": false }),
+		settings: Settings.isolated({
+			"edit.mode": "hashline",
+			"astGrep.enabled": true,
+			"astEdit.enabled": true,
+			"tools.commands": false,
+		}),
 		...overrides,
 	};
 }
@@ -281,9 +286,9 @@ describe("tool path arrays", () => {
 		const { text } = await run("grep", { pattern: "needle", path: "context.txt" }, dir, {
 			settings: Settings.isolated({ "grep.contextBefore": 1, "grep.contextAfter": 1 }),
 		});
-		expect(text).toMatch(/ 1:#if FLAG/);
-		expect(text).toMatch(/\*2:needle/);
-		expect(text).toMatch(/ 3:#endif/);
+		expect(text).toMatch(/ 1[|:]#if FLAG/);
+		expect(text).toMatch(/\*2[|:]needle/);
+		expect(text).toMatch(/ 3[|:]#endif/);
 	});
 
 	it("grep call card and tree selector show a single-string legacy `paths` scope", () => {

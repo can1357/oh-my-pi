@@ -11,7 +11,7 @@ import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
@@ -30,6 +30,7 @@ function createContext(settings: Record<string, unknown> = {}) {
 			return handle;
 		},
 		showError: vi.fn(),
+		present: vi.fn(),
 		presentAssistant: vi.fn(),
 	} as unknown as InteractiveModeContext;
 	return { ctx, shell, dialogs };
@@ -153,7 +154,7 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(true);
 	});
 
-	it("presents the spoken reply in the accent tone", async () => {
+	it("settles the finished spoken reply with its complete text", async () => {
 		const { ctx } = createContext();
 		const view = { message: signal(undefined), transient: signal(false), finalized: signal(false) };
 		const present = vi.fn((..._args: Parameters<InteractiveModeContext["presentAssistant"]>) => view);
@@ -165,10 +166,37 @@ describe("LiveCommandController", () => {
 		try {
 			await controller.handleCommand();
 			expect(present).toHaveBeenCalledTimes(1);
-			const [message, options] = present.mock.calls[0]!;
+			const [message] = present.mock.calls[0]!;
 			expect(message?.content).toEqual([{ type: "text", text: "Hello there" }]);
-			expect(options).toEqual({ tone: "accent" });
 			expect(view.finalized()).toBe(true);
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it("shows the user's finished spoken turn above the reply still streaming to it", async () => {
+		const { ctx } = createContext();
+		const block = { id: "reply" };
+		const view = { block, message: signal(undefined), transient: signal(false), finalized: signal(false) };
+		Object.assign(ctx, { presentAssistant: vi.fn(() => view) });
+		const present = vi.fn((..._args: Parameters<InteractiveModeContext["present"]>) => block);
+		Object.assign(ctx, { present });
+		const { controller } = stubbed(ctx, () => ({
+			start: async options => {
+				options.callbacks.onTranscript({ role: "user", turn: 1, text: "Keep the", final: false });
+				options.callbacks.onTranscript({ role: "assistant", turn: 1, text: "Got it,", final: false });
+				options.callbacks.onTranscript({ role: "user", turn: 1, text: "Keep the custom kvd", final: true });
+			},
+		}));
+		try {
+			await controller.handleCommand();
+			// The partial stays in the visualizer; only the final turn becomes a row.
+			expect(present).toHaveBeenCalledTimes(1);
+			const [factory, options] = present.mock.calls[0]!;
+			expect<unknown>(options?.before).toBe(block);
+			const [row] = resolveChildren(factory())();
+			const body = row?.children().find(child => child.kind === "text");
+			expect(body?.props()).toMatchObject({ spans: [{ t: "Keep the custom kvd" }] });
 		} finally {
 			await controller.stop();
 		}
@@ -253,7 +281,8 @@ describe("LiveSessionController with a caller-owned peer", () => {
 				modelRegistry: { authStorage: {} },
 				settings: Settings.isolated(),
 				sessionId: "s1",
-				sessionManager: { getSessionId: () => "s1" },
+				messages: [],
+				sessionManager: { getSessionId: () => "s1", appendCustomEntry: () => "" },
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {
 					emit = listener;
 					return () => {};

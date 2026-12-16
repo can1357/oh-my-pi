@@ -53,7 +53,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 					listeners.add(fn);
 					return () => listeners.delete(fn);
 				},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				sessionManager: { getEntries: () => [] },
 			} as never,
 			banksSet: new Set(),
@@ -90,10 +90,10 @@ describe("SessionMemory mental-model boundary reload", () => {
 		const published: Array<string | undefined> = [];
 		const client = { listMentalModels: () => response } as unknown as HindsightApi;
 		const stateSession: {
-			refreshBaseSystemPrompt: (commitIf?: () => boolean) => Promise<void>;
+			proposeHeadRefresh: (commitIf?: () => boolean) => Promise<void>;
 			sessionManager: { getEntries: () => never[] };
 		} = {
-			refreshBaseSystemPrompt: async () => {},
+			proposeHeadRefresh: async () => {},
 			sessionManager: { getEntries: () => [] },
 		};
 		const state = new HindsightSessionState({
@@ -113,7 +113,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 		const publishReset = async () => {
 			published.push(state.mentalModelsSnippet);
 		};
-		stateSession.refreshBaseSystemPrompt = publishBoundary;
+		stateSession.proposeHeadRefresh = publishBoundary;
 		state.mentalModelsSnippet = OLD;
 		state.mentalModelsLoadedAt = Date.now();
 		const host = {
@@ -127,7 +127,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 			getMnemopiSessionState: () => undefined,
 			takeMnemopiSessionState: () => undefined,
 			restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-			refreshBaseSystemPrompt: publishReset,
+			proposeHeadRefresh: publishReset,
 			replaceMemoryTools: async () => {},
 		} as unknown as SessionMemoryHost;
 		return { memory: new SessionMemory(host, {}), published, state };
@@ -193,10 +193,10 @@ describe("SessionMemory mental-model boundary reload", () => {
 		} as unknown as HindsightApi;
 		const published: Array<string | undefined> = [];
 		const stateSession: {
-			refreshBaseSystemPrompt: (commitIf?: () => boolean) => Promise<void>;
+			proposeHeadRefresh: (commitIf?: () => boolean) => Promise<void>;
 			sessionManager: { getEntries: () => never[] };
 		} = {
-			refreshBaseSystemPrompt: async commitIf => {
+			proposeHeadRefresh: async commitIf => {
 				if (!commitIf || commitIf()) published.push(state.mentalModelsSnippet);
 			},
 			sessionManager: { getEntries: () => [] },

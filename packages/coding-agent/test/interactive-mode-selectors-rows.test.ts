@@ -3,6 +3,8 @@
  * and gives both back when it closes.
  */
 import { describe, expect, it } from "bun:test";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { DEBUG_TOOLS } from "../src/debug/menu";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("inline selectors on terminal rows", () => {
@@ -13,10 +15,17 @@ describe("inline selectors on terminal rows", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		await term.settle();
-		/** What the screen draws before `label` on its row (the selection marker lives there); undefined off screen. */
+		/**
+		 * What the screen draws before the tool's icon on its row (the selection marker lives there; the
+		 * icon differs per row); undefined off screen.
+		 */
 		const lead = (label: string): string | undefined => {
+			const tool = DEBUG_TOOLS.find(item => item.label === label);
+			if (!tool) throw new Error(`no debug tool labelled ${label}`);
 			const line = term.screen().find(candidate => candidate.includes(label));
-			return line?.slice(0, line.indexOf(label));
+			if (!line) return undefined;
+			const before = line.slice(0, line.indexOf(label));
+			return before.slice(0, before.lastIndexOf(currentTheme().symbols.icon(tool.icon)));
 		};
 		const debugOpen = (screen: string[]) => screen.some(line => line.includes("Debug Tools"));
 
@@ -24,6 +33,7 @@ describe("inline selectors on terminal rows", () => {
 		await term.waitFor(debugOpen);
 		const selected = lead("Open: artifact folder");
 		const plain = lead("Report: performance issue");
+		expect(selected).toBeDefined();
 		expect(selected).not.toBe(plain);
 
 		// Both rows stay on screen and trade leads; the bounded waits fail with the screen a menu
