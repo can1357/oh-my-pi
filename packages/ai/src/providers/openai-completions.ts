@@ -1471,7 +1471,15 @@ const streamOpenAICompletionsOnce = (
 			// matching. Callers pass the already-deduped delta for
 			// cumulative-snapshot hosts, so snapshots feed the hold once.
 			let heldEncryptedReasoning: string | undefined;
-			let heldEncryptedReasoningField: ReasoningField | undefined;
+			// Producer field: the field the held text actually arrived on (the
+			// last field to append new text). It owns mirror reconciliation —
+			// deltas on any other field are checked against mirror offsets.
+			// Replay field: preferred `sourceField` for the sealed trace,
+			// adopted when the configured field mirrors the hold. Adoption must
+			// never mutate the producer field, or later mirror fragments on
+			// the adopted field skip reconciliation and append again.
+			let heldEncryptedReasoningProducerField: ReasoningField | undefined;
+			let heldEncryptedReasoningReplayField: ReasoningField | undefined;
 			// Cross-frame mirror offsets into the held buffer, per field: a
 			// mirrored copy arriving in later frames (same or differently
 			// chunked) is already-covered held text, not a continuation.
@@ -1486,19 +1494,21 @@ const streamOpenAICompletionsOnce = (
 			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
 			const flushHeldEncryptedReasoning = (): void => {
 				const held = heldEncryptedReasoning;
-				const field = heldEncryptedReasoningField;
-				if (held === undefined || field === undefined) return;
+				const producerField = heldEncryptedReasoningProducerField;
+				const replayField = heldEncryptedReasoningReplayField;
+				if (held === undefined || producerField === undefined) return;
 				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
+				heldEncryptedReasoningProducerField = undefined;
+				heldEncryptedReasoningReplayField = undefined;
 				resetHeldMirrorOffsets();
 				if (isEncryptedReasoningTrace(held)) {
 					thinkingStream.boundary();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
-					output.content.push({ type: "redactedThinking", data: held, sourceField: field });
+					output.content.push({ type: "redactedThinking", data: held, sourceField: replayField ?? producerField });
 					return;
 				}
-				thinkingStream.push(field, held);
+				thinkingStream.push(producerField, held);
 			};
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
 				if (!encryptedReasoningTrace) {
@@ -1507,15 +1517,17 @@ const streamOpenAICompletionsOnce = (
 				}
 				const held = heldEncryptedReasoning;
 				let add = delta;
-				if (held !== undefined && field !== heldEncryptedReasoningField) {
+				if (held !== undefined && field !== heldEncryptedReasoningProducerField) {
 					const offset = heldMirrorOffsets[field] ?? 0;
 					// Fully mirrored text (including a repeat snapshot once the
 					// offset reaches the held length) carries nothing new; when
 					// the mirror field is the configured reasoning field, adopt
-					// it as the held field so replay binds there.
+					// it as the replay field so replay binds there. The producer
+					// field stays put: later fragments on the mirror field must
+					// keep reconciling against their offset.
 					if (held.startsWith(add, offset) || (offset === held.length && add === held)) {
 						heldMirrorOffsets[field] = Math.max(offset, Math.min(held.length, offset + add.length));
-						if (field === model.compat.reasoningContentField) heldEncryptedReasoningField = field;
+						if (field === model.compat.reasoningContentField) heldEncryptedReasoningReplayField = field;
 						return;
 					}
 					const remaining = held.slice(offset);
@@ -1529,14 +1541,14 @@ const streamOpenAICompletionsOnce = (
 				if (held !== undefined && traceHeaderComplete.test(held) && traceBodyChars.test(add)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = held + add;
-					heldEncryptedReasoningField = field;
+					heldEncryptedReasoningProducerField = field;
 					return;
 				}
 				let next = (held ?? "") + add;
 				if (isEncryptedReasoningTracePrefix(next)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = next;
-					heldEncryptedReasoningField = field;
+					heldEncryptedReasoningProducerField = field;
 					return;
 				}
 				if (held !== undefined && isEncryptedReasoningTrace(held)) {
@@ -1547,12 +1559,13 @@ const streamOpenAICompletionsOnce = (
 					if (isEncryptedReasoningTracePrefix(next)) {
 						if (!firstTokenTime) firstTokenTime = performance.now();
 						heldEncryptedReasoning = next;
-						heldEncryptedReasoningField = field;
+						heldEncryptedReasoningProducerField = field;
 						return;
 					}
 				}
 				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
+				heldEncryptedReasoningProducerField = undefined;
+				heldEncryptedReasoningReplayField = undefined;
 				resetHeldMirrorOffsets();
 				thinkingStream.push(field, next);
 			};
@@ -1879,7 +1892,7 @@ const streamOpenAICompletionsOnce = (
 								} else if (
 									encryptedReasoningTrace &&
 									heldEncryptedReasoning !== undefined &&
-									field !== heldEncryptedReasoningField &&
+									field !== heldEncryptedReasoningProducerField &&
 									raw.startsWith(heldEncryptedReasoning)
 								) {
 									// Field switch mid-trace: this field's first snapshot
@@ -1889,9 +1902,12 @@ const streamOpenAICompletionsOnce = (
 										// Fully covered by the hold: seed this field's mirror
 										// offset (the deduped `continue` below never reaches
 										// `pushReasoningField` to record it), adopting the
-										// configured field as held field.
+										// configured field as the replay field. The producer
+										// field stays put so later mirror deltas on this
+										// field still reconcile against the seeded offset.
 										heldMirrorOffsets[field] = heldEncryptedReasoning.length;
-										if (field === model.compat.reasoningContentField) heldEncryptedReasoningField = field;
+										if (field === model.compat.reasoningContentField)
+											heldEncryptedReasoningReplayField = field;
 									}
 								}
 								lastCumulativeReasoning[field] = raw;
@@ -2273,7 +2289,8 @@ const streamOpenAICompletionsOnce = (
 			if (repetitionStop) {
 				output.content = [];
 				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
+				heldEncryptedReasoningProducerField = undefined;
+				heldEncryptedReasoningReplayField = undefined;
 				resetHeldMirrorOffsets();
 				// The sweep above already closed every block. Clear the handle so the
 				// catch's `finishOpenBlocksOnError` does not re-emit a `thinking_end`

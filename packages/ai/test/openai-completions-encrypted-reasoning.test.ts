@@ -397,6 +397,25 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 	});
 
+	it("keeps a complete trace intact when the configured field mirrors it in fragments after arrival on another field", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: trace },
+			{ reasoning: "rt1.0.QUJD" },
+			{ reasoning: "REVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+		expect(result.content.some(block => block.type === "thinking")).toBe(false);
+		expect(JSON.stringify(result.content)).not.toContain("REVGRw==REVGRw==");
+		const assistant = replay(result.content);
+		expect(assistant?.reasoning).toBe(trace);
+		expect(String(JSON.stringify(assistant))).not.toContain("REVGRw==REVGRw==");
+	});
+
 	it("keeps a non-cumulative field switch as a continuation, not a mirror", async () => {
 		const { result } = await scriptedChat(model, { reasoning: "low" }, [
 			{ reasoning_content: "rt1.0.QUJD" },
