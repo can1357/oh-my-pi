@@ -94,7 +94,8 @@ export function buildResumeArgv(
 	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
-		// Rex trust rules match the recovery flag and path before the kept launch flags.
+		// Terminal trust rules match `<base> --restore|--resume <file>` as a prefix,
+		// so kept launch flags must follow the session flag and path.
 		...(sessionFile ? [options?.mode === "resume" ? "--resume" : "--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
 			launchArgs,

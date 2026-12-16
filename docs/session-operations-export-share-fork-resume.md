@@ -524,8 +524,9 @@ terminal:
   programResumeMode: resume
 ```
 
-The terminal must trust the reported `--resume` command. This setting does not
-change `/restart` or an explicit `--restore`.
+If your terminal's trust rule matches only `--restore`, it won't match the new
+command. Update the rule to trust `--resume` before restarting the terminal.
+This setting does not change `/restart` or an explicit `--restore`.
 
 ## CLI `--continue`
 
