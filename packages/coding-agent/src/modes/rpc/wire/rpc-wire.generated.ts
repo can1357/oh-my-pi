@@ -524,6 +524,12 @@ export interface AdvisorInfo {
 	model?: AdvisorModel;
 }
 
+/** Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own. */
+export interface ModelPresetsState {
+	names: string[];
+	active: string | null;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -579,6 +585,8 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
+	/** Saved model presets and the active one; `active` is `null` when none. */
+	modelPresets?: ModelPresetsState;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 }

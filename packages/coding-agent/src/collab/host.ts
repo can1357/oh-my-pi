@@ -22,6 +22,7 @@ import type {
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -321,6 +322,7 @@ export class CollabHost {
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#settingsUnsubscribe?: () => void;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -653,6 +655,9 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
+		// Config edits (a saved preset deleted, a project preset reloaded) change the
+		// state frame's preset list or active preset without a session entry.
+		this.#settingsUnsubscribe = this.#ctx.settings.onAnyEffectiveChange(() => this.#scheduleStateBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
@@ -765,6 +770,8 @@ export class CollabHost {
 		this.#busUnsubscribers = [];
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
+		this.#settingsUnsubscribe?.();
+		this.#settingsUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
 		this.#compactionEndSeen = false;
@@ -1457,6 +1464,10 @@ export class CollabHost {
 				tokens: context.tokens,
 				contextWindow: context.window,
 				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
+			},
+			modelPresets: {
+				names: getModelPresetNames(this.#ctx.settings),
+				active: findActiveModelPreset(this.#ctx.settings) ?? null,
 			},
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
