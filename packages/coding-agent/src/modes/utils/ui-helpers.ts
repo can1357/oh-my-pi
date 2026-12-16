@@ -899,10 +899,12 @@ export class UiHelpers {
 				}
 				// A rewound reply's run goes on in its rerun, as on the live path; if none follows, the turn
 				// closes on it (a clipped replay that missed the run's start shows no totals there either).
+				// The session's pending rewind is the live branch's: a replica (any branch, no controller to
+				// settle it later) does not take it.
 				const rewound = rewoundByStreamRule(
 					messages,
 					i,
-					ctx.viewSession.isStreaming && ctx.viewSession.isTtsrAbortPending,
+					!replica && ctx.viewSession.isStreaming && ctx.viewSession.isTtsrAbortPending,
 				);
 				const turnSummary = turnUsage.add(
 					message,
@@ -1044,9 +1046,12 @@ export class UiHelpers {
 					resolveTodoSnapshot();
 				}
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
-				// is counted whole. A saved rewind cancellation closes the turn on the rewound reply, as live.
-				if (message.role === "custom" && message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE)
+				// is counted whole. A saved rewind cancellation closes the turn on the rewound reply, as live,
+				// and the next run starts after it in view.
+				if (message.role === "custom" && message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE) {
 					turnUsage.settleRewound();
+					runStartUnseen = false;
+				}
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
 					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();

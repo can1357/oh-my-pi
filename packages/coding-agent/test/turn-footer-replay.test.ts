@@ -320,47 +320,70 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
 	});
-	it("ends the turn at a saved rewind cancellation when the next run has no prompt", () => {
-		const ctx = createInteractiveModeContext();
+	describe("a saved rewind cancellation", () => {
+		const draftAndCancel = [
+			{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+			{
+				role: "custom",
+				customType: "ttsr-injection",
+				content: "Check the claim before continuing.",
+				display: false,
+				attribution: "agent",
+				details: { rules: ["verify-claims"], matched: {} },
+				timestamp: AT + 1_500,
+			} as unknown as AgentMessage,
+			{
+				role: "custom",
+				customType: "ttsr-rewind-cancelled",
+				content: "",
+				display: false,
+				attribution: "agent",
+				excludeFromContext: true,
+				timestamp: AT + 1_600,
+			} as unknown as AgentMessage,
+			// A run no prompt starts (a voice delegation): it is a turn of its own.
+			{
+				role: "custom",
+				customType: "live-delegation",
+				content: "Run the tests.",
+				display: true,
+				attribution: "agent",
+				timestamp: AT + 5_000,
+			} as unknown as AgentMessage,
+			assistant("done", 300, 10, AT + 6_000),
+		];
+		const render = (context: { messages: AgentMessage[]; clipped?: boolean }) => {
+			const ctx = createInteractiveModeContext();
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			helpers.renderSessionContext(context as unknown as SessionContext);
+			return footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		};
+
+		it("ends the turn there when the next run has no prompt", () => {
+			expect(render({ messages: [user("explain", AT), ...draftAndCancel] })).toEqual([
+				expect.stringContaining("210 tokens"),
+				expect.stringContaining("310 tokens"),
+			]);
+		});
+
+		it("shows the next run's totals in a clipped replay that opened inside the cancelled turn", () => {
+			// The draft's run started above the clip: it gets no totals; the voice run is seen whole.
+			expect(render({ messages: draftAndCancel, clipped: true })).toEqual([expect.stringContaining("310 tokens")]);
+		});
+	});
+	it("keeps the footer of an older branch's aborted reply in a replica while the session's rewind is pending", () => {
+		const ctx = createInteractiveModeContext({ session: { isStreaming: true, isTtsrAbortPending: true } });
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
-		helpers.renderSessionContext({
-			messages: [
-				user("explain", AT),
-				{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
-				{
-					role: "custom",
-					customType: "ttsr-injection",
-					content: "Check the claim before continuing.",
-					display: false,
-					attribution: "agent",
-					details: { rules: ["verify-claims"], matched: {} },
-					timestamp: AT + 1_500,
-				} as unknown as AgentMessage,
-				{
-					role: "custom",
-					customType: "ttsr-rewind-cancelled",
-					content: "",
-					display: false,
-					attribution: "agent",
-					excludeFromContext: true,
-					timestamp: AT + 1_600,
-				} as unknown as AgentMessage,
-				// A run no prompt starts (a voice delegation): it is a turn of its own.
-				{
-					role: "custom",
-					customType: "live-delegation",
-					content: "Run the tests.",
-					display: true,
-					attribution: "agent",
-					timestamp: AT + 5_000,
-				} as unknown as AgentMessage,
-				assistant("done", 300, 10, AT + 6_000),
-			],
+		// A sibling branch's history ending in a reply the user aborted (the rewind page's replica).
+		const steps = helpers.replaySteps(ctx, {
+			messages: [user("explain", AT), { ...assistant("partial", 200, 10, AT + 1_000), stopReason: "aborted" }],
 		} as unknown as SessionContext);
+		while (!steps.next().done) {}
 
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
-		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
+		expect(footers).toEqual([expect.stringContaining("210 tokens")]);
 	});
 	describe("a mid-turn rebuild while a TTSR-rewound reply awaits its rerun", () => {
 		// A running turn: one tool-use request, then a reply a stream rule rewound.
