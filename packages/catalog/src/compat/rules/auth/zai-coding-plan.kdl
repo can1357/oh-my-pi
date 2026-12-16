@@ -32,5 +32,6 @@ auth "zai-coding-plan" {
 		after-exchange hook="zai-project-token"
 	}
 	store-as "zai"
-	refresh hook="zai-project-token"
+	// Refresh dispatches on the stored provider; `zai` declares the hook.
+	refresh "none"
 }
