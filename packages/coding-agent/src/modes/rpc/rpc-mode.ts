@@ -2335,7 +2335,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
-						setPlanMode: async enabled => planController.setEnabled(enabled),
+						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
+						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));

@@ -62,6 +62,7 @@ describe("RPC goal command", () => {
 		persist?: boolean;
 		restrict?: boolean;
 		memory?: "mnemopi";
+		headless?: boolean;
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		const flag = (on?: boolean) => (on ? "1" : "0");
@@ -77,6 +78,7 @@ describe("RPC goal command", () => {
 				GOAL_RPC_PERSIST: flag(options.persist),
 				GOAL_RPC_RESTRICT: flag(options.restrict),
 				GOAL_RPC_MEMORY: options.memory ?? "",
+				GOAL_RPC_HEADLESS: flag(options.headless),
 			},
 		});
 		await client.start();
@@ -522,6 +524,12 @@ describe("RPC goal command", () => {
 		await rpc.prompt("/plan on");
 		expect((await rpc.getState()).planModeEnabled).toBe(true);
 		await rpc.newSession();
+		expect((await rpc.getState()).planModeEnabled).toBe(false);
+	}, 30_000);
+
+	test("/plan is refused for a --no-ui host, which cannot show a plan approval", async () => {
+		const rpc = await start({ continuation: false, headless: true });
+		await rpc.prompt("/plan on");
 		expect((await rpc.getState()).planModeEnabled).toBe(false);
 	}, 30_000);
 });

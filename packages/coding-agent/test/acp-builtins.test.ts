@@ -13,6 +13,7 @@ import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -1173,30 +1174,34 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 
 describe("/plan in text-mode hosts", () => {
 	/** A host runtime whose plan mode records every switch the command asks for. */
-	function planRuntime(options: { goal?: boolean; restrict?: boolean; noPlanMode?: boolean } = {}) {
-		const settings = Settings.isolated();
-		const output: string[] = [];
+	function planRuntime(
+		options: {
+			goal?: boolean;
+			restrict?: boolean;
+			planYolo?: boolean;
+			disabled?: boolean;
+			noPlanMode?: boolean;
+		} = {},
+	) {
+		const { runtime: base, session, output } = createRuntime();
+		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
 		const switches: boolean[] = [];
 		let planning = false;
-		const session = {
-			settings,
+		Object.assign(session, {
 			restrictToolNames: options.restrict === true,
+			planYoloConfigured: options.planYolo === true,
 			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
 			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
-		};
-		const runtime = {
-			session,
-			settings,
-			output: (text: string) => {
-				output.push(text);
-			},
+		});
+		const runtime: SlashCommandRuntime = {
+			...base,
 			setPlanMode: options.noPlanMode
 				? undefined
-				: async (enabled: boolean) => {
+				: async enabled => {
 						switches.push(enabled);
 						planning = enabled;
 					},
-		} as unknown as Parameters<typeof run>[1];
+		};
 		return { runtime, output, switches };
 	}
 
@@ -1217,12 +1222,12 @@ describe("/plan in text-mode hosts", () => {
 	});
 
 	it.each([
-		["plan.enabled is off", { goal: false, restrict: false, disabled: true }, "plan.enabled"],
-		["a goal is active", { goal: true, restrict: false, disabled: false }, "goal"],
-		["tools are restricted", { goal: false, restrict: true, disabled: false }, "--no-tools"],
+		["plan.enabled is off", { disabled: true }, "plan.enabled"],
+		["a goal is active", { goal: true }, "goal"],
+		["tools are restricted", { restrict: true }, "--no-tools"],
+		["the session runs --plan-yolo", { planYolo: true }, "--plan-yolo"],
 	])("refuses to enter when %s", async (_case, options, reason) => {
 		const { runtime, output, switches } = planRuntime(options);
-		if (options.disabled) cfgPlanEnabled.set(runtime.settings, false);
 		expect(await run("/plan on", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain(reason);
 		expect(switches).toEqual([]);

@@ -11,7 +11,9 @@ import {
 	type RpcPlanApprovalRequest,
 	type RpcPlanSession,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
+import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -30,26 +32,35 @@ describe("RPC plan mode", () => {
 		directory = undefined;
 	});
 
-	/** A session double with a real plan file on disk and a journal the test can read. */
-	async function setup() {
+	/** A session double over a real in-memory session manager, with a real plan file on disk. */
+	async function setup(options: { extensionWrite?: boolean; journaledPlan?: boolean } = {}) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-plan-"));
-		const artifactsDir = path.join(directory, "artifacts");
-		const journal: Array<{ mode: string; data?: Record<string, unknown> }> = [];
+		const sessionManager = SessionManager.inMemory(directory);
+		if (options.journaledPlan) sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
 		let planState: PlanModeState | undefined;
 		let handler: PlanProposalHandler | undefined;
 		let referencePath: string | undefined;
+		let referenceSent = false;
 		let awaitsUser = false;
+		let tools = ["read", "write", "bash"];
 		const session: RpcPlanSession = {
 			settings: Settings.isolated(),
-			sessionManager: {
-				getArtifactsDir: () => artifactsDir,
-				getSessionId: () => "plan-session",
-				getCwd: () => directory!,
-				appendModeChange: (mode: string, data?: Record<string, unknown>) => {
-					journal.push({ mode, data });
-					return "entry";
-				},
-			} as unknown as RpcPlanSession["sessionManager"],
+			sessionManager,
+			isStreaming: false,
+			getEnabledToolNames: () => tools,
+			getMountedToolCommandNames: () => [],
+			getAllToolNames: () => tools,
+			hasBuiltInTool: () => !options.extensionWrite,
+			setActiveToolsByName: async next => {
+				tools = next;
+			},
+			restoreNonMCPToolPresentation: async enabled => {
+				tools = enabled;
+			},
+			sendPlanModeContext: async () => {},
+			markPlanReferenceSent: () => {
+				referenceSent = true;
+			},
 			getPlanModeState: () => planState,
 			setPlanModeState: state => {
 				planState = state;
@@ -67,55 +78,82 @@ describe("RPC plan mode", () => {
 		};
 
 		// The plan the agent proposes: more lines than the approval previews.
-		const planPath = path.join(artifactsDir, "local", "login-plan.md");
+		const planPath = resolvePlanFilePath("local://login-plan.md", {
+			localProtocolOptions: {
+				getArtifactsDir: () => sessionManager.getArtifactsDir(),
+				getSessionId: () => sessionManager.getSessionId(),
+			},
+			cwd: directory,
+		});
 		await fs.mkdir(path.dirname(planPath), { recursive: true });
 		await fs.writeFile(planPath, Array.from({ length: 20 }, (_, index) => `step ${index + 1}`).join("\n"));
 
 		// Each approval the controller asks for settles the waiter of the `propose` call that caused it.
 		let requested: ((approval: PendingApproval) => void) | undefined;
+		let approvalsShown = 0;
 		const controller = new RpcPlanController(session, (request, signal) => {
+			approvalsShown++;
 			const { promise, resolve } = Promise.withResolvers<string | undefined>();
 			requested?.({ request, signal, answer: resolve });
 			return promise;
 		});
 
-		/** Calls `propose` the way the tool does and waits until its approval is pending. */
-		async function propose(signal?: AbortSignal) {
+		/** Calls `propose` the way the tool does; `shown` settles once its approval is pending. */
+		function startProposal(signal?: AbortSignal) {
 			if (!handler) throw new Error("no proposal handler installed");
 			const shown = Promise.withResolvers<PendingApproval>();
 			requested = shown.resolve;
-			const result = handler("login", signal);
-			return { result, approval: await shown.promise };
+			return { result: handler("login", signal), shown: shown.promise };
+		}
+
+		/** Calls `propose` and waits until its approval is pending. */
+		async function propose(signal?: AbortSignal) {
+			const { result, shown } = startProposal(signal);
+			return { result, approval: await shown };
 		}
 
 		return {
 			controller,
-			journal,
+			journal: () => sessionManager.getBranch().flatMap(entry => (entry.type === "mode_change" ? [entry.mode] : [])),
+			lastJournal: () => sessionManager.getBranch().findLast(entry => entry.type === "mode_change"),
 			planPath,
 			propose,
+			startProposal,
+			tools: () => tools,
 			planning: () => planState?.enabled === true,
 			reference: () => referencePath,
+			referenceSent: () => referenceSent,
 			awaitsUser: () => awaitsUser,
+			approvalsShown: () => approvalsShown,
 		};
 	}
 
 	const text = (result: AgentToolResult<unknown>) =>
 		result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 
-	test("on and off are idempotent and journaled once each", async () => {
-		const { controller, journal, planning } = await setup();
-		controller.setEnabled(true);
-		controller.setEnabled(true);
+	test("on and off are idempotent, journaled once each, and swap the tool set", async () => {
+		const { controller, journal, planning, tools } = await setup({ extensionWrite: true });
+		await controller.setEnabled(true);
+		await controller.setEnabled(true);
 		expect(planning()).toBe(true);
-		controller.setEnabled(false);
-		controller.setEnabled(false);
+		// An extension `write` bypasses the plan-file guard, so planning runs without it.
+		expect(tools()).toEqual(["read", "bash"]);
+		await controller.setEnabled(false);
+		await controller.setEnabled(false);
 		expect(planning()).toBe(false);
-		expect(journal.map(entry => entry.mode)).toEqual(["plan", "none"]);
+		expect(tools()).toEqual(["read", "write", "bash"]);
+		expect(journal()).toEqual(["plan", "none"]);
 	});
 
-	test("approval shows a preview and the plan file, and approve exits with the plan as reference", async () => {
-		const { controller, journal, planPath, propose, planning, reference } = await setup();
-		controller.setEnabled(true);
+	test("a transcript reopened in plan mode starts outside it", async () => {
+		const { journal, planning } = await setup({ journaledPlan: true });
+		expect(planning()).toBe(false);
+		expect(journal()).toEqual(["plan", "none"]);
+	});
+
+	test("approve hands the agent the plan as it is on disk when approved", async () => {
+		const { controller, lastJournal, planPath, propose, planning, reference, referenceSent } = await setup();
+		await controller.setEnabled(true);
 		const { result, approval } = await propose();
 
 		expect(approval.request.planFilePath).toBe(planPath);
@@ -123,11 +161,16 @@ describe("RPC plan mode", () => {
 		expect(approval.request.title).toContain("step 12\n…");
 		expect(approval.request.title).not.toContain("step 13");
 
+		// The user edits the plan while the approval is open.
+		await fs.writeFile(planPath, "edited step");
 		approval.answer(RPC_PLAN_APPROVE_OPTION);
-		expect(text(await result)).toContain("Plan approved");
+		const approved = text(await result);
+		expect(approved).toContain("edited step");
+		expect(approved).not.toContain("step 20");
 		expect(planning()).toBe(false);
 		expect(reference()).toBe("local://login-plan.md");
-		expect(journal.at(-1)).toEqual({ mode: "none", data: { approvedPlanFilePath: "local://login-plan.md" } });
+		expect(referenceSent()).toBe(true);
+		expect(lastJournal()).toMatchObject({ mode: "none", data: { approvedPlanFilePath: "local://login-plan.md" } });
 	});
 
 	test.each([
@@ -135,7 +178,7 @@ describe("RPC plan mode", () => {
 		["a dismissal", undefined],
 	])("%s keeps planning and makes the agent wait for the user's feedback", async (_case, choice) => {
 		const { controller, propose, planning, reference, awaitsUser } = await setup();
-		controller.setEnabled(true);
+		await controller.setEnabled(true);
 		const { result, approval } = await propose();
 		approval.answer(choice);
 		expect(text(await result)).toContain("wait for their feedback");
@@ -146,7 +189,7 @@ describe("RPC plan mode", () => {
 
 	test("Stop closes the open approval and does not approve", async () => {
 		const { controller, propose, planning, reference } = await setup();
-		controller.setEnabled(true);
+		await controller.setEnabled(true);
 		const stop = new AbortController();
 		const { result, approval } = await propose(stop.signal);
 		stop.abort();
@@ -157,13 +200,23 @@ describe("RPC plan mode", () => {
 		expect(reference()).toBeUndefined();
 	});
 
+	test("leaving plan mode while the plan is being read shows no approval", async () => {
+		const { controller, startProposal, approvalsShown, planning } = await setup();
+		await controller.setEnabled(true);
+		const { result } = startProposal();
+		await controller.setEnabled(false);
+		expect(text(await result)).toContain("plan mode is off");
+		expect(approvalsShown()).toBe(0);
+		expect(planning()).toBe(false);
+	});
+
 	test("a late approve after leaving and re-entering plan mode does not touch the new plan mode", async () => {
 		const { controller, propose, planning, reference, awaitsUser } = await setup();
-		controller.setEnabled(true);
+		await controller.setEnabled(true);
 		const { result, approval } = await propose();
-		controller.setEnabled(false);
+		await controller.setEnabled(false);
 		expect(approval.signal.aborted).toBe(true);
-		controller.setEnabled(true);
+		await controller.setEnabled(true);
 
 		approval.answer(RPC_PLAN_APPROVE_OPTION);
 		expect(text(await result)).not.toContain("Plan approved");

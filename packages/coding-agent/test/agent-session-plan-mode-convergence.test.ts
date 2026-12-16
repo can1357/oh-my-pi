@@ -176,6 +176,19 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(reminders()).toBe(1);
 	});
 
+	it("a refused plan is reminded again once the user's feedback arrives as a follow-up", async () => {
+		const { session } = createPlanSession([call("propose", { title: "test-reset" }), say("I'll wait.")], {
+			onPropose: refused => refused.awaitUserBeforePlanDecision(),
+		});
+		await run(session, "make a plan");
+		await session.followUp("split step 2");
+		await session.waitForIdle();
+		const reminders = session.agent.state.messages.filter(
+			m => m.role === "developer" && JSON.stringify(m.content).includes(REMINDER_FRAGMENT),
+		);
+		expect(reminders).toHaveLength(1);
+	});
+
 	it("accepts a proposal while plan mode is active without an installed handler", async () => {
 		const result = await approve(createPlanSession().session, "handlerless");
 		expect(result.details).toMatchObject({ planFilePath: "local://handlerless-plan.md", planExists: true });

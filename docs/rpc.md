@@ -510,8 +510,10 @@ is re-armed.
 `planModeEnabled` reports whether plan mode is on. Prompting `/plan on` or
 `/plan off` sets it and does nothing when it already has that value; a bare
 `/plan` toggles it, and `/plan <task>` turns it on and prompts the task.
-Entering is refused while `plan.enabled` is off, in a `--no-tools` session, or
-while a goal is set.
+Entering is refused while `plan.enabled` is off, in a `--no-tools` or
+`--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
+approval), or while a goal is set. Plan mode belongs to one transcript: a new,
+switched, forked or reopened session starts outside it.
 
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
@@ -1405,8 +1407,9 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      approval select whose title previews the plan's first lines and whose
      options are `Approve and execute` and `Refine plan`. It also carries
      `planFilePath`, the plan file's absolute path, so hosts can open the
-     whole plan. Only the approve option approves; the agent then executes
-     from that plan file, as in ACP, so later edits to it reach the agent. Any other
+     whole plan. Only the approve option approves; the agent then receives
+     the plan file as it is at that moment, including edits the host made
+     while the approval was open. Any other
      answer, a dismissal, or a cancellation keeps plan mode on, and the agent
      ends its turn and waits for the user's next message before revising the
      plan.

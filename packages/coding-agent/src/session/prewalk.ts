@@ -223,6 +223,11 @@ export class PrewalkCoordinator {
 		return this.#ownsTodo;
 	}
 
+	/** Whether the session runs with `--plan-yolo`. */
+	get planYoloConfigured(): boolean {
+		return this.#planYolo !== undefined;
+	}
+
 	/** Whether the armed prewalk would perform a model or thinking-level handoff. */
 	get willHandoff(): boolean {
 		const prewalk = this.#prewalk;

@@ -10241,6 +10241,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
+	/** Whether the session was started with `--plan-yolo`, which plans and approves on its own. */
+	get planYoloConfigured(): boolean {
+		return this.#prewalk.planYoloConfigured;
+	}
+
 	/** Lets a plan-mode turn end without `ask` or `propose` until the user's next turn, e.g. after a refused plan. */
 	awaitUserBeforePlanDecision(): void {
 		this.#planDecisionAwaitsUser = true;
@@ -12766,6 +12771,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
+		// A user's steer or follow-up is the feedback a refused plan waits for.
+		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;

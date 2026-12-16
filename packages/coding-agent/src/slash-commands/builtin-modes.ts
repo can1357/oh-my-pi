@@ -143,9 +143,11 @@ function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
  * @returns the refusal shown to the user, if any
  */
 function planModeRefusal(
-	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState">,
+	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
 ): string | undefined {
 	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
+	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
+	if (session.planYoloConfigured) return "Plan mode is unavailable in a --plan-yolo session.";
 	// Plan mode ends with `propose`, which a --no-tools session does not register.
 	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
 	if (session.getGoalModeState()) return "Exit goal mode first.";
