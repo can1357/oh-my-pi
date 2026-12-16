@@ -3,7 +3,7 @@ import { ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { captureFetch } from "./helpers/uai9";
+import { captureFetch, sseResponse } from "./helpers/uai9";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 5, 6, 7, 8]);
 
@@ -17,7 +17,7 @@ interface CapturedBody {
 }
 
 function sse(text: string, finishReason = "stop", completionTokens = 14): Response {
-	const chunks = [
+	return sseResponse([
 		{
 			id: "gen-1",
 			object: "chat.completion.chunk",
@@ -29,9 +29,8 @@ function sse(text: string, finishReason = "stop", completionTokens = 14): Respon
 			choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
 			usage: { prompt_tokens: 81, completion_tokens: completionTokens, total_tokens: 81 + completionTokens },
 		},
-	];
-	const body = `${chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
-	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		"[DONE]",
+	]);
 }
 
 describe("openai-chat-transcribe runner", () => {
