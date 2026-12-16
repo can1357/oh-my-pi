@@ -211,7 +211,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			for (const platform of ["linux", "darwin"] as const) {
 				for (let index = 0; index < folders.length; index++) {
 					expect(normalizeScopeCwd(path.join(worktreeDocs, folders[index]), platform)).toBe(
-						expectedScopeKey(path.join(main, "docs", folders[index])),
+						expectedScopeKey(path.join(main, "docs", folders[index]), platform),
 					);
 				}
 			}
@@ -228,7 +228,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			for (let index = 0; index < folders.length; index++) {
 				const scope = normalizeScopeCwd(path.join(worktreeDocs, folders[index]), "darwin");
 				expect(normalizeScopeCwd(scope, "darwin")).toBe(scope);
-				expect(scope).toBe(expectedScopeKey(path.join(main, expected[index])));
+				expect(scope).toBe(expectedScopeKey(path.join(main, expected[index]), "darwin"));
 			}
 		} finally {
 			caseInsensitive.mockRestore();
@@ -918,8 +918,23 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			db.exec("PRAGMA busy_timeout = 0");
 			// Every startup runs the pass, and other sessions write to the same database at the same time.
 			other.exec("BEGIN IMMEDIATE");
+			// The competing writer really holds the write lock: a write from `db` would be refused at once.
+			let refused: unknown;
+			try {
+				db.run("INSERT INTO threads VALUES ('probe', 1, '/probe.jsonl', ?, 'cli')", [expectedScopeKey(main)]);
+			} catch (error) {
+				refused = error;
+			}
+			expect(isSqliteBusyError(refused)).toBe(true);
 
-			expect(() => rekeyStoredThreads(db)).not.toThrow();
+			// With no row to move the pass takes no lock, so it returns while the writer still holds it and the rows stay as
+			// they were.
+			rekeyStoredThreads(db);
+
+			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
+				{ id: "in-main", cwd: expectedScopeKey(main) },
+				{ id: "in-removed", cwd: expectedScopeKey(path.join(root, "worktrees", "removed")) },
+			]);
 		} finally {
 			other.exec("ROLLBACK");
 			closeMemoryDb(other);
