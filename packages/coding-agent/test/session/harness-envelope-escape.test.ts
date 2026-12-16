@@ -2,6 +2,11 @@ import { afterEach, expect, it } from "bun:test";
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { toJobWire } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
+import {
+	RemoteAsyncJob,
+	type RemoteAsyncJobManager,
+} from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -156,4 +161,23 @@ it("keeps a task job's raw output (an eval agent() result) from forging a <worke
 	const text = modelText([record]);
 	expect(text).toContain("answer");
 	expect(text).not.toMatch(/<\/?worker-result[\s>]/);
+});
+
+it("keeps a harness task summary's <worker-result> when the job row crosses the worker bridge", () => {
+	const report = '<worker-result mode="status" status="blocked">The worker\'s own report.</worker-result>';
+	const result = `<task-result id="Sub" agent="task" status="completed" duration="1s">\n${report}\n<output>\nok\n</output>\n</task-result>`;
+	const row = {
+		id: "bg5",
+		generation: 1,
+		type: "task",
+		status: "completed",
+		label: "Sub",
+		startTime: 0,
+		resultText: result,
+		taskSummary: true,
+	} as unknown as AsyncJob;
+	const mirrored = new RemoteAsyncJob({} as RemoteAsyncJobManager, toJobWire(row), undefined);
+	const record = buildAsyncResultBatchMessage([{ jobId: "bg5", result, job: mirrored, durationMs: 1, epoch: 0 }]);
+	if (!record) throw new Error("expected an async-result message");
+	expect(modelText([record])).toContain('<worker-result mode="status" status="blocked">');
 });
