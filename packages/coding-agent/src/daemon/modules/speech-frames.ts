@@ -20,6 +20,19 @@ export const FRAME_PCM = 1;
 /** Unit kind of the daemon speech module. */
 export const SPEECH_MODULE_KIND = "speech";
 
+/**
+ * Version of the speech module protocol advertised in the daemon welcome caps.
+ * 2: the `keep`/`info` calls, the `keepLoaded` and `build` unit params, and `warm` requests routed to the worker.
+ * A client gates the features above on the daemon speaking at least this version (`DaemonWelcome.caps`).
+ */
+export const SPEECH_MODULE_VERSION = 2;
+
+/** `call` method that sets whether a live speech unit is kept loaded (see {@link SpeechUnitParams.keepLoaded}). */
+export const SPEECH_KEEP_METHOD = "keep";
+
+/** `call` method that reports the build of the client that spawned a live speech unit (`{ build }`). */
+export const SPEECH_INFO_METHOD = "info";
+
 /** Header field naming the message property carried as the PCM payload. */
 const PCM_FIELD = "$pcm";
 const FRAME_PREFIX_BYTES = 5;
@@ -37,6 +50,14 @@ export interface SpeechUnitParams {
 	cwd: string;
 	/** Complete worker environment (`tinyWorkerEnv()`). */
 	env: Record<string, string>;
+	/**
+	 * The opening client wants the worker kept: it outlives every client until it is stopped. Absent or false: it
+	 * stops after the idle window without clients. Not part of the unit key, so clients that disagree share one
+	 * worker; see {@link SPEECH_KEEP_METHOD}.
+	 */
+	keepLoaded?: boolean;
+	/** Daemon build of the client that spawned the unit (`daemonBuildId()`); a newer client replaces a stale worker. */
+	build?: string;
 }
 
 /** Which speech worker a unit runs. */
@@ -52,8 +73,13 @@ export function speechUnitParams(
 	command: WorkerSpawnCommand,
 	env: Record<string, string>,
 	fallbackCwd: string,
+	keepLoaded = false,
+	build?: string,
 ): SpeechUnitParams {
-	return { command: command.cmd, cwd: command.cwd ?? fallbackCwd, env };
+	const params: SpeechUnitParams = { command: command.cmd, cwd: command.cwd ?? fallbackCwd, env };
+	if (keepLoaded) params.keepLoaded = true;
+	if (build !== undefined) params.build = build;
+	return params;
 }
 
 /** One decoded frame: the JSON header and, for {@link FRAME_PCM}, the raw sample bytes. */

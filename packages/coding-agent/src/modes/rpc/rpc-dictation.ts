@@ -1,11 +1,29 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
-import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
+import {
+	STTController,
+	sttClient,
+	type STTControllerDependencies,
+	type SttCallbacks,
+	type SttTarget,
+	warmDictationModel,
+} from "../../stt";
+import { cfgSttEnabled, cfgSttKeepLoaded } from "../../stt/settings";
 import type { RpcDictationFrame } from "./rpc-types";
 
 /** The controller surface used by RPC; tests can substitute the microphone boundary. */
 export type RpcDictationController = Pick<STTController, "state" | "start" | "stop" | "dispose">;
 export type RpcDictationControllerFactory = (session: AgentSession) => RpcDictationController;
+
+/** What a speech-to-text controller needs from the session whose dictation it serves. */
+function dictationDependencies(session: AgentSession): STTControllerDependencies {
+	return {
+		settings: session.settings,
+		registry: session.modelRegistry,
+		getSessionId: () => session.sessionId,
+		getSessionProvider: () => session.model?.provider,
+	};
+}
 
 interface Capture {
 	id: string;
@@ -25,27 +43,38 @@ export class RpcDictationBridge {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcDictationFrame) => void;
 	readonly #createController: RpcDictationControllerFactory;
+	/** Cancels the startup warm-up of the dictation model. */
+	readonly #warming = new AbortController();
+	readonly #offWorkerLost: () => void;
 	#capture: Capture | undefined;
 	#disposed = false;
 
 	constructor(
 		session: AgentSession,
 		output: (frame: RpcDictationFrame) => void,
-		createController: RpcDictationControllerFactory = current =>
-			new STTController({
-				settings: current.settings,
-				registry: current.modelRegistry,
-				getSessionId: () => current.sessionId,
-				getSessionProvider: () => current.model?.provider,
-			}),
+		createController: RpcDictationControllerFactory = current => new STTController(dictationDependencies(current)),
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#createController = createController;
+		// A kept worker lost with a daemon restart is warmed again by a session that can dictate.
+		this.#offWorkerLost = sttClient.onWorkerLost(() => {
+			if (!this.#disposed) this.warm();
+		});
 	}
 
 	get active(): boolean {
 		return this.#capture !== undefined;
+	}
+
+	/**
+	 * With `stt.enabled` and `stt.keepLoaded` on, load the dictation model into the shared speech worker now, so the
+	 * first capture is warm. Fire and forget: a warm-up that fails is only logged.
+	 */
+	warm(): void {
+		const { settings } = this.#session;
+		if (this.#disposed || !cfgSttEnabled.get(settings) || !cfgSttKeepLoaded.get(settings)) return;
+		void warmDictationModel(dictationDependencies(this.#session), this.#warming.signal);
 	}
 
 	/** Resolves only when the microphone is recording; stopping a pending start cancels it. */
@@ -164,6 +193,8 @@ export class RpcDictationBridge {
 	/** Cancel pending work and close the microphone immediately when the RPC process is going away. */
 	dispose(): void {
 		this.#disposed = true;
+		this.#offWorkerLost();
+		this.#warming.abort();
 		const capture = this.#capture;
 		if (!capture) return;
 		capture.stopping = true;

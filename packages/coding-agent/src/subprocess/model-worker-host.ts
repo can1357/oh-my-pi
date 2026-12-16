@@ -1,17 +1,21 @@
 import * as os from "node:os";
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "../daemon/build";
 import { daemonClient } from "../daemon/client";
 import {
 	decodeMessage,
 	encodeMessage,
 	FrameDecoder,
 	FrameWriter,
+	SPEECH_INFO_METHOD,
+	SPEECH_KEEP_METHOD,
 	SPEECH_MODULE_KIND,
+	SPEECH_MODULE_VERSION,
 	type SpeechFlavor,
 	speechUnitKey,
 	speechUnitParams,
 } from "../daemon/modules/speech-frames";
-import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
+import { compareDaemonBuilds, type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { ModelDownloadActivity, type ModelLoadProgressEvent } from "../downloads/model-downloads";
 import { tinyWorkerEnv } from "../tiny/title-client";
 import { resolveWorkerSpawnCmd } from "./worker-client";
@@ -62,6 +66,8 @@ export interface ModelWorkerSender<Inbound> {
 export interface ModelWorkerHostOptions<Outbound, Request> {
 	/** Log/error prefix and unit flavor. */
 	name: SpeechFlavor;
+	/** The daemon connection came back after a restart and the worker tunnel was lost with it; lets the client re-warm. */
+	onWorkerLost?: () => void;
 	/** Hidden CLI selector that boots the worker (`STT_WORKER_ARG` / `TTS_WORKER_ARG`). */
 	workerArg: string;
 	/** Display label for a model key in the download registry. */
@@ -81,6 +87,11 @@ interface Connection {
 	daemon: DaemonClient;
 	tunnel: DaemonTunnel;
 	lease: string | undefined;
+	unitId: string;
+	/** Speech module version the daemon advertises; below {@link SPEECH_MODULE_VERSION} the keep/info protocol is absent. */
+	capability: number;
+	/** Whether the unit is kept loaded, as this connection last saw or set it. */
+	kept: boolean;
 	writer: FrameWriter;
 	offReconnect: () => void;
 }
@@ -91,11 +102,19 @@ const KEEP_ALIVE_CHECK_MS = 250;
 /** Any request tracked in {@link ModelWorkerHost.pending}: the client's own kinds plus host-owned ones. */
 export type HostRequest<Key extends string, Request> = Request | ModelDownloadRequest<Key> | PingRequest;
 
+/**
+ * A quiet request is background work whose failure is nobody's download error, and which never keeps the process
+ * alive: the host reports no progress error for it and does not hold the process for it.
+ */
+function isQuiet(request: object): boolean {
+	return "quiet" in request && request.quiet === true;
+}
+
 export class ModelWorkerHost<
 	Key extends string,
 	Inbound extends { type: string; id: string },
 	Outbound extends { type: string; id?: string; event?: Progress },
-	Request extends { kind: string; modelKey: Key },
+	Request extends { kind: string; modelKey: Key; quiet?: boolean },
 	Progress extends ModelLoadProgressEvent & { modelKey: Key },
 > {
 	/** In-flight correlated requests by id. */
@@ -103,6 +122,10 @@ export class ModelWorkerHost<
 	#connection: Promise<Connection> | null = null;
 	/** Unit key the current connection was opened under. */
 	#connectionKey: string | undefined;
+	/** The keep choice of the session using this host (`stt.keepLoaded`), set explicitly by the client. */
+	#keepLoaded: boolean | undefined;
+	/** The last unit this host opened and the daemon connection it talks to: a policy change reaches it without a tunnel. */
+	#lastUnit: { daemon: DaemonClient; unitId: string } | undefined;
 	/** Bumped on every connect/teardown; stale tunnel callbacks compare against it. */
 	#generation = 0;
 	#progressListeners = new Set<(event: Progress) => void>();
@@ -142,13 +165,51 @@ export class ModelWorkerHost<
 			send: message => {
 				this.#holdWhileBusy();
 				void connection.then(
-					open => open.writer.write(encodeMessage(message)),
+					async open => {
+						await this.#alignKeep(open);
+						open.writer.write(encodeMessage(message));
+					},
 					() => {
 						// Connection failure already settled every request.
 					},
 				);
 			},
 		};
+	}
+
+	/** Set the keep choice (`stt.keepLoaded`) of the session using this host; used by the next open and alignment. */
+	setKeepLoaded(keepLoaded: boolean): void {
+		this.#keepLoaded = keepLoaded;
+	}
+
+	/**
+	 * Apply the current keep choice now: to the open connection, or after a lost tunnel to the unit this host last
+	 * opened through the daemon control connection (when that daemon still runs it). Sessions call this when the
+	 * setting changes or their connection comes back.
+	 */
+	syncKeepLoaded(): void {
+		void this.#syncKeepPolicy();
+	}
+
+	/** Speech module version the connected daemon advertises (below {@link SPEECH_MODULE_VERSION}: old protocol). */
+	async speechModuleVersion(): Promise<number> {
+		return this.#speechVersion(await daemonClient());
+	}
+
+	async #syncKeepPolicy(): Promise<void> {
+		const keepLoaded = this.#keepLoaded;
+		if (keepLoaded === undefined) return;
+		const connection = this.#connection;
+		if (connection) {
+			try {
+				await this.#alignKeep(await connection);
+			} catch {
+				// Never connected; nothing to align.
+			}
+			return;
+		}
+		const last = this.#lastUnit;
+		if (last) await this.#callKeep(last.daemon, last.unitId, keepLoaded);
 	}
 
 	/** Register a pending request. */
@@ -226,6 +287,7 @@ export class ModelWorkerHost<
 		const connection = this.#connection;
 		this.#connection = null;
 		this.#connectionKey = undefined;
+		this.#lastUnit = undefined;
 		this.#generation++;
 		this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
 		if (!connection) return;
@@ -236,11 +298,18 @@ export class ModelWorkerHost<
 		}
 	}
 
+	/** Whether work that holds the process is in flight: a stream, or a request that is not quiet. */
+	#busy(): boolean {
+		if (this.#options.hasStreams?.()) return true;
+		for (const request of this.pending.values()) if (!isQuiet(request)) return true;
+		return false;
+	}
+
 	/** Keep the process alive until every request and stream in flight settled. */
 	#holdWhileBusy(): void {
-		if (this.#keepAlive) return;
+		if (this.#keepAlive || !this.#busy()) return;
 		this.#keepAlive = setInterval(() => {
-			if (this.pending.size > 0 || this.#options.hasStreams?.()) return;
+			if (this.#busy()) return;
 			clearInterval(this.#keepAlive);
 			this.#keepAlive = undefined;
 		}, KEEP_ALIVE_CHECK_MS);
@@ -277,15 +346,29 @@ export class ModelWorkerHost<
 		return connection;
 	}
 
+	#speechVersion(daemon: DaemonClient): number {
+		return daemon.welcome.caps[SPEECH_MODULE_KIND] ?? 0;
+	}
+
 	async #open(key: string, env: Record<string, string>, generation: number): Promise<Connection> {
 		const daemon = await daemonClient();
+		const capability = this.#speechVersion(daemon);
+		const replace = await this.#shouldReplace(daemon, key, capability);
+		const keepLoaded = this.#keepLoaded ?? false;
 		const { unit, lease } = await daemon.open({
 			kind: SPEECH_MODULE_KIND,
 			scope: GLOBAL_SCOPE,
 			key,
 			label: `${this.#options.name} worker`,
-			params: speechUnitParams(resolveWorkerSpawnCmd(this.#options.workerArg), env, os.homedir()),
+			params: speechUnitParams(
+				resolveWorkerSpawnCmd(this.#options.workerArg),
+				env,
+				os.homedir(),
+				keepLoaded,
+				daemonBuildId(),
+			),
 			policy: this.#options.smoke ? { idleMs: 0 } : undefined,
+			replace,
 		});
 		let tunnel: DaemonTunnel;
 		try {
@@ -299,7 +382,11 @@ export class ModelWorkerHost<
 		// The lease died with the old daemon connection; the next use opens the unit again.
 		const offReconnect = daemon.onReconnect(() => {
 			if (generation !== this.#generation) return;
+			// The daemon is back: bring the kept unit (if one survived) in line with the current setting and let the
+			// listening session warm its model again.
 			this.#lost(new Error(`${this.#options.name} worker lost: daemon restarted`));
+			this.syncKeepLoaded();
+			this.#options.onWorkerLost?.();
 		});
 		const decoder = new FrameDecoder();
 		tunnel.start(
@@ -319,7 +406,77 @@ export class ModelWorkerHost<
 				this.#lost(new Error(`${this.#options.name} worker connection closed${reason ? `: ${reason}` : ""}`));
 			},
 		);
-		return { daemon, tunnel, lease, writer: new FrameWriter(tunnel), offReconnect };
+		const open: Connection = {
+			daemon,
+			tunnel,
+			lease,
+			unitId: unit.id,
+			capability,
+			kept: capability >= SPEECH_MODULE_VERSION ? unit.policy.hold === "persist" : keepLoaded,
+			writer: new FrameWriter(tunnel),
+			offReconnect,
+		};
+		this.#lastUnit = { daemon, unitId: unit.id };
+		await this.#alignKeep(open);
+		return open;
+	}
+
+	/**
+	 * A newer client opening an idle kept worker spawned by an older build replaces it: the worker runs the
+	 * spawning client's code and may not know the models or messages this build uses. A leased worker (in use) is
+	 * adopted as it is. Answers false when the daemon speaks an older speech protocol (nothing to inspect with).
+	 */
+	async #shouldReplace(daemon: DaemonClient, key: string, capability: number): Promise<boolean> {
+		if (this.#options.smoke || capability < SPEECH_MODULE_VERSION) return false;
+		try {
+			const { units } = await daemon.request({ op: "list", kind: SPEECH_MODULE_KIND });
+			const existing = units.find(
+				unit =>
+					unit.key === key &&
+					unit.scope.kind === "global" &&
+					unit.state !== "exited" &&
+					unit.state !== "failed" &&
+					unit.policy.hold === "persist" &&
+					unit.leases === 0,
+			);
+			if (!existing) return false;
+			const info = await daemon.call<{ build?: string }>(SPEECH_MODULE_KIND, SPEECH_INFO_METHOD, undefined, {
+				unit: existing.id,
+			});
+			return info.build !== undefined && compareDaemonBuilds(daemonBuildId(), info.build) > 0;
+		} catch (error) {
+			logger.debug(`${this.#options.name}: could not inspect the existing worker`, {
+				error: errorMessage(error),
+			});
+			return false;
+		}
+	}
+
+	/**
+	 * Make the unit follow this host's `keepLoaded`: a unit found in the other state (opened earlier by a host with
+	 * another choice, or by this one before the setting changed) is set with the `keep` call. A host calls it only
+	 * when its own choice changed since it last looked, so hosts that disagree do not take turns.
+	 */
+	async #alignKeep(open: Connection): Promise<void> {
+		const keepLoaded = this.#keepLoaded;
+		if (keepLoaded === undefined || open.capability < SPEECH_MODULE_VERSION || keepLoaded === open.kept) return;
+		open.kept = keepLoaded;
+		if (!(await this.#callKeep(open.daemon, open.unitId, keepLoaded))) open.kept = !keepLoaded;
+	}
+
+	/** Send the `keep` call for `unitId`; false when the daemon is too old or the unit is gone. */
+	async #callKeep(daemon: DaemonClient, unitId: string, keepLoaded: boolean): Promise<boolean> {
+		if (this.#speechVersion(daemon) < SPEECH_MODULE_VERSION) return false;
+		try {
+			await daemon.call(SPEECH_MODULE_KIND, SPEECH_KEEP_METHOD, { keepLoaded }, { unit: unitId });
+			return true;
+		} catch (error) {
+			logger.debug(`${this.#options.name}: could not set keepLoaded on the worker`, {
+				keepLoaded,
+				error: errorMessage(error),
+			});
+			return false;
+		}
 	}
 
 	/** The tunnel failed or closed under live work: settle everything and reconnect on next use. */
@@ -357,7 +514,9 @@ export class ModelWorkerHost<
 				continue;
 			}
 			const modelRequest = request as Request | ModelDownloadRequest<Key>;
-			this.emitProgress({ modelKey: modelRequest.modelKey, status: "error" } as Progress, error.message);
+			if (!isQuiet(modelRequest)) {
+				this.emitProgress({ modelKey: modelRequest.modelKey, status: "error" } as Progress, error.message);
+			}
 			if (modelRequest.kind === "download") {
 				(modelRequest as ModelDownloadRequest<Key>).resolve(
 					terminated ? { ok: false } : { ok: false, error: error.message },

@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -149,6 +150,27 @@ export function replayCachedReady<K, M>(
 		})
 		.catch(() => undefined);
 	return cached;
+}
+
+// ── Native heap ─────────────────────────────────────────────────────
+
+/**
+ * Hand the pages the allocator still holds after native frees back to the OS (glibc `malloc_trim`). Freeing an
+ * ONNX model leaves its weights in the allocator's free lists, so without this the worker stays as large as the
+ * largest model it ever held. A no-op where there is no such call (not Linux, or a libc other than glibc); never throws.
+ */
+export function trimNativeHeap(): void {
+	if (process.platform !== "linux") return;
+	try {
+		const libc = dlopen("libc.so.6", { malloc_trim: { args: [FFIType.u64], returns: FFIType.i32 } });
+		try {
+			libc.symbols.malloc_trim(0);
+		} finally {
+			libc.close();
+		}
+	} catch {
+		// No glibc soname (musl) or bun:ffi unavailable: the allocator keeps the pages.
+	}
 }
 
 // ── Side-runtime install scaffolding ────────────────────────────────
@@ -386,6 +408,19 @@ export class MemoizedRuntime<T> {
 		this.#promise = promise;
 		return promise;
 	}
+}
+
+/**
+ * Whether the pinned Transformers.js runtime (with its onnxruntime-node package) is already installed at
+ * `runtimeDir`: the same probe manifests `ensureRuntimeInstalled` checks, without installing anything. A background
+ * warm-up asks this first so it never reaches the network to install.
+ */
+export async function isTransformersRuntimeInstalled(runtimeDir: string): Promise<boolean> {
+	const nodeModules = path.join(runtimeDir, "node_modules");
+	const probes = [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE].map(probePackage =>
+		Bun.file(path.join(nodeModules, ...probePackage.split("/"), "package.json")).exists(),
+	);
+	return (await Promise.all(probes)).every(Boolean);
 }
 
 /**

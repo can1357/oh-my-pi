@@ -104,6 +104,23 @@ export interface SherpaRuntime {
 	Vad: new (config: SherpaVadConfig, bufferSizeInSeconds: number) => SpeechDetector;
 }
 
+/** Directory of the pinned native runtime in the shared version-keyed cache. */
+function sherpaRuntimeDir(): string {
+	return path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`);
+}
+
+/**
+ * Whether the pinned native runtime is already installed: the same probe manifests `ensureRuntimeInstalled` checks,
+ * without installing anything. A background warm-up asks this first so it never reaches the network to install.
+ */
+export async function isSherpaRuntimeInstalled(): Promise<boolean> {
+	const nodeModules = path.join(sherpaRuntimeDir(), "node_modules");
+	const probes = sherpaProbePackages().map(probePackage =>
+		Bun.file(path.join(nodeModules, ...probePackage.split("/"), "package.json")).exists(),
+	);
+	return (await Promise.all(probes)).every(Boolean);
+}
+
 /**
  * Install the pinned native runtime on first use in both source/npm and compiled
  * builds. Reuse the shared version-keyed cache; native libraries resolve relative
@@ -111,7 +128,7 @@ export interface SherpaRuntime {
  */
 export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) => void): Promise<SherpaRuntime> {
 	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`),
+		runtimeDir: sherpaRuntimeDir(),
 		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
 		probePackage: sherpaProbePackages(),
 		onPhase,

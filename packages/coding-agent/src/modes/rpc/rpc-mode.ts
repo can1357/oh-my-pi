@@ -1843,6 +1843,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		createDictationController,
 	);
 	dictationBridge = sessionDictationBridge;
+	sessionDictationBridge.warm();
 	const stopDictationForSessionChange = async (): Promise<void> => {
 		const previousError = lastDictationError;
 		try {

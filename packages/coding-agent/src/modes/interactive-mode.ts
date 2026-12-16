@@ -158,7 +158,15 @@ import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
-import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
+import {
+	type DictationTarget,
+	MicCursor,
+	type SttCallbacks,
+	STTController,
+	sttClient,
+	type SttState,
+	warmDictationModel,
+} from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
 import {
@@ -429,7 +437,7 @@ import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
-import { cfgSttEnabled } from "../stt/settings";
+import { cfgSttEnabled, cfgSttKeepLoaded } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
 import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import { combine, type SettingValueOf } from "../config/registry";
@@ -1697,6 +1705,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
+	/** The startup warm-up of the dictation model in flight (`stt.keepLoaded`), cancelled when the settings change or this mode ends. */
+	#dictationWarm: AbortController | undefined;
 	#dictationStarting = false;
 	#micCursor: MicCursor | undefined;
 	#observerRegistry: SessionObserverRegistry;
@@ -2117,6 +2127,36 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#frame.dictation.set(enabled ? (this.#sttController?.state ?? "idle") : undefined);
 		syncDictation(cfgSttEnabled.get(settings));
 		this.#eventBusUnsubscribers.push(cfgSttEnabled.listen(settings, syncDictation));
+		this.#syncDictationWarm();
+		this.#eventBusUnsubscribers.push(
+			cfgSttEnabled.listen(settings, () => this.#syncDictationWarm()),
+			cfgSttKeepLoaded.listen(settings, () => this.#syncDictationWarm()),
+			sttClient.onWorkerLost(() => this.#syncDictationWarm()),
+		);
+	}
+
+	/**
+	 * With `stt.enabled` and `stt.keepLoaded` on, load the dictation model into the shared speech worker now, so the
+	 * first press is warm; a changed `stt.keepLoaded` also reaches a worker this process already has open. A warm-up
+	 * that fails is only logged.
+	 */
+	#syncDictationWarm(): void {
+		this.#dictationWarm?.abort();
+		this.#dictationWarm = undefined;
+		const keepLoaded = cfgSttKeepLoaded.get(this.settings);
+		sttClient.syncKeepLoaded(keepLoaded);
+		if (!cfgSttEnabled.get(this.settings) || !keepLoaded) return;
+		const abort = new AbortController();
+		this.#dictationWarm = abort;
+		void warmDictationModel(
+			{
+				settings: this.settings,
+				registry: this.session.modelRegistry,
+				getSessionId: () => this.session.sessionId,
+				getSessionProvider: () => this.session.model?.provider,
+			},
+			abort.signal,
+		);
 	}
 
 	#attachStatusLine(): void {
@@ -2832,6 +2872,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.statusLine.finishStartup();
 			this.#predictStatusForNextLaunch();
 			work?.();
+			// Startup work starts the catalog's background discovery; warm again now that it is in flight so the
+			// dictation warm-up awaits it and resolves the configured model it adds.
+			this.#syncDictationWarm();
 			this.composer.warmAutocomplete();
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
@@ -6723,6 +6766,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
+		this.#dictationWarm?.abort();
+		this.#dictationWarm = undefined;
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
 		this.#extensionUiController.disposeSessionSwitchSubscription();
