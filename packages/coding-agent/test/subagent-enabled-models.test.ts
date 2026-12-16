@@ -216,6 +216,37 @@ test("admits a Bedrock inference profile that an amazon-bedrock wildcard scope s
 	expect(enabledModelScope(Settings.isolated({ enabledModels: ["anthropic/*"] }), rows)?.(profile)).toBe(false);
 });
 
+test.each([
+	["a wildcard scope", ["openrouter/z-ai/*"], "openrouter/z-ai/glm-4.7:nitro", "nitro"],
+	[
+		"a pinned entry on its upstream",
+		["openrouter/z-ai/glm-4.7@cerebras"],
+		"openrouter/z-ai/glm-4.7:nitro@cerebras",
+		"nitro",
+	],
+	[
+		"a pinned entry on another upstream",
+		["openrouter/z-ai/glm-4.7@cerebras"],
+		"openrouter/z-ai/glm-4.7:nitro@sambanova",
+		undefined,
+	],
+] as const)(
+	"resolves an exact OpenRouter route variant inside %s",
+	async (_label, enabledModels, selector, expected) => {
+		const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+		if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");
+		const result = await resolveModelOverrideWithAuthFallback(
+			[selector],
+			undefined,
+			{ getAvailable: () => [row], getApiKey: async () => "openrouter-key" },
+			Settings.isolated({ enabledModels: [...enabledModels] }),
+			undefined,
+			{ exactOnly: true },
+		);
+		expect(result.model?.id.split(":")[1]).toBe(expected);
+	},
+);
+
 test("keeps a pinned enabledModels route when an offline child is limited to its parent's provider", async () => {
 	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
 	if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");

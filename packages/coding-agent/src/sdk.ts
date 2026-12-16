@@ -4315,6 +4315,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				options.onPrewalkWarning?.(warning);
 			}
 		}
+		// A revived child carries the prewalk target captured at spawn; enabledModels may have narrowed
+		// since, and the handoff switches models without a scope check, so disarm a target now outside it.
+		if (
+			isSubagentSession &&
+			prewalk &&
+			enabledModelScope(settings, modelRegistry.getAvailable())?.(prewalk.target) === false
+		) {
+			logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
+				target: formatModelStringWithRouting(prewalk.target),
+			});
+			prewalk = undefined;
+		}
 
 		if (model) {
 			const selectedModel = model;

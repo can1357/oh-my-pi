@@ -2397,14 +2397,18 @@ export function enabledModelScope(
 }
 
 /**
- * Membership test over a resolved scope pool: the {@link findScopedModelIndex} slot rule, plus the
- * Bedrock inference profiles the scoped resolver synthesizes from a Bedrock model in the pool.
+ * Membership test over a resolved scope pool: the {@link findScopedModelIndex} slot rule, extended to
+ * the identities the scoped resolver synthesizes from a pool model: an OpenRouter route variant
+ * (`:nitro`, `:free`) of an admitted base on the same upstream pin, and a Bedrock inference profile.
  */
 export function scopedModelMembership(scoped: readonly Model<Api>[]): (model: Model<Api>) => boolean {
 	const slots = scoped.map(model => ({ model }));
-	return model =>
-		findScopedModelIndex(slots, model) !== -1 ||
-		resolveBedrockInferenceProfileReference(model.provider, model.id, scoped) !== undefined;
+	return model => {
+		if (findScopedModelIndex(slots, model) !== -1) return true;
+		const route = model.provider === "openrouter" ? getOpenRouterRouteSuffix(model.id) : undefined;
+		if (route) return findScopedModelIndex(slots, { ...model, id: route.baseId }) !== -1;
+		return resolveBedrockInferenceProfileReference(model.provider, model.id, scoped) !== undefined;
+	};
 }
 function findExactCliModel(
 	selector: string,

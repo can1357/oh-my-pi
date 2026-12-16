@@ -516,6 +516,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(revive(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
 	});
 
+	test("disarms a revived child's prewalk target that enabledModels no longer allows", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const target = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!model || !target) throw new Error("Expected bundled anthropic models");
+		const revive = (enabledModels: string[]) =>
+			start({
+				...authed(["anthropic"]),
+				model,
+				prewalk: { target },
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		const allowed = await revive([SONNET, "anthropic/claude-opus-4-5"]);
+		expect(modelKey(allowed.session.getPrewalkState()?.target)).toBe("anthropic/claude-opus-4-5");
+		expect((await revive([SONNET])).session.getPrewalkState()).toBeUndefined();
+	});
+
 	test("does not restore a child's saved model that only contains a bare enabledModels id", async () => {
 		// The bare `runtime-model` scope is its exact-id hit; the saved sibling merely contains that id.
 		const siblingExtension: ExtensionFactory = pi => {
