@@ -44,6 +44,7 @@ describe("write tool hashline header", () => {
 		tmp = TempDir.createSync("write-hashline-test-");
 		tmpDir = tmp.path();
 		session = createSession(tmpDir);
+		cfgEditMode.set(session.settings, "hashline");
 	});
 	afterEach(() => tmp.remove());
 

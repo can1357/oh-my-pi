@@ -11,6 +11,7 @@
  * everything else publishes synchronously.
  */
 import type { ActiveTool, ConnectionPhase, Notice } from "@oh-my-pi/collab-web/src/lib/client";
+import { compactionNotice } from "@oh-my-pi/collab-web/src/lib/compaction";
 import type {
 	AgentSnapshot,
 	AssistantMessage,
@@ -56,7 +57,8 @@ import type {
 	ToolExecutionStartEvent,
 	ToolExecutionUpdateEvent,
 } from "../../../../coding-agent/src/modes/rpc/wire/rpc-wire.generated";
-import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
+import { shakeDeltaMarker } from "../../../../coding-agent/src/session/compaction/transcript-label";
+import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcSessionInfo } from "../../messages";
 import type { PanelModel, PanelSession, PanelSnapshot, PanelThinking, PanelWorker, QueuedDraft } from "../session";
 
@@ -185,11 +187,10 @@ const CONFIRM_YES = "Yes";
 const CONFIRM_NO = "No";
 
 function isWireEntry(value: unknown): value is SessionEntry {
+	if (!isRecord(value) || typeof value.type !== "string" || typeof value.id !== "string") return false;
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		Object.hasOwn(WIRE_ENTRY_TYPES, String(Reflect.get(value, "type"))) &&
-		typeof Reflect.get(value, "id") === "string"
+		Object.hasOwn(WIRE_ENTRY_TYPES, value.type) ||
+		(value.type === "custom" && !!shakeDeltaMarker({ type: value.type, customType: value.customType, data: value.data }))
 	);
 }
 
@@ -667,26 +668,17 @@ export class RpcPanelSession implements PanelSession {
 				this.#pushNotice("error", frame.finalError ?? "retry failed");
 				break;
 			case "auto_compaction_start":
-				this.#pushNotice("info", `compacting context (${frame.reason})`);
-				break;
 			case "manual_compaction_start":
-				this.#pushNotice("info", "compacting context (manual)");
-				break;
 			case "auto_compaction_end":
-			case "manual_compaction_end":
-				if (!frame.skipped) {
-					this.#pushNotice(
-						"info",
-						frame.aborted
-							? "compaction aborted"
-							: frame.errorMessage
-								? `compaction failed: ${frame.errorMessage}`
-								: "context compacted",
-					);
+			case "manual_compaction_end": {
+				const notice = compactionNotice(frame);
+				this.#pushNotice(notice.level, notice.message, notice.compaction);
+				if (notice.compaction === "ended") {
+					this.#refreshEntries();
+					this.#refreshState();
 				}
-				this.#refreshEntries();
-				this.#refreshState();
 				break;
+			}
 			case "model_changed":
 				this.#refreshState();
 				return;
@@ -845,8 +837,8 @@ export class RpcPanelSession implements PanelSession {
 		this.#commit();
 	}
 
-	#pushNotice(level: Notice["level"], message: string): void {
-		const next = [...this.#notices, { id: ++this.#noticeSeq, level, message, at: Date.now() }];
+	#pushNotice(level: Notice["level"], message: string, compaction?: Notice["compaction"]): void {
+		const next = [...this.#notices, { id: ++this.#noticeSeq, level, message, at: Date.now(), compaction }];
 		if (next.length > MAX_NOTICES) next.splice(0, next.length - MAX_NOTICES);
 		this.#notices = next;
 	}
