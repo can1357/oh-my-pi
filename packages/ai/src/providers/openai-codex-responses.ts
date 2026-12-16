@@ -84,8 +84,6 @@ import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } fro
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
-import { reportProviderLatch } from "../utils/provider-latch";
-import { sendsAdditionalTools } from "../utils/tool-carry";
 import { customToolInput, wireGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
