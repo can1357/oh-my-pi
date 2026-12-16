@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compat axes give a model line's per-request decoded-audio limit; OpenAI's Responses models declare 60 MiB at 48,000 bytes per second ([#22686](https://github.com/can1357/oh-my-pi/issues/22686)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

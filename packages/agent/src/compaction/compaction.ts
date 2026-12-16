@@ -32,6 +32,7 @@ import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { formatAudioOmission } from "@oh-my-pi/pi-ai/utils/audio-omission";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
@@ -699,6 +700,31 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 	if (response.errorStatus !== 400) return false;
 	const message = response.errorMessage ?? "";
 	return /\btool_choice\b/i.test(message) && /\bauto\b/i.test(message) && /\bsupported\b/i.test(message);
+}
+
+/**
+ * `message` with each recording replaced by a note naming its source. Remote Compaction V2 keeps the user's turns as
+ * native replacement history, persisted and replayed on every later request: retained audio would sit oldest in
+ * context, first to fall to the model's decoded-audio budget (#22686), while weighing on every stored copy. The
+ * summary covers what the recordings held, and the note lets the model read them again.
+ */
+function withoutRetainedAudio(message: Message): Message {
+	if (message.role === "assistant" || !Array.isArray(message.content)) return message;
+	if (!message.content.some(block => block.type === "audio")) return message;
+	const content = message.content.map(block =>
+		block.type === "audio"
+			? {
+					type: "text" as const,
+					text: formatAudioOmission("compacted", {
+						durationSeconds: block.durationSeconds,
+						sourcePath: block.sourcePath,
+					}),
+				}
+			: block,
+	);
+	return message.role === "toolResult"
+		? { ...message, content: content as typeof message.content }
+		: ({ ...message, content, providerPayload: undefined } as Message);
 }
 
 /**
@@ -2138,7 +2164,7 @@ export async function compact(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
 					isUserAuthored,
 				),
-			);
+			).map(withoutRetainedAudio);
 			const retainedUserItems: unknown[] = [...(previousReplacementHistory ?? [])];
 			if (isCodex) {
 				// Load the serializer only when building a Codex compaction request, not session policy setup.

@@ -110,6 +110,16 @@ class "openai" {
 		revision ">=6.2" {
 			thinking-prefix-binding #true
 		}
+		// Audio input carries its decoder's budget: at most 64 MiB of decoded audio per
+		// request across every recording in context, earlier turns and tool results
+		// included, on every Responses host (`audio_too_large` past it, #22686). The
+		// decoder counts every recording as 24 kHz mono 16-bit PCM, whatever its rate and
+		// channels (measured on Codex: 44.1 kHz stereo and 48 kHz mono counted at that rate,
+		// 16 kHz mono raised to it; 1,320 s accepted, 1,440 s rejected). The budget keeps
+		// 4 MiB below the limit for duration rounding. Models without audio input ignore it.
+		// https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits
+		decoded-audio-byte-budget 62914560
+		decoded-audio-bytes-per-second 48000
 		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
 		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
 		// deployment contract: see `supports-video-read` in providers/openai.kdl.
