@@ -62,6 +62,24 @@ test.each([false, true])("resolves workspace exports unless an installed copy sh
 	);
 });
 
+test("workspace members declared only in pnpm-workspace.yaml resolve like package.json workspaces", async () => {
+	await using temp = await TempDir.create("omp-workspace-pnpm-");
+	const repo = temp.join("monorepo-plugin");
+	const member = path.join(repo, "packages", "contracts");
+	const importer = await source(repo, "packages/extension/entry.ts");
+	await writeJson(path.join(repo, "package.json"), { name: "monorepo-plugin", version: "1.0.0" });
+	await Bun.write(path.join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+	await writeJson(path.join(member, "package.json"), {
+		name: workspace,
+		version: "1.0.0",
+		exports: { ".": "./src/index.ts" },
+	});
+	await source(member, "src/index.ts");
+	useCompiledFallback();
+
+	expect(await rewrite(importer, workspace)).toContain("/packages/contracts/src/index.ts");
+});
+
 test("caches fallback entry points until plugin discovery clears its caches", async () => {
 	await using root = await TempDir.create("omp-legacy-cache-");
 	const importer = await source(root.path(), "extension/src/entry.ts");
