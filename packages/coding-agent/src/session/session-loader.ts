@@ -28,15 +28,16 @@ import {
 } from "./blob-store";
 import { statPathByHandle } from "../utils/atomic-file";
 import { buildSessionContext } from "./session-context";
-import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
+import { type FileEntry, SESSION_TITLE_SLOT_BYTES, type SessionEntry, type SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
-import { enoent, enotdir } from "./session-storage-errors";
+import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
+	serializeTitleSlot,
 	type SessionTitleUpdate,
 	titleUpdateFromSlot,
 } from "./session-title-slot";
@@ -145,7 +146,7 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
-	sourceIdentity?: { ino: bigint; dev: bigint; mtimeNs?: bigint };
+	sourceIdentity?: { ino: bigint; dev: bigint; mtimeNs?: bigint; bodyHash?: Bun.CryptoHasher };
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -196,6 +197,105 @@ function sessionContentReader(content: string, sourceSize?: number) {
 	};
 }
 
+function* journalChunks(file: string, storage: SessionStorage): Generator<Buffer> {
+	const text =
+		storage.readTextSync !== FileSessionStorage.prototype.readTextSync ? storage.readTextSync?.(file) : undefined;
+	if (text !== undefined && (!(storage instanceof FileSessionStorage) || !text.includes("\uFFFD"))) {
+		let start = 0;
+		while (start < text.length) {
+			let end = Math.min(start + STREAM_READ_BYTES, text.length);
+			if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
+			yield Buffer.from(text.slice(start, end));
+			start = end;
+		}
+		return;
+	}
+	const fd = fs.openSync(file, "r");
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		let remaining = Number(before.size);
+		const buffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, remaining));
+		while (remaining > 0) {
+			const count = fs.readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+			if (!count) throw new Error("Session truncated during recovery");
+			yield buffer.subarray(0, count);
+			remaining -= count;
+		}
+		const current = statPathByHandle(file);
+		if (
+			!current ||
+			current.ino !== before.ino ||
+			current.dev !== before.dev ||
+			current.size !== before.size ||
+			current.mtimeNs !== before.mtimeNs
+		) {
+			throw new Error("Session changed during recovery");
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+export function journalBodyMatch(
+	file: string,
+	storage: SessionStorage,
+	expected: Bun.CryptoHasher,
+	slot?: string,
+): "complete" | "unterminated" | undefined {
+	const actual = new Bun.CryptoHasher("sha256");
+	let prefix = slot === undefined ? undefined : new ConcatSink();
+	let terminated = false;
+	for (const chunk of journalChunks(file, storage)) {
+		terminated = chunk.at(-1) === 0x0a;
+		if (!prefix) {
+			actual.update(chunk);
+			continue;
+		}
+		const newline = chunk.indexOf(0x0a);
+		if ((prefix.flush()?.byteLength ?? 0) + (newline < 0 ? chunk.length : newline) >= SESSION_TITLE_SLOT_BYTES)
+			return;
+		prefix.append(newline < 0 ? chunk : chunk.subarray(0, newline));
+		if (newline < 0) continue;
+		const parsed = parseTitleSlotLine(new TextDecoder().decode(prefix.flush()));
+		if (!parsed || serializeTitleSlot(parsed) !== slot) return;
+		prefix = undefined;
+		actual.update(chunk.subarray(newline + 1));
+	}
+	if (prefix || actual.digest("hex") !== expected.copy().digest("hex")) return;
+	return terminated ? "complete" : "unterminated";
+}
+
+export function readAppendJournal(file: string, storage: SessionStorage) {
+	const sink = new ConcatSink();
+	const entries: FileEntry[] = [];
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+	const bodyHash = new Bun.CryptoHasher("sha256");
+	let titleSlot: SessionTitleUpdate | undefined;
+	let sourceSize = 0;
+	let malformedRecords = 0;
+	let first = true;
+	const onMalformedRecord = () => {
+		malformedRecords++;
+	};
+	for (const chunk of journalChunks(file, storage)) {
+		sourceSize += chunk.length;
+		sink.append(chunk);
+		if (chunk.lastIndexOf(0x0a) < 0) continue;
+		const bytes = sink.flush()!;
+		const end = bytes.lastIndexOf(0x0a) + 1;
+		const text = decoder.decode(bytes.subarray(0, end));
+		const { body, slot } = first ? splitTitleSlot(text) : { body: text, slot: undefined };
+		if (first) titleSlot = slot;
+		first = false;
+		bodyHash.update(bytes.subarray(slot ? bytes.indexOf(0x0a) + 1 : 0, end));
+		for (const entry of parseJsonlLenient<FileEntry>(body, { onMalformedRecord })) entries.push(entry);
+		sink.consume(end);
+	}
+	if (!sink.isEmpty || !isValidSessionHeader(entries[0])) return undefined;
+	applyTitleSlot(entries[0], titleSlot);
+	return { entries, titleSlot, invalidHeader: false, malformedRecords, sourceSize, bodyHash };
+}
+
 /** Parse session JSONL while stripping and folding the optional fixed title slot. */
 export function parseSessionContent(content: string): SessionLoadResult {
 	const reader = sessionContentReader(content);
@@ -212,7 +312,7 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 	}
 }
 
-type JournalSource = string | { handle: fs.promises.FileHandle; stat: fs.BigIntStats };
+type JournalSource = string | { handle: fs.promises.FileHandle; stat: fs.BigIntStats; bodyHash: Bun.CryptoHasher };
 
 async function visitEntriesFromFileStreamSource(
 	source: JournalSource,
@@ -383,6 +483,7 @@ async function visitEntriesFromFileStreamSource(
 			if (bytesRead === 0) break;
 			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
 			const chunk = readBuffer.subarray(0, bytesRead);
+			if (sawFirstLine && typeof source !== "string") source.bodyHash.update(chunk);
 			unread -= bytesRead;
 			bytesSinceYield += bytesRead;
 			options.onBytesConsumed?.(bytesRead);
@@ -420,6 +521,10 @@ async function visitEntriesFromFileStreamSource(
 						}
 					}
 				}
+				if (typeof source !== "string") {
+					const body = sink.flush();
+					if (body) source.bodyHash.update(body);
+				}
 			}
 			// parseChunk can leave a value unfinished even after a newline; the
 			// sink keeps that remainder for the next chunk.
@@ -429,6 +534,7 @@ async function visitEntriesFromFileStreamSource(
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
 		if (!stopped && !sink.isEmpty) {
+			if (!sawFirstLine && typeof source !== "string") source.bodyHash.update(sink.flush()!);
 			sink.append(LF);
 			await drain(true);
 		}
@@ -509,26 +615,32 @@ async function parseStoredSession(content: string, sourceSize?: number): Promise
 const nativeFileSessionStorageReadText = FileSessionStorage.prototype.readText;
 const nativeFileSessionStorageStatSync = FileSessionStorage.prototype.statSync;
 
+async function readOpenedSession(handle: fs.promises.FileHandle, stat: fs.BigIntStats): Promise<SessionLoadResult> {
+	const size = Number(stat.size);
+	const bodyHash = new Bun.CryptoHasher("sha256");
+	if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
+		const loaded = await loadEntriesFromFileStreamSource({ handle, stat, bodyHash }, { throwIfMissing: true });
+		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs, bodyHash };
+		return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
+	}
+	const buffer = Buffer.allocUnsafe(size);
+	let offset = 0;
+	while (offset < size) {
+		const { bytesRead } = await handle.read(buffer, offset, size - offset, null);
+		if (bytesRead === 0) break;
+		offset += bytesRead;
+	}
+	const bytes = buffer.subarray(0, offset);
+	const loaded = await parseStoredSession(bytes.toString("utf8"), offset);
+	bodyHash.update(loaded.titleSlot ? bytes.subarray(bytes.indexOf(0x0a) + 1) : bytes);
+	loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs, bodyHash };
+	return loaded;
+}
+
 async function loadFromOpenedFile(filePath: string): Promise<SessionLoadResult> {
 	const handle = await fs.promises.open(filePath, "r");
 	try {
-		const stat = await handle.stat({ bigint: true });
-		const size = Number(stat.size);
-		if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
-			const loaded = await loadEntriesFromFileStreamSource({ handle, stat }, { throwIfMissing: true });
-			loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs };
-			return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
-		}
-		const buffer = Buffer.allocUnsafe(size);
-		let offset = 0;
-		while (offset < size) {
-			const { bytesRead } = await handle.read(buffer, offset, size - offset, null);
-			if (bytesRead === 0) break;
-			offset += bytesRead;
-		}
-		const loaded = await parseStoredSession(buffer.subarray(0, offset).toString("utf8"), offset);
-		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev, mtimeNs: stat.mtimeNs };
-		return loaded;
+		return await readOpenedSession(handle, await handle.stat({ bigint: true }));
 	} finally {
 		await handle.close();
 	}
@@ -558,18 +670,15 @@ async function wrappedReadStat(file: string, before: fs.BigIntStats, content: st
 	try {
 		const after = statPathByHandle(file);
 		if (!after || !after.isFile()) return before;
-		if (after.ino === before.ino && after.dev === before.dev) {
-			if (after.size !== before.size && content.includes("\uFFFD")) return undefined;
-			return before;
-		}
-		const size = Number(after.size);
-		if (size !== Buffer.byteLength(content) && !content.includes("\uFFFD")) return before;
+		if (after.ino === before.ino && after.dev === before.dev) return before;
+		const size = Buffer.byteLength(content);
+		if (size === 0 || Number(after.size) < size) return before;
 		const handle = await fs.promises.open(file, "r");
 		try {
 			const current = await handle.stat({ bigint: true });
-			if (current.size !== after.size || !current.isFile()) return before;
+			if (!current.isFile() || Number(current.size) < size) return before;
 			let offset = 0;
-			for await (const chunk of handle.createReadStream({ encoding: "utf8", autoClose: false, end: size })) {
+			for await (const chunk of handle.createReadStream({ encoding: "utf8", autoClose: false, end: size - 1 })) {
 				if (!content.startsWith(chunk, offset)) return before;
 				offset += chunk.length;
 			}
@@ -583,6 +692,32 @@ async function wrappedReadStat(file: string, before: fs.BigIntStats, content: st
 	}
 }
 
+async function loadWrappedFile(filePath: string, storage: SessionStorage): Promise<SessionLoadResult> {
+	const handle = await fs.promises.open(filePath, "r");
+	try {
+		const stat = await handle.stat({ bigint: true });
+		if (shouldStreamEntries(storage, Number(stat.size))) return await readOpenedSession(handle, stat);
+		const content = await storage.readText(filePath);
+		if (content.includes("\uFFFD")) {
+			try {
+				return await loadFromOpenedFile(filePath);
+			} catch (error) {
+				if (!isFsError(error)) throw error;
+				return await readOpenedSession(handle, await handle.stat({ bigint: true }));
+			}
+		}
+		const snapshot = await wrappedReadStat(filePath, stat, content);
+		const loaded = await parseStoredSession(content);
+		const bodyHash = new Bun.CryptoHasher("sha256").update(
+			loaded.titleSlot ? content.slice(content.indexOf("\n") + 1) : content,
+		);
+		loaded.sourceIdentity = { ino: snapshot.ino, dev: snapshot.dev, mtimeNs: snapshot.mtimeNs, bodyHash };
+		return loaded;
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Load and validate a session while retaining malformed-record diagnostics. */
 export async function loadSessionFile(
 	filePath: string,
@@ -593,18 +728,9 @@ export async function loadSessionFile(
 		if (storage.readText === nativeFileSessionStorageReadText) {
 			return await loadFromOpenedFile(filePath);
 		}
-		const nativeStat = storage.statSync === nativeFileSessionStorageStatSync;
-		const stat = nativeStat ? statPathByHandle(filePath) : undefined;
-		if (nativeStat && !stat) throw enoent(filePath);
-		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
-		if (shouldStreamEntries(storage, size)) return await loadFromOpenedFile(filePath);
-		const content = await storage.readText(filePath);
-		if (!stat) return parseStoredSession(content);
-		const snapshot = await wrappedReadStat(filePath, stat, content);
-		if (!snapshot) return await loadFromOpenedFile(filePath);
-		const loaded = await parseStoredSession(content, content.includes("\uFFFD") ? Number(snapshot.size) : undefined);
-		loaded.sourceIdentity = { ino: snapshot.ino, dev: snapshot.dev, mtimeNs: snapshot.mtimeNs };
-		return loaded;
+		if (storage.statSync === nativeFileSessionStorageStatSync) return await loadWrappedFile(filePath, storage);
+		if (shouldStreamEntries(storage, storage.statSync(filePath).size)) return await loadFromOpenedFile(filePath);
+		return await parseStoredSession(await storage.readText(filePath));
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
 		// through a regular file; restore ENOTDIR so that path error is never

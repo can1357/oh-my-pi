@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { utimesSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -637,6 +638,84 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		}
 	});
 
+	it.each(["edited", "unchanged"])("rechecks a resumed journal at atomic commit: %s", async change => {
+		using dir = TempDir.createSync("omp-staged-same-time-");
+		const { file, sessionId } = await createSession(dir.path());
+		await fs.utimes(file, 1, 1);
+		const original = await fs.readFile(file, "utf8");
+		const peer = change === "edited" ? original.replace(before, "X".repeat(before.length)) : original;
+		const storage = new FileSessionStorage();
+		const write = storage.writeLinesAtomic.bind(storage);
+		storage.writeLinesAtomic = async (path, lines, options) => {
+			storage.writeLinesAtomic = write;
+			await write(path, lines, {
+				...options,
+				commitGuard: () => {
+					writeFileSync(file, peer);
+					utimesSync(file, 1, 1);
+					return options?.commitGuard?.() ?? true;
+				},
+			});
+		};
+		const manager = await openFile(file, dir.path(), storage);
+		try {
+			await manager.rewriteEntries();
+			manager.appendMessage(userTurn("after staging"));
+			await manager.flush();
+		} finally {
+			await manager.close();
+		}
+		if (change === "edited") {
+			expect(await fs.readFile(file, "utf8")).toBe(peer);
+			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+		} else {
+			expect(manager.getSessionId()).toBe(sessionId);
+			expect(fileOf(manager)).toBe(file);
+		}
+		await expectResumedBranch(fileOf(manager), dir.path(), [before, "after staging"]);
+	});
+
+	it.each(["in-place", "replacement"])(
+		"keeps a joined writer's %s title during a pending acknowledgement",
+		async mode => {
+			using dir = TempDir.createSync("omp-title-joined-publish-");
+			const { file, sessionId } = await createSession(dir.path());
+			const storage = new FileSessionStorage();
+			const open = storage.openWriter.bind(storage);
+			let replacement: string | undefined;
+			storage.openWriter = (...args) => {
+				const writer = open(...args);
+				const append = writer.append.bind(writer);
+				writer.append = async (...input) => {
+					await append(...input);
+					const other = await openFile(file, dir.path());
+					try {
+						other.appendMessage(userTurn("another writer"));
+						await other.setSessionName("Other title", "user");
+						if (mode === "replacement") await other.rewriteEntries();
+					} finally {
+						await other.close();
+					}
+					replacement = await fs.readFile(file, "utf8");
+				};
+				return writer;
+			};
+			const manager = await openFile(file, dir.path(), storage);
+			try {
+				await manager.setSessionName("Local title", "user");
+				await manager.flush();
+			} finally {
+				await manager.close();
+			}
+			if (replacement === undefined) throw new Error("The joined writer did not publish a title");
+			expect(replacement).toContain("another writer");
+			expect(parseSessionContent(replacement).titleSlot?.title).toBe("Other title");
+			expect(await fs.readFile(file, "utf8")).toBe(replacement);
+			expect(manager.getHeader()?.continuationOf).toBe(sessionId);
+			expect(parseSessionContent(await fs.readFile(fileOf(manager), "utf8")).titleSlot?.title).toBe("Local title");
+		},
+	);
+
 	it("keeps intentional entry edits on the journal after a title-slot write", async () => {
 		using dir = TempDir.createSync("omp-rename-then-edit-");
 		const { file, sessionId } = await createSession(dir.path());
@@ -655,6 +734,75 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const saved = parseSessionContent(await fs.readFile(file, "utf8"));
 		expect(saved.titleSlot?.title).toBe("Confirmed title");
 		expect(userTurnsOf(saved.entries.slice(1) as SessionEntry[])).toEqual(["intentional edit"]);
+	});
+
+	it("keeps the published journal when a rewrite loses only its acknowledgement", async () => {
+		using dir = TempDir.createSync("omp-rewrite-receipt-");
+		const { file, sessionId } = await createSession(dir.path());
+		const storage = new FileSessionStorage();
+		const write = storage.writeLinesAtomic.bind(storage);
+		storage.writeLinesAtomic = async (...args) => {
+			await write(...args);
+			storage.writeLinesAtomic = write;
+			throw new Error("lost acknowledgement");
+		};
+		const manager = await openFile(file, dir.path(), storage);
+		try {
+			const entry = manager.getEntries().find(entry => entry.type === "message");
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "landed";
+			await expect(manager.rewriteEntries()).rejects.toThrow("lost acknowledgement");
+			manager.appendMessage(userTurn("following"));
+			await manager.flush();
+			expect(manager.getSessionId()).toBe(sessionId);
+			expect(fileOf(manager)).toBe(file);
+		} finally {
+			await manager.close();
+		}
+		await expectResumedBranch(file, dir.path(), ["landed", "following"]);
+	});
+
+	it("keeps peer history in order when the first reconciled append fails", async () => {
+		using dir = TempDir.createSync("omp-reconciled-order-");
+		const { file, sessionId } = await createSession(dir.path());
+		const storage = new FileSessionStorage();
+		const open = storage.openWriter.bind(storage);
+		storage.openWriter = (...args) => {
+			const writer = open(...args);
+			storage.openWriter = open;
+			writer.appendSync = () => {
+				throw new Error("first append failed");
+			};
+			return writer;
+		};
+		const local = await openFile(file, dir.path(), storage);
+		const peer = await openFile(file, dir.path());
+		try {
+			peer.appendMessage(userTurn("one"));
+			peer.appendMessage(userTurn("two"));
+			await peer.flush();
+			local.appendMessage(userTurn("pending"));
+			await expect(local.flush()).rejects.toThrow("first append failed");
+			peer.appendMessage(userTurn("three"));
+			await peer.flush();
+			local.appendMessage(userTurn("retry"));
+			await local.flush();
+			expect(fileOf(local)).toBe(file);
+			const { entries, malformedRecords } = parseSessionContent(await fs.readFile(file, "utf8"));
+			expect(malformedRecords).toBe(0);
+			expect(entries[0]).toMatchObject({ type: "session", id: sessionId });
+			expect(userTurnsOf(entries.slice(1) as SessionEntry[])).toEqual([
+				before,
+				"one",
+				"two",
+				"three",
+				"pending",
+				"retry",
+			]);
+		} finally {
+			await peer.close();
+			await local.close();
+		}
 	});
 
 	it("retains concurrent append-only entries before opening its writer", async () => {

@@ -99,7 +99,7 @@ export interface SessionStorageWriter {
 	 *
 	 * `line` MUST include the trailing newline.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, expectedGeneration?: number): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
@@ -107,7 +107,7 @@ export interface SessionStorageWriter {
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, expectedGeneration?: number): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -582,7 +582,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 	}
 
-	appendSync(line: string): void {
+	appendSync(line: string, expectedGeneration?: number): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.
@@ -604,6 +604,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 					this.#assertDescriptorKeptAcrossLeaseLoss();
 				this.#lease.assertHeld();
 				const generation = this.#lease.bindingGeneration();
+				if (expectedGeneration !== undefined && generation !== expectedGeneration)
+					throw new SessionFileReplacedError(this.#fpath);
 				if (generation !== this.#leaseGeneration) this.#assertDescriptorKeptAcrossLeaseLoss();
 				this.#leaseGeneration = generation;
 				this.#writeNow(line, this.#reopenIfReplaced());
@@ -620,8 +622,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, expectedGeneration?: number): Promise<void> {
+		this.appendSync(line, expectedGeneration);
 	}
 
 	async flush(): Promise<void> {
@@ -900,10 +902,10 @@ export class FileSessionStorage implements SessionStorage {
 	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
-			if (options?.commitGuard && !options.commitGuard()) return;
 			const fd = fs.openSync(target, "r+");
 			try {
 				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				if (options?.commitGuard && !options.commitGuard()) return;
 				let offset = 0;
 				while (offset < buf.length) {
 					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);

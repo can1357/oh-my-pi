@@ -116,7 +116,7 @@ import { FileSessionStorage } from "${PEER_STORAGE_MODULE}";
 import { daemonClient } from "${PEER_CLIENT_MODULE}";
 import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
-const [ready, key, pid, id, file, body] = process.argv.slice(1);
+const [ready, key, pid, id, file, body, mode] = process.argv.slice(1);
 try {
 	if (pid) process.kill(Number(pid), "SIGKILL");
 	const peer = await daemonClient();
@@ -125,7 +125,10 @@ try {
 		profile: getSessionsDir(), key, session: id ? { id, file } : undefined
 	});
 	if (granted !== true) throw new Error("Peer claim refused");
-	if (id) new FileSessionStorage().writeTextSync(file, body);
+	if (mode === "handoff") {
+		fs.writeFileSync(file, body);
+		await peer.call(SESSION_LEASES_KIND, "release", { profile: getSessionsDir(), key });
+	} else if (id) new FileSessionStorage().writeTextSync(file, body);
 	fs.writeFileSync(ready, "ready");
 	setInterval(() => {}, 1000);
 } catch (error) {
@@ -214,7 +217,7 @@ function launchPeer(
 function launchClaimant(
 	readyPath: string,
 	key: string,
-	...replacement: [] | [string, string, string, string]
+	...replacement: [] | [string, string, string, string] | [string, string, string, string, "handoff"]
 ): LeasePeer {
 	const failure = readyPath + ".failed";
 	const child = Bun.spawn([process.execPath, "-e", PEER_SCRIPT, readyPath, key, ...replacement], {
@@ -1109,6 +1112,77 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
+	it("protects a same-size peer edit before the first claim on a streamed journal", async () => {
+		using dir = TempDir.createSync("omp-streamed-first-claim-");
+		const writer = SessionManager.create(dir.path(), dir.path());
+		const { file, id, original, entryId } = await openJournal(writer);
+		await writer.close();
+		const padding = (" ".repeat(1024 * 1024) + "\n").repeat(8);
+		await fs.promises.appendFile(file, padding);
+		await fs.promises.utimes(file, 1, 1);
+		const local = await SessionManager.open(file, dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+		try {
+			await fs.promises.writeFile(file, original.replace("before", "after!") + padding);
+			await fs.promises.utimes(file, 1, 1);
+			const entry = local.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "local revision";
+			await local.rewriteEntries();
+			await local.flush();
+			expect(journal(await Bun.file(file).text()).turns).toEqual(["after!"]);
+			expect(journal(await Bun.file(local.getSessionFile()!).text())).toMatchObject({
+				continuationOf: id,
+				turns: ["local revision"],
+			});
+		} finally {
+			await local.close();
+		}
+	});
+
+	it.each(["rewrite", "title", "authoritative", "unchanged"])(
+		"checks retained bytes when the journal timestamp is restored before a rebound %s",
+		async operation => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-rebound-preserved-time-");
+			const owner = SessionManager.create(dir.path(), dir.path());
+			const { file, id, original, entryId } = await openJournal(owner);
+			await fs.promises.utimes(file, 1, 1);
+			const local = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			const changed = operation !== "unchanged";
+			const peerBody = changed ? original.replace("before", "after!") : original;
+			try {
+				const peer = await daemon.restart();
+				await expectPeerCanClaim(peer, `session:${id}`, async () => {
+					await fs.promises.writeFile(file, peerBody);
+					await fs.promises.utimes(file, 1, 1);
+				});
+				if (operation === "title") await local.setSessionName("Local rename", "user");
+				else {
+					const entry = local.getEntry(entryId);
+					if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+					entry.message.content = "local revision";
+					if (operation === "authoritative") await local.recoverPersistenceFromCurrentState();
+					else await local.rewriteEntries();
+				}
+				await local.flush();
+				if (changed) expect(await Bun.file(file).text()).toBe(peerBody);
+				else expect(local.getSessionFile()).toBe(file);
+				const saved = await Bun.file(local.getSessionFile()!).text();
+				expect(journal(saved)).toMatchObject({
+					continuationOf: changed ? id : undefined,
+					turns: [operation === "title" ? "before" : "local revision"],
+				});
+				if (operation === "title") expect(parseSessionContent(saved).titleSlot?.title).toBe("Local rename");
+			} finally {
+				await local.close();
+				await owner.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["rewrite", "authoritative"])(
 		"preserves equal-size peer edits on a rebound %s",
 		async operation => {
@@ -1644,6 +1718,116 @@ describe("session leases after a daemon restart", () => {
 			await closePeerSession(storage.child, manager);
 		}
 	}, 30_000);
+
+	it.each(["unchanged", "edit", "different entry", "title", "unchanged title"])(
+		"preserves a handoff inside the descriptor append: %s",
+		async change => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-handoff-in-append-");
+			const storage = new FileSessionStorage();
+			const open = storage.openWriter.bind(storage);
+			let handoff: (() => LeasePeer) | undefined;
+			let child: LeasePeer | undefined;
+			storage.openWriter = (...args) => {
+				const writer = open(...args);
+				const append = writer.appendSync!.bind(writer);
+				writer.appendSync = (...input) => {
+					if (handoff && !child) child = handoff();
+					append(...input);
+				};
+				return writer;
+			};
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, original, entryId, id } = await openJournal(manager);
+				const pid = (await daemonClient()).welcome.daemon.pid;
+				const peer = change.startsWith("unchanged")
+					? original
+					: change === "different entry"
+						? original.replace(entryId, "x".repeat(entryId.length))
+						: original.replace("before", "edited");
+				handoff = () => launchClaimant(dir.join("ready"), `session:${id}`, String(pid), id, file, peer, "handoff");
+				if (change.endsWith("title")) await manager.setSessionName("Local title", "user");
+				else manager.appendMessage({ role: "user", content: "local", timestamp: 2 });
+				await manager.rewriteEntries();
+				await manager.flush();
+				expect(child).toBeDefined();
+				const saved = await Bun.file(manager.getSessionFile()!).text();
+				if (change === "title" || change === "different entry") {
+					expect(await Bun.file(file).text()).toBe(peer);
+					expect(journal(saved)).toMatchObject({
+						continuationOf: id,
+						turns: change === "title" ? ["before"] : ["before", "local"],
+					});
+					if (change === "title") expect(parseSessionContent(saved).titleSlot?.title).toBe("Local title");
+				} else {
+					expect(manager.getSessionFile()).toBe(file);
+					if (change === "unchanged title") {
+						expect(journal(saved)).toEqual({ id, continuationOf: undefined, turns: ["before"] });
+						expect(parseSessionContent(saved).titleSlot?.title).toBe("Local title");
+					} else
+						expect(journal(saved)).toEqual({
+							id,
+							continuationOf: undefined,
+							turns: [change === "edit" ? "edited" : "before", "local"],
+						});
+				}
+			} finally {
+				await closePeerSession(child, manager);
+			}
+		},
+		30_000,
+	);
+
+	it.each(["edited", "unchanged", "identical replacement"])(
+		"validates a changed writer binding after the line landed: %s",
+		async change => {
+			using dir = TempDir.createSync("omp-post-append-rebind-");
+			const storage = new FileSessionStorage();
+			const open = storage.openWriter.bind(storage);
+			let replace: (() => void) | undefined;
+			storage.openWriter = (...args) => {
+				const writer = open(...args);
+				const append = writer.appendSync!.bind(writer);
+				const generation = writer.bindingGeneration!();
+				writer.appendSync = (...input) => {
+					if (!replace) return append(...input);
+					if (change === "identical replacement") {
+						append(...input);
+						replace();
+					} else {
+						replace();
+						append(...input);
+					}
+					replace = undefined;
+					writer.bindingGeneration = () => (generation ?? 0) + 1;
+				};
+				return writer;
+			};
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, original } = await openJournal(manager);
+				const peer = change === "edited" ? original.replace("before", "edited") : original;
+				replace = () => {
+					if (change !== "identical replacement") return fs.writeFileSync(file, peer);
+					fs.copyFileSync(file, file + ".same");
+					fs.renameSync(file + ".same", file);
+				};
+				manager.appendMessage({ role: "user", content: "local", timestamp: 2 });
+				await manager.rewriteEntries();
+				await manager.flush();
+				expect(journal(await Bun.file(file).text()).turns).toEqual([
+					change === "edited" ? "edited" : "before",
+					"local",
+				]);
+				const active = journal(await Bun.file(manager.getSessionFile()!).text());
+				expect(active.turns).toEqual(["before", "local"]);
+				expect(active.continuationOf).toBe(change === "edited" ? id : undefined);
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 
 	it("does not acknowledge an append that lands after its publish lease rebinds to a peer-owned session", async () => {
 		await using _daemon = await IsolatedDaemon.running();

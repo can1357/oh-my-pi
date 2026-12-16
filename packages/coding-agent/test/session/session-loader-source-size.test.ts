@@ -51,7 +51,7 @@ it.each(["native", "wrapped read", "wrapped stat"])(
 	},
 );
 
-it.each(["before read", "after read", "unchanged"])(
+it.each(["before read", "before read and append", "after read", "after read and append", "unchanged"])(
 	"retains the matching identity for a wrapped small load: %s",
 	async when => {
 		using dir = TempDir.createSync("omp-small-wrapped-");
@@ -61,19 +61,24 @@ it.each(["before read", "after read", "unchanged"])(
 			JSON.stringify({ type: "session", id, version: 3, cwd: dir.path(), timestamp: "t" }) + "\n";
 		fs.writeFileSync(file, journal("first"));
 		fs.writeFileSync(next, journal("other"));
-		const expected = when === "before read" ? next : file;
+		const replacedBeforeRead = when.startsWith("before read");
+		const expected = replacedBeforeRead ? next : file;
 		const { ino, dev } = statPathByHandle(expected)!;
 		using _skew = skewPathIdentity(file);
 		const storage = new FileSessionStorage();
 		const read = storage.readText.bind(storage);
 		storage.readText = async path => {
-			if (when === "before read") fs.renameSync(next, file);
+			if (replacedBeforeRead) fs.renameSync(next, file);
 			const content = await read(path);
-			if (when === "after read") fs.renameSync(next, file);
+			if (when.startsWith("after read")) fs.renameSync(next, file);
+			if (when.endsWith("and append"))
+				fs.appendFileSync(file, JSON.stringify({ type: "custom", id: "tail", data: "café" }) + "\n");
 			return content;
 		};
 		const result = await loadSessionFile(file, storage);
-		expect(result.entries[0]?.id).toBe(when === "before read" ? "other" : "first");
+		const loadedId = replacedBeforeRead ? "other" : "first";
+		expect(result.entries.map(entry => entry.id)).toEqual([loadedId]);
+		expect(result.sourceSize).toBe(Buffer.byteLength(journal(loadedId)));
 		expect(result.sourceIdentity).toMatchObject({ ino, dev });
 	},
 );
@@ -151,6 +156,36 @@ it.each(["directory", "denied"])("keeps a parsed snapshot if its wrapped path be
 	expect(loaded.entries[0]?.id).toBe("snapshot");
 	expect(loaded.sourceIdentity?.ino).toBe(original.ino);
 });
+
+it.each(["missing", "directory", "grew then moved", "readable"])(
+	"retains a wrapped incomplete UTF-8 snapshot after replacement: %s",
+	async kind => {
+		using dir = TempDir.createSync("omp-wrapped-invalidated-");
+		const file = dir.join("session.jsonl");
+		const data = Buffer.concat([
+			Buffer.from(
+				JSON.stringify({ type: "session", id: "original", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
+			),
+			Buffer.from([0xc3]),
+		]);
+		fs.writeFileSync(file, kind === "grew then moved" ? data.subarray(0, -1) : data);
+		const original = statPathByHandle(file)!;
+		const storage = new FileSessionStorage();
+		const read = storage.readText.bind(storage);
+		storage.readText = async target => {
+			if (kind === "grew then moved") fs.appendFileSync(file, data.subarray(-1));
+			const content = await read(target);
+			if (kind !== "readable") fs.renameSync(file, file + ".old");
+			if (kind === "directory") fs.mkdirSync(file);
+			return content;
+		};
+		const loaded = await loadSessionFile(file, storage);
+		expect(loaded.entries[0]?.id).toBe("original");
+		expect(loaded.malformedRecords).toBe(1);
+		expect(loaded.sourceSize).toBe(data.byteLength);
+		expect(loaded.sourceIdentity?.ino).toBe(original.ino);
+	},
+);
 
 it("binds a small native load to the descriptor actually read when the journal is replaced at open", async () => {
 	using dir = TempDir.createSync("omp-small-inode-");
