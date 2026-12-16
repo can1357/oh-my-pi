@@ -19,6 +19,14 @@
 
 ### Fixed
 
+- Path inputs where `~name` must stay literal (shell read targets, `{file:}` imports, worktree destinations, Python interpreters, completion prefixes, broker imports, marketplace sources) now share the strict `expandTildeSlash` helper: `~/` and opt-in lone `~`. Bare `~name` and backslashes stay literal ([#21001](https://github.com/can1357/oh-my-pi/pull/21001) by [@HaleTom](https://github.com/HaleTom)).
+
+- An absolute or `~`-prefixed `PI_CONFIG_DIR` now resolves to the same config root everywhere (including project plugin discovery, which still finds installs left by older mangled-path builds) ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
+
+### Added
+### Fixed
+
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 - Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))

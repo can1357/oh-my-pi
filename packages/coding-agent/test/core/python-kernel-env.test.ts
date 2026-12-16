@@ -100,6 +100,53 @@ describe("enumeratePythonRuntimes", () => {
 		]);
 	});
 
+	it("sets venv env vars for an explicit interpreter inside a virtualenv", () => {
+		const venvDir = path.join(path.sep, "work", ".venv");
+		const binDir = path.join(venvDir, process.platform === "win32" ? "Scripts" : "bin");
+		const explicitPy = path.join(binDir, process.platform === "win32" ? "python.exe" : "python");
+		vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === path.join(venvDir, "pyvenv.cfg"));
+
+		const runtime = resolveExplicitPythonRuntime(explicitPy, path.join(path.sep, "work"), {
+			PATH: path.join(path.sep, "usr", "bin"),
+		});
+
+		expect(runtime.venvPath).toBe(venvDir);
+		expect(runtime.env.VIRTUAL_ENV).toBe(venvDir);
+		expect(runtime.env.PATH).toBe(`${binDir}${path.delimiter}${path.join(path.sep, "usr", "bin")}`);
+	});
+
+	it("expands a home-relative explicit interpreter instead of resolving against cwd", () => {
+		const home = path.join(path.sep, "home", "tester");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtime = resolveExplicitPythonRuntime("~/venvs/py/bin/python", path.join(path.sep, "work"), {});
+
+		expect(runtime.pythonPath).toBe(path.join(home, "venvs", "py", "bin", "python"));
+	});
+
+	it("normalizes dot segments in a home-relative explicit interpreter", () => {
+		const home = path.join(path.sep, "home", "tester");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtime = resolveExplicitPythonRuntime("~/missing/../venvs/py", path.join(path.sep, "work"), {});
+
+		expect(runtime.pythonPath).toBe(path.join(home, "venvs", "py"));
+	});
+
+	it("resolves a relative explicit interpreter against cwd", () => {
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtime = resolveExplicitPythonRuntime(
+			path.join(".venv", "bin", "python"),
+			path.join(path.sep, "work"),
+			{},
+		);
+
+		expect(runtime.pythonPath).toBe(path.join(path.sep, "work", ".venv", "bin", "python"));
+	});
+
 	it.skipIf(process.platform !== "win32")("tries WindowsApps aliases after every other interpreter on PATH", () => {
 		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
 		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
