@@ -6,10 +6,12 @@
  */
 import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
+import { sweepConversations } from "./antigravity-cli/conversation-store";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
@@ -77,7 +79,11 @@ async function runStep(
 ): Promise<void> {
 	options.signal?.throwIfAborted();
 	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
-	const directory = path.join(agyGeminiDir(), agyCredentialKey(options.apiKey));
+	const root = agyGeminiDir();
+	sweepConversations(root).catch(error =>
+		logger.debug("Antigravity CLI conversation sweep failed", { error: String(error) }),
+	);
+	const directory = path.join(root, agyCredentialKey(options.apiKey));
 	await stageAgyCredentials(options.apiKey, directory);
 	const stepOptions = {
 		geminiDir: directory,

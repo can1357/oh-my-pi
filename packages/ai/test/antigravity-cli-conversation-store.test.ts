@@ -5,10 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	appendLedger,
+	configureAgyConversationSweep,
 	conversationStorePath,
 	forkConversation,
 	readConversationCheckpoint,
 	readLedger,
+	sweepConversations,
 } from "../src/providers/antigravity-cli/conversation-store";
 
 const digest = "a".repeat(64);
@@ -98,5 +100,52 @@ describe("agy conversation ledger", () => {
 			entries: [entry("a"), entry("b"), entry("c")],
 			pendingToolCallId: "call",
 		});
+	});
+});
+
+describe("agy conversation sweep", () => {
+	const DAY_MS = 24 * 60 * 60 * 1000;
+
+	function store(geminiDir: string, ageMs: number, now: number): string {
+		const id = crypto.randomUUID();
+		const file = conversationStorePath(geminiDir, id);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		new Database(file).close();
+		fs.writeFileSync(`${file}.ledger`, "");
+		const time = new Date(now - ageMs);
+		fs.utimesSync(file, time, time);
+		fs.utimesSync(`${file}.ledger`, time, time);
+		return file;
+	}
+
+	it("deletes conversations idle for 14 days in every account, at most once a day", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
+		dirs.push(root);
+		const now = Date.now();
+		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
+		const recent = store(path.join(root, "b"), 13.5 * DAY_MS, now);
+
+		await sweepConversations(root, now);
+		expect(fs.existsSync(idle)).toBe(false);
+		expect(fs.existsSync(`${idle}.ledger`)).toBe(false);
+		expect(fs.existsSync(recent)).toBe(true);
+
+		// Idle past 14 days by now, but the day since the last sweep has not passed.
+		await sweepConversations(root, now + 0.75 * DAY_MS);
+		expect(fs.existsSync(recent)).toBe(true);
+	});
+
+	it("keeps every conversation while the sweep is turned off", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
+		dirs.push(root);
+		const now = Date.now();
+		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
+		configureAgyConversationSweep(false);
+		try {
+			await sweepConversations(root, now);
+		} finally {
+			configureAgyConversationSweep(true);
+		}
+		expect(fs.existsSync(idle)).toBe(true);
 	});
 });
