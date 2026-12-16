@@ -19,6 +19,9 @@
 ### Changed
 
 - `browsers.install()` now resumes an interrupted browser download instead of starting over.
+### Added
+
+- Added `getDocsCacheDir()` to locate the materialized `omp://` documentation cache directory, honoring the `OMP_DOCS_CACHE_DIR` override ([#18647](https://github.com/can1357/oh-my-pi/pull/18647) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.7.0] - 2026-12-15
 
@@ -28,9 +31,6 @@
 - Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
 - `patchInputPaths` now reads apply_patch payloads wrapped in `<<EOF` … `EOF` or with an indented first file header, and skips header-shaped context lines inside an update ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
 - esbuild can now bundle `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
-### Added
-
-- Added `getDocsCacheDir()` to locate the materialized `omp://` documentation cache directory, honoring the `OMP_DOCS_CACHE_DIR` override ([#18647](https://github.com/can1357/oh-my-pi/pull/18647) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.6.0] - 2026-12-12
 
