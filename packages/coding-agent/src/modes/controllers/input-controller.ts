@@ -1443,8 +1443,12 @@ export class InputController {
 				showStatus: message => this.ctx.showStatus(message),
 				holdInput: () => {
 					const handedOver = Promise.withResolvers<void>();
-					void this.#trackImagePaste(() => handedOver.promise);
-					return handedOver.resolve;
+					let signal!: AbortSignal;
+					void this.#trackImagePaste(hold => {
+						signal = hold.signal;
+						return handedOver.promise;
+					});
+					return { release: handedOver.resolve, signal };
 				},
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
@@ -3386,8 +3390,13 @@ export class InputController {
 			if (images.length === 0) {
 				const text = parts.join("");
 				if (!text.trim()) return;
-				if (destination === "composer" && !this.#composerTakesPaste()) this.#pasteIntoComposer(text);
-				else this.#pasteTextIntoFocus(text);
+				if (destination === "composer") {
+					if (this.#composerTakesPaste()) this.#pasteTextIntoFocus(text);
+					else this.#pasteIntoComposer(text);
+				} else if (destination) {
+					// The prompt it started in, and only while that prompt still holds focus, as an image paste's text.
+					if (this.#focusedPromptPasteTarget() === destination) this.#pasteTextIntoFocus(text);
+				} else this.#pasteTextIntoFocus(text);
 				return;
 			}
 			if (destination === "composer") {

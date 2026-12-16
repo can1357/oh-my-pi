@@ -61,10 +61,11 @@ export interface EnhancedPasteHandlers {
 	 */
 	pasteNative(): boolean;
 	/**
-	 * Hold key and paste input while a completed paste waits behind an earlier one; the returned
-	 * function lets it through once the waiting paste has been handed over.
+	 * Hold key and paste input while a completed paste waits behind an earlier one: `release` lets it
+	 * through once the waiting paste has been handed over, and a paste whose hold the user cancelled
+	 * (`signal` aborted, Esc or Ctrl+C) is dropped instead of landing after the input it let through.
 	 */
-	holdInput?(): () => void;
+	holdInput?(): { release(): void; readonly signal: AbortSignal };
 }
 
 export function isOsc5522Packet(data: string): boolean {
@@ -256,18 +257,18 @@ export class EnhancedPasteController {
 	 * Hand one completed paste over once every earlier one has been placed: an HTML paste awaits
 	 * its image checks before it reserves any text or chips, and a later paste must not overtake it.
 	 * With nothing pending the handover runs at once; a queued paste holds later input meanwhile, so
-	 * keys typed after it land after it.
+	 * keys typed after it land after it, and cancelling that hold drops it.
 	 */
 	#deliver(paste: () => void | Promise<void>): void | Promise<void> {
 		const previous = this.#pending;
 		let run: void | Promise<void>;
 		if (previous) {
-			const release = this.#handlers.holdInput?.();
+			const hold = this.#handlers.holdInput?.();
 			run = previous.then(() => {
 				try {
-					return paste();
+					if (!hold?.signal.aborted) return paste();
 				} finally {
-					release?.();
+					hold?.release();
 				}
 			});
 		} else {
