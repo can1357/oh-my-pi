@@ -9,6 +9,8 @@ export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
 /** Persisted boundary between activations of a top-level session. */
 export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
+/** Marks the queued user messages a closing session recorded (`AgentSession.dispose`); data is `{ count: number }`. */
+export const SAVED_QUEUE_CUSTOM_TYPE = "saved_queue";
 
 /** Record a persisted root session becoming active before it starts new work. */
 export function recordSessionActivation(manager: SessionManager): void {
@@ -120,7 +122,39 @@ export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
  * its last user prompt: the batch a restored turn would otherwise replay.
  */
 export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
-	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+	return lastToolBatch(withoutSavedQueue(entries))?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+}
+
+/** How many saved-queue user messages a {@link SAVED_QUEUE_CUSTOM_TYPE} entry announces, or undefined for other entries. */
+function readSavedQueueCount(entry: SessionEntry): number | undefined {
+	if (entry.type !== "custom" || entry.customType !== SAVED_QUEUE_CUSTOM_TYPE || !isObject(entry.data)) {
+		return undefined;
+	}
+	const { count } = entry.data;
+	return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : undefined;
+}
+
+/**
+ * `entries` without the user messages a closing process saved for the input it never delivered
+ * (`AgentSession.dispose`): the `count` user messages that follow its {@link SAVED_QUEUE_CUSTOM_TYPE} entry are
+ * skipped, their non-user companions stay. No prompt of a turn started them: they end no tool batch, and the batch
+ * the close cut off is still the last one. Sessions without the marker have nothing saved.
+ */
+function withoutSavedQueue(entries: readonly SessionEntry[]): readonly SessionEntry[] {
+	let remaining = 0;
+	let kept: SessionEntry[] | undefined;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		const count = readSavedQueueCount(entry);
+		if (count !== undefined) remaining = count;
+		else if (remaining > 0 && entry.type === "message" && entry.message.role === "user") {
+			kept ??= entries.slice(0, index);
+			remaining--;
+			continue;
+		}
+		kept?.push(entry);
+	}
+	return kept ?? entries;
 }
 
 /**
@@ -128,7 +162,8 @@ export function continuingFromLastBatch(entries: readonly SessionEntry[], contin
  * running (a `tool_execution_start` marker follows the batch). Its effects may have
  * landed even when its result did not, so a restored turn must not replay the batch.
  */
-export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+export function lastBatchStarted(allEntries: readonly SessionEntry[]): boolean {
+	const entries = withoutSavedQueue(allEntries);
 	const batch = lastToolBatch(entries);
 	if (!batch) return false;
 	const callIds = new Set(batch.callIds);

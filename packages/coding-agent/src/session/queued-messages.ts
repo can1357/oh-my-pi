@@ -140,6 +140,41 @@ export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" 
 	);
 }
 
+/**
+ * Whether an interrupt or a close records `message` in the transcript instead of dropping it: a message shown to the
+ * user, as opposed to hidden context and the synthetic directives the next prompt builds again.
+ */
+export function isRecordableQueuedMessage(message: AgentMessage): boolean {
+	return message.role !== "developer" && isDisplayableQueuedMessage(message);
+}
+
+/**
+ * The messages of `queues` to record without a turn (an interrupt, a closing session): those `recordable` accepts, each
+ * with the hidden companions queued right before it (keyword notices, attachment sources), as a normal delivery would
+ * carry them. Every other message is left out.
+ */
+export function selectQueuedMessagesToRecord(
+	queues: readonly (readonly AgentMessage[])[],
+	recordable: (message: AgentMessage) => boolean,
+): Set<AgentMessage> {
+	const recorded = new Set<AgentMessage>();
+	for (const queue of queues) {
+		let companionOfRecorded = false;
+		for (let i = queue.length - 1; i >= 0; i--) {
+			const message = queue[i]!;
+			if (recordable(message)) {
+				recorded.add(message);
+				companionOfRecorded = true;
+			} else if (companionOfRecorded && isHiddenUserCompanion(message)) {
+				recorded.add(message);
+			} else {
+				companionOfRecorded = false;
+			}
+		}
+	}
+	return recorded;
+}
+
 /** Read an authored document without interpreting older text encodings. */
 export function readMessageRichText(message: AgentMessage): readonly RichTextPart[] | undefined {
 	if (message.role === "user") return message.richText;
