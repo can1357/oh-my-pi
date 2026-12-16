@@ -344,6 +344,8 @@ export interface WaitPredicateOptions {
 	timeout?: number;
 	/** Poll interval in ms (default 100, floor 10). */
 	interval?: number;
+	/** What the predicate waits for, named in the timeout error. */
+	label?: string;
 }
 
 /**
@@ -388,13 +390,17 @@ export function waitForRun(
 				? opts.timeout
 				: DEFAULT_PREDICATE_TIMEOUT_MS;
 		const interval = Math.max(opts?.interval ?? 100, 10);
-		const deadline = Date.now() + timeout;
-		for (;;) {
+		const started = Date.now();
+		const deadline = started + timeout;
+		for (let polls = 1; ; polls++) {
 			const value = await untilAborted(signal, async () => await msOrPredicate());
 			throwIfAborted(signal);
 			if (value) return value;
 			if (Date.now() + interval > deadline) {
-				throw new ToolError(`wait(predicate) timed out after ${timeout}ms — predicate never returned truthy`);
+				const label = opts?.label?.trim() ? ` waiting for ${JSON.stringify(opts.label.trim())}` : "";
+				throw new ToolError(
+					`wait(predicate) timed out after ${timeout}ms${label}: the predicate stayed false through ${polls} ${polls === 1 ? "poll" : "polls"} over ${Date.now() - started}ms. That alone does not show earlier input failed or went undelivered; read the current state once before deciding what to do next.`,
+				);
 			}
 			await untilAborted(signal, async () => await Bun.sleep(interval));
 		}
