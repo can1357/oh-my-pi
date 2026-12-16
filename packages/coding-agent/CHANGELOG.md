@@ -170,6 +170,17 @@
 ### Removed
 
 - Removed the `out://` mid-turn reply channel and its `out.enabled` setting. The agent now replies in its final message.
+- Chips (models, attachments, images, named secrets, skills, mentions) survive custom slash commands, slash-command files and prompt templates that rewrite the prompt, including steered and queued messages, so a model chip keeps the exact model you picked.
+- Model mentions followed by a closing parenthesis, bracket, brace or quote, such as `(use ^openai/gpt-5:high)`, now resolve, and `agent://`/`git://`-style mentions leave an unmatched trailing bracket or quote out of the chip.
+- Composer predictions, `/btw`, recaps, handoff and auto-learn now reuse the conversation's prompt cache in Persistent mode, without inheriting its deadline ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)), including when an extension rewrites the context.
+- With External Thinking on, composer predictions, `/btw`, recaps, handoff, auto-learn and native compaction keep native reasoning off like the main conversation, so they reuse its prompt cache.
+- Side requests now use your thinking budgets, Kimi API format and sampling settings (temperature, top-p, …) like the main conversation, so budget-thinking models no longer miss its prompt cache on them.
+- Handoff now runs over the system prompt the conversation is using and routes to its prompt cache, instead of starting from a cold prefix. It keeps the conversation's reasoning effort instead of defaulting to high.
+- Auto-learn captures now run extension `context` handlers like the main conversation, so an extension that rewrites the context no longer makes them miss its prompt cache.
+- Native compaction now keeps native reasoning off under External Thinking (the earlier fix never reached the request), sends the conversation's own reasoning effort instead of defaulting to high, and automatic native compaction uses your thinking budgets, so it reuses the conversation's prompt cache.
+- Auto-learn captures replay the conversation's mid-session effort changes on GPT-6 Codex models, keeping its cached prefix.
+- In Persistent mode, `/fork`, cut forks and `/tan` clones keep resending the controls the conversation was sent with, so their first request reuses its prompt cache.
+- Sessions no longer get renamed to "Rewrite scheduler webhook signatures" (or another example title from the title prompt) after a todo replan: a generated title that copies a prompt example is discarded and the current title kept.
 
 ## [19.6.0] - 2026-12-12
 
