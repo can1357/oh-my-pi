@@ -27,6 +27,7 @@ import { findConfigFile } from "./config";
 import type { SkillsSettings } from "./extensibility/settings";
 import type { Personality } from "./session/settings";
 import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile } from "./discovery";
+import { readFileText } from "./sandbox/file-access";
 import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
 import { renderSkillDescriptions } from "./extensibility/skill-descriptions";
@@ -285,7 +286,7 @@ export async function discoverSystemPromptOverride(cwd?: string): Promise<System
 
 /** Unlike literal prompt inputs, explicit template paths never fall back to inline text. */
 export async function loadSystemPromptTemplateFile(filePath: string): Promise<string> {
-	const text = await Bun.file(filePath).text();
+	const text = await readFileText(filePath);
 	if (!text.trim()) {
 		throw new Error(`System prompt template must not be empty: ${filePath}`);
 	}

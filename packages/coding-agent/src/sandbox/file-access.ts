@@ -445,11 +445,16 @@ export function containedFilesScope(owner: ContainedFileAccessOwner): SandboxHos
  * Runs `fn` with `owner`'s file access contained when the OS sandbox is active for its workspace.
  * With the sandbox off, or no backend under `fallback: warn`, runs it as is; with no backend under
  * `fallback: block`, throws `SandboxUnavailableError`, as contained commands do. Inside a call that
- * is already contained, `fn` joins that call's host instead of starting another.
+ * is already contained, `fn` joins that call's host instead of starting another. `throwWhenBlocked:
+ * false` runs `fn` as is in that no-backend case instead (for work with nothing to contain against).
  */
-export async function withContainedFileAccess<T>(owner: ContainedFileAccessOwner, fn: () => Promise<T>): Promise<T> {
+export async function withContainedFileAccess<T>(
+	owner: ContainedFileAccessOwner,
+	fn: () => Promise<T>,
+	options?: Pick<ContainingSandboxOptions, "throwWhenBlocked">,
+): Promise<T> {
 	if (storage.getStore()) return fn();
-	const runtime = await containingSandbox(owner.cwd);
+	const runtime = await containingSandbox(owner.cwd, options);
 	if (!runtime) return fn();
 	const access = new ContainedFileAccess(runtime, containedFilesScope(owner));
 	try {
