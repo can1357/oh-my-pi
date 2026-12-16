@@ -9,7 +9,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- Collab web guests now receive only a bounded recent transcript tail at join, so large sessions open quickly on mobile instead of transferring the full history. Thanks to @joesphan.
+- Collab web guests now receive only a bounded recent transcript tail at join, so large sessions open quickly on mobile instead of transferring the full history ([#23118](https://github.com/can1357/oh-my-pi/pull/23118) by [@joesphan](https://github.com/joesphan)).
 
 ### Added
 
