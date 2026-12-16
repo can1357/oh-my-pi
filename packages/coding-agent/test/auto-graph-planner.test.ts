@@ -93,6 +93,8 @@ describe("local guess", () => {
 			["South", "$90", "$9", "$110", "$11"],
 		];
 		expect(lines(["Region", "Q1 Revenue", "Q1 Profit", "Q2 Revenue", "Q2 Profit"], regions)).toBe(false);
+		const dated = ["2026-01-01 (Revenue)", "2026-01-02 (Profit)", "2026-01-03 (Revenue)", "2026-01-04 (Profit)"];
+		expect(lines(["Region", ...dated], regions)).toBe(false);
 		const retention = [
 			["North", "40", "42", "44", "46"],
 			["South", "38", "40", "41", "43"],

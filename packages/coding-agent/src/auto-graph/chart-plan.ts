@@ -537,11 +537,17 @@ const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
 
 const STEP_YEARS = new RegExp(STEP_YEAR.source, "gi");
 
-/** The longest leading words of a date `header` that read as a date (`2026-01-02 18:00` in `2026-01-02 18:00 Revenue`). */
+/**
+ * The longest leading words of a date `header` that read as a date (`2026-01-02 18:00` in `2026-01-02 18:00 Revenue`).
+ * It stops before a parenthesis: `Date.parse` skips parenthesized text as a comment, which would swallow the measure
+ * in `2026-01-02 (Revenue)`.
+ */
 function leadingDate(header: string): string | undefined {
-	const ends = Array.from(header.matchAll(/\s+|$/g), space => space.index);
+	const paren = header.indexOf("(");
+	const text = paren === -1 ? header : header.slice(0, paren).trimEnd();
+	const ends = Array.from(text.matchAll(/\s+|$/g), space => space.index);
 	for (let at = ends.length - 1; at >= 0; at--) {
-		const date = header.slice(0, ends[at]);
+		const date = text.slice(0, ends[at]);
 		if (Number.isFinite(Date.parse(date))) return date;
 	}
 	return undefined;
