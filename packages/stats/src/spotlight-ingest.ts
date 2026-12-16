@@ -24,6 +24,8 @@ import {
 	spillUrl,
 	spillUrlIds,
 } from "@oh-my-pi/pi-utils";
+import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
+import { visitSloppyHistory } from "./sloppy-history";
 
 /**
  * Whether a custom entry marks its session as a Spotlight experiment session: pi's `spotlight:session` entry, which
@@ -343,7 +345,7 @@ export function argumentTokens(args: unknown): string[] {
 
 const URL_SCHEME = /^[a-z][\w+.-]*:\/\//i;
 /** Patch headers naming a changed file: `*** Edit File: PATH` (optionally ` all`), apply-patch headers too. */
-const EDIT_HEADER = /^\*\*\* (?:Edit|Update|Add|Delete) File: (.+?)(?: all)?\s*$|^\*\*\* Move to: (.+?)\s*$/gm;
+const EDIT_HEADER = /^\*\*\* (Edit|Update|Add|Delete) File: (.+?)(?: all)?\s*$|^\*\*\* Move to: (.+?)\s*$/gm;
 
 function unquotePath(value: string): string {
 	const trimmed = value.trim();
@@ -377,7 +379,17 @@ export function editedPaths(toolName: string, args: unknown): string[] | null {
 	if (toolName === "edit") {
 		const headers: unknown[] = [];
 		if (typeof args.input === "string") {
-			for (const match of args.input.matchAll(EDIT_HEADER)) headers.push(match[1] ?? match[2]);
+			if (patchInputDialect(args.input) === "sloppy") {
+				const files = new Set<string>();
+				for (const file of patchInputPaths(args.input, "sloppy")) if (!URL_SCHEME.test(file)) files.add(file);
+				return files.size > 0 ? [...files] : null;
+			}
+			let sloppy: boolean | undefined;
+			for (const match of args.input.matchAll(EDIT_HEADER)) {
+				sloppy ??= match[1] === "Edit";
+				// Update File and Move to headers are literal text inside raw sloppy bodies.
+				if (!sloppy || match[1] === "Edit") headers.push(match[2] ?? match[3]);
+			}
 		}
 		paths = filePaths(headers.length > 0 ? headers : [args.path]);
 	} else if (toolName === "ast_edit") {
@@ -439,37 +451,65 @@ export function resolveReadPath(target: string, cwd: string | null): string {
 	return path.resolve(cwd, target);
 }
 
-/** One `*** Find` block of an `edit` input and the file its section edits (null: the call's `path`). */
+/** Old-side lines of a sloppy edit operation and the file it edits (null: the call's `path`). */
 export interface EditFindBlock {
 	file: string | null;
-	/** `*** Edit File: PATH all`: every occurrence is replaced. */
+	/** The operation replaces every occurrence. */
 	all: boolean;
 	lines: string[];
 }
 
-const EDIT_FILE_HEADER = /^\*\*\* (?:Edit|Update) File: (.+?)( all)?\s*$/;
-const PATCH_HEADER = /^\*\*\* [A-Z]/;
+const EDIT_FILE_HEADER = /^\*\*\* (Edit|Update) File: (.+?)( all)?\s*$/;
+// Insertion actions and retired transcript operations also end a raw Find anchor.
+const OTHER_ACTION =
+	/^\*\*\* (?:(?:Cut|(?:Insert|Paste) (?:Before|After))\s*$|(?:Delete|Cut|Replace|(?:Insert|Paste) (?:Before|After)) Block:)/;
 
-/** The `*** Find` blocks of an `edit` call's input, with the file each one's section edits. */
+/** Source lines matched by raw Find/action pairs or archived standalone diff hunks. */
 export function editFindBlocks(input: string): EditFindBlock[] {
 	const blocks: EditFindBlock[] = [];
+	if (patchInputDialect(input) === "sloppy") {
+		visitSloppyHistory(input, { find: (file, lines, all) => blocks.push({ file, lines, all }) });
+		return blocks;
+	}
 	let file: string | null = null;
-	let all = false;
-	let block: EditFindBlock | null = null;
-	for (const line of input.split("\n")) {
-		if (PATCH_HEADER.test(line)) {
-			block = null;
+	let fileAll = false;
+	let sloppy = false;
+	let find: EditFindBlock | undefined;
+	let hunk: EditFindBlock | undefined;
+	for (const line of input.split(/\r?\n/)) {
+		if (line.startsWith("*** ")) {
 			const header = EDIT_FILE_HEADER.exec(line);
-			if (header) {
-				file = unquotePath(header[1]);
-				all = header[2] !== undefined;
-			} else if (line.trimEnd() === "*** Find") {
-				block = { file, all, lines: [] };
-				blocks.push(block);
+			if (header && (!sloppy || header[1] === "Edit")) {
+				sloppy = header[1] === "Edit";
+				file = unquotePath(header[2]);
+				fileAll = header[3] !== undefined;
+				find = hunk = undefined;
+				continue;
 			}
-			continue;
+			const marker = line.trimEnd();
+			if (marker === "*** Find" || marker === "*** Find all") {
+				find = { file, all: fileAll || marker === "*** Find all", lines: [] };
+				blocks.push(find);
+				hunk = undefined;
+				continue;
+			}
+			if (marker === "*** Replace" || marker === "*** ReplaceN") {
+				if (find) {
+					find.all ||= marker === "*** ReplaceN";
+					find = undefined; // The following raw rows are writes, regardless of prefix.
+				} else {
+					hunk = { file, all: marker === "*** ReplaceN", lines: [] };
+					blocks.push(hunk);
+				}
+				continue;
+			}
+			if (OTHER_ACTION.test(marker) || (hunk && marker === "*** End Patch")) {
+				find = hunk = undefined;
+				continue;
+			}
 		}
-		block?.lines.push(line);
+		if (find) find.lines.push(line);
+		else if (hunk && (line.startsWith("-") || line.startsWith(" "))) hunk.lines.push(line.slice(1));
 	}
 	return blocks;
 }
@@ -495,7 +535,7 @@ function findLineMatches(line: string, find: string): boolean {
  * A Find line ending in `…` (or a lone `…` line) may skip original lines before the next Find line matches; blank
  * lines around the block are ignored.
  */
-export function locateFind(original: readonly string[], find: readonly string[]): [number, number][] {
+export function locateFind(original: readonly string[], find: readonly string[], all = false): [number, number][] {
 	let lo = 0;
 	let hi = find.length;
 	while (lo < hi && find[lo].trim() === "") lo++;
@@ -503,6 +543,15 @@ export function locateFind(original: readonly string[], find: readonly string[])
 	const block = find.slice(lo, hi);
 	while (block.length > 0 && block[0].trim() === GAP) block.shift();
 	if (block.length === 0) return [];
+	// An all-match replacement of a bare identifier can match within lines, but never inside a larger word.
+	const word = all && block.length === 1 ? block[0].trim() : "";
+	if (/^[\p{Alphabetic}_$][\p{Alphabetic}\p{Number}_$]*$/u.test(word)) {
+		const adjacent = "[\\p{Alphabetic}\\p{Number}_$]";
+		const token = new RegExp(`(?<!${adjacent})${word.replaceAll("$", "\\$")}(?!${adjacent})`, "u");
+		const spans: [number, number][] = [];
+		for (let i = 0; i < original.length; i++) if (token.test(original[i])) spans.push([i + 1, i + 1]);
+		return spans;
+	}
 	const spans: [number, number][] = [];
 	for (let first = 0; first < original.length; first++) {
 		if (!findLineMatches(original[first], block[0])) continue;
@@ -808,7 +857,7 @@ function joinedText(content: unknown): string {
  *
  * Needed lines: once a shaped read's result lands (applied, held out or score-free: any read with
  * `details.spotlight.original`), later calls of the session, all from later requests, add to its needs: a `read` of the
- * same file with a line selection adds the selected lines; an `edit` of it adds the lines its `*** Find` blocks
+ * same file with a line selection adds the selected lines; an `edit` of it adds the lines its old-side blocks
  * locate in the original (read from the session's artifact directory in {@link finish}). Collecting stops at the
  * file's first edit (after recording its lines; any edit tool), a later whole-file read, or a later shaped read of
  * the file (after recording its selection), which starts collecting for itself.
@@ -856,7 +905,7 @@ export class SpotlightCollector {
 			// A list read's original joins several windows: a Find block lies in its own window's lines.
 			const lines = original.slice(at, at + read.lines);
 			for (const block of blocks) {
-				const spans = locateFind(lines, block.lines);
+				const spans = locateFind(lines, block.lines, block.all);
 				// Without `all` the edit needs exactly one match; more is a Find this text cannot place.
 				const located = block.all ? spans : spans.length === 1 ? spans : [];
 				for (const [a, b] of located) row.edit.push([a + at, Math.min(b, read.lines) + at]);

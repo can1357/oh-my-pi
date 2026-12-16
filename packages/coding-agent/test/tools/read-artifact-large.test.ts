@@ -11,7 +11,7 @@ function getTextOutput(result: { content: Array<{ type: string; text?: string }>
 	return result.content.flatMap(c => (c.type === "text" && c.text !== undefined ? [c.text] : [])).join("\n");
 }
 
-function makeSession(cwd: string, settings = Settings.isolated()): ToolSession {
+function makeSession(cwd: string, settings = Settings.isolated({ "edit.mode": "hashline" })): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -163,7 +163,9 @@ describe("read tool large spill handling", () => {
 	it("reports an oversized selected line instead of a looping continuation, unless a wider range or raw read fits it", async () => {
 		await Bun.write(path.join(artifactDir, "0.log"), OVERSIZED);
 		// Uncapped, so the line is charged its full size rather than its column-cut display.
-		const uncapped = new ReadTool(makeSession(testDir, Settings.isolated({ "tools.outputMaxColumns": 0 })));
+		const uncapped = new ReadTool(
+			makeSession(testDir, Settings.isolated({ "edit.mode": "hashline", "tools.outputMaxColumns": 0 })),
+		);
 		const single = await read("local://0.log:2-2", uncapped);
 		expect(single.output).toContain("leading-context");
 		expect(single.output).toContain("Line 2 is 68.4KB");

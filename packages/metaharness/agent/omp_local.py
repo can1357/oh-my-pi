@@ -22,8 +22,12 @@ resolves credentials host-side. No provider API keys are passed in.
 All knobs come from environment variables the runner sets on the `harbor` process
 (see `OMP_BENCH_*` below); the agent reads them from `os.environ` directly.
 
-Selected via `harbor run --agent-import-path omp_local:OmpLocal` with the
-directory of this file on `PYTHONPATH`.
+Harbor sends usage telemetry to PostHog by default; the runner sets
+`HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value
+(https://harborframework.com/docs/usage-stats).
+
+Selected via `HARBOR_TELEMETRY=0 harbor run --agent-import-path omp_local:OmpLocal`
+with the directory of this file on `PYTHONPATH`.
 """
 
 from __future__ import annotations

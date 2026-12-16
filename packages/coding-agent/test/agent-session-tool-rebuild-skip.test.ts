@@ -2,9 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -160,10 +159,12 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		inlineDocs?: boolean;
 		/** A trailing base block, as the append prompt that carries MCP route guidance forms. */
 		appendBlock?: string;
-		/** Model binds signed thinking to its prompt prefix, so implicit rebuilds freeze once a reply exists. */
-		prefixBound?: boolean;
+		/** Replies report prompt-cache usage, so implicit head changes are held once a reply exists. */
+		cached?: boolean;
 		/** Built-in tools registered and active from the start. */
 		extraTools?: AgentTool[];
+		/** Rebuild reports a tool catalog of the active tools, projected after `rebuild` resolves, like inline descriptors. */
+		toolCatalog?: boolean;
 	}
 
 	function newSession(options: SessionOptions = {}) {
@@ -182,11 +183,19 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		const toolRegistry = toolCommands?.tools ?? new Map<string, AgentTool>();
 		for (const tool of [read, bash, initialMcp, ...extraTools]) toolRegistry.set(tool.name, tool);
 		const builtIns = toolCommands ? [read, bash] : [read];
-		const responses =
+		const scripted: Iterable<MockHandler> | undefined =
 			typeof options.responses === "number"
 				? Array.from({ length: options.responses }, () => ({ content: ["ok"] }))
-				: options.responses;
-		const mock = responses ? createMockModel({ responses }) : undefined;
+				: (options.responses as Iterable<MockHandler> | undefined);
+		const usage = { input: 10, cacheWrite: 100 };
+		const responses = options.cached
+			? scripted &&
+				[...scripted].map((handler): MockHandler =>
+					typeof handler === "function"
+						? async (context, streamOptions) => ({ usage, ...(await handler(context, streamOptions)) })
+						: { usage, ...handler },
+				)
+			: scripted;
 		const contexts: Message[][] = [];
 		const systemPrompts: string[][] = [];
 		const model = buildModel({
@@ -201,12 +210,12 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			contextWindow: 8192,
 			maxTokens: 2048,
 		});
+		// Replies name the session model, so they count as its cache observations.
+		const mock = responses ? createMockModel({ id: model.id, provider: model.provider, responses }) : undefined;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model: options.prefixBound
-					? { ...model, thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true } }
-					: model,
+				model,
 				systemPrompt: ["initial"],
 				tools: [...builtIns, ...extraTools, initialMcp],
 				messages: options.initialMessages ?? [],
@@ -226,7 +235,12 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key" } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				find: (provider: string, id: string) =>
+					provider === model.provider && id === model.id ? model : undefined,
+				isUsingOAuth: () => false,
+			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,
 			builtInToolNames: [...builtIns, ...extraTools].map(tool => tool.name),
@@ -247,6 +261,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				rebuildCount++;
 				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
 				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (options.toolCatalog) {
+					const rendered = toolNames.flatMap(name => {
+						const tool = tools.get(name);
+						return tool ? [[name, tool] as const] : [];
+					});
+					const toolCatalog = {
+						text: "catalog",
+						tools: new Map(
+							rendered.map(([name, tool]) => [
+								name,
+								{ name, description: tool.description, parameters: tool.parameters, examples: tool.examples },
+							]),
+						),
+					};
+					return { systemPrompt: [base, ...append], toolCatalog };
+				}
 				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
 				return {
@@ -317,7 +347,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await expectRebuilds(12, session.setActiveToolsByName(["read", dynamic.name]));
 		await expectRebuilds(13, session.setActiveToolsByName(["read", dynamic.name, explain.name]));
 		// Explicit refreshes pick up env-side changes invisible to the signature, then freshen it.
-		await expectRebuilds(14, session.refreshBaseSystemPrompt());
+		await expectRebuilds(14, session.proposeHeadRefresh());
 		await expectRebuilds(14, refresh(dynamic, explain));
 	});
 
@@ -450,7 +480,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			toolRegistry.set(lateTool.name, lateTool);
 			await session.setActiveToolsByName([...session.getEnabledToolNames(), lateTool.name]);
 		});
-		const explicitRefresh = session.refreshBaseSystemPrompt();
+		const explicitRefresh = session.proposeHeadRefresh();
 		const controller = new AbortController();
 		const abortedMutation = session.runToolRegistryMutation(async () => {
 			ran.push("aborted");
@@ -570,11 +600,13 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	};
 
 	it("keeps the committed prompt and skill hint when a refresh is declined or descriptor preparation throws", async () => {
-		const { session, toolRegistry } = newSession({ skills: [hintSkill], rebuild: () => "uncommitted" });
+		const skills = [hintSkill];
+		const { session, toolRegistry } = newSession({ skills, rebuild: () => "uncommitted" });
 		expect(session.getSkillHintVisible()).toBe(true);
-		// A global pre-commit stage would publish false before the commit is refused.
-		cfgSkillful.set(session.settings, false);
-		await session.refreshBaseSystemPrompt(() => false);
+		// A global pre-commit stage would publish false before the commit is refused. The skill list
+		// empties in place: a settings change would itself propose (and, cold, fold) a refresh.
+		skills.length = 0;
+		await session.proposeHeadRefresh(() => false);
 		expect(session.getSkillHintVisible()).toBe(true);
 		expect(session.systemPrompt).toEqual(["initial"]);
 
@@ -583,7 +615,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				throw new Error("descriptor unavailable");
 			},
 		});
-		await expect(session.refreshBaseSystemPrompt()).rejects.toThrow("descriptor unavailable");
+		await expect(session.proposeHeadRefresh()).rejects.toThrow("descriptor unavailable");
 		expect(session.getSkillHintVisible()).toBe(true);
 		expect(session.systemPrompt).toEqual(["initial"]);
 	});
@@ -596,7 +628,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			rebuild: async toolNames => `${await gate.rebuild(toolNames)}|hint=${session.getSkillHintVisible()}`,
 		});
 		cfgSkillful.set(session.settings, false);
-		const refresh = session.refreshBaseSystemPrompt();
+		const refresh = session.proposeHeadRefresh();
 		await gate.started();
 		expect(session.getSkillHintVisible()).toBe(true);
 		cfgSkillful.set(session.settings, true);
@@ -628,7 +660,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 					await session.refreshMCPTools([...connected].sort((x, y) => (x.name < y.name ? -1 : 1)));
 				}
 			}
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			return {
 				evalToolNames: session.getAdvertisedEvalToolNames(),
 				mounted: session.getMountedToolCommandNames(),
@@ -648,6 +680,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		const releaseFirstCall = Promise.withResolvers<void>();
 		const { session, contexts, rebuilds } = newSession({
 			toolCommands: true,
+			cached: true,
 			responses: [
 				async () => {
 					firstCallStarted.resolve();
@@ -662,21 +695,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		// Mounting mid-request must not trigger a second, unsolicited provider call.
 		const firstPrompt = session.prompt("hello");
 		await firstCallStarted.promise;
-		// SEARCH leaves the top-level roster (a rebuild); FETCH only adds a route, held out of the prompt.
+		// No cached reply exists yet, so both changes fold: SEARCH leaves the top-level roster, FETCH adds a route.
 		await session.refreshMCPTools([SEARCH]);
 		await session.refreshMCPTools([SEARCH, FETCH]);
 		releaseFirstCall.resolve();
 		await firstPrompt;
-		expect(rebuilds()).toBe(1);
+		expect(rebuilds()).toBe(2);
 		expect(contexts).toHaveLength(1);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 
-		// SEARCH is already listed by the rebuilt prompt's route guidance; FETCH is not.
+		// Both routes are listed by the folded prompt's route guidance.
 		await session.prompt("again");
-		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
+		expect(mountNoticesIn(contexts[1])).toHaveLength(0);
 
+		// The cached reply holds the unmount out of the prompt; a notice carries it.
 		await session.refreshMCPTools([SEARCH]);
-		expect(rebuilds()).toBe(1);
+		expect(rebuilds()).toBe(2);
 		expect(contexts).toHaveLength(2);
 		await session.prompt("third");
 		expectOneNotice(addedIn(contexts, 2), ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
@@ -687,13 +721,14 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		const { session, contexts, rebuilds } = newSession({
 			getMcpServerInstructions: () => instructions,
 			responses: 3,
+			cached: true,
 		});
 		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("one");
 
-		// A rebuild for another reason renders the live set, so no notice repeats it.
+		// A forced fold renders the live set, so no notice repeats it.
 		instructions.set("glean", "glean v1");
-		await session.refreshBaseSystemPrompt();
+		await session.forceHeadFold();
 		await session.prompt("two");
 		expect(instructionNoticesIn(addedIn(contexts, 1))).toEqual([]);
 
@@ -721,6 +756,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		};
 		const { session, contexts, systemPrompts, rebuilds } = newSession({
 			toolCommands: true,
+			cached: true,
 			extraTools: [probe],
 			getMcpServerInstructions: () => instructions,
 			responses: [
@@ -805,22 +841,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.prompt("hi");
 		// A rebuild (here an explicit one) renders the mounted catalog, so a notice would duplicate it verbatim.
 		await session.refreshMCPTools([SEARCH]);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("again");
 		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
 		await session.refreshMCPTools([SEARCH, FETCH]);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("third");
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
 		expect(noticeMessages(session)).toHaveLength(0);
 	});
 
-	it("keeps a prefix-bound prompt and eval description fixed while a held MCP mount is announced", async () => {
+	it("keeps a warm prompt and eval description fixed while a held MCP mount is announced", async () => {
 		const { session, contexts, systemPrompts } = newSession({
 			toolCommands: true,
 			responses: 3,
-			prefixBound: true,
+			cached: true,
 			exposeToolCommandCatalog: true,
 		});
 		const evalTool = new EvalTool({
@@ -832,30 +868,32 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		} as ToolSession);
 		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("hi");
-		const boundDescription = evalTool.description;
-		const boundPrompt = session.systemPrompt;
-		expect(boundDescription).toContain(SEARCH.name);
+		const heldDescription = evalTool.description;
+		const heldPrompt = session.systemPrompt;
+		expect(heldDescription).toContain(SEARCH.name);
 
 		await session.refreshMCPTools([SEARCH, FETCH]);
 		await session.prompt("again");
 		// The cached prefix keeps its bytes; the new tool is callable from cells and announced.
-		expect(evalTool.description).toBe(boundDescription);
-		expect(session.systemPrompt).toEqual(boundPrompt);
+		expect(evalTool.description).toBe(heldDescription);
+		expect(session.systemPrompt).toEqual(heldPrompt);
 		expect(session.getToolForEvalBridge(FETCH.name)).toBeDefined();
 		expect(mountNoticesIn(contexts[1]).join("\n")).toContain(FETCH.name);
 
 		// e.g. a body-only `manage_skill update`: nothing the prompt renders changed.
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("third");
-		expect(evalTool.description).toBe(boundDescription);
+		expect(evalTool.description).toBe(heldDescription);
 		expect(systemPrompts[2]).toEqual(systemPrompts[0]);
 	});
 
 	it.each([
-		{ prefixBound: true, inFlight: false },
-		{ prefixBound: true, inFlight: true },
-		{ prefixBound: false, inFlight: false },
-	])("withdraws a judge-gated find (%o)", async ({ prefixBound, inFlight }) => {
+		{ cached: true, inFlight: false },
+		{ cached: true, inFlight: true },
+		{ cached: false, inFlight: false },
+	])("withdraws a judge-gated find (%o)", async ({ cached, inFlight }) => {
+		// In flight, the rejection lands before the first reply: no cached reply holds the head yet.
+		const held = cached && !inFlight;
 		let findAllowed = true;
 		const reject = async () => {
 			findAllowed = false;
@@ -870,7 +908,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				},
 				{ content: ["ok"] },
 			],
-			prefixBound,
+			cached,
 			extraTools: [basicTool("find", "Find"), basicTool("glob", "Glob")],
 			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
 			reconcileSettingsGatedTools: async () => {
@@ -890,18 +928,18 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		} as ToolSession);
 		toolRegistry.set("glob", glob as AgentTool);
 		await session.setActiveToolsByName(session.getActiveToolNames());
-		const boundDescription = glob.description;
-		expect(boundDescription).toContain(FIND_HINT);
+		const heldDescription = glob.description;
+		expect(heldDescription).toContain(FIND_HINT);
 		await session.prompt("hi");
 
 		if (!inFlight) await reject();
 		await session.prompt("again");
 
 		expect(session.getActiveToolNames()).not.toContain("find");
-		if (prefixBound) {
-			// Bound signed thinking survives only if the prefix keeps its bytes.
+		if (held) {
+			// A warm cache holds the head: the prefix keeps its bytes.
 			expect(systemPrompts[1]).toEqual(systemPrompts[0]);
-			expect(glob.description).toBe(boundDescription);
+			expect(glob.description).toBe(heldDescription);
 		} else {
 			expect(systemPrompts[1]?.join("\n")).not.toContain("find");
 			expect(glob.description).not.toContain(FIND_HINT);
@@ -911,7 +949,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	it("rebuilds the prompt after a first request a model-call gate refused before sending", async () => {
 		const { session, systemPrompts, toolRegistry } = newSession({
 			responses: 1,
-			prefixBound: true,
+			cached: true,
 			extraTools: [basicTool("find", "Find")],
 			reconcileSettingsGatedTools: async () => ({
 				added: [],
@@ -927,7 +965,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.reconcileBuiltinTools({ refreshPrompt: false });
 		await session.prompt("again");
 
-		// Nothing was sent, so no signed thinking is bound to the prompt that listed `find`.
+		// Nothing was sent, so no cached reply holds the prompt that listed `find`.
 		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
 	});
 
@@ -943,7 +981,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			});
 			await session.refreshMCPTools([SEARCH]);
 			// Maintenance rebuilds the catalog after the preview, advancing its revision.
-			const maintenance = duringMaintenance(() => session.refreshBaseSystemPrompt());
+			const maintenance = duringMaintenance(() => session.proposeHeadRefresh());
 			await session.prompt("first");
 			expect(maintenance).toHaveBeenCalledTimes(1);
 			if (override) {
@@ -1175,7 +1213,6 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		Object.defineProperty(editTool, "description", { get: () => `edit:${mode}` });
 		const { session, rebuilds, systemPrompts } = newSession({
 			responses: 3,
-			prefixBound: true,
 			extraTools: [editTool],
 			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
 			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
@@ -1193,7 +1230,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
 
 		// Changing live tool metadata (e.g. edit.mode or eval.py) with an empty add/remove delta
-		// still rebuilds on an explicit reconcile even when the transcript is prefix-bound.
+		// still rebuilds on an explicit reconcile while the cache is cold.
 		mode = "patch";
 		await session.reconcileBuiltinTools();
 		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
@@ -1201,11 +1238,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
 	});
 
-	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
+	it("holds a later implicit roster change after a startup reconcileBuiltinTools once a cached reply exists", async () => {
 		let findAllowed = true;
 		const { session, rebuilds, systemPrompts, toolRegistry } = newSession({
 			responses: 2,
-			prefixBound: true,
+			cached: true,
 			extraTools: [basicTool("find", "Find")],
 			reconcileSettingsGatedTools: async () => {
 				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
@@ -1213,17 +1250,15 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			},
 		});
 
-		// No prior apply occurred; a startup no-op reconcile skips rebuilding and adopts the startup signature.
+		// Nothing was sent yet: the startup reconcile may render the startup head freely.
 		await session.reconcileBuiltinTools();
-		expect(rebuilds()).toBe(0);
-
 		await session.prompt("turn 1");
-		expect(rebuilds()).toBe(0);
+		const built = rebuilds();
 
-		// After a prefix-bound reply, an implicit roster change must freeze the prompt rather than rebuilding.
+		// After a cached reply, an implicit roster change is held rather than re-rendering the prompt.
 		findAllowed = false;
 		await session.reconcileBuiltinTools({ refreshPrompt: false });
-		expect(rebuilds()).toBe(0);
+		expect(rebuilds()).toBe(built);
 		expect(session.getActiveToolNames()).not.toContain("find");
 
 		await session.prompt("turn 2");
