@@ -52,7 +52,6 @@ async function openSettings(session: AgentSession, settings: Settings) {
 		settings,
 		statusLine: createInteractiveModeContext().statusLine,
 		shell: {
-			native: () => false,
 			focus: () => {},
 			native: () => false,
 			overlays: {
