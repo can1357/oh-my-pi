@@ -244,6 +244,31 @@ describe("copy selector", () => {
 		expect(Object.getOwnPropertyDescriptor(output, "content")?.get).toBeDefined();
 	});
 
+	it("keeps a result stowed when compaction stows it after the picker painted it", () => {
+		const assistant = reply([text("Running."), call("bash", "bash", { command: "bun test" })], "toolUse");
+		const output = result("bash", "bash", `${"one line of output\n".repeat(180)}all done`);
+		Object.assign(output, { details: { exitCode: 0, output: "one line of output\n".repeat(180) } });
+		const views = new TurnViews();
+		createRoot(dispose => {
+			try {
+				views.blocks("a", [assistant, output]);
+				const store = ColdStore.open(os.tmpdir())!;
+				store.stow(output, "content");
+				store.stow(output, "details");
+				views.toggleExpanded();
+				const painted = views
+					.blocks("a", [assistant, output])
+					.map(block => nodeText(block))
+					.join("\n");
+				expect(painted).toContain("all done");
+			} finally {
+				dispose();
+			}
+		});
+		expect(Object.getOwnPropertyDescriptor(output, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(output, "details")?.get).toBeDefined();
+	});
+
 	it("paints the bound expand key in the painter's symbol preset", () => {
 		setKeybindings(KeybindingsManager.inMemory({ "app.tools.expand": "up" }));
 		expect(paintPicker(bashTurn(), "ascii")).toContain("Up expand");

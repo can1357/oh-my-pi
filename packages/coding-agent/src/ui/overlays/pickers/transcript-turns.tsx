@@ -36,13 +36,15 @@ interface Expandable {
 /** One turn's blocks (`messages`: the prompt, or the reply then its tool results). */
 function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
+	/** Reads a stowed message's fields transiently (`selectorMessages`); returns a resident message as is. */
+	readonly display: (message: AgentMessage) => AgentMessage;
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
 	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
 }): JSXNode {
-	const messages = props.messages;
+	const messages = props.messages.map(props.display);
 	const message = messages[0];
 	if (message?.role === "user") {
 		const richText = message.richText ?? legacyTextToRichText(textContent(message.content, "\n"));
@@ -85,7 +87,14 @@ function TurnBlocks(props: {
 			call.updateResult(settled.result, settled.partial);
 			call.seal();
 		} else if (result) {
-			call.updateResult(result, false);
+			// A resident result is the journal's own object: a compaction while the picker is open would stow it, and the
+			// card's later reads would load it back for good. Keep main's snapshot for it; a stowed one reads transiently.
+			call.updateResult(
+				props.messages.includes(result)
+					? { content: result.content, details: result.details, isError: result.isError }
+					: result,
+				false,
+			);
 			call.seal();
 		}
 		props.onExpandable(call);
@@ -120,7 +129,8 @@ export class TurnViews {
 	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
 		return this.nodes(key, () => (
 			<TurnBlocks
-				messages={messages.map(this.#display)}
+				messages={messages}
+				display={this.#display}
 				jobResults={this.#jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
