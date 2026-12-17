@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `isVertexPublisherResponsesUrl()` now matches only Vertex AI partner-publisher Responses URLs (`/publishers/meta/v1`, `/publishers/openai/v1`) on Vertex AI hosts, so a proxy that merely contains those paths is no longer treated as a Vertex destination ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Changed
 
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again

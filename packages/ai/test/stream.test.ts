@@ -470,6 +470,268 @@ describe("google-vertex env auth", () => {
 		}
 	});
 
+	it("attaches ADC auth to openai-responses on a Vertex publisher Responses URL (#19009)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const { url, headers } = await captureVertexRequest(model, hello);
+			expect(url).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+			);
+			expect(headers.get("authorization")).toBe("Bearer vertex-token");
+		});
+	});
+
+	it("attaches ADC auth to openai-responses on a Vertex OpenAI publisher Responses URL", async () => {
+		const model = buildModel({
+			id: "gpt-oss-120b",
+			name: "GPT OSS 120B",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/openai/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const { url, headers } = await captureVertexRequest(model, hello);
+			expect(url).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/openai/v1/responses",
+			);
+			expect(headers.get("authorization")).toBe("Bearer vertex-token");
+		});
+	});
+
+	it("keeps an explicit apiKey on Vertex publisher Responses instead of ADC (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "explicit-token",
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer explicit-token",
+			},
+		]);
+	});
+
+	it("keeps an explicit Authorization header on Vertex publisher Responses instead of ADC (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "<authenticated>",
+				headers: { Authorization: "Bearer header-token" },
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer header-token",
+			},
+		]);
+	});
+
+	it("expands a templated Vertex publisher Responses URL when an explicit apiKey bypasses ADC (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl:
+				"https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "explicit-token",
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					if (url === METADATA_TOKEN_URL) {
+						return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+					}
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		// No metadata-token entry: the explicit key bypasses ADC entirely, and the
+		// templated host/path reach fetch expanded.
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer explicit-token",
+			},
+		]);
+	});
+
+	it("sends only the caller's bearer for a lowercase authorization header with a sentinel apiKey (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null; rawHeaders: string }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "<authenticated>",
+				headers: { authorization: "Bearer header-token" },
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization"), rawHeaders: JSON.stringify([...headers.entries()]) });
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toHaveLength(1);
+		expect(seen[0]?.url).toBe(
+			"https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+		);
+		expect(seen[0]?.authorization).toBe("Bearer header-token");
+		expect(seen[0]?.rawHeaders).not.toContain("<authenticated>");
+	});
+
+	it("accepts an Authorization header as the sole credential on Vertex publisher Responses (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				headers: { Authorization: "Bearer header-token" },
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer header-token",
+			},
+		]);
+	});
+
+	it("never sends Vertex ADC to a non-Vertex proxy on a publisher Responses path", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://proxy.example.com/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "proxy-key",
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					if (url === METADATA_TOKEN_URL) {
+						return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+					}
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toEqual([
+			{ url: "https://proxy.example.com/publishers/meta/v1/responses", authorization: "Bearer proxy-key" },
+		]);
+	});
+
 	it("routes Vertex Mistral rawPredict with ADC auth and an OpenAI-shaped body (#19010)", async () => {
 		const model = buildModel({
 			id: "mistral-small-2503",
