@@ -164,7 +164,12 @@ it.each([
 });
 
 it.each([
-	["priority", { ...m("stencil", "anthropic-messages", "anthropic/claude-opus-5-5"), serviceTiers: ["priority"] }, 0, 1],
+	[
+		"priority",
+		{ ...m("stencil", "anthropic-messages", "anthropic/claude-opus-5-5"), serviceTiers: ["priority"] },
+		0,
+		1,
+	],
 	["ultrafast", { ...m("stencil", "openai-responses", "openai/gpt-6.2-sol"), serviceTiers: ["ultrafast"] }, 0, 1],
 	["default", m("stencil", "openai-responses", "openai/gpt-6.2-sol"), 0, 0],
 	["ultrafast", openai, 1, 1],

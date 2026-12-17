@@ -4348,7 +4348,8 @@ export class ModelRegistry {
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
 					cacheProviderId:
-						configuredScope ?? resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
+						configuredScope ??
+						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#fetch,
 				}),
 			);

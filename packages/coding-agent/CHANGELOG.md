@@ -4,23 +4,21 @@
 
 ### Added
 
-- Attach WAV and MP3 audio to prompts for GPT-6.3 Astra on the omp pass. `omp models` shows which models accept audio.
-- omp pass (`stencil` provider) turns now travel over one WebSocket per session: after the first request, each turn uploads only what changed instead of the whole conversation. A server that refuses the tunnel gets plain HTTP. Turn it off with the `providers.stencilDeltaTunnel` setting.
-- Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
-- Signed in to Stencil without a Parallel key, `web_search` runs Parallel searches through Stencil Cloud on Stencil's Parallel key, billed to your Stencil account, instead of Parallel's rate-limited public MCP. Results still show as Parallel; without Stencil Cloud access the public MCP serves them as before.
+- Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.
+- omp pass sessions now send only what changed after the first request, reducing upload size on later turns. Sessions fall back to HTTP if the server declines the WebSocket connection. Set `providers.stencilDeltaTunnel` to `false` to disable this behavior.
+- Export omp Wrapped cards as an animated GIF. Press `s` to star cards, then `g` to save the starred cards (or the current card if none are starred) as `omp-wrapped-<year>.gif` in Downloads. The GIF omits prompts, session titles, and MCP and other non-omp tool names, and replaces project names with labels such as Project A ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch)).
+- When you're signed in to Stencil without a Parallel key, `web_search` uses Stencil Cloud's Parallel key and bills searches to your Stencil account. Results are still labeled Parallel. Without Stencil Cloud access, searches continue to use Parallel's public MCP.
 
 ### Changed
 
-- `STENCIL_CLOUD_URL` moves Spotlight, Stencil web search and the omp pass models to another Stencil Cloud deployment; `STENCIL_SEARCH_URL` overrides the search endpoint alone
-- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
+- Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
+- Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.
 
 ### Fixed
 
-- Fixed `commit.draft()` and other selective-commit calls freezing the session (Esc and typing unresponsive) for minutes when a large file, such as generated JSON, was rewritten
-- Fixed edit auto-repair freezing the session when an edit that broke a file's syntax also rewrote most of a large file; such edits now keep the plain parse warning
-- Fixed GPT models on OpenAI and Codex corrupting an `edit` call with a junk row such as `@@:find protocol????` when they wrote a header straight after `@@:find`, `@@:before` or `@@:after`; the call now fails with a message naming the missing rows
-- Fixed Stencil Cloud web search ignoring any configured endpoint
-- Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
+- Fixed session freezes during large file rewrites in `commit.draft()` and other selective-commit calls. Edit auto-repair now also leaves a syntax warning instead of freezing when an edit rewrites most of a large file and introduces a syntax error.
+- Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
+- Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 
 ## [19.7.1] - 2026-12-17
 

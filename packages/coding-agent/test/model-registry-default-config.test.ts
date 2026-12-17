@@ -104,7 +104,10 @@ describe("ModelRegistry default custom models config", () => {
 			Bun.env.STENCIL_CLOUD_URL = "http://localhost:9876/gateway/v1/";
 			for (const configured of [false, true]) {
 				const origin = configured ? "https://explicit.example" : "http://localhost:9876/gateway";
-				const path = await writeProviders(fx.dir.join("models.yml"), configured ? { stencil: { baseUrl: origin } } : {});
+				const path = await writeProviders(
+					fx.dir.join("models.yml"),
+					configured ? { stencil: { baseUrl: origin } } : {},
+				);
 				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
 				for (const [id, suffix] of [
 					["deepseek/deepseek-v4.1-flash", "/v1"],
@@ -139,18 +142,20 @@ describe("ModelRegistry default custom models config", () => {
 				}
 				expect(String(url)).toBe(`${baseUrl}/v1/pi/models`);
 				return Response.json({
-					models: [{
-						provider,
-						id,
-						name: "Sol",
-						api: "openai-responses",
-						input: ["text"],
-						reasoning: true,
-						contextWindow: 128_000,
-						maxTokens: 32_000,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						serviceTiers: ["priority", "ultrafast"],
-					}],
+					models: [
+						{
+							provider,
+							id,
+							name: "Sol",
+							api: "openai-responses",
+							input: ["text"],
+							reasoning: true,
+							contextWindow: 128_000,
+							maxTokens: 32_000,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							serviceTiers: ["priority", "ultrafast"],
+						},
+					],
 				});
 			},
 		});

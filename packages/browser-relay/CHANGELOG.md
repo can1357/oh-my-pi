@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Tabs omp is working in keep their own icon instead of switching to the omp logo.
+- Browser tabs that omp is working in now keep their original site icons instead of switching to the omp logo.
 
 ## [19.7.1] - 2026-12-17
 

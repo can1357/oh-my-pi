@@ -102,18 +102,14 @@ describe("Stencil Cloud per-turn speed", () => {
 			return responsesSse("hi");
 		};
 		for (const serviceTiers of [["priority"], undefined]) {
-			await completeSimple(
-				{ ...target, serviceTiers },
-				context,
-				{
-					apiKey: "test-key",
-					sessionId: "switch",
-					serviceTier: "priority",
-					headers: { "X-Stencil-Speed": "ultrafast" },
-					onPayload: payload => ({ ...(payload as object), speed: "fast", service_tier: "priority" }),
-					fetch,
-				},
-			);
+			await completeSimple({ ...target, serviceTiers }, context, {
+				apiKey: "test-key",
+				sessionId: "switch",
+				serviceTier: "priority",
+				headers: { "X-Stencil-Speed": "ultrafast" },
+				onPayload: payload => ({ ...(payload as object), speed: "fast", service_tier: "priority" }),
+				fetch,
+			});
 		}
 		expect(sent.map(request => request.speed)).toEqual(["fast", null]);
 		for (const { body } of sent) {

@@ -64,7 +64,11 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
-	return new Bun.CryptoHasher("sha256").update(baseUrl).update("\0").update(apiKey ?? "").digest("hex");
+	return new Bun.CryptoHasher("sha256")
+		.update(baseUrl)
+		.update("\0")
+		.update(apiKey ?? "")
+		.digest("hex");
 }
 
 /**

@@ -4,15 +4,14 @@
 
 ### Added
 
-- Added the `stencil` provider for the omp pass: models discovered from Stencil Cloud's `/v1/models`, each sent on its vendor's wire (Anthropic over Messages, OpenAI over Responses, others over Chat Completions), plus the `jev-*` judges on Cloud's System One route
-- Added `STENCIL_CLOUD_URL` to point every Stencil Cloud route at another deployment
-- GPT-6.3 Astra on the omp pass advertises audio input, including when using the bundled catalog offline.
-- Added the `supports-delta-tunnel` rule, which marks a provider as serving the WebSocket delta tunnel at `/v1/tunnel`; the `stencil` provider sets it.
+- Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
+- GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.
+- Added the `supports-delta-tunnel` provider rule to indicate support for the WebSocket delta tunnel at `/v1/tunnel`. Stencil enables this rule.
 
 ### Changed
 
-- `/login` lists **Stencil** first, without the "(invite only)" suffix
-- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+- Stencil now appears first in `/login`, without the “invite only” label.
+- New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
 
 ## [19.7.1] - 2026-12-17
 
