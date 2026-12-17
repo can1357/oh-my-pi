@@ -20,6 +20,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { parseLoopArgs } from "@oh-my-pi/pi-coding-agent/modes/loop-limit";
 import type { Skill } from "../src/extensibility/skills";
 import { Composer } from "../src/ui/composer/composer";
 
@@ -110,8 +111,11 @@ describe("queue shorthand sent while a turn streams", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false, "retry.enabled": false }),
 			modelRegistry,
 			extensionRunner,
-			// A file command runs a model turn of its own.
-			slashCommands: [{ name: "ask", description: "Ask", content: "ASK $ARGUMENTS", source: "test" }],
+			// A file command runs a model turn of its own; a `side` one answers as a /btw side question.
+			slashCommands: [
+				{ name: "ask", description: "Ask", content: "ASK $ARGUMENTS", source: "test" },
+				{ name: "aside", description: "Aside", content: "ASIDE $ARGUMENTS", side: true, source: "test" },
+			],
 			customCommands: [
 				{
 					path: "boom",
@@ -151,10 +155,11 @@ describe("queue shorthand sent while a turn streams", () => {
 			yieldCompaction: undefined,
 			compactionQueueOrigin: undefined,
 			compactionQueuedMessages: [],
-			fileSlashCommands: new Set<string>(["ask"]),
+			fileSlashCommands: new Set<string>(["ask", "aside"]),
 			skillCommands,
 			locallySubmittedUserSignatures: new Set<string>(),
 			loopModeEnabled: false,
+			loopPrompt: undefined as string | undefined,
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
 			showError,
@@ -170,6 +175,29 @@ describe("queue shorthand sent while a turn streams", () => {
 				events.push(`goal ${objective} streaming=${live.isStreaming}`);
 				return true;
 			},
+			// As interactive mode's `/loop`: enable the loop and return the inline body to send.
+			handleLoopCommand: async (args: string) => {
+				const parsed = parseLoopArgs(args);
+				if (typeof parsed === "string") throw new Error(parsed);
+				ctx.loopModeEnabled = true;
+				return parsed.prompt;
+			},
+			setLoopPrompt: (prompt: string) => {
+				if (ctx.loopModeEnabled) ctx.loopPrompt = prompt;
+			},
+			pauseLoop: () => {
+				ctx.loopPrompt = undefined;
+			},
+			handleBtwCommand: async (question: string, _images: unknown, title?: string) => {
+				events.push(`btw ${question} (${title}) streaming=${live.isStreaming}`);
+				return true;
+			},
+			// As interactive mode's `/new`: replace the session, then reset the session UI.
+			handleNewCommand: async () => {
+				await live.newSession();
+				ctx.clearTransientSessionUi({ sessionReplaced: true });
+			},
+			clearTransientSessionUi: () => input.releaseCompactionQueueOnReset(),
 		} as unknown as InteractiveModeContext;
 		const helpers = new UiHelpers(ctx);
 		const input = new InputController(ctx);
@@ -504,6 +532,40 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
 		expect(events).toEqual(["goal ship it streaming=false"]);
 		expect(composer.text()).toBe("=>\n1. /note dependent\n2. ITEM FOUR");
+	});
+
+	it("continues the rest of the list in the new session a held /new starts", async () => {
+		const { mock, composer, live, queueMidTurn, finishTurn } = await setup();
+		const before = live.sessionManager.getSessionId();
+
+		await queueMidTurn("=>\n1. /new\n2. ITEM TWO");
+		await finishTurn();
+
+		expect(live.sessionManager.getSessionId()).not.toBe(before);
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
+		expect(mock.calls.at(-1)?.context.messages.filter(message => message.role === "user")).toHaveLength(1);
+		expect(composer.text()).toBe("");
+	});
+
+	it("keeps the body of a held /loop as the loop prompt", async () => {
+		const { mock, ctx, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /loop 3 fix bugs\n2. /note after");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual(["fix bugs"]);
+		expect(ctx.loopModeEnabled).toBe(true);
+		expect(ctx.loopPrompt).toBe("fix bugs");
+	});
+
+	it("answers a held side file command as a /btw side question", async () => {
+		const { mock, events, queueMidTurn, finishTurn } = await setup();
+
+		await queueMidTurn("=>\n1. /aside why\n2. ITEM TWO");
+		await finishTurn();
+
+		expect(events).toEqual(["btw ASIDE why (/aside why) streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
 	});
 
 	it("keeps the recording of a follow-up sent behind held steps", async () => {

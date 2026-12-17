@@ -716,6 +716,8 @@ export interface InteractiveModeContext {
 	/** Set while `compactionQueuedMessages` holds the steps of a `=>` list sent mid-turn: the conversation
 	 *  they continue. {@link runQueuedStepsAtYield} applies them once the run yields. */
 	queuedStepsOrigin: ConversationPosition | undefined;
+	/** True while the command of a held `=>` list step runs: a session reset it makes keeps the rest of the list. */
+	queuedStepCommandRunning: boolean;
 	/** The block showing each rendered message (user, assistant, custom, summaries). Replaces `transcriptMessageComponents`. */
 	transcriptBlocks: WeakMap<AgentMessage, TranscriptBlock>;
 	/** Live tool calls by tool call id (several read ids share one group handle). */

@@ -34,7 +34,7 @@ import { resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
-import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
+import { renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
@@ -109,6 +109,7 @@ import {
 	TOOL_ACTIVITY_MODES,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
+import { findSideFileCommand, sideFileCommandTitle } from "../utils/side-file-command";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
 import {
 	extractImagePastePathsFromText,
@@ -2070,17 +2071,12 @@ export class InputController {
 	 * runs; `draft.restore` hands the submission back when its template fails to render.
 	 */
 	async #runSideFileCommand(text: string, draft: { detach?: () => void; restore: () => void }): Promise<boolean> {
-		const invocation = parseFileSlashInvocation(text);
-		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
-		const session = this.ctx.session;
-		if (session.extensionRunner?.getCommand(invocation.name) !== undefined) return false;
-		if (session.customCommands.some(loaded => loaded.command.name === invocation.name)) return false;
-		if (isKnownSkillCommand(this.ctx, text)) return false;
-		const command = session.slashCommands.find(cmd => cmd.name === invocation.name);
-		if (!command?.side) return false;
+		const side = findSideFileCommand(this.ctx, text);
+		if (!side) return false;
+		const { command, args } = side;
 		let question: string;
 		try {
-			question = renderFileSlashCommand(command, invocation.args);
+			question = renderFileSlashCommand(command, args);
 		} catch (error) {
 			draft.restore();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2088,8 +2084,7 @@ export class InputController {
 		}
 		this.ctx.composer.addToHistory(text);
 		draft.detach?.();
-		const args = invocation.args.trim();
-		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
+		await this.ctx.handleBtwCommand(question, undefined, sideFileCommandTitle(command, args));
 		return true;
 	}
 
@@ -3041,6 +3036,15 @@ export class InputController {
 		this.ctx.compactionQueuedMessages = [];
 		this.#restoreEntriesToEditor([...(request ? [request] : []), ...held], { queued: steps });
 		this.ctx.showStatus(status);
+	}
+
+	/**
+	 * A session reset hands the compaction queue back to the editor, unless the command of a held `=>`
+	 * list step made it (`/new`, `/resume <id>`): the rest of the list continues in the new session.
+	 */
+	releaseCompactionQueueOnReset(): void {
+		if (this.ctx.queuedStepCommandRunning) return;
+		this.restoreCompactionQueueToEditor();
 	}
 
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */

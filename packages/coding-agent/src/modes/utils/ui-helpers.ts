@@ -10,6 +10,7 @@ import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
+import { renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
@@ -90,6 +91,7 @@ import {
 import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
+import { findSideFileCommand, sideFileCommandTitle } from "./side-file-command";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "./displaceable";
 import { UpdateNotice } from "../interactive/update-notice";
 
@@ -1647,28 +1649,45 @@ export class UiHelpers {
 		step = false,
 	): Promise<void> {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
-		const builtin = await executeBuiltinSlashCommand(text, {
-			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
-			draftDetached: true,
-			throwOnFailure: step,
-		});
+		// A session reset the step's own command makes (`/new`, `/resume <id>`) keeps the rest of the list.
+		if (step) this.ctx.queuedStepCommandRunning = true;
+		let builtin: string | boolean;
+		try {
+			builtin = await executeBuiltinSlashCommand(text, {
+				ctx: this.ctx,
+				input:
+					message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+				draftDetached: true,
+				throwOnFailure: step,
+			});
+		} finally {
+			if (step) this.ctx.queuedStepCommandRunning = false;
+		}
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
 		}
 		if (typeof builtin === "string") {
-			const forwarded = await this.ctx.session.prompt(builtin, {
-				streamingBehavior: message.mode,
-				images: message.images,
-				audios: message.audios,
-				richText: text.endsWith(builtin)
-					? stripDraftPrefix(message.richText, text.length - builtin.length)
-					: undefined,
-				onPromptQueued: onQueued,
-				...(step && HELD_STEP_PROMPT),
-			});
-			this.#parkLoopOnLocalConsume(message.text, forwarded);
+			// The body `/loop` sends is the prompt each iteration repeats, as when it is submitted with Enter.
+			// Set before the turn starts: its `agent_end` arms the next iteration.
+			const loopBody = parseSlashCommand(text)?.name === "loop";
+			if (loopBody) this.ctx.setLoopPrompt(builtin);
+			let forwarded = false;
+			try {
+				forwarded = await this.ctx.session.prompt(builtin, {
+					streamingBehavior: message.mode,
+					images: message.images,
+					audios: message.audios,
+					richText: text.endsWith(builtin)
+						? stripDraftPrefix(message.richText, text.length - builtin.length)
+						: undefined,
+					onPromptQueued: onQueued,
+					...(step && HELD_STEP_PROMPT),
+				});
+			} finally {
+				// A dropped or refused body parks the loop instead of repeating it.
+				this.#parkLoopOnLocalConsume(loopBody ? builtin : message.text, forwarded);
+			}
 			return;
 		}
 		if (
@@ -1680,6 +1699,13 @@ export class UiHelpers {
 				onPromptQueued: onQueued,
 			})
 		) {
+			return;
+		}
+		// A `side: true` file command answers as a /btw side question, as when it is submitted with Enter.
+		const side = findSideFileCommand(this.ctx, text);
+		if (side) {
+			const question = renderFileSlashCommand(side.command, side.args);
+			await this.ctx.handleBtwCommand(question, undefined, sideFileCommandTitle(side.command, side.args));
 			return;
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
