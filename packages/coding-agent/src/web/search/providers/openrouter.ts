@@ -177,6 +177,10 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 	const config = params.model.compatConfig;
 	const routing = config && "openRouterRouting" in config ? config.openRouterRouting : undefined;
 	const extraBody = config && "extraBody" in config ? config.extraBody : undefined;
+	// Search results need fresh citations. Only opt into response caching via configured headers.
+	const defaultHeaders = getOpenRouterHeaders();
+	delete defaultHeaders["X-OpenRouter-Cache"];
+	delete defaultHeaders["X-OpenRouter-Cache-TTL"];
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	const response = await withAuth(
 		keyOrResolver,
@@ -186,7 +190,7 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 				`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
 				{
 					method: "POST",
-					headers: mergeHeaders(getOpenRouterHeaders(), configuredHeaders, {
+					headers: mergeHeaders(defaultHeaders, configuredHeaders, {
 						Authorization: `Bearer ${apiKey}`,
 						"Content-Type": "application/json",
 					}),

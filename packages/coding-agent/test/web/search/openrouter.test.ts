@@ -14,7 +14,7 @@ afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
 });
 
-function search(fetch: FetchImpl, compat?: OpenAICompat) {
+function search(fetch: FetchImpl, compat?: OpenAICompat, headers?: Record<string, string>) {
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime("openrouter", KEY);
@@ -25,6 +25,7 @@ function search(fetch: FetchImpl, compat?: OpenAICompat) {
 		api: "openrouter",
 		provider: "openrouter",
 		compat,
+		headers,
 		baseUrl: "https://openrouter-grounding.example.test/api/v1",
 		reasoning: false,
 		input: ["text"],
@@ -64,6 +65,8 @@ describe("OpenRouter grounded search", () => {
 		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.headers?.get("HTTP-Referer")).toBe(APP_URL);
 		expect(seen.headers?.get("X-OpenRouter-Title")).toBe(APP_NAME);
+		expect(seen.headers?.has("X-OpenRouter-Cache")).toBe(false);
+		expect(seen.headers?.has("X-OpenRouter-Cache-TTL")).toBe(false);
 		expect(seen.body).toEqual({
 			model: "vendor/selected-grounding-model",
 			plugins: [{ id: "web", max_results: 7 }],
@@ -85,6 +88,23 @@ describe("OpenRouter grounded search", () => {
 		await search(capture, { openRouterRouting });
 		await search(capture, { openRouterRouting, extraBody: { provider: pin } });
 		expect(providers).toEqual([openRouterRouting, pin]);
+	});
+
+	it("honors case-insensitive app header overrides and explicit cache opt-in", async () => {
+		const headers = {
+			"x-openrouter-title": "Custom App",
+			"X-OpenRouter-Cache": "true",
+			"X-OpenRouter-Cache-TTL": "30",
+		};
+		await search(
+			async (_, init) => {
+				const sent = new Headers(init?.headers);
+				for (const [key, value] of Object.entries(headers)) expect(sent.get(key)).toBe(value);
+				return Response.json({ choices: [{ message: { content: "Grounded answer" } }] });
+			},
+			undefined,
+			headers,
+		);
 	});
 
 	it("surfaces HTTP failures from the plugin transport", async () => {
