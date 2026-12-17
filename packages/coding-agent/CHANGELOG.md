@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `commit.draft()` now selects files that `lsp.formatOnWrite` formatted when several `edit`/`write` calls in one message were batched, instead of holding them for review as rewritten by an unrecorded change ([#23250](https://github.com/can1357/oh-my-pi/issues/23250)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
