@@ -1,5 +1,7 @@
 /** A bash call's shell presentation across its result frames. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
@@ -80,7 +82,9 @@ describe("a bash call's shell presentation", () => {
 
 	// A backgrounded job's card on a plain terminal takes the job's frames as settled results.
 	it("follows a running job's trace and its final frame without falling back to the plain command", async () => {
-		const command = "for n in 1 2 3 4; do echo $n; sleep 0.1; done";
+		// The job runs until the card drew two running frames. A fixed length races the poller, which waits longer after a slow frame.
+		const release = path.join(tempDir.path(), "release");
+		const command = "n=0; until [ -e release ]; do n=$((n+1)); echo $n; sleep 0.1; done";
 		const call = new ToolCall({ id: "parked", name: "bash", args: { command } });
 		call.setExecutionStarted();
 		expect(presentationOf(call)).toBeDefined();
@@ -94,6 +98,7 @@ describe("a bash call's shell presentation", () => {
 				const details = { trace, async: { state, jobId: "parked", type: "bash" } };
 				call.updateResult({ content: [{ type: "text", text: "" }], details }, false);
 				drawn.push({ frame: presentationOf(call), running, steps: trace.history?.length ?? 0 });
+				if (drawn.filter(entry => entry.running).length === 2) fs.writeFileSync(release, "");
 			},
 		});
 		expect(run.exitCode).toBe(0);
