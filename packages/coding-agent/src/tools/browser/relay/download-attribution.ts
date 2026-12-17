@@ -52,7 +52,10 @@ export class DownloadAttributor {
 	readonly #now: () => number;
 	readonly #tabs = new Map<string, TabView>();
 	readonly #armed = new Map<string, Arming>();
-	readonly #owners = new Map<string, { owner: DownloadOwner; urls: string[]; finishedAt?: number }>();
+	readonly #owners = new Map<
+		string,
+		{ owner: DownloadOwner; urls: string[]; ended?: "interrupted" | "complete"; finishedAt?: number }
+	>();
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
@@ -141,19 +144,19 @@ export class DownloadAttributor {
 		return false;
 	}
 
-	/** Item `itemKey` stopped running. Its owner is kept a while for Chrome's late changes. Returns false for a later change. */
-	finished(itemKey: string): boolean {
+	/**
+	 * Item `itemKey` changed to `state`. Returns false for a change that tells its tab nothing new, which is a change
+	 * of a completed download or a repeated interruption. Chrome can resume an interrupted download. Because the
+	 * extension reads the item after Chrome reports a change, a short resume may first show as complete. The owner of
+	 * an ended item is kept a while for Chrome's late changes.
+	 */
+	changed(itemKey: string, state: RelayDownloadItem["state"]): boolean {
 		const entry = this.#owners.get(itemKey);
 		if (!entry) return true;
-		if (entry.finishedAt !== undefined) return false;
-		entry.finishedAt = this.#now();
+		if (entry.ended === "complete" || entry.ended === state) return false;
+		entry.ended = state === "in_progress" ? undefined : state;
+		entry.finishedAt = entry.ended === undefined ? undefined : this.#now();
 		return true;
-	}
-
-	/** Item `itemKey` is running. Chrome can resume an interrupted download, and the end that follows is a new one. */
-	running(itemKey: string): void {
-		const entry = this.#owners.get(itemKey);
-		if (entry) entry.finishedAt = undefined;
 	}
 
 	/**

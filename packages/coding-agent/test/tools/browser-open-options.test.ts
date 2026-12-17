@@ -460,6 +460,16 @@ describe("browser open options CDP helpers", () => {
 		expect(downloads.list().map(download => download.state)).toEqual(["interrupted", "complete", "interrupted"]);
 	});
 
+	it("lists the file of a resumed relay download whose running state never reached the tab", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		emit(item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+	});
+
 	it("tells the relay it is leaving when the tab closes with a run in flight, and stays unarmed after", async () => {
 		const { downloads, sent } = fakeRelayDownloads();
 		await downloads.start();

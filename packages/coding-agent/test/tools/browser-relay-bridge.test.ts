@@ -2422,6 +2422,23 @@ describe("RelayBridge downloads", () => {
 		]);
 	});
 
+	it("delivers the file of a resumed download that the extension first reports as complete", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(5, { state: "interrupted", bytesReceived: 4 }) });
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		const ended = item(5, { state: "complete", filename: "/d/export.csv", bytesReceived: 8 });
+		await fromExt(bridge, ext, { t: "download", download: ended });
+		await fromExt(bridge, ext, { t: "download", download: { ...ended, fileSize: 8 } });
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ download: { state: "in_progress" } },
+			{ download: { state: "interrupted" } },
+			{ download: { state: "complete", filename: "/d/export.csv" } },
+		]);
+	});
+
 	it("sends a worker that heard a download stop between runs no earlier change of it when the next run arms the tab", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
 		const [worker, workerConn] = await driveTab(bridge, ext, 1);

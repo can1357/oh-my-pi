@@ -3129,8 +3129,7 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state === "in_progress") this.#downloadOwners.running(itemKey);
-		else if (!this.#downloadOwners.finished(itemKey)) return;
+		if (!this.#downloadOwners.changed(itemKey, item.state)) return;
 		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item }, item.id);
 	}
 
