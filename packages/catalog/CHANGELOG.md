@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
