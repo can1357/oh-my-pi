@@ -3,6 +3,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { HandedOffJob } from "../session/agent-session-types";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { ModelSelectionTier } from "../config/model-resolver";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Formats sanitized task identifiers as hierarchy breadcrumbs. */
@@ -228,6 +229,8 @@ export interface AgentProgress extends WireAgentProgress {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}: the call's own `model`, `task.agentModelOverrides`, agent frontmatter, the parent's model, or `modelRoles.default`. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Provider/id including routing, with no added thinking suffix. */
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
@@ -342,6 +345,8 @@ export interface SingleResult {
 	resolvedModelIsFallback?: boolean;
 	/** Mirrors {@link AgentProgress.resolvedModelRoute} onto the settled result. */
 	resolvedModelRoute?: string;
+	/** Mirrors {@link AgentProgress.modelSelectionTier} onto the settled result. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Retains {@link AgentProgress.advisor} after the advised session is disposed. */
 	advisor?: boolean;
 	error?: string;

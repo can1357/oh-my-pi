@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
-import { resolveAgentModelSelection } from "../config/model-resolver";
+import { type ModelSelectionTier, resolveAgentModelSelection } from "../config/model-resolver";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -126,6 +126,8 @@ interface ResolvedVibeWorker {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** Selection source that supplied {@link modelOverride}. */
+	modelSelectionTier?: ModelSelectionTier;
 }
 
 interface VibeTurn {
@@ -152,6 +154,8 @@ interface VibeRecord {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** Selection source that supplied {@link modelOverride}; reported on the first run's progress and session_init. */
+	modelSelectionTier?: ModelSelectionTier;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -369,14 +373,14 @@ export class VibeSessionRegistry {
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
-		const { patterns, role } = resolveAgentModelSelection({
+		const { patterns, role, tier } = resolveAgentModelSelection({
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
 			settings: session.settings,
 			activeModelPattern: session.getActiveModelString?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role };
+		return { agent, modelOverride: patterns, modelRole: role, modelSelectionTier: tier };
 	}
 
 	async #appendLifecycleEvent(
@@ -774,7 +778,7 @@ export class VibeSessionRegistry {
 				agentTranscriptStorage(existing) === sessionStorage &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
-			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
+			const { agent, modelOverride, modelRole, modelSelectionTier } = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -798,6 +802,7 @@ export class VibeSessionRegistry {
 				agent,
 				modelOverride,
 				modelRole,
+				modelSelectionTier,
 				state: "idle",
 				createdAt: spawn.createdAt,
 				lastActivityAt: candidate.lastActivityAt,
@@ -832,7 +837,7 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
+		const { agent, modelOverride, modelRole, modelSelectionTier } = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				sessionStorage: session.sessionManager?.getStorage?.(),
@@ -860,6 +865,7 @@ export class VibeSessionRegistry {
 			agent,
 			modelOverride,
 			modelRole,
+			modelSelectionTier,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -1361,6 +1367,7 @@ export class VibeSessionRegistry {
 			detached: true,
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
+			modelSelectionTier: record.modelSelectionTier,
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,

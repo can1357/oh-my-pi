@@ -2,6 +2,7 @@ import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import workpoolBatchTemplate from "../prompts/tools/workpool-batch.md" with { type: "text" };
 import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md" with { type: "text" };
+import type { ModelSelectionTier } from "../config/model-resolver";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
@@ -41,6 +42,8 @@ export interface WorkPoolAgent {
 	contextTokens?: number;
 	contextWindow?: number;
 	jobId?: string;
+	/** Selection source reported by the worker's first turn; its follow-up turns report the same source. */
+	modelSelectionTier?: ModelSelectionTier;
 }
 
 /** One turn assigned to a pool agent and tracked as an internal job. */
@@ -404,10 +407,12 @@ export class WorkPool {
 							onProgress,
 						});
 						result = execution.result;
+						agent.modelSelectionTier = result.modelSelectionTier;
 					} else {
 						result = await runSubagentFollowUpTurn({
 							id: agent.id,
 							agent: this.policy.agent,
+							modelSelectionTier: agent.modelSelectionTier,
 							message,
 							outputSchema,
 							outputSchemaMode: "strict",

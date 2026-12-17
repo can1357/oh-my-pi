@@ -447,9 +447,11 @@ describe("subagent runs routed into pooled workers", () => {
 			id: "Parked",
 			agent: AGENT,
 			message: "again",
+			modelSelectionTier: "agent-frontmatter",
 		});
 		expect(followUp.error).toBeUndefined();
 		expect(followUp.output).toBe("pong");
+		expect(followUp.modelSelectionTier).toBe("agent-frontmatter");
 		const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(pool.forThread(revived.home)?.alive).toBe(true);
 
@@ -465,7 +467,7 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a first run whose worker dies mid-run instead of hanging, naming the worker", async () => {
-		const running = runSubprocess(runOptions("Lost", HANG_TASK));
+		const running = runSubprocess(runOptions("Lost", HANG_TASK, { modelSelectionTier: "agent-frontmatter" }));
 		await server.hung();
 		const [worker] = pool.workers();
 		if (!worker) throw new Error("no pooled worker");
@@ -473,6 +475,7 @@ describe("subagent runs routed into pooled workers", () => {
 		const result = await running;
 		expect(result.exitCode).toBe(1);
 		expect(result.error).toBe(`Subagent worker ${worker.threadId} exited mid-run: worker crashed: boom`);
+		expect(result.modelSelectionTier).toBe("agent-frontmatter");
 		const ref = AgentRegistry.global().get("Lost");
 		expect(ref?.session).toBeNull();
 		// Its transcript survives: the ref stays revivable through the persisted factory.
@@ -484,12 +487,13 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
-		const first = await runSubprocess(runOptions("Crash", "ping"));
+		const first = await runSubprocess(runOptions("Crash", "ping", { modelSelectionTier: "agent-override" }));
 		expect(first.output).toBe("pong");
 		const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
 		const worker = pool.forThread(home);
 		if (!worker) throw new Error("home worker missing");
 
+		// Like a Vibe follow-up, the turn passes no tier: the session's persisted session_init holds it.
 		const turn = runSubagentFollowUpTurn({ id: "Crash", agent: AGENT, message: HANG_TASK });
 		await server.hung();
 		worker.terminate("worker crashed: boom");
@@ -497,6 +501,8 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(failed.exitCode).toBe(1);
 		expect(failed.error).toContain(`Subagent worker ${home}`);
 		expect(failed.error).toContain("boom");
+		// The failed result of a turn lost with its worker keeps the selection source its session recorded.
+		expect(failed.modelSelectionTier).toBe("agent-override");
 		const ref = AgentRegistry.global().get("Crash");
 		expect(ref?.status).toBe("parked");
 		expect(ref?.session).toBeNull();
@@ -524,5 +530,28 @@ describe("subagent runs routed into pooled workers", () => {
 			message: "again",
 		});
 		expect(again.output).toBe("pong");
+		// A cold-revived session reads the spawn's tier from its persisted session_init, with no option passed.
+		expect(again.modelSelectionTier).toBe("agent-override");
+	});
+
+	it("still fails a lost follow-up turn when its transcript cannot be read", async () => {
+		const first = await runSubprocess(runOptions("Unread", "ping", { modelSelectionTier: "agent-override" }));
+		expect(first.output).toBe("pong");
+		const session = mirrorOf(AgentRegistry.global().get("Unread")?.session);
+		const worker = pool.forThread(session.home);
+		if (!worker) throw new Error("home worker missing");
+		const file = session.sessionFile;
+		if (!file) throw new Error("session file missing");
+
+		const turn = runSubagentFollowUpTurn({ id: "Unread", agent: AGENT, message: HANG_TASK });
+		await server.hung();
+		// A read error other than ENOENT: the transcript path is now a directory.
+		await fs.rm(file, { force: true });
+		await fs.mkdir(file);
+		worker.terminate("worker crashed: boom");
+		const failed = await turn;
+		expect(failed.exitCode).toBe(1);
+		expect(failed.error).toContain("boom");
+		expect(failed.modelSelectionTier).toBeUndefined();
 	});
 });

@@ -208,6 +208,7 @@ async function startRevival(
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
+				modelSelectionTier: init.modelSelectionTier,
 				// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
 				// it was cut off in is the one its items name, and its yields are keyed to those.
 				outputSchema: init.workPoolYieldItems

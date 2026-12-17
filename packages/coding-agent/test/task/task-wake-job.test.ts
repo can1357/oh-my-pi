@@ -59,7 +59,16 @@ describe("task agent revived after its run ended", () => {
 			return taskResult(options.id, "worker", { exitCode: 1, error: "connection dropped" });
 		});
 		const frames: AgentToolResult<TaskToolDetails>[] = [];
-		const tool = await TaskTool.create(taskSession({}, { asyncJobManager: manager, getAgentId: () => "Parent" }));
+		const tool = await TaskTool.create(
+			taskSession(
+				{},
+				{
+					asyncJobManager: manager,
+					getAgentId: () => "Parent",
+					getActiveModelString: () => "mock/parent",
+				},
+			),
+		);
 		const started = await tool.execute("tc-task", { agent: "worker", task: "Do the work." }, undefined, update => {
 			frames.push(update);
 		});
@@ -67,6 +76,8 @@ describe("task agent revived after its run ended", () => {
 		await manager.getJob(agentId)?.promise.catch(() => {});
 		expect(frames.at(-1)?.details?.async).toEqual({ state: "failed", jobId: agentId, type: "task" });
 		const firstRunFrames = frames.length;
+		const spawnTier = frames.at(-1)?.details?.progress?.[0]?.modelSelectionTier;
+		expect(spawnTier).toBeDefined();
 
 		// The executor arms the ended agent's wake monitor with the spawn's options.
 		executorModule.attachIrcWakeTurnMonitor(child.session, {
@@ -80,7 +91,7 @@ describe("task agent revived after its run ended", () => {
 		const rerunJobId = `${agentId}-2`;
 		expect(frames.slice(firstRunFrames).at(-1)?.details).toMatchObject({
 			async: { state: "running", jobId: rerunJobId },
-			progress: [{ id: agentId, status: "running" }],
+			progress: [{ id: agentId, status: "running", modelSelectionTier: spawnTier }],
 		});
 
 		child.say({ role: "assistant", content: [{ type: "text", text: "fixed it" }], stopReason: "stop" });
@@ -91,7 +102,7 @@ describe("task agent revived after its run ended", () => {
 		expect(last?.content).toEqual([{ type: "text", text: "fixed it" }]);
 		expect(last?.details).toMatchObject({
 			async: { state: "completed", jobId: rerunJobId },
-			progress: [{ id: agentId, status: "completed" }],
+			progress: [{ id: agentId, status: "completed", modelSelectionTier: spawnTier }],
 		});
 
 		// Once the registry drops the agent, its sink (and the call it reports on) is released.

@@ -15,10 +15,12 @@
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
+import type { ModelSelectionTier } from "../config/model-resolver";
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { customSessionStorage } from "../session/session-storage";
+import { SessionManager } from "../session/session-manager";
 import {
 	type ExecutorOptions,
 	type FollowUpTurnOptions,
@@ -52,6 +54,7 @@ interface LostRun {
 	readonly description?: string;
 	readonly modelOverride?: string | string[];
 	readonly modelRole?: string;
+	readonly modelSelectionTier?: ModelSelectionTier;
 	readonly parentToolCallId?: string;
 	readonly detached?: boolean;
 	readonly eventBus?: EventBus;
@@ -101,6 +104,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		requests: 0,
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
+		modelSelectionTier: run.modelSelectionTier,
 		error,
 	};
 }
@@ -109,7 +113,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 async function callOnWorker(
 	worker: SubagentWorker,
 	call: () => Promise<SingleResult>,
-	lost: (reason: string) => SingleResult,
+	lost: (reason: string) => SingleResult | Promise<SingleResult>,
 ): Promise<SingleResult> {
 	try {
 		return await call();
@@ -167,11 +171,31 @@ function followUpRun(options: FollowUpTurnOptions): LostRun {
 		task: options.message,
 		description: options.description,
 		modelRole: options.modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		parentToolCallId: options.parentToolCallId,
 		detached: true,
 		eventBus: options.eventBus,
 		subagentEventBus: options.subagentEventBus,
 	};
+}
+
+/**
+ * The failed result of a follow-up turn of `session` lost with its worker. A turn that names no
+ * tier (a Vibe follow-up) ran on the one its spawn recorded: the worker read it from the session's
+ * `session_init`, so peek it from the transcript on disk here as well; an unreadable transcript
+ * leaves the tier unknown rather than losing the failed result.
+ */
+async function lostFollowUpTurn(
+	options: FollowUpTurnOptions,
+	session: RemoteAgentSession,
+	error: string,
+	startTime: number,
+): Promise<SingleResult> {
+	const run = followUpRun(options);
+	const file = session.sessionFile;
+	if (run.modelSelectionTier !== undefined || !file) return lostRunResult(run, error, startTime);
+	const peek = await SessionManager.peekSessionInit(file);
+	return lostRunResult({ ...run, modelSelectionTier: peek?.init?.modelSelectionTier }, error, startTime);
 }
 
 /**
@@ -191,14 +215,14 @@ export async function runFollowUpTurnOnHome(
 	}
 	const startTime = Date.now();
 	const worker = existingSubagentWorkerPool()?.forThread(session.home);
-	if (!worker?.alive) return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime);
+	if (!worker?.alive) return lostFollowUpTurn(options, session, workerGone(worker, session.home), startTime);
 	// A running turn occupies its worker for placement like a fresh run.
 	const endRun = worker.beginRun();
 	try {
 		return await callOnWorker(
 			worker,
 			() => worker.link.call("runFollowUpTurn", options),
-			error => lostRunResult(followUpRun(options), error, startTime),
+			error => lostFollowUpTurn(options, session, error, startTime),
 		);
 	} finally {
 		endRun();

@@ -17,6 +17,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- A per-call `model` that names no model (`default`, `inherit`, `@default`, `*`, `pi/default`) is refused as ambiguous, with an error that says to omit `model` ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
@@ -24,6 +25,7 @@
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- Subagent results and the `before_subagent_spawn` event report `modelSelectionTier`, naming which setting chose the model ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 

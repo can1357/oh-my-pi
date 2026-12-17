@@ -27,6 +27,7 @@ export function createSessionDefaults() {
 		addDisposer: () => {},
 		setProjectMoveScope: () => {},
 		getWorkPoolYieldItems: () => [],
+		getSessionInit: () => null,
 		settings: Settings.isolated(),
 	} satisfies Partial<AgentSession>;
 }
