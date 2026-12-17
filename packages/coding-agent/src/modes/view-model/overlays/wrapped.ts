@@ -11,6 +11,8 @@ import type { MusicHandle } from "../../../wrapped/music";
 export const WRAPPED_CARD_MS = 8000;
 /** Milliseconds a card change animates. */
 export const WRAPPED_TRANSITION_MS = 650;
+/** Milliseconds a deck notice (a starred card, a saved GIF) stays up. */
+export const WRAPPED_NOTICE_MS = 6000;
 
 /** A card's colour family: the five categories, plus the cracktro intro and the summary outro. */
 export type WrappedCategory = "intro" | "time" | "voice" | "models" | "agent" | "projects" | "outro";
@@ -917,7 +919,7 @@ export interface WrappedTransition {
 }
 
 /** What a key does on the deck. */
-export type WrappedKeyAction = "next" | "prev" | "pause" | "mute" | "close";
+export type WrappedKeyAction = "next" | "prev" | "pause" | "mute" | "star" | "share" | "close";
 
 /** The deck action of key `id`, if it has one. */
 export function wrappedKeyAction(id: string): WrappedKeyAction | undefined {
@@ -934,6 +936,10 @@ export function wrappedKeyAction(id: string): WrappedKeyAction | undefined {
 			return "pause";
 		case "m":
 			return "mute";
+		case "s":
+			return "star";
+		case "g":
+			return "share";
 		case "escape":
 		case "q":
 			return "close";
@@ -949,11 +955,15 @@ export interface WrappedDeckOptions {
 	readonly now?: () => number;
 	/** The deck was asked to close (esc, q). */
 	readonly onClose?: () => void;
+	/** Ids of the cards that can go in a share GIF (default: none can). */
+	readonly shareable?: ReadonlySet<string>;
+	/** Save the cards `ids` (in deck order) as a GIF (`g`); report the outcome with {@link WrappedDeck.say}. */
+	readonly onShare?: (ids: readonly string[]) => void;
 }
 
 /**
  * The presentation's state: the card shown, the auto-advance timer (paused and resumed where it stopped), the
- * card change animating, and mute. It stops on the last card.
+ * card change animating, mute, the cards starred for the share GIF and a passing notice. It stops on the last card.
  */
 export class WrappedDeck {
 	readonly cards: readonly WrappedCard[];
@@ -961,14 +971,19 @@ export class WrappedDeck {
 	readonly #paused = signal(false);
 	readonly #muted = signal(false);
 	readonly #transition = signal<WrappedTransition | undefined>(undefined);
+	readonly #starred = signal<ReadonlySet<string>>(new Set());
+	readonly #notice = signal<string | undefined>(undefined);
 	readonly #now: () => number;
 	readonly #music: MusicHandle | undefined;
 	readonly #onClose: (() => void) | undefined;
+	readonly #shareable: ReadonlySet<string>;
+	readonly #onShare: ((ids: readonly string[]) => void) | undefined;
 	/** When the shown card's timer started, moved forward by the time spent paused. */
 	#shownAt: number;
 	#pausedAt: number | undefined;
 	#advance: Timer | undefined;
 	#settle: Timer | undefined;
+	#unsay: Timer | undefined;
 	#disposed = false;
 
 	constructor(cards: readonly WrappedCard[], options: WrappedDeckOptions = {}) {
@@ -976,6 +991,8 @@ export class WrappedDeck {
 		this.#now = options.now ?? Date.now;
 		this.#music = options.music;
 		this.#onClose = options.onClose;
+		this.#shareable = options.shareable ?? new Set();
+		this.#onShare = options.onShare;
 		this.#muted.set(options.music?.muted ?? false);
 		this.#shownAt = this.#now();
 		this.#schedule();
@@ -987,6 +1004,10 @@ export class WrappedDeck {
 	readonly muted: Accessor<boolean> = () => this.#muted();
 	/** The card change animating, if any. */
 	readonly transition: Accessor<WrappedTransition | undefined> = () => this.#transition();
+	/** Ids of the cards starred for the share GIF. */
+	readonly starred: Accessor<ReadonlySet<string>> = () => this.#starred();
+	/** The passing notice, if one is up. */
+	readonly notice: Accessor<string | undefined> = () => this.#notice();
 
 	/** The card shown. */
 	card(): WrappedCard {
@@ -1048,6 +1069,47 @@ export class WrappedDeck {
 		this.#music?.setMuted(muted);
 	}
 
+	/** Star the shown card for the share GIF, or unstar it; a card showing private text cannot be starred. */
+	toggleStar(): void {
+		const id = this.card().id;
+		if (!this.#shareable.has(id)) {
+			this.say("This card shows your own words, so it stays out of the GIF");
+			return;
+		}
+		const starred = new Set(this.#starred());
+		if (!starred.delete(id)) starred.add(id);
+		this.#starred.set(starred);
+		this.say(
+			starred.size === 0
+				? "No cards starred: g saves the card shown"
+				: `★ ${starred.size} starred · g saves ${starred.size === 1 ? "it" : "them"} as a GIF`,
+		);
+	}
+
+	/** Save the starred cards, or the shown one when none is starred, as a GIF. */
+	share(): void {
+		if (!this.#onShare) return;
+		const starred = this.#starred();
+		const ids = starred.size > 0 ? this.cards.filter(card => starred.has(card.id)).map(card => card.id) : [];
+		if (ids.length === 0) {
+			const id = this.card().id;
+			if (!this.#shareable.has(id)) {
+				this.say("This card shows your own words: star others with s, then save them with g");
+				return;
+			}
+			ids.push(id);
+		}
+		this.#onShare(ids);
+	}
+
+	/** Show `text` as the deck's notice for a few seconds, or until the next notice when `hold`. */
+	say(text: string, hold = false): void {
+		if (this.#disposed) return;
+		this.#notice.set(text);
+		clearTimeout(this.#unsay);
+		this.#unsay = hold ? undefined : setTimeout(() => this.#notice.set(undefined), WRAPPED_NOTICE_MS);
+	}
+
 	/** Run key `id`'s action; whether the key was the deck's. */
 	key(id: string): boolean {
 		const action = wrappedKeyAction(id);
@@ -1061,6 +1123,8 @@ export class WrappedDeck {
 		else if (action === "prev") this.prev();
 		else if (action === "pause") this.togglePause();
 		else if (action === "mute") this.toggleMute();
+		else if (action === "star") this.toggleStar();
+		else if (action === "share") this.share();
 		else this.#onClose?.();
 	}
 
@@ -1069,6 +1133,7 @@ export class WrappedDeck {
 		this.#disposed = true;
 		clearTimeout(this.#advance);
 		clearTimeout(this.#settle);
+		clearTimeout(this.#unsay);
 	}
 
 	#schedule(): void {
