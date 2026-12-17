@@ -212,13 +212,20 @@ describe("shareableReport", () => {
 			daysWith: 5,
 		};
 		report.models.eras = [
-			{ model: "C:\\private-repo-beta\\qwen.gguf", from: 1, to: 2, share: 0.5 },
-			{ model: "claude-opus-4-5", from: 3, to: 12, share: 0.5 },
+			{ model: "C:\\private-repo-beta\\qwen.gguf", from: 1, to: 2, share: 0.25 },
+			{ model: "private-repo-gamma/models/mistral.gguf", from: 3, to: 4, share: 0.25 },
+			{ model: "file:///work/private-repo-delta/phi.gguf", from: 5, to: 6, share: 0.25 },
+			{ model: "claude-opus-4-5", from: 7, to: 12, share: 0.25 },
 		];
 		const shared = shareableReport(report);
 		expect(JSON.stringify(buildWrappedCards(shared))).not.toMatch(SECRETS);
 		expect(shared.models.top!.model).toBe("llama-custom.gguf");
-		expect(shared.models.eras.map(era => era.model)).toEqual(["qwen.gguf", "claude-opus-4-5"]);
+		expect(shared.models.eras.map(era => era.model)).toEqual([
+			"qwen.gguf",
+			"mistral.gguf",
+			"phi.gguf",
+			"claude-opus-4-5",
+		]);
 	});
 
 	it("tells apart two projects with the same folder name and won't guess which one came back", () => {
@@ -251,6 +258,24 @@ describe("saveWrappedGif", () => {
 		);
 		expect(Buffer.from(await Bun.file(file).arrayBuffer()).equals(expected)).toBe(true);
 		expect(fs.readdirSync(dir.path())).toEqual([path.basename(file)]);
+	});
+
+	it("renders a burst of saves as the running one plus only the newest request", async () => {
+		using dir = TempDir.createSync("omp-wrapped-share-");
+		const report = privateReport();
+		// Requests with no shareable card would fail if they ran; replaced by the newest, they settle with it.
+		const burst = [
+			saveWrappedGif(report, ["hours"], dir.path()),
+			...Array.from({ length: 5 }, () => saveWrappedGif(report, [], dir.path())),
+			saveWrappedGif(report, ["outro"], dir.path()),
+		];
+		const files = await Promise.all(burst);
+		expect(new Set(files).size).toBe(1);
+		const expected = await renderWrappedGif(
+			buildWrappedCards(shareableReport(report)).filter(card => card.id === "outro"),
+			report.year,
+		);
+		expect(Buffer.from(await Bun.file(files[0]!).arrayBuffer()).equals(expected)).toBe(true);
 	});
 
 	it("keeps what was at the path and leaves no staging file when publishing fails", async () => {

@@ -28,17 +28,15 @@ const HOLD_STEP_MS = 250;
 /** Frames rasterized at once. */
 const RENDER_BATCH = 8;
 
-/** A model id that is a local file path (`/models/x.gguf`, `~/x`, `C:\x`): drawn as its file name only. */
-const MODEL_PATH = /^(?:[/~.]|[A-Za-z]:[\\/])|\\/;
-
 /**
- * `report` with what the user wrote taken out: prompt text, session titles, project names and the folders of
- * models loaded from a path. Projects become `Project A`, `Project B`… by rank, so the cards keep their shape.
+ * `report` with what the user wrote taken out: prompt text, session titles, project names and anything before a
+ * model's last `/` or `\` (a model loaded from a path keeps only its file name; `vendor/model` becomes `model`).
+ * Projects become `Project A`, `Project B`… by rank, so the cards keep their shape.
  */
 export function shareableReport(report: WrappedReport): WrappedReport {
 	const { voice, models, agent, projects } = report;
 	const letter = (rank: number) => `Project ${String.fromCharCode(65 + rank)}`;
-	const model = (id: string) => (MODEL_PATH.test(id) ? (id.split(/[\\/]/).pop() ?? "") : id);
+	const model = (id: string) => id.replace(/^.*[\\/]/, "");
 	const back = projects.comeback;
 	// Projects are told apart by folder but named by its last segment; a name shared by two can't say which came back.
 	const backRanks = back ? projects.top.flatMap((p, rank) => (p.name === back.project ? [rank] : [])) : [];
@@ -127,38 +125,66 @@ export async function renderWrappedGif(cards: readonly WrappedCard[], year: numb
 	return gif.finish();
 }
 
-/** The last save asked for, per file: a save waits for the one before it, so the newest request lands last. */
-const lastSave = new Map<string, Promise<unknown>>();
+/** A save asked for and everyone waiting on it. */
+interface SaveRequest {
+	readonly report: WrappedReport;
+	readonly ids: readonly string[];
+	readonly waiters: PromiseWithResolvers<string>[];
+}
+
+/** Per file, the save that waits for the one rendering; a newer request replaces it. */
+const pendingSaves = new Map<string, SaveRequest | undefined>();
 
 /**
  * Save the share cards `ids` (in deck order; ids of {@link buildWrappedCards}`(shareableReport(report))`) as
  * `omp-wrapped-<year>.gif` in `dir`; the path written. The file is replaced whole, or left as it was on failure.
+ * One save per file renders at a time and only the newest request waits behind it, so the latest selection lands
+ * last; a request replaced before it started settles with the save that replaced it.
  */
 export function saveWrappedGif(report: WrappedReport, ids: readonly string[], dir = process.cwd()): Promise<string> {
 	const file = path.join(dir, `omp-wrapped-${report.year}.gif`);
-	const save = async () => {
-		const chosen = new Set(ids);
-		const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
-		if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
-		const gif = await renderWrappedGif(cards, report.year);
-		const staged = `${file}.${crypto.randomUUID()}.tmp`;
-		try {
-			await Bun.write(staged, gif);
-			await replaceFileAtomically(staged, file);
-		} catch (error) {
-			await fs.promises.rm(staged, { force: true });
-			throw error;
-		}
-		return file;
-	};
-	const saved = (lastSave.get(file) ?? Promise.resolve()).then(save, save);
-	const settled = saved.then(
-		() => undefined,
-		() => undefined,
-	);
-	lastSave.set(file, settled);
-	void settled.then(() => {
-		if (lastSave.get(file) === settled) lastSave.delete(file);
-	});
-	return saved;
+	const waiter = Promise.withResolvers<string>();
+	if (pendingSaves.has(file)) {
+		const waiters = pendingSaves.get(file)?.waiters ?? [];
+		waiters.push(waiter);
+		pendingSaves.set(file, { report, ids, waiters });
+	} else {
+		runSave(file, { report, ids, waiters: [waiter] });
+	}
+	return waiter.promise;
+}
+
+/** Render and publish `request` to `file`, then the request that queued behind it, if any. */
+function runSave(file: string, request: SaveRequest): void {
+	pendingSaves.set(file, undefined);
+	writeWrappedGif(file, request.report, request.ids)
+		.then(
+			saved => {
+				for (const waiter of request.waiters) waiter.resolve(saved);
+			},
+			(error: unknown) => {
+				for (const waiter of request.waiters) waiter.reject(error);
+			},
+		)
+		.finally(() => {
+			const next = pendingSaves.get(file);
+			if (next) runSave(file, next);
+			else pendingSaves.delete(file);
+		});
+}
+
+async function writeWrappedGif(file: string, report: WrappedReport, ids: readonly string[]): Promise<string> {
+	const chosen = new Set(ids);
+	const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
+	if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
+	const gif = await renderWrappedGif(cards, report.year);
+	const staged = `${file}.${crypto.randomUUID()}.tmp`;
+	try {
+		await Bun.write(staged, gif);
+		await replaceFileAtomically(staged, file);
+	} catch (error) {
+		await fs.promises.rm(staged, { force: true });
+		throw error;
+	}
+	return file;
 }
