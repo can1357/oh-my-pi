@@ -1,4 +1,7 @@
-//! PDF inspection and Markdown conversion backed by `pdf-inspector`.
+//! PDF inspection and Markdown conversion backed by `pdf-inspector`; page
+//! rasterization lives in [`render`].
+
+pub mod render;
 
 use napi::{Result, bindgen_prelude::Uint8Array};
 use napi_derive::napi;
@@ -63,7 +66,7 @@ fn convert_pdf(input: &[u8]) -> Result<PdfMarkdownResult> {
 mod tests {
 	use super::*;
 
-	fn pdf_fixture(page_contents: &[&str], title: Option<&str>) -> Vec<u8> {
+	pub(super) fn pdf_fixture(page_contents: &[&str], title: Option<&str>) -> Vec<u8> {
 		let font_id = 3 + page_contents.len() * 2;
 		let info_id = title.map(|_| font_id + 1);
 		let mut objects = Vec::with_capacity(font_id + usize::from(info_id.is_some()));
