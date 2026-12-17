@@ -1,14 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import {
 	ensureOnnxRuntimeCudaProviders,
 	formatOnnxRuntimeCudaDiagnostics,
 	isTransformersRuntimeInstalled,
 } from "../src/subprocess/worker-runtime";
 
-const tempDirs: string[] = [];
+const tempDirs: TempDir[] = [];
 const CUDA_PROVIDER_FILES = [
 	"libonnxruntime_providers_cuda.so",
 	"libonnxruntime_providers_shared.so",
@@ -16,12 +15,13 @@ const CUDA_PROVIDER_FILES = [
 ];
 
 afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
 async function makeRuntimeWithOnnxInstallScript(): Promise<string> {
-	const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tiny-runtime-install-"));
-	tempDirs.push(runtimeDir);
+	const dir = await TempDir.create("omp-tiny-runtime-install-");
+	tempDirs.push(dir);
+	const runtimeDir = dir.path();
 	const packageDir = path.join(runtimeDir, "node_modules", "onnxruntime-node");
 	await Bun.write(
 		path.join(packageDir, "package.json"),
@@ -89,8 +89,9 @@ describe("tiny runtime CUDA provider repair", () => {
 
 	it("treats missing CUDA provider sidecars as not installed without running the installer", async () => {
 		if (process.platform !== "linux" || process.arch !== "x64") return;
-		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-transformers-probe-"));
-		tempDirs.push(runtimeDir);
+		const dir = await TempDir.create("omp-transformers-probe-");
+		tempDirs.push(dir);
+		const runtimeDir = dir.path();
 		const nodeModules = path.join(runtimeDir, "node_modules");
 		await Bun.write(
 			path.join(nodeModules, "@huggingface", "transformers", "package.json"),

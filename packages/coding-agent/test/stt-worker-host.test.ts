@@ -131,7 +131,7 @@ function fakeDaemon(
 			return {};
 		},
 		open: async (request: OpenRequest) => {
-			openRequests.push(request);
+			const index = openRequests.push(request);
 			await options.openGate;
 			const keepLoaded =
 				request.params !== null &&
@@ -139,7 +139,7 @@ function fakeDaemon(
 				"keepLoaded" in request.params &&
 				request.params.keepLoaded === true;
 			const unit = snapshot({
-				id: `u${openRequests.length}`,
+				id: `u${index}`,
 				key: request.key,
 				leases: request.lease === false ? 0 : 1,
 				policy: {
@@ -151,7 +151,7 @@ function fakeDaemon(
 				},
 			});
 			units.set(unit.id, unit);
-			const lease = `lease-${openRequests.length}`;
+			const lease = `lease-${index}`;
 			leaseUnits.set(lease, unit.id);
 			return { unit, lease, created: true };
 		},
@@ -519,6 +519,40 @@ describe("speech worker host", () => {
 		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
 		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
 		await client.terminate();
+	}, 30_000);
+
+	it("unkeeps a keep-loaded unit whose pending open was superseded by a rollover", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ openGate: gate.promise });
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			const abort = new AbortController();
+			const warm = client
+				.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal })
+				.catch(() => false);
+			for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+			expect(fake.openRequests).toHaveLength(1);
+
+			// Cancel the warm while daemon.open() is pending, then change device/dtype so rollover supersedes the open.
+			abort.abort();
+			expect(await warm).toBe(false);
+			env = { PI_TINY_DTYPE: "fp32" };
+			const ping = client.ping(5_000);
+			for (let i = 0; i < 4 && fake.openRequests.length < 2; i++) await yieldMacrotask();
+			expect(fake.openRequests).toHaveLength(2);
+
+			gate.resolve();
+			await ping;
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+			expect(fake.units.get("u2")).toMatchObject({ policy: { hold: "persist" } });
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
 	}, 30_000);
 
 	it("does not send a queued warm request aborted while its open is pending", async () => {
