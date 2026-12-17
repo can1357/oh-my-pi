@@ -21,7 +21,7 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{
+use super::super::{
 	Anchor, CoreResult, DesktopError, Exclusion, Frame, Rect,
 	ui_thread::{UiThread, bgra},
 };
@@ -78,7 +78,7 @@ impl Session {
 	fn connect(server: &str, interrupt: Option<&Mutex<Interrupt>>) -> CoreResult<Self> {
 		if !local_x11() || !local_address(server) {
 			return Err(DesktopError::unsupported(
-				"native annotation placement needs a local X11 server, not Wayland",
+				"X11 annotation placement requires a local X11 display",
 			));
 		}
 		let (conn, index) = x11rb::connect(Some(server)).map_err(xerr)?;
@@ -409,11 +409,7 @@ impl Drop for Shown {
 	}
 }
 
-pub(super) const fn raster(a: &Anchor) -> (u32, u32) {
-	(a.bounds.width, a.bounds.height)
-}
-
-pub(super) struct Native(UiThread);
+pub(in crate::desktop::presenter) struct Native(UiThread);
 impl Native {
 	pub(super) fn open(
 		a: Anchor,

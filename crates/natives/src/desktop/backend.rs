@@ -351,6 +351,9 @@ pub trait Backend: Send {
 	fn viewer_owner_pid(&mut self, _id: &str) -> CoreResult<u32> {
 		Err(DesktopError::unsupported("no server-attested viewer owner"))
 	}
+	fn is_wayland(&self) -> bool {
+		false
+	}
 	fn capabilities(&mut self) -> DesktopCapabilities;
 	fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>>;
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>>;

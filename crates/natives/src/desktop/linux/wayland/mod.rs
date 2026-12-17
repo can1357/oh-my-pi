@@ -1,4 +1,5 @@
 mod capture;
+pub(crate) mod layer;
 mod libei;
 mod pipewire;
 mod portal;
@@ -430,6 +431,10 @@ impl Backend for WaylandBackend {
 			});
 		}
 		Ok(windows.into_iter().map(|entry| entry.window).collect())
+	}
+
+	fn is_wayland(&self) -> bool {
+		true
 	}
 
 	fn missing_window(&self, target: &Target) -> Option<DesktopError> {

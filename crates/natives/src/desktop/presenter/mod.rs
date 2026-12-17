@@ -29,7 +29,7 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
-#[path = "x11.rs"]
+#[path = "linux.rs"]
 mod platform;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
@@ -81,8 +81,15 @@ pub(super) struct Abilities {
 	)
 )]
 pub(super) fn abilities(display_server: Option<&str>) -> Abilities {
-	let available = platform::available(display_server);
-	Abilities { window: available, display: available }
+	#[cfg(target_os = "linux")]
+	{
+		platform::abilities(display_server)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let available = platform::available(display_server);
+		Abilities { window: available, display: available }
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +126,9 @@ impl Anchor {
 		frame: &FrameGeometry,
 		window: Option<&DesktopWindow>,
 		displays: &[DesktopDisplay],
+		display_server: Option<&str>,
 	) -> CoreResult<Self> {
+		let wayland = display_server == Some("wayland");
 		let display_rect =
 			|d: &DesktopDisplay| Rect { x: d.x, y: d.y, width: d.width, height: d.height };
 		let numeric = |id: &str| {
@@ -127,7 +136,7 @@ impl Anchor {
 				DesktopError::unsupported("target does not have a native presenter identity")
 			})
 		};
-		let (window, bounds, display) = match target {
+		let (window, bounds, display_id, display_bounds, scale) = match target {
 			Target::Window(id) => {
 				let w = window.filter(|w| w.id == *id).ok_or_else(|| {
 					DesktopError::window_not_found("presenter window identity changed")
@@ -152,7 +161,13 @@ impl Anchor {
 							"presenter needs an observed region on one unambiguous display",
 						)
 					})?;
-				(Some((numeric(id)?, pid, full)), part, display)
+				(
+					Some((numeric(id)?, pid, full)),
+					part,
+					numeric(&display.id)?,
+					display_rect(display),
+					display.scale,
+				)
 			},
 			Target::Display(key) => {
 				let id = key.strip_prefix("display:").unwrap_or("");
@@ -169,7 +184,11 @@ impl Anchor {
 							"presenter display is no longer in the observation",
 						)
 					})?;
-				(None, display_rect(display), display)
+				// Wayland portal displays use non-numeric ids (e.g.
+				// `wayland-portal-0`) and Wayland's presenter matches outputs by
+				// logical bounds, not `Anchor.display`.
+				let disp_id = if wayland { 0 } else { numeric(&display.id)? };
+				(None, display_rect(display), disp_id, display_rect(display), display.scale)
 			},
 			Target::Desktop => {
 				return Err(DesktopError::unsupported(
@@ -177,16 +196,10 @@ impl Anchor {
 				));
 			},
 		};
-		if !display.scale.is_finite() || display.scale <= 0.0 {
+		if !scale.is_finite() || scale <= 0.0 {
 			return Err(DesktopError::invalid_coordinate_frame("invalid display scale"));
 		}
-		Ok(Self {
-			window,
-			bounds,
-			display: numeric(&display.id)?,
-			display_bounds: display_rect(display),
-			scale: display.scale,
-		})
+		Ok(Self { window, bounds, display: display_id, display_bounds, scale })
 	}
 }
 
@@ -415,7 +428,7 @@ impl Presenter {
 				"presentation requires a nonempty scene matching the observation",
 			));
 		}
-		let anchor = Anchor::resolve(s.target, s.geometry, s.window, s.displays)?;
+		let anchor = Anchor::resolve(s.target, s.geometry, s.window, s.displays, s.display_server)?;
 		let raster = platform::raster(&anchor);
 		if raster.0 == 0 || raster.1 == 0 || u64::from(raster.0) * u64::from(raster.1) > MAX_RASTER {
 			return Err(DesktopError::unsupported("presentation exceeds the native bitmap limit"));
@@ -605,7 +618,8 @@ mod tests {
 		let frame = FrameGeometry::for_window_part(&window, (-100, 0, 100, 90), 100, 90);
 		let target = Target::Window("12".into());
 		let anchor =
-			Anchor::resolve(&target, &frame, Some(&window), std::slice::from_ref(&display)).unwrap();
+			Anchor::resolve(&target, &frame, Some(&window), std::slice::from_ref(&display), None)
+				.unwrap();
 		assert_eq!(anchor.bounds, Rect { x: -100, y: 0, width: 100, height: 90 });
 		assert_eq!(anchor.display, 2);
 		assert!(
@@ -613,12 +627,13 @@ mod tests {
 				&Target::Window("13".into()),
 				&frame,
 				Some(&window),
-				std::slice::from_ref(&display)
+				std::slice::from_ref(&display),
+				None,
 			)
 			.is_err()
 		);
 		let full = FrameGeometry::for_window(&window, 150, 100);
-		assert!(Anchor::resolve(&target, &full, Some(&window), &[display]).is_err());
+		assert!(Anchor::resolve(&target, &full, Some(&window), &[display], None).is_err());
 	}
 	#[test]
 	fn presentation_cannot_begin_until_last_capture_finishes() {
