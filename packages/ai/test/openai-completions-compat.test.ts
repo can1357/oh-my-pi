@@ -9,7 +9,16 @@ import {
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	ModelSpec,
+	OpenAICompat,
+	Tool,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -290,6 +299,135 @@ describe("openai-completions compatibility", () => {
 			messages: [user("Read"), assistant, toolResult(id, "done", { toolName: "read" })],
 		});
 		expect(payload.messages.slice(1)).toMatchObject([{ tool_calls: [{ id }] }, { role: "tool", tool_call_id: id }]);
+	});
+
+	it("shortens a foreign tool-call ID over 64 characters on replay and keeps its result paired (#15056)", async () => {
+		// A regression sends the ~1200-character LiteLLM/Vertex id unchanged, and the endpoint answers 400 string_above_max_length.
+		const gateway = buildModel({
+			id: "gpt-5.6-sol",
+			name: "GPT 5.6 Sol via LiteLLM",
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://localhost:4000/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		} satisfies ModelSpec<"openai-completions">);
+		// Both ids share the long signed prefix: plain truncation would give them the same 64 characters.
+		const signedPrefix = `vertex_tool_00000000-0000-4000-8000-000000000000__sig_${"QUJD".repeat(300)}`;
+		const toolCallIds = [`${signedPrefix}_read_a`, `${signedPrefix}_read_b`];
+		const replayFrom = (sourceModel: string): Context => ({
+			messages: [
+				{ role: "user", content: "Read both files", timestamp: 1 },
+				{
+					role: "assistant",
+					content: toolCallIds.map((id, index) => ({
+						type: "toolCall",
+						id,
+						name: "read",
+						arguments: { path: `file-${index}.md` },
+					})),
+					api: "openai-completions",
+					provider: "litellm",
+					model: sourceModel,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "toolUse",
+					timestamp: 2,
+				},
+				...toolCallIds.map((id, index): ToolResultMessage => ({
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [{ type: "text", text: `contents of file-${index}.md` }],
+					isError: false,
+					timestamp: 3,
+				})),
+			],
+		});
+		const replayedIds = async (sourceModel: string) => {
+			const payload = await capturePayload(gateway, replayFrom(sourceModel));
+			const callIds = payload.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []);
+			const resultIds = payload.messages.flatMap(message => (message.role === "tool" ? [message.tool_call_id] : []));
+			return { callIds, resultIds };
+		};
+
+		const foreign = await replayedIds("gemini-3-pro");
+		expect(foreign.callIds).toHaveLength(2);
+		for (const id of foreign.callIds) expect(id).toMatch(/^.{1,64}$/);
+		expect(new Set(foreign.callIds).size).toBe(2);
+		expect(foreign.resultIds).toEqual(foreign.callIds);
+
+		// The same model keeps its own ids verbatim (#8641); only a foreign id is shortened.
+		const sameModel = await replayedIds("gpt-5.6-sol");
+		expect(sameModel.callIds).toEqual(toolCallIds);
+		expect(sameModel.resultIds).toEqual(toolCallIds);
+	});
+
+	it("reuses a >64-character tool ID across a foreign turn and a same-model turn without losing either result (#15056)", async () => {
+		// A Codex review scenario: a custom gateway hands the same over-64-char id to a foreign
+		// turn and then to a same-model turn. The foreign occurrence is shortened on replay, so
+		// its real result must land on the shortened id; the same-model occurrence keeps the raw
+		// id verbatim, so its real result must keep it too - not the stale shortened mapping.
+		const gateway = buildModel({
+			id: "gpt-5.6-sol",
+			name: "GPT 5.6 Sol via gateway",
+			api: "openai-completions",
+			provider: "custom-gateway",
+			baseUrl: "https://gateway.example/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		} satisfies ModelSpec<"openai-completions">);
+		const reusedId = `vertex_tool_00000000-0000-4000-8000-000000000000__sig_${"QUJD".repeat(30)}_read`;
+		expect(reusedId.length).toBeGreaterThan(64);
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const assistantTurn = (sourceModel: string, timestamp: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "toolCall", id: reusedId, name: "read", arguments: { path: "file.md" } }],
+			api: "openai-completions",
+			provider: "custom-gateway",
+			model: sourceModel,
+			usage,
+			stopReason: "toolUse",
+			timestamp,
+		});
+		const payload = await capturePayload(gateway, {
+			messages: [
+				{ role: "user", content: "Read the file", timestamp: 1 },
+				assistantTurn("gemini-3-pro", 2),
+				toolResult(reusedId, "foreign contents", { toolName: "read" }),
+				assistantTurn("gpt-5.6-sol", 3),
+				toolResult(reusedId, "same-model contents", { toolName: "read" }),
+			],
+		});
+		const callIds = payload.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []);
+		const results = payload.messages.filter(message => message.role === "tool");
+		expect(callIds).toHaveLength(2);
+		expect(callIds[0]).toMatch(/^.{1,64}$/);
+		expect(callIds[0]).not.toBe(reusedId);
+		expect(callIds[1]).toBe(reusedId);
+		expect(results).toMatchObject([
+			{ tool_call_id: callIds[0], content: "foreign contents" },
+			{ tool_call_id: reusedId, content: "same-model contents" },
+		]);
 	});
 
 	it("keeps unindexed batched tool-call arguments isolated", async () => {
