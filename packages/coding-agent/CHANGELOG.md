@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the hidden `--resume-prefix '<json argv array>'` launch flag for a launcher that wraps omp: the OSC 7577 resume report starts with those words instead of omp, the flag stays in the argv across `/restart`, and `/fork pane|window` drops it; a malformed value is ignored ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
+
 ### Fixed
 
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))

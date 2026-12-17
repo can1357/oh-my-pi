@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import { __saveDirsForTests, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import {
+	buildResumeArgv,
 	clearProgramResume,
 	disposeProgramResume,
 	formatResumeClear,
 	formatResumeReport,
 	initProgramResume,
+	parseResumePrefix,
 	reportProgramResume,
 	resendProgramResume,
 	resetProgramResumeForTests,
@@ -246,4 +249,111 @@ describe("OSC 7577 program resume reporting", () => {
 		},
 		30_000,
 	);
+});
+
+describe("--resume-prefix", () => {
+	const prefix = ["tern-kata", "agent", "--"];
+	const json = JSON.stringify(prefix);
+	const base = ["/usr/local/bin/omp"];
+	const report = (launchArgs: string[]) =>
+		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
+
+	it("leads the report with the prefix and drops the flag", () => {
+		expect(report(["--resume-prefix", json, "--model", "opus"])).toEqual([
+			...prefix,
+			...base,
+			"--restore",
+			path.resolve("/tmp/s.jsonl"),
+			"--model",
+			"opus",
+		]);
+	});
+
+	it("keeps the flag in the /restart command", () => {
+		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
+		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
+		expect(cmd).toEqual([...base, "--restore", path.resolve("/tmp/s.jsonl"), ...launchArgs]);
+	});
+
+	it.each([
+		["not JSON", "tern-kata agent"],
+		["not an array", '"tern-kata"'],
+		["empty", "[]"],
+		["a non-string word", '["tern-kata", 1]'],
+		["a C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
+		["a first word starting with '-'", '["-x", "agent"]'],
+		["a first word with a directory separator", '["bin/tern-kata"]'],
+		["a C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
+		["an empty first word", '[""]'],
+		["a first word of '.'", '["."]'],
+		["missing", undefined],
+	])("ignores a prefix that is %s", (_label, raw) => {
+		expect(parseResumePrefix(raw)).toEqual([]);
+	});
+
+	it("accepts an absolute first word", () => {
+		expect(parseResumePrefix(JSON.stringify([path.resolve("/opt/tern-kata"), "--"]))).toEqual([
+			path.resolve("/opt/tern-kata"),
+			"--",
+		]);
+	});
+
+	it("puts --profile after the kept flags and leaves the prefix flag out", () => {
+		const restoreDirs = __saveDirsForTests();
+		try {
+			setProfile("work");
+			expect(report(["--resume-prefix", json, "--profile", "other", "--model", "opus"])).toEqual([
+				...prefix,
+				...base,
+				"--restore",
+				path.resolve("/tmp/s.jsonl"),
+				"--model",
+				"opus",
+				"--profile",
+				"work",
+			]);
+		} finally {
+			restoreDirs();
+		}
+	});
+});
+
+describe("--resume-prefix report limits", () => {
+	let writes: string[];
+	let restoreTerminal: () => void;
+	let prevToken: string | undefined;
+
+	beforeEach(() => {
+		resetProgramResumeForTests();
+		prevToken = process.env[OSC_7577_TOKEN_ENV];
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		({ writes, restore: restoreTerminal } = captureTerminalWrites());
+	});
+
+	afterEach(() => {
+		resetProgramResumeForTests();
+		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
+		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
+		restoreTerminal();
+	});
+
+	// The prefix alone fits the 64-entry limit; only prefix + omp + `--restore <file>` + flags is over it.
+	it("clears the record when the prefixed command is over the entry-count limit", () => {
+		const prefixWords = ["wrapper", ...Array.from({ length: 61 }, () => "x")];
+		const state: { sessionFile: string | undefined } = { sessionFile: undefined };
+		initProgramResume({
+			sessionFile: () => state.sessionFile,
+			cwd: () => "/tmp/work-a",
+			baseCmd: () => ["/usr/local/bin/omp"],
+			launchArgs: () => ["--resume-prefix", JSON.stringify(prefixWords)],
+			nowSeconds: () => SPEC_TIME,
+		});
+		expect(writes).toHaveLength(1);
+		expect(parseOsc7577(writes[0], SPEC_TOKEN).clear).toBeUndefined();
+
+		state.sessionFile = "/tmp/s.jsonl";
+		reportProgramResume();
+		expect(writes).toHaveLength(2);
+		expect(parseOsc7577(writes[1], SPEC_TOKEN).clear).toBe("1");
+	});
 });
