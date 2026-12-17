@@ -964,7 +964,18 @@ pub fn stage_patch(
 			Err(EditError::Rejected { reason: Rejection::UnseenLines, message }) => {
 				replies.push(message);
 			},
-			Err(err) if replies.is_empty() => return Err(err),
+			// An unresolved URL stays typed and trailer-free (apply_patch's
+			// `wrap_file_error` precedent) so the host can resolve it and
+			// retry. But when an unseen-lines reply is already pending, its
+			// rows were recorded as seen before the diagnostic was built:
+			// returning the bare URL would discard that diagnostic, and the
+			// host's retry of the same payload would then pass the guard on
+			// rows the model never saw. Defer to the aggregate below (the
+			// URL is already recorded in `files.unresolved` when it missed
+			// the resolution table; the walk ends there, so nothing writes).
+			Err(err @ EditError::UnresolvedUrl(_)) if replies.is_empty() => return Err(err),
+			Err(EditError::UnresolvedUrl(_)) => break,
+			Err(err) if replies.is_empty() => return Err(append_rejection_trailer(err, patch)),
 			// Unseen-line replies name their file; `InFile` would repeat its
 			// atomicity trailer once per file.
 			Err(err @ EditError::Rejected { .. }) => {
@@ -974,7 +985,10 @@ pub fn stage_patch(
 		}
 	}
 	if !replies.is_empty() {
-		return Err(EditError::rejected(Rejection::UnseenLines, replies.join("\n\n")));
+		return Err(EditError::rejected(
+			Rejection::UnseenLines,
+			append_multi_section_trailer(replies.join("\n\n"), patch),
+		));
 	}
 	if let Some(item) = staged.iter_mut().find(|item| item.op == EngineFileOp::Noop) {
 		let canonical = item.location.canonical_key();
@@ -982,11 +996,14 @@ pub fn stage_patch(
 		let [only] = patch.sections.as_slice() else {
 			return Err(EditError::rejected(
 				Rejection::NoChange,
-				if escalate {
-					no_change_loop_diagnostic(&item.display, count)
-				} else {
-					no_change_diagnostic(&item.display)
-				},
+				append_multi_section_trailer(
+					if escalate {
+						no_change_loop_diagnostic(&item.display, count)
+					} else {
+						no_change_diagnostic(&item.display)
+					},
+					patch,
+				),
 			));
 		};
 		if escalate {
@@ -998,6 +1015,66 @@ pub fn stage_patch(
 		item.text_override = Some(no_change_diagnostic(&only.path));
 	}
 	Ok(staged)
+}
+
+/// Trailer appended to a multi-section rejection so a valid section is not
+/// mistaken for applied: staging is atomic, so every section was dropped.
+/// Single-section wording stays byte-identical (no trailer).
+fn multi_section_rejection_trailer(patch: &Patch) -> String {
+	if patch.sections.len() <= 1 {
+		return String::new();
+	}
+	// `Patch::parse` already coalesced identical authored paths
+	// (`merge_same_path_sections`), so sections are unique in order: append
+	// each path directly instead of rescanning a second list.
+	let mut paths = String::new();
+	for section in &patch.sections {
+		if !paths.is_empty() {
+			paths.push_str(", ");
+		}
+		paths.push_str(&section.path);
+	}
+	format!(
+		"No file was modified. Sections not applied: {paths}. If retrying, carry forward every \
+		 intended change after addressing the specific error above."
+	)
+}
+
+fn append_multi_section_trailer(message: String, patch: &Patch) -> String {
+	let trailer = multi_section_rejection_trailer(patch);
+	if trailer.is_empty() {
+		return message;
+	}
+	format!("{message}\n{trailer}")
+}
+
+fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
+	match err {
+		EditError::Rejected { reason, message } => {
+			EditError::rejected(reason, append_multi_section_trailer(message, patch))
+		},
+		// Duplicate-canonical and MV-same-destination sections fail as
+		// `Apply`; keep that kind and append the trailer to its message so
+		// a valid sibling is not mistaken for applied.
+		EditError::Apply(message) => {
+			EditError::apply(append_multi_section_trailer(message, patch))
+		},
+		// Keep the `InvalidUtf8` variant (and its `invalid_utf8` kind) intact:
+		// the trailer rides in its own field, displayed after the original
+		// message, instead of converting the error to `Rejected`.
+		EditError::InvalidUtf8 { display, valid_up_to, trailer } => {
+			let trailer_text = multi_section_rejection_trailer(patch);
+			let trailer = if trailer_text.is_empty() {
+				trailer
+			} else if trailer.is_empty() {
+				format!("\n{trailer_text}")
+			} else {
+				format!("{trailer}\n{trailer_text}")
+			};
+			EditError::InvalidUtf8 { display, valid_up_to, trailer }
+		},
+		err => err,
+	}
 }
 
 /// Stage one section of [`stage_patch`].

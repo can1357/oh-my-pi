@@ -1,7 +1,7 @@
 mod common;
 
 use omp_edit::{
-	EditMode, ModeEngine,
+	EditError, EditMode, ModeEngine, UrlAnswer,
 	modes::hashline::{
 		HashlineEngine,
 		patcher::{no_change_diagnostic, no_change_loop_diagnostic},
@@ -766,6 +766,37 @@ async fn placeholder_section_does_not_borrow_a_same_path_tag() {
 }
 
 #[tokio::test]
+async fn multi_section_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#0000]\nPUT 1.=1:\n+B\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the unknown-tag section must reject the whole patch");
+	assert_eq!(error.kind(), "unknown_tag");
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the primary diagnostic already
+	// names the rejected section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+#[tokio::test]
 async fn untagged_section_for_a_missing_file_points_at_write() {
 	let workspace = common::Workspace::new(EditMode::Hashline);
 	for input in
@@ -1022,4 +1053,280 @@ async fn refuses_a_repair_whose_kept_row_hides_a_restated_copy() {
 		.to_string();
 	assert!(error.contains("`PUT 2.=4:` rejected"), "{error}");
 	assert_eq!(workspace.read("Stat.tsx").as_deref(), Some(GRID));
+}
+
+/// Regression: a multi-section patch whose second section is a byte-identical
+/// no-op was rejected with the bare no-change diagnostic and no trailer, so a
+/// valid first section could look applied. The rejection must name every
+/// section in input order and say none applied, and write nothing.
+#[tokio::test]
+async fn multi_section_noop_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#{b_tag}]\nPUT 1.=1:\n+b\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the no-op section must reject the whole patch");
+	assert_eq!(error.kind(), "no_change");
+	let error = error.to_string();
+	assert!(error.contains("produced no change"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the no-change diagnostic already
+	// names the no-op section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+/// Regression: a multi-section patch targeting a non-UTF8 file was rejected
+/// with the bare invalid-UTF8 error and no trailer, so a valid first section
+/// could look applied. The rejection must name every section in input order
+/// and say none applied, and write nothing.
+#[tokio::test]
+async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	let invalid: &[u8] = b"name=caf\xe9\n";
+	std::fs::write(workspace.cwd().join("b.txt"), invalid).expect("write invalid fixture file");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#0000]\nPUT 1.=1:\n+B\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the non-UTF8 section must reject the whole patch");
+	assert_eq!(error.kind(), "invalid_utf8");
+	let error = error.to_string();
+	assert!(error.contains("is not valid UTF-8"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the UTF-8 diagnostic already
+	// names the undecodable section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(
+		std::fs::read(workspace.cwd().join("b.txt")).expect("b.txt still on disk"),
+		invalid
+	);
+}
+
+/// Regression (f): two sections resolve to the same canonical file (`a.txt`
+/// and `./a.txt`) while a valid sibling section for `b.txt` stages fine. The
+/// duplicate-canonical rejection is `Apply`, so it returned without the
+/// trailer and `b.txt` — never named — could look applied. The reply must
+/// keep kind `apply`, name the dropped sibling in the trailer, and write
+/// nothing.
+#[tokio::test]
+async fn multi_section_duplicate_target_rejection_names_sibling_and_keeps_apply_kind() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[./a.txt#{a_tag}]\nPUT 1.=1:\n+AA\n\
+		 [b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
+	);
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("duplicate canonical targets must reject the whole patch");
+	assert_eq!(error.kind(), "apply");
+	let error = error.to_string();
+	assert!(error.contains("resolve to the same file"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the duplicate-target diagnostic
+	// already names the rejected section (a.txt) before the trailer lists
+	// every section in input order.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+/// Regression (c): the unseen-lines aggregate names the unseen file itself,
+/// so a valid sibling section (`b.txt`) that staged `Ok` but was dropped was
+/// never mentioned. The trailer must name `b.txt` (not as a `[b.txt]:`
+/// rejected prefix), keep kind `unseen_lines`, leave both files unchanged,
+/// and the identical resend — now that the reply revealed the unseen rows —
+/// must apply both sections.
+#[tokio::test]
+async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_applies_both() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let a_text = numbered_lines(30);
+	workspace.write("a.txt", &a_text);
+	let a_tag = workspace.snapshot("a.txt", &a_text, Some(&[1, 2, 3]));
+	workspace.write("b.txt", "b\n");
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
+	);
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the unseen-line section must reject the whole patch");
+	assert_eq!(error.kind(), "unseen_lines");
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the unseen-lines diagnostic already
+	// names the rejected section (a.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(!error.contains("[b.txt]:"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(a_text.as_str()));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+
+	// The unseen-lines reply showed the rows around line 20, so the identical
+	// resend applies both sections — the recovery contract the trailer's
+	// carry-forward advice relies on.
+	workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect("identical resend applies after the reply revealed the unseen rows");
+	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("B\n"));
+}
+
+/// Regression: with seen-line enforcement on, an unseen anchor in the first
+/// section records its rows as seen when its diagnostic is built. A later
+/// unresolved-URL section must not discard that diagnostic for the bare
+/// `UnresolvedUrl`: the reply must stay the unseen-lines aggregate (with
+/// trailer), so the rows are only credited once the model has seen the
+/// reply. When no reply is pending, the typed URL return is unchanged.
+#[tokio::test]
+async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	workspace.config.policy.url_schemes = vec!["local".into()];
+	let a_text = numbered_lines(30);
+	workspace.write("a.txt", &a_text);
+	// Only rows 1-3 were displayed, so line 20 is unseen.
+	let a_tag = workspace.snapshot("a.txt", &a_text, Some(&[1, 2, 3]));
+	// The URL section carries the backing file's own tag, not a.txt's:
+	// snapshot keys by absolute path, so this registers the tag under the
+	// resolved location the resend will stage against.
+	let sandbox = tempfile::tempdir().expect("sandbox");
+	let backing = sandbox.path().join("b.md");
+	std::fs::write(&backing, "b\n").expect("write backing file");
+	let b_tag = workspace.snapshot(backing.to_str().expect("backing path"), "b\n", None);
+	// The quoted header is what inspection misses: preflight keeps the quotes
+	// around the path, staging strips them, so `begin_apply_url_targets`
+	// never asks for this URL and only staging meets it unresolved.
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[{url}#{b_tag}]\nPUT 1.=1:\n+B\n",
+		url = "\"local://b.md\""
+	);
+	let writer = common::DiskWriter::default();
+	let mut session = workspace.session();
+	session.set_args_json(&json!({ "input": input }).to_string());
+	session.finish();
+	assert_eq!(
+		session.begin_apply_url_targets(),
+		Vec::<String>::new(),
+		"inspection keeps the quoted header, so preflight misses the URL"
+	);
+	let error = session
+		.apply(omp_edit::ApplyRequest::default(), &writer)
+		.await
+		.expect_err("the unseen-line reply must survive the unresolved URL");
+	assert_eq!(error.kind(), "unseen_lines", "{error}");
+	assert_eq!(session.take_unresolved(), ["local://b.md"]);
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named")
+			< trailer.find("local://b.md").expect("the URL section named"),
+		"{error}"
+	);
+	assert!(!error.contains("Internal URL not resolved yet"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(a_text.as_str()));
+
+	// Nothing was credited invisibly: the reply already recorded the rows it
+	// showed, so resolving the URL and resending the identical payload now
+	// applies both sections — the unseen diagnostic reached the model first.
+	let mut retry = workspace.session();
+	retry.set_args_json(&json!({ "input": input }).to_string());
+	retry.finish();
+	// Enter the apply phase first (as the native caller does): a later
+	// `begin_apply` would forget this answer.
+	assert_eq!(retry.begin_apply_url_targets(), Vec::<String>::new());
+	retry.provide(
+		"local://b.md".into(),
+		UrlAnswer::Backed { path: backing.clone(), plan_writable: false },
+	);
+	retry
+		.apply(omp_edit::ApplyRequest::default(), &writer)
+		.await
+		.expect("resend applies once the unseen reply was returned and the URL resolved");
+	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert_eq!(std::fs::read_to_string(&backing).expect("backing file"), "B\n");
+}
+
+/// Companion: with no unseen-lines reply pending, a later unresolved URL
+/// keeps its typed, trailer-free return so the host retry fires as before.
+#[tokio::test]
+async fn unresolved_url_without_a_pending_reply_stays_typed() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.policy.url_schemes = vec!["local".into()];
+	workspace.write("a.txt", "a\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[{url}#{a_tag}]\nPUT 1.=1:\n+B\n",
+		url = "\"local://b.md\""
+	);
+	let mut session = workspace.session();
+	session.set_args_json(&json!({ "input": input }).to_string());
+	session.finish();
+	let error = session
+		.apply(omp_edit::ApplyRequest::default(), &common::DiskWriter::default())
+		.await
+		.expect_err("the unresolved URL must reject the whole patch");
+	assert!(
+		matches!(&error, EditError::UnresolvedUrl(url) if url == "local://b.md"),
+		"{error}"
+	);
+	assert_eq!(error.kind(), "unresolved_url");
+	assert!(!error.to_string().contains("Sections not applied:"), "{error}");
+	assert_eq!(session.take_unresolved(), ["local://b.md"]);
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
 }
