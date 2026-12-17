@@ -26,6 +26,7 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added an `objective` parameter to `web_search` for the goal behind a query; Exa receives it as `objective` on API-key requests, Parallel as its `objective` with the query kept in `search_queries`, and TinyFish as `purpose`, so those providers rank by what the search is for instead of the keywords alone, and the approval prompt shows it next to the query ([#22053](https://github.com/can1357/oh-my-pi/pull/22053) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

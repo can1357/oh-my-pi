@@ -392,6 +392,25 @@ describe("SessionAnonymizer", () => {
 		).not.toContain("alice");
 	});
 
+	test("keeps a web_search objective's key and redacts its text like other free-text arguments", () => {
+		const out = json(
+			msg({
+				role: "assistant",
+				content: [
+					call("toolu_03abcdef", "web_search", {
+						query: "invoice parser",
+						objective: "find the acme invoice library maintained by alice",
+						limit: 5,
+					}),
+				],
+			}),
+		);
+		expectAbsent(out, ["acme", "alice"]);
+		const args = at(JSON.parse(out), 0, "message", "content", 0, "arguments");
+		expect(at(args, "objective")).toMatch(redacted(49));
+		expect(at(args, "limit")).toBe(5);
+	});
+
 	test("does not trust a built-in tool name with keys or values outside the built-in vocabulary", () => {
 		// Extensions may shadow built-in tool names; the transcript records no provenance.
 		const out = json(
