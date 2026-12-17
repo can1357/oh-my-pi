@@ -1659,6 +1659,55 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 	await Bun.write(filePath, `${out.join("\n")}\n`);
 }
 
+interface LearnedSection {
+	heading?: string;
+	lines: string[];
+}
+
+function splitLearnedSections(text: string): LearnedSection[] {
+	const sections: LearnedSection[] = [{ lines: [] }];
+	for (const line of text.split("\n")) {
+		if (line.startsWith("## ")) sections.push({ heading: line, lines: [] });
+		else sections.at(-1)?.lines.push(line);
+	}
+	return sections;
+}
+
+function mergeLearnedSections(targetText: string, sourceText: string): string {
+	const isLesson = (line: string) => line.trimStart().startsWith("- ");
+	const target = splitLearnedSections(targetText);
+	for (const source of splitLearnedSections(sourceText)) {
+		const existing = target.find(section => section.heading === source.heading);
+		if (!existing) {
+			target.push({ heading: source.heading, lines: [...source.lines] });
+			continue;
+		}
+		// Prepending oldest-to-newest preserves each source section's chronology while
+		// keeping its bullets under the heading that qualifies them.
+		for (const line of source.lines.toReversed()) {
+			if (!isLesson(line)) continue;
+			const duplicate = existing.lines.findIndex(candidate => isLesson(candidate) && candidate.trim() === line);
+			if (duplicate >= 0) existing.lines.splice(duplicate, 1);
+			const firstBullet = existing.lines.findIndex(isLesson);
+			if (firstBullet === -1) existing.lines.push(line);
+			else existing.lines.splice(firstBullet, 0, line);
+		}
+		for (const line of source.lines) {
+			if (!isLesson(line) && line.trim() && !existing.lines.includes(line)) existing.lines.push(line);
+		}
+	}
+	const lines = target.flatMap(section => (section.heading ? [section.heading, ...section.lines] : section.lines));
+	let lessonCount = 0;
+	for (const line of lines) if (isLesson(line)) lessonCount++;
+	for (let index = lines.length - 1; index >= 0 && lessonCount > MAX_LEARNED_LESSONS; index--) {
+		if (isLesson(lines[index])) {
+			lines.splice(index, 1);
+			lessonCount--;
+		}
+	}
+	return `${lines.join("\n").replace(/\n+$/u, "")}\n`;
+}
+
 async function samePhysicalFile(source: string, target: string): Promise<boolean> {
 	try {
 		const [sourceStat, targetStat] = await Promise.all([fs.stat(source), fs.stat(target)]);
@@ -1678,6 +1727,7 @@ async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<
 /** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
 async function migrateLearnedLessons(agentDir: string, db: Database, moves: MemoryScopeMove[]): Promise<boolean> {
 	let succeeded = true;
+	const preserveRoots = new Set(moves.filter(move => move.from === move.to).map(move => move.from));
 	const groups = new Map<string, MemoryScopeMove[]>();
 	for (const move of moves) {
 		const group = groups.get(move.from) ?? [];
@@ -1688,6 +1738,10 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 		const sourceRoot = getMemoryRootForScope(agentDir, from);
 		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
 		try {
+			if (targets.every(move => getMemoryRootForScope(agentDir, move.to) === sourceRoot)) {
+				for (const move of targets) clearLessonMigration(db, move);
+				continue;
+			}
 			// A first normalized insertion can have no legacy directory at all. Probe it
 			// without taking a lock whose sidecar would require that directory to exist.
 			if ((await readOptionalText(source)) === undefined) {
@@ -1710,7 +1764,7 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 					for (const move of targets) clearLessonMigration(db, move);
 					return;
 				}
-				let preserveSource = false;
+				let preserveSource = preserveRoots.has(from);
 				for (const [index, move] of targets.entries()) {
 					const target = targetPaths[index];
 					const targetRoot = getMemoryRootForScope(agentDir, move.to);
@@ -1728,16 +1782,7 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 						preserveSource = true;
 						continue;
 					}
-					const lines = sourceText.split("\n");
-					for (const line of lines.toReversed()) {
-						if (line.trimStart().startsWith("- ")) await appendLearnedLine(target, line);
-					}
-					const mergedTargetText = await Bun.file(target).text();
-					const targetLines = new Set(mergedTargetText.split("\n"));
-					const prose = lines.filter(
-						line => line.trim() && !line.trimStart().startsWith("- ") && !targetLines.has(line),
-					);
-					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${mergedTargetText}`);
+					await Bun.write(target, mergeLearnedSections(targetText, sourceText));
 				}
 				if (!preserveSource) await fs.rm(source, { force: true });
 				// The DB marker is cleared only after every file operation succeeded. A lock timeout

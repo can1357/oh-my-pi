@@ -397,10 +397,13 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 		// every retained session in the source scope keeps the project captures there.
 		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
-		// A row indexed by the new independent owner at the old path is not one of the
-		// rows that emptied it. Every other retained source, including another session
-		// indexed in this batch, keeps project captures in place.
-		return !rows.some(row => row.sourceCwd === null || row.sourceCwd === move.source);
+		return !rows.some(row => {
+			if (row.sourceCwd === null) return true;
+			// A row indexed by the new independent owner at the old path is not one of the
+			// rows that emptied it. Any sibling that still resolves to the shared scope,
+			// however, keeps its captures there.
+			return row.sourceCwd !== move.from && normalizeScopeCwd(row.sourceCwd) === move.from;
+		});
 	});
 }
 
@@ -408,13 +411,13 @@ function finishScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMo
 	const wholeMoves = wholeScopeMoves(db, moves);
 	const retarget = db.prepare(`
 INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd)
-SELECT source_scope, ?, source_cwd FROM lesson_migrations WHERE target_scope = ? AND source_scope != ?
+SELECT source_scope, ?, source_cwd FROM lesson_migrations WHERE target_scope = ?
 `);
 	const superseded = db.prepare("DELETE FROM lesson_migrations WHERE target_scope = ?");
 	for (const move of wholeMoves) {
 		// A pending A→B migration must follow B→C, not disappear with B. Its source
 		// file is still at A, so compose it into A→C while preserving that provenance.
-		retarget.run(move.to, move.from, move.to);
+		retarget.run(move.to, move.from);
 	}
 	// Retarget every split destination before deleting or enqueueing anything, so a
 	// later destination still sees the same incoming migration as the first one.
