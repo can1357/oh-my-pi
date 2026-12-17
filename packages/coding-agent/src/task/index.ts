@@ -58,6 +58,7 @@ import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
+	inheritedSchemaMode,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -996,7 +997,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
-			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			strictSchemaDefault: inheritedSchemaMode(this.session) === "strict",
 			settings: this.session.settings,
 		});
 	}

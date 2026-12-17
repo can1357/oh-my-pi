@@ -160,6 +160,24 @@ describe("task workerResult request validation", () => {
 	});
 });
 
+describe("task description under a worker report", () => {
+	it.each([
+		[
+			"a worker report session",
+			{ outputSchema: workerResultSchema("status"), outputSchemaMode: "strict" },
+			"permissive warns after retries",
+		],
+		[
+			"a strict caller schema",
+			{ outputSchema: { type: "object" }, outputSchemaMode: "strict" },
+			"strict fails after retries",
+		],
+	] as const)("advertises the nested schemaMode default its spawns get, for %s", async (_label, session, expected) => {
+		const tool = await TaskTool.create(taskSession({ "task.structured": true }, session));
+		expect(tool.description).toContain(`\`schemaMode\`: default ${expected}`);
+	});
+});
+
 describe("task workerResult dispatch", () => {
 	const managers: AsyncJobManager[] = [];
 

@@ -305,14 +305,23 @@ function trimToUndefined(value: string | undefined): string | undefined {
 	return trimmed || undefined;
 }
 
+/**
+ * Schema mode a session's spawns get when they set none: the session's own mode, unless that mode
+ * comes from a worker report, which belongs to the spawn that opted in and is never inherited.
+ */
+export function inheritedSchemaMode(
+	session: Pick<ToolSession, "outputSchema" | "outputSchemaMode">,
+): StructuredSubagentSchemaMode {
+	return (isWorkerResultSchema(session.outputSchema) ? undefined : session.outputSchemaMode) ?? "permissive";
+}
+
 function resolveSchema(
 	request: StructuredSubagentRequest,
 	agent: AgentDefinition,
 	schemasAllowed: boolean,
 ): StructuredSubagentSchemaResolution {
 	const inheritsSessionSchema = !isWorkerResultSchema(request.session.outputSchema);
-	const mode =
-		request.schemaMode ?? (inheritsSessionSchema ? request.session.outputSchemaMode : undefined) ?? "permissive";
+	const mode = request.schemaMode ?? inheritedSchemaMode(request.session);
 	if (!schemasAllowed) {
 		return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
 	}
