@@ -80,8 +80,7 @@ impl X11Capture {
 				if attr.map_state != MapState::VIEWABLE || attr.class == WindowClass::INPUT_ONLY {
 					continue;
 				}
-				if attr.override_redirect || viewer::x11_owner(&self.conn, &child.to_string())? != owner
-				{
+				if attr.override_redirect || viewer::x11_client_owner(&self.conn, child)? != owner {
 					return Err(unavailable());
 				}
 				parents.push(child);
