@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -26,6 +27,7 @@ import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	DISCOVERY_DEFAULT_CONTEXT_WINDOW,
+	DISCOVERY_DEFAULT_MAX_TOKENS,
 	type DiscoveryProviderConfig,
 	discoverLiteLLMModels,
 	discoverLlamaCppModels,
@@ -36,6 +38,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { MODEL_ROLES } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -2567,6 +2570,605 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("opper", "opper-full-a")?.baseUrl).toBe("https://api.opper.ai/v3/compat");
+	});
+
+	test.each(["gemini-3.7-flash", "gemini-3.8-flash"])(
+		"native Gemini discovery keeps %s on supported thinking levels for a custom gateway",
+		async id => {
+			const config: DiscoveryProviderConfig = {
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			};
+			const [model] = await discoverOpenAIModelsList(
+				config,
+				noKeyCtx(
+					routes({
+						[`${CUSTOM}/models`]: {
+							models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+						},
+					}),
+				),
+			);
+			if (!model) throw new Error("Missing discovered Gemini model");
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			let payload: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } } | undefined;
+			const fetch: FetchImpl = async (_url, init) => {
+				payload = JSON.parse(String(init?.body));
+				const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+				return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			};
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			expect(() => streamSimple(model, context, { apiKey: "test", fetch, reasoning: Effort.Minimal })).toThrow(
+				/Thinking effort minimal is not supported/,
+			);
+			expect(payload).toBeUndefined();
+			await streamSimple(model, context, { apiKey: "test", fetch, disableReasoning: true }).result();
+			expect(payload?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("LOW");
+		},
+	);
+
+	test.each(["gemma-4-31b-it", "gemma-4-26b-a4b-it"])(
+		"native Gemini discovery sends %s thinking levels through a custom gateway",
+		async id => {
+			const config: DiscoveryProviderConfig = {
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			};
+			const [model] = await discoverOpenAIModelsList(
+				config,
+				noKeyCtx(
+					routes({
+						[`${CUSTOM}/models`]: {
+							models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+						},
+					}),
+				),
+			);
+			if (!model) throw new Error("Missing discovered Gemma model");
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			for (const [options, expected] of [
+				[{ reasoning: Effort.High }, { includeThoughts: true, thinkingLevel: "HIGH" }],
+				[{ disableReasoning: true }, { includeThoughts: false, thinkingLevel: "MINIMAL" }],
+			] as const) {
+				let payload: { generationConfig?: { thinkingConfig?: unknown } } | undefined;
+				const fetch: FetchImpl = async (_url, init) => {
+					payload = JSON.parse(String(init?.body));
+					const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+					return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					});
+				};
+				await streamSimple(model, context, { apiKey: "test", fetch, ...options }).result();
+				expect(payload?.generationConfig?.thinkingConfig).toEqual(expected);
+			}
+		},
+	);
+
+	test("native Gemini discovery sends Gemini 2.5 thinking budgets through a custom gateway", async () => {
+		const ids = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+		const models = await discoverOpenAIModelsList(
+			{
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			},
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
+					},
+				}),
+			),
+		);
+		expect(models.map(model => model.id)).toEqual(ids);
+		const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+		const budgets: unknown[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			const payload: { generationConfig?: { thinkingConfig?: { thinkingBudget?: number } } } = JSON.parse(
+				String(init?.body),
+			);
+			budgets.push(payload.generationConfig?.thinkingConfig?.thinkingBudget);
+			const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		for (const model of models) {
+			await streamSimple(model, context, { apiKey: "test", fetch, reasoning: Effort.Low }).result();
+		}
+		expect(budgets).toEqual([2048, 2048, 2048]);
+	});
+
+	test("native Gemini discovery preserves the image model role for bundled image models", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [flashImage, proImage, chat] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: ["gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-2.5-flash"].map(name => ({
+							name: `models/${name}`,
+							supportedGenerationMethods: ["generateContent"],
+						})),
+					},
+				}),
+			),
+		);
+		for (const model of [flashImage, proImage]) {
+			if (!model) throw new Error("Missing discovered Gemini image model");
+			expect(MODEL_ROLES.image.accepts(model)).toBe(true);
+			expect(MODEL_ROLES.default.accepts(model)).toBe(false);
+		}
+		if (!chat) throw new Error("Missing discovered Gemini chat model");
+		expect(MODEL_ROLES.default.accepts(chat)).toBe(true);
+	});
+
+	test.each([
+		["gemini-4-argon", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-argon-cyber-permissive", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-carbon", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-hydrogen", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]],
+		["gemini-4-neon", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]],
+	] as const)("native Gemini discovery preserves %s thinking levels through a custom gateway", async (id, efforts) => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [model] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+					},
+				}),
+			),
+		);
+		if (!model) throw new Error("Missing discovered Gemini model");
+		expect(model.thinking?.efforts).toEqual(efforts);
+		let payload: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } } | undefined;
+		const fetch: FetchImpl = async (_url, init) => {
+			payload = JSON.parse(String(init?.body));
+			const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+		await streamSimple(model, context, { apiKey: "test", fetch, disableReasoning: true }).result();
+		expect(payload?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("LOW");
+	});
+
+	test.each([
+		[
+			"native Gemini",
+			{
+				models: [
+					{ name: "models/gemini-4-carbon", supportedGenerationMethods: ["generateContent"], thinking: false },
+				],
+			},
+		],
+		["OpenAI-compatible", { data: [{ id: "gemini-4-carbon", reasoning: false }] }],
+	])("%s discovery keeps Gemini 4 thinking off when the gateway denies it", async (_shape, roster) => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const fetch = routes({
+			[`${CUSTOM}/models`]: roster,
+			[`${CUSTOM}/models/gemini-4-carbon:streamGenerateContent*`]: () =>
+				new Response('data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n', {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		});
+		const [model] = await discoverOpenAIModelsList(config, noKeyCtx(fetch));
+		if (!model) throw new Error("Missing discovered Gemini model");
+		const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+		await streamSimple(model, context, { apiKey: "test", fetch, disableReasoning: true }).result();
+
+		const [request] = fetch.to(`${CUSTOM}/models/gemini-4-carbon:streamGenerateContent`);
+		expect(request?.body?.generationConfig).toBeDefined();
+		expect(request?.body?.generationConfig).not.toHaveProperty("thinkingConfig");
+	});
+
+	test("native Gemini discovery fills missing chat limits and caps output to context", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const windows = [
+			["unknown-limits", {}, DISCOVERY_DEFAULT_CONTEXT_WINDOW, DISCOVERY_DEFAULT_MAX_TOKENS],
+			["output-only", { outputTokenLimit: 1024 }, DISCOVERY_DEFAULT_CONTEXT_WINDOW, 1024],
+			["input-only", { inputTokenLimit: 8192 }, 8192, 8192],
+			["bounded-output", { inputTokenLimit: 4096, outputTokenLimit: 65536 }, 4096, 4096],
+		] as const;
+		const models = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: windows.map(([name, limits]) => ({
+							name: `models/${name}`,
+							supportedGenerationMethods: ["generateContent"],
+							...limits,
+						})),
+					},
+				}),
+			),
+		);
+		for (const [id, , contextWindow, maxTokens] of windows) {
+			expect(models.find(model => model.id === id)).toMatchObject({ contextWindow, maxTokens });
+		}
+	});
+
+	test("native Gemini discovery keeps unadvertised thinking unknown but respects explicit false", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [unknown, disabled] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [
+							{ name: "models/custom-chat", supportedGenerationMethods: ["generateContent"] },
+							{ name: "models/other-chat", supportedGenerationMethods: ["generateContent"], thinking: false },
+						],
+					},
+				}),
+			),
+		);
+		expect(unknown).toMatchObject({ reasoning: true, thinking: { unverified: true } });
+		expect(disabled).toMatchObject({ reasoning: false });
+		expect(disabled?.thinking).toBeUndefined();
+	});
+
+	test("native Gemini discovery honors the advertised reasoning opt-out", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list", advertisedReasoning: false },
+		};
+		const [unknown, bundled] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [
+							{ name: "models/custom-chat", supportedGenerationMethods: ["generateContent"], thinking: true },
+							{
+								name: "models/gemini-2.5-flash",
+								supportedGenerationMethods: ["generateContent"],
+								thinking: false,
+							},
+						],
+					},
+				}),
+			),
+		);
+		expect(unknown).toMatchObject({ reasoning: true, thinking: { unverified: true } });
+		expect(bundled).toMatchObject({ reasoning: true });
+		expect(bundled?.thinking?.unverified).not.toBe(true);
+	});
+
+	test("native Gemini discovery only allows top-k for rows with a positive topK", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const models = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [undefined, 0, 40].map((topK, index) => ({
+							name: `models/custom-chat-${index}`,
+							supportedGenerationMethods: ["generateContent"],
+							topK,
+						})),
+					},
+				}),
+			),
+		);
+		for (const [index, topK] of [undefined, undefined, 40].entries()) {
+			const model = models[index];
+			expect(model?.id).toBe(`custom-chat-${index}`);
+			if (model?.api !== "google-generative-ai") throw new Error("Missing discovered Gemini model");
+			let generationConfig: { temperature?: number; topK?: number } | undefined;
+			const fetch: FetchImpl = async (_url, init) => {
+				generationConfig = JSON.parse(String(init?.body)).generationConfig;
+				const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+				return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			};
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			await streamGoogle(model as Model<"google-generative-ai">, context, {
+				apiKey: "test",
+				fetch,
+				temperature: 0.5,
+				topK: 40,
+			}).result();
+			expect(generationConfig?.temperature).toBe(0.5);
+			expect(generationConfig?.topK).toBe(topK);
+		}
+	});
+
+	test("openai-models-list discovers native Gemini chat models at the configured gateway URL", async () => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{ api: "google-generative-ai", headers: { "x-gateway": "gemini" } },
+			),
+		});
+		const fetch = routes({
+			[`${baseUrl}/models`]: {
+				models: [
+					{
+						name: "models/gemini-2.5-flash",
+						displayName: "Gateway Flash",
+						inputTokenLimit: 123456,
+						outputTokenLimit: 4321,
+						supportedGenerationMethods: ["generateContent", "countTokens"],
+					},
+					{ name: "models/gemini-embedding", supportedGenerationMethods: ["embedContent"] },
+				],
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refresh();
+
+		expect(fetch.to(GW).map(call => call.url)).toEqual([`${baseUrl}/models`]);
+		expect(providerIds(registry, "gemini-gateway")).toEqual(["gemini-2.5-flash"]);
+		const model = registry.find("gemini-gateway", "gemini-2.5-flash");
+		expect(model).toMatchObject({
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			name: "Gateway Flash",
+			baseUrl,
+			contextWindow: 123456,
+			maxTokens: 4321,
+			input: ["text", "image"],
+			reasoning: true,
+			cost: ZERO_COST,
+		});
+		expect(await model?.resolveHeaders?.()).toEqual({ "x-gateway": "gemini" });
+	});
+
+	test.each([
+		["models", { models: [{ name: "models/qwen3-8b", supportedGenerationMethods: ["generateContent"] }] }],
+		["data", { data: [{ id: "qwen3-8b" }] }],
+	] as const)("openai-models-list applies endpoint-type routing to Gemini %s rows", async (_shape, payload) => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			type: "llama.cpp",
+			discovery: { type: "openai-models-list" },
+		};
+		const models = await discoverOpenAIModelsList(config, noKeyCtx(routes({ [`${CUSTOM}/models`]: payload })));
+
+		expect(models[0]).toMatchObject({
+			id: "qwen3-8b",
+			provider: "gemini-gateway",
+			providerType: "llama.cpp",
+			api: "openai-completions",
+		});
+	});
+
+	test("openai-models-list follows native Gemini pages with gateway credentials and stops at a repeated token", async () => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		const modelsUrl = `${baseUrl}/models`;
+		const nextUrl = `${modelsUrl}?pageToken=next+%2B%2F%3D`;
+		const first = { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] };
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{
+					api: "google-generative-ai",
+					auth: undefined,
+					apiKey: "gateway-test-key",
+					headers: { "x-gateway": "gemini" },
+				},
+			),
+		});
+		const fetch = routes({
+			[modelsUrl]: { models: [first], nextPageToken: "next +/=" },
+			[nextUrl]: {
+				models: [
+					{ ...first, displayName: "Gateway Flash" },
+					{ name: "models/gateway-preview", supportedGenerationMethods: ["generateContent"], thinking: true },
+					{ name: "models/amazon/openai.gpt-6.1-sol", supportedGenerationMethods: ["generateContent"] },
+				],
+				nextPageToken: "next +/=",
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gemini-gateway");
+
+		const calls = fetch.to(GW);
+		expect(calls.map(call => call.url)).toEqual([modelsUrl, nextUrl]);
+		expect(calls.map(call => call.headers.get("x-gateway"))).toEqual(["gemini", "gemini"]);
+		expect(auth(calls)).toEqual(["Bearer gateway-test-key", "Bearer gateway-test-key"]);
+		expect(calls.map(call => call.headers.get("x-goog-api-key"))).toEqual([null, null]);
+		expect(providerIds(registry, "gemini-gateway")).toEqual(["gateway-preview", "gemini-2.5-flash"]);
+		expect(registry.find("gemini-gateway", "gateway-preview")?.reasoning).toBe(true);
+		expect(registry.find("gemini-gateway", "gemini-2.5-flash")?.name).toBe("Gateway Flash");
+	});
+
+	test.each([401, 403])(
+		"native Gemini discovery retries HTTP %i with the Google key header and keeps it across pages",
+		async status => {
+			const baseUrl = `${GW}/gemini/v1beta`;
+			const modelsUrl = `${baseUrl}/models`;
+			const nextUrl = `${modelsUrl}?pageToken=next`;
+			writeRawModelsJson({
+				"gemini-gateway": provider(
+					baseUrl,
+					{ type: "openai-models-list", injectV1: false },
+					{
+						api: "google-generative-ai",
+						auth: undefined,
+						apiKey: "gateway-test-key",
+						headers: { "x-gateway": "gemini" },
+					},
+				),
+			});
+			const requiresGoogleKey = (call: FetchCall) =>
+				call.headers.get("x-goog-api-key") === "gateway-test-key" && !call.headers.has("authorization");
+			const fetch = routes({
+				[modelsUrl]: call =>
+					requiresGoogleKey(call)
+						? {
+								models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+								nextPageToken: "next",
+							}
+						: new Response(null, { status }),
+				[nextUrl]: call =>
+					requiresGoogleKey(call)
+						? { models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] }] }
+						: new Response(null, { status }),
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("gemini-gateway");
+
+			expect(providerIds(registry, "gemini-gateway")).toEqual(["gemini-2.5-flash", "gemini-2.5-pro"]);
+			const calls = fetch.to(GW);
+			expect(calls.map(call => call.url)).toEqual([modelsUrl, modelsUrl, nextUrl]);
+			expect(auth(calls)).toEqual(["Bearer gateway-test-key", null, null]);
+			expect(calls.slice(1).map(call => call.init?.redirect)).toEqual(["manual", "manual"]);
+			expect(calls.map(call => call.headers.get("x-gateway"))).toEqual(["gemini", "gemini", "gemini"]);
+		},
+	);
+
+	test("Gemini gateway discovery refreshes the bearer when the Google key probe rejects it", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const modelsUrl = `${CUSTOM}/models`;
+		const fetch = routes({
+			[modelsUrl]: call => {
+				if (call.headers.get("authorization") === "Bearer refreshed") return { data: [{ id: "gateway-chat" }] };
+				if (call.headers.has("x-goog-api-key")) return new Response(null, { status: 400 });
+				return new Response(null, { status: 401 });
+			},
+		});
+		const models = await discoverOpenAIModelsList(config, {
+			fetch,
+			getBearerApiKeyResolver:
+				async () =>
+				({ error, lastChance }) =>
+					error === undefined ? "expired" : lastChance ? undefined : "refreshed",
+		});
+
+		expect(models.map(model => model.id)).toEqual(["gateway-chat"]);
+		expect(auth(fetch.to(modelsUrl))).toEqual(["Bearer expired", null, "Bearer refreshed"]);
+	});
+
+	test("openai-models-list stops native Gemini discovery after 25 pages with distinct tokens", async () => {
+		const modelsUrl = `${GW}/v1/models`;
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list", { api: "google-generative-ai" }) });
+		let page = 0;
+		const fetch = routes({
+			[`${modelsUrl}*`]: () => {
+				page += 1;
+				return {
+					models: [{ name: `models/gateway-chat-${page}`, supportedGenerationMethods: ["generateContent"] }],
+					nextPageToken: String(page),
+				};
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gw");
+
+		const calls = fetch.to(modelsUrl);
+		expect(calls).toHaveLength(25);
+		expect(calls.at(-1)?.url).toBe(`${modelsUrl}?pageToken=24`);
+		expect(registry.find("gw", "gateway-chat-25")?.id).toBe("gateway-chat-25");
+	});
+
+	test.each([
+		[401, "unauthenticated"],
+		[503, "unavailable"],
+	] as const)("openai-models-list reports native Gemini page HTTP %i with status %s", async (status, state) => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		const modelsUrl = `${baseUrl}/models`;
+		const nextUrl = `${modelsUrl}?pageToken=next`;
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{ api: "google-generative-ai" },
+			),
+		});
+		const fetch = routes({
+			[modelsUrl]: {
+				models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+				nextPageToken: "next",
+			},
+			[nextUrl]: () => new Response(null, { status }),
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gemini-gateway");
+
+		expect(registry.getProviderDiscoveryState("gemini-gateway")).toMatchObject({
+			status: state,
+			error: `HTTP ${status} from ${nextUrl}`,
+			models: [],
+		});
+		expect(providerIds(registry, "gemini-gateway")).toEqual([]);
+	});
+
+	test.each([
+		["google-generative-ai", [{ id: "openai-roster-row" }], ["openai-roster-row"]],
+		["openai-completions", [{ id: "openai-roster-row" }], ["openai-roster-row"]],
+		["google-generative-ai", [], []],
+		["openai-completions", undefined, []],
+	] as const)("openai-models-list preserves %s data precedence for %j", async (api, data, ids) => {
+		const modelsUrl = `${GW}/v1/models`;
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list", { api }) });
+		const fetch = routes({
+			[modelsUrl]: {
+				data,
+				models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+				nextPageToken: "ignore",
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gw");
+
+		expect(providerIds(registry, "gw")).toEqual([...ids]);
+		expect(fetch.to(GW).map(call => call.url)).toEqual([modelsUrl]);
 	});
 
 	test("lm-studio discovery keeps native VLM modalities over a thin OpenAI row", async () => {

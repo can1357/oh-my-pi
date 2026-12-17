@@ -6,6 +6,7 @@
 
 ### Added
 
+- Exposed paginated Gemini chat model metadata for gateways that use their own connection settings ([#21560](https://github.com/can1357/oh-my-pi/issues/21560), [#21574](https://github.com/can1357/oh-my-pi/pull/21574) by [@softsock](https://github.com/softsock)).
 - Added jev-1.16 to the catalog, served through Stencil and OpenRouter
 - Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
 - GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.

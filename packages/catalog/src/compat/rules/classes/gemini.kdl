@@ -33,7 +33,7 @@ class "gemini" {
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "pro" {
 			revision ">=2.5 <2.6" {
 				thinking-effort-budgets {
@@ -79,23 +79,30 @@ class "gemini" {
 	// never send the rejected value and keep the four-tier ladder.
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
 	// https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "flash" {
 			revision ">=3.7" {
 				thinking-efforts "low" "medium" "high"
 			}
 		}
 		// Exact ids: a revision-wide rule would tie with the Pro low/high ladder.
-		// Gemini API discovery infers `reasoning: false` for a Gemini 4 id with no
-		// bundled reference; repair it so the ladder is selectable.
+		// Missing gateway metadata can use the reviewed ladder. Explicit denials still win.
 		models "gemini-4-argon" "gemini-4-argon-cyber-permissive" "gemini-4-carbon" {
-			thinking-upgrade-neutral #true
+			thinking-upgrade-neutral "missing"
 			thinking-efforts "low" "medium" "high"
 		}
 		// Gemini 4 Hydrogen and Neon add an `xhigh` level (default `high`).
 		models "gemini-4-hydrogen" "gemini-4-neon" {
-			thinking-upgrade-neutral #true
+			thinking-upgrade-neutral "missing"
 			thinking-efforts "low" "medium" "high" "xhigh"
+		}
+	}
+	// These existing discovery routes may infer false despite the models' known thinking support.
+	on "google" "google-vertex" "opencode-zen" {
+		on-api "google-generative-ai" "google-vertex" {
+			models "gemini-4-argon" "gemini-4-argon-cyber-permissive" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon" {
+				thinking-upgrade-neutral #true
+			}
 		}
 	}
 	// Gemini 4 Neon ends about half of the requests that close on a user
