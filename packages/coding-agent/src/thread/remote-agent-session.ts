@@ -94,6 +94,7 @@ import {
 	runningJobWidgets,
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
+import { installLazyShellTraces, installLazyShellTracesInMessages } from "../session/session-persistence";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
@@ -265,10 +266,14 @@ export interface RemoteAgentSessionInit {
 	readonly retainHome?: () => () => void;
 }
 
-/** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
+/**
+ * Content-addressed blob store shared by every session of this process (the worker writes to the same
+ * directory), rebound when the agent directory changes.
+ */
 let sharedBlobs: BlobStore | undefined;
 function blobs(): BlobStore {
-	sharedBlobs ??= new BlobStore(getBlobsDir());
+	const dir = getBlobsDir();
+	if (sharedBlobs?.dir !== dir) sharedBlobs = new BlobStore(dir);
 	return sharedBlobs;
 }
 
@@ -347,6 +352,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
+		installLazyShellTracesInMessages(this.#messages, blobs());
 		if (!init.host) this.#closed = "never opened on its worker";
 		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
@@ -1007,6 +1013,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		installLazyShellTracesInMessages(delta.messages, blobs());
 		if (delta.kind === "replace") this.#messages.length = 0;
 		for (const message of delta.messages) this.#messages.push(message);
 	}
@@ -1047,6 +1054,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
+		installLazyShellTraces(delta.entries, blobs());
 		if (delta.kind === "append" && this.#provisional.size === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);

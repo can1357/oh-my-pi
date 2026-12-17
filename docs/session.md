@@ -693,8 +693,9 @@ Before persisting entries:
 - Image data URLs in `image_url` fields are always content-addressed in the blob store and replaced with `blob:sha256:<hash>`, regardless of length. Base64 payloads at least 1,024 characters are externalized in image `content` blocks, `images[]`, snapcompact `frames[]`, and image-generation results.
 - Redundant OpenAI Responses `thinkingSignature` copies are omitted when the authoritative reasoning item already exists in `providerPayload`.
 - Spilled MCP tool results omit duplicate `details.structuredContent` when the rendered structured output already lives in their truncation artifact.
+- A tool result's shell trace (`details.trace`, the bash card's visualization) of 1,024 characters or more is appended as a zstd frame to a blob pack (`<blobsDir>/packs/<id>.zpack`) and replaced with `blobpack:<pack>:<offset>:<length>:<sha256>`.
 
-These projections leave the live entries unchanged. On load, ordinary persisted image references are resolved back to inline payloads. Snapcompact frames stay lazy until context reconstruction selects them. Archives with frames truncated by older persistence code fall back to their retained text or undamaged frames.
+These projections leave the live entries unchanged. On load, ordinary persisted image references are resolved back to inline payloads. Snapcompact frames stay lazy until context reconstruction selects them, and so do shell traces: `details.trace` reads its pack record on first access, and a record that is gone or fails its hash reads as no trace (the card shows the plain command). Archives with frames truncated by older persistence code fall back to their retained text or undamaged frames.
 
 ## Storage Abstractions
 

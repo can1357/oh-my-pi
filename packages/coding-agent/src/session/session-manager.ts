@@ -153,7 +153,7 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
-import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
+import { forgetExternalizedBlobs, isUnreadShellTrace, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	customSessionStorage,
@@ -4976,8 +4976,14 @@ export class SessionManager {
 					break;
 				case "toolResult":
 					stowed = this.#cold.stow(message, "content");
-					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
+					// Task results stay: the usage index reads their details on every rebuild. Details whose
+					// shell trace loads from a blob pack stay too: stowing would read the trace back and lose
+					// its pack ref, while what stays in memory is small.
+					if (message.toolName === "task") break;
+					if (typeof message.details === "object" && message.details !== null) {
+						if (isUnreadShellTrace(message.details, "trace")) break;
+					}
+					stowed = this.#cold.stow(message, "details") || stowed;
 					break;
 				case "user":
 					stowed = this.#cold.stow(message, "content");

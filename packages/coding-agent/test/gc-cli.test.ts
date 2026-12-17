@@ -14,7 +14,12 @@ import { type GcCommandFlags, type GcResult, runGcCommand } from "@oh-my-pi/pi-c
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import {
+	BlobStore,
+	blobPackPath,
+	blobStagingPath,
+	parseBlobPackRef,
+} from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -27,6 +32,7 @@ import {
 	hashPath,
 	setAgentDir,
 	setProjectDir,
+	acquireFileLockSync,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -275,6 +281,74 @@ describe("runGcCommand blob sweep", () => {
 		for (const kept of [referenced.file, fresh.file]) expect(await exists(kept)).toBe(true);
 	});
 
+	test("--apply keeps a blob pack a gzip-compressed transcript references and deletes an unreferenced one", async () => {
+		const kept = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'))!;
+		const orphan = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("never referenced\n"))!;
+		const keptPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(kept)!.pack);
+		const orphanPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(orphan)!.pack);
+		expect(keptPack).not.toBe(orphanPack);
+		const session = path.join(sessionsDir(), "packed.jsonl.gz");
+		await fs.mkdir(path.dirname(session), { recursive: true });
+		await Bun.write(
+			session,
+			gzipSync(
+				jsonl([
+					header("packed"),
+					{
+						type: "message",
+						id: "r1",
+						message: { role: "toolResult", toolName: "bash", content: [], details: { trace: kept } },
+					},
+				]),
+			),
+		);
+		for (const file of [keptPack, orphanPack]) await agePath(file);
+
+		const applied = await blobGc();
+		expect(applied.blobs).toMatchObject({ deleted: 1 });
+		expect(await exists(keptPack)).toBe(true);
+		expect(await exists(orphanPack)).toBe(false);
+		expect(new BlobStore(getBlobsDir(root)).getPackedSync(kept)?.toString()).toBe('{"script":"make"}');
+	});
+
+	test("--apply leaves an orphan pack, and its lock file, while another process holds its lock", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("restoring"))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		const lock = acquireFileLockSync(packFile);
+		try {
+			await blobGc();
+			expect(await exists(packFile)).toBe(true);
+			expect(await exists(`${packFile}.lock`)).toBe(true);
+		} finally {
+			lock.release();
+		}
+		await blobGc();
+		expect(await exists(packFile)).toBe(false);
+	});
+
+	test.each([
+		{ when: "right before the sweep moves it", intercept: "rename" },
+		{ when: "right before the sweep deletes it", intercept: "unlink" },
+	])("--apply never leaves a ref into an orphan pack a writer reused $when", async ({ intercept }) => {
+		const store = new BlobStore(getBlobsDir(root));
+		const data = Buffer.from(`reused-${intercept}`);
+		const pack = parseBlobPackRef(store.putPackedSync(data))!.pack;
+		await agePath(blobPackPath(getBlobsDir(root), pack));
+		// A writer reuses the record for a line it is about to write, after gc listed the pack as an old orphan.
+		let reusedRef: string | undefined;
+		const reuse = (target: string) => {
+			if (reusedRef === undefined && path.basename(target).includes(pack)) reusedRef = store.putPackedSync(data);
+		};
+		if (intercept === "rename") beforeRename(reuse);
+		else beforeUnlink(reuse);
+
+		await blobGc();
+
+		expect(reusedRef).toBeDefined();
+		expect(store.getPackedSync(reusedRef!)?.toString()).toBe(data.toString());
+	});
+
 	test.each([
 		{
 			when: "after the sweep scanned it as an old orphan",
@@ -345,6 +419,28 @@ describe("runGcCommand blob sweep", () => {
 		const transcript = path.join(root, "external-sessions", "work");
 		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
 		await expectSweepScans(transcript);
+	});
+
+	test("--apply keeps a pack only a custom session's subagent transcript references", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		// A --session-dir transcript outside the managed roots; its task subagent writes beside it.
+		const transcript = path.join(root, "external-sessions", "work.jsonl");
+		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
+		await writeJsonl(transcript, [header("work")]);
+		await writeJsonl(path.join(root, "external-sessions", "work", "0-Explore.jsonl"), [
+			header("sub"),
+			{
+				type: "message",
+				id: "r1",
+				message: { role: "toolResult", toolName: "bash", content: [], details: { trace: ref } },
+			},
+		]);
+
+		await blobGc();
+
+		expect(await exists(packFile)).toBe(true);
 	});
 
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {

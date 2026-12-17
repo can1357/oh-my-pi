@@ -28,7 +28,12 @@ import {
 import { buildSessionContext } from "./session-context";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
-import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
+import {
+	installLazyShellTraces,
+	isExternalizableImagePosition,
+	isPersistenceTruncatedString,
+	isUnreadShellTrace,
+} from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
@@ -471,9 +476,14 @@ export async function loadEntriesFromFileStream(
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
-/** Exported for compaction.test.ts */
+/**
+ * Entries of session JSONL a reader parses itself (Agent Hub transcripts, RPC subagent message paging).
+ * Persisted shell traces read from the local blob store on first use, as on a full session load.
+ */
 export function parseSessionEntries(content: string): FileEntry[] {
-	return parseSessionContent(content).entries;
+	const { entries } = parseSessionContent(content);
+	installLazyShellTraces(entries, new BlobStore(getBlobsDir()));
+	return entries;
 }
 function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
 	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
@@ -669,7 +679,9 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
-	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
+	for (const childKey in holder) {
+		if (!isUnreadShellTrace(holder, childKey)) collectBlobRefSites(holder[childKey], sites, childKey);
+	}
 }
 
 /**
@@ -688,6 +700,7 @@ function containsBlobRef(value: unknown): boolean {
 	}
 	if (typeof value !== "object" || value === null) return false;
 	for (const key in value) {
+		if (isUnreadShellTrace(value, key)) continue;
 		if (containsBlobRef((value as Record<string, unknown>)[key])) return true;
 	}
 	return false;
@@ -758,15 +771,19 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	return sessionEntries;
 }
 
-/** Restore the image data that persistence externalized to the blob store, in place. */
+/** Restore the image data that persistence externalized to the blob store, in place; shell traces load on first use. */
 export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
-	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
+	const sessionEntries = entriesForBlobResolution(entries);
+	await resolveBlobRefs(sessionEntries, blobStore);
+	// After the image walk, which reads every field and would read each trace back.
+	installLazyShellTraces(sessionEntries, blobStore);
 }
 
 /** Synchronous {@link resolveBlobRefsInEntries}. */
 export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: BlobStore): void {
+	const sessionEntries = entriesForBlobResolution(entries);
 	const resolved = new Map<string, string>();
-	for (const site of blobRefSites(entriesForBlobResolution(entries))) {
+	for (const site of blobRefSites(sessionEntries)) {
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
@@ -777,6 +794,7 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
 		}
 		site.settle(data);
 	}
+	installLazyShellTraces(sessionEntries, blobStore);
 }
 
 /**
@@ -791,6 +809,7 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
 	if (sessionEntries.length === 0) return [];
 	const blobs = new BlobStore(getBlobsDir());
+	installLazyShellTraces(sessionEntries, blobs);
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
 		transcript: true,
 		collapseCompactedHistory: true,

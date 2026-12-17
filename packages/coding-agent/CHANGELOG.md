@@ -8,6 +8,7 @@
 ### Changed
 
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
+- Bash shell visualization traces are stored compressed in the blob store instead of the session file and loaded when their card is drawn, so session files are smaller and sessions resume faster ([#22734](https://github.com/can1357/oh-my-pi/pull/22734) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

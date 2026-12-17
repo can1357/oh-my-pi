@@ -2,13 +2,22 @@ import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import {
 	BLOB_HASH_RE,
 	BLOB_PREFIX,
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	isEexist,
+	isEnoent,
+	isFileLockHeld,
+	logger,
+	Snowflake,
+	tryAcquireFileLock,
+	withFileLockSync,
+} from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
@@ -181,6 +190,189 @@ function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buff
 	writeFileAtomicSync(displayPath, data);
 }
 
+/** Directory under the blob store holding append-only packs: `packs/<16-hex>.zpack`. */
+export const BLOB_PACKS_DIR = "packs";
+export const BLOB_PACK_PREFIX = "blobpack:";
+/**
+ * `blobpack:<pack>:<offset>:<length>:<sha256>`: the zstd frame at `offset`/`length` of
+ * `packs/<pack>.zpack`, whose decompressed bytes hash to `sha256`.
+ */
+export const BLOB_PACK_REF_RE = /\bblobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15}):([a-f0-9]{64})\b/g;
+export const BLOB_PACK_FILE_RE = /^([0-9a-f]{16})\.zpack$/;
+const BLOB_PACK_EXACT_RE = /^blobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15}):([a-f0-9]{64})$/;
+const BLOB_PACK_MAGIC = Buffer.from("OMPPACK1");
+/** A writer starts a new pack past this size, so no single file grows without bound; no record starts past it. */
+const BLOB_PACK_ROTATE_BYTES = 64 * 1024 * 1024;
+const BLOB_PACK_ZSTD_LEVEL = 3;
+/** Largest frame a pack takes or a ref may name; a persisted shell trace is capped near 1.3 MiB before compression. */
+const BLOB_PACK_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+/** Largest record a pack takes or a frame may decompress to; a persisted shell trace stays far below this. */
+const BLOB_PACK_MAX_RECORD_BYTES = 8 * 1024 * 1024;
+
+export interface BlobPackRef {
+	pack: string;
+	offset: number;
+	length: number;
+	hash: string;
+}
+
+/** Parse a `blobpack:` reference; null for anything else, so a path never escapes the packs dir. */
+export function parseBlobPackRef(value: unknown): BlobPackRef | null {
+	if (typeof value !== "string" || !value.startsWith(BLOB_PACK_PREFIX)) return null;
+	const match = BLOB_PACK_EXACT_RE.exec(value);
+	if (!match) return null;
+	const offset = Number(match[2]);
+	const length = Number(match[3]);
+	// A writer never appends at or past the rotation size, nor a frame over the maximum; anything else is a
+	// damaged or hostile ref, not a read or write to attempt.
+	if (offset < BLOB_PACK_MAGIC.length || offset >= BLOB_PACK_ROTATE_BYTES) return null;
+	if (length === 0 || length > BLOB_PACK_MAX_FRAME_BYTES) return null;
+	return { pack: match[1]!, offset, length, hash: match[4]! };
+}
+
+/**
+ * The record bytes of a stored pack frame; null unless it decompresses, within the largest record size,
+ * to the ref's sha256. The bound holds during decompression, so a small frame from an archive cannot
+ * expand into an allocation of any size.
+ */
+export function decodeBlobPackFrame(ref: BlobPackRef, frame: Uint8Array): Buffer | null {
+	let data: Buffer;
+	try {
+		data = zlib.zstdDecompressSync(frame, { maxOutputLength: BLOB_PACK_MAX_RECORD_BYTES });
+	} catch {
+		return null;
+	}
+	return blobHash(data, undefined) === ref.hash ? data : null;
+}
+
+export function isBlobPackRef(value: unknown): value is string {
+	return parseBlobPackRef(value) !== null;
+}
+
+/** Pack file path for `name` under the blob store `dir`. */
+export function blobPackPath(dir: string, name: string): string {
+	return path.join(dir, BLOB_PACKS_DIR, `${name}.zpack`);
+}
+
+interface WritablePack {
+	name: string;
+	path: string;
+	size: number;
+	/** Records already in this pack, by content hash. */
+	refs: Map<string, string>;
+}
+
+/**
+ * Append `frame` at the end of `pack`. False when the file under the pack's path is not the one
+ * this writer has been filling (removed, or recreated empty), so the frame is not at the
+ * tracked offset; the caller moves to a new pack. A removed pack is not recreated.
+ */
+function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
+	let fd: number;
+	try {
+		fd = fs.openSync(pack.path, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
+	try {
+		for (let written = 0; written < frame.length;) {
+			written += fs.writeSync(fd, frame, written, frame.length - written);
+		}
+		const stat = fs.fstatSync(fd);
+		return stat.nlink > 0 && stat.size === pack.size + frame.length;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** Bounded wait for a pack's lock: an append or a restore holds it for milliseconds. */
+const PACK_LOCK_OPTIONS = { retries: 20, retryDelayMs: 50 };
+
+/**
+ * Sidecar of a pack recreated by restores: a `# <generation>` line written with the pack, then one
+ * `<offset> <length>` line per restored record.
+ */
+function restoredExtentsPath(pack: string): string {
+	return `${pack}.restored`;
+}
+
+interface RestoredExtents {
+	extents: { offset: number; length: number }[];
+	/** `<offset> <length>` of each extent, for an exact lookup. */
+	keys: Set<string>;
+}
+
+/**
+ * Parsed sidecars by path, with the generation, size and mtime they were parsed at. A sidecar starts
+ * with a `# <generation>` line written when its pack is created, and only grows by appends after
+ * that, until gc removes it with its pack.
+ */
+const restoredExtentsCache = new Map<string, RestoredExtents & { generation: string; size: number; mtimeMs: number }>();
+
+function addRestoredExtents(into: RestoredExtents, text: string): void {
+	for (const line of text.split("\n")) {
+		const [offset, length] = line.split(" ").map(Number);
+		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) continue;
+		into.extents.push({ offset, length });
+		into.keys.add(`${offset} ${length}`);
+	}
+}
+
+/** First line of `text`: the sidecar's generation, or the whole text when it has no newline yet. */
+function sidecarGeneration(text: string): string {
+	const end = text.indexOf("\n");
+	return end === -1 ? text : text.slice(0, end);
+}
+
+/**
+ * The restored records of a pack that restores created; undefined for a pack a writer filled. A
+ * sidecar of the same generation that grew since it was parsed has only its appended rows read; a
+ * sidecar recreated with its pack (a new generation) or one that shrank is parsed again.
+ */
+function readRestoredExtents(pack: string): RestoredExtents | undefined {
+	const sidecar = restoredExtentsPath(pack);
+	let fd: number;
+	try {
+		fd = fs.openSync(sidecar, "r");
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+		restoredExtentsCache.delete(sidecar);
+		return undefined;
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		const cached = restoredExtentsCache.get(sidecar);
+		if (cached && stat.size >= cached.size) {
+			const head = Buffer.alloc(cached.generation.length + 1);
+			const headText = head.toString("utf8", 0, fs.readSync(fd, head, 0, head.length, 0));
+			if (sidecarGeneration(headText) === cached.generation) {
+				if (stat.size === cached.size && stat.mtimeMs === cached.mtimeMs) return cached;
+				const appended = Buffer.alloc(stat.size - cached.size);
+				const read = fs.readSync(fd, appended, 0, appended.length, cached.size);
+				addRestoredExtents(cached, appended.toString("utf8", 0, read));
+				cached.size = stat.size;
+				cached.mtimeMs = stat.mtimeMs;
+				return cached;
+			}
+		}
+		// The same descriptor the size came from, so content and size describe one file.
+		const text = fs.readFileSync(fd, "utf8");
+		const parsed = {
+			extents: [],
+			keys: new Set<string>(),
+			generation: sidecarGeneration(text),
+			size: stat.size,
+			mtimeMs: stat.mtimeMs,
+		};
+		addRestoredExtents(parsed, text);
+		restoredExtentsCache.set(sidecar, parsed);
+		return parsed;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 export class BlobStore {
 	constructor(readonly dir: string) {}
 
@@ -291,6 +483,226 @@ export class BlobStore {
 		} catch {
 			return false;
 		}
+	}
+
+	#pack?: WritablePack;
+
+	/**
+	 * Store `data` as one zstd frame appended to this store's current pack and return its
+	 * `blobpack:` reference, or undefined when the record or its frame is larger than a ref may
+	 * name (the caller keeps it inline). Packs hold many small records in a few files, where
+	 * {@link putSync} would write one file per record. Returns once the frame is in the
+	 * kernel page cache, so a session line written afterwards never references bytes
+	 * that are not there.
+	 */
+	putPackedSync(data: Buffer): string | undefined {
+		if (data.length > BLOB_PACK_MAX_RECORD_BYTES) return undefined;
+		const hash = blobHash(data, undefined);
+		let frame: Uint8Array | undefined;
+		// A second attempt only follows a pack that `omp gc` removed under this writer.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const pack = this.#writablePack();
+			const known = pack.refs.get(hash);
+			if (!known) {
+				frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
+				if (frame.length > BLOB_PACK_MAX_FRAME_BYTES) return undefined;
+			}
+			// Reusing or appending runs under the pack's lock, which restores and `omp gc` take too. A
+			// pack whose lock a restore holds, or that a restore recreated after this one was removed (its
+			// sidecar shows it), is left for a new one.
+			const lock = tryAcquireFileLock(pack.path);
+			if (!lock || fs.existsSync(restoredExtentsPath(pack.path))) {
+				lock?.release();
+				this.#pack = undefined;
+				continue;
+			}
+			let landed: boolean;
+			try {
+				if (known) {
+					// A ref reused for a line written now must keep its pack past `omp gc`'s write grace,
+					// as {@link putSync} refreshes a reused blob; a pack gone or cut short starts over.
+					const stored = fs.statSync(pack.path, { throwIfNoEntry: false });
+					if (stored && stored.size >= pack.size && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
+					this.#pack = undefined;
+					continue;
+				}
+				landed = appendPackFrame(pack, frame!);
+			} catch (err) {
+				// A partial append leaves the size unknown: later records go to a new pack.
+				this.#pack = undefined;
+				throw err;
+			} finally {
+				lock.release();
+			}
+			if (!landed) {
+				this.#pack = undefined;
+				continue;
+			}
+			const ref = `${BLOB_PACK_PREFIX}${pack.name}:${pack.size}:${frame!.length}:${hash}`;
+			pack.size += frame!.length;
+			pack.refs.set(hash, ref);
+			return ref;
+		}
+		throw new Error(`Blob pack in ${this.dir} was removed while writing`);
+	}
+
+	/**
+	 * Bytes of a `blobpack:` record; null when the ref is malformed, its pack is gone or
+	 * short, or the frame does not decompress to the recorded hash.
+	 */
+	getPackedSync(ref: string): Buffer | null {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed) return null;
+		const frame = this.#readPackFrame(parsed);
+		if (!frame) return null;
+		const data = decodeBlobPackFrame(parsed, frame);
+		if (!data) logger.warn("Blob pack record does not decode to its sha256", { ref });
+		return data;
+	}
+
+	/**
+	 * Whether another holder has the lock of a `blobpack:` ref's pack: an append, a restore, or `omp gc`
+	 * moving the pack aside, so a record missing meanwhile may be back once the lock is free.
+	 */
+	isPackLockedSync(ref: string): boolean {
+		const parsed = parseBlobPackRef(ref);
+		return parsed !== null && isFileLockHeld(blobPackPath(this.dir, parsed.pack));
+	}
+
+	/** The stored (compressed) frame of a `blobpack:` record, for copying it elsewhere unchanged. */
+	getPackFrameSync(ref: string): Buffer | null {
+		const parsed = parseBlobPackRef(ref);
+		return parsed ? this.#readPackFrame(parsed) : null;
+	}
+
+	/**
+	 * Whether {@link restorePackFrameSync} may put `frame` back at its ref's offset: the local pack is
+	 * missing, already holds `frame` there, or lacks the range. Inside a pack a writer filled, every
+	 * byte belongs to some record, zero or not, so only an exact match passes. A pack that restores
+	 * recreated lists its records in a sidecar, and a range overlapping none of them is a hole.
+	 */
+	canRestorePackFrameSync(ref: string, frame: Uint8Array): boolean {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed || frame.length !== parsed.length) return false;
+		const file = blobPackPath(this.dir, parsed.pack);
+		let fd: number;
+		try {
+			fd = fs.openSync(file, "r");
+		} catch (err) {
+			if (isEnoent(err)) return true;
+			throw err;
+		}
+		let read: number;
+		try {
+			const header = Buffer.alloc(BLOB_PACK_MAGIC.length);
+			const headerBytes = fs.readSync(fd, header, 0, header.length, 0);
+			if (!header.subarray(0, headerBytes).equals(BLOB_PACK_MAGIC.subarray(0, headerBytes))) return false;
+			const existing = Buffer.alloc(parsed.length);
+			read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
+			if (existing.subarray(0, read).equals(frame.subarray(0, read))) return true;
+		} finally {
+			fs.closeSync(fd);
+		}
+		const end = parsed.offset + parsed.length;
+		const restored = readRestoredExtents(file);
+		return (
+			restored?.extents.every(extent => extent.offset + extent.length <= parsed.offset || extent.offset >= end) ??
+			false
+		);
+	}
+
+	/**
+	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
+	 * The caller verified it with {@link decodeBlobPackFrame}. The check against the local pack
+	 * ({@link canRestorePackFrameSync}) and the write run under the pack's file lock, which appending
+	 * writers take too, so no other restore or append lands in between. A pack holding the same bytes
+	 * there already only gets its mtime refreshed, as {@link putSync} refreshes a reused blob, so
+	 * `omp gc` keeps it until the unpacked journal references it. A pack this creates records each
+	 * restored range in its sidecar, so a later restore can fill the holes between them.
+	 */
+	restorePackFrameSync(ref: string, frame: Uint8Array): void {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed) throw new Error(`Invalid blob pack ref ${ref}`);
+		const file = blobPackPath(this.dir, parsed.pack);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		withFileLockSync(
+			file,
+			() => {
+				if (!this.canRestorePackFrameSync(ref, frame)) {
+					throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
+				}
+				if (this.#readPackFrame(parsed)?.equals(frame)) {
+					// A restore that stopped between its frame and its sidecar line is completed here.
+					const restored = readRestoredExtents(file);
+					if (restored && !restored.keys.has(`${parsed.offset} ${parsed.length}`)) {
+						fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+					}
+					const now = new Date();
+					fs.utimesSync(file, now, now);
+					return;
+				}
+				let fd: number;
+				let created = true;
+				try {
+					fd = fs.openSync(file, "wx");
+				} catch (err) {
+					if (!isEexist(err)) throw err;
+					fd = fs.openSync(file, "r+");
+					created = false;
+				}
+				try {
+					// A pack a stopped restore created but never headed holds no records yet: set it up as new.
+					if (created || fs.fstatSync(fd).size < BLOB_PACK_MAGIC.length) {
+						created = true;
+						fs.writeFileSync(restoredExtentsPath(file), `# ${Snowflake.next()}\n`);
+						fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
+					}
+					for (let written = 0; written < frame.length;) {
+						written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+					}
+				} finally {
+					fs.closeSync(fd);
+				}
+				if (created || fs.existsSync(restoredExtentsPath(file))) {
+					fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+				}
+			},
+			PACK_LOCK_OPTIONS,
+		);
+	}
+
+	#readPackFrame(parsed: BlobPackRef): Buffer | null {
+		let fd: number;
+		try {
+			fd = fs.openSync(blobPackPath(this.dir, parsed.pack), "r");
+		} catch (err) {
+			if (isEnoent(err)) return null;
+			throw err;
+		}
+		const frame = Buffer.allocUnsafe(parsed.length);
+		try {
+			return fs.readSync(fd, frame, 0, parsed.length, parsed.offset) === parsed.length ? frame : null;
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	/** The pack appends go to; a new one past the rotation size or after the last was lost. */
+	#writablePack(): WritablePack {
+		const current = this.#pack;
+		if (current && current.size < BLOB_PACK_ROTATE_BYTES) return current;
+		const name = Snowflake.next();
+		const file = blobPackPath(this.dir, name);
+		try {
+			fs.writeFileSync(file, BLOB_PACK_MAGIC, { flag: "wx" });
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, BLOB_PACK_MAGIC, { flag: "wx" });
+		}
+		const pack = { name, path: file, size: BLOB_PACK_MAGIC.length, refs: new Map<string, string>() };
+		this.#pack = pack;
+		return pack;
 	}
 }
 

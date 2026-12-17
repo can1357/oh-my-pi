@@ -6,6 +6,7 @@ import {
 	type WireReferenceResolver,
 } from "../../atoms";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { copyKeepingUnreadShellTrace, isUnreadShellTrace } from "../../session/session-persistence";
 import { stripPendingSecretPlaceholderSuffix } from "../../secrets/placeholder";
 import { buildAtomHovercard } from "./atom-hovercard";
 
@@ -60,7 +61,10 @@ export function providerDisplayText(
 				.join("");
 }
 
-/** Project a JSON-shaped tool preview without modifying its args or result for execution/replay. */
+/**
+ * Project a JSON-shaped tool preview without modifying its args or result for execution/replay. A
+ * packed shell trace not read yet stays unread: the card drawing it projects it when it reads it.
+ */
 export function providerDisplayData<T>(
 	value: T,
 	obfuscator?: SecretObfuscator,
@@ -82,12 +86,12 @@ export function providerDisplayData<T>(
 	const record = value as Record<string, unknown>;
 	let shown: Record<string, unknown> | undefined;
 	for (const key in record) {
-		if (!Object.hasOwn(record, key)) continue;
+		if (!Object.hasOwn(record, key) || isUnreadShellTrace(record, key)) continue;
 		const displayKey = providerDisplayText(key, obfuscator, false, resolver);
 		const before = record[key];
 		const member = providerDisplayData(before, obfuscator, streaming, resolver);
 		if (displayKey === key && member === before) continue;
-		shown ??= { ...record };
+		shown ??= copyKeepingUnreadShellTrace(record);
 		let target = displayKey;
 		if (target !== key) {
 			delete shown[key];
