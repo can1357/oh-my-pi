@@ -40,10 +40,12 @@ import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
 import {
 	claimStage1Jobs,
+	clearLessonMigration,
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	heartbeatGlobalJob,
+	listPendingLessonMigrations,
 	listStage1OutputsForGlobal,
 	type MemoryScopeMove,
 	type MemoryThread,
@@ -388,7 +390,7 @@ export async function clearMemoryData(agentDir: string, cwd: string): Promise<vo
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
 		const moves = clearMemoryDataInDb(db, cwd);
-		await migrateLearnedLessons(agentDir, moves);
+		await migrateLearnedLessons(agentDir, db, moves);
 	} finally {
 		closeMemoryDb(db);
 	}
@@ -449,10 +451,10 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	try {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
-		const moves = upsertThreads(db, threads);
+		upsertThreads(db, threads);
 		// The claims below and the listing of phase 2 read every row, not only the ones this checkout's session folder gave.
-		moves.push(...rekeyStoredThreads(db));
-		await migrateLearnedLessons(agentDir, moves);
+		rekeyStoredThreads(db);
+		await migrateLearnedLessons(agentDir, db, listPendingLessonMigrations(db));
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -1666,53 +1668,76 @@ async function samePhysicalFile(source: string, target: string): Promise<boolean
 	}
 }
 
+async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
+	const [first, ...rest] = [...new Set(paths)].sort();
+	if (!first) return fn();
+	return withFileLock(first, () => withFileLocks(rest, fn));
+}
+
 /** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
-async function migrateLearnedLessons(agentDir: string, moves: MemoryScopeMove[]): Promise<void> {
-	const seen = new Set<string>();
-	for (const { from, to } of moves) {
-		const key = `${from}\0${to}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
+async function migrateLearnedLessons(agentDir: string, db: Database, moves: MemoryScopeMove[]): Promise<void> {
+	const groups = new Map<string, MemoryScopeMove[]>();
+	for (const move of moves) {
+		const group = groups.get(move.from) ?? [];
+		if (!group.some(candidate => candidate.to === move.to)) group.push(move);
+		groups.set(move.from, group);
+	}
+	for (const [from, targets] of groups) {
 		const sourceRoot = getMemoryRootForScope(agentDir, from);
-		const targetRoot = getMemoryRootForScope(agentDir, to);
-		if (sourceRoot === targetRoot) continue;
 		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
-		const target = path.join(targetRoot, LEARNED_LESSONS_FILE);
 		try {
-			// Both writers and migration hold the same per-file locks. Take them in path order so two
-			// processes moving lessons in opposite directions cannot deadlock.
-			const [first, second] = [source, target].sort();
-			await fs.mkdir(path.dirname(target), { recursive: true });
-			await withFileLock(first, () =>
-				withFileLock(second, async () => {
-					const sourceText = await readOptionalText(source);
-					if (sourceText === undefined) return;
+			await Promise.all(
+				targets.map(({ to }) =>
+					fs.mkdir(path.dirname(path.join(getMemoryRootForScope(agentDir, to), LEARNED_LESSONS_FILE)), {
+						recursive: true,
+					}),
+				),
+			);
+			const targetPaths = targets.map(move => path.join(getMemoryRootForScope(agentDir, move.to), LEARNED_LESSONS_FILE));
+			await withFileLocks([source, ...targetPaths], async () => {
+				const sourceText = await readOptionalText(source);
+				if (sourceText === undefined) {
+					for (const move of targets) clearLessonMigration(db, move);
+					return;
+				}
+				let preserveSource = false;
+				for (const [index, move] of targets.entries()) {
+					const target = targetPaths[index];
+					const targetRoot = getMemoryRootForScope(agentDir, move.to);
+					if (targetRoot === sourceRoot) {
+						preserveSource = true;
+						continue;
+					}
 					const targetText = await readOptionalText(target);
 					if (targetText === undefined) {
-						await fs.rename(source, target);
-						return;
+						// Fan out, not rename: every destination gets the captures before the source is removed.
+						await Bun.write(target, sourceText);
+						continue;
 					}
-					// Case-insensitive filesystems and path aliases can name one file through two
-					// different roots. Merging it into itself and removing the source would delete it.
-					if (await samePhysicalFile(source, target)) return;
+					if (await samePhysicalFile(source, target)) {
+						preserveSource = true;
+						continue;
+					}
 					const lines = sourceText.split("\n");
 					for (const line of lines.toReversed()) {
 						if (line.trimStart().startsWith("- ")) await appendLearnedLine(target, line);
 					}
-					// Preserve hand-written prose too. Managed lesson lines go through the normal dedupe/cap path.
 					const mergedTargetText = await Bun.file(target).text();
 					const targetLines = new Set(mergedTargetText.split("\n"));
 					const prose = lines.filter(
 						line => line.trim() && !line.trimStart().startsWith("- ") && !targetLines.has(line),
 					);
 					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${mergedTargetText}`);
-					await fs.rm(source);
-				}),
-			);
+				}
+				if (!preserveSource) await fs.rm(source);
+				// The DB marker is cleared only after every file operation succeeded. A lock timeout
+				// leaves the complete group queued for the next startup.
+				for (const move of targets) clearLessonMigration(db, move);
+			});
 		} catch (error) {
 			logger.warn("Captured lessons could not be moved with their memory scope", {
 				scope: from,
-				destination: to,
+				destinations: targets.map(move => move.to),
 				error: String(error),
 			});
 		}

@@ -18,6 +18,7 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { getAgentDbPath, standardizeProjectPath, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { expectedScopeKey } from "../helpers/memory-scope";
@@ -177,6 +178,103 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
 			"Lesson from A's worktree",
 		);
+	});
+
+	it("ignores the independent repository's own rows when moving the original lessons out", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Original lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const independentRollout = path.join(agentDir, "sessions", "main", "independent.jsonl");
+		fs.mkdirSync(path.dirname(independentRollout), { recursive: true });
+		fs.writeFileSync(
+			independentRollout,
+			`${JSON.stringify({ type: "session", id: "independent", cwd: synthetic })}\n`,
+		);
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Original lesson");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
+			"Original lesson",
+		);
+	});
+
+	it("fans one shared lesson file out to every destination before removing it", async () => {
+		worktree = path.join(worktree, "service");
+		const other = path.join(path.dirname(worktree), "feature-y", "service");
+		fs.mkdirSync(worktree);
+		fs.mkdirSync(other, { recursive: true });
+		linkWorktree(path.join(main, ".git"), path.dirname(other));
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const [id, cwd] of [["a", worktree], ["b", other]] as const) {
+				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd, sourceKind: "cli" }]);
+				db.run(
+					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+					[id, updatedAt, updatedAt],
+				);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Shared lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Shared lesson");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, other, settings)).toContain("Shared lesson");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
+			"Shared lesson",
+		);
+	});
+
+	it("retries a pending lesson migration after a lock failure", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Retry lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const sourceFile = path.join(getMemoryRoot(agentDir, synthetic), "learned.md");
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const lock = vi.spyOn(piUtils, "withFileLock").mockRejectedValueOnce(new Error("lock timeout"));
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+		lock.mockRestore();
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Retry lesson");
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Retry lesson");
+		expect(fs.existsSync(sourceFile)).toBe(false);
 	});
 
 	it.skipIf(process.platform === "win32")("keeps lessons when both memory roots name the same file", async () => {

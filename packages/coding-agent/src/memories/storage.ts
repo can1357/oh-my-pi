@@ -22,6 +22,7 @@ export interface MemoryThread {
 export interface MemoryScopeMove {
 	from: string;
 	to: string;
+	source: string;
 }
 
 export interface Stage1OutputRow {
@@ -224,6 +225,13 @@ CREATE TABLE IF NOT EXISTS threads (
 	source_cwd TEXT
 );
 
+CREATE TABLE IF NOT EXISTS lesson_migrations (
+	source_scope TEXT NOT NULL,
+	target_scope TEXT NOT NULL,
+	source_cwd TEXT NOT NULL,
+	PRIMARY KEY (source_scope, target_scope)
+);
+
 CREATE TABLE IF NOT EXISTS stage1_outputs (
 	thread_id TEXT PRIMARY KEY,
 	source_updated_at INTEGER NOT NULL,
@@ -287,7 +295,7 @@ export function closeMemoryDb(db: Database): void {
  * into the scope that was just cleared.
  */
 export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
-	const moves = rekeyStoredThreads(db);
+	rekeyStoredThreads(db);
 	const scope = normalizeScopeCwd(cwd);
 	const clear = db.transaction(() => {
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)").run(scope);
@@ -297,9 +305,10 @@ export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
 		);
 		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key = ?").run(GLOBAL_KIND, globalJobKey(cwd));
 		db.prepare("DELETE FROM threads WHERE cwd = ?").run(scope);
+		db.prepare("DELETE FROM lesson_migrations WHERE target_scope = ?").run(scope);
 	});
 	clear();
-	return moves;
+	return listPendingLessonMigrations(db);
 }
 
 /**
@@ -348,11 +357,11 @@ WHERE t.id = ?
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
 			if (before) {
-				if (before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder });
+				if (before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder, source: row.cwd });
 			} else if (row.cwd !== filedUnder) {
 				// The first normalized insertion also carries artifacts left by an older version
 				// under the worktree's own scope, even though there is no stored row to move from it.
-				scopeMoves.push({ from: row.cwd, to: filedUnder });
+				scopeMoves.push({ from: row.cwd, to: filedUnder, source: row.cwd });
 			}
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
 			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
@@ -362,19 +371,51 @@ WHERE t.id = ?
 				markMovedOutput(db, filedUnder, movedWork);
 			}
 		}
+		return finishScopeMoves(db, scopeMoves);
 	});
 	// The transaction reads before it writes. A deferred one already holds a read lock when it reaches the write, and SQLite
 	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
 	// since the read (SQLITE_BUSY_SNAPSHOT). IMMEDIATE takes the write lock first and waits for it like any other write.
-	tx.immediate(threads);
-	return wholeScopeMoves(db, scopeMoves);
+	return tx.immediate(threads) as MemoryScopeMove[];
 }
 
 /** Only scope-wide migrations transfer project-level captures; one session's `/move` leaves them with the sessions that stay. */
 function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
 	if (moves.length === 0) return moves;
-	const retained = db.prepare("SELECT 1 AS ok FROM threads WHERE cwd = ? LIMIT 1");
-	return moves.filter(move => !retained.get(move.from));
+	const retained = db.prepare<{ sourceCwd: string | null }, [string]>(
+		"SELECT source_cwd AS sourceCwd FROM threads WHERE cwd = ?",
+	);
+	return moves.filter(move => {
+		const rows = retained.all(move.from);
+		// A row indexed by the new independent owner at the old path is not one of the
+		// rows that emptied it. It must not strand the originating scope's lessons there.
+		return !rows.some(row => row.sourceCwd === null || row.sourceCwd === move.source);
+	});
+}
+
+function finishScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
+	const wholeMoves = wholeScopeMoves(db, moves);
+	const superseded = db.prepare("DELETE FROM lesson_migrations WHERE target_scope = ?");
+	for (const move of wholeMoves) superseded.run(move.from);
+	const queue = db.prepare(
+		"INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)",
+	);
+	for (const move of wholeMoves) queue.run(move.from, move.to, move.source);
+	return wholeMoves;
+}
+
+export function listPendingLessonMigrations(db: Database): MemoryScopeMove[] {
+	return db
+		.prepare<
+			{ sourceScope: string; targetScope: string; sourceCwd: string },
+			[]
+		>("SELECT source_scope AS sourceScope, target_scope AS targetScope, source_cwd AS sourceCwd FROM lesson_migrations")
+		.all()
+		.map(row => ({ from: row.sourceScope, to: row.targetScope, source: row.sourceCwd }));
+}
+
+export function clearLessonMigration(db: Database, move: MemoryScopeMove): void {
+	db.prepare("DELETE FROM lesson_migrations WHERE source_scope = ? AND target_scope = ?").run(move.from, move.to);
 }
 
 /**
@@ -423,13 +464,10 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
+		return finishScopeMoves(db, moves.map(([from, to, source]) => ({ from, to, source })));
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
-	tx.immediate();
-	return wholeScopeMoves(
-		db,
-		moves.map(([from, to]) => ({ from, to })),
-	);
+	return tx.immediate() as MemoryScopeMove[];
 }
 
 function ensureStage1Job(db: Database, threadId: string): void {
