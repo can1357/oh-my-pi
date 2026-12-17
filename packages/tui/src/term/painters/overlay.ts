@@ -7,7 +7,7 @@
 import type { TspOverlayProps } from "@oh-my-pi/pi-wire";
 import { padTo, truncate, visibleWidth } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit } from "../paint";
-import { styledText } from "./layout";
+import { offsetBlock, styledText } from "./layout";
 
 definePainter("overlay", (node, cx): Block => {
 	const width = cx.width;
@@ -32,8 +32,9 @@ definePainter("overlay", (node, cx): Block => {
 	for (const child of node.children()) {
 		const block = cx.paint(child, inner);
 		const at = rows.length;
-		if (block.cursor) cursor = { row: block.cursor.row + at, col: block.cursor.col + 2 };
-		for (const hit of block.hits ?? []) hits.push({ ...hit, row: hit.row + at, col: hit.col + 2 });
+		const shifted = offsetBlock(block, at, 2);
+		if (shifted.cursor) cursor = shifted.cursor;
+		if (shifted.hits) hits.push(...shifted.hits);
 		for (const line of block.rows) rows.push(`${border(box.vertical)} ${padTo(line, inner)} ${border(box.vertical)}`);
 	}
 	if (cx.height !== undefined)

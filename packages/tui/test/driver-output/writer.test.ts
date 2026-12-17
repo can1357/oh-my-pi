@@ -257,6 +257,15 @@ describe("display reset", () => {
 	});
 });
 
+it("reports the displayed draft, skipping a superseded frame held under backpressure", () => {
+	const vt = new Vt({ rows: 6 });
+	const painted: string[] = [];
+	vt.writer.hold({ viewport: ["old"], cursor: null, onPresented: () => painted.push("old") });
+	vt.present({ viewport: ["new"], cursor: null, onPresented: () => painted.push("new") });
+	expect(vt.screen()[0]).toBe("new");
+	expect(painted).toEqual(["new"]);
+});
+
 describe("shutdown", () => {
 	it("does not dump a held inline transcript when an emergency interrupts fullscreen", () => {
 		const vt = new Vt({ shell: ["shell output"] });

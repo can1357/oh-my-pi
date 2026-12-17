@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Composer predictions are counted as shown only once the preview is on screen, including when a notice initially covers it ([#23300](https://github.com/can1357/oh-my-pi/pull/23300) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added

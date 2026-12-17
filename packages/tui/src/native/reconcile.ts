@@ -53,6 +53,7 @@ import type { NodeAnchor } from "../types";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
+import { visibleWidth } from "../text/width";
 import { stringifyTspJson } from "./apc";
 import type { NativeEnvironment } from "./connection";
 import { normalizeIconProps } from "./icons";
@@ -396,6 +397,31 @@ export class Reconciler {
 		// A record under a subtree leaving this frame is on its way out too.
 		for (let r: Rec | null = rec; r; r = r.parent) if (r.released || r.detached) return undefined;
 		return rec.id;
+	}
+
+	/** Tern reports a drawn frame, not the number of cells it gave the editor's suffix. */
+	ghostOnAck(): (() => void) | undefined {
+		const field = this.#sentFocus === null ? undefined : this.#byId.get(this.#sentFocus);
+		const node = field?.node;
+		const notify = node?.handlers.onGhostPaint;
+		const ghost = field?.props?.ghost;
+		if (!field || !node || !notify || typeof ghost !== "string" || !ghost.trim() || !visibleWidth(ghost)) return;
+		for (let r: Rec | null = field; r; r = r.parent) if (r.props?.hidden || r.props?.folded) return;
+		const draft = field.rawProps as Props;
+		return () => {
+			if (field.released || field.node !== node || field.id !== this.#sentFocus) return;
+			const focused = this.#surface.focused();
+			if (!focused || firstField(focused, 0) !== node) return;
+			// Terminal-only changes such as an animated caret do not produce another native frame.
+			const current = node.props() as Props;
+			if (
+				current.ghost === ghost &&
+				current.text === draft.text &&
+				current.cursor === draft.cursor &&
+				current.anchor === draft.anchor
+			)
+				notify(ghost);
+		};
 	}
 
 	/** Compute the ops that bring the terminal's document to the surface's current state. */
