@@ -1,0 +1,12 @@
+auth "sarvam" {
+	name "Sarvam"
+	login "api-key" {
+		auth-url "https://dashboard.sarvam.ai/key-management"
+		instructions "Create or copy an API key on the Sarvam dashboard"
+		prompt "Paste your Sarvam API key" placeholder="sk_..."
+		normalize "strip-bearer"
+		// Validate against inference, not /models: `/v2/models` is public and
+		// answers 200 with any key or none (verified 2026-12-15). Costs a few tokens.
+		validate "chat-completions" label="Sarvam" base-url="https://api.sarvam.ai/v2" model="sarvam-105b"
+	}
+}
