@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Claude models on GitHub Copilot losing prompt-cache warming ([#22638](https://github.com/can1357/oh-my-pi/issues/22638)).
 ## [19.7.1] - 2026-12-17
 
 ### Added
