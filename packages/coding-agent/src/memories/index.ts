@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
+import { rmSync, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -320,14 +320,17 @@ export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstruc
  * The session adopts that summary only while it holds no messages: once a
  * request went out, signed thinking is bound to the prompt it carried, so the
  * new summary waits for the next session, whose cache key (session file) differs.
- * It must not reread `learned.md`, because a `learn` call racing with startup
- * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ * It does not reread `learned.md` for ordinary `learn` calls racing with startup:
+ * those belong to the next session's memory prompt, not the active prompt-cache
+ * prefix. An ownership migration is different: its lessons moved to another
+ * repository, so retaining them would inject the wrong project's instructions.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	session: MemoryInstructionSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	refreshLearned = false,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
 	const sessionFile = getMemoryInstructionSessionFile(session);
@@ -339,7 +342,9 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
-	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
+	const learned = refreshLearned
+		? (current?.learned ?? "")
+		: (recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "");
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
 	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
@@ -387,15 +392,17 @@ export async function buildMemoryToolDeveloperInstructions(
  * Clear the persisted memory state and generated artifacts of one project.
  */
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
+	const scope = normalizeScopeCwd(cwd);
+	const root = getMemoryRootForScope(agentDir, scope);
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-		const moves = clearMemoryDataInDb(db, cwd).filter(move => move.from === cwd || move.to === cwd);
+		const moves = clearMemoryDataInDb(db, scope).filter(move => move.from === scope || move.to === scope);
 		const migrated = await migrateLearnedLessons(agentDir, db, moves);
 		if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
 	} finally {
 		closeMemoryDb(db);
 	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
+	await fs.rm(root, { recursive: true, force: true });
 }
 
 /**
@@ -417,6 +424,7 @@ interface MemoryStartupOptions {
 	agentDir: string;
 	config: MemoryRuntimeConfig;
 	signal: AbortSignal;
+	refreshLearnedAfterMigration?: boolean;
 }
 
 function isMemoryStartupActive(options: MemoryStartupOptions): boolean {
@@ -434,6 +442,7 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		options.refreshLearnedAfterMigration,
 	);
 	if (!isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
@@ -455,7 +464,12 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		upsertThreads(db, threads);
 		// The claims below and the listing of phase 2 read every row, not only the ones this checkout's session folder gave.
 		rekeyStoredThreads(db);
-		await migrateLearnedLessons(agentDir, db, listPendingLessonMigrations(db));
+		const pendingMigrations = listPendingLessonMigrations(db);
+		const currentScope = normalizeScopeCwd(session.sessionManager.getCwd());
+		options.refreshLearnedAfterMigration = pendingMigrations.some(
+			move => move.from === currentScope || move.to === currentScope,
+		);
+		await migrateLearnedLessons(agentDir, db, pendingMigrations);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -764,7 +778,7 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 	for (const name of files) {
 		if (!name.endsWith(".jsonl")) continue;
 		const fullPath = path.join(sessionDir, name);
-		let stat: fsNode.Stats;
+		let stat: Stats;
 		try {
 			stat = await fs.stat(fullPath);
 		} catch {
@@ -1724,16 +1738,12 @@ function sameMigrationGroup(a: MemoryScopeMove[], b: MemoryScopeMove[]): boolean
 	return b.every(move => keys.has(move.to));
 }
 
-async function inImmediateTransaction<T>(db: Database, fn: () => Promise<T>): Promise<T> {
-	db.run("BEGIN IMMEDIATE");
-	try {
-		const result = await fn();
-		db.run("COMMIT");
-		return result;
-	} catch (error) {
-		if (db.inTransaction) db.run("ROLLBACK");
-		throw error;
-	}
+type MigrationGeneration = "current" | "changed" | "empty";
+
+function migrationGeneration(db: Database, from: string, targets: MemoryScopeMove[]): MigrationGeneration {
+	const latest = listPendingLessonMigrations(db).filter(move => move.from === from);
+	if (latest.length === 0) return "empty";
+	return sameMigrationGroup(targets, latest) ? "current" : "changed";
 }
 
 async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
@@ -1786,36 +1796,46 @@ export async function migrateLearnedLessons(
 					clearLessonMigrationGroup(db, targets);
 					return;
 				}
-				const applied = await inImmediateTransaction(db, async () => {
-					const latest = listPendingLessonMigrations(db).filter(move => move.from === from);
-					if (latest.length === 0) return true;
-					if (!sameMigrationGroup(targets, latest)) return false;
-					let preserveSource = preserveRoots.has(from);
-					for (const [index, move] of targets.entries()) {
-						const target = targetPaths[index];
-						const targetRoot = getMemoryRootForScope(agentDir, move.to);
-						if (targetRoot === sourceRoot) {
-							preserveSource = true;
-							continue;
-						}
-						const targetText = await readOptionalText(target);
-						if (targetText === undefined) {
-							// Fan out, not rename: every destination gets the captures before the source is removed.
-							await Bun.write(target, sourceText);
-							continue;
-						}
-						if (await samePhysicalFile(source, target)) {
-							preserveSource = true;
-							continue;
-						}
-						await Bun.write(target, mergeLearnedSections(targetText, sourceText));
+				const initial = db.transaction(() => migrationGeneration(db, from, targets)).immediate();
+				if (initial === "empty") return;
+				if (initial === "changed") {
+					succeeded = false;
+					return;
+				}
+				let preserveSource = preserveRoots.has(from);
+				// Await file I/O without holding SQLite's synchronous write lock. A concurrent
+				// re-key changes the generation checked again before the source is removed.
+				for (const [index, move] of targets.entries()) {
+					const target = targetPaths[index];
+					const targetRoot = getMemoryRootForScope(agentDir, move.to);
+					if (targetRoot === sourceRoot) {
+						preserveSource = true;
+						continue;
 					}
-					if (!preserveSource) await fs.rm(source, { force: true });
-					// The DB marker is cleared only after every file operation succeeded. A lock timeout
-					// leaves the complete group queued for the next startup.
-					clearLessonMigrationGroup(db, targets);
-					return true;
-				});
+					const targetText = await readOptionalText(target);
+					if (targetText === undefined) {
+						// Fan out, not rename: every destination gets the captures before the source is removed.
+						await Bun.write(target, sourceText);
+						continue;
+					}
+					if (await samePhysicalFile(source, target)) {
+						preserveSource = true;
+						continue;
+					}
+					await Bun.write(target, mergeLearnedSections(targetText, sourceText));
+				}
+				const applied = db
+					.transaction(() => {
+						const generation = migrationGeneration(db, from, targets);
+						if (generation === "empty") return true;
+						if (generation === "changed") return false;
+						// Keep this synchronous unlink inside the short write transaction: a re-key
+						// cannot install a keep-source generation between the check and removal.
+						if (!preserveSource) rmSync(source, { force: true });
+						clearLessonMigrationGroup(db, targets);
+						return true;
+					})
+					.immediate();
 				if (!applied) succeeded = false;
 			});
 		} catch (error) {
