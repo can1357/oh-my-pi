@@ -43,27 +43,30 @@ const SKILL_URL_RE = /skill:\/\//i;
  * Whether `readPath`, or any entry of a `;` list `read` would split it into, asks a media question or
  * reads an X URL: those resolve models and credentials through a model registry. Over-splitting is
  * harmless here (it only loads the registry), so every `;` part is checked as well as the whole path.
+ * The whole path is checked only for questions, whose `?q=` text may hold a `;`: its selectors belong to
+ * its parts, and a part's malformed selector is the read's to report.
  * URL questions and X reads need the network; with URL reads off the read tool refuses them, so
  * loading the registry (which may refresh provider catalogs) would only make requests.
  */
 export function readNeedsModelRegistry(readPath: string, fetchEnabled: boolean): boolean {
-	const entries = readPath.includes(";")
-		? [
-				readPath,
-				...readPath
-					.split(";")
-					.map(entry => entry.trim())
-					.filter(Boolean),
-			]
-		: [readPath];
-	return entries.some(entry => {
-		if (splitImageQuestionTarget(expandFileUrlTarget(entry)).question) return true;
+	const asksQuestion = (entry: string) =>
+		splitImageQuestionTarget(expandFileUrlTarget(entry)).question !== undefined ||
+		(fetchEnabled && splitVideoUrlQuestionTarget(entry) !== null);
+	const readsXUrl = (entry: string) => {
 		if (!fetchEnabled) return false;
-		// A video question owns its whole `?q=` text, so `1:23:45` in it is not a read selector.
-		if (splitVideoUrlQuestionTarget(entry) !== null) return true;
-		const urlTarget = parseReadUrlTarget(entry);
-		return urlTarget !== null && parseXUrl(urlTarget.path) !== null;
-	});
+		try {
+			const urlTarget = parseReadUrlTarget(entry);
+			return urlTarget !== null && parseXUrl(urlTarget.path) !== null;
+		} catch {
+			return false;
+		}
+	};
+	if (!readPath.includes(";")) return asksQuestion(readPath) || readsXUrl(readPath);
+	if (asksQuestion(readPath)) return true;
+	return readPath
+		.split(";")
+		.map(entry => entry.trim())
+		.some(entry => entry !== "" && (asksQuestion(entry) || readsXUrl(entry)));
 }
 
 export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {

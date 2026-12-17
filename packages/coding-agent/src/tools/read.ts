@@ -96,7 +96,7 @@ import {
 	scanConflictLines,
 	scanFileForConflicts,
 } from "./conflict-detect";
-import { repairCollapsedScheme } from "./details/fetch";
+import { readUrlHref, repairCollapsedScheme } from "./details/fetch";
 import {
 	executeReadUrl,
 	fetchReadUrl,
@@ -1563,21 +1563,17 @@ function acceptsLineSelector(path: string): boolean {
 }
 
 /**
- * Whether `readPath` is a web URL target: a video or post question, which owns its whole `?q=` text, or a URL with
- * a valid trailing selector. A malformed URL selector counts as no URL, so probing `;` list boundaries never throws
- * on text that is not a selector (a question naming `1:23:45`); the read reports it.
+ * Whether `readPath` is one web URL, whose fetch reads nothing an earlier call could have changed: a video or post
+ * question, which owns its whole `?q=` text, or a URL with a valid trailing selector. A malformed URL selector
+ * counts as no URL; the read reports it.
  */
-function isWebUrlTarget(readPath: string): boolean {
+function isSingleWebUrl(readPath: string): boolean {
+	if (readPath.includes(";")) return false;
 	try {
 		return splitVideoUrlQuestionTarget(readPath) !== null || parseReadUrlTarget(readPath) !== null;
 	} catch {
 		return false;
 	}
-}
-
-/** Whether `readPath` is one web URL, whose fetch reads nothing an earlier call could have changed. */
-function isSingleWebUrl(readPath: string): boolean {
-	return !readPath.includes(";") && isWebUrlTarget(readPath);
 }
 
 /**
@@ -2571,11 +2567,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath = expandFileUrlTarget(readPath);
 		readPath = recoverConflictUriPrefix(readPath).path;
 		// A `;` list mixing URLs with local paths must split before URL detection
-		// claims the whole string as one fetch or one internal/MCP resource.
+		// claims the whole string as one fetch or one internal/MCP resource. URLs are
+		// told apart by their scheme alone: a `:` in a question (`1:23:45`) is no selector,
+		// and a malformed selector on a part is that part's read to report.
 		const mixedParts = await splitMixedUrlPathList(
 			readPath,
 			this.session.cwd,
-			part => isWebUrlTarget(part) || InternalUrlRouter.instance().canResolve(part),
+			part => readUrlHref(part) !== null || InternalUrlRouter.instance().canResolve(part),
 		);
 		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
 		const queryParts = await splitQueryPathList(readPath, this.session.cwd);

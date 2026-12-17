@@ -13,7 +13,7 @@ import { isVideoPath } from "./video-preview";
 import { ptree } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { $which } from "@oh-my-pi/pi-utils/which";
+import { $which, WhichCachePolicy } from "@oh-my-pi/pi-utils/which";
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".mp4": "video/mp4",
@@ -383,14 +383,14 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 	if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
 }
 
-let ytDlpBinary: string | null | undefined;
-
-/** The yt-dlp binary, looked up once per process; null when it is not installed. */
+/**
+ * The yt-dlp binary, or null when it is not installed. A hit comes from the shared `$which` cache; a miss is looked
+ * up again, so a yt-dlp installed after the first miss is found without a restart.
+ */
 export function findYtDlp(): string | null {
-	if (ytDlpBinary === undefined) {
-		ytDlpBinary = $which("yt-dlp") ?? $which("yt-dlp", { PATH: mediaBinaryFallbackPath() });
-	}
-	return ytDlpBinary;
+	const lookup = (cache?: WhichCachePolicy) =>
+		$which("yt-dlp", { cache }) ?? $which("yt-dlp", { PATH: mediaBinaryFallbackPath(), cache });
+	return lookup() ?? lookup(WhichCachePolicy.Fresh);
 }
 
 /**

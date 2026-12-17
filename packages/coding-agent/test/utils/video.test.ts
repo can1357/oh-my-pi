@@ -3,10 +3,12 @@
  * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  */
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	findYtDlp,
 	parseVideoSelector,
 	parseVideoTimestamp,
 	probeVideo,
@@ -60,6 +62,27 @@ describe("video selectors", () => {
 		["clip.mp4", null],
 	])("splits read target %p", (target, split) => {
 		expect(splitVideoReadTarget(target)).toEqual(split);
+	});
+});
+
+// A yt-dlp in a package-manager fallback dir is found whatever PATH says, so the first lookup cannot miss there.
+const ytDlpInFallbackDir = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"].some(file => existsSync(file));
+
+describe.skipIf(process.platform === "win32" || ytDlpInFallbackDir)("findYtDlp", () => {
+	it("finds a yt-dlp installed after an earlier lookup missed it", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-yt-dlp-"));
+		const savedPath = process.env.PATH;
+		try {
+			process.env.PATH = dir;
+			expect(findYtDlp()).toBeNull();
+			const binary = path.join(dir, "yt-dlp");
+			await Bun.write(binary, "#!/bin/sh\n");
+			await fs.chmod(binary, 0o755);
+			expect(findYtDlp()).toBe(binary);
+		} finally {
+			process.env.PATH = savedPath;
+			await removeWithRetries(dir);
+		}
 	});
 });
 

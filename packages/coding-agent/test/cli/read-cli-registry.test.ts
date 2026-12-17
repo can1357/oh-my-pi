@@ -19,6 +19,10 @@ describe("readNeedsModelRegistry", () => {
 			"a social video question naming an h:mm:ss timestamp",
 			"https://x.com/NASA/status/123?q=What happens at 1:23:45",
 		],
+		[
+			"a YouTube question naming an h:mm:ss timestamp after an ordinary URL",
+			"https://example.com;https://youtu.be/jNQXAC9IVRw?q=What at 1:23:45",
+		],
 	])("loads the registry for %s", (_name, readPath) => {
 		expect(readNeedsModelRegistry(readPath, true)).toBe(true);
 	});
