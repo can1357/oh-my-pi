@@ -181,7 +181,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output may include `answer`, `sources`, `citations`, `searchQueries`, `usage`, `model`, `requestId`, `authMode: "api_key"`.
    - **OpenRouter** — `packages/coding-agent/src/web/search/providers/openrouter.ts`
       - Availability: credentials for the selected model provider.
-      - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
+      - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`; `openrouter.webEngine` other than `auto` (default) adds `engine` (`native`, `exa`, `parallel`, `firecrawl`, `perplexity`), otherwise OpenRouter picks the model's native search or Exa ([engines](https://openrouter.ai/docs/features/web-search#engine-selection)). `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.

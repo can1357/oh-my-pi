@@ -26,6 +26,7 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added the `openrouter.webEngine` setting to pick the engine of OpenRouter's web plugin for grounded search (for example `parallel`); the default `auto` keeps OpenRouter's own choice ([#22058](https://github.com/can1357/oh-my-pi/pull/22058) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

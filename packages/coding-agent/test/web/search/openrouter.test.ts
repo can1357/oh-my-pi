@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { searchOpenRouterGrounded } from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
+import {
+	type OpenRouterWebEngine,
+	searchOpenRouterGrounded,
+} from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const KEY = "selected-openrouter-key";
@@ -12,7 +15,7 @@ afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
 });
 
-function search(fetch: FetchImpl) {
+function search(fetch: FetchImpl, engine?: OpenRouterWebEngine) {
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime("openrouter", KEY);
@@ -29,15 +32,18 @@ function search(fetch: FetchImpl) {
 		contextWindow: 128_000,
 		maxTokens: 16_384,
 	});
-	return searchOpenRouterGrounded({
-		query: "ground this answer",
-		systemPrompt: "Use web search.",
-		numSearchResults: 7,
-		authStorage,
-		modelRegistry,
-		model,
-		fetch,
-	});
+	return searchOpenRouterGrounded(
+		{
+			query: "ground this answer",
+			systemPrompt: "Use web search.",
+			numSearchResults: 7,
+			authStorage,
+			modelRegistry,
+			model,
+			fetch,
+		},
+		engine,
+	);
 }
 
 describe("OpenRouter grounded search", () => {
@@ -66,6 +72,26 @@ describe("OpenRouter grounded search", () => {
 		});
 		expect(result.sources).toEqual([{ ...source, snippet: evidence }]);
 		expect(result.citations).toEqual([{ ...source, citedText: evidence }]);
+	});
+
+	it("names the configured web engine and sends none on auto", async () => {
+		const plugins: unknown[] = [];
+		const reply = async (_input: unknown, init?: RequestInit) => {
+			plugins.push(JSON.parse(String(init?.body)).plugins);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: "ok",
+							annotations: [{ type: "url_citation", url_citation: { url: "https://example.com/a" } }],
+						},
+					},
+				],
+			});
+		};
+		await search(reply as FetchImpl, "parallel");
+		await search(reply as FetchImpl, "auto");
+		expect(plugins).toEqual([[{ id: "web", engine: "parallel", max_results: 7 }], [{ id: "web", max_results: 7 }]]);
 	});
 
 	it("surfaces HTTP failures from the plugin transport", async () => {
