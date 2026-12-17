@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve PDF downloads when the browser reconnects to a tab ([#23241](https://github.com/can1357/oh-my-pi/pull/23241) by [@nikimagic](https://github.com/nikimagic)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
