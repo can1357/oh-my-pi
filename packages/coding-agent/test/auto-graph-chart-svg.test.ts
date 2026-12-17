@@ -2289,6 +2289,70 @@ describe("chart width", () => {
 		}
 	});
 
+	it("preserves distinguishing suffixes in fitted heatmap row labels", () => {
+		const services = [1, 2, 3, 4, 5, 6].map(pool => `production-worker-pool-0${pool}`);
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3", "M4"],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const service of services) expect(wide).toContain(`>${service}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const labels = [...svg.matchAll(/<text ([^>]*)>(prod[^<]*)<\/text>/g)].map(([, attrs, content]) => ({
+			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+			content: content!,
+		}));
+		expect(labels).toHaveLength(6);
+		expect(new Set(labels.map(label => label.content)).size).toBe(6);
+		for (const [at, label] of labels.entries()) {
+			const width = [...label.content].reduce((sum, char) => sum + (char === "…" ? 1 : 0.64), 0) * 13;
+			expect(label.x + width).toBeLessThanOrEqual(320);
+			expect(label.content.endsWith(`0${at + 1}`)).toBe(true);
+		}
+	});
+
+	it("aligns status-matrix headings with their dots on caller-supplied stacked charts", () => {
+		const services = Array.from({ length: 4 }, (_, row) => `A very long service name for stacked worker ${row}`);
+		const table = analyzeTable(
+			["Service", "Setup", "Work", "Cleanup", "Total"],
+			[
+				["100000 ms", "200000 ms", "300000 ms", "600000 ms"],
+				["150000 ms", "250000 ms", "400000 ms", "800000 ms"],
+				["120000 ms", "300000 ms", "280000 ms", "700000 ms"],
+				["180000 ms", "320000 ms", "500000 ms", "1000000 ms"],
+			].map((values, row) => [services[row]!, ...values]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			matrix: [
+				{ name: "Layout", statuses: services.map((_, row) => (row % 2 === 0 ? "good" : "bad")) },
+				{ name: "ABI", statuses: services.map((_, row) => (row % 2 === 0 ? "bad" : "good")) },
+			],
+		};
+		for (const width of [320, 720]) {
+			const svg = renderChartSvg(spec, { width });
+			const headings = [...svg.matchAll(/<text ([^>]*)>(Layout|ABI)<\/text>/g)].map(([, attrs, content]) => ({
+				x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+				content: content!,
+			}));
+			const dots = [
+				...svg.matchAll(/<circle cx="([\d.]+)" cy="[\d.]+" r="4.5" fill="var\(--(?:success|error)\)"/g),
+			].map(([, cx]) => Number(cx));
+			expect(dots.length).toBeGreaterThanOrEqual(2);
+			expect(Math.abs(headings.find(heading => heading.content === "Layout")!.x - dots[0]!)).toBeLessThan(0.2);
+			expect(Math.abs(headings.find(heading => heading.content === "ABI")!.x - dots[services.length]!)).toBeLessThan(
+				0.2,
+			);
+		}
+	});
+
 	it("fits an interior line peak callout to the narrow plot", () => {
 		const table = analyzeTable(
 			["Date", "Buffer retained", "Heap retained"],

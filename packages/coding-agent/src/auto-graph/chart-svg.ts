@@ -1855,6 +1855,7 @@ function drawStacked(spec: RenderSpec): Layer {
 		body: parts.join(""),
 		legend,
 		notes: normalized ? ["% of row total"] : bands.length > 1 ? ["scaled per group"] : [],
+		labelWidth: labelColumn.width,
 	};
 }
 
@@ -3083,7 +3084,26 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
-	const left = PAD + layout.width + 10;
+	const memberNames = spec.groups?.flatMap(group => group.members) ?? spec.categories;
+	const groupAt: number[] = [];
+	spec.groups?.forEach((group, index) => {
+		for (let member = 0; member < group.members.length; member++) groupAt.push(index);
+	});
+	const rowKey = (lines: readonly string[], at: number) => `${groupAt[at] ?? -1}\n${lines.join("\n")}`;
+	const duplicates = new Map<string, number>();
+	layout.lines.forEach((lines, at) => {
+		const key = rowKey(lines, at);
+		duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
+	});
+	const gridLayout: CategoryLayout = {
+		...layout,
+		lines: layout.lines.map((lines, at) => {
+			if (lines.length !== 1 || !lines[0]!.includes("…") || duplicates.get(rowKey(lines, at)) === 1) return lines;
+			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
+			return [fitMiddleText(memberNames[at]!, layout.width - layout.memberOffset - layout.badges, size)];
+		}),
+	};
+	const left = PAD + gridLayout.width + 10;
 	const count = spec.categories.length;
 	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
 	const perSeries = spec.shading === "series";
@@ -3124,7 +3144,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		shade(series.flatMap(entry => (entry.points[row] ? [entry.points[row]!.value] : []))),
 	);
 	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, spec.width - 2 * PAD + 8, rowHeight));
-	parts.push(categoryLabels(spec, tops, rowHeight, strong, layout));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, gridLayout));
 	// Whether any column printed factors of a reference row, which the header then names.
 	let factorNoted = false;
 	series.forEach((entry, index) => {
@@ -3227,7 +3247,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 			height: bottom + 4,
 			body: parts.join(""),
 			notes: ["scaled per column", ...versus],
-			labelWidth: layout.width,
+			labelWidth: gridLayout.width,
 		};
 	}
 	const logShade = logShaded(all);
@@ -3252,7 +3272,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 					),
 					high: formatValue(Math.max(...all), series[0]!.dim, series[0]!.unit),
 				};
-	return { height: bottom + 4, body: parts.join(""), notes, ramp, labelWidth: layout.width };
+	return { height: bottom + 4, body: parts.join(""), notes, ramp, labelWidth: gridLayout.width };
 }
 
 /** A table of rivals, with written figures above bars that compare within each measure. */
