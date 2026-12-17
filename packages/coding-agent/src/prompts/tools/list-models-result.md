@@ -3,7 +3,7 @@ Your model: {{ activeModel }}
 {% endif %}
 Agents (agent: model it runs on now):
 {% for agent in agents %}
-  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} has no usable model{% endif %}){% elif agent.unavailable %} (its configured model is unavailable){% endif %}
+  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {% if agent.unavailableReason %}{{ agent.pinnedModel }} (pinned; unavailable: {{ agent.unavailableReason }}, spawn fails){% else %}{{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} has no usable model{% endif %}){% elif agent.unavailable %} (its configured model is unavailable){% endif %}{% endif %}
 {% endfor %}
 {% if not agents %}
   (none)

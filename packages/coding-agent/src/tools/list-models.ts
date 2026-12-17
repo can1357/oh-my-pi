@@ -1,9 +1,10 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
 	findOpenRouterRouteVariant,
 	formatModelString,
@@ -17,7 +18,7 @@ import { CHAT_MODEL_ROLE_IDS, isKindRole, roleCandidatePool } from "../config/mo
 import type { Settings } from "../config/settings";
 import listModelsDescription from "../prompts/tools/list-models.md" with { type: "text" };
 import listModelsResultTemplate from "../prompts/tools/list-models-result.md" with { type: "text" };
-import { configuredAgentModels, listSpawnableAgents } from "../task";
+import { configuredAgentModels, isUserTagPinned, listSpawnableAgents } from "../task";
 import {
 	getAgentModelGrants,
 	getPerCallModelAdvertisement,
@@ -50,8 +51,15 @@ export interface ListModelsAgent {
 	model?: string;
 	/** The `@role` alias, when the agent's whole model selector is one. */
 	modelRole?: string;
-	/** The agent configures models, but none is available, so the spawn falls back to the caller's model. */
+	/**
+	 * The agent configures models, but none is available: the spawn falls back to the caller's model,
+	 * or fails when the agent is {@link pinnedModel pinned}.
+	 */
 	unavailable: boolean;
+	/** The selector the user tagged this agent with; it runs or the spawn fails, never the caller's model. */
+	pinnedModel?: string;
+	/** Why the {@link pinnedModel pinned} model cannot run now; present only when it is unavailable. */
+	unavailableReason?: string;
 }
 
 /** A chat model role and the model it resolves to now. */
@@ -119,6 +127,29 @@ function perCallSelectorUnavailableReason(
 	return undefined;
 }
 
+/**
+ * Why the executor refuses a pinned (user-tagged) agent's spawn now, given the model its selector
+ * `resolved` to without a caller fallback: no available model (or none on the `models.offline`
+ * provider), or no usable credentials. `undefined` when the tagged model would run.
+ */
+async function pinnedModelUnavailableReason(
+	resolved: Model | undefined,
+	registry: ModelRegistry,
+	session: ToolSession,
+	allowedProvider: string | null | undefined,
+): Promise<string | undefined> {
+	if (!resolved) {
+		return allowedProvider !== undefined
+			? offlinePerCallModelReason(allowedProvider)
+			: "not an available model; its provider may be signed out or disabled";
+	}
+	// As the executor does: a host that resolves credentials itself is the only judge of them.
+	if (session.getApiKey) return undefined;
+	const key = await registry.getApiKey(resolved);
+	if (key === kNoAuth || isAuthenticated(key)) return undefined;
+	return `no usable credentials; \`/login ${resolved.provider}\` signs the provider in again`;
+}
+
 /** Lists the agents, model roles, and per-call models a subagent spawn may use now. */
 export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListModelsToolDetails> {
 	readonly name = "list_models";
@@ -167,24 +198,42 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			cfgTaskDisabledAgents.get(settings),
 			session.getSessionSpawns() ?? "*",
 		).filter(agent => spawnDenial(session, agent.name) === undefined);
+		const agentModelOverrides = cfgTaskAgentModelOverrides.get(settings);
 		// Mirrors resolveEffectiveSubagentPolicy + runSubprocessOnThisThread for a spawn without a
 		// per-call `model`. Divergences: a spawn that resolves no model retries its patterns once the
 		// child session starts, and offline mode with no model on the caller's provider fails it;
-		// both are listed as falling back to the caller's model.
+		// both are listed as falling back to the caller's model, except for a user-tagged (pinned) agent.
 		const agents = await Promise.all(
 			spawnable.map(async (agent): Promise<ListModelsAgent> => {
-				const { models, modelRole } = configuredAgentModels(agent, settings);
+				const { models, modelRole } = configuredAgentModels(
+					agent,
+					Object.hasOwn(agentModelOverrides, agent.name) ? agentModelOverrides[agent.name] : undefined,
+					settings,
+				);
 				const entry: ListModelsAgent = { name: agent.name, source: agent.source, unavailable: false };
 				if (modelRole) entry.modelRole = modelRole;
 				if (!models) return entry;
+				const pinned = isUserTagPinned(agent, models, sessionAgents);
 				const resolved = await resolveModelOverrideWithAuthFallback(
 					models,
-					activeModelPattern,
+					// A pinned model never falls back to the caller's.
+					pinned ? undefined : activeModelPattern,
 					registry,
 					settings,
 					undefined,
 					{ allowedProvider },
 				);
+				if (pinned) {
+					entry.pinnedModel = models[0];
+					const reason = await pinnedModelUnavailableReason(resolved.model, registry, session, allowedProvider);
+					if (reason === undefined && resolved.model) {
+						entry.model = formatModelStringWithRouting(resolved.model);
+					} else {
+						entry.unavailable = true;
+						entry.unavailableReason = reason;
+					}
+					return entry;
+				}
 				if (resolved.model && !resolved.authFallbackUsed) {
 					entry.model = formatModelStringWithRouting(resolved.model);
 				} else {
@@ -223,7 +272,6 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			activeModel && !advertisement.parentModelWithheld ? parentModelGrantPattern(activeModel) : undefined;
 		// As resolveEffectiveSubagentPolicy does, preflight refuses every per-call `model` for an agent with a
 		// task.agentModelOverrides entry or a session agent pinned by the user's `^model:level` tag.
-		const agentModelOverrides = cfgTaskAgentModelOverrides.get(settings);
 		const perCallCandidates = spawnable.filter(
 			agent => !Object.hasOwn(agentModelOverrides, agent.name) && !hasUserTaggedEffort(agent, sessionAgents),
 		);

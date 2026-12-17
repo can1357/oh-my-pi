@@ -190,18 +190,27 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		options.disabledAgents,
 		options.parentSpawns,
 	);
-	const renderedAgents = filteredAgents.map(agent => ({
-		name: agent.name,
-		description: agent.description,
-		...configuredAgentModels(agent, options.settings),
-		readOnly: isReadOnlyAgent(agent),
-		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-		// `yield` is internal plumbing, never a capability the spawner routes on.
-		tools: agent.tools?.filter(tool => tool !== "yield"),
-		blocking: agent.blocking === true,
-		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
-		structured: !options.structured && agent.structured === true,
-	}));
+	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
+	const renderedAgents = filteredAgents.map(agent => {
+		const configured = configuredAgentModels(
+			agent,
+			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			options.settings,
+		);
+		return {
+			name: agent.name,
+			description: agent.description,
+			...configured,
+			pinned: isUserTagPinned(agent, configured.models, options.sessionAgents),
+			readOnly: isReadOnlyAgent(agent),
+			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
+			blocking: agent.blocking === true,
+			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
+			structured: !options.structured && agent.structured === true,
+		};
+	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -235,11 +244,11 @@ function renderDescription(options: TaskDescriptionOptions): string {
  */
 export function configuredAgentModels(
 	agent: AgentDefinition,
+	override: string | string[] | undefined,
 	settings: Settings,
 ): { models?: string[]; modelRole?: string } {
-	const overrides = cfgTaskAgentModelOverrides.get(settings);
 	const { source, patterns } = resolveEffectiveAgentModelSelection({
-		settingsOverride: Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+		settingsOverride: override,
 		agentModel: agent.model,
 		settings,
 	});
@@ -249,6 +258,19 @@ export function configuredAgentModels(
 	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
 	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
 }
+
+/**
+ * Whether a spawn of `agent` without a per-call `model` dispatches the selector the user tagged it with
+ * (`configuredModels` from {@link configuredAgentModels}): that model runs or the spawn fails, never the caller's model.
+ */
+export function isUserTagPinned(
+	agent: AgentDefinition,
+	configuredModels: readonly string[] | undefined,
+	sessionAgents: readonly AgentDefinition[],
+): boolean {
+	return sessionAgents.includes(agent) && configuredModels?.length === 1 && configuredModels[0] === agent.model?.[0];
+}
+
 /**
  * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
  * rather than mutating the caller's: an in-place edit on a shared/cached AgentToolResult would be a hidden trap.

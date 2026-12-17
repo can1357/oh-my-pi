@@ -320,6 +320,51 @@ describe("list_models", () => {
 		expect(text.split("\n")).toContain("  tagged-now: mock/fast");
 	});
 
+	it("lists a user-tagged agent whose model cannot run as a failed spawn, never the caller's model", async () => {
+		discover();
+		const task = loadBundledAgents().find(agent => agent.name === "task")!;
+		const tag = (name: string, model: string): AgentDefinition => ({
+			...task,
+			name,
+			model: [model],
+			thinkingLevel: undefined,
+		});
+		const signedOut = createMockModel({ id: "big", provider: "other" });
+		const withSignedOut = {
+			...mockRegistry([...chat, signedOut]),
+			getApiKey: async (model: typeof strong) => (model.provider === "other" ? undefined : "key"),
+		};
+		const { text, details } = await listModels(
+			// An operator override replaces the tag's selector and lifts the pin, so `m3` falls back as before.
+			Settings.isolated({ "task.agentModelOverrides": { m3: "mock/missing-model" } }),
+			{
+				registry: withSignedOut as unknown as typeof registry,
+				session: {
+					getSessionAgents: () => [
+						tag("m1", "mock/missing-model"),
+						tag("m2", "other/big"),
+						tag("m3", "other/big"),
+						tag("m4", "mock/fast"),
+					],
+				},
+			},
+		);
+		const lines = text.split("\n");
+		expect(lines).toContain(
+			"  m1: mock/missing-model (pinned; unavailable: not an available model; its provider may be signed out or disabled, spawn fails)",
+		);
+		expect(lines).toContain(
+			"  m2: other/big (pinned; unavailable: no usable credentials; `/login other` signs the provider in again, spawn fails)",
+		);
+		expect(lines).toContain("  m3: your model (its configured model is unavailable)");
+		expect(lines).toContain("  m4: mock/fast");
+		expect(details.agents.find(agent => agent.name === "m2")).toMatchObject({
+			pinnedModel: "other/big",
+			unavailable: true,
+		});
+		expect(details.agents.find(agent => agent.name === "m2")?.model).toBeUndefined();
+	});
+
 	it("omits the agent a spawn refuses as recursion (PI_BLOCKED_AGENT)", async () => {
 		discover();
 		const previous = Bun.env.PI_BLOCKED_AGENT;
