@@ -206,6 +206,26 @@ export const cfgPrewalkEscalateTimeoutMs = register({
 	},
 });
 
+/** `P(prewalk)` a task needs before auto-prewalk arms; the default leans cautious, since a wrong hand-off costs more than a missed one. */
+export const cfgPrewalkAutoThreshold = register({
+	id: "prewalk.autoThreshold",
+	type: "number",
+	default: 0.7,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > 1) {
+			throw new Error("prewalk.autoThreshold must be a probability above 0 and at most 1");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Prewalk",
+		label: "Auto-prewalk threshold",
+		description:
+			"Probability (default 0.70) the judge must give the prewalk route before Auto Prewalk or a subagent's task.agentPrewalkAuto arms a handoff. Lower it to hand off more tasks, raise it to hand off fewer.",
+	},
+});
+
 /** `prewalk.autoTarget` value that hands an `escalate` task back to the model and effort it started on. */
 export const PREWALK_INITIAL_TARGET = "@initial";
 

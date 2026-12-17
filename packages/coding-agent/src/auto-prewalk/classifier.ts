@@ -3,6 +3,7 @@
  * request's expensive reasoning belongs: up front (`prewalk`: the active model plans, the cheap target finishes),
  * throughout (`primary`), or nowhere (`direct`). Not a difficulty classifier (see `auto-thinking/classifier.ts`); it
  * trusts only calibrated native probabilities, so no prompted or on-device model stands in for the native judge.
+ * `prewalk.autoThreshold` sets the bar `P(prewalk)` must reach.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type ChoiceAnswer, judgeQuestions } from "@oh-my-pi/pi-ai";
@@ -13,11 +14,9 @@ import { hasNativeJudge, judgeNatively, type NativeJudgmentDeps } from "../judgm
 import questionFile from "../prompts/judge/auto-prewalk.json" with { type: "json" };
 import { preprocessTinyMessage } from "../tiny/message-preproc";
 import { isLowSignalTitleInput } from "../tiny/text";
+import { cfgPrewalkAutoThreshold } from "../session/settings";
 
 export type PrewalkRoute = "prewalk" | "primary" | "direct";
-
-/** `P(prewalk)` a task needs before auto-prewalk arms: a wrong hand-off costs more than a missed one. */
-export const AUTO_PREWALK_MIN_PROBABILITY = 0.7;
 
 /** A judgment slower than this gives way to the unmodified turn; an optimization never makes the user wait longer. */
 export const AUTO_PREWALK_TIMEOUT_MS = 4000;
@@ -41,7 +40,7 @@ export interface AutoPrewalkDecision {
 	probabilities: Record<PrewalkRoute, number>;
 	/** Concentration of the distribution, 0–1. */
 	confidence: number;
-	/** Whether to arm prewalk: `prewalk` won with `P(prewalk) >= `{@link AUTO_PREWALK_MIN_PROBABILITY}. */
+	/** Whether to arm prewalk: `prewalk` won with `P(prewalk)` at or above `prewalk.autoThreshold`. */
 	arm: boolean;
 }
 
@@ -73,7 +72,10 @@ function buildState(input: AutoPrewalkInput): Record<string, string> {
 	return state;
 }
 
-function toDecision({ choice, probabilities, confidence }: ChoiceAnswer<PrewalkRoute>): AutoPrewalkDecision {
+function toDecision(
+	{ choice, probabilities, confidence }: ChoiceAnswer<PrewalkRoute>,
+	threshold: number,
+): AutoPrewalkDecision {
 	// The judge's wire shape is only checked for answer type upstream; a malformed answer must never arm.
 	const valid = (value: unknown): value is number => typeof value === "number" && value >= 0 && value <= 1;
 	if (!ROUTES.includes(choice) || !valid(confidence) || !ROUTES.every(route => valid(probabilities?.[route]))) {
@@ -88,7 +90,7 @@ function toDecision({ choice, probabilities, confidence }: ChoiceAnswer<PrewalkR
 		route: choice,
 		probabilities,
 		confidence,
-		arm: choice === "prewalk" && probabilities.prewalk >= AUTO_PREWALK_MIN_PROBABILITY,
+		arm: choice === "prewalk" && probabilities.prewalk >= threshold,
 	};
 }
 
@@ -111,5 +113,5 @@ export async function classifyAutoPrewalk(
 		deps,
 		timeoutMs,
 	);
-	return toDecision(answers.route);
+	return toDecision(answers.route, cfgPrewalkAutoThreshold.get(deps.settings));
 }
