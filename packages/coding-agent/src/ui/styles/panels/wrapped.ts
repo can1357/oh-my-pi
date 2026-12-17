@@ -71,17 +71,29 @@ function progressRow(theme: Theme, width: number, count: number, index: number, 
 	return row;
 }
 
-/** The keys line: hints on the left; pause, mute and the card's number on the right. */
+/** The keys line: hints (or the deck's notice) on the left; star, pause, mute and the card's number on the right. */
 function hintsRow(theme: Theme, width: number, deck: WrappedDeck, index: number): string {
 	const key = (k: string, what: string) => `${theme.fg("accent", keyLabel(theme, k))} ${theme.fg("dim", what)}`;
-	const left = [
-		key("left", "back"),
-		key("right", "next"),
-		key("p", deck.paused() ? "play" : "pause"),
-		key("m", deck.muted() ? "unmute" : "mute"),
-		key("escape", "close"),
-	].join(theme.fg("dim", "  ·  "));
-	const state = [deck.paused() ? "❚❚ paused" : "", deck.muted() ? "♪ muted" : "", `${index + 1}/${deck.cards.length}`]
+	const starred = deck.starred();
+	const shown = starred.has(deck.cards[index]!.id);
+	const notice = deck.notice();
+	const left = notice
+		? theme.fg("warning", cleanText(notice))
+		: [
+				key("left", "back"),
+				key("right", "next"),
+				key("p", deck.paused() ? "play" : "pause"),
+				key("m", deck.muted() ? "unmute" : "mute"),
+				key("s", shown ? "unstar" : "star"),
+				key("g", starred.size > 0 ? `save ${starred.size} as gif` : "save gif"),
+				key("escape", "close"),
+			].join(theme.fg("dim", "  ·  "));
+	const state = [
+		shown ? "★" : "",
+		deck.paused() ? "❚❚ paused" : "",
+		deck.muted() ? "♪ muted" : "",
+		`${index + 1}/${deck.cards.length}`,
+	]
 		.filter(Boolean)
 		.join("  ");
 	const right = theme.fg("muted", state);

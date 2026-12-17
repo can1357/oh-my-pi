@@ -7,7 +7,9 @@
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { type JSXNode, type KeyEvent, nativeFeature, nativeSupports } from "@oh-my-pi/pi-tui";
 import { buildWrappedCards, WrappedDeck, wrappedTeaser } from "../../../../modes/view-model/overlays/wrapped";
+import { shortenPath } from "../../../../utils/render-utils";
 import type { MusicHandle } from "../../../../wrapped/music";
+import { saveWrappedGif, shareableReport } from "../../../../wrapped/share";
 import type { OverlayHandle } from "../../../shell/overlays";
 import type { Shell } from "../../../shell/shell";
 import "../../../styles/panels/wrapped";
@@ -46,7 +48,14 @@ function PlainDeck(props: { deck: WrappedDeck }): JSXNode {
 					<text key="h" role="omp.title" text={card.hero} />,
 					<text key="u" text={card.unit} />,
 					<text key="c" wrap="word" tone="muted" text={card.copy} />,
-					<text key="n" tone="muted" text={`${deck.index() + 1} / ${deck.cards.length} · ← → step · esc close`} />,
+					<text
+						key="n"
+						tone="muted"
+						text={
+							deck.notice() ??
+							`${deck.starred().has(card.id) ? "★ " : ""}${deck.index() + 1} / ${deck.cards.length} · ← → step · s star · g save gif · esc close`
+						}
+					/>,
 				];
 			}}
 		</col>
@@ -59,9 +68,25 @@ export function showWrapped(
 	report: WrappedReport,
 	options: ShowWrappedOptions = {},
 ): OverlayHandle {
+	let saving = false;
 	const deck = new WrappedDeck(buildWrappedCards(report), {
 		music: options.music,
 		onClose: () => handle.close(),
+		shareable: new Set(buildWrappedCards(shareableReport(report)).map(card => card.id)),
+		onShare: ids => {
+			if (saving) return;
+			saving = true;
+			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a GIF…`, true);
+			saveWrappedGif(report, ids)
+				.then(
+					file => deck.say(`Saved ${shortenPath(file)} · prompts and project names hidden`),
+					(error: unknown) =>
+						deck.say(`Could not save the GIF: ${error instanceof Error ? error.message : String(error)}`),
+				)
+				.finally(() => {
+					saving = false;
+				});
+		},
 	});
 	const onKey = (key: KeyEvent) => key.kind !== "release" && deck.key(key.id);
 	const view = (): JSXNode => (

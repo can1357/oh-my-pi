@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in the current directory. The GIF leaves out your prompts, session titles and project names; projects appear as Project A, Project B and so on.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
