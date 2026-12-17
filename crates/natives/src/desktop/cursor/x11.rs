@@ -1,7 +1,7 @@
 //! The X11 overlay: an override-redirect ARGB window with an empty input
 //! shape (click-through, never focused) on a composited local display. X11
 //! has no capture exclusion, so the session conceals it before captures.
-//! Wayland offers no global overlay placement: unsupported there.
+//! Wayland sessions with `zwlr_layer_shell_v1` use `cursor/wayland.rs` instead.
 
 use std::{mem::offset_of, os::fd::AsRawFd, sync::LazyLock, time::Duration};
 
@@ -19,7 +19,7 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{CoreResult, Frame, Surface, WINDOWS, sprite};
+use super::super::{CoreResult, Frame, Surface, WINDOWS, sprite};
 use crate::desktop::{DesktopError, viewer};
 
 /// The X server's compositor repaints asynchronously after an unmap; give it
@@ -61,7 +61,7 @@ impl ServerId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct WindowId {
+pub(in crate::desktop::cursor) struct WindowId {
 	server: ServerId,
 	window: u32,
 }
@@ -90,7 +90,7 @@ pub(super) fn available(backend: Option<&str>) -> bool {
 
 pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 	if !x11_session() {
-		return Err(DesktopError::unsupported("the agent cursor needs an X11 session, not Wayland"));
+		return Err(DesktopError::unsupported("the X11 agent cursor requires an X11 session"));
 	}
 	let (conn, root, visual) = Overlay::connect()?;
 	Ok(Box::new(create(conn, root, visual)?))

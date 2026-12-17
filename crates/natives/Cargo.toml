@@ -76,6 +76,9 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["remote_de
 atspi = { version = "=0.30.0", default-features = false, features = ["proxies", "tokio", "wrappers", "zbus"] }
 memmap2 = "0.9.12"
 reis = { version = "=0.7.1", features = ["tokio"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "=0.13.2", features = ["composite", "randr", "render", "res", "screensaver", "shape", "xinput", "xkb", "xtest"] }
 xkeysym = "=0.2.1"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }

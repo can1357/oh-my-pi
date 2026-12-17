@@ -36,7 +36,7 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
-#[path = "x11.rs"]
+#[path = "linux.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
 use platform::WindowId;

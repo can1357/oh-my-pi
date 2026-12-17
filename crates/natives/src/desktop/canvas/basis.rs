@@ -243,6 +243,34 @@ impl Worker {
 			// Placement only: map the logical grid over the whole native window;
 			// never install this geometry in the input/pixel frame map.
 			Ok((FrameGeometry::for_window(&w, width, height), Some(w)))
+		} else if matches!(target, Target::Display(_))
+			&& self
+				.backend()
+				.is_ok_and(|b| b.capabilities().backend == "wayland")
+		{
+			let (frame, window) = self.require_pixel_observation(target, id)?;
+			#[cfg(target_os = "linux")]
+			{
+				let displays = self.backend()?.displays()?;
+				let display_id = match target {
+					Target::Display(key) => key.strip_prefix("display:").unwrap_or(""),
+					_ => "",
+				};
+				let unambiguous = displays
+					.iter()
+					.find(|d| d.id == display_id)
+					.is_some_and(|d| {
+						crate::desktop::linux::wayland::layer::has_unambiguous_output(
+							d.x, d.y, d.width, d.height,
+						)
+					});
+				if !unambiguous {
+					return Err(DesktopError::unsupported(
+						"Wayland display presentation requires a single or unambiguously matched output",
+					));
+				}
+			}
+			Ok((frame, window))
 		} else {
 			self.require_observation(target, id)
 		}
