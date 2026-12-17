@@ -56,6 +56,7 @@ import {
 	claimLocalModelDiscoveryProbe,
 	type ComposedCatalogDescriptor,
 	getModelCacheWriteStats,
+	hasAnyModelCacheRowsForProviders,
 	readComposedCatalog,
 	readComposedCatalogDescriptor,
 	readModelCache,
@@ -1409,12 +1410,38 @@ export class ModelRegistry {
 		}
 		if (pending.size > 0) {
 			const authPoll = this.#pollStartupCacheCredentials();
+			const pendingList = [...pending];
 			const refresh = () =>
-				authPoll.then(() =>
-					this.#refreshRuntimeDiscoveries("offline", pending, {
+				authPoll.then(() => {
+					const hasLoadedOrManaged = pendingList.some(
+						providerId =>
+							this.#runtimeModelManagers.has(providerId) ||
+							this.#cachedStandardModelsByProvider.has(providerId) ||
+							this.#cachedAuthoritativeProviders.has(providerId) ||
+							this.#cachedDiscoverableModels.some(model => model.provider === providerId),
+					);
+					let targetProviders = pending;
+					if (!hasLoadedOrManaged && !hasAnyModelCacheRowsForProviders(pendingList, this.#cacheDbPath)) {
+						// Even with zero SQLite rows, an authenticated (or auth-free) descriptor
+						// can still publish non-bundled offline seed models (e.g. factory-droid).
+						const active = new Set<string>();
+						for (const providerId of pendingList) {
+							if (this.#hasStartupDiscoveryAuth(providerId)) {
+								active.add(providerId);
+								continue;
+							}
+							const descriptor = PROVIDER_DESCRIPTORS.find(d => d.providerId === providerId);
+							if (descriptor && this.#canUseDescriptorWithoutAuth(descriptor)) {
+								active.add(providerId);
+							}
+						}
+						if (active.size === 0) return;
+						targetProviders = active;
+					}
+					return this.#refreshRuntimeDiscoveries("offline", targetProviders, {
 						startup: launch && { launch, revision: this.#startupCacheRevision(), hits: [] },
-					}),
-				);
+					});
+				});
 			const hydration = (launch ? logger.time("hydrateCredentialScopedModelCaches", refresh) : refresh())
 				.catch(error => {
 					logger.debug("credential-scoped model cache hydration failed", {

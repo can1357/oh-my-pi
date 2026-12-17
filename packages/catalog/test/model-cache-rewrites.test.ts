@@ -7,6 +7,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	areModelCacheRowsAbsent,
 	getModelCacheWriteStats,
+	hasAnyModelCacheRowsForProviders,
 	readCacheForHeaderRestore,
 	readModelCache,
 	readModelCaches,
@@ -517,5 +518,20 @@ describe("model cache corruption self-heal", () => {
 		write(Date.now(), ["discovered"], true, ext);
 		expect((await quarantined()).length).toBeGreaterThan(0);
 		expect(readIds(Date.now(), ext)).toEqual(["discovered"]);
+	});
+
+	it("reports whether exact or credential-scoped prefix rows exist without creating a missing db", async () => {
+		const missingPath = path.join(path.dirname(dbPath), "does-not-exist.db");
+		expect(hasAnyModelCacheRowsForProviders(["openrouter", "litellm"], missingPath)).toBe(false);
+		expect(await Bun.file(missingPath).exists()).toBe(false);
+
+		write(1_000, ["a"], true, "anthropic");
+		expect(hasAnyModelCacheRowsForProviders(["openrouter", "litellm"], dbPath)).toBe(false);
+
+		write(1_000, ["b"], true, "openrouter:pseudo-api:abc123");
+		expect(hasAnyModelCacheRowsForProviders(["litellm"], dbPath)).toBe(false);
+		expect(hasAnyModelCacheRowsForProviders(["openrouter", "litellm"], dbPath)).toBe(true);
+		expect(hasAnyModelCacheRowsForProviders(["openrouter"], dbPath)).toBe(true);
+		expect(hasAnyModelCacheRowsForProviders(["open"], dbPath)).toBe(false);
 	});
 });
