@@ -7,6 +7,7 @@ import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-a
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
 import { renderWrappedGif, saveWrappedGif, shareableReport } from "@oh-my-pi/pi-coding-agent/wrapped/share";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
 import { casualReport, day, start } from "./helpers/wrapped-report";
 
 /** A GIF's frames as composited palette indices, each with its delay (ms). */
@@ -284,7 +285,7 @@ describe("saveWrappedGif", () => {
 		const target = path.join(dir.path(), `omp-wrapped-${report.year}.gif`);
 		fs.mkdirSync(target);
 		fs.writeFileSync(path.join(target, "keep"), "x");
-		await expect(saveWrappedGif(report, ["hours"], dir.path())).rejects.toThrow();
+		expect(await rejectionOf(saveWrappedGif(report, ["hours"], dir.path()))).toBeInstanceOf(Error);
 		expect(fs.readdirSync(dir.path())).toEqual([path.basename(target)]);
 		expect(fs.readFileSync(path.join(target, "keep"), "utf8")).toBe("x");
 	});
