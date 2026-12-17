@@ -4663,20 +4663,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else if (transition.kind === "apply") {
 			try {
 				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				this.#applyLandedPlanFastMode(transition.model);
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
 	}
 
+	#applyLandedPlanFastMode(model: Model): void {
+		if (this.planModeEnabled && routedModelsAreEqual(this.session.model, model)) {
+			this.session.applyRoleFastMode("plan");
+		}
+	}
+
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
+		const planSwitch = this.#pendingPlanModelSwitch;
 		this.#pendingModelSwitch = undefined;
 		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
 			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+			if (planSwitch) this.#applyLandedPlanFastMode(pending.model);
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}

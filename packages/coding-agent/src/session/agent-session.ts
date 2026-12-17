@@ -15797,6 +15797,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * retry fallback serves, the primary it stands in for gets it too, since recovery returns to it.
 	 */
 	applyRoleFastMode(role: string): void {
+		// The first PLAN preference can be set while planning, after entry took no snapshot.
+		if (
+			role === "plan" &&
+			this.#planModeState?.enabled &&
+			!this.#prePlanServiceTiers &&
+			this.settings.getRoleSwitchFast(role) !== undefined
+		) {
+			this.#prePlanServiceTiers = this.serviceTierByFamily;
+			const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+			if (entry?.type === "mode_change" && entry.mode === "plan") {
+				this.sessionManager.appendModeChange("plan", {
+					...entry.data,
+					prePlanServiceTier: this.#prePlanServiceTiers,
+				});
+			}
+		}
 		this.#models.applyRoleFastMode(role);
 		const primary = this.#recovery.retryFallbackPrimary();
 		if (primary) this.#models.applyRoleFastMode(role, primary);

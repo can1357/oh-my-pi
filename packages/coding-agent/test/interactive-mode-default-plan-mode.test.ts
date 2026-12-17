@@ -75,6 +75,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			setup: ({ authStorage }) => {
 				cfgStartupQuiet.set(Settings.instance, true);
 				authStorage.keys.setRuntime("anthropic", "test-key");
+				authStorage.keys.setRuntime("openai", "test-key");
 			},
 			session: ({ modelRegistry }) => ({
 				agent: new Agent({
@@ -298,6 +299,28 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		streaming = false;
 		await mode.flushPendingModelSwitch();
 		expect(setModel).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("applies PLAN fast on a cross-family reassignment (deferred: %p)", async deferred => {
+		await createHarness({
+			settings: { modelRoles: { plan: "anthropic/claude-sonnet-4-5" }, modelRoleFast: { plan: true } },
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		let streaming = deferred;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		const switchModel = vi.spyOn(session, "setModelTemporary");
+		session.settings.setModelRole("plan", "openai/gpt-5.5");
+		await Promise.resolve();
+		if (deferred) {
+			expect(session.serviceTierByFamily.openai).toBeUndefined();
+			streaming = false;
+			await mode.flushPendingModelSwitch();
+		} else {
+			await switchModel.mock.results[0]!.value;
+		}
+		expect(session.model?.id).toBe("gpt-5.5");
+		expect(session.serviceTierByFamily.openai).toBe("priority");
 	});
 
 	it("does not enter plan mode when plan.enabled is false", async () => {

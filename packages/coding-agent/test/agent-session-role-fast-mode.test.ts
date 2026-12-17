@@ -110,6 +110,16 @@ describe("role model fast mode", () => {
 		expect(current.serviceTierByFamily.openai).toBe("priority");
 	});
 
+	it("restores standard after the first role-fast preference is enabled on PLAN while planning", () => {
+		const current = createSession({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
+		current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		current.settings.setModelRoleFast("plan", true);
+		current.applyRoleFastMode("plan");
+		expect(current.serviceTierByFamily.openai).toBe("priority");
+		current.setPlanModeState(undefined);
+		expect(current.serviceTierByFamily.openai).toBeUndefined();
+	});
+
 	it("keeps a tier change made during plan mode when no role-fast preference is configured", async () => {
 		const current = createSession({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
 		current.setFastMode(true);
