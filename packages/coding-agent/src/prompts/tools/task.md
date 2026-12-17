@@ -24,11 +24,10 @@ BLOCKING agents return inline.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
 {% if asyncEnabled %}
-- `wake`: when background results reach you.
-  - `"each"` (default): every result wakes you as it lands. Use when each result is actionable alone: verify or integrate one slice while others run, or start the next step on the first finisher.
-  - `"all"`: a result that lands waits briefly for its siblings (a slow one does not hold the rest back), then they deliver as one follow-up; `wait` returns with the batch. Use when you act only on the set: scouts or reviewers whose findings you merge, competing designs you compare, slices you verify together at the join.
-  - Test: if one result alone would get only "noted, waiting on the others", use `"all"`.
-  - Top level sets the call default; a `tasks[]` item's `wake` overrides it (e.g. `"each"` for the one result that unblocks you).
+- `wake`: `"each"` (default) delivers results as they land; `"all"` holds each briefly for its siblings (a slow one never holds the rest), then delivers them as one follow-up, and `wait` returns the batch.
+  - `"each"`: each result actionable alone (integrate a slice while others run; act on the first finisher).
+  - `"all"`: you act only on the set (merge scout or reviewer findings, compare designs, verify slices at the join). One result alone would get only "noted, waiting on the others" → `"all"`.
+  - Top level: call default; a `tasks[]` item's `wake` overrides it (e.g. `"each"` for the result that unblocks you).
 {% endif %}
 {% endif %}
 {% if steps %}
