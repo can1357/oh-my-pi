@@ -1,5 +1,4 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
 	type ChoiceField,
 	type FormBlock,
@@ -9,6 +8,13 @@ import {
 	spansText,
 	type TextField,
 } from "./parse";
+
+// RPC hosts bundle this module for Node to build form answers the way omp does, so it
+// avoids pi-tui, whose sanitizer pulls in the pi-utils root and with it Bun-only code.
+/** Every whitespace run (line breaks and tabs included) collapsed to one space, trimmed. */
+function flattenLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
 
 /**
  * Submitted value of one control: text, a number for `number`/`range` inputs, a group's checked values, or a
