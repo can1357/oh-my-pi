@@ -10,6 +10,7 @@
 
 ### Changed
 
+- `/login` lists **Stencil** first, without the "(invite only)" suffix
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
 
 ## [19.7.1] - 2026-12-17
