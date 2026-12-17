@@ -73,6 +73,7 @@ function fakeDaemon(
 		build?: string;
 		units?: UnitSnapshot[];
 		keepGate?: Promise<void>;
+		openGate?: Promise<void>;
 		unknownBuild?: boolean;
 	} = {},
 ): FakeDaemon {
@@ -133,6 +134,7 @@ function fakeDaemon(
 		},
 		open: async (request: OpenRequest) => {
 			openRequests.push(request);
+			await options.openGate;
 			const keepLoaded =
 				request.params !== null &&
 				typeof request.params === "object" &&
@@ -211,6 +213,7 @@ function startClient(options?: {
 	build?: string;
 	units?: UnitSnapshot[];
 	keepGate?: Promise<void>;
+	openGate?: Promise<void>;
 	unknownBuild?: boolean;
 }): SttClient {
 	if (options) fake = fakeDaemon(options);
@@ -435,6 +438,22 @@ describe("speech worker host", () => {
 		} finally {
 			envSpy.mockRestore();
 		}
+	}, 30_000);
+
+	it("does not send a queued warm request aborted while its open is pending", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ openGate: gate.promise });
+		const abort = new AbortController();
+		const warm = client
+			.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal })
+			.catch(() => false);
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await nextTurn();
+		expect(fake.openRequests).toHaveLength(1);
+		abort.abort();
+		gate.resolve();
+		for (let i = 0; i < 4; i++) await nextTurn();
+		expect(fake.tunnels[0]?.headers ?? []).toHaveLength(0);
+		expect(await warm).toBe(false);
 	}, 30_000);
 
 	it("serializes sends behind a pending keep-policy alignment so stream frames stay in order", async () => {
