@@ -102,6 +102,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
+import { liveDeviceSettingOptions } from "../../live/devices";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
@@ -339,7 +340,12 @@ export class SelectorController {
 	 * whatever `tui.mouse` says for the session underneath.
 	 */
 	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
-		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any", blockUnderlyingFocus: true });
+		// Tern draws a menu as a sheet beside or over the session, which hides it only when modal.
+		return this.ctx.shell.overlays.show(view, {
+			...options,
+			mouse: "any",
+			blockUnderlyingFocus: !this.ctx.shell.native(),
+		});
 	}
 
 	/**
@@ -521,7 +527,10 @@ export class SelectorController {
 							context: {
 								availableThinkingLevels: [...this.ctx.session.getAvailableThinkingLevels()],
 								availableThemes,
-								runtimeOptions: new Map([[cfgTodoBackend.id, this.#todoBackendOptions()]]),
+								runtimeOptions: new Map([
+									[cfgTodoBackend.id, this.#todoBackendOptions()],
+									...liveDeviceSettingOptions(),
+								]),
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
@@ -780,6 +789,10 @@ export class SelectorController {
 					target.setText(text);
 				},
 				onCancel: done,
+				schedule: (run, ms) => {
+					const timer = setTimeout(run, ms);
+					return () => clearTimeout(timer);
+				},
 			}),
 		);
 	}

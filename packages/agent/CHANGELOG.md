@@ -2,23 +2,21 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Breaking Changes
 
-- `AppendOnlyContextManager` and `InheritedToolDescriptions` have been removed; pin tool specs with `Agent.commitWireTools()` instead.
+- Removed `AppendOnlyContextManager` and `InheritedToolDescriptions`. Use `Agent.commitWireTools()` to pin the tool definitions sent to model providers.
 
 ### Added
 
-- `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
-- `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
-- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate; the loop callback receives the provider context the request is built from.
+- Added `WireTools` to manage the tool definitions sent with model requests. Use the `Agent` methods `commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()`, and `adoptWireTools()` to pin, carry forward, preview, restore, and inherit tool definitions, respectively. Compare committed request settings with `wireToolsHash`, `systemPromptHash`, `wireModelKey`, and `sameToolSchemas`.
+- Added `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` to observe model requests as they are handed to the provider, after the before-model-call gate. The loop callback also receives the provider context used to build the request.
 
 ### Fixed
 
-- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result is delivered after the conversation instead of replacing the placeholder that request sent.
-
-### Fixed
-
-- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz))
+- Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
+- Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.6.1] - 2026-12-14
 

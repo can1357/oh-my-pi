@@ -213,6 +213,19 @@ const isPicture: Check = v =>
 	"data" in v &&
 	isString(v.data);
 
+/** `audio-endpoints` entries: `{ id, label }` each. */
+const isAudioEndpoints: Check = v =>
+	Array.isArray(v) &&
+	v.every(
+		entry =>
+			typeof entry === "object" &&
+			entry !== null &&
+			"id" in entry &&
+			isId(entry.id) &&
+			"label" in entry &&
+			isString(entry.label),
+	);
+
 /**
  * Check each event before exposing it to typed listeners. Where the same tag has two
  * shapes, a present discriminator (`open`, `text`, `comment`) picks the downstream
@@ -251,9 +264,13 @@ const EVENT_SHAPES = {
 	edit: [{ ...UI, from: isNumber, to: isNumber, text: isString, cursor: isNumber, len: isNumber }],
 	undo: [UI],
 	send: [{ ...UI, text: isString }],
+	hold: [{ ...UI, key: isString, on: isBoolean }],
 	focus: [UI],
 	error: [{ sf: optional(isId), s: optional(isNumber), op: optional(isNumber), msg: isString }],
 	gone: [{ sf: optional(isId), ids: isStrings }],
+	"audio-endpoints": [{ endpoints: isAudioEndpoints, active: optional(isId) }],
+	"live-levels": [{ call: isId, input: isNumber, output: isNumber }],
+	"live-ended": [{ call: isId, error: optional(isString) }],
 } satisfies { [K in TspEvent["ev"]]: readonly EventShape<Extract<TspEvent, { ev: K }>>[] };
 
 function matches(value: Json, shape: Shape): boolean {
@@ -276,6 +293,10 @@ export type TspHelloReply = Extract<TspReply, { r: "hello" }>;
 const REPLY_SHAPES: Readonly<Record<string, Shape>> = {
 	hello: { v: isNumber, term: isString, kinds: isStrings, features: optional(isStrings) },
 	blobs: { have: isStrings },
+	"live-offer": { call: isId, sdp: optional(isString), error: optional(isString) },
+	"live-answer": { call: isId, error: optional(isString) },
+	"live-mute": { call: isId, error: optional(isString) },
+	"live-close": { call: isId },
 };
 
 /** Decode an `r` body; null when malformed or unknown. */
@@ -291,9 +312,12 @@ export interface TspHelloOptions {
 	/** Program name. Default `omp`. */
 	readonly app?: string;
 	readonly ver?: string;
-	/** Program features. Default `edit`, `undo`, `send`. */
+	/** Program features. Default {@link DEFAULT_HELLO_FEATURES}. */
 	readonly features?: readonly string[];
 }
+
+/** Features a program advertises unless it names its own. */
+export const DEFAULT_HELLO_FEATURES: readonly string[] = ["edit", "undo", "send"];
 
 /** The `hello` query as an APC string (the driver may send it with its startup probes). */
 export function encodeHelloQuery(options: TspHelloOptions = {}): string {
@@ -301,7 +325,7 @@ export function encodeHelloQuery(options: TspHelloOptions = {}): string {
 		q: "hello",
 		v: [TSP_VERSION],
 		app: options.app ?? "omp",
-		features: options.features ?? ["edit", "undo", "send"],
+		features: options.features ?? DEFAULT_HELLO_FEATURES,
 		...(options.ver === undefined ? {} : { ver: options.ver }),
 	};
 	return encodeTspJson("q", query);

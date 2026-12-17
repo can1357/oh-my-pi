@@ -12,7 +12,10 @@ use napi::{
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
-use omp_voice::audio::{CaptureStream, PlaybackState, PlaybackStream};
+use omp_voice::{
+	audio::{CaptureOptions, CaptureStream, PlaybackState, PlaybackStream},
+	device,
+};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +32,7 @@ type OpenResult = std::result::Result<CaptureStream, String>;
 
 struct OpenRequest {
 	sample_rate: u32,
+	options:     CaptureOptions,
 	callback:    CallbackSlot,
 	cancelled:   CancellationToken,
 	done:        oneshot::Sender<OpenResult>,
@@ -54,11 +58,11 @@ static OPENER: LazyLock<std::result::Result<mpsc::Sender<OpenRequest>, String>> 
 	});
 
 fn open_requested(request: OpenRequest) {
-	let OpenRequest { sample_rate, callback, cancelled, done } = request;
+	let OpenRequest { sample_rate, options, callback, cancelled, done } = request;
 	if cancelled.is_cancelled() {
 		return;
 	}
-	let started = CaptureStream::start(sample_rate, move |samples| {
+	let started = CaptureStream::start(sample_rate, options, move |samples| {
 		if let Some(on_audio) = callback.lock().as_ref() {
 			on_audio
 				.call(Ok(Float32Array::new(samples.to_vec())), ThreadsafeFunctionCallMode::NonBlocking);
@@ -78,8 +82,58 @@ fn open_requested(request: OpenRequest) {
 	}
 }
 
-/// Default-microphone capture converted to mono `f32` at the requested sample
-/// rate.
+/// One host audio endpoint.
+#[napi(object)]
+pub struct AudioDevice {
+	/// Backend-stable id to open the device by: the `CoreAudio` UID on macOS,
+	/// the WASAPI endpoint id on Windows, `pulse:<name>` or `alsa:<name>` on
+	/// Linux.
+	pub id:         String,
+	/// Human-readable name.
+	pub name:       String,
+	/// Whether this is the system default for its direction.
+	pub is_default: bool,
+}
+
+impl From<device::AudioDevice> for AudioDevice {
+	fn from(device: device::AudioDevice) -> Self {
+		Self { id: device.id, name: device.name, is_default: device.is_default }
+	}
+}
+
+/// The host's microphones and speakers.
+#[napi(object)]
+pub struct AudioDevices {
+	/// Capture devices, the system default marked.
+	pub inputs:  Vec<AudioDevice>,
+	/// Playback devices, the system default marked.
+	pub outputs: Vec<AudioDevice>,
+}
+
+/// List the host's microphones and speakers. Ids open devices through
+/// `AudioCapture.open`'s `deviceId` and `LiveWebRtcPeer`'s `outputDeviceId`.
+#[napi]
+pub fn list_audio_devices() -> Result<AudioDevices> {
+	let list = |devices: omp_voice::VoiceResult<Vec<device::AudioDevice>>| {
+		devices
+			.map(|devices| devices.into_iter().map(AudioDevice::from).collect())
+			.map_err(Error::from_reason)
+	};
+	Ok(AudioDevices {
+		inputs:  list(device::list_inputs())?,
+		outputs: list(device::list_outputs())?,
+	})
+}
+
+/// Options for `AudioCapture.open`.
+#[napi(object)]
+pub struct AudioCaptureOptions {
+	/// Microphone id from `listAudioDevices().inputs`; unset captures from the
+	/// system default. An unknown id fails the open with an error naming it.
+	pub device_id: Option<String>,
+}
+
+/// Microphone capture converted to mono `f32` at the requested sample rate.
 #[napi]
 pub struct AudioCapture {
 	stream: Mutex<Option<CaptureStream>>,
@@ -87,8 +141,9 @@ pub struct AudioCapture {
 
 #[napi]
 impl AudioCapture {
-	/// Start opening the default microphone, which delivers low-latency mono
-	/// PCM chunks to `onAudio` once open.
+	/// Start opening a microphone (`options.deviceId`, else the system
+	/// default), which delivers low-latency mono PCM chunks to `onAudio` once
+	/// open.
 	///
 	/// The device opens off the JS thread, one open at a time: the OS can hold
 	/// a capture start indefinitely (macOS does while a microphone permission
@@ -99,7 +154,9 @@ impl AudioCapture {
 		sample_rate: u32,
 		#[napi(ts_arg_type = "(error: Error | null, samples: Float32Array) => void")]
 		on_audio: CaptureCallback,
+		options: Option<AudioCaptureOptions>,
 	) -> Result<AudioCaptureOpening> {
+		let options = CaptureOptions { device: options.and_then(|options| options.device_id) };
 		let opener = OPENER
 			.as_ref()
 			.map_err(|error| Error::from_reason(error.clone()))?;
@@ -109,6 +166,7 @@ impl AudioCapture {
 		opener
 			.send(OpenRequest {
 				sample_rate,
+				options,
 				callback: Arc::clone(&callback),
 				cancelled: cancelled.clone(),
 				done,

@@ -188,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
