@@ -5,6 +5,7 @@ provider "cline-pass" {
 	env "CLINE_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="ClinePass" allow-unauthenticated=#true
+	reported-usage-cost "cost-plus-byok"
 
 	// Replaces the Cline Pass wire-model-id dispatch branch.
 	wire-model-id-mode "cline-pass"

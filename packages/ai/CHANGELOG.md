@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM sessions now record the request cost reported by the proxy, including for routing aliases without catalog prices ([#23254](https://github.com/can1357/oh-my-pi/issues/23254)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

@@ -15,6 +15,7 @@ provider "openrouter" {
 	// successful fetch therefore replaces bundled chat rows.
 	dynamic-models-authoritative #true
 	discovery label="OpenRouter" allow-unauthenticated=#true
+	reported-usage-cost "cost-plus-byok"
 	kind-apis {
 		embedding "openai-embeddings"
 		image "openrouter-images"
