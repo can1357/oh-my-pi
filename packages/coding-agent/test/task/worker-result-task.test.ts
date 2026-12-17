@@ -32,6 +32,8 @@ import {
 	mockCreateAgentSession,
 	sessionEvents,
 	taskResult,
+	taskSession,
+	taskText,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
 
@@ -54,20 +56,7 @@ const blocked = {
 };
 
 function createSession(settings: Record<string, unknown>, manager?: AsyncJobManager): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(settings),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getAgentId: () => "ParentA",
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
-}
-
-function firstText(result: { content: Array<{ type: string; text?: string }> }): string {
-	const content = result.content.find(part => part.type === "text");
-	return content?.type === "text" ? (content.text ?? "") : "";
+	return taskSession(settings, { getAgentId: () => "ParentA", asyncJobManager: manager });
 }
 
 /** Runs `sent` through the agent loop's argument validation, then the yield tool: the report must arrive unhealed and be refused. */
@@ -147,7 +136,7 @@ describe("task workerResult request validation", () => {
 		const tool = await TaskTool.create(createSession({ "task.batch": false }));
 		const result = await tool.execute("tc-refuse", params as TaskParams);
 		expect(result.isError).toBe(true);
-		expect(firstText(result)).toContain(message);
+		expect(taskText(result)).toContain(message);
 		expect(run).not.toHaveBeenCalled();
 	});
 
@@ -156,7 +145,7 @@ describe("task workerResult request validation", () => {
 		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("Plain"));
 		const tool = await TaskTool.create(createSession({ "task.batch": false, "task.structured": true }));
 		const result = await tool.execute("tc-mention", { ...base, outputSchema: schema } as TaskParams);
-		expect(firstText(result)).not.toContain("reserved");
+		expect(taskText(result)).not.toContain("reserved");
 		expect(run).toHaveBeenCalled();
 	});
 
@@ -170,7 +159,22 @@ describe("task workerResult request validation", () => {
 				{ name: "Beta", ...base, workerResult: "status", outputSchema: { type: "object" } },
 			],
 		} as TaskParams);
-		expect(firstText(result)).toContain("Task 2 (`Beta`) sets both");
+		expect(taskText(result)).toContain("Task 2 (`Beta`) sets both");
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("refuses a top-level workerResult on a batch instead of dropping it", async () => {
+		const run = vi.spyOn(executorModule, "runSubprocess");
+		const tool = await TaskTool.create(createSession({ "task.batch": true }));
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "tc-root-report",
+			name: tool.name,
+			arguments: { context: "Shared.", workerResult: { lean4: "False" }, tasks: [{ name: "Alpha", ...base }] },
+		});
+		const result = await tool.execute("tc-root-report", args as TaskParams);
+		expect(result.isError).toBe(true);
+		expect(taskText(result)).toContain("tasks[].workerResult");
 		expect(run).not.toHaveBeenCalled();
 	});
 
@@ -188,7 +192,7 @@ describe("task workerResult request validation", () => {
 		});
 		const result = await tool.execute("tc-undeclared", args as TaskParams);
 		expect(result.isError).toBe(true);
-		expect(firstText(result)).toContain(message);
+		expect(taskText(result)).toContain(message);
 		expect(run).not.toHaveBeenCalled();
 	});
 });
