@@ -28,7 +28,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -166,6 +166,31 @@ describe("executeBash", () => {
 		resetSettingsForTest();
 		vi.restoreAllMocks();
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const started = path.join(tempDir, "started");
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (fs.existsSync(started)) {
+				// Simulate a native event landing after the first revision probe.
+				if (++probes === 1) return seq - 1;
+				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			}
+			return seq;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
 	});
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {

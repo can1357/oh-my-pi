@@ -202,6 +202,14 @@ describe("styles", () => {
 		expect(cells("```madeup\nconst a = 1;\n```")[1]![2]!.fg).toBe("");
 	});
 
+	it("draws a commit chip in link color and other code spans in code color", () => {
+		const row = cells("[l](https://x) `f474651040` `abcdefg`", 60)[0]!;
+		const link = row[0]!.fg;
+		// `l (https://x) ` is 14 cells; the chip's glyph and no-break space come before the hash.
+		expect([row[16]!.fg, row[27]!.fg]).toEqual([link, cells("`abcdefg`")[0]![0]!.fg]);
+		expect(link).not.toBe(row[27]!.fg);
+	});
+
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {
 		expect(cells("~~gone~~")[0]![0]!.strike).toBe(true);
 		const swatch = cells("#3366cc", 20)[0]!;
