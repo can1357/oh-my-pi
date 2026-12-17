@@ -5,6 +5,7 @@
 ### Added
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - The plan-mode prompt says to collect or cancel running background agents and jobs before proposing a plan, because approving with a fresh context cancels them ([#23081](https://github.com/can1357/oh-my-pi/pull/23081) by [@nick-maderight](https://github.com/nick-maderight)).
