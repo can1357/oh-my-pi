@@ -2354,6 +2354,76 @@ describe("RelayBridge downloads", () => {
 		});
 	});
 
+	it.each(["cancel", "disconnect", "late disarm"])(
+		"drops a pending filename on %s during the attribution grace period",
+		async reason => {
+			const { bridge, ext } = relay(
+				[tab({ tabId: 1, url: "https://bank.example/statements" })],
+				{},
+				{ downloadsProtocol: 2 },
+			);
+			const [, id] = await driveTab(bridge, ext, 1);
+			await arm(bridge, id, 1, { wait: true, filename: "statement.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			if (reason === "disconnect") bridge.cdpClosed(id);
+			else {
+				await fromExt(bridge, ext, {
+					t: "detached",
+					tabId: 1,
+					reason: reason === "cancel" ? "canceled_by_user" : "target_closed",
+				});
+				if (reason === "late disarm") await arm(bridge, id, 1, { armed: false });
+			}
+			await fromExt(bridge, ext, { t: "download", download: item(21) });
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).not.toContain("statement.pdf");
+			expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
+		},
+	);
+
+	it("keeps a second tab's filename when the first wait is canceled", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://other.example/" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [, first] = await driveTab(bridge, ext, 1);
+		const [, second] = await driveTab(bridge, ext, 2);
+		await arm(bridge, first, 1, { wait: true, filename: "statement.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await arm(bridge, second, 2, { wait: true, filename: "other.pdf" });
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		await fromExt(bridge, ext, { t: "download", download: item(22), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(23), tabId: 2 });
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([
+			[22, undefined],
+			[23, "other.pdf"],
+		]);
+	});
+
+	it.each(["detached", "connected"])(
+		"keeps the replacement worker's filename when the previous %s socket closes",
+		async phase => {
+			const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+			const [, old] = await driveTab(bridge, ext, 1);
+			await arm(bridge, old, 1, { wait: true, filename: "old.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			if (phase === "detached") await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+			await ack(bridge, ext, "nameDownloads");
+			const [, next] = client(bridge, pageId(1));
+			await arm(bridge, next, 1, { wait: true, filename: "new.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			await arm(bridge, old, 1, { armed: false });
+			bridge.cdpClosed(old);
+			await fromExt(bridge, ext, { t: "download", download: item(24), tabId: 1 });
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).toEqual(["new.pdf"]);
+		},
+	);
+
 	it("lets a waiting tab's site download freely and names the download its wait asked for", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" })],

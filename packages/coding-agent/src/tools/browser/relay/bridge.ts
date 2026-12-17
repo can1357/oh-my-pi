@@ -587,8 +587,8 @@ export class RelayBridge {
 	#realSessionTabs = new Map<string, string>();
 	/** Which driven tab each of Chrome's downloads belongs to. */
 	readonly #downloadOwners = new DownloadAttributor();
-	/** The name (relative to Chrome's download folder) a tab's pending download wait asked for its next download. */
-	readonly #downloadNames = new Map<string, string>();
+	/** Only the connection that requested a filename can release it when its wait ends. */
+	readonly #downloadNames = new Map<string, { connId: number; filename: string }>();
 	/** Instances told to hold Chrome's filename choice for a `nameDownload` (some tab of theirs names downloads). */
 	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
@@ -1270,6 +1270,10 @@ export class RelayBridge {
 		if (!conn) return;
 		this.#conns.delete(connId);
 		this.#downloadOwners.release(connId);
+		for (const tabKey of conn.downloadListeners.keys()) {
+			const tab = this.#tabs.get(tabKey);
+			if (tab) void this.#clearDownloadName(tab, connId);
+		}
 		const letGoAt = Date.now();
 		for (const tabKey of new Set([...conn.claims, ...[...conn.sessions.values()].map(ref => ref.tabKey)])) {
 			if (this.#tabDrivers(tabKey).length === 0) this.#tabsLetGo.set(tabKey, letGoAt);
@@ -2310,7 +2314,12 @@ export class RelayBridge {
 		// another extension's frame (a password manager's inline menu) starts loading in the tab: that tab
 		// stays adoptable and is announced again at once; an attach Chrome refuses still bans it (#ensureAttached).
 		const cancelledByUser = reason === "canceled_by_user";
-		if (cancelledByUser) tab.refuse(USER_CANCEL_REFUSAL, false);
+		if (cancelledByUser) {
+			tab.refuse(USER_CANCEL_REFUSAL, false);
+			// A borrowed tab survives cancellation. Its next download can still be
+			// attributed to it during the grace period, after the wait is gone.
+			void this.#clearDownloadName(tab);
+		}
 		// A user cancel releases the tab's omp-group membership; any other detach keeps it.
 		this.#syncTabGrouping(tab);
 		// Relay-private event, ahead of the sessions' detach: a client driving the tab learns that Chrome
@@ -2344,7 +2353,7 @@ export class RelayBridge {
 		this.#downloadOwners.tabClosed(tabKey);
 		this.#heldTabEvents.delete(tabKey);
 		this.#tabPdfs.delete(tabKey);
-		if (this.#downloadNames.delete(tabKey)) void this.#syncDownloadNaming(tab.instanceId);
+		void this.#clearDownloadName(tab);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
 		tab.overlayMounted = false;
 		this.#retractTab(tab);
@@ -2933,6 +2942,7 @@ export class RelayBridge {
 		const { tab, inst } = found;
 		if (conn.downloadListeners.get(tab.tabKey) === "detached") {
 			// A late disarm must not consume the next worker's queue.
+			void this.#clearDownloadName(tab, conn.id);
 			this.#reply(conn, msg, {});
 			return;
 		}
@@ -2954,9 +2964,13 @@ export class RelayBridge {
 			}
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
-		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
-		if (filename !== undefined) this.#downloadNames.set(tab.tabKey, filename);
-		if (named) await this.#syncDownloadNaming(inst.instanceId);
+		if (filename !== undefined) {
+			this.#downloadNames.set(tab.tabKey, { connId: conn.id, filename });
+			await this.#syncDownloadNaming(inst.instanceId);
+		} else {
+			const cleared = this.#clearDownloadName(tab, conn.id);
+			if (cleared) await cleared;
+		}
 		if (!wait) {
 			this.#reply(conn, msg, {});
 			return;
@@ -3039,6 +3053,14 @@ export class RelayBridge {
 		} catch (err) {
 			this.#log("download naming switch failed", { error: err instanceof Error ? err.message : String(err) });
 		}
+	}
+
+	/** Tab cancellation clears any wait. A late disarm or socket close must spare a replacement's name. */
+	#clearDownloadName(tab: TabState, connId?: number): Promise<void> | undefined {
+		const pending = this.#downloadNames.get(tab.tabKey);
+		if (!pending || (connId !== undefined && pending.connId !== connId)) return;
+		this.#downloadNames.delete(tab.tabKey);
+		return this.#syncDownloadNaming(tab.instanceId);
 	}
 
 	/** Whether `tabKey` is omp's: some connection drives it, or did until a moment ago (a worker swap). */
@@ -3140,7 +3162,7 @@ export class RelayBridge {
 	/** Answer Chrome's filename choice for new download `id`, held while its browser names downloads. */
 	#nameDownload(inst: ExtInstance, id: number, owner: DownloadOwner): void {
 		if (!this.#namingInstances.has(inst.instanceId)) return;
-		const filename = owner.kind === "tab" ? this.#downloadNames.get(owner.tabKey) : undefined;
+		const filename = owner.kind === "tab" ? this.#downloadNames.get(owner.tabKey)?.filename : undefined;
 		// A name is for one download; the wait asks again for the next.
 		if (filename !== undefined && owner.kind === "tab") this.#downloadNames.delete(owner.tabKey);
 		void this.#rpc({ op: "nameDownload", downloadId: id, ...(filename === undefined ? {} : { filename }) }, inst)
