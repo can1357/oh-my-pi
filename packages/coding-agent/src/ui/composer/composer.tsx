@@ -100,7 +100,6 @@ import {
 	subsequenceMatch,
 } from "../../autocomplete/tokens";
 import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
-import { selectKeyId } from "../../config/keybindings/matchers";
 import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser";
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
@@ -2621,7 +2620,19 @@ export class Composer {
 		if (this.#finishJump(key)) return true;
 		const bindings = getKeybindings();
 		const open = this.#completion();
-		const select = open?.items.length ? selectKeyId(key, bindings) : "";
+		// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+		const up = open?.mention !== undefined && nativeRendering();
+		const completionNav = open?.items.length
+			? bindings.matches(key, up ? "tui.select.down" : "tui.select.up")
+				? "prev"
+				: bindings.matches(key, up ? "tui.select.up" : "tui.select.down")
+					? "next"
+					: bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp")
+						? "pagePrev"
+						: bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown")
+							? "pageNext"
+							: undefined
+			: undefined;
 		const vim = this.#vim;
 		if (vim) {
 			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && open) {
@@ -2633,8 +2644,7 @@ export class Composer {
 				this.#provisionalSpace = undefined;
 			}
 			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
-			const navigating = select === "up" || select === "down" || select === "pageUp" || select === "pageDown";
-			if (!navigating && vim.handle(key)) {
+			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
 			}
@@ -2676,14 +2686,12 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
-			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
-			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (select === (up ? "down" : "up")) selected = (open.selected + count - 1) % count;
-			else if (select === (up ? "up" : "down")) selected = (open.selected + 1) % count;
-			else if (select === (up ? "pageDown" : "pageUp"))
+			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
+			else if (completionNav === "next") selected = (open.selected + 1) % count;
+			else if (completionNav === "pagePrev")
 				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (select === (up ? "pageUp" : "pageDown"))
+			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {

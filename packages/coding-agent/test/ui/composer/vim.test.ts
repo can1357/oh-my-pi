@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { formatAtomChip } from "../../../src/atoms";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../src/config/keybindings/keybindings";
 import type { VimMode } from "../../../src/ui/composer";
 import { fixtureProvider, settle } from "./harness";
 import { BACKSPACE, DOWN, ESC, LEFT, UP, VimComposer, vimEditor, walk } from "./vim-harness";
@@ -190,6 +191,35 @@ describe("composer Vim mode", () => {
 			expect(editor.vimMode).toBe("normal");
 			expect(editor.getText()).toBe("/mo");
 			expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
+		});
+
+		it("honors remapped j/k selector bindings in Normal mode without running Vim motions", async () => {
+			const previous = getKeybindings();
+			setKeybindings(KeybindingsManager.inMemory({ "tui.select.down": "j", "tui.select.up": "k" }));
+			try {
+				const commands = ["model", "models"].map(value => ({ label: value, value }));
+				const editor = new VimComposer({ autocomplete: fixtureProvider({ commands, files: [] }) });
+				editor.setVimMode(true);
+				editor.handleInput("/mo");
+				await settle();
+				editor.handleInput(ESC);
+				editor.handleInput(ESC);
+				editor.handleInput("\t");
+				await settle();
+				const env = corpusEnvironment("dark");
+				const cursor = env.theme().symbols.symbol("nav.cursor");
+				const rows = () => paintNode(env, editor.composer.node, 80).rows.map(row => Bun.stripANSI(row));
+				expect(rows()).toContain(`${cursor} model`);
+				editor.handleInput("j");
+				expect(rows()).toContain(`${cursor} models`);
+				editor.handleInput("k");
+				expect(rows()).toContain(`${cursor} model`);
+				expect(editor.vimMode).toBe("normal");
+				expect(editor.getText()).toBe("/mo");
+				expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
+			} finally {
+				setKeybindings(previous);
+			}
 		});
 	});
 
