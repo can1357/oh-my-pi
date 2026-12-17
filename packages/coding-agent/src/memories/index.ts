@@ -704,11 +704,22 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
 			});
 			if (!isMemoryStartupActive(options)) return;
-			await applyConsolidation(memoryRoot, consolidated);
-			if (!isMemoryStartupActive(options)) return;
-			if (heartbeatLostOwnership) {
+			const currentOutputs = listStage1OutputsForGlobal(db, config.maxRawMemoriesForGlobal, cwd);
+			const scopeChanged =
+				currentOutputs.length !== outputs.length ||
+				currentOutputs.some((output, index) => output.threadId !== outputs[index]?.threadId);
+			const ownsClaim = heartbeatGlobalJob(db, {
+				ownershipToken: claim.ownershipToken,
+				leaseSeconds: config.phase2LeaseSeconds,
+				nowSec: unixNow(),
+				cwd,
+			});
+			if (heartbeatLostOwnership || !ownsClaim) {
 				throw new Error("Phase2 lease ownership lost before completion");
 			}
+			if (scopeChanged) throw new Error("Phase2 output scope changed before completion");
+			await applyConsolidation(memoryRoot, consolidated);
+			if (!isMemoryStartupActive(options)) return;
 			const marked = markGlobalPhase2Succeeded(db, {
 				ownershipToken: claim.ownershipToken,
 				newWatermark,
@@ -1679,14 +1690,23 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 
 interface LearnedSection {
 	heading?: string;
+	parents: string[];
 	lines: string[];
 }
 
 function splitLearnedSections(text: string): LearnedSection[] {
-	const sections: LearnedSection[] = [{ lines: [] }];
+	const sections: LearnedSection[] = [{ parents: [], lines: [] }];
+	const parents: Array<{ level: number; heading: string }> = [];
 	for (const line of text.split("\n")) {
-		if (/^#{1,3} /u.test(line)) sections.push({ heading: line, lines: [] });
-		else sections.at(-1)?.lines.push(line);
+		const match = /^(#{1,3}) /u.exec(line);
+		if (match) {
+			const level = match[1].length;
+			while ((parents.at(-1)?.level ?? 0) >= level) parents.pop();
+			sections.push({ heading: line, parents: parents.map(parent => parent.heading), lines: [] });
+			parents.push({ level, heading: line });
+		} else {
+			sections.at(-1)?.lines.push(line);
+		}
 	}
 	return sections;
 }
@@ -1695,9 +1715,14 @@ function mergeLearnedSections(targetText: string, sourceText: string): string {
 	const isLesson = (line: string) => line.trimStart().startsWith("- ");
 	const target = splitLearnedSections(targetText);
 	for (const source of splitLearnedSections(sourceText)) {
-		const existing = target.find(section => section.heading === source.heading);
+		const existing = target.find(
+			section =>
+				section.heading === source.heading &&
+				section.parents.length === source.parents.length &&
+				section.parents.every((heading, index) => heading === source.parents[index]),
+		);
 		if (!existing) {
-			target.push({ heading: source.heading, lines: [...source.lines] });
+			target.push({ heading: source.heading, parents: [...source.parents], lines: [...source.lines] });
 			continue;
 		}
 		// Prepending oldest-to-newest preserves each source section's chronology while

@@ -344,7 +344,7 @@ WHERE t.id = ?
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
 	const scopes = new Map<string, string>();
 	const commonDirs = new Map<string, string | null>();
-	const previousCommonDirs = new Map<string, string | null>();
+	const previousCommonDirs = new Map<MemoryScopeMove, string | null>();
 	const scopeMoves: MemoryScopeMove[] = [];
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
@@ -355,7 +355,6 @@ WHERE t.id = ?
 				commonDirs.set(row.cwd, commonDirOf(row.cwd) ?? null);
 			}
 			const before = stored.get(row.id);
-			if (before) previousCommonDirs.set(row.cwd, before.sourceCommonDir);
 			// The directory the thread recorded is gone (a worktree removed after its sessions were filed under the primary
 			// checkout), so it cannot be re-rooted any more. That is no evidence that the thread changed projects: it keeps the
 			// scope it was filed under. A directory that exists is a project of its own, as after a session's `/move`.
@@ -370,12 +369,14 @@ WHERE t.id = ?
 					: null;
 			if (before) {
 				if (before.cwd !== filedUnder) {
-					scopeMoves.push({
+					const move: MemoryScopeMove = {
 						from: before.cwd,
 						to: filedUnder,
 						source: row.cwd,
 						fromSyntheticScope: before.sourceCwd === row.cwd,
-					});
+					};
+					previousCommonDirs.set(move, before.sourceCommonDir);
+					scopeMoves.push(move);
 				}
 			} else if (row.cwd !== filedUnder) {
 				// The first normalized insertion also carries artifacts left by an older version
@@ -418,7 +419,7 @@ function commonDirOf(cwd: string): string | undefined {
 function wholeScopeMoves(
 	db: Database,
 	moves: MemoryScopeMove[],
-	previousCommonDirs = new Map<string, string | null>(),
+	previousCommonDirs = new Map<MemoryScopeMove, string | null>(),
 ): MemoryScopeMove[] {
 	if (moves.length === 0) return moves;
 	const retained = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
@@ -429,8 +430,8 @@ function wholeScopeMoves(
 		// every retained session in the source scope keeps the project captures there.
 		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
-		const originalSource = previousCommonDirs.has(move.source)
-			? previousCommonDirs.get(move.source)
+		const originalSource = previousCommonDirs.has(move)
+			? previousCommonDirs.get(move)
 			: db
 					.prepare<{ sourceCommonDir: string | null }, [string]>(
 						"SELECT source_common_dir AS sourceCommonDir FROM threads WHERE source_cwd = ? LIMIT 1",
@@ -438,12 +439,11 @@ function wholeScopeMoves(
 					.get(move.source)?.sourceCommonDir;
 		return !rows.some(row => {
 			if (row.sourceCwd === null || row.sourceCommonDir === null) return true;
-			if (row.sourceCwd === move.from) {
-				// An unchanged primary occupant has the same original common dir as the source
-				// worktree. A newly indexed independent owner has a different common dir.
-				return originalSource == null || row.sourceCommonDir === originalSource;
-			}
-			return normalizeScopeCwd(row.sourceCwd) === move.from;
+			if (normalizeScopeCwd(row.sourceCwd) !== move.from) return false;
+			// An unchanged primary occupant has the same original common dir as the source
+			// worktree. A newly indexed independent owner has a different common dir, even
+			// when its session header spells the same Windows path differently.
+			return originalSource == null || row.sourceCommonDir === originalSource;
 		});
 	});
 }
@@ -451,7 +451,7 @@ function wholeScopeMoves(
 function finishScopeMoves(
 	db: Database,
 	moves: MemoryScopeMove[],
-	previousCommonDirs?: Map<string, string | null>,
+	previousCommonDirs?: Map<MemoryScopeMove, string | null>,
 ): MemoryScopeMove[] {
 	const wholeMoves = wholeScopeMoves(db, moves, previousCommonDirs);
 	const retarget = db.prepare(`
@@ -508,14 +508,20 @@ export function clearLessonMigrationGroup(db: Database, moves: MemoryScopeMove[]
  * their first move, which records the cwd they were filed under as their source.
  */
 export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
-	const moves: Array<[from: string, to: string, source: string, storedSource: string | null]> = [];
+	const moves: Array<{
+		from: string;
+		to: string;
+		source: string;
+		storedSource: string | null;
+		sourceCommonDir: string | null;
+	}> = [];
 	const rows = db
-		.prepare<{ cwd: string; sourceCwd: string | null }, []>(
-			"SELECT DISTINCT cwd, source_cwd AS sourceCwd FROM threads",
+		.prepare<{ cwd: string; sourceCwd: string | null; sourceCommonDir: string | null }, []>(
+			"SELECT DISTINCT cwd, source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM threads",
 		)
 		.all();
 	const scopes = new Map<string, string>();
-	for (const { cwd, sourceCwd } of rows) {
+	for (const { cwd, sourceCwd, sourceCommonDir } of rows) {
 		const source = sourceCwd ?? cwd;
 		// As in upsertThreads, a source that is gone cannot be re-rooted and keeps its filing.
 		if (sourceCwd !== null && !fs.existsSync(source)) continue;
@@ -524,7 +530,9 @@ export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
 			scope = normalizeScopeCwd(source);
 			scopes.set(source, scope);
 		}
-		if (scope !== cwd) moves.push([cwd, scope, source, sourceCwd]);
+		if (scope !== cwd) {
+			moves.push({ from: cwd, to: scope, source, storedSource: sourceCwd, sourceCommonDir });
+		}
 	}
 	if (moves.length === 0) return [];
 	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string, string | null]>(`
@@ -532,19 +540,25 @@ SELECT MAX(o.source_updated_at) AS sourceUpdatedAt
 FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
 WHERE t.cwd = ? AND t.source_cwd IS ?
 `);
-	const move = db.prepare("UPDATE threads SET cwd = ?, source_cwd = ? WHERE cwd = ? AND source_cwd IS ?");
+	const move = db.prepare(
+		"UPDATE threads SET cwd = ?, source_cwd = ? WHERE cwd = ? AND source_cwd IS ? AND source_common_dir IS ?",
+	);
 	const tx = db.transaction(() => {
-		for (const [from, to, source, storedSource] of moves) {
+		const previousCommonDirs = new Map<MemoryScopeMove, string | null>();
+		const scopeMoves: MemoryScopeMove[] = [];
+		for (const { from, to, source, storedSource, sourceCommonDir } of moves) {
+			const scopeMove: MemoryScopeMove = { from, to, source, fromSyntheticScope: from !== source };
+			// Keep this row group's identity attached to its move. Another sibling may have
+			// been upserted with the destination repository's identity before this pass.
+			previousCommonDirs.set(scopeMove, sourceCommonDir);
+			scopeMoves.push(scopeMove);
 			const movedOutput = newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? null;
 			const movedWork = movedOutput ?? pendingScopeConsolidation(db, from) ?? null;
-			move.run(to, source, from, storedSource);
+			move.run(to, source, from, storedSource, sourceCommonDir);
 			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
-		return finishScopeMoves(
-			db,
-			moves.map(([from, to, source]) => ({ from, to, source, fromSyntheticScope: from !== source })),
-		);
+		return finishScopeMoves(db, scopeMoves, previousCommonDirs);
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
 	return tx.immediate() as MemoryScopeMove[];

@@ -13,6 +13,7 @@ import {
 	clearMemoryData,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	listPendingLessonMigrations,
 	listStage1OutputsForGlobal,
 	markGlobalPhase2Failed,
 	markGlobalPhase2Succeeded,
@@ -1136,6 +1137,83 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			}
 		},
 	);
+
+	it("preserves each re-keyed row's original repository identity when siblings were re-upserted", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [
+				{ id: "original", updatedAt: 1000, rolloutPath: "/original.jsonl", cwd: source, sourceKind: "cli" },
+			]);
+			const originalCommonDir = db
+				.query<{ source_common_dir: string }, []>("SELECT source_common_dir FROM threads WHERE id = 'original'")
+				.get()?.source_common_dir;
+			if (!originalCommonDir) throw new Error("Original repository identity was not recorded");
+			initRepository(path.join(synthetic, ".git"));
+			db.run("DELETE FROM lesson_migrations");
+			const independentCommonDir = path.join(synthetic, ".git");
+			// A sibling upserted after the destination became independent carries its new identity. Inserting it first makes
+			// the old LIMIT 1 lookup choose that identity instead of the original row's.
+			db.run("UPDATE threads SET source_common_dir = ? WHERE id = 'original'", [independentCommonDir]);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir) VALUES ('moved', 1001, '/moved.jsonl', ?, 'cli', ?, ?)",
+				[expectedScopeKey(synthetic), source, originalCommonDir],
+			);
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir) VALUES ('independent', 1002, '/independent.jsonl', ?, 'cli', ?, ?)",
+				[expectedScopeKey(synthetic), synthetic, independentCommonDir],
+			);
+
+			rekeyStoredThreads(db);
+
+			expect(listPendingLessonMigrations(db)).toEqual([
+				{ from: expectedScopeKey(synthetic), to: expectedScopeKey(source), source },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("recognizes an independent owner whose Windows cwd differs only in spelling", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platform) throw new Error("process.platform descriptor is unavailable");
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		const expand = spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input => input);
+		const db = openMemoryDb(":memory:");
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [
+				{ id: "original", updatedAt: 1000, rolloutPath: "/original.jsonl", cwd: source, sourceKind: "cli" },
+			]);
+			const originalCommonDir = db
+				.query<{ source_common_dir: string }, []>("SELECT source_common_dir FROM threads WHERE id = 'original'")
+				.get()?.source_common_dir;
+			if (!originalCommonDir) throw new Error("Original repository identity was not recorded");
+			initRepository(path.join(synthetic, ".git"));
+			db.run("DELETE FROM lesson_migrations");
+			const independentCommonDir = path.join(synthetic, ".git");
+			const headerSpelling = synthetic.replace("projects", "PROJECTS");
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir) VALUES ('independent', 1001, '/independent.jsonl', ?, 'cli', ?, ?)",
+				[normalizeScopeCwd(synthetic), headerSpelling, independentCommonDir],
+			);
+
+			rekeyStoredThreads(db);
+
+			expect(listPendingLessonMigrations(db)).toEqual([
+				{ from: normalizeScopeCwd(synthetic), to: normalizeScopeCwd(source), source },
+			]);
+			expect(originalCommonDir).not.toBe(independentCommonDir);
+		} finally {
+			closeMemoryDb(db);
+			expand.mockRestore();
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
 
 	it("re-keys the stored rows an older version filed under a worktree's path", () => {
 		const db = openMemoryDb(":memory:");

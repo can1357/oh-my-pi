@@ -964,6 +964,39 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(databaseLesson).toBeGreaterThan(database);
 	});
 
+	it("keeps identical subsection headings under their respective parent headings", async () => {
+		worktree = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		const targetFile = path.join(getMemoryRoot(agentDir, target), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "# Frontend\n## API\n- Frontend API lesson\n");
+		fs.writeFileSync(targetFile, "# Backend\n## API\n- Backend API lesson\n");
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+			worktree,
+			target,
+			worktree,
+		]);
+		try {
+			await migrateLearnedLessons(agentDir, db, [
+				{ from: worktree, to: target, source: worktree, fromSyntheticScope: true },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		const merged = fs.readFileSync(targetFile, "utf8");
+		const backend = merged.indexOf("# Backend\n## API");
+		const frontend = merged.indexOf("# Frontend\n## API");
+		expect(backend).toBeGreaterThanOrEqual(0);
+		expect(frontend).toBeGreaterThan(backend);
+		expect(merged.slice(backend, frontend)).toContain("- Backend API lesson");
+		expect(merged.slice(backend, frontend)).not.toContain("- Frontend API lesson");
+		expect(merged.slice(frontend)).toContain("- Frontend API lesson");
+	});
+
 	it("preserves hand-edited section context when merging lesson files", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -1160,6 +1193,59 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(lessons.slice(0, 2)).toEqual(["- Newest overall", "- Source lesson 99"]);
 		expect(merged).toContain("Source lesson 99");
 		expect(merged).not.toContain("Source lesson 0\n");
+	});
+
+	it("does not apply a returning consolidation after its outputs move to an independent scope", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		fs.writeFileSync(
+			rollout,
+			[
+				{ type: "session", id: "thread-w", cwd: worktree },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+			memoryStorage.enqueueGlobalWatermark(db, updatedAt, path.join(main, "service"));
+		} finally {
+			closeMemoryDb(db);
+		}
+		const synthetic = path.join(main, "service");
+		const memoryRoot = getMemoryRoot(agentDir, synthetic);
+		fs.mkdirSync(memoryRoot, { recursive: true });
+		fs.writeFileSync(path.join(memoryRoot, "MEMORY.md"), "# Original memory\n");
+		fs.writeFileSync(path.join(memoryRoot, "memory_summary.md"), "Original summary\n");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			started.resolve();
+			await release.promise;
+			return answer({ memory_md: "# Stale memory", memory_summary: "Stale summary", skills: [] });
+		});
+
+		const startup = startIn(synthetic, { "memories.minRolloutIdleHours": 1_000_000 });
+		await started.promise;
+		initRepository(path.join(synthetic, ".git"));
+		const rekeyed = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			rekeyStoredThreads(rekeyed);
+		} finally {
+			closeMemoryDb(rekeyed);
+		}
+		release.resolve();
+		await startup;
+
+		expect(fs.readFileSync(path.join(memoryRoot, "MEMORY.md"), "utf8")).toBe("# Original memory\n");
+		expect(fs.readFileSync(path.join(memoryRoot, "memory_summary.md"), "utf8")).toBe("Original summary\n");
 	});
 
 	it.each([
