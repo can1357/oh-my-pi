@@ -138,6 +138,27 @@ export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingS
 	return model.pricingStatus ?? "unknown";
 }
 
+/**
+ * The least expensive of `models` by effective input plus output price, for callers that fall back to any
+ * eligible model. Rows without a rate card rank last (a declared free row prices at 0); when none is priced,
+ * the first model is returned. Ties keep the earlier model.
+ */
+export function pickCheapestModel<T extends Pick<Model<Api>, "cost" | "pricingStatus">>(
+	models: readonly T[],
+): T | undefined {
+	let cheapest: T | undefined;
+	let cheapestPrice = Number.POSITIVE_INFINITY;
+	for (const model of models) {
+		if (getModelPricingStatus(model) === "unknown") continue;
+		const { input, output } = getEffectiveTokenCost(model.cost);
+		if (input + output < cheapestPrice) {
+			cheapest = model;
+			cheapestPrice = input + output;
+		}
+	}
+	return cheapest ?? models[0];
+}
+
 /** Factory Droid credit rate in force at a time, and the next dated change to it. */
 export interface FactoryDroidCreditRate {
 	rate: number;
