@@ -406,10 +406,9 @@ function finishScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMo
 
 export function listPendingLessonMigrations(db: Database): MemoryScopeMove[] {
 	return db
-		.prepare<
-			{ sourceScope: string; targetScope: string; sourceCwd: string },
-			[]
-		>("SELECT source_scope AS sourceScope, target_scope AS targetScope, source_cwd AS sourceCwd FROM lesson_migrations")
+		.prepare<{ sourceScope: string; targetScope: string; sourceCwd: string }, []>(
+			"SELECT source_scope AS sourceScope, target_scope AS targetScope, source_cwd AS sourceCwd FROM lesson_migrations",
+		)
 		.all()
 		.map(row => ({ from: row.sourceScope, to: row.targetScope, source: row.sourceCwd }));
 }
@@ -464,7 +463,10 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
-		return finishScopeMoves(db, moves.map(([from, to, source]) => ({ from, to, source })));
+		return finishScopeMoves(
+			db,
+			moves.map(([from, to, source]) => ({ from, to, source })),
+		);
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
 	return tx.immediate() as MemoryScopeMove[];

@@ -1693,7 +1693,9 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 					}),
 				),
 			);
-			const targetPaths = targets.map(move => path.join(getMemoryRootForScope(agentDir, move.to), LEARNED_LESSONS_FILE));
+			const targetPaths = targets.map(move =>
+				path.join(getMemoryRootForScope(agentDir, move.to), LEARNED_LESSONS_FILE),
+			);
 			await withFileLocks([source, ...targetPaths], async () => {
 				const sourceText = await readOptionalText(source);
 				if (sourceText === undefined) {

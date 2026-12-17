@@ -222,7 +222,10 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const updatedAt = Math.floor(Date.now() / 1000) - 120;
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
-			for (const [id, cwd] of [["a", worktree], ["b", other]] as const) {
+			for (const [id, cwd] of [
+				["a", worktree],
+				["b", other],
+			] as const) {
 				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd, sourceKind: "cli" }]);
 				db.run(
 					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
