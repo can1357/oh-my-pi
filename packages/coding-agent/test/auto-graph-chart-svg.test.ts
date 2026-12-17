@@ -917,7 +917,7 @@ describe("chart width", () => {
 
 	describe.each([320, 366, 1300])("at a viewport of %i units", width => {
 		it.each(Object.keys(charts))("lays out %s inside it with finite geometry", kind => {
-			if (kind === "heatmap" && width < 720) {
+			if ((kind === "heatmap" && width < 720) || (kind === "grouped bars" && width === 320)) {
 				expect(() => charts[kind]!({ width })).toThrow(RangeError);
 				return;
 			}
@@ -1628,6 +1628,48 @@ describe("chart width", () => {
 		const width = [...shown!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
 		expect(shown!.x + width).toBeLessThanOrEqual(320);
 		expect(shown!.content.endsWith("…")).toBe(true);
+	});
+
+	it("fits grouped heatmaps within the category gutter split at the default width", () => {
+		const groups = ["Memory management workers", "Production management workers"];
+		const members = [
+			"Maximum memory utilization worker",
+			"Buffer reservation watcher",
+			"Packet routing performance worker",
+		];
+		const table = analyzeTable(
+			["Category", "Process", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			groups.flatMap((group, groupIndex) =>
+				members.map((member, row) => [
+					group,
+					member,
+					...Array.from({ length: 8 }, (_, at) => String(100 + (groupIndex * 3 + row) * 10 + at)),
+				]),
+			),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain("Maximum memory");
+		expect(svg).toContain("Buffer reservation");
+		expect(svg).toContain("Packet routing");
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("rejects grouped value bars that lose their group headings", () => {
+		const groups = ["Production", "Staging"];
+		const members = ["A", "B", "C"];
+		const table = analyzeTable(
+			["Category", "Process", "Latency"],
+			groups.flatMap((group, groupIndex) =>
+				members.map((member, row) => [group, member, `${100 + (groupIndex * 3 + row) * 100} ms`]),
+			),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const name of [...groups, ...members]) expect(wide).toContain(`>${name}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
 	});
 
 	it("renders an unbounded missing-value note without quadratic prefix rescanning", () => {

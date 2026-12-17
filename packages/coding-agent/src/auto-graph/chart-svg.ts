@@ -5640,7 +5640,7 @@ function groupedLabelMinimum(spec: RenderSpec): number {
 			),
 		),
 	);
-	return head + LABEL_GAP + member;
+	return Math.min(spec.width * LABEL_COLUMN_SHARE, head + LABEL_GAP + member);
 }
 
 /** Whether a fitted label has no identifier left (empty or an ellipsis alone). */
@@ -5734,12 +5734,14 @@ function refitValueLabels(
 ): CategoryLayout {
 	if (spec.matrix?.length) {
 		const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
-		if (names.length > 0 && column.lines.every(line => line.every(isBlankLabel))) {
+		const missingMembers = names.length > 0 && column.lines.every(line => line.every(isBlankLabel));
+		const missingHeads = Boolean(spec.groups?.length) && column.heads.every(head => head.every(isBlankLabel));
+		if (missingMembers || missingHeads) {
 			const fixed = categoryFixedParts(spec);
 			const room = Math.max(0, column.width - fixed.badges - fixed.matrix);
 			requireChartWidth(
 				spec.width,
-				spec.width + MIN_LABEL_COLUMN - room,
+				spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
 				"this chart's row labels and status matrix",
 			);
 		}
@@ -5768,11 +5770,13 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
-	if (names.length > 0 && lines.every(line => line.every(isBlankLabel))) {
+	const missingMembers = names.length > 0 && lines.every(line => line.every(isBlankLabel));
+	const missingHeads = Boolean(spec.groups?.length) && column.heads.every(head => head.every(isBlankLabel));
+	if (missingMembers || missingHeads) {
 		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
 		requireChartWidth(
 			spec.width,
-			spec.width + MIN_LABEL_COLUMN - room,
+			spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
 			"this chart's category gutter and value rails",
 		);
 	}
