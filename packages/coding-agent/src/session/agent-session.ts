@@ -5455,7 +5455,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (existing >= 0) jobs.splice(existing, 1);
 				const wakeId =
 					frame && matchesJobFrame(ids, frame.partialResult.details) ? runningTaskWakeId(frame) : undefined;
-				jobs.push({ name: event.toolName, ids, current: true, settled: !running || !!settled, wakeId });
+				const activeWake =
+					event.toolName === "task" &&
+					ids.length > 0 &&
+					frame?.toolName === event.toolName &&
+					asyncJobState(frame.partialResult.details) === "running" &&
+					backgroundJobIds(frame.partialResult.details).length > 0 &&
+					matchesJobFrame(ids, frame.partialResult.details);
+				if (activeWake && frame) this.#activeToolExecutionUpdates.set(event.toolCallId, frame);
+				jobs.push({
+					name: event.toolName,
+					ids,
+					current: true,
+					settled: !activeWake && (!running || !!settled),
+					wakeId,
+				});
 				this.#returnedJobCalls.set(event.toolCallId, jobs);
 			}
 		}

@@ -194,6 +194,25 @@ it.each(["early", "late", "returned", "reset"])(
 	},
 );
 
+it.each(["wake", "job-1"])("records wake %s that starts after the completed result was built", wake => {
+	const { session, emit } = setup();
+	const frame = (state: State): AgentEvent => ({
+		type: "tool_execution_update",
+		toolCallId: "task-1",
+		toolName: "task",
+		args: {},
+		partialResult: { ...result(state), details: { async: { state, jobId: wake, jobIds: ["job-1"] } } },
+	});
+	emit({ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} });
+	emit(taskUpdate("completed"), frame("running"), taskEnd("completed"), frame("failed"));
+	expect(
+		session.sessionManager.getEntries().flatMap(entry => {
+			const job = jobResultOf(entry);
+			return job ? [backgroundJobIds(job.result.details)[0]] : [];
+		}),
+	).toEqual([wake]);
+});
+
 it("clears snapshots across a new session", async () => {
 	const { session, emit, cachedIds } = setup();
 	emit(taskUpdate("running", "cached-call"), taskEnd("running", "returned-call"));
