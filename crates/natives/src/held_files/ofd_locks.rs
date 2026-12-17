@@ -85,6 +85,9 @@ struct Locks {
 	lock_fd: c_int,
 	/// SQLite's descriptors of the inode that have issued lock requests.
 	users:   Vec<c_int>,
+	/// Closes of the inode's last users on POSIX locks that have not returned;
+	/// the entry stays while one runs.
+	closing: usize,
 }
 
 static INODES: LazyLock<Mutex<HashMap<Inode, Locks>>> =
@@ -343,6 +346,7 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 				reopen(fd)
 			},
 			users:   Vec::new(),
+			closing: 0,
 		});
 		if !locks.users.contains(&fd) {
 			locks.users.push(fd);
@@ -368,7 +372,7 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 /// SQLite's `close`: the inode's private descriptor closes with the last
 /// descriptor SQLite locked through, releasing its locks as POSIX would.
 extern "C" fn ofd_close(fd: c_int) -> c_int {
-	let (released, posix_inode) = {
+	let (released, posix_inode, posix_entry) = {
 		let mut inodes = INODES.lock();
 		// Read while `fd` still names the inode. This close releases the
 		// process's POSIX locks on it, so the set gives it up after the close.
@@ -378,20 +382,41 @@ extern "C" fn ofd_close(fd: c_int) -> c_int {
 			None
 		};
 		let mut released = None;
-		inodes.retain(|_, locks| {
+		let mut posix_entry = None;
+		inodes.retain(|inode, locks| {
 			let Some(position) = locks.users.iter().position(|&user| user == fd) else {
 				return true;
 			};
 			locks.users.swap_remove(position);
-			if locks.users.is_empty() {
-				released = Some(locks.lock_fd);
-				return false;
+			if !locks.users.is_empty() {
+				return true;
 			}
-			true
+			if locks.lock_fd < 0 {
+				// An inode on POSIX locks keeps its entry until the close
+				// returns, for the same reason as the set below.
+				locks.closing += 1;
+				posix_entry = Some(*inode);
+				return true;
+			}
+			released = Some(locks.lock_fd);
+			false
 		});
-		(released, posix_inode)
+		(released, posix_inode, posix_entry)
 	};
 	let result = real_close(fd);
+	if let Some(inode) = posix_entry {
+		// A first lock during the close joined the entry, or another close of
+		// the inode is still running: either keeps it.
+		let mut inodes = INODES.lock();
+		if let Some(locks) = inodes.get_mut(&inode) {
+			// No entry with closes in flight is removed, so this is the entry
+			// the close counted on; a panic here would abort the process.
+			locks.closing = locks.closing.saturating_sub(1);
+			if locks.users.is_empty() && locks.closing == 0 {
+				inodes.remove(&inode);
+			}
+		}
+	}
 	if let Some(inode) = posix_inode {
 		// Only now are the locks gone: a first lock on the inode before this
 		// stays on POSIX locks instead of conflicting with them.
@@ -452,7 +477,7 @@ mod tests {
 		io::Read,
 		os::fd::{AsRawFd, IntoRawFd},
 		path::PathBuf,
-		sync::atomic::AtomicI32,
+		sync::atomic::{AtomicBool, AtomicI32},
 	};
 
 	use super::*;
@@ -713,6 +738,7 @@ mod tests {
 		// first lock on the inode must not be an OFD lock, which conflicts with
 		// it.
 		let racing = read_write(&path);
+		RACING_RESULT.store(i32::MIN, Ordering::Release);
 		RACING.store(racing.as_raw_fd(), Ordering::Release);
 		REAL_CLOSE.store(close_after_a_racing_lock as *mut c_void, Ordering::Release);
 		ofd_close(read_write(&path).into_raw_fd());
@@ -721,6 +747,132 @@ mod tests {
 
 		ofd_close(racing.into_raw_fd());
 		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn a_first_lock_while_the_last_posix_user_closes_stays_on_posix_locks() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, mut files) = temp_files("last-posix-user", 1);
+		let path = dir.join("0");
+		let first = files.pop().unwrap();
+		assert_eq!(posix_lock(&first), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(proc_self());
+		// A second connection locks while the inode is in the set, so its
+		// entry is on POSIX locks. The first connection's close takes the inode
+		// out of the set and releases every POSIX lock, then the second locks
+		// again: its POSIX lock is now recorded only by its entry.
+		let second = read_write(&path);
+		assert_eq!(shim_lock(&second), 0);
+		ofd_close(first.into_raw_fd());
+		assert_eq!(shim_lock(&second), 0);
+
+		// Until the second's close returns, its POSIX lock holds, so a first
+		// lock on the inode must not be an OFD lock, which conflicts with it.
+		let third = read_write(&path);
+		RACING_RESULT.store(i32::MIN, Ordering::Release);
+		RACING.store(third.as_raw_fd(), Ordering::Release);
+		REAL_CLOSE.store(close_after_a_racing_lock as *mut c_void, Ordering::Release);
+		ofd_close(second.into_raw_fd());
+		use_libc_syscalls();
+		assert_eq!(RACING_RESULT.load(Ordering::Acquire), 0);
+
+		ofd_close(third.into_raw_fd());
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	/// The descriptors [`overlapping_closes`] runs the first and second close
+	/// of.
+	static FIRST_CLOSE: AtomicI32 = AtomicI32::new(-1);
+	static SECOND_CLOSE: AtomicI32 = AtomicI32::new(-1);
+	/// How far the two closes have got.
+	static STAGE: AtomicI32 = AtomicI32::new(0);
+	/// Whether a wait for a stage timed out: the order the test needs did not
+	/// happen, so its result proves nothing.
+	static STAGE_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+	/// Waits up to 10 s for `stage`; whether it came.
+	fn wait_for_stage(stage: i32) -> bool {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while STAGE.load(Ordering::Acquire) < stage {
+			if std::time::Instant::now() > deadline {
+				STAGE_TIMED_OUT.store(true, Ordering::Release);
+				return false;
+			}
+			std::thread::yield_now();
+		}
+		true
+	}
+
+	/// `close` for two overlapping closes of an inode's last users on POSIX
+	/// locks. The first closes in the kernel, then waits while the second
+	/// starts. The second waits until the first close has returned, then runs a
+	/// first lock on the inode before its own kernel close.
+	extern "C" fn overlapping_closes(fd: c_int) -> c_int {
+		if fd == FIRST_CLOSE.load(Ordering::Acquire) {
+			// SAFETY: closing a descriptor number has no memory-safety
+			// requirement.
+			let result = unsafe { libc::close(fd) };
+			STAGE.store(1, Ordering::Release);
+			wait_for_stage(2);
+			return result;
+		}
+		if fd == SECOND_CLOSE.load(Ordering::Acquire) {
+			STAGE.store(2, Ordering::Release);
+			wait_for_stage(3);
+			let racing = RACING.swap(-1, Ordering::AcqRel);
+			let mut lock = write_lock();
+			let result = ofd_fcntl(racing, libc::F_SETLK, std::ptr::from_mut(&mut lock) as usize);
+			RACING_RESULT.store(result, Ordering::Release);
+		}
+		// SAFETY: as above.
+		unsafe { libc::close(fd) }
+	}
+
+	#[test]
+	fn overlapping_closes_of_the_last_posix_users_keep_the_entry_until_both_return() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, mut files) = temp_files("overlapping", 1);
+		let path = dir.join("0");
+		let first = files.pop().unwrap();
+		assert_eq!(posix_lock(&first), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(proc_self());
+		// As in the test above, the entry becomes the only record of a POSIX
+		// lock, here `one`'s.
+		let one = read_write(&path);
+		assert_eq!(shim_lock(&one), 0);
+		ofd_close(first.into_raw_fd());
+		assert_eq!(shim_lock(&one), 0);
+
+		let (two, three) = (read_write(&path), read_write(&path));
+		STAGE.store(0, Ordering::Release);
+		STAGE_TIMED_OUT.store(false, Ordering::Release);
+		RACING_RESULT.store(i32::MIN, Ordering::Release);
+		RACING.store(three.as_raw_fd(), Ordering::Release);
+		FIRST_CLOSE.store(one.as_raw_fd(), Ordering::Release);
+		SECOND_CLOSE.store(two.as_raw_fd(), Ordering::Release);
+		REAL_CLOSE.store(overlapping_closes as *mut c_void, Ordering::Release);
+		let one = one.into_raw_fd();
+		let closing = std::thread::spawn(move || {
+			ofd_close(one);
+			STAGE.store(3, Ordering::Release);
+		});
+		// After `one`'s kernel close, `two` locks, joins the kept entry and
+		// closes. `one`'s close returns while `two`'s still runs, and a first
+		// lock in that window must stay on POSIX locks: `two`'s still holds.
+		assert!(wait_for_stage(1));
+		assert_eq!(shim_lock(&two), 0);
+		ofd_close(two.into_raw_fd());
+		closing.join().unwrap();
+		use_libc_syscalls();
+		FIRST_CLOSE.store(-1, Ordering::Release);
+		SECOND_CLOSE.store(-1, Ordering::Release);
+		assert!(!STAGE_TIMED_OUT.load(Ordering::Acquire));
+		assert_eq!(RACING_RESULT.load(Ordering::Acquire), 0);
+
+		ofd_close(three.into_raw_fd());
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 }
