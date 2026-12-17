@@ -2225,37 +2225,51 @@ describe("RelayBridge downloads", () => {
 			params: { targetId: pageId(tabId), armed: true, frames: [], ...params },
 		});
 
-	it.each(["observer", "connecting"])(
-		"hands a PDF to the replacement worker once during the %s phase",
+	it.each(["observer", "connecting", "teardown", "late disarm"])(
+		"replays a PDF to the replacement worker on the first idle arm during %s",
 		async phase => {
 			const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
 			// Chrome detaches the worker for the PDF viewer. An observer still has
 			// a page session, but has no download listener for this tab.
 			await openPage(bridge, ext, 1);
-			const [, old] = await driveTab(bridge, ext, 1);
+			const [departing, old] = await driveTab(bridge, ext, 1);
 			await arm(bridge, old, 1);
-			bridge.cdpClosed(old);
+			const closing = phase === "teardown" || phase === "late disarm";
+			if (closing) {
+				await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+				expect(departing.messages.some(m => m.method === "OMP.debuggerDetached")).toBe(true);
+			} else bridge.cdpClosed(old);
 			const starting = phase === "connecting" ? await driveTab(bridge, ext, 1) : undefined;
 			const pdf = item(11, {
-				mimeType: "application/pdf",
+				url: "https://bank.example/statement.pdf",
+				finalUrl: "https://bank.example/statement.pdf",
+				mime: "application/pdf",
 				state: "complete",
 				filename: "/d/statement.pdf",
 			});
 			await fromExt(bridge, ext, { t: "download", download: pdf, tabId: 1 });
+			if (closing) {
+				// The old worker is still connected and may send its last idle arm.
+				if (phase === "late disarm") await arm(bridge, old, 1, { armed: false });
+				bridge.cdpClosed(old);
+			}
 			const [other, otherId] = await driveTab(bridge, ext, 2);
 			await arm(bridge, otherId, 2);
 			expect(events(other, "OMP.download")).toHaveLength(0);
-			const [worker, id] = starting ?? (await driveTab(bridge, ext, 1));
-			const prior = events(worker, "OMP.download").length;
-			// start() registers the listener before its first (idle) arm call.
+			const [worker, id] = starting ?? client(bridge, pageId(1));
+			// A connecting page may receive a live wire event before its manager listens.
+			const live = starting ? 1 : 0;
+			expect(events(worker, "OMP.download")).toHaveLength(live);
 			await arm(bridge, id, 1, { armed: false });
-			await arm(bridge, id, 1);
-			const delivered = events(worker, "OMP.download").slice(prior);
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0].params).toMatchObject({
+			const delivered = events(worker, "OMP.download");
+			expect(delivered).toHaveLength(live + 1);
+			expect(delivered[live].params).toMatchObject({
 				targetId: pageId(1),
-				download: { id: 11, state: "complete" },
+				download: { id: 11, state: "complete", mime: "application/pdf" },
 			});
+			await arm(bridge, id, 1);
+			expect(events(worker, "OMP.download")).toHaveLength(live + 1);
+			expect(events(departing, "OMP.download")).toHaveLength(0);
 		},
 	);
 

@@ -369,6 +369,19 @@ describe("browser open options CDP helpers", () => {
 		return { downloads, sent, notices, listeners, item, emit };
 	}
 
+	it("lists one PDF when a live completion is replayed on the first idle arm", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const saved = path.join(await tempDir("omp-relay-item-"), "statement.pdf");
+		const pdf = item({ state: "complete", filename: saved, mime: "application/pdf" });
+		emit(pdf);
+		emit(pdf);
+		const done = await downloads.wait();
+		expect(done).toMatchObject({ path: saved, mimeType: "application/pdf", state: "complete" });
+		expect(downloads.list()).toEqual([done]);
+		await downloads.close();
+	});
+
 	it("resolves a relay wait with Chrome's download item and lists it, from the relay's events alone", async () => {
 		const saved = path.join(await tempDir("omp-relay-item-"), "statement.csv");
 		await Bun.write(saved, "a,b\n1,2\n");

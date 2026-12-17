@@ -118,8 +118,8 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
-	/** Tabs whose worker installed a download listener on this connection, even while idle. */
-	readonly downloadListeners = new Set<string>();
+	/** A detached worker can send a final idle arm before its connection closes. */
+	readonly downloadListeners = new Map<string, "listening" | "detached">();
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
@@ -2318,7 +2318,14 @@ export class RelayBridge {
 		// the relay is closing detaches on its way out (Chrome may report that before the removal): not re-adoptable.
 		if (!tab.closing) {
 			for (const conn of this.#conns.values()) {
-				for (const pageSession of conn.sessionsForTab(tabKey, "page")) {
+				const sessions = conn.sessionsForTab(tabKey, "page");
+				// Retire the worker before notifying it. Its socket and claim can
+				// outlive the download listener while the worker cleans up.
+				if (sessions.length && (conn.claims.has(tabKey) || conn.downloadListeners.has(tabKey))) {
+					conn.downloadListeners.set(tabKey, "detached");
+					this.#downloadOwners.arm(tabKey, conn.id, false, []);
+				}
+				for (const pageSession of sessions) {
 					// Where the tab went, which says what made Chrome detach (its PDF viewer, another extension's page).
 					this.#emit(conn, "OMP.debuggerDetached", { reason, url: url || tab.url }, pageSession);
 				}
@@ -2924,6 +2931,11 @@ export class RelayBridge {
 		const found = this.#downloadTab(conn, msg);
 		if (!found) return;
 		const { tab, inst } = found;
+		if (conn.downloadListeners.get(tab.tabKey) === "detached") {
+			// A late disarm must not consume the next worker's queue.
+			this.#reply(conn, msg, {});
+			return;
+		}
 		const params = msg.params ?? {};
 		const armed = params.armed === true;
 		const wait = armed && params.wait === true;
@@ -2932,7 +2944,7 @@ export class RelayBridge {
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
 		// The first arm announces the listener even if there is no active wait.
-		conn.downloadListeners.add(tab.tabKey);
+		conn.downloadListeners.set(tab.tabKey, "listening");
 		const held = this.#heldTabEvents.get(tab.tabKey);
 		if (held) {
 			this.#heldTabEvents.delete(tab.tabKey);
@@ -3144,11 +3156,11 @@ export class RelayBridge {
 	 */
 	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>): void {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
-		const drivers = this.#tabDrivers(tabKey);
+		const drivers = this.#tabDrivers(tabKey).filter(conn => conn.downloadListeners.get(tabKey) !== "detached");
 		for (const conn of drivers) this.#emit(conn, method, event);
 		// An observer may stay attached while the PDF viewer replaces the worker.
 		// A page session or a claim alone does not mean a worker heard the event.
-		if (method !== "OMP.download" || drivers.some(conn => conn.downloadListeners.has(tabKey))) return;
+		if (method !== "OMP.download" || drivers.some(conn => conn.downloadListeners.get(tabKey) === "listening")) return;
 		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
 		const now = Date.now();
 		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
