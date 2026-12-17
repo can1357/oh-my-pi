@@ -42,7 +42,7 @@ describe("STTController cloud transcription", () => {
 		const registry = registryFor(model);
 		const stop = vi.fn();
 		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
-		const microphone = vi.fn((callback: typeof onAudio) => {
+		const microphone = vi.fn(async (callback: typeof onAudio) => {
 			onAudio = callback;
 			return { stop };
 		});
@@ -125,8 +125,7 @@ describe("STTController cloud transcription", () => {
 		]);
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
 		expect(options.onStateChange.mock.calls.map(([next]) => next)).toEqual(["recording", "transcribing", "idle"]);
-		expect(options.showStatus).toHaveBeenCalledWith("Transcribing...");
-		// The landed text withdraws the progress status; an empty status drew an empty toast.
+		// The landed text withdraws any stale status; an empty status drew an empty toast.
 		expect(options.clearStatus).toHaveBeenCalledTimes(1);
 		expect(options.showStatus).not.toHaveBeenCalledWith("");
 	});

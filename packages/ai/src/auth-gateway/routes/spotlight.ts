@@ -7,8 +7,14 @@
  * client for hours), backoff hints and cost header therefore reach the client intact. Failures of the gateway's own
  * use Cloud's error envelope, `{ error: <code>, message }`, which the Spotlight client already reads.
  */
-import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import { CLIENT_IDENTITY, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	DEFAULT_SPOTLIGHT_URL,
+	MAX_SPOTLIGHT_BODY_BYTES,
+	STENCIL_CLIENT_HEADER,
+	STENCIL_SESSION_HEADER,
+	STREAM_AUTH_PROVIDER,
+} from "@oh-my-pi/pi-wire";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
@@ -79,6 +85,7 @@ export async function handleSpotlight(
 	});
 
 	const deadline = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+	const sessionId = req.headers.get(STENCIL_SESSION_HEADER);
 	let upstream: Response;
 	try {
 		upstream = await (bootOpts.fetch ?? fetch)(DEFAULT_SPOTLIGHT_URL, {
@@ -88,6 +95,9 @@ export async function handleSpotlight(
 				"content-type": "application/json",
 				...(encoding !== null && { "content-encoding": encoding }),
 				"user-agent": USER_AGENT,
+				// Cloud attributes the ranking to the client behind the gateway, else to the gateway itself.
+				[STENCIL_CLIENT_HEADER]: req.headers.get(STENCIL_CLIENT_HEADER) ?? CLIENT_IDENTITY,
+				...(sessionId && { [STENCIL_SESSION_HEADER]: sessionId }),
 			},
 			body,
 			signal: AbortSignal.any([controller.signal, deadline]),

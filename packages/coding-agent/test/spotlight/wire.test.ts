@@ -30,7 +30,7 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -383,6 +383,35 @@ describe("Spotlight request transport", () => {
 		expect((await client.rank({ state: {}, source: "read", items: [item], questions: { q: "?" } })).scores).toEqual({
 			q: [1],
 		});
+	});
+
+	it("names omp and the live session on each ranking, and no session outside one", async () => {
+		const sent: Headers[] = [];
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		let sessionId: string | undefined = "session-1";
+		const client = new SpotlightClient({
+			url: "http://spotlight.test/v1/spotlight",
+			timeoutMs: 2_000,
+			credential,
+			sessionId: () => sessionId,
+			fetch: asGlobalFetch((_url, init) => {
+				sent.push(new Headers(init?.headers));
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		});
+		const rank = () => client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+		await rank();
+		sessionId = "session-2";
+		await rank();
+		sessionId = undefined;
+		await rank();
+		expect(sent.map(headers => headers.get("x-stencil-client"))).toEqual([
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+		]);
+		expect(sent.map(headers => headers.get("x-session-id"))).toEqual(["session-1", "session-2", null]);
 	});
 
 	it("does not upload a large request after caller cancellation", async () => {

@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
+### Fixed
+
+- The agent cursor now stops when a drag is released, refused, or canceled on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Windows and X11, moving the agent cursor over a window no longer hides existing annotations or prevents new ones from appearing. On X11, it also no longer causes `presentCanvas` to fail with `WindowUnavailable` ([#22965](https://github.com/can1357/oh-my-pi/pull/22965) by [@will-bogusz](https://github.com/will-bogusz), [#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz)).
+- The `diff` builtin now accepts options between its two file operands ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm)).
+- On Windows, `computer` can now click a WPF button in a background window without bringing the window forward or switching to takeover mode, as long as the click point is unobstructed. This matches `press()` behavior ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- `LiveWebRtcPeer` now captures its own microphone input; remove calls to `pushAudio()`. Use `inputDeviceId` to select the microphone. Echo cancellation, noise suppression, and automatic gain control are enabled by default and configurable with `echoCancellation`, `noiseSuppression`, and `autoGain`. The `onLevels` callback now receives `{ input, output }` instead of a single output level.
+- Replace `DesktopSession.axQuery` with `axFind`. It returns `{ nodes, complete, visited, truncated, unread }` so callers can tell a complete search with no matches from an incomplete search.
+- Use `AudioCapture.open(sampleRate, onAudio)` instead of the constructor. Microphone opens run asynchronously, one at a time. Call `wait()` to get the capture or `cancel()` to stop waiting and release the microphone if it opens later ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko)).
+
+### Added
+
+- List microphones and speakers with `listAudioDevices()`. Select a microphone with `AudioCapture.open(rate, onAudio, { deviceId })` or a speaker with the `LiveWebRtcPeer` option `outputDeviceId`.
+- Inspect per-call audio quality with `LiveWebRtcPeer.stats()`, including packet loss, concealed frames, Opus mode and bandwidth, bitrate, jitter, packet arrival gaps, playback buffer depth, and underruns. Set `PI_LIVE_AUDIO_DUMP=<dir>` to save decoded and played audio and raw and processed microphone audio as WAV files.
+- `DesktopSession` can bind captures to a verified window owner, sample raw frames, track accessibility tree changes, and manage bounded gestures. Use `canvasBasis` to anchor annotations to a window without reading its pixels.
+- Present annotations in a click-through canvas for `durationMs` (60 seconds by default, up to 10 minutes), even after the presenting run ends. The canvas can also be dismissed, interrupted, or stopped with `cancel()`. Edits animate live, and `addMany` adds marks atomically and reveals them in order. Canvases support up to 16,384 marks, 262,144 path points, and 8 MiB per command, with named limit errors and fill-only rectangles and circles via `strokeWidth: 0`.
+- Desktop pointer actions show a separate animated agent cursor on macOS, Windows, and composited X11. It does not move the user's pointer or appear in captures. Disable it with `DesktopSessionOptions.agentCursor` or check availability with `DesktopFeatureCapabilities.agentCursor`.
+- On macOS, accessibility trees and `axSnapshotDelta` include destination URLs for links, web areas, and file rows, excluding inline `data:` URLs. Page navigation now appears as a changed web area.
+- Local viewer snapshots, target-local paste, and separately authorized system-output recording now report their platform and target restrictions without expanding access. On macOS and Windows, system-output recordings preserve silent intervals and return a silent WAV when nothing plays.
+
+### Fixed
+
+- Renaming a window no longer invalidates its canvas basis, scoped observations, or owner verification. Calling `canvasBasis` again preserves existing canvases. Canvas errors now distinguish invalid marks from stale geometry and explain when to list scenes with `canvases` or rebind after a move or resize.
+- On macOS, accessibility clicks target a visible part of a control or refuse the click if none is reachable. Background clicks can scroll eligible clipped controls into view and verify the target before clicking. Accessibility reads handle briefly busy apps, stop on unresponsive apps, prioritize visible rows in large tables, and wait for Chromium and Electron renderers without exceeding the call's remaining time.
+- Window reads after input now briefly wait for the UI to settle before taking captures, observations, or accessibility results—up to 1.5 seconds on macOS and 0.6 seconds elsewhere.
+- Named punctuation keys (`minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `backquote`, `bracketleft`, and `bracketright`) now use the main keyboard. Unknown key names suggest close matches.
+- When a desktop addon is older than its host, the error now lists missing methods, the addon path and release, and how to rebuild it.
+- On X11 and Wayland, `scroll` now interprets `dx` and `dy` as pixels, matching Windows at one wheel notch per 100 pixels. Scrolls over 27,300 pixels per axis are rejected.
+- On Windows, takeover input now stops with `UserIntervened` at the user's first keystroke, click, or pointer movement and releases any held keys or buttons.
+- Stale native addon caches are now cleaned up reliably on macOS hosts running many processes.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
@@ -2398,88 +2436,4 @@
 - Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
 - Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
 
-## [14.0.5] - 2026-04-11
-
-### Breaking Changes
-
-- Made `tabWidth` parameter required (no longer optional) for `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments`
-- Removed `getIndentation`, `getDefaultTabWidth`, and `setDefaultTabWidth` (moved to `@oh-my-pi/pi-utils`)
-- `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments` now require an explicit `tabWidth` argument
-
-## [14.0.4] - 2026-04-10
-
-### Added
-
-- Added `normalizeIndent` option to `EditParams` to control indentation normalization for response rendering and inserted content
-- Added `hasConflicts()` method to detect unresolved merge conflicts in parsed files
-- Added `conflictCount()` method to count unresolved merge conflicts in the chunk tree
-
-## [14.0.2] - 2026-04-09
-
-### Added
-
-- Added `Decl` variant to `ChunkRegion` enum for accessing semantic declarations without leading trivia
-- Added `check:types` script for explicit TypeScript type checking
-- Added `lint` script for running Biome linter
-- Added `fmt` script for code formatting with Biome
-- Added package exports field with typed entry point configuration
-- Added turbo.json configuration for build task caching and optimization
-
-### Changed
-
-- Renamed `build:native` script to `build` for simpler invocation
-- Updated `check` script to separately call `check:types` for type checking
-- Modified tsconfig.json to extend `tsconfig.workspace.json` instead of `tsconfig.base.json`
-
-## [14.0.0] - 2026-04-08
-
-### Breaking Changes
-
-- Changed `ChunkRegion.Inner` enum value to `ChunkRegion.Body` to align with region semantics
-- Changed `ChunkRegion` enum values from `Container`, `Prologue`, `Body`, `Epilogue` to `Head`, `Inner`, `Tail` with updated semantics for region targeting
-- Replaced `ChunkEditOp` enum values — `AppendChild`, `PrependChild`, `AppendSibling`, `PrependSibling`, and `ReplaceBody` are now `Before`, `After`, `Prepend`, and `Append` with updated semantics for region-scoped operations
-- Removed `ReplaceBody` operation — use `Replace` with `region: ChunkRegion.Body` to replace only chunk body content
-- Moved package entry point from `src/index.ts` to `native/index.js` — consumers must update imports to use the new native module path
-- Removed TypeScript source files from `src/` directory — all APIs now exported from auto-generated `native/index.js` with types in `native/index.d.ts`
-- Changed enum exports to runtime objects — `const enum` values are now available at runtime via generated enum exports in `native/index.js`
-
-### Added
-
-- Added `ChunkRegion` enum with `Container`, `Prologue`, `Body`, and `Epilogue` values for targeting specific regions within chunks
-- Added `region` parameter to `EditOperation` to specify which chunk region to target (defaults to `Container`)
-- Added `UnsupportedRegion` status to `ChunkReadStatus` enum to indicate when a chunk does not support the requested region
-- Added `normalizeIndent` parameter to `RenderParams` and `ReadRenderParams` to normalize displayed indentation to canonical tabs
-- Added `ReplaceBody` chunk edit operation to replace only the inner body of a chunk while preserving signature and closing delimiter
-- Added `ChunkFocusMode` enum with `Expanded`, `Collapsed`, and `Container` modes for controlling chunk participation in focus-scoped render passes
-- Added `FocusedPath` interface to pair paths with focus modes for the N-API boundary
-- Added `focusedPaths` parameter to `RenderParams` to restrict rendering to specified chunks with their focus modes
-- Generated native module bindings in `native/index.js` and `native/index.d.ts` from napi-rs build output
-- Added `gen-enums.ts` script to extract and export runtime enum values from TypeScript const enums
-- Added `embedded-addon.js` for managing embedded native addon variants and metadata
-- Added `MacOSPowerAssertion` for session-scoped macOS idle-sleep prevention without shelling out
-
-### Changed
-
-- Changed `ChunkInfo.name` field to optional `identifier` field — now provides bare chunk identifier without kind prefix instead of display name
-- Updated `region` parameter documentation in `EditOperation` to clarify full chunk targeting when omitted instead of container-scoped default
-- Updated `ChunkEditOp` documentation to reflect region-scoped semantics — operations now target specific regions rather than chunk structure positions
-- Changed `ChunkEditOp.Replace` documentation to clarify substring replacement via `find` parameter instead of line-based replacement
-- Changed `EditOperation` interface to use `find` parameter for scoped find/replace operations instead of `line` and `endLine` parameters
-- Changed `EditParams` documentation to remove mention of scheduling reordering for line-scoped groups
-- Simplified native build pipeline by removing `--dev` flag support; debug builds no longer available through npm scripts
-- Updated native module loader to check `XDG_DATA_HOME` environment variable for native addon location before falling back to `~/.omp/natives`
-- Removed native binding validation function that checked for required exports at load time
-- Refactored build pipeline to use napi-rs generated bindings instead of hand-written TypeScript wrappers
-- Updated `build-native.ts` to generate runtime enum exports after native compilation
-- Updated `embed-native.ts` to output JavaScript instead of TypeScript for embedded addon metadata
-
-### Removed
-
-- Removed `dev:native` npm script — use `build:native` for all build scenarios
-- Removed inline pi-utils helpers and dependency on `@oh-my-pi/pi-utils` from native module loader
-- Removed `logger.time()` wrapper calls from native module loading
-- Removed all TypeScript wrapper modules from `src/` directory (appearance, ast, chunk, clipboard, glob, grep, highlight, html, image, keys, projfs, ps, pty, shell, text, work)
-- Removed `src/bindings.ts` and `src/index.ts` entry points
-- Removed `src/search-db.ts` and `src/search-db-types.ts`
-
-Older entries are archived in [packages/natives/CHANGELOG.md@f60496f40d41](https://github.com/can1357/oh-my-pi/blob/f60496f40d4137c5029cdf82a767744b0d2adbbf/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@7355b4316582](https://github.com/can1357/oh-my-pi/blob/7355b4316582187c082c47cab951f128d4153e3b/packages/natives/CHANGELOG.md).

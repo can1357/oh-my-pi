@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as agyHostModule from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
@@ -21,7 +23,13 @@ import type { AssistantMessage, Context, Message, Model, Tool, ToolResultMessage
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { PromptRequest, PromptResponse, SessionConfigOption, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import type {
+	ContentBlock,
+	PromptRequest,
+	PromptResponse,
+	SessionConfigOption,
+	Usage as AgyUsage,
+} from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 const IDLE_MS = 5 * 60_000;
@@ -176,7 +184,7 @@ async function fixture(options: AgyHostOptions = {}) {
 	const dir = tempDir.path();
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
-	const host = new AgyHost(dir, {
+	const host = new AgyHost({
 		startupTimeoutMs: 500,
 		cancelTimeoutMs: 60,
 		announcementTimeoutMs: 30,
@@ -208,8 +216,10 @@ function result(message: AssistantMessage, text = "actual file body"): ToolResul
 	};
 }
 
-function mockImplicitHosts(...hosts: AgyHost[]): void {
-	vi.spyOn(agyCredentials, "agyCredentialKey").mockReturnValue("implicit-account");
+function mockImplicitHosts(root: () => string, ...hosts: AgyHost[]): void {
+	vi.spyOn(agyBinary, "agyGeminiDir").mockImplementation(root);
+	// "." keeps the fixture root itself as the host's account-scoped directory.
+	vi.spyOn(agyCredentials, "agyCredentialKey").mockReturnValue(".");
 	vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("credential-version");
 	vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
 	let next = 0;
@@ -241,7 +251,8 @@ describe("implicit host retention", () => {
 	it("closes a parked host, keeps its disk history, and replays a late tool result", async () => {
 		const parkedState = await fixture();
 		const replayState = await fixture();
-		mockImplicitHosts(parkedState.host, replayState.host);
+		let root = parkedState.dir;
+		mockImplicitHosts(() => root, parkedState.host, replayState.host);
 		vi.useFakeTimers();
 		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
 		const sessionId = crypto.randomUUID();
@@ -268,6 +279,7 @@ describe("implicit host retention", () => {
 		for (const artifact of artifacts) expect(await Bun.file(artifact).exists()).toBe(true);
 
 		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
+		root = replayState.dir;
 		const replay = implicitStep([user("read a.txt"), assistant, result(assistant)], sessionId);
 		const replacement = await replayState.started.next();
 		const prompt = await replacement.prompts.next();
@@ -283,7 +295,7 @@ describe("implicit host retention", () => {
 
 	it("does not let a rejected overlapping request retire the active request", async () => {
 		const state = await fixture();
-		mockImplicitHosts(state.host);
+		mockImplicitHosts(() => state.dir, state.host);
 		vi.useFakeTimers();
 		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
 		const sessionId = crypto.randomUUID();
@@ -384,7 +396,7 @@ class Harness {
 	step(messages: readonly Message[], host: AgyHost, tools?: Context["tools"]): Promise<StepWriter> {
 		const context = { messages, ...(tools ? { tools } : {}) } as Context;
 		const writer = this.writer();
-		return host.step(this.model, context, {}, writer).then(() => writer);
+		return host.step(this.model, context, { geminiDir: this.geminiDir }, writer).then(() => writer);
 	}
 
 	armedIdleStop(idleStopMs: number): FakeTimer | undefined {
@@ -413,7 +425,7 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 
 it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
 	const harness = new Harness();
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
@@ -446,7 +458,7 @@ describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
 		const harness = new Harness();
 		const idleStopMs = 1_000;
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			idleStopMs,
 			schedule: harness.schedule,
 			startTransport: harness.startTransport,
@@ -473,7 +485,7 @@ describe("AgyHost idle stop", () => {
 	it("does not arm the idle timer while a tool call is parked", async () => {
 		const harness = new Harness();
 		const idleStopMs = 1_000;
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			idleStopMs,
 			schedule: harness.schedule,
 			startTransport: options => {
@@ -520,7 +532,7 @@ describe("AgyHost sibling tool calls", () => {
 	it("hands parallel MCP calls to omp one step at a time on the same live conversation", async () => {
 		const harness = new Harness();
 		const outputs: McpToolOutput[] = [];
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			schedule: harness.schedule,
 			startTransport: options => {
 				const connection = {
@@ -641,16 +653,16 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		});
 	}
 
-	async function step(host: AgyHost, messages: Message[], stepModel = model): Promise<StepWriter> {
+	async function step(harness: Harness, host: AgyHost, messages: Message[], stepModel = model): Promise<StepWriter> {
 		const writer = new StepWriter(stepModel, new AssistantMessageEventStream());
-		await host.step(stepModel, { messages, tools: [READ_TOOL] }, {}, writer);
+		await host.step(stepModel, { messages, tools: [READ_TOOL] }, { geminiDir: harness.geminiDir }, writer);
 		return writer;
 	}
 
 	it("bills a prompt cancelled by a detached tool call on the next published step, once", async () => {
 		const harness = new Harness();
 		const holdLimitMs = 1_000;
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			holdLimitMs,
 			schedule: harness.schedule,
 			startTransport: options => {
@@ -675,14 +687,14 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		});
 		try {
 			const messages: Message[] = [user("read a, then b")];
-			const parked = await step(host, messages);
+			const parked = await step(harness, host, messages);
 			expect(parked.output.usage.totalTokens).toBe(0);
 			// omp's tool outlives the hold limit: the host cancels agy's prompt and keeps running the tool.
 			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
 			hold!.callback();
 			messages.push(parked.output, readResult(parked, "A"));
 
-			const late = await step(host, messages);
+			const late = await step(harness, host, messages);
 			expect(late.output.stopReason).toBe("toolUse");
 			expect(late.output.usage).toMatchObject({
 				input: 4_349,
@@ -696,9 +708,60 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			expect(late.output.usage.cost.total).toBeCloseTo(0.01919865, 9);
 			messages.push(late.output, readResult(late, "B"));
 
-			const last = await step(host, messages);
+			const last = await step(harness, host, messages);
 			expect(last.output.stopReason).toBe("stop");
 			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs a tool call whose announcement arrives late, then orders the next call after its own announcement", async () => {
+		const harness = new Harness();
+		const announcementTimeoutMs = 2_000;
+		const host = new AgyHost({
+			announcementTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						const result = options.onCall("read", { path: "a" }, sessionId);
+						// ACP lags MCP: the wait for the announcement expires before agy's tool_call update lands.
+						harness.timers.find(timer => timer.delayMs === announcementTimeoutMs && !timer.cancelled)!.callback();
+						if ((await result).isError) throw new Error("late-announced call was rejected");
+						announce(options, sessionId, "t1");
+						// The late t1 must not stand in for t2: text agy streamed before t2 belongs ahead of the call.
+						const second = options.onCall("read", { path: "b" }, sessionId);
+						// Drain microtasks so an already-credited announcement would let b park before agy's ACP channel catches up.
+						for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+						harness.emitText(options, sessionId, "reading b");
+						announce(options, sessionId, "t2");
+						await second;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			expect(parked.output.stopReason).toBe("toolUse");
+			messages.push(parked.output, readResult(parked, "A"));
+
+			const next = await step(harness, host, messages);
+			expect(next.output.stopReason).toBe("toolUse");
+			expect(next.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
+			expect(next.output.content[0]).toEqual({ type: "text", text: "reading b" });
+			messages.push(next.output, readResult(next, "B"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.content).toEqual([{ type: "text", text: "done" }]);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
@@ -712,7 +775,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 },
 		});
 		const detached = Promise.withResolvers<McpToolOutput>();
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			holdLimitMs,
 			schedule: harness.schedule,
 			startTransport: options => {
@@ -739,13 +802,13 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		});
 		try {
 			const messages: Message[] = [user("read a, then b")];
-			const parked = await step(host, messages);
+			const parked = await step(harness, host, messages);
 			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
 			hold!.callback();
 			await detached.promise;
 			messages.push(parked.output, readResult(parked, "A"));
 
-			const switched = await step(host, messages, otherModel);
+			const switched = await step(harness, host, messages, otherModel);
 			expect(harness.sessions).toHaveLength(1);
 			expect(switched.output.model).toBe("agy-test-other");
 			expect(switched.output.stopReason).toBe("toolUse");
@@ -753,7 +816,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			expect(switched.output.usage.cost.total).toBe(0);
 			messages.push(switched.output, readResult(switched, "B"));
 
-			const last = await step(host, messages, otherModel);
+			const last = await step(harness, host, messages, otherModel);
 			expect(last.output.stopReason).toBe("stop");
 			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
 		} finally {
@@ -764,7 +827,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 
 	it("adds a prompt ended by a steering message to the turn that finishes after it", async () => {
 		const harness = new Harness();
-		const host = new AgyHost(harness.geminiDir, {
+		const host = new AgyHost({
 			schedule: harness.schedule,
 			startTransport: options => {
 				const steered = Promise.withResolvers<void>();
@@ -790,10 +853,10 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		});
 		try {
 			const messages: Message[] = [user("read a")];
-			const parked = await step(host, messages);
+			const parked = await step(harness, host, messages);
 			messages.push(parked.output, readResult(parked, "A"), user("also say done"));
 
-			const last = await step(host, messages);
+			const last = await step(harness, host, messages);
 			expect(last.output.stopReason).toBe("stop");
 			expect(last.output.usage).toMatchObject({
 				input: 4_349 + 995,
@@ -802,6 +865,186 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 				totalTokens: 19_422 + 36_310,
 				reasoningTokens: 170,
 			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("AgyHost on-disk conversations", () => {
+	/** An agy-shaped store, as agy creates one for a new conversation. */
+	function createStore(geminiDir: string, id: string): void {
+		const file = conversationStorePath(geminiDir, id);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const db = new Database(file);
+		try {
+			db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+			db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, data TEXT)");
+			db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+		} finally {
+			db.close();
+		}
+	}
+
+	function storedSteps(geminiDir: string, id: string): string[] {
+		const db = new Database(conversationStorePath(geminiDir, id), { readonly: true });
+		try {
+			return db
+				.query<{ data: string }, []>("SELECT data FROM steps ORDER BY idx")
+				.all()
+				.map(row => row.data);
+		} finally {
+			db.close();
+		}
+	}
+
+	const promptText = (blocks: ContentBlock[]) =>
+		blocks.map(block => (block.type === "text" ? block.text : "")).join("");
+
+	/** Records each prompt as a step, as agy does; the first prompt parks a `read` call until answered or cancelled. */
+	function toolLoop(harness: Harness, prompts: ContentBlock[][], failIn?: string) {
+		return (options: AgyTransportOptions): Promise<AgyTransport> => {
+			const cancelled = Promise.withResolvers<void>();
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({ protocolVersion: 1 }),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					createStore(options.geminiDir, sessionId);
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
+					prompts.push(params.prompt);
+					const db = new Database(conversationStorePath(options.geminiDir, params.sessionId));
+					try {
+						db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
+					} finally {
+						db.close();
+					}
+					if (options.geminiDir === failIn) throw new Error("quota exhausted");
+					if (prompts.length === 1) {
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
+						if (!(await Promise.race([answered, cancelled.promise.then(() => false)]))) {
+							return { stopReason: "cancelled" };
+						}
+					}
+					harness.emitText(options, params.sessionId, "done");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => cancelled.resolve(),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		};
+	}
+
+	async function run(
+		host: AgyHost,
+		harness: Harness,
+		messages: Message[],
+		geminiDir: string,
+		credentialVersion: string,
+	) {
+		const writer = harness.writer();
+		await host.step(
+			harness.model,
+			{ messages, tools: [READ_TOOL] } as Context,
+			{ geminiDir, credentialVersion },
+			writer,
+		);
+		return writer;
+	}
+
+	it("continues the on-disk conversation in a new host after agy stopped at a tool call", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const first = new AgyHost(options);
+		const second = new AgyHost(options);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(first, harness, messages, harness.geminiDir, "v1");
+			first.close();
+			messages.push(parked.output, readResult(parked, "contents of a"));
+
+			const answer = await run(second, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			// The new host continues its own copy, never the store the first host may still write.
+			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!)[0]).toContain("read a");
+			expect(promptText(prompts[1]!)).toContain("contents of a");
+			expect(promptText(prompts[1]!)).not.toContain("conversation-checkpoint");
+		} finally {
+			second.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("carries the latest conversation across account rotations without replaying it", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const host = new AgyHost({ schedule: harness.schedule, startTransport: toolLoop(harness, prompts) });
+		const accountA = path.join(harness.geminiDir, "a");
+		const accountB = path.join(harness.geminiDir, "b");
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(host, harness, messages, accountA, "a");
+			messages.push(parked.output, readResult(parked, "contents of a"));
+			const answered = await run(host, harness, messages, accountB, "b");
+			messages.push(answered.output, user("summarize"));
+
+			const back = await run(host, harness, messages, accountA, "a");
+
+			expect(back.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
+			// Back under the first account, agy holds the turn that ran under the second.
+			const steps = storedSteps(accountA, harness.loadSessions[1]!);
+			expect(steps.some(step => step.includes("contents of a"))).toBe(true);
+			expect(steps.at(-1)).toContain("summarize");
+			expect(prompts.slice(1).some(prompt => promptText(prompt).includes("conversation-checkpoint"))).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the conversation when the first step under a rotated account fails", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const accountA = path.join(harness.geminiDir, "a");
+		const accountB = path.join(harness.geminiDir, "b");
+		const accountC = path.join(harness.geminiDir, "c");
+		const host = new AgyHost({ schedule: harness.schedule, startTransport: toolLoop(harness, prompts, accountB) });
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(host, harness, messages, accountA, "a");
+			messages.push(parked.output, readResult(parked, "contents of a"));
+			await expect(run(host, harness, messages, accountB, "b")).rejects.toThrow("quota exhausted");
+
+			const answer = await run(host, harness, messages, accountC, "c");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(promptText(prompts.at(-1)!)).toContain("contents of a");
+			expect(promptText(prompts.at(-1)!)).not.toContain("conversation-checkpoint");
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
