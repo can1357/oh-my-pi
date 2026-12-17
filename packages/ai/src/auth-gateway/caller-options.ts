@@ -75,6 +75,8 @@ const OPTION_TIERS = {
 	maxRetryDelayMs: "gateway",
 	streamFirstEventTimeoutMs: "gateway",
 	streamIdleTimeoutMs: "gateway",
+	// Purely local: the provider-slot queue's grant order, never sent to a server.
+	requestPriority: "client",
 
 	signal: "server",
 	apiKey: "server",

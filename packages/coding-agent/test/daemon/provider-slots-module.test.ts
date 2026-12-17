@@ -18,6 +18,8 @@ import {
 	type ProviderSlotsDaemon,
 	providerSlotsModule,
 } from "../../src/daemon/modules/provider-slots";
+import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../../src/daemon/module";
+import type { DaemonTunnel, UnitSnapshot } from "../../src/daemon/protocol";
 import { delivered, LocalModuleDaemon } from "../fixtures/local-module-daemon";
 
 /** One simulated process's slots on `daemon`. */
@@ -30,7 +32,7 @@ async function take(
 	daemon: LocalModuleDaemon,
 	limit: number,
 	signal?: AbortSignal,
-	options?: { scope?: string },
+	options?: { scope?: string; priority?: number },
 	provider = "openai",
 ): Promise<{ granted: boolean; release: Promise<() => void> }> {
 	const taken = { granted: false, release: Promise.resolve(() => {}) };
@@ -284,4 +286,290 @@ describe("daemon provider slots", () => {
 			unregisterCustomApis("pi-ai/mock");
 		}
 	});
+
+	it("grants a queued higher priority before an earlier lower one, FIFO within a level", async () => {
+		const daemon = new LocalModuleDaemon(providerSlotsModule);
+		const holder = await processSlots(daemon).acquire("openai", 1);
+		const background = await take(daemon, 1, undefined, { priority: 0 });
+		const highFirst = await take(daemon, 1, undefined, { priority: 1 });
+		const highSecond = await take(daemon, 1, undefined, { priority: 1 });
+		expect([background.granted, highFirst.granted, highSecond.granted]).toEqual([false, false, false]);
+
+		holder();
+		await delivered();
+		expect(highFirst.granted).toBe(true);
+		expect([background.granted, highSecond.granted]).toEqual([false, false]);
+		(await highFirst.release)();
+		await delivered();
+		expect(highSecond.granted).toBe(true);
+		expect(background.granted).toBe(false);
+		(await highSecond.release)();
+		await delivered();
+		expect(background.granted).toBe(true);
+		(await background.release)();
+	});
+
+	it("treats a legacy priority-less acquire as a main-session peer (priority 1)", async () => {
+		const daemon = new LocalModuleDaemon(providerSlotsModule);
+		const holder = await processSlots(daemon).acquire("openai", 1);
+		// No options at all: what a pre-priority client puts on the wire.
+		const legacyFirst = await take(daemon, 1);
+		const background = await take(daemon, 1, undefined, { priority: 0 });
+		const legacySecond = await take(daemon, 1);
+		const urgent = await take(daemon, 1, undefined, { priority: 2 });
+
+		holder();
+		await delivered();
+		expect(urgent.granted).toBe(true);
+		(await urgent.release)();
+		await delivered();
+		expect(legacyFirst.granted).toBe(true);
+		expect([background.granted, legacySecond.granted]).toEqual([false, false]);
+		(await legacyFirst.release)();
+		await delivered();
+		expect(legacySecond.granted).toBe(true);
+		(await legacySecond.release)();
+		await delivered();
+		expect(background.granted).toBe(true);
+		(await background.release)();
+	});
+
+	it("an older daemon that ignores priority degrades to arrival FIFO without errors", async () => {
+		const daemon = new LocalModuleDaemon(priorityBlindModule);
+		const holder = await processSlots(daemon).acquire("openai", 1);
+		const urgent = await take(daemon, 1, undefined, { priority: 5 });
+		const background = await take(daemon, 1, undefined, { priority: 0 });
+		const neutral = await take(daemon, 1, undefined, { priority: 1 });
+
+		holder();
+		await delivered();
+		// The old unit never reads `priority`, so the wire order decides: FIFO.
+		expect(urgent.granted).toBe(true);
+		expect([background.granted, neutral.granted]).toEqual([false, false]);
+		(await urgent.release)();
+		await delivered();
+		expect(background.granted).toBe(true);
+		(await background.release)();
+		await delivered();
+		expect(neutral.granted).toBe(true);
+		(await neutral.release)();
+	});
+
+	it("keeps strict priority however long a background waiter has waited (no aging)", async () => {
+		const daemon = new LocalModuleDaemon(providerSlotsModule);
+		const holder = await processSlots(daemon).acquire("openai", 1);
+		const background = await take(daemon, 1, undefined, { priority: 0 });
+		const realDateNow = Date.now;
+		try {
+			// Far past any threshold an aging boost could reintroduce: the clock a
+			// queue would consult jumps a full day while the waiter sits in line.
+			Date.now = () => realDateNow() + 24 * 60 * 60 * 1000;
+			const foreground = await take(daemon, 1, undefined, { priority: 1 });
+			holder();
+			await delivered();
+			expect(foreground.granted).toBe(true);
+			expect(background.granted).toBe(false);
+			(await foreground.release)();
+			await delivered();
+			expect(background.granted).toBe(true);
+			(await background.release)();
+		} finally {
+			Date.now = realDateNow;
+		}
+	});
 });
+
+describe("DaemonProviderSlots reconnection", () => {
+	it("drops the lost link, releases its lease, and adopts running requests on the new one", async () => {
+		const script = scriptedDaemon();
+		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
+		const holder = client.acquire("openai", 1);
+		await delivered();
+		const first = script.tunnels[0]!;
+		const acquire = JSON.parse(first.sent[0]!) as { t: string; id: number };
+		expect(acquire.t).toBe("acquire");
+		first.grant(acquire.id);
+		const releaseHolder = await holder;
+
+		script.fireReconnect();
+		await delivered();
+		// The old lease went back and the old tunnel closed; the client re-attached.
+		expect(script.releasedLeases).toEqual(["lease-1"]);
+		expect(first.isOpen()).toBe(false);
+		expect(script.tunnels).toHaveLength(2);
+		const second = script.tunnels[1]!;
+		// The running request is adopted on the new link, never re-acquired.
+		expect(JSON.parse(second.sent[0]!)).toEqual({
+			t: "adopt",
+			id: acquire.id,
+			provider: "openai",
+			lane: "config-root:openai",
+		});
+
+		releaseHolder();
+		await delivered();
+		// The release routes to the new link, and the emptied client lets it go.
+		expect(second.sent[1]).toContain(`"t":"release"`);
+		expect(second.isOpen()).toBe(false);
+		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
+	});
+
+	it("a waiter pending on the lost link goes ahead, then both requests count on the new unit", async () => {
+		const script = scriptedDaemon();
+		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
+		const holder = client.acquire("openai", 1);
+		await delivered();
+		const first = script.tunnels[0]!;
+		const grantedId = (JSON.parse(first.sent[0]!) as { id: number }).id;
+		first.grant(grantedId);
+		const releaseHolder = await holder;
+
+		// The second request queues: the scripted daemon never grants it.
+		const waiting = client.acquire("openai", 1);
+		await delivered();
+		expect(first.sent.filter(line => line.includes(`"t":"acquire"`))).toHaveLength(2);
+
+		script.fireReconnect();
+		// The waiter went ahead without a grant while the link was lost.
+		const releaseWaiting = await waiting;
+		await delivered();
+		const second = script.tunnels[1]!;
+		// Both the running holder and the went-ahead waiter are adopted — the new
+		// unit counts them; neither is re-acquired.
+		expect(second.sent.filter(line => line.includes(`"t":"adopt"`))).toHaveLength(2);
+		expect(second.sent.some(line => line.includes(`"t":"acquire"`))).toBe(false);
+
+		releaseWaiting();
+		releaseHolder();
+		await delivered();
+		expect(second.sent.filter(line => line.includes(`"t":"release"`))).toHaveLength(2);
+		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
+	});
+});
+
+/** A pre-priority daemon unit: identical, but acquires arrive without `priority`, as from an older build. */
+function priorityBlindUnit(unit: ModuleUnit): ModuleUnit {
+	const stripPriority = (chunk: Uint8Array): Uint8Array => {
+		const text = new TextDecoder().decode(chunk);
+		try {
+			const message = JSON.parse(text) as { t?: string; priority?: unknown };
+			if (message.t === "acquire" && "priority" in message) {
+				delete message.priority;
+				return new TextEncoder().encode(`${JSON.stringify(message)}\n`);
+			}
+		} catch {
+			// A frame split across chunks passes through; this harness sends one line per chunk.
+		}
+		return chunk;
+	};
+	return {
+		label: unit.label,
+		pids: () => unit.pids(),
+		ready: unit.ready,
+		exited: unit.exited,
+		busy: () => unit.busy(),
+		attach: (tunnel: ModuleTunnel, channel?: string) => {
+			const blind: ModuleTunnel = {
+				client: tunnel.client,
+				send: data => tunnel.send(data),
+				drained: () => tunnel.drained(),
+				start: (onData, onClose) => tunnel.start(chunk => onData(stripPriority(chunk)), onClose),
+				close: () => tunnel.close(),
+			};
+			return unit.attach(blind, channel);
+		},
+		stop: reason => unit.stop(reason),
+	};
+}
+
+const priorityBlindModule: DaemonModule = {
+	...providerSlotsModule,
+	open: (context, request) => Promise.resolve(providerSlotsModule.open(context, request)).then(priorityBlindUnit),
+};
+
+/** A tunnel the test drives: records the lines the client writes, delivers grants on demand. */
+interface ScriptedTunnel extends DaemonTunnel {
+	/** Lines the client sent, one JSON message each (filled after a macrotask). */
+	sent: string[];
+	/** Deliver `{t:"granted",id}` to the client. */
+	grant(id: number): void;
+	/** Whether the tunnel is still open. */
+	isOpen(): boolean;
+}
+
+/**
+ * A scripted daemon connection for the client half's reconnect contract: the
+ * test hands out tunnels (one per `open`), records released leases, and fires
+ * reconnects itself. There is no unit behind the tunnels — the client's wire
+ * behavior is what is under test.
+ */
+function scriptedDaemon(): {
+	daemon: ProviderSlotsDaemon;
+	tunnels: ScriptedTunnel[];
+	releasedLeases: string[];
+	fireReconnect(): void;
+} {
+	const tunnels: ScriptedTunnel[] = [];
+	const releasedLeases: string[] = [];
+	const reconnectSinks: Array<() => void> = [];
+	const snapshot = { id: "scripted-unit" } as UnitSnapshot;
+	const makeTunnel = (): ScriptedTunnel => {
+		const encoder = new TextEncoder();
+		const decoder = new TextDecoder();
+		const sent: string[] = [];
+		let toClient: ((chunk: Uint8Array) => void) | undefined;
+		let onClose: ((reason: string | null) => void) | undefined;
+		let open = true;
+		const tunnel: ScriptedTunnel = {
+			unit: snapshot,
+			send: data => {
+				// Record synchronously: a socket write completes before a later close,
+				// so a line the client emits before dropping its link still counts.
+				if (open) sent.push(typeof data === "string" ? data : decoder.decode(data));
+				return true;
+			},
+			drained: () => Promise.resolve(),
+			start: (onData, close) => {
+				toClient = onData;
+				onClose = close;
+			},
+			close: () => {
+				if (!open) return;
+				open = false;
+				onClose?.(null);
+			},
+			ref() {},
+			unref() {},
+			grant: id => {
+				queueMicrotask(() => {
+					if (open) toClient?.(encoder.encode(`${JSON.stringify({ t: "granted", id })}\n`));
+				});
+			},
+			isOpen: () => open,
+			sent,
+		};
+		return tunnel;
+	};
+	const daemon = {
+		welcome: {
+			v: 1,
+			daemon: { pid: 1, build: "test", startedAt: 0 },
+			caps: { [PROVIDER_SLOTS_KIND]: 1 },
+		},
+		open: async () => {
+			const lease = `lease-${tunnels.length + 1}`;
+			const result = { unit: snapshot, lease, created: tunnels.length === 0 };
+			tunnels.push(makeTunnel());
+			return result;
+		},
+		release: async (lease: string) => {
+			releasedLeases.push(lease);
+		},
+		attach: async () => tunnels[tunnels.length - 1]!,
+		onReconnect: (sink: () => void) => {
+			reconnectSinks.push(sink);
+			return () => {};
+		},
+	} as unknown as ProviderSlotsDaemon;
+	return { daemon, tunnels, releasedLeases, fireReconnect: () => void [...reconnectSinks].forEach(sink => sink()) };
+}

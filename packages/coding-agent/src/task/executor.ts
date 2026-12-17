@@ -1540,6 +1540,13 @@ export function createSubagentSettings(
 			// Subagents run unadvised by default; runSubprocess opts a spawn back in
 			// per agent (frontmatter `advisor` / `task.agentAdvisor`) via overrides.
 			"advisor.enabled": false,
+			// A subagent's inference requests queue behind its parent's: pin the
+			// provider-slot priority to 0 so a parent dispatch is never stuck behind
+			// its own children. Nested subagents inherit 0 by construction (their
+			// base is this overlay), and an explicit per-request requestPriority still
+			// wins at dispatch. Key+proxy are shared with the parent by construction,
+			// so this only reorders the shared credential lane, never splits it.
+			"providers.requestPriority": 0,
 			// A subagent assignment is one turn: its tool loop ends only when the run
 			// yields, so post-turn `checkCompaction` (driven from `agent_end`) fires
 			// after the run is over and `maintainContextMidRun` is the only proactive

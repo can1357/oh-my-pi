@@ -262,6 +262,19 @@ effect(cfgProvidersMaxInFlightRequests, limits =>
 // through the session/settings graph.
 installDaemonProviderSlotBroker();
 
+export const cfgProvidersRequestPriority = register({
+	id: "providers.requestPriority",
+	type: "number",
+	default: 1,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Request Priority",
+		description:
+			"Queue priority for this session's provider-slot requests: when a credential lane frees, higher-priority waiters are granted first (FIFO within a level). Main sessions default to 1; subagent sessions pin 0 so a parent dispatch never queues behind its own children. A per-request requestPriority option still wins.",
+	},
+});
+
 export const cfgImagesDescribeForTextModels = register({
 	id: "images.describeForTextModels",
 	type: "boolean",

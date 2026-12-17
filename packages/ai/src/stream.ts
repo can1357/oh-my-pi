@@ -134,6 +134,15 @@ export interface ProviderSlotAcquireOptions {
 	 * dispatches and this process's own lane bounds it.
 	 */
 	scope?: string;
+	/**
+	 * Queue priority: when a slot frees, waiters with higher priority are
+	 * granted first (FIFO within a level — a stable sort preserves arrival
+	 * order). A broker may ignore it; the local lane still applies it. The
+	 * coding-agent layer resolves this from the session's settings (main
+	 * sessions default 1, subagent sessions 0) and passes it explicitly; the
+	 * pi-ai default covers direct callers only.
+	 */
+	priority?: number;
 }
 
 export interface ProviderSlotBroker {
@@ -152,10 +161,16 @@ export interface ProviderSlotBroker {
 	): Promise<() => void>;
 }
 
-/** One lane's requests in this process: how many run, and who waits, in arrival order. */
+/** One lane's requests in this process: how many run, and who waits, granted by priority. */
+interface LocalSlotWaiter {
+	limit: number;
+	grant: () => void;
+	priority: number;
+}
+
 interface LocalSlots {
 	running: number;
-	waiting: { limit: number; grant: () => void }[];
+	waiting: LocalSlotWaiter[];
 }
 
 let configuredProviderMaxInFlightRequests: Record<string, number> = {};
@@ -240,12 +255,19 @@ function providerSlotScope(
 }
 
 /**
- * Take one of this process's slots in `lane`, waiting in arrival order
- * while `limit` of its requests run; a waiter with a higher limit passes one
+ * Take one of this process's slots in `lane`. Waiters are granted by priority
+ * (highest first, FIFO within a level — a stable sort preserves arrival order);
+ * a waiter with a higher limit passes one
  * with a lower. Rejects with the abort reason when `signal` aborts first.
  * `provider` only labels wait observers and logs.
  */
-function acquireLocalSlot(lane: string, provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
+function acquireLocalSlot(
+	lane: string,
+	provider: string,
+	limit: number,
+	signal?: AbortSignal,
+	priority = 0,
+): Promise<() => void> {
 	let slots = localSlots.get(lane);
 	if (!slots) {
 		slots = { running: 0, waiting: [] };
@@ -266,10 +288,11 @@ function acquireLocalSlot(lane: string, provider: string, limit: number, signal?
 	if (signal?.aborted)
 		return Promise.reject(signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch"));
 	providerInFlightWaitObserver?.(provider);
-	logger.debug("Provider in-flight limit blocked request", { provider, lane, limit });
+	logger.debug("Provider in-flight limit blocked request", { provider, lane, limit, priority });
 	const { promise, resolve, reject } = Promise.withResolvers<() => void>();
-	const waiter = {
+	const waiter: LocalSlotWaiter = {
 		limit,
+		priority,
 		grant: () => {
 			signal?.removeEventListener("abort", onAbort);
 			resolve(release);
@@ -284,8 +307,16 @@ function acquireLocalSlot(lane: string, provider: string, limit: number, signal?
 	return promise;
 }
 
-/** Start every waiting request of `lane` that fits under its own limit, in arrival order. */
+/**
+ * Start every waiting request of `lane` that fits under its own limit, highest
+ * priority first. `Array.prototype.sort` is stable, so sorting by priority
+ * alone preserves FIFO within a level — no enqueue timestamps, no clock
+ * dependence. Strict priority: an explicitly higher priority is never
+ * overridden. Sustained higher-priority traffic can starve lower-priority
+ * waiters — a documented trade-off, see `priority-scheduler.md`.
+ */
 function grantLocalSlots(lane: string, slots: LocalSlots): void {
+	slots.waiting.sort((a, b) => b.priority - a.priority);
 	const waiting: LocalSlots["waiting"] = [];
 	for (const waiter of slots.waiting) {
 		if (slots.running < waiter.limit) {
@@ -310,26 +341,52 @@ function grantLocalSlots(lane: string, slots: LocalSlots): void {
  * A request takes this process's slot before asking the broker, so
  * cross-process order is arrival at the broker, not global arrival.
  */
+/**
+ * Provider-slot queue priority for one request: the explicit option wins, else
+ * 1. Subagent backgrounding is the coding-agent layer's call — it pins the
+ * child session's `providers.requestPriority` setting to 0 and that flows in
+ * as an explicit option here — so pi-ai itself stays process-agnostic.
+ * `options` is untyped here: the dispatch wrapper's generic constraint predates
+ * the field, while real callers pass full stream options that carry it.
+ */
+function requestSlotPriority(options: unknown): number {
+	const explicit = (options as { requestPriority?: unknown } | undefined)?.requestPriority;
+	if (typeof explicit === "number" && Number.isFinite(explicit)) return explicit;
+	return 1;
+}
+
 async function acquireProviderSlot(
 	provider: string,
 	limit: number,
 	signal?: AbortSignal,
 	sharedScope?: string,
+	priority = 0,
 ): Promise<() => void> {
-	const releaseLocal = await acquireLocalSlot(sharedScope ?? provider, provider, limit, signal);
+	// Broker first when one is installed: the shared scheduler sees this request
+	// (and its priority) immediately, instead of only after this process's local
+	// slot frees. Local-first hid a higher-priority waiter behind a lower-
+	// priority request streaming in the same process for that request's whole
+	// duration — a full-response inversion window, not merely the local-to-
+	// broker handover — letting another process's lower-priority request take
+	// the shared slot first. A broker-granted request may still wait for its
+	// process's local slot (holders always finish and the local queue is
+	// priority-sorted too, so the wait is eventual and ordered); without a
+	// broker, the local lane alone bounds the request, as before. Cross-process
+	// order is therefore broker arrival order with priority, not global arrival.
+	const releaseShared = await providerSlotBroker?.acquire(
+		provider,
+		limit,
+		signal,
+		sharedScope ? { scope: sharedScope, priority } : { priority },
+	);
 	try {
-		const releaseShared = await providerSlotBroker?.acquire(
-			provider,
-			limit,
-			signal,
-			sharedScope ? { scope: sharedScope } : undefined,
-		);
+		const releaseLocal = await acquireLocalSlot(sharedScope ?? provider, provider, limit, signal, priority);
 		return () => {
-			releaseShared?.();
 			releaseLocal();
+			releaseShared?.();
 		};
 	} catch (error) {
-		releaseLocal();
+		releaseShared?.();
 		throw error;
 	}
 }
@@ -385,7 +442,13 @@ function withProviderInFlightLimit<
 			release = undefined;
 		};
 		try {
-			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+			release = await acquireProviderSlot(
+				model.provider,
+				limit,
+				options?.signal,
+				sharedScope,
+				requestSlotPriority(options),
+			);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
@@ -1564,6 +1627,11 @@ function mapOptionsForApi<TApi extends Api>(
 		minimizeEffort: options?.minimizeEffort,
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
+		// Client-side queue priority, consumed by withProviderInFlightLimit before
+		// dispatch: the default api path routes through this mapping before the
+		// limiter runs (streamSimpleDispatch → streamUnguarded), so it must ride
+		// the whitelist like maxInFlightRequests or the default (1) silently wins.
+		requestPriority: options?.requestPriority,
 		beforeDispatch: options?.beforeDispatch,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
