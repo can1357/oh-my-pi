@@ -438,8 +438,7 @@ function Source(props: { readonly path: string; readonly content: string }): JSX
 	return <code key="source" text={props.content} path={props.path || undefined} numbers wrap />;
 }
 
-function fileHead(raw: string, content: string, details?: WriteDetails): ToolHead {
-	const lines = countLines(content);
+function fileHead(raw: string, lines: number, details?: WriteDetails): ToolHead {
 	const badges: { text: string; tone?: TspTone }[] = [];
 	if (details?.madeExecutable) badges.push({ text: "executable", tone: "success" });
 	const diagnostics = diagnosticsBadge([details?.diagnostics]);
@@ -489,7 +488,7 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const content = contentOf(args);
 		const figure = writeFigure(args, undefined, state);
 		return {
-			head: fileHead(raw, content),
+			head: fileHead(raw, countLines(content)),
 			body: content ? [<Figure figure={figure} />, <Source path={raw} content={content} />] : undefined,
 			preview: figure ? FIGURE_PREVIEW : WRITE_PREVIEW,
 			term: {
@@ -510,7 +509,8 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const content = contentOf(args);
 		const partial = state.isPartial;
 		const diagnostics = partial ? undefined : result.details?.diagnostics;
-		const head = fileHead(raw, content, {
+		const lines = countLines(content);
+		const head = fileHead(raw, lines, {
 			madeExecutable: !partial && result.details?.madeExecutable === true,
 			resolvedPath: result.details?.resolvedPath,
 			diagnostics,
@@ -520,6 +520,7 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 			path: cleanText(shortenHome(raw)),
 			...(result.details?.resolvedPath ? { link: result.details.resolvedPath } : {}),
 			executable: head.badges?.some(b => b.text === "executable"),
+			writtenLines: partial || result.isError ? undefined : lines - (content.endsWith("\n") ? 1 : 0),
 		};
 		if (result.isError)
 			return {

@@ -735,12 +735,14 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
-				if (event.key === "request") {
+				// The native path starts at the enclosing step when replies are grouped.
+				const key = event.key.slice(event.key.lastIndexOf("/") + 1);
+				if (key === "request") {
 					requestFold.toggle(collapsed);
 					return;
 				}
-				if (!event.key.startsWith("k")) return;
-				const index = Number(event.key.slice(1));
+				if (!key.startsWith("k")) return;
+				const index = Number(key.slice(1));
 				if (!Number.isInteger(index)) return;
 				const next = new Map(toggled());
 				next.set(index, collapsed);

@@ -48,6 +48,7 @@ export interface ChangesTerm {
 	/** The directory every file is under, as shown. */
 	readonly dir?: string;
 	readonly files: readonly ChangedFile[];
+	readonly lineChanges: { readonly added: number; readonly removed: number };
 }
 
 const TITLES: Readonly<Record<ChangeKind, string>> = {
@@ -101,7 +102,10 @@ function ChangeChip(props: { readonly file: ChangedFile }): JSXNode {
 }
 
 /** The card's facts as the terminal reads them ({@link ChangesTerm}). */
-function changeFacts(changes: readonly FileChangeDispatch[], dir: string | undefined): Omit<ChangesTerm, "look"> {
+function changeFacts(
+	changes: readonly FileChangeDispatch[],
+	dir: string | undefined,
+): Omit<ChangesTerm, "look" | "lineChanges"> {
 	const files = changes.map(dispatch => changedFile(dispatch, dir));
 	const kind = files[0]?.kind;
 	return {
@@ -132,10 +136,13 @@ function changesView(args: FileChangesArgs, state: ToolViewState): ToolView {
 				href ? { s: "path", t: facts.dir, href } : { s: "path", t: facts.dir },
 			]
 		: facts.count;
-	const meta = statsMeta(
-		files.reduce((sum, file) => sum + file.added, 0),
-		files.reduce((sum, file) => sum + file.removed, 0),
-	);
+	let added = 0;
+	let removed = 0;
+	for (const file of files) {
+		added += file.added;
+		removed += file.removed;
+	}
+	const meta = statsMeta(added, removed);
 	const body = state.expanded ? (
 		changes.map((dispatch, index) => {
 			const file = files[index]!;
@@ -165,7 +172,7 @@ function changesView(args: FileChangesArgs, state: ToolViewState): ToolView {
 		// Folded, the chips stay whole: they are the card's summary, not a clamped body.
 		preview: "children",
 		inline: true,
-		term: { look: "changes", ...facts } satisfies ChangesTerm,
+		term: { look: "changes", ...facts, lineChanges: { added, removed } } satisfies ChangesTerm,
 	};
 }
 

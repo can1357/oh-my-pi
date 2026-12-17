@@ -29,6 +29,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import type { Rule } from "../src/capability/rule";
+import { presentUsageRow } from "../src/modes/controllers/event-blocks";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
@@ -233,6 +234,124 @@ describe("extension transcript presenters", () => {
 		});
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
+
+	it.each([true, false])(
+		"keeps a different job's late file card outside the current request (usage row: %s)",
+		async withUsage => {
+			mode.shell.transcript.groupSteps.set(true);
+			const card = mode.presentToolCall({ name: "bash", id: "current", args: {}, tool: undefined, cwd: "/tmp" });
+			card.updateResult({ content: [] }, false, "current");
+			card.seal();
+			if (withUsage)
+				presentUsageRow(mode, {
+					usage: { ...USAGE, input: 10 },
+					items: new Set(["request.input"]),
+					durationMs: 500,
+				});
+			mode.presentFileChanges("older", "eval", {
+				changes: [{ tool: "write", args: { path: "late.ts", content: "new\n" } }],
+			});
+			const next = mode.presentToolCall({ name: "bash", id: "next", args: {}, tool: undefined, cwd: "/tmp" });
+			next.updateResult({ content: [] }, false, "next");
+			next.seal();
+			await using ui = await nativeShell(mode.shell);
+			const steps = ui.surface().main.filter(node => node.p.role === "omp.step");
+			expect(steps).toHaveLength(3);
+			expect(JSON.stringify(ui.tree(steps[1]!.id))).toContain("late.ts");
+		},
+	);
+
+	it.each(["bash", "eval"])("keeps %s file changes and their totals with the request across usage", async name => {
+		const { transcript } = mode.shell;
+		transcript.groupSteps.set(true);
+		const id = name === "bash" ? "provisional" : "run";
+		const card = mode.presentToolCall({ name, id, args: {}, tool: undefined, cwd: "/tmp" });
+		if (id !== "run") card.rename!("run");
+		presentUsageRow(mode, {
+			usage: { ...USAGE, input: 100 },
+			items: new Set(["request.input"]),
+			durationMs: 1200,
+			summary: "Updated two files",
+		});
+		await using ui = await nativeShell(mode.shell);
+		const steps = () => ui.surface().main.filter(node => node.p.role === "omp.step");
+		expect(steps()).toHaveLength(1);
+		const details = {
+			changes: [
+				{ tool: "write", args: { path: "a.ts", content: "a\nb\n" } },
+				{ tool: "edit", args: { path: "b.ts" }, inner: { diff: "-1|old\n+1|new" } },
+			],
+		};
+		mode.presentFileChanges("run", name, details);
+		card.updateResult({ content: [], details }, false, "run");
+		card.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		expect(steps()).toHaveLength(1);
+		const step = steps()[0]!;
+		expect(step.p.collapsed).toBe(true);
+		const header = JSON.stringify(ui.tree(step.id));
+		for (const text of ["Updated two files", "+3", "−1"]) expect(header).toContain(text);
+		ui.send({ ev: "toggle", sf: ui.sf, id: step.id, collapsed: false });
+		const body = ui.children(ui.get(step.id));
+		expect(body.filter(node => node.k === "tool").map(node => node.p.name)).toEqual([name, "write", "edit"]);
+		expect(body.at(-1)?.p.role).toBe("omp.usage.turn");
+	});
+
+	it("reveals a folded native step when a fleet thread opens its card again", async () => {
+		mode.shell.transcript.groupSteps.set(true);
+		const card = mode.presentToolCall({
+			name: "bash",
+			args: { command: "echo output" },
+			tool: undefined,
+			id: "job",
+			cwd: "/tmp",
+		});
+		const spotlight = {
+			tool: "bash",
+			savedTokens: 286,
+			original: { url: "local://7.log", lines: 3, start: 1, heat: "129", kept: [[1, 1]] },
+		};
+		card.updateResult({ content: [{ type: "text", text: "output" }], details: { spotlight } }, false, "job");
+		card.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		await using ui = await nativeShell(mode.shell);
+		const step = () => ui.surface().main.find(node => node.p.role === "omp.step")!;
+		expect(step().p.collapsed).toBe(true);
+		card.call!.toggle(false);
+		expect(step().p.collapsed).toBe(false);
+		expect(ui.surface().reveals.at(-1)).toEqual([ui.node("tool").id, "nearest"]);
+		ui.send({ ev: "toggle", sf: ui.sf, id: step().id, collapsed: true });
+		expect(step().p.collapsed).toBe(true);
+		card.call!.setThread({ reveal: 1, buttons: [] });
+		const tool = ui.children(step()).find(node => node.k === "tool")!;
+		const notice = ui.children(step()).find(node => node.p.role === "omp.tool.spotlight");
+		expect(notice?.p.actions).toEqual({ click: "spotlight" });
+		expect(ui.surface().reveals.at(-1)).toEqual([tool.id, "nearest"]);
+		const count = ui.surface().reveals.length;
+		card.call!.setThread({ reveal: 2, buttons: [] });
+		expect(ui.surface().reveals.slice(count)).toEqual([[tool.id, "nearest"]]);
+	});
+
+	it("times attached requests once each in a folded native read group", async () => {
+		mode.shell.transcript.groupSteps.set(true);
+		const reads = mode.presentReadGroup();
+		for (const id of ["a", "b", "c"]) {
+			reads.updateArgs({ path: `${id}.ts` }, id);
+			reads.updateResult({ content: [{ type: "text", text: "ok" }] }, false, id);
+		}
+		const group = reads.group!;
+		group.attachUsage(["a", "b"], { usage: USAGE, durationMs: 2000, items: new Set(["request.duration"]) });
+		group.attachUsage(["c"], { usage: USAGE, durationMs: 3000, items: new Set(["request.duration"]) });
+		reads.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		await using ui = await nativeShell(mode.shell);
+		const step = ui.surface().main.find(node => node.p.role === "omp.step")!;
+		expect(step.p.collapsed).toBe(true);
+		const meta = ui.children(ui.children(step)[0]!).find(node => node.p.role === "omp.step.meta")!;
+		expect(ui.children(meta).find(node => node.p.role === "omp.step.duration")?.p).toMatchObject({
+			spans: [{ t: "5.0s" }],
+		});
+	});
 
 	it("restores the pending steer ahead of a draft when the native queue pill’s Edit is clicked", async () => {
 		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer" }];

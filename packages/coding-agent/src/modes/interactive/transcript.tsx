@@ -754,6 +754,7 @@ export class TranscriptPresenter {
 
 		const mounted = this.#presentCard(spec, builtIn, before);
 		const call = mounted.call;
+		if (kind === "tool") mounted.block.stepCallId = call.id;
 		const label = spec.tool?.label;
 		const hooks = spec.tool as Partial<LegacyToolRenderer> | undefined;
 		const renderCall = hooks?.renderCall;
@@ -826,6 +827,7 @@ export class TranscriptPresenter {
 			resolveToolCommand: toolCommandResolver(spec.tool),
 			shellVisualization: display.shellVisualization.peek(),
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
+			revealStep: (): void => this.#host.shell.transcript.revealStep(block),
 			mcpMarkdown: display.mcpMarkdown.peek(),
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
@@ -918,7 +920,10 @@ export class TranscriptPresenter {
 				call.seal();
 				this.#settle(block);
 			},
-			rename: newId => call.rename(newId),
+			rename: newId => {
+				call.rename(newId);
+				block.stepCallId = call.id;
+			},
 		};
 	}
 
@@ -954,6 +959,7 @@ export class TranscriptPresenter {
 			const previous = drawn.get(change.id);
 			if (previous?.[kToolMatch]?.matches(spec, true)) continue;
 			const pending = this.#presentTool(spec, true, "file-change", previous);
+			pending.block.stepChangeFor = toolCallId;
 			if (previous) shell.transcript.remove(previous);
 			pending.setExecutionStarted(change.id, at);
 			pending.updateResult(change.result, false, change.id, at);
@@ -1079,7 +1085,11 @@ export class TranscriptPresenter {
 			};
 			return [ReadGroupBlock({ group }), notices];
 		};
-		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		const block = this.#mount(factory, {
+			before: options?.before,
+			compact: group.compact,
+			requestDuration: group.requestDuration,
+		});
 		const pending: PendingTool = {
 			block,
 			group,

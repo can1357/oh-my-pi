@@ -43,6 +43,7 @@ import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { NativeSteps, type StepKind, stepKind, type StepUsage } from "./steps";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 const replayIdentity = Symbol("transcript.replayIdentity");
@@ -56,6 +57,13 @@ interface BlockRepair {
 
 /** A block in the transcript. */
 export interface TranscriptBlock extends ViewEntry {
+	/** Match a result-derived file card to the call that produced it, independent of display order. */
+	stepCallId?: string;
+	stepChangeFor?: string;
+	/** A standalone request row, also the caption and metrics of a native tool step. */
+	readonly usage?: StepUsage;
+	/** Request time in ms for usage attached to the block itself. */
+	readonly requestDuration?: Accessor<number | undefined>;
 	/** Candidate identities for an authoritative focus replay. Presenters validate content separately. */
 	[replayIdentity]?: () => string | readonly string[] | undefined;
 	/** A real user prompt for transcript navigation, not a synthetic message. */
@@ -85,6 +93,10 @@ export function showsAnything(node: UiNode): boolean {
 
 /** Options of {@link Transcript.append}. */
 export interface BlockOptions {
+	/** The request facts and metrics of a standalone usage row. */
+	readonly usage?: StepUsage;
+	/** Request time in ms when the usage is part of a read group. */
+	readonly requestDuration?: Accessor<number | undefined>;
 	readonly prompt?: boolean;
 	/** Pack against compact neighbours (may change over time). */
 	readonly compact?: Accessor<boolean>;
@@ -151,6 +163,7 @@ export function settledRevision(): () => void {
 interface BlockHolds {
 	readonly owner: Owner | null;
 	readonly pending: Signal<readonly Accessor<boolean>[]>;
+	stepKind?: Accessor<StepKind>;
 	/** {@link Transcript.settle} was asked. */
 	requested: boolean;
 }
@@ -175,6 +188,9 @@ export class Transcript {
 		() => this.#wrappers,
 		() => this.#parkedWrappers,
 	);
+	/** Group native tool calls independently of caption generation and terminal packing. */
+	readonly groupSteps = signal(false);
+	#steps: NativeSteps | undefined;
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 
@@ -293,6 +309,7 @@ export class Transcript {
 				}
 				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 				this.#parkedWrappers.clear();
+				this.#steps?.unpark();
 				for (const { finish } of finalizers.values()) finish();
 			}
 			const retired = this.#swap(built, options?.preserve ? "keep" : (options?.parkExcept ?? "dispose"));
@@ -314,6 +331,7 @@ export class Transcript {
 			this.#target.set(this.#shown);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 			this.#parkedWrappers = new Map();
+			this.#steps?.unpark();
 			const retired = this.#swap(parked, "dispose", tail);
 			if (options?.renew) this.#host?.renew();
 			if (options?.history || retired) this.#host?.replayHistory();
@@ -331,6 +349,7 @@ export class Transcript {
 		} else this.#parked.clear();
 		for (const wrapper of this.#parkedWrappers.values()) wrapper.dispose();
 		this.#parkedWrappers.clear();
+		this.#steps?.dropParked();
 	}
 
 	/**
@@ -357,6 +376,7 @@ export class Transcript {
 				if (previousGo.has(block)) block.dispose();
 				else this.#parked.push(block);
 			}
+			this.#steps?.park(previousGo);
 			// Their compact runs' wrappers go with them, so Tern keeps the same nodes.
 			for (const block of previous) {
 				if (previousGo.has(block)) continue;
@@ -505,6 +525,7 @@ export class Transcript {
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
+		this.#steps?.clear();
 		if (options?.history) this.#host?.replayHistory();
 	}
 
@@ -522,7 +543,30 @@ export class Transcript {
 	 * reused while its run starts with the same block and settles with its
 	 * last member.
 	 */
-	readonly nativeNodes: Accessor<readonly UiNode[]> = () => this.#nativeRuns.nodes(this.#shown.entries());
+	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
+		const shown = this.#shown.entries();
+		if (this.groupSteps()) {
+			this.#steps ??= new NativeSteps(block => {
+				// Track membership changes, not every token or tool status update.
+				const holds = this.#holds.get(block.node)!;
+				holds.stepKind ??= runWithOwner(holds.owner, () => computed(() => stepKind(block)));
+				return holds.stepKind();
+			});
+			return this.#nativeRuns.nodes(this.#steps.project(shown));
+		}
+		if (this.#steps) {
+			this.#steps.clear();
+			this.#steps.dropParked();
+			this.#steps = undefined;
+		}
+		return this.#nativeRuns.nodes(shown);
+	};
+
+	/** A fleet thread can open a card that is absent from the folded native tree. */
+	revealStep(block: TranscriptBlock): void {
+		const step = this.#steps?.reveal(block);
+		if (step?.settled) this.#host?.redescribe(step.node);
+	}
 
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
@@ -576,6 +620,8 @@ export class Transcript {
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
+			...(options?.usage ? { usage: options.usage } : {}),
+			...(options?.requestDuration ? { requestDuration: options.requestDuration } : {}),
 			native: () => {
 				const nodes = native();
 				if (nodes !== fallen) {

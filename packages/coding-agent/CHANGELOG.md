@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- In Tern, turn on `display.groupSteps` to fold earlier tool calls and thinking by step. Expand a step to inspect its output. Step captions are optional ([#22991](https://github.com/can1357/oh-my-pi/pull/22991) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

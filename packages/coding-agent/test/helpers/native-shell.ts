@@ -157,6 +157,15 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 			flush();
 			return surfaces()[0]?.[1].scrolls ?? [];
 		},
+		/** Discard a settled session row and notify the backend, as Tern does at its retention limit. */
+		evict(id: string) {
+			flush();
+			const doc = tern.doc(sf);
+			if (!doc.settled.has(id)) throw new Error(`Cannot evict unsettled row ${id}`);
+			const errors = doc.apply([["del", id]]);
+			if (errors.length) throw new Error(errors.join("\n"));
+			send({ ev: "gone", sf, ids: [id] });
+		},
 		get,
 		tree,
 		children,
