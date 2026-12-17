@@ -284,6 +284,28 @@ describe("focused view of a worker-homed agent session", () => {
 		60000,
 	);
 
+	it("keeps the same live wake before and after resubscribing to a worker", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		let off = remote.subscribe(() => {});
+		cleanups.push(() => off());
+		await remote.settleInFlightMessagePersistence();
+		await probe.delayedWake("W1", false);
+		await remote.settleInFlightMessagePersistence();
+		const frames = () => remote.activeToolExecutionUpdates().map(event => event.partialResult.content[0]);
+		expect(frames()).toEqual([{ type: "text", text: "running" }]);
+		off();
+		await remote.settleInFlightMessagePersistence();
+		off = remote.subscribe(() => {});
+		await remote.settleInFlightMessagePersistence();
+		expect(frames()).toEqual([{ type: "text", text: "running" }]);
+		await probe.delayedWake("W1", true);
+		await remote.settleInFlightMessagePersistence();
+		expect(frames()).toEqual([{ type: "text", text: "failed" }]);
+		expect(remote.sessionManager.getEntries().filter(entry => jobResultOf(entry))).toHaveLength(1);
+	}, 60000);
+
 	it("keeps a quick completion without a progress frame after a late end on the same ID", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

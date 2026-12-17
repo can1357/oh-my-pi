@@ -412,6 +412,8 @@ export interface TaskToolDetails {
 		state: "running" | "completed" | "failed";
 		jobId: string;
 		jobIds?: readonly string[];
+		/** Latest wake update included in this call's snapshot. */
+		wakeRevision?: number;
 		type: "task";
 	};
 }

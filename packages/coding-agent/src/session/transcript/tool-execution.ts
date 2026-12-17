@@ -36,6 +36,33 @@ export function runningTaskWakeId(frame: ToolExecutionUpdateEvent | undefined): 
 	if (ids.length === 2 && ids[0] !== ids[1]) return ids[0];
 }
 
+function wakeRevision(details: unknown): number {
+	if (!isRecord(details) || !isRecord(details.async)) return 0;
+	const revision = details.async.wakeRevision;
+	return typeof revision === "number" ? revision : 0;
+}
+
+/** A tool_result hook can delay delivery of the return snapshot past a
+ * later wake. Ordinary progress predating the return lacks its inline results. */
+export function newerTaskFrame(
+	toolName: string,
+	details: unknown,
+	frame: ToolExecutionUpdateEvent | undefined,
+): ToolExecutionUpdateEvent | undefined {
+	if (toolName !== "task" || frame?.toolName !== toolName) return;
+	if (asyncJobState(details) !== "running" && !isSettledJobFrame(details)) return;
+	const next = frame.partialResult.details;
+	const ids = backgroundJobIds(details);
+	const actual = backgroundJobIds(next);
+	if (!ids.length || !actual.some(id => ids.includes(id))) return;
+	if (asyncJobState(next) !== "running" && !isSettledJobFrame(next)) return;
+	const revision = wakeRevision(next);
+	const returned = wakeRevision(details);
+	if (revision || returned) return revision > returned ? frame : undefined;
+	// Older single-child wakes carry the original ID alongside the wake ID.
+	if (isSettledJobFrame(details) && runningTaskWakeId(frame) && ids.includes(actual[1])) return frame;
+}
+
 /** Older frames may have only a call ID. When both sides identify jobs, reject
  * frames belonging to a previous use of the same call ID. */
 export function matchesJobFrame(expected: readonly string[] | undefined, frame: unknown): boolean {
@@ -73,7 +100,7 @@ export function trackEarlyJobFrame(frames: ToolExecutionUpdateEvent[], event: To
 				frames.splice(i, 1);
 		}
 	}
-	if (settled) frames.push(event);
+	if (settled || (event.toolName === "task" && backgroundJobIds(details).length)) frames.push(event);
 }
 
 /**

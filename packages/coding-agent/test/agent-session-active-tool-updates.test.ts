@@ -196,21 +196,97 @@ it.each(["early", "late", "returned", "reset"])(
 
 it.each(["wake", "job-1"])("records wake %s that starts after the completed result was built", wake => {
 	const { session, emit } = setup();
-	const frame = (state: State): AgentEvent => ({
+	const frame = (state: State): Extract<AgentEvent, { type: "tool_execution_update" }> => ({
 		type: "tool_execution_update",
 		toolCallId: "task-1",
 		toolName: "task",
 		args: {},
-		partialResult: { ...result(state), details: { async: { state, jobId: wake, jobIds: ["job-1"] } } },
+		partialResult: {
+			...result(state),
+			details: {
+				async: { state, jobId: wake, ...(wake === "job-1" ? { wakeRevision: 1 } : { jobIds: ["job-1"] }) },
+			},
+		},
 	});
 	emit({ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} });
-	emit(taskUpdate("completed"), frame("running"), taskEnd("completed"), frame("failed"));
+	emit(taskUpdate("completed"), frame("running"), taskEnd("completed"));
+	expect(session.activeToolExecutionUpdates()).toEqual([frame("running")]);
+	emit(frame("failed"), frame("failed"));
+	expect(session.activeToolExecutionUpdates()).toEqual([frame("failed")]);
 	expect(
 		session.sessionManager.getEntries().flatMap(entry => {
 			const job = jobResultOf(entry);
 			return job ? [backgroundJobIds(job.result.details)[0]] : [];
 		}),
 	).toEqual([wake]);
+});
+
+it.each(["running", "completed"] as const)(
+	"does not mask inline results with ordinary progress before a %s return",
+	state => {
+		const { session, emit } = setup();
+		emit(
+			{ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} },
+			taskUpdate("running"),
+			taskEnd(state),
+		);
+		expect(session.activeToolExecutionUpdates()).toEqual([]);
+		expect(session.sessionManager.getEntries().some(entry => jobResultOf(entry))).toBe(false);
+	},
+);
+
+it.each(["older", "equal", "newer", "unrelated"])("compares wake updates to the returned batch (%s)", order => {
+	const { session, emit } = setup();
+	const call = { toolCallId: "task-1", toolName: "task", args: {} };
+	const pending: AgentEvent = {
+		...call,
+		type: "tool_execution_update",
+		partialResult: {
+			...result("running"),
+			details: {
+				async: {
+					state: "running",
+					jobId: "wake",
+					jobIds: order === "unrelated" ? ["other"] : ["job-1", "job-2"],
+					wakeRevision: order === "older" ? 1 : order === "equal" ? 2 : 3,
+				},
+			},
+		},
+	};
+	emit({ ...call, type: "tool_execution_start" }, pending, {
+		...call,
+		type: "tool_execution_end",
+		result: {
+			...result("running"),
+			details: {
+				async: { state: "running", jobId: "job-1", jobIds: ["job-1", "job-2"], wakeRevision: 2 },
+				results: [{ id: "Scout" }],
+			},
+		},
+	});
+	expect(session.activeToolExecutionUpdates()).toEqual(order === "newer" ? [pending] : []);
+});
+
+it("keeps a wake failure that arrived while an extension held the completed return", () => {
+	const { session, emit } = setup();
+	const frame = (state: State, wakeRevision: number): AgentEvent => ({
+		type: "tool_execution_update",
+		toolName: "task",
+		toolCallId: "task-1",
+		args: {},
+		partialResult: { ...result(state), details: { async: { state, jobId: "job-1", wakeRevision } } },
+	});
+	emit(
+		{ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} },
+		taskUpdate("completed"),
+		frame("running", 1),
+		frame("failed", 2),
+		taskEnd("completed"),
+		frame("failed", 2),
+	);
+	const jobs = session.sessionManager.getEntries().flatMap(entry => jobResultOf(entry) ?? []);
+	expect(jobs).toHaveLength(1);
+	expect(jobs[0].result.content).toEqual(result("failed").content);
 });
 
 it("clears snapshots across a new session", async () => {

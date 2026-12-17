@@ -162,6 +162,27 @@ describe("EventController async update finalization", () => {
 		expect(fixture.pending.has("tc-bash")).toBe(false);
 	});
 
+	it.each(["before", "after"])("renders a wake failure %s a delayed completed return", async timing => {
+		const fixture = setup(true);
+		const card = await startTask(fixture);
+		const wake = (state: TaskState, wakeRevision: number) => {
+			const result = taskResult(state, "Wake " + state);
+			return update("tc-task", "task", {
+				...result,
+				details: { ...result.details, async: { state, jobId: "Job2", jobIds: ["Job1"], wakeRevision } },
+			});
+		};
+		await fixture.feed(taskUpdate("completed", "Old"), wake("running", 1));
+		if (timing === "before") await fixture.feed(wake("failed", 2));
+		await fixture.feed(taskEnd("completed", "Old"));
+		if (timing === "after") {
+			expect(fixture.pending.get("tc-task")).toBe(card);
+			await fixture.feed(wake("failed", 2));
+		}
+		expect(fixture.pending.has("tc-task")).toBe(false);
+		expect(blockText(card.block)).toContain("Wake failed");
+	});
+
 	it("keeps a mixed task parked if a wake supersedes its first completion", async () => {
 		const fixture = setup(true);
 		const card = await startTask(fixture);

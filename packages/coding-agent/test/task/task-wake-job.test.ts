@@ -98,7 +98,7 @@ describe("task agent revived after its run ended", () => {
 		const finish = observer?.([parentMessage("retry")]);
 		const rerunJobId = `${agentId}-2`;
 		expect(frames.slice(firstRunFrames).at(-1)?.details).toMatchObject({
-			async: { state: "running", jobId: rerunJobId },
+			async: { state: "running", jobId: rerunJobId, wakeRevision: 1 },
 		});
 		expect(frames.at(-1)?.details?.progress?.find(row => row.id === agentId)?.status).toBe("running");
 		if (mixed) {
@@ -109,6 +109,7 @@ describe("task agent revived after its run ended", () => {
 				state: "running",
 				jobId: agentId,
 				jobIds: [agentId, rerunJobId],
+				wakeRevision: 1,
 			});
 		}
 
@@ -117,6 +118,7 @@ describe("task agent revived after its run ended", () => {
 		await manager.getJob(rerunJobId)?.promise;
 
 		const last = frames.at(-1);
+		expect(last?.details?.async?.wakeRevision).toBeGreaterThan(1);
 		expect(last?.content).toEqual([{ type: "text", text: "fixed it" }]);
 		expect(last?.details).toMatchObject({
 			async: { state: "completed", jobId: rerunJobId },

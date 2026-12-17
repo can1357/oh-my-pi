@@ -967,17 +967,19 @@ describe("bounded inline history", () => {
 		expect(count(ctx, "current-job")).toBe(1);
 	});
 
-	it.each(["before", "after", "repeated", "same-id", "unlimited", "returned", "no-append"])(
+	it.each(["before", "after", "repeated", "same-id", "unlimited", "returned", "no-append", "queued", "queued-full"])(
 		"keeps a running wake above an older recorded completion (%s)",
 		async order => {
 			const { journal, main, ctx, focus } = bounded(false, ["wake"]);
-			if (order === "unlimited") cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
+			const queued = order.startsWith("queued");
+			if (order === "unlimited" || order === "queued-full")
+				cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
 			main.session.sessionManager.getEntries = () => journal.getEntries();
 			main.session.sessionManager.getEntriesView = () => journal.getEntries();
 			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
 			journal.appendMessage(backgroundTaskCall);
 			journal.appendMessage(
-				order === "returned"
+				order === "returned" || queued
 					? {
 							...backgroundTaskRunningResult,
 							details: { async: { state: "completed", jobId: "job-bg", type: "task" } },
@@ -993,7 +995,7 @@ describe("bounded inline history", () => {
 					result: done.partialResult,
 				});
 			};
-			if (order !== "before" && order !== "returned") finish("job-bg");
+			if (order !== "before" && order !== "returned" && !queued) finish("job-bg");
 			await ctx.renderInitialMessages();
 			await focus.focusAgent("Worker");
 			if (order === "before") finish("job-bg");
@@ -1011,13 +1013,32 @@ describe("bounded inline history", () => {
 						state: "running",
 						jobId,
 						jobIds: ["job-bg"],
+						...(queued ? { wakeRevision: 1 } : {}),
 						type: "task",
 					},
 				};
 				return event;
 			};
-			await main.emitToolUpdate(wake("WAKE_ACTIVE"));
-			await focus.unfocus();
+			if (queued) {
+				const back = focus.unfocus();
+				await Promise.all([
+					back,
+					main.emitToolUpdate(wake("WAKE_ACTIVE")),
+					main.emit({
+						type: "tool_execution_end",
+						toolCallId: "task-bg",
+						toolName: "task",
+						result: {
+							content: [text("Old outcome")],
+							details: { async: { state: "completed", jobId: "job-bg", type: "task" } },
+						},
+						isError: false,
+					}),
+				]);
+			} else {
+				await main.emitToolUpdate(wake("WAKE_ACTIVE"));
+				await focus.unfocus();
+			}
 			expect(ctx.pendingTools.has("task-bg")).toBe(true);
 			expect(count(ctx, "WAKE_ACTIVE")).toBe(1);
 			await main.emitToolUpdate(wake("WAKE_PROGRESS"));

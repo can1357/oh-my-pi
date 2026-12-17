@@ -49,6 +49,7 @@ export interface FocusSessionReport {
 
 /** Operations the test drives on the worker. */
 export interface FocusProbe {
+	delayedWake(id: string, finish: boolean): Promise<void>;
 	compactTool(id: string): Promise<void>;
 	reusedTask(id: string, action: "start" | "progress" | "late" | "late-progress" | "complete"): Promise<void>;
 	reusedBash(id: string, action: "start" | "late" | "end"): Promise<void>;
@@ -153,6 +154,30 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
+	delayedWake: async (id, finish) => {
+		const session = local(id);
+		const call = { toolCallId: "delayed", toolName: "task", args: {} };
+		const result = (state: string, wakeRevision: number) => ({
+			content: [{ type: "text" as const, text: state }],
+			details: { async: { state, jobId: "job", type: "task", wakeRevision } },
+		});
+		if (finish)
+			session.agent.emitExternalEvent({
+				...call,
+				type: "tool_execution_update",
+				partialResult: result("failed", 2),
+			});
+		else {
+			session.agent.emitExternalEvent({ ...call, type: "tool_execution_start" });
+			session.agent.emitExternalEvent({
+				...call,
+				type: "tool_execution_update",
+				partialResult: result("running", 1),
+			});
+			session.agent.emitExternalEvent({ ...call, type: "tool_execution_end", result: result("completed", 0) });
+		}
+		await session.settleInFlightMessagePersistence();
+	},
 	reusedBash: async (id, action) => {
 		const { agent } = local(id);
 		const call = { toolCallId: "shared-bash", toolName: "bash" };

@@ -149,6 +149,7 @@ import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	acceptsJobUpdate,
 	runningTaskWakeId,
+	newerTaskFrame,
 	trackEarlyJobFrame,
 	asyncJobState,
 	backgroundJobIds,
@@ -5438,37 +5439,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (running || (event.toolName === "task" && isSettledJobFrame(event.result.details))) {
 				const ids = backgroundJobIds(event.result.details);
 				// A job that settled before its call returned already sent its last frame.
-				const settled =
+				const latest =
 					early?.findLast(
 						update => update.toolName === event.toolName && matchesJobFrame(ids, update.partialResult.details),
 					) ??
-					(frame &&
-					frame.toolName === event.toolName &&
-					isSettledJobFrame(frame.partialResult.details) &&
-					matchesJobFrame(ids, frame.partialResult.details)
+					(frame?.toolName === event.toolName && matchesJobFrame(ids, frame.partialResult.details)
 						? frame
 						: undefined);
-				if (running && settled) this.#recordJobResult(settled);
+				const wake = newerTaskFrame(event.toolName, event.result.details, latest);
+				const settled = latest && isSettledJobFrame(latest.partialResult.details);
+				if ((running || wake) && settled) this.#recordJobResult(latest);
+				if (wake) this.#activeToolExecutionUpdates.set(event.toolCallId, wake);
 				const existing = jobs.findIndex(
 					job => job.name === event.toolName && matchesJobFrame(job.ids, event.result.details),
 				);
 				if (existing >= 0) jobs.splice(existing, 1);
-				const wakeId =
-					frame && matchesJobFrame(ids, frame.partialResult.details) ? runningTaskWakeId(frame) : undefined;
-				const activeWake =
-					event.toolName === "task" &&
-					ids.length > 0 &&
-					frame?.toolName === event.toolName &&
-					asyncJobState(frame.partialResult.details) === "running" &&
-					backgroundJobIds(frame.partialResult.details).length > 0 &&
-					matchesJobFrame(ids, frame.partialResult.details);
-				if (activeWake && frame) this.#activeToolExecutionUpdates.set(event.toolCallId, frame);
 				jobs.push({
 					name: event.toolName,
 					ids,
 					current: true,
-					settled: !activeWake && (!running || !!settled),
-					wakeId,
+					settled: !!settled || (!running && !wake),
+					wakeId: runningTaskWakeId(latest),
 				});
 				this.#returnedJobCalls.set(event.toolCallId, jobs);
 			}

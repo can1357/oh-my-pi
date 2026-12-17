@@ -40,6 +40,7 @@ import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
 	trackEarlyJobFrame,
+	newerTaskFrame,
 	backgroundJobIds,
 	matchesJobFrame,
 	followsViewportOnly,
@@ -387,12 +388,8 @@ export class EventController {
 	#backgroundCallIds = new Set<string>();
 	/** Detached jobs displaced by a new execution using the same call ID. */
 	#displacedJobIds = new Map<string, readonly string[]>();
-	/**
-	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
-	 * call was still executing, keyed by call id: a fast job can settle before
-	 * the call's `tool_execution_end` carries its `running` start result.
-	 */
-	#settledBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>[]>();
+	/** Latest task updates and early completions received before the tool call returns. */
+	#framesBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>[]>();
 	#approvalPreviewGates = new Map<string, ApprovalPreviewGate>();
 	#pendingStreamPreviews = new Map<string, unknown>();
 	#detachToolApprovalPreviewWaiter: (() => void) | undefined;
@@ -791,6 +788,7 @@ export class EventController {
 		const keptIds = new Set(this.#backgroundCallIds);
 		if (keepExecuting) for (const toolCallId of this.#executionStartedCallIds) keptIds.add(toolCallId);
 		for (const id of this.#displacedJobIds.keys()) if (!keptIds.has(id)) this.#displacedJobIds.delete(id);
+		for (const id of this.#framesBeforeReturn.keys()) if (!keptIds.has(id)) this.#framesBeforeReturn.delete(id);
 		const kept = new Set<PendingTool>();
 		for (const toolCallId of keptIds) {
 			const tool = this.ctx.pendingTools.get(toolCallId);
@@ -1732,7 +1730,7 @@ export class EventController {
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
 		this.#displacedJobIds.clear();
-		this.#settledBeforeReturn.clear();
+		this.#framesBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -2300,7 +2298,7 @@ export class EventController {
 			this.#executionDuringReply ||
 			this.#uncommittedToolResults.size ||
 			this.#orphanedToolCompletions.size ||
-			this.#settledBeforeReturn.size
+			this.#framesBeforeReturn.size
 		) {
 			return undefined;
 		}
@@ -3030,9 +3028,13 @@ export class EventController {
 				this.#releasePendingTool(event.toolCallId, component);
 				this.#backgroundCallIds.delete(event.toolCallId);
 			} else {
-				const early = this.#settledBeforeReturn.get(event.toolCallId);
+				const early = this.#framesBeforeReturn.get(event.toolCallId);
 				if (early) trackEarlyJobFrame(early, event);
-				else if (isFinalAsyncState) this.#settledBeforeReturn.set(event.toolCallId, [event]);
+				else if (
+					isFinalAsyncState ||
+					(!parked && event.toolName === "task" && asyncJobState(event.partialResult.details) === "running")
+				)
+					this.#framesBeforeReturn.set(event.toolCallId, [event]);
 				const isError = asyncJobState(event.partialResult.details) === "failed";
 				component.updateResult({ ...event.partialResult, isError }, !viewportOnly, event.toolCallId);
 			}
@@ -3123,27 +3125,38 @@ export class EventController {
 		component: PendingTool,
 		event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>,
 	): void {
-		const early = this.#settledBeforeReturn.get(event.toolCallId);
-		this.#settledBeforeReturn.delete(event.toolCallId);
+		const early = this.#framesBeforeReturn.get(event.toolCallId);
+		this.#framesBeforeReturn.delete(event.toolCallId);
 		const native = this.ctx.shell.native();
+		const ids = backgroundJobIds(event.result.details);
+		const latest = early?.findLast(
+			frame => frame.toolName === event.toolName && matchesJobFrame(ids, frame.partialResult.details),
+		);
+		// During focus replay the queued updates can already be in the session snapshot.
+		const cached =
+			event.toolName === "task" && !latest
+				? this.ctx.viewSession.activeToolExecutionUpdates?.().find(update => update.toolCallId === event.toolCallId)
+				: undefined;
+		const wake = newerTaskFrame(event.toolName, event.result.details, latest ?? cached)?.partialResult;
 		const parks = parksAsBackground(event.toolName, event.result.details, native);
-		if (parks) component.backgroundJobIds = backgroundJobIds(event.result.details);
-		const settled = early?.findLast(
-			frame =>
-				frame.toolName === event.toolName &&
-				matchesJobFrame(component.backgroundJobIds, frame.partialResult.details),
-		)?.partialResult;
-		if (parks && settled) {
+		const settled = wake ?? latest?.partialResult;
+		if ((parks || wake) && settled && isSettledJobFrame(settled.details)) {
 			// The job finished before the call returned: its settled frame, not the
 			// `running` start result, is the card's final state.
 			settleWithJobFrame(component, settled, event.toolCallId);
 			this.#releasePendingTool(event.toolCallId, component);
+			this.#backgroundCallIds.delete(event.toolCallId);
 			return;
 		}
 		// A viewport-only card draws its frames as static results, so its rows can retire as shown.
-		const partial = parks && !followsViewportOnly(event.toolName, native);
-		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
-		if (parks) {
+		const partial = (parks || !!wake) && !followsViewportOnly(event.toolName, native);
+		component.updateResult(
+			{ ...(wake ?? event.result), isError: wake ? false : event.isError },
+			partial,
+			event.toolCallId,
+		);
+		if (parks || wake) {
+			component.backgroundJobIds = ids;
 			component.parkAsBackground();
 			// The call returned: its card is final for the transcript (a native terminal still
 			// repaints it with the job's frames; a plain one retires it as it stands).

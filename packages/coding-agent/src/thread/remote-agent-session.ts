@@ -68,6 +68,7 @@ import {
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { newerTaskFrame } from "../session/transcript/tool-execution";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -1184,8 +1185,11 @@ export class RemoteAgentSession implements AgentViewSession {
 				this.#activeUpdates.set(event.toolCallId, event);
 				return;
 			case "tool_execution_start":
-			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
+				return;
+			case "tool_execution_end":
+				if (!newerTaskFrame(event.toolName, event.result.details, this.#activeUpdates.get(event.toolCallId)))
+					this.#activeUpdates.delete(event.toolCallId);
 				return;
 		}
 	}
