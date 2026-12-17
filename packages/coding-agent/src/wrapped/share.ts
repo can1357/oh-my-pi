@@ -7,6 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
+import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import { WRAPPED_GIF_WORKER_ARG } from "../cli/worker-selectors";
 import { buildWrappedCards, WRAPPED_TRANSITION_MS, type WrappedCard } from "../modes/view-model/overlays/wrapped";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES, normalizeToolName } from "../tools/builtin-names";
 import { replaceFileAtomically } from "../utils/atomic-file";
@@ -20,6 +22,7 @@ import {
 	wrappedSceneSvg,
 } from "./card-svg";
 import { GifWriter } from "./gif";
+import type { WrappedGifReply, WrappedGifRequest } from "./gif-worker";
 
 /** How long each card stays in the GIF, its entrance included (ms). */
 const SHARE_CARD_MS = 3500;
@@ -27,8 +30,8 @@ const SHARE_CARD_MS = 3500;
 const MOTION_STEP_MS = 50;
 /** Frame step once only the progress bar moves (ms). */
 const HOLD_STEP_MS = 250;
-/** Frames rasterized at once. */
-const RENDER_BATCH = 8;
+/** Frames rasterizing ahead of the one being encoded: one per core keeps the native pool busy. */
+const RENDER_AHEAD = Math.max(2, os.availableParallelism());
 
 /** omp's own tools, whose names say nothing about the user. */
 const OWN_TOOLS: ReadonlySet<string> = new Set([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
@@ -108,31 +111,69 @@ function* shareScenes(cards: readonly WrappedCard[], footer: string): Generator<
 	}
 }
 
-/** `cards` as a looping animated GIF. */
-export async function renderWrappedGif(cards: readonly WrappedCard[], year: number): Promise<Uint8Array> {
+/**
+ * `cards` as a looping animated GIF. Frames rasterize {@link RENDER_AHEAD} ahead of the encoder, so the native pool
+ * keeps drawing while each finished frame is quantized and compressed in order.
+ */
+export async function renderWrappedGif(cards: readonly WrappedCard[], year: number): Promise<Uint8Array<ArrayBuffer>> {
 	const gif = new GifWriter(WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
 	const encoder = new TextEncoder();
-	const render = async ({ scene }: TimedScene) => {
+	const render = async (scene: WrappedScene) => {
 		const png = await rasterizeSvg(encoder.encode(wrappedSceneSvg(scene)), WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
 		const rgba = await readRgba(new Bun.Image(png));
 		if (!rgba || rgba.width !== WRAPPED_SCENE_WIDTH || rgba.height !== WRAPPED_SCENE_HEIGHT)
 			throw new Error("Wrapped GIF frame did not rasterize to the frame size");
 		return rgba.pixels;
 	};
-	let batch: TimedScene[] = [];
-	const flush = async () => {
-		const frames = await Promise.all(batch.map(render));
-		frames.forEach((pixels, i) => {
-			gif.add(pixels, batch[i]!.ms);
-		});
-		batch = [];
-	};
-	for (const timed of shareScenes(cards, `omp Wrapped ${year}`)) {
-		batch.push(timed);
-		if (batch.length === RENDER_BATCH) await flush();
+	const ahead: { pixels: Promise<Uint8Array>; ms: number }[] = [];
+	for (const { scene, ms } of shareScenes(cards, `omp Wrapped ${year}`)) {
+		const pixels = render(scene);
+		// A frame behind a failed one is never awaited; its own failure must not surface as unhandled.
+		pixels.catch(() => {});
+		ahead.push({ pixels, ms });
+		if (ahead.length < RENDER_AHEAD) continue;
+		const next = ahead.shift()!;
+		gif.add(await next.pixels, next.ms);
 	}
-	await flush();
+	for (const next of ahead) gif.add(await next.pixels, next.ms);
 	return gif.finish();
+}
+
+/** {@link renderWrappedGif} in a worker, so quantizing and compressing a long deck never stalls the UI. */
+export async function renderWrappedGifInWorker(cards: readonly WrappedCard[], year: number): Promise<Uint8Array> {
+	const host = workerHostEntry();
+	const worker = host
+		? new Worker(host, { type: "module", argv: [WRAPPED_GIF_WORKER_ARG] })
+		: new Worker(new URL("./gif-worker.ts", import.meta.url).href, { type: "module" });
+	const { promise, resolve, reject } = Promise.withResolvers<Uint8Array>();
+	worker.addEventListener("message", (event: MessageEvent<WrappedGifReply>) =>
+		"gif" in event.data ? resolve(event.data.gif) : reject(new Error(event.data.error)),
+	);
+	worker.addEventListener("error", (event: ErrorEvent) => reject(event.error ?? new Error(event.message)));
+	worker.addEventListener("close", () => reject(new Error("Wrapped GIF worker exited before replying")));
+	try {
+		worker.postMessage({ cards, year } satisfies WrappedGifRequest);
+		return await promise;
+	} finally {
+		worker.terminate();
+	}
+}
+
+/** Bundle probe: the worker renders a one-card GIF. */
+export async function smokeTestWrappedGifWorker(): Promise<void> {
+	const card: WrappedCard = {
+		id: "smoke",
+		category: "outro",
+		ord: "",
+		kicker: "smoke test",
+		hero: "omp",
+		unit: "",
+		copy: "",
+		visual: { kind: "none" },
+	};
+	const gif = await renderWrappedGifInWorker([card], 2026);
+	if (new TextDecoder().decode(gif.subarray(0, 6)) !== "GIF89a")
+		throw new Error("Wrapped GIF worker smoke failed: reply is not a GIF");
 }
 
 /** Where shared files go: `~/Downloads` when it exists, else the home folder; never the project omp runs in. */
@@ -198,7 +239,7 @@ async function writeWrappedGif(file: string, report: WrappedReport, ids: readonl
 	const chosen = new Set(ids);
 	const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
 	if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
-	const gif = await renderWrappedGif(cards, report.year);
+	const gif = await renderWrappedGifInWorker(cards, report.year);
 	const staged = `${file}.${crypto.randomUUID()}.tmp`;
 	try {
 		await Bun.write(staged, gif);

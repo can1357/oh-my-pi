@@ -48,7 +48,7 @@ class ByteSink {
 	}
 
 	/** The bytes written, copied out. */
-	take(): Uint8Array {
+	take(): Uint8Array<ArrayBuffer> {
 		return this.#bytes.slice(0, this.length);
 	}
 }
@@ -107,7 +107,7 @@ export class GifWriter {
 	}
 
 	/** The finished GIF. */
-	finish(): Uint8Array {
+	finish(): Uint8Array<ArrayBuffer> {
 		if (this.#pending) this.#write(this.#pending);
 		this.#pending = undefined;
 		this.#out.byte(0x3b);
