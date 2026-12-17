@@ -466,6 +466,13 @@ export interface TspMarkdownProps {
 	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
 	 */
 	marks?: readonly TspSpan[];
+	/**
+	 * Whether Tern offers its Run button on shell fences. Tern runs a fence with `sh -c` through
+	 * pipes and an empty input, so commands that prompt on `/dev/tty` (`doas`, `sudo`, editors) cannot
+	 * work there; omit or set false for agent-authored Markdown, whose shell runs go through omp's
+	 * terminal-capable bash tool.
+	 */
+	run?: boolean;
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
 export interface TspDocComment {

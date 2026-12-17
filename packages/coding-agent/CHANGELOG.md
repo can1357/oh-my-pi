@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Agent Markdown in Tern no longer offers Tern's Run on shell fences: Tern runs a fence through pipes with no terminal, so commands that prompt on `/dev/tty` (such as `doas` or `sudo`) could not work; agent shell runs go through omp's terminal-capable bash tool ([#23223](https://github.com/can1357/oh-my-pi/pull/23223) by [@iacore](https://github.com/iacore)).
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
