@@ -2361,6 +2361,54 @@ describe("ACP agent", () => {
 		expect(session.customMessages.map(message => message.customType)).toEqual(["goal-continuation"]);
 	});
 
+	it("resumes goal continuation when an async delivery re-arms it during idle drain", async () => {
+		const { harness, sessionId, session } = await openSession();
+		cfgGoalContinuationModes.set(Settings.instance, ["interactive", "acp"]);
+		session.goalModeState = undefined;
+		let drainCalls = 0;
+		session.asyncJobDrain = async () => {
+			if (++drainCalls > 1) return false;
+			session.finishTurn();
+			return true;
+		};
+		const result = await promptText(harness, sessionId, "/goal Ship the release");
+		expect(result.stopReason).toBe("end_turn");
+		expect(session.customMessages.filter(message => message.customType === "goal-continuation")).toHaveLength(2);
+	});
+
+	it("publishes a null omp/goal snapshot when goal completion is finalized", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "ping");
+		session.goalModeState = {
+			enabled: false,
+			mode: "exiting",
+			reason: "completed",
+			goal: {
+				id: "g1",
+				objective: "Ship the release",
+				status: "complete",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		};
+		const before = harness.updates.length;
+		session.isStreaming = true;
+		session.finishTurn();
+		session.isStreaming = false;
+		expect(session.goalModeState).toBeUndefined();
+		const cleared = updatesOf(harness, "session_info_update", sessionId, before).some(
+			update =>
+				"_meta" in update &&
+				typeof update._meta === "object" &&
+				update._meta !== null &&
+				"omp/goal" in update._meta &&
+				update._meta["omp/goal"] === null,
+		);
+		expect(cleared).toBe(true);
+	});
+
 	it("reconciles goal state and clears omp/goal when an extension changes the session", async () => {
 		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
 		await promptText(harness, sessionId, "ping");

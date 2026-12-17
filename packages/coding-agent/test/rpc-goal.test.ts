@@ -615,6 +615,7 @@ describe("GoalController continuation gate", () => {
 					return state;
 				},
 				createGoal: async ({ objective }: { objective: string }) => goalState(objective, "active", "g2"),
+				replaceGoal: async ({ objective }: { objective: string }) => goalState(objective, "active", "g3"),
 				resumeGoal: async () => goalState(state!.goal.objective),
 				pauseGoal: async () => {
 					if (state) state = goalState(state.goal.objective, "paused");
@@ -721,6 +722,36 @@ describe("GoalController continuation gate", () => {
 		});
 		await expect(controller.runHostContinuation()).rejects.toThrow("No API key found for anthropic.");
 		expect(await controller.waitForContinuationTurn()).toBe(false);
+	});
+
+	test("detaching a pending continuation resolves waitForContinuationTurn", async () => {
+		const { controller, yields, admitted } = fakeSession();
+		await yields(agentEnd);
+		expect(admitted).toEqual([C]);
+		let settled = false;
+		const waiting = controller.waitForContinuationTurn().then(ran => {
+			settled = true;
+			return ran;
+		});
+		await nextMacrotask();
+		expect(settled).toBe(false);
+		await controller.beginSessionChange();
+		await controller.endSessionChange({ detachedRun: true });
+		expect(await waiting).toBe(true);
+	});
+
+	test("replacing an objective preserves goal-tool ownership", async () => {
+		const { session, controller, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		await controller.handle({ op: "create", objective: "first" });
+		expect(tools()).toContain("goal");
+		await session.setActiveToolsByName([...session.getEnabledToolNames(), "late_tool"]);
+		const replaced = await controller.setObjective("second");
+		expect(replaced.goal?.objective).toBe("second");
+		expect(tools()).toContain("goal");
+		await controller.handle({ op: "drop" });
+		expect(tools()).not.toContain("goal");
+		expect(tools()).toContain("late_tool");
 	});
 
 	test("waitForContinuationTurn waits for the scheduled continuation to run and end", async () => {

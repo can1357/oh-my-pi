@@ -247,6 +247,7 @@ export class GoalController {
 		if (options?.detachedRun) {
 			this.#pendingContinuationTurns = 0;
 			this.#previousContinuationActivity = undefined;
+			this.#resolveTurnEndWaiters();
 		}
 		if (--this.#sessionChanges > 0) return;
 		const switched =
@@ -354,24 +355,12 @@ export class GoalController {
 		if (!current?.enabled) {
 			return await this.#create({ op: "create", objective: trimmed }, options?.scheduleContinuation !== false);
 		}
-		await this.#replaceObjective(trimmed, options?.scheduleContinuation !== false);
+		await this.#enter(
+			() => this.#session.goalRuntime.replaceGoal({ objective: trimmed }),
+			options?.scheduleContinuation !== false,
+			{ preserveGoalToolOwnership: true },
+		);
 		return this.#state;
-	}
-
-	async #replaceObjective(objective: string, scheduleContinuation: boolean): Promise<void> {
-		const enabledTools = this.#session.getEnabledToolNames();
-		const state = await this.#session.goalRuntime.replaceGoal({ objective });
-		this.#session.setGoalModeState(state);
-		if (!enabledTools.includes("goal")) {
-			this.#goalToolAddedByMode = true;
-			await this.#session.setActiveToolsByName([...enabledTools, "goal"]);
-		}
-		this.#resetContinuation();
-		if (this.#session.isStreaming) {
-			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
-			return;
-		}
-		if (scheduleContinuation) this.#scheduleContinuation();
 	}
 
 	async #create(command: GoalCommand, scheduleContinuation: boolean): Promise<GoalResult> {
@@ -400,12 +389,20 @@ export class GoalController {
 		return this.#state;
 	}
 
-	async #enter(start: () => Promise<GoalModeState>, scheduleContinuation: boolean): Promise<void> {
+	async #enter(
+		start: () => Promise<GoalModeState>,
+		scheduleContinuation: boolean,
+		options?: { preserveGoalToolOwnership?: boolean },
+	): Promise<void> {
 		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
-		// enabled beforehand stays enabled when the goal ends.
+		// enabled beforehand stays enabled when the goal ends. Replacement keeps the
+		// existing ownership flag so an active goal does not change who owns the tool.
 		const enabledTools = this.#session.getEnabledToolNames();
+		const hadGoalTool = enabledTools.includes("goal");
 		const state = await start();
-		this.#goalToolAddedByMode = !enabledTools.includes("goal");
+		this.#goalToolAddedByMode = options?.preserveGoalToolOwnership
+			? this.#goalToolAddedByMode || !hadGoalTool
+			: !hadGoalTool;
 		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();

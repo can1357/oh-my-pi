@@ -227,6 +227,8 @@ type PromptTurnState = {
 	agentEndSeen: boolean;
 	/** Latched at the first `agent_end`: the goal driver owns settlement instead of the handler. */
 	goalDriverSettles: boolean;
+	/** Number of `agent_end` events delivered for this prompt turn. */
+	agentEndCount: number;
 	/** Resolvers to wake when `agent_end` arrives or the prompt settles. */
 	agentEndWaiters: Set<() => void>;
 	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
@@ -1381,6 +1383,7 @@ export class AcpAgent implements Agent {
 					goalContinuationDriving: false,
 					agentEndSeen: false,
 					goalDriverSettles: false,
+					agentEndCount: 0,
 					agentEndWaiters: new Set(),
 					latestTerminalOutcome: undefined,
 					promptEventHandlers: new Set(),
@@ -1482,6 +1485,7 @@ export class AcpAgent implements Agent {
 		if (event.type === "agent_end") {
 			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
 			turn.agentEndSeen = true;
+			turn.agentEndCount++;
 			// Latch settlement ownership synchronously, before the async handler or the
 			// dispatch path can observe a changed continuation predicate.
 			if (turn.settlementHandler === undefined) {
@@ -2190,7 +2194,12 @@ export class AcpAgent implements Agent {
 		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
+				const goalBeforeObserve = event.type === "agent_end" ? record.session.getGoalModeState()?.goal : undefined;
 				record.goalController.observe(event);
+				if (goalBeforeObserve && record.session.getGoalModeState()?.goal === undefined) {
+					// observe() finalizes goal completion by clearing the state without a runtime event.
+					this.#publishGoalState(record);
+				}
 				this.#handleLifetimeEvent(record, event);
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
@@ -2488,14 +2497,24 @@ export class AcpAgent implements Agent {
 		if (!record.goalController.hostDrivenContinuation || promptTurn.goalContinuationDriving) return;
 		promptTurn.goalContinuationDriving = true;
 		try {
-			while (this.#ownsSettlement(record, promptTurn) && record.goalController.continuationWanted) {
-				const continued = await record.goalController.runHostContinuation();
-				if (!continued) break;
+			while (this.#ownsSettlement(record, promptTurn)) {
+				while (this.#ownsSettlement(record, promptTurn) && record.goalController.continuationWanted) {
+					const continued = await record.goalController.runHostContinuation();
+					if (!continued) break;
+				}
+				if (!this.#ownsSettlement(record, promptTurn)) return;
+				const agentEndsBeforeDrain = promptTurn.agentEndCount;
+				await this.#waitForAcpPromptIdle(record, promptTurn);
+				if (!this.#ownsSettlement(record, promptTurn)) return;
+				await this.#waitForPromptEventHandlers(promptTurn);
+				if (!this.#ownsSettlement(record, promptTurn)) return;
+				// A ready async-job delivery drained above can run its own agent turn and
+				// re-arm continuation after the loop above exited.
+				if (promptTurn.agentEndCount > agentEndsBeforeDrain && record.goalController.continuationWanted) {
+					continue;
+				}
+				break;
 			}
-			if (!this.#ownsSettlement(record, promptTurn)) return;
-			await this.#waitForAcpPromptIdle(record, promptTurn);
-			if (!this.#ownsSettlement(record, promptTurn)) return;
-			await this.#waitForPromptEventHandlers(promptTurn);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
