@@ -13,6 +13,10 @@
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
 
+### Fixed
+
+- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23298](https://github.com/can1357/oh-my-pi/pull/23298) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed
@@ -26,11 +30,6 @@
 ### Added
 
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
-
-## [19.7.1] - 2026-12-17
-### Fixed
-
-- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them
 
 ## [19.7.1] - 2026-12-17
 
