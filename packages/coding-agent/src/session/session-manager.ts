@@ -1224,12 +1224,18 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 	readonly recoveryErrors: readonly Error[];
 
 	constructor(operationError: Error, recoveryErrors: readonly Error[]) {
+		// A failed repair of an already indeterminate session names the failure that started it, not the
+		// latched report, which would nest one level deeper on every retry.
+		const cause =
+			operationError instanceof SessionPersistenceIndeterminateError
+				? operationError.operationError
+				: operationError;
 		super(
-			[operationError, ...recoveryErrors],
-			`Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`,
+			[cause, ...recoveryErrors],
+			`Session persistence is indeterminate after "${cause.message}" and authoritative repair failed.`,
 		);
 		this.name = "SessionPersistenceIndeterminateError";
-		this.operationError = operationError;
+		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
 	}
 }
