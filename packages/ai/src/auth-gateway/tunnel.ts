@@ -15,6 +15,7 @@ import {
 	decodeTunnelFrame,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
+	TUNNEL_PAYLOAD_SLACK,
 	TUNNEL_RESPONSE_DICTIONARY_BYTES,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelAnchor,
@@ -45,8 +46,6 @@ const DEFAULT_LIMITS: AuthGatewayTunnelLimits = {
 	maxBody: 16 * 1024 * 1024,
 	maxFrame: TUNNEL_DEFAULT_MAX_FRAME,
 };
-/** Compressed payload allowed beyond `maxBody` before the socket is closed outright. */
-const PAYLOAD_SLACK = 1024 * 1024;
 /** Response bytes are flushed to the client at this size or after this delay, whichever comes first. */
 const FLUSH_BYTES = 4096;
 const FLUSH_DELAY_MS = 15;
@@ -234,11 +233,11 @@ export class AuthGatewayTunnel {
 		}
 		switch (frame.type) {
 			case "req": {
-				if (frame.seq <= socket.lastSeq || socket.assembling) {
+				if (frame.seq <= socket.lastSeq || (socket.lastSeq === 0 && frame.seq !== 1) || socket.assembling) {
 					return this.#fail(ws, TunnelCloseCode.Protocol, "bad seq");
 				}
 				socket.lastSeq = frame.seq;
-				if (frame.header.plen > this.#limits.maxBody + PAYLOAD_SLACK) {
+				if (frame.header.plen > this.#limits.maxBody + TUNNEL_PAYLOAD_SLACK) {
 					return this.#fail(ws, TunnelCloseCode.TooLarge, "payload too large");
 				}
 				socket.assembling = { seq: frame.seq, header: frame.header, chunks: [], received: 0 };
@@ -271,7 +270,8 @@ export class AuthGatewayTunnel {
 		socket.assembling = undefined;
 		const payload = assembling.chunks.length === 1 ? assembling.chunks[0] : Buffer.concat(assembling.chunks);
 		const { seq, header } = assembling;
-		if (socket.turn) return this.#refuse(ws, seq, "busy");
+		// A request that raced GOAWAY moves to a new socket; one overlapping a turn goes over HTTP.
+		if (socket.turn) return this.#refuse(ws, seq, socket.closing ? "draining" : "busy");
 		clearTimeout(socket.idleTimer);
 		void this.#serve(ws, seq, header, payload).catch(error => {
 			logger.error("auth-gateway tunnel turn crashed", { peer: socket.caller.peer, seq, error: String(error) });

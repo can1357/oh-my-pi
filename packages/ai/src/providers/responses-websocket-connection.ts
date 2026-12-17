@@ -651,7 +651,8 @@ export class ResponsesWebSocketConnection {
 			}
 			try {
 				socket.ping();
-				this.#lastPingAt = Date.now();
+				// Time the oldest unanswered ping: restamping every interval would keep the pong timeout from ever firing.
+				if (this.#lastPingAt <= this.#lastInboundAt) this.#lastPingAt = Date.now();
 			} catch (error) {
 				this.#failQueue(
 					new ResponsesWebSocketTransportError(

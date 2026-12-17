@@ -32,6 +32,8 @@ export const TUNNEL_TURN_HEADERS = [
 ];
 /** Bytes of a turn's response kept as dictionary for the next request. */
 export const TUNNEL_RESPONSE_DICTIONARY_BYTES = 262_144;
+/** Compressed payload (`plen`) allowed beyond `HELLO.max_body`; a larger one closes the socket with 4009. */
+export const TUNNEL_PAYLOAD_SLACK = 1_048_576;
 /**
  * Oldest Bun whose `node:zlib` zstd takes a raw dictionary and the hash-table
  * parameters the delta needs. Older runtimes send every request over HTTP.
@@ -336,7 +338,8 @@ export function decodeTunnelFrame(data: Uint8Array): TunnelFrame {
 				lane,
 				seq,
 				code: raw.code,
-				started: raw.started === true,
+				// Only an explicit `started:false` proves nothing was dispatched.
+				started: raw.started !== false,
 				message: typeof raw.message === "string" ? raw.message : undefined,
 			};
 		}

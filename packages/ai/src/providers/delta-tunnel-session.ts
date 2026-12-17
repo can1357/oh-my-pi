@@ -10,6 +10,7 @@ import {
 	encodeTunnelDelta,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
+	TUNNEL_PAYLOAD_SLACK,
 	TUNNEL_RESPONSE_DICTIONARY_BYTES,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelAnchor,
@@ -32,9 +33,9 @@ const IDLE_REUSE_MS = 5 * 60_000;
 const IDLE_MARGIN_MS = 5_000;
 /** Consecutive rejected anchors before a logical session stops sending deltas. */
 const STALE_ANCHOR_LIMIT = 3;
-/** Consecutive connect failures before a logical session sticks to HTTP. */
+/** Consecutive connect failures that never reached the server before a logical session sticks to HTTP. */
 const CONNECT_FAILURE_LIMIT = 2;
-/** How long an origin whose upgrade failed is left alone. */
+/** How long an origin is not asked for new sockets after refusing an upgrade without `Retry-After`. */
 const ORIGIN_COOLDOWN_MS = 5 * 60_000;
 /** How long a cancelled turn may take to end before the socket is dropped. */
 const CANCEL_DRAIN_MS = 2_000;
@@ -43,6 +44,7 @@ const CANCEL_DRAIN_MS = 2_000;
  * HTTP. A consumer returns at the terminal event, a moment before `RES_END` arrives, and the next
  * turn must not lose the anchor to that race. The bound sits just past the 2.5 s a provider drains
  * a finished response before aborting it, so a stuck stream costs a caller this much at most.
+ * Only a request that continues the turn in flight waits; an unrelated one gains nothing from it.
  */
 const BUSY_WAIT_MS = 3_000;
 const HEARTBEAT = { intervalMs: 20_000, pongTimeoutMs: 60_000 };
@@ -83,8 +85,9 @@ export class DeltaTunnelUnsentError extends Error {
 		/**
 		 * `connect` counts against the session's connect-failure limit. `socket`
 		 * means this socket was going away and a fresh one may take the request.
+		 * `too_slow` means the upload missed the server's assembly deadline.
 		 */
-		readonly reason: "connect" | "socket" | "too_large" | "refused",
+		readonly reason: "connect" | "socket" | "too_large" | "refused" | "too_slow",
 		message: string,
 		options?: ErrorOptions,
 	) {
@@ -110,6 +113,8 @@ export class DeltaTunnelSession {
 	#seq = 0;
 	#draining = false;
 	#turnEnd?: PromiseWithResolvers<void>;
+	#turnBody?: Uint8Array;
+	#helloTimeoutMs: number;
 
 	constructor(
 		url: string,
@@ -117,6 +122,7 @@ export class DeltaTunnelSession {
 		proxy: string | undefined,
 		connectTimeoutMs: number,
 	) {
+		this.#helloTimeoutMs = connectTimeoutMs;
 		// A socket that dies before HELLO rejects with nobody awaiting it yet.
 		this.#hello.promise.catch(() => {});
 		this.connection = new ResponsesWebSocketConnection({
@@ -170,6 +176,32 @@ export class DeltaTunnelSession {
 	#endTurn(): void {
 		this.#turnEnd?.resolve();
 		this.#turnEnd = undefined;
+		this.#turnBody = undefined;
+	}
+
+	/**
+	 * Whether `body` may continue the turn in flight, so it would travel as a delta once that turn
+	 * ends. A follow-up turn resends the conversation and is at least about as large; a side request
+	 * (title, classifier) is a fraction of it and gains nothing from waiting. Not a prefix test: a
+	 * moved cache marker can change the first message while the delta stays small.
+	 */
+	continuesTurn(body: Uint8Array): boolean {
+		const turn = this.#turnBody;
+		return turn !== undefined && body.length * 2 >= turn.length;
+	}
+
+	/** `HELLO`, or a connect failure when an open socket stays silent past the connect timeout. */
+	async #awaitHello(): Promise<TunnelHello> {
+		const silent = Promise.withResolvers<never>();
+		const timer = setTimeout(
+			() => silent.reject(new ResponsesWebSocketTransportError("timeout", "connect", "tunnel sent no HELLO")),
+			this.#helloTimeoutMs,
+		);
+		try {
+			return await Promise.race([this.#hello.promise, silent.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** Whether the socket can take another request. */
@@ -214,6 +246,7 @@ export class DeltaTunnelSession {
 	): Promise<DeltaTunnelResponse> {
 		if (this.#turnEnd) throw new DeltaTunnelUnsentError("refused", "tunnel request already in progress");
 		this.#turnEnd = Promise.withResolvers<void>();
+		this.#turnBody = request.body;
 		let handedOff = false;
 		const signal = request.signal;
 		// Before RES_HEAD an abort drops the socket: the server cancels with it and nothing is left to drain.
@@ -223,7 +256,7 @@ export class DeltaTunnelSession {
 			try {
 				await this.connection.connect(signal);
 				signal?.addEventListener("abort", onAbort, { once: true });
-				limits = await this.#hello.promise;
+				limits = await this.#awaitHello();
 			} catch (error) {
 				if (signal?.aborted) throw signal.reason ?? error;
 				throw new DeltaTunnelUnsentError("connect", "tunnel connection failed", { cause: error });
@@ -237,6 +270,10 @@ export class DeltaTunnelSession {
 			for (;;) {
 				const seq = ++this.#seq;
 				const { base, keep, payload } = encodeTunnelDelta(request.body, anchor);
+				// A server closes on a larger payload outright, which would leave the request ambiguous.
+				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
+					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");
+				}
 				const frames = tunnelRequestFrames(
 					seq,
 					{
@@ -271,10 +308,9 @@ export class DeltaTunnelSession {
 						if (error.reason === "unavailable" || error.reason === "send" || error.reason === "busy") {
 							throw new DeltaTunnelUnsentError("connect", "tunnel socket is unavailable", { cause: error });
 						}
+						// A size close (1009/4009) is ambiguous here: this request's messages respect the limits,
+						// so the close is not provably about it, and it may have been dispatched. It falls through.
 						const code = closeCodeOf(error);
-						if (code === 1009 || code === TunnelCloseCode.TooLarge) {
-							throw new DeltaTunnelUnsentError("too_large", "tunnel refused the request size", { cause: error });
-						}
 						// The server closes with these only while no turn is in flight: the request raced the close.
 						if (
 							code === TunnelCloseCode.GoingAway ||
@@ -289,6 +325,14 @@ export class DeltaTunnelSession {
 				}
 				if (first.type === "res_err" && first.seq === seq) {
 					await events.return(undefined);
+					if (first.started) {
+						this.close();
+						throw new ResponsesWebSocketTransportError(
+							"protocol",
+							"stream",
+							`tunnel refused a request it may have started (${first.code})`,
+						);
+					}
 					if (first.code === "base_unknown" || first.code === "bad_delta") {
 						this.#dropAnchor();
 						if (anchor) {
@@ -301,6 +345,10 @@ export class DeltaTunnelSession {
 					if (first.code === "draining") {
 						this.#draining = true;
 						throw new DeltaTunnelUnsentError("socket", "tunnel socket is draining");
+					}
+					if (first.code === "upload_timeout") {
+						this.close();
+						throw new DeltaTunnelUnsentError("too_slow", "tunnel upload missed the server's deadline");
 					}
 					throw new DeltaTunnelUnsentError("refused", `tunnel refused the request (${first.code})`);
 				}
@@ -491,6 +539,17 @@ function sameHeaders(a: Record<string, string>, b: Record<string, string>): bool
 	return names.length === Object.keys(b).length && names.every(name => a[name] === b[name]);
 }
 
+/** What a refused upgrade cools down: this origin for these credentials; a refreshed token is a new key. */
+function cooldownKey(origin: string, headers: Record<string, string>): string {
+	return JSON.stringify([origin, ...Object.entries(headers).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+}
+
+/** The refusal's `Retry-After` in whole seconds, capped at the default cool-down. */
+function cooldownMs(headers: Headers | undefined): number {
+	const seconds = Number(headers?.get("retry-after") ?? Number.NaN);
+	return Number.isInteger(seconds) && seconds > 0 ? Math.min(seconds * 1_000, ORIGIN_COOLDOWN_MS) : ORIGIN_COOLDOWN_MS;
+}
+
 /** Per-process pool: which logical sessions use the tunnel, and their sockets. */
 export class DeltaTunnelSessions {
 	#sessions = new Map<string, LogicalSession>();
@@ -511,7 +570,6 @@ export class DeltaTunnelSessions {
 	 */
 	async fetch(scope: DeltaTunnelScope, request: DeltaTunnelRequest): Promise<DeltaTunnelResponse | undefined> {
 		const origin = new URL(scope.url).origin;
-		if ((this.#cooldownUntil.get(origin) ?? 0) > Date.now()) return undefined;
 		const key = `${scope.url}\u0000${scope.sessionId}`;
 		let entry = this.#sessions.get(key);
 		if (!entry) {
@@ -538,7 +596,7 @@ export class DeltaTunnelSessions {
 		mayRetry: boolean,
 	): Promise<DeltaTunnelResponse | null> {
 		const turnEnd = entry.pooled?.session.turnEnd;
-		if (turnEnd) {
+		if (turnEnd && entry.pooled?.session.continuesTurn(request.body)) {
 			// A session's turns follow one another: the previous one is finished for its consumer, or
 			// just cancelled, and its end is about to arrive. Waiting keeps the socket and its anchor.
 			const signal = request.signal;
@@ -565,7 +623,14 @@ export class DeltaTunnelSessions {
 				pooled = entry.pooled;
 			}
 		}
+		const cooling = cooldownKey(origin, scope.headers);
 		if (!pooled) {
+			// A cool-down only holds back new sockets; a session keeps the one it has.
+			const until = this.#cooldownUntil.get(cooling);
+			if (until !== undefined) {
+				if (until > Date.now()) return null;
+				this.#cooldownUntil.delete(cooling);
+			}
 			pooled = {
 				session: new DeltaTunnelSession(scope.url, scope.headers, scope.proxy, scope.connectTimeoutMs),
 			};
@@ -605,20 +670,39 @@ export class DeltaTunnelSessions {
 			owned.connectFailures = 0;
 			return response;
 		} catch (error) {
-			if (!(error instanceof DeltaTunnelUnsentError)) throw error;
+			if (!(error instanceof DeltaTunnelUnsentError)) {
+				// Something on the path refuses messages this session's requests need: don't fail every turn on it.
+				const code = closeCodeOf(error);
+				if (code === 1009 || code === TunnelCloseCode.TooLarge) owned.httpOnly = true;
+				throw error;
+			}
 			if (error.reason === "socket") {
 				leased.session.close();
 				if (owned.pooled === leased) owned.pooled = undefined;
 				return mayRetry ? this.#attempt(entry, origin, scope, request, false) : null;
 			}
+			if (error.reason === "too_slow") {
+				// This link can't deliver the session's full request within the server's deadline, and
+				// without one the session never gets an anchor to send deltas against.
+				if (owned.pooled === leased) owned.pooled = undefined;
+				owned.httpOnly = true;
+				return null;
+			}
 			if (error.reason === "connect") {
 				leased.session.close();
 				if (owned.pooled === leased) owned.pooled = undefined;
-				if (++owned.connectFailures >= CONNECT_FAILURE_LIMIT) owned.httpOnly = true;
 				const cause = error.cause;
-				// An origin that refuses the upgrade (old release, no route, socket cap) is not asked again for a while.
-				if (cause instanceof ResponsesWebSocketTransportError && cause.reason === "upgrade") {
-					this.#cooldownUntil.set(origin, Date.now() + ORIGIN_COOLDOWN_MS);
+				const refusal = cause instanceof ResponsesWebSocketTransportError && cause.reason === "upgrade";
+				// A status proves the path reaches the server; the refusal (expired token, old release, socket
+				// cap, restart) is the server's state for these credentials and passes, so it never makes the
+				// session HTTP-only. Only a path that never reaches the server counts toward that.
+				if (!refusal || cause.status === undefined) {
+					if (++owned.connectFailures >= CONNECT_FAILURE_LIMIT) owned.httpOnly = true;
+				}
+				if (refusal) {
+					const now = Date.now();
+					for (const [stale, until] of this.#cooldownUntil) if (until <= now) this.#cooldownUntil.delete(stale);
+					this.#cooldownUntil.set(cooling, now + cooldownMs(cause.headers));
 				}
 				logger.debug("delta tunnel connect failed", { origin, httpOnly: owned.httpOnly });
 			} else leased.session.onIdle?.();

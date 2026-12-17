@@ -12,6 +12,10 @@
 
 - The auth gateway's `/v1/spotlight` forwards to the Stencil Cloud named by `STENCIL_CLOUD_URL`
 
+### Fixed
+
+- OpenAI Codex over WebSocket: a connection whose peer stops answering pings now fails the request after the pong timeout (60 s by default) instead of waiting forever.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
