@@ -64,6 +64,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// agy accepts a steer by settling its in-flight prompt, which waits out the whole model call.
+const STEER_TIMEOUT_MS = 120_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -129,6 +131,11 @@ export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
+	/**
+	 * How long a steering prompt may wait for agy to settle its in-flight prompt; accepting a
+	 * steer waits out the entire previous model call. Bounded by the parked tool's hold limit.
+	 */
+	steerTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
@@ -230,6 +237,9 @@ export class AgyHost implements ProviderSessionState {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
+			steerTimeoutMs:
+				options.steerTimeoutMs ??
+				Math.max(1, Math.min(STEER_TIMEOUT_MS, (options.holdLimitMs ?? HOLD_LIMIT_MS) - (options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS))),
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
@@ -238,6 +248,7 @@ export class AgyHost implements ProviderSessionState {
 		if (
 			this.#options.holdLimitMs <= 0 ||
 			this.#options.cancelTimeoutMs <= 0 ||
+			this.#options.steerTimeoutMs <= 0 ||
 			this.#options.holdLimitMs + this.#options.cancelTimeoutMs >= 180_000
 		) {
 			throw new Error("Antigravity CLI cancellation must finish before its 180s MCP deadline");
@@ -393,7 +404,7 @@ export class AgyHost implements ProviderSessionState {
 							await this.#setup(
 								withTimeout(
 									previous.response.promise,
-									this.#options.cancelTimeoutMs,
+									this.#options.steerTimeoutMs,
 									"Antigravity CLI did not accept steering",
 									this.#options.schedule,
 								),
