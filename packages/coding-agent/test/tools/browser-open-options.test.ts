@@ -731,7 +731,16 @@ await Promise.withResolvers().promise;`;
 			await open({ name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
 			gateOpened.resolve();
 			await firstDownload;
-			expect(await fs.readdir(second)).toEqual([]);
+			// Chrome keeps the models it downloads for itself in this folder for a moment. The check looks for the
+			// first tab's file there instead of an empty folder. A file Chrome removed in between reads as empty.
+			const left: string[] = [];
+			for (const name of await fs.readdir(second)) {
+				const text = await Bun.file(path.join(second, name))
+					.text()
+					.catch(() => "");
+				if (text === "tab first, download 1\n") left.push(name);
+			}
+			expect(left).toEqual([]);
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });
