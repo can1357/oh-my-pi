@@ -513,6 +513,7 @@ behavior {
 	// Built-in default model selector chains per agent role, most preferred
 	// first; the coding agent reads them through `roleDefaultModels()`.
 	role-defaults "smol" {
+		model "stencil/deepseek/deepseek-v4.1-flash"
 		model "claude-haiku-5-5"
 		model "claude-haiku-5.5"
 		model "haiku-5-5"
@@ -554,6 +555,7 @@ behavior {
 		model "google-ai-ultra/gemini-3.5-flash-lite"
 	}
 	role-defaults "slow" {
+		model "stencil/openai/gpt-6.3-astra"
 		model "openai-codex/gpt-5.6-sol"
 		model "gpt-5.6-sol"
 		model "anthropic/claude-fable-5-2"
@@ -629,12 +631,14 @@ behavior {
 		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
+	// Stencil and OpenRouter carry jev-1.16; TypeSafe and OpenCode Zen still top out at 1.14.
 	role-defaults "judge" {
+		model "stencil/jev-1.16.0"
 		model "typesafe/jev-1.14.0"
 		// OpenCode's limited-time free Jev, for Go and Zen logins.
 		model "opencode-go/jev-1.13-free"
 		model "opencode-zen/jev-1.13-free"
-		model "openrouter/typesafe/jev-1.14"
+		model "openrouter/typesafe/jev-1.16"
 		model "opencode-zen/jev-1.14"
 		model "@tiny"
 		model "@smol"
