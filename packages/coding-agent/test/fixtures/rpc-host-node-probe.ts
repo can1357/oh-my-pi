@@ -1,7 +1,7 @@
 // Entry an RPC host bundles for Node: one title check and one form answer, printed as JSON.
-import { isLowSignalTitleInput } from "../../src/tiny/text";
-import { formAnswers } from "../../src/tools/html-form/data";
-import { parseHtmlForm } from "../../src/tools/html-form/parse";
+import { isLowSignalTitleInput } from "@oh-my-pi/pi-coding-agent/tiny/text";
+import { formAnswers } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
+import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 
 const form = parseHtmlForm(
 	'<form><p>Which approach?</p><label><input type="radio" name="pick" value="a"> Option\n  A</label></form>',
