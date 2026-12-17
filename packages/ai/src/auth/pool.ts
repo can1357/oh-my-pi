@@ -842,7 +842,8 @@ export class CredentialPool implements CredentialsApi {
 		for (const [provider, entries] of this.#data) {
 			const index = entries.findIndex(entry => entry.id === id);
 			if (index === -1) continue;
-			if (!(await this.#store.deleteAuthCredential(id, disabledCause))) return false;
+			// A stale snapshot can still hold a row a peer has since parked: fall through to the parked path.
+			if (!(await this.#store.deleteAuthCredential(id, disabledCause))) break;
 			const next = entries.filter((_value, idx) => idx !== index);
 			this.replace(provider, next);
 			this.reset(provider);
@@ -851,7 +852,11 @@ export class CredentialPool implements CredentialsApi {
 		}
 		if (disabledCause === LOGOUT_CAUSE && this.#store.removeParkedLogin) {
 			const parked = (await this.listDisabled()).find(row => row.id === id && row.cause === MANUAL_DISABLED_CAUSE);
-			if (parked) return this.#store.removeParkedLogin(parked.provider, id);
+			if (parked && (await this.#store.removeParkedLogin(parked.provider, id))) {
+				// Drop the stale active copy, if any, so it leaves rotation now.
+				await this.reload();
+				return true;
+			}
 		}
 		return false;
 	}

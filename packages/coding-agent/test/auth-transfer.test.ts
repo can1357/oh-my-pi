@@ -311,3 +311,50 @@ it("finds device-bound and broker-local providers in this machine's store", asyn
 		store.close();
 	}
 });
+
+it("keeps a parked login out of rotation while its sign-out revocation is pending", async () => {
+	using dir = TempDir.createSync("omp-auth-parked-fence-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const peer = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		const [row] = await store.upsertAuthCredential("anthropic", login);
+		const id = row!.id;
+		expect(store.disableAuthCredentialManually(id)).toBe("disabled");
+		const revocation = Promise.withResolvers<string | undefined>();
+		let revoked: OAuthCredential | undefined;
+		const signOut = store.signOutParkedLogin("anthropic", id, credential => {
+			revoked = credential;
+			return revocation.promise;
+		});
+		// A peer cannot return the login to rotation while the provider call runs.
+		expect(peer.enableAuthCredential(id)).toBe(false);
+		revocation.resolve(undefined);
+		expect(await signOut).toEqual({ removed: true });
+		expect(revoked?.refresh).toBe(login.refresh);
+		expect(peer.listAuthCredentials().filter(entry => entry.id === id)).toEqual([]);
+		expect(peer.enableAuthCredential(id)).toBe(false);
+	} finally {
+		peer.close();
+		store.close();
+	}
+});
+
+it("logs out a login that a peer parked after this pool's last snapshot", async () => {
+	using dir = TempDir.createSync("omp-auth-parked-stale-");
+	const peer = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const livePool = new AuthStorage(await SqliteAuthCredentialStore.open(dir.join("agent.db")));
+	try {
+		const [row] = await peer.upsertAuthCredential("anthropic", login);
+		const id = row!.id;
+		await livePool.credentials.reload();
+		expect(livePool.credentials.list("anthropic").map(entry => entry.id)).toEqual([id]);
+		// The peer parks the row; this pool still holds it as active.
+		expect(peer.disableAuthCredentialManually(id)).toBe("disabled");
+		expect(await livePool.credentials.disable(id, "deleted by user")).toBe(true);
+		expect(livePool.credentials.list("anthropic")).toEqual([]);
+		expect(peer.enableAuthCredential(id)).toBe(false);
+	} finally {
+		livePool.close();
+		peer.close();
+	}
+});

@@ -2105,17 +2105,28 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		id: number,
 		revoke: (credential: OAuthCredential) => Promise<string | undefined>,
 	) {
-		const row = this.#credentialState(id);
-		if (row?.provider !== provider || row.disabled_cause !== MANUAL_DISABLED_CAUSE) return { removed: false };
-		const credential = deserializeCredential({ id, ...row });
-		if (credential?.type !== "oauth") return { removed: false };
+		// Fence the row before revocation: once it leaves the manual state, a peer cannot
+		// re-enable it while the provider call is pending.
+		const credential = this.#db
+			.transaction((): OAuthCredential | undefined => {
+				const row = this.#credentialState(id);
+				if (row?.provider !== provider || row.disabled_cause !== MANUAL_DISABLED_CAUSE) return undefined;
+				const parked = deserializeCredential({ id, ...row });
+				if (parked?.type !== "oauth") return undefined;
+				return this.#markParkedLoginSignedOut(provider, id) ? parked : undefined;
+			})
+			.immediate();
+		if (!credential) return { removed: false };
 		const signOutError = await revoke(credential);
-		const removed = await this.removeParkedLogin(provider, id);
-		return signOutError === undefined ? { removed } : { removed, signOutError };
+		return signOutError === undefined ? { removed: true } : { removed: true, signOutError };
 	}
 
 	/** Remove only the selected parked login, even if a peer has since enabled it. */
 	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		return this.#markParkedLoginSignedOut(provider, id);
+	}
+
+	#markParkedLoginSignedOut(provider: string, id: number): boolean {
 		return (
 			this.#db
 				.query(`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH}
