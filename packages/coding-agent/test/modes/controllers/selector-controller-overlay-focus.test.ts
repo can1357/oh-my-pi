@@ -103,7 +103,6 @@ describe("SelectorController session replacement overlay", () => {
 				getSessionFile: () => session.path,
 			},
 			shell: {
-				native: () => false,
 				focus: vi.fn(),
 				native: () => false,
 				size: () => ({ columns: 80, rows: 24 }),
