@@ -26,6 +26,7 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added the `judgment.hedgeAfterMs` setting (default `0`, off): a judge candidate that has not answered after that many milliseconds keeps running while the next candidate starts beside it, when that one is a native judge you configured; the first answer wins and the other request is cancelled, its usage still recorded. A delay at or above `judgment.attemptTimeoutMs` logs a warning, since that deadline cancels a native candidate before it can be hedged ([#19051](https://github.com/can1357/oh-my-pi/pull/19051) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
