@@ -87,6 +87,7 @@ import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
+import { enabledModelPool } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
@@ -567,6 +568,8 @@ export interface SessionMaintenanceHost {
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
+	/** Promotion targets must stay inside the `enabledModels` scope (subagent sessions). */
+	modelFallbackScopedToEnabledModels?(): boolean;
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
@@ -4714,8 +4717,12 @@ export class SessionMaintenance {
 	): Promise<Model | undefined> {
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0) return undefined;
-
-		const configured = resolveContextPromotionConfiguredTarget(currentModel, availableModels);
+		// A scoped session resolves the target inside the enabledModels pool: an entry pinned to one
+		// upstream supplies the route it allows, and a target the pool lacks resolves to nothing.
+		const pool = this.#host.modelFallbackScopedToEnabledModels?.()
+			? enabledModelPool(this.#host.settings, availableModels)
+			: undefined;
+		const configured = resolveContextPromotionConfiguredTarget(currentModel, pool ?? availableModels);
 		// Judge the window this session would actually run the target with.
 		const candidate = configured && this.#host.modelRegistry.fitContextWindow(configured, this.#host.settings);
 		if (!candidate) return undefined;

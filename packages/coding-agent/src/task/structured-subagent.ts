@@ -16,6 +16,7 @@ import {
 	resolveExplicitModelRole,
 	getModelMatchPreferences,
 	resolveModelOverride,
+	filterAvailableModelsByEnabledPatterns,
 } from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
@@ -30,6 +31,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
+import { cfgEnabledModels } from "../config/model-settings";
 import { MCPManager } from "../mcp/manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
@@ -609,6 +611,35 @@ export async function resolveEffectiveSubagentPolicy(
 			"preflight",
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
+	}
+	const { settings, modelRegistry } = request.session;
+	const enabledPatterns = cfgEnabledModels.get(settings);
+	if (enabledPatterns.length > 0 && modelOverride.length > 0 && modelRegistry) {
+		const available = modelRegistry.getAvailable();
+		const scopedModels = filterAvailableModelsByEnabledPatterns(available, enabledPatterns, settings);
+		// Reject only what the registry can already decide: discovery has settled, every
+		// selector is an exact `provider/id` that already resolves, every enabledModels
+		// pattern matches something, and none of it is in scope. While discovery runs, a
+		// model matching both the selection and the scope may still arrive, and a bare or
+		// fuzzy selector may still resolve to an in-scope model a child extension registers.
+		// Those are left to execution, which resolves the same scope once models are loaded.
+		const availableLookup = { getAvailable: () => available };
+		const decidable =
+			!modelRegistry.isBackgroundRefreshPending() &&
+			!modelRegistry.isDiscoveryPending() &&
+			modelOverride.every(
+				pattern =>
+					resolveModelOverride([pattern], availableLookup, settings, { exactOnly: true }).model !== undefined,
+			) &&
+			enabledPatterns.every(
+				pattern => filterAvailableModelsByEnabledPatterns(available, [pattern], settings).length > 0,
+			);
+		if (decidable && !resolveModelOverride(modelOverride, { getAvailable: () => scopedModels }, settings).model) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`No enabled model matches the subagent selection: ${JSON.stringify(modelOverride)}. Check enabledModels.`,
+			);
+		}
 	}
 	return {
 		discovery,

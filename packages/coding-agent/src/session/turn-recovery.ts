@@ -37,7 +37,12 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	enabledModelPool,
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	scopedModelMembership,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -340,6 +345,12 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/**
+	 * Automatic model switches (retry fallbacks, the Fireworks Fast degrade, context promotion) must
+	 * stay inside the `enabledModels` scope (subagent sessions). Checked when a candidate is
+	 * considered, so a selector the registry only learns about later is still validated.
+	 */
+	modelFallbackScopedToEnabledModels?(): boolean;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2478,6 +2489,35 @@ export class TurnRecovery {
 		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
+	/**
+	 * Models a retry fallback may switch to under the `enabledModels` scope, or `undefined` when the
+	 * session's fallbacks are not scoped (main sessions, or no scope configured).
+	 */
+	#retryFallbackPool(): Model[] | undefined {
+		if (!this.#host.modelFallbackScopedToEnabledModels?.()) return undefined;
+		return enabledModelPool(this.#host.settings, this.#host.modelRegistry.getAvailable());
+	}
+
+	/** Membership test over {@link #retryFallbackPool}, or `undefined` when fallbacks are not scoped. */
+	#retryFallbackScope(): ((model: Model) => boolean) | undefined {
+		const pool = this.#retryFallbackPool();
+		return pool && scopedModelMembership(pool);
+	}
+
+	/**
+	 * Model a retry selector switches to. A scoped session resolves it inside the `enabledModels` pool
+	 * first, so an unpinned selector lands on the route the scope allows; a selector outside the pool
+	 * resolves against the registry, where the scope check rejects it.
+	 */
+	#resolveRetrySelectorModel(selector: RetryFallbackSelector, pool = this.#retryFallbackPool()): Model | undefined {
+		const { modelRegistry, settings } = this.#host;
+		return (
+			(pool && resolveModelOverride([selector.raw], { getAvailable: () => pool }, settings).model) ??
+			resolveModelOverride([selector.raw], modelRegistry, settings).model ??
+			modelRegistry.find(selector.provider, selector.id)
+		);
+	}
+
 	/** Finds fallback candidates that follow the active selector. */
 	findRetryFallbackCandidates(
 		role: string,
@@ -2492,9 +2532,18 @@ export class TurnRecovery {
 			currentModel,
 			options,
 		);
-		if (!cfgOffline.get(this.#host.settings)) return candidates;
 		const provider = this.#host.model()?.provider;
-		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
+		const pool = this.#retryFallbackPool();
+		const inScope = pool && scopedModelMembership(pool);
+		return candidates.filter(candidate => {
+			if (cfgOffline.get(this.#host.settings) && (provider === undefined || candidate.provider !== provider)) {
+				return false;
+			}
+			if (!inScope) return true;
+			// Resolve the way the switch does, so the scope judges the model it would dispatch.
+			const candidateModel = this.#resolveRetrySelectorModel(candidate, pool);
+			return candidateModel !== undefined && inScope(candidateModel);
+		});
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
@@ -2629,8 +2678,7 @@ export class TurnRecovery {
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
-				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
+				const candidateModel = this.#resolveRetrySelectorModel(candidate);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
@@ -2728,8 +2776,7 @@ export class TurnRecovery {
 		currentSelector: string,
 		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
 	): Promise<boolean> {
-		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+		const candidate = this.#resolveRetrySelectorModel(selector);
 		if (!candidate) {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
@@ -2863,8 +2910,7 @@ export class TurnRecovery {
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
 				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+				const candidate = this.#resolveRetrySelectorModel(selector);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
@@ -3090,6 +3136,8 @@ export class TurnRecovery {
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
 		if (!baseModel) return false;
+		const inScope = this.#retryFallbackScope();
+		if (inScope && !inScope(baseModel)) return false;
 		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
 		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
@@ -3146,15 +3194,12 @@ export class TurnRecovery {
 		}
 		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
 
-		const resolvedPrimary = resolveModelOverride(
-			[originalSelector.raw],
-			this.#host.modelRegistry,
-			this.#host.settings,
-		);
-		const primaryModel =
-			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
+		const primaryModel = this.#resolveRetrySelectorModel(originalSelector);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		// A scoped session restores only a primary inside `enabledModels`, the same bar its fallbacks meet.
+		const inScope = this.#retryFallbackScope();
+		if (inScope && !inScope(primaryModel)) return false;
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;

@@ -381,6 +381,10 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		return this.#remote.callSync("isBackgroundRefreshPending");
 	}
 
+	isDiscoveryPending(): boolean {
+		return this.#remote.callSync("isDiscoveryPending");
+	}
+
 	awaitBackgroundRefresh(): Promise<void> {
 		return this.#remote.call("awaitBackgroundRefresh");
 	}

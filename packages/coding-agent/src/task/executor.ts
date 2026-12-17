@@ -41,12 +41,15 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	enabledModelPool,
+	scopedModelMembership,
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
+	type ModelLookupRegistry,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
@@ -355,7 +358,7 @@ interface SubagentRetryFallbackCandidate {
 
 function resolveSubagentRetryFallbackCandidates(
 	modelPatterns: string[],
-	modelRegistry: ModelRegistry,
+	modelRegistry: ModelLookupRegistry,
 	settings: Settings,
 ): SubagentRetryFallbackCandidate[] {
 	const candidates: SubagentRetryFallbackCandidate[] = [];
@@ -5802,18 +5805,37 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			// Retry selectors resolve inside the enabledModels pool, so an unpinned selector lands on the
+			// route the scope allows (as the initial selection does) and is written to the chain as that route.
+			// The child's retry recovery checks the scope again before every switch.
+			const enabledPool = enabledModelPool(settings, modelRegistry.getAvailable());
+			const retryLookup: ModelLookupRegistry = enabledPool ? { getAvailable: () => enabledPool } : modelRegistry;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
+				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, retryLookup, subagentSettings).filter(
 					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
 				),
+				// An entry the registry cannot resolve yet stays: the child may register it later, and its
+				// retry recovery checks the enabledModels scope before switching to it. An entry only the
+				// full registry resolves is outside the scope. Offline mode drops unresolved entries too,
+				// because only the parent's provider is reachable.
 				inheritedFallbackChain:
-					allowedProvider === undefined
+					allowedProvider === undefined && enabledPool === undefined
 						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
+						: inheritedRetryFallbackChain?.flatMap(entry => {
+								const scoped = resolveModelOverride([entry], retryLookup, subagentSettings);
+								if (scoped.model) {
+									if (allowedProvider !== undefined && scoped.model.provider !== allowedProvider) return [];
+									const selector = formatModelStringWithRouting(scoped.model);
+									return [
+										scoped.explicitThinkingLevel
+											? formatModelSelectorValue(selector, scoped.thinkingLevel)
+											: selector,
+									];
+								}
+								if (allowedProvider !== undefined) return [];
+								return resolveModelOverride([entry], modelRegistry, subagentSettings).model ? [] : [entry];
 							}),
 				model,
 				authFallbackUsed,
@@ -5959,13 +5981,27 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const prewalkPattern = unconditionalPattern ?? autoPattern;
 			if (prewalkPattern) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
-				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
+				// Inside the enabledModels pool first, so an unpinned selector adopts the route a pinned entry allows.
+				const prewalkPool = enabledModelPool(settings, modelRegistry.getAvailable());
+				const scopedPrewalk = prewalkPool
+					? resolveModelOverride([prewalkPattern], { getAvailable: () => prewalkPool }, settings)
+					: undefined;
+				const resolvedPrewalk = scopedPrewalk?.model
+					? scopedPrewalk
+					: resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
 						agent: agent.name,
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
+					});
+				} else if (prewalkPool && !scopedModelMembership(prewalkPool)(target)) {
+					// The hand-off would switch the child onto a model the enabledModels scope excludes.
+					logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
+						agent: agent.name,
+						pattern: prewalkPattern,
+						target: `${target.provider}/${target.id}`,
 					});
 				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
 					// Same model AND same effective thinking level: switching would only

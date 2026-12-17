@@ -2030,8 +2030,8 @@ export function sessionModelDiscoveryProviders(
  * Resolve a list of override patterns to the first matching model, with an
  * auth-aware fallback to the parent session's active model.
  *
- * Providers disabled through settings are removed before matching so ordered
- * overrides skip them and an all-disabled list resolves to no model.
+ * Disabled providers and models outside the active enabledModels scope are
+ * removed before matching, including when considering the parent fallback.
  *
  * If the resolved subagent model has no working credentials (provider has no
  * usable auth), and the parent's active model resolves with working auth,
@@ -2070,19 +2070,40 @@ export async function resolveModelOverrideWithAuthFallback(
 	warning?: string;
 }> {
 	const disabledProviders = disabledProviderIds(settings);
+	const enabledPatterns = settings ? cfgEnabledModels.get(settings) : [];
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
-		lookupRegistry = { getAvailable: () => enabledModels };
+	let inEnabledScope: ((model: Model<Api>) => boolean) | undefined;
+	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined || enabledPatterns.length > 0) {
+		const enabledModels = filterAvailableModelsByEnabledPatterns(
+			modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider)),
+			enabledPatterns,
+			settings,
+		);
+		let lookupModels = enabledModels;
+		if (options?.allowedProvider !== undefined) {
+			lookupModels = enabledModels.filter(model => model.provider === options.allowedProvider);
+			// Keep the scope's allow-list marker so pinned routes are not re-pinned by the lookup.
+			if (isAllowList(enabledModels)) markAllowList(lookupModels);
+		}
+		lookupRegistry = { getAvailable: () => lookupModels };
+		inEnabledScope = enabledPatterns.length > 0 ? scopedModelMembership(lookupModels) : undefined;
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	// An exact-only lookup re-applies the selector's `@upstream` pin, which can leave a pinned scope route.
+	if (primary.model && inEnabledScope && !inEnabledScope(primary.model)) {
+		return { explicitThinkingLevel: false, authFallbackUsed: false };
+	}
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+		// A selector the scope removed from the allowed provider is a rejection, not a missing model:
+		// substituting the parent here would hand the child a model it never asked for.
+		if (inEnabledScope) {
+			const unscoped = modelRegistry
+				.getAvailable()
+				.filter(model => model.provider === options.allowedProvider && !disabledProviders.has(model.provider));
+			if (resolveModelOverride(modelPatterns, { getAvailable: () => unscoped }, settings, options).model) {
+				return { explicitThinkingLevel: false, authFallbackUsed: false };
+			}
+		}
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
@@ -2360,6 +2381,47 @@ export function filterAvailableModelsByEnabledPatterns(
 	}
 
 	return markAllowList(includeSyntheticAllowedModels(available, allowedModels));
+}
+
+/**
+ * Models the active `enabledModels` scope resolves to over `models` (an allow list for scoped
+ * lookups), or `undefined` when no scope is configured.
+ */
+export function enabledModelPool(settings: Settings, models: Model<Api>[]): Model<Api>[] | undefined {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) return undefined;
+	return filterAvailableModelsByEnabledPatterns(models, patterns, settings);
+}
+
+/**
+ * Membership test for the active `enabledModels` scope resolved over `models`, or `undefined` when
+ * no scope is configured. A scope entry pinned to one upstream admits only that route; an unpinned
+ * entry admits the model on any route.
+ */
+export function enabledModelScope(
+	settings: Settings,
+	models: Model<Api>[],
+): ((model: Model<Api>) => boolean) | undefined {
+	const pool = enabledModelPool(settings, models);
+	return pool && scopedModelMembership(pool);
+}
+
+/**
+ * Membership test over a resolved scope pool: the {@link findScopedModelIndex} slot rule, extended to
+ * the identities the scoped resolver synthesizes from a pool model: an OpenRouter route variant
+ * (`:nitro`) or dated id of an admitted base on the same upstream pin, and a Bedrock inference profile.
+ */
+export function scopedModelMembership(scoped: readonly Model<Api>[]): (model: Model<Api>) => boolean {
+	const slots = scoped.map(model => ({ model }));
+	return model => {
+		if (model.provider === "openrouter") {
+			return getOpenRouterFallbackModelIds(model.id).some(
+				id => findScopedModelIndex(slots, { ...model, id }) !== -1,
+			);
+		}
+		if (findScopedModelIndex(slots, model) !== -1) return true;
+		return resolveBedrockInferenceProfileReference(model.provider, model.id, scoped) !== undefined;
+	};
 }
 function findExactCliModel(
 	selector: string,
