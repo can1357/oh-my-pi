@@ -85,7 +85,10 @@ function hintsRow(theme: Theme, width: number, deck: WrappedDeck, index: number)
 	]
 		.filter(Boolean)
 		.join(compact ? " " : "  ");
-	const right = theme.fg("muted", state);
+	const right = theme.fg(
+		"muted",
+		notice && visibleWidth(notice) + visibleWidth(state) + 6 > width ? `${index + 1}/${deck.cards.length}` : state,
+	);
 	const room = Math.max(0, width - 4 - visibleWidth(right) - 2);
 	const shownLeft = notice
 		? truncate(theme.fg("warning", cleanText(notice)), room, "…")

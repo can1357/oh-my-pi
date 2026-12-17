@@ -225,7 +225,14 @@ export async function renderWrappedVideo(cards: readonly WrappedCard[], year: nu
 		"mp4",
 		path.resolve(file),
 	];
-	await runFfmpeg(args, undefined, spool.path());
+	// Allow a minute for startup and twice the deck's playback time for encoding.
+	const deadline = AbortSignal.timeout(60_000 + 2 * cards.length * SHARE_CARD_MS);
+	try {
+		await runFfmpeg(args, deadline, spool.path());
+	} catch (error) {
+		if (deadline.aborted) throw new Error("FFmpeg timed out", { cause: error });
+		throw error;
+	}
 }
 
 /** Where shared files go: `~/Downloads` when it exists, else the home folder; never the project omp runs in. */
@@ -258,8 +265,7 @@ export function saveWrappedShare(
 	format: WrappedShareFormat,
 	dir = wrappedShareDir(),
 ): Promise<string> {
-	if (format === "mp4" && !findMediaBinary("ffmpeg"))
-		return Promise.reject(new Error("ffmpeg is not installed; g saves a GIF"));
+	if (format === "mp4" && !findMediaBinary("ffmpeg")) return Promise.reject(new Error("g for GIF; no ffmpeg"));
 	const file = path.join(dir, `omp-wrapped-${report.year}.${format}`);
 	const waiter = Promise.withResolvers<string>();
 	if (pendingSaves.has(file)) {

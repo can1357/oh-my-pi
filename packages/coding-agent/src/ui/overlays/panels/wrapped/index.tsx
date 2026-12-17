@@ -6,7 +6,12 @@
  */
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { type JSXNode, type KeyEvent, nativeFeature, nativeSupports } from "@oh-my-pi/pi-tui";
-import { buildWrappedCards, WrappedDeck, wrappedTeaser } from "../../../../modes/view-model/overlays/wrapped";
+import {
+	buildWrappedCards,
+	WrappedDeck,
+	type WrappedShareFormat,
+	wrappedTeaser,
+} from "../../../../modes/view-model/overlays/wrapped";
 import { sanitizeErrorLine } from "../../../../modes/view-model/chrome/error-block";
 import { shortenPath } from "../../../../utils/render-utils";
 import type { MusicHandle } from "../../../../wrapped/music";
@@ -69,22 +74,37 @@ export function showWrapped(
 	report: WrappedReport,
 	options: ShowWrappedOptions = {},
 ): OverlayHandle {
-	// Saves run in order, so the newest selection is the one left on disk; only its outcome is announced.
-	let latestSave = 0;
+	// Each format has its own queue. Keep both outcomes together while their notices overlap.
+	type Save = { status: string; pending: boolean; error?: string };
+	const saves: Partial<Record<WrappedShareFormat, Save>> = {};
 	const deck = new WrappedDeck(buildWrappedCards(report), {
 		music: options.music,
 		onClose: () => handle.close(),
 		shareable: new Set(buildWrappedCards(shareableReport(report)).map(card => card.id)),
 		onShare: (ids, format) => {
-			const save = ++latestSave;
-			const what = format === "gif" ? "GIF" : "video";
-			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a ${what}…`, true);
+			const other = format === "gif" ? "mp4" : "gif";
+			if (!deck.notice() && !saves[other]?.pending) delete saves[other];
+			const label = format.toUpperCase();
+			const save: Save = { status: `Saving ${label}…`, pending: true };
+			saves[format] = save;
+			const announce = (detail?: string) => {
+				const message = [saves.gif?.status, saves.mp4?.status, saves.mp4?.error ?? saves.gif?.error ?? detail];
+				deck.say(message.filter(Boolean).join(" · "), save.pending || saves[other]?.pending);
+			};
+			announce(ids.length === 1 ? "1 card" : `${ids.length} cards`);
 			saveWrappedShare(report, ids, format).then(
 				file => {
-					if (save === latestSave) deck.say(`Saved ${shortenPath(file)} · prompts and project names hidden`);
+					if (saves[format] !== save) return;
+					save.pending = false;
+					save.status = `${label} saved`;
+					announce(`${shortenPath(file)} · prompts and project names hidden`);
 				},
 				(error: unknown) => {
-					if (save === latestSave) deck.say(`Could not save the ${what}: ${sanitizeErrorLine(error, 100)}`);
+					if (saves[format] !== save) return;
+					save.pending = false;
+					save.status = `${label} failed`;
+					save.error = sanitizeErrorLine(error, 100);
+					announce();
 				},
 			);
 		},

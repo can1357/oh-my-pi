@@ -6,7 +6,7 @@ import { buildWrappedCards } from "@oh-my-pi/pi-coding-agent/modes/view-model/ov
 import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-agent/wrapped/card-svg";
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
-import { probeVideo } from "@oh-my-pi/pi-coding-agent/utils/video";
+import * as videoTools from "@oh-my-pi/pi-coding-agent/utils/video";
 import {
 	renderWrappedGif,
 	saveWrappedShare,
@@ -306,6 +306,32 @@ describe("saveWrappedShare", () => {
 		expect(Buffer.from(await Bun.file(files[0]!).arrayBuffer()).equals(expected)).toBe(true);
 	});
 
+	it("discards a timed-out encode and lets the next MP4 save proceed", async () => {
+		using dir = TempDir.createSync("omp-wrapped-share-");
+		const report = privateReport();
+		const target = path.join(dir.path(), `omp-wrapped-${report.year}.mp4`);
+		await Bun.write(target, "earlier");
+		const deadline = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+		vi.spyOn(videoTools, "findMediaBinary").mockReturnValue("ffmpeg");
+		const encode = vi.spyOn(videoTools, "runFfmpeg");
+		encode.mockImplementationOnce(async (args, signal) => {
+			await Bun.write(args.at(-1)!, "partial");
+			deadline.abort();
+			signal?.throwIfAborted();
+		});
+		const failed = saveWrappedShare(report, ["hours"], "mp4", dir.path());
+		expect(await rejectionOf(failed)).toMatchObject({ message: "FFmpeg timed out" });
+		expect(await Bun.file(target).text()).toBe("earlier");
+		expect(fs.readdirSync(dir.path())).toEqual([path.basename(target)]);
+
+		encode.mockImplementationOnce(async args => {
+			await Bun.write(args.at(-1)!, "complete");
+		});
+		await saveWrappedShare(report, ["hours"], "mp4", dir.path());
+		expect(await Bun.file(target).text()).toBe("complete");
+	});
+
 	it("keeps what was at the path and leaves no staging file when publishing fails", async () => {
 		using dir = TempDir.createSync("omp-wrapped-share-");
 		const report = privateReport();
@@ -341,7 +367,7 @@ describe.skipIf(!canEncodeVideo())("saveWrappedShare as a video", () => {
 		const file = await saveWrappedShare(privateReport(), ["hours", "outro"], "mp4", dir.path());
 		expect(path.basename(file)).toBe("omp-wrapped-2026.mp4");
 		expect(fs.readdirSync(dir.path())).toEqual([path.basename(file)]);
-		const video = await probeVideo(file);
+		const video = await videoTools.probeVideo(file);
 		expect([video.videoCodec, video.audioCodec, video.width, video.height]).toEqual([
 			"h264",
 			"aac",
