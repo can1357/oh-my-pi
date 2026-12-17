@@ -56,6 +56,8 @@ function createHarness() {
 		schedulePostPromptTask(task) {
 			tasks.push(task);
 		},
+		discardAssistantTurn() {},
+		compactForToolLoop: async () => false,
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }
