@@ -316,4 +316,16 @@ describe("buildSessionOptions --models scope selection", () => {
 			authStorage.keys.removeRuntime("openrouter");
 		}
 	});
+
+	it("preserves non-bundled descriptor offline seeds on a cold cache when authenticated", async () => {
+		const modelRegistry = registry();
+		authStorage.keys.setRuntime("factory-droid", "test-factory-key");
+		try {
+			await modelRegistry.hydrateCredentialScopedModelCaches(new Set(["factory-droid"]));
+			const factoryModels = modelRegistry.getAll().filter(m => m.provider === "factory-droid");
+			expect(factoryModels.length).toBeGreaterThan(0);
+		} finally {
+			authStorage.keys.removeRuntime("factory-droid");
+		}
+	});
 });

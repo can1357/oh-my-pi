@@ -3,6 +3,7 @@
  * Replaces per-provider JSON files with a single cache.db.
  */
 import type { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import {
@@ -530,6 +531,40 @@ export function areModelCacheRowsAbsent(providerIds: readonly string[], dbPath?:
 		);
 	} catch {
 		return false;
+	}
+}
+
+/**
+ * True when `model_cache` holds at least one current-version row for any
+ * provider in `providerIds` (exact `provider_id` or `<provider_id>:*`
+ * credential-scoped namespace). Returns `false` without creating the database
+ * when the file does not exist; returns `true` on read errors so callers
+ * never skip hydration when absence cannot be established.
+ */
+export function hasAnyModelCacheRowsForProviders(providerIds: readonly string[], dbPath?: string): boolean {
+	if (providerIds.length === 0) return false;
+	try {
+		const { resolvedPath, shared } = resolveCacheDb(dbPath);
+		if (resolvedPath !== ":memory:" && !fs.existsSync(resolvedPath)) return false;
+		return runModelCacheDb(
+			resolvedPath,
+			shared,
+			db => {
+				const stmt = db.query<{ found: number }, [string]>(`
+					SELECT 1 AS found FROM model_cache
+					WHERE version = ${CACHE_SCHEMA_VERSION}
+						AND EXISTS (
+							SELECT 1 FROM json_each(?) AS p
+							WHERE model_cache.provider_id = p.value
+								OR (model_cache.provider_id >= p.value || ':' AND model_cache.provider_id < p.value || ';')
+						)
+					LIMIT 1`);
+				return stmt.get(JSON.stringify(providerIds)) !== null;
+			},
+			false,
+		);
+	} catch {
+		return true;
 	}
 }
 

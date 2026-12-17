@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Skip redundant offline credential-scoped model-cache hydration during startup when no cached rows exist for those providers, speeding up cold starts with `--models` / `enabledModels` without changing model resolution ([#23237](https://github.com/can1357/oh-my-pi/pull/23237) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
