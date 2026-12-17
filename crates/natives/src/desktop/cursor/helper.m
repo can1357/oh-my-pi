@@ -26,13 +26,11 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 @interface CursorView : NSView
 @property(nonatomic) CGFloat press;
 @property(nonatomic) CGFloat r0, r1, r2;
-@property(nonatomic) NSRect clip;
 @end
 @implementation CursorView
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirty {
-	if (!NSIsEmptyRect(self.clip)) NSRectClip(self.clip);
 	NSColor *accent = [NSColor colorWithSRGBRed:0.23 green:0.51 blue:0.96 alpha:1];
 	CGFloat ripples[3] = { self.r0, self.r1, self.r2 };
 	for (int i = 0; i < 3; i++) {
@@ -81,10 +79,17 @@ static uint32_t lastOwner;
 static CGPoint lastPoint, localPoint;
 static BOOL anchored;
 
-static void Position(CGRect sprite) {
+static void Position(CGRect sprite, CGRect visible) {
+	// The panel clips the sprite. Keep the view in sprite coordinates so
+	// clipping its top or left edge never moves the hotspot.
 	CGFloat primary = CGDisplayBounds(CGMainDisplayID()).size.height;
-	NSPoint origin = NSMakePoint(sprite.origin.x, primary - CGRectGetMaxY(sprite));
-	if (!NSEqualPoints(panel.frame.origin, origin)) [panel setFrameOrigin:origin];
+	NSRect frame = NSMakeRect(visible.origin.x, primary - CGRectGetMaxY(visible), visible.size.width, visible.size.height);
+	if (!NSEqualRects(panel.frame, frame)) [panel setFrame:frame display:NO];
+	NSPoint offset = NSMakePoint(visible.origin.x - sprite.origin.x, visible.origin.y - sprite.origin.y);
+	if (!NSEqualPoints(view.bounds.origin, offset)) {
+		[view setBoundsOrigin:offset];
+		view.needsDisplay = YES;
+	}
 }
 
 // Try once to get below each new neighbour. Two cursors parked on one
@@ -137,8 +142,7 @@ static BOOL Place(Record r, CGRect sprite) {
 		anchored = YES;
 	}
 	if (level >= kCGDockWindowLevel || !CGRectContainsPoint(bounds, CGPointMake(sprite.origin.x + Hotspot, sprite.origin.y + Hotspot))) return NO;
-	CGRect clip = CGRectOffset(CGRectIntersection(bounds, sprite), -sprite.origin.x, -sprite.origin.y);
-	if (!CGRectEqualToRect(view.clip, clip)) { view.clip = clip; view.needsDisplay = YES; }
+	CGRect visible = CGRectIntersection(bounds, sprite);
 
 	CFArrayRef above = CGWindowListCreate(kCGWindowListOptionOnScreenAboveWindow, r.target);
 	if (!above) return NO;
@@ -151,17 +155,17 @@ static BOOL Place(Record r, CGRect sprite) {
 		n--;
 	}
 	BOOL reorder = panel.level != level;
-	BOOL placed = ClearToAnchor(above, n, sprite, &reorder);
+	BOOL placed = ClearToAnchor(above, n, visible, &reorder);
 	CFRelease(above);
 	if (placed && panel.level == level) {
-		Position(sprite);
+		Position(sprite, visible);
 		if (panel.alphaValue != r.v[3]) panel.alphaValue = r.v[3];
 		return YES;
 	}
 	// Never expose a new position until WindowServer confirms its order.
 	panel.alphaValue = 0;
 	if (!r.anchor || !reorder) return YES;
-	Position(sprite);
+	Position(sprite, visible);
 	panel.level = level;
 	[panel orderWindow:NSWindowAbove relativeTo:r.anchor];
 	return YES;
@@ -186,8 +190,7 @@ static void Show(Record record) {
 			return;
 		}
 	} else {
-		Position(sprite);
-		if (!NSIsEmptyRect(view.clip)) { view.clip = NSZeroRect; view.needsDisplay = YES; }
+		Position(sprite, sprite);
 		if (!panel.visible) {
 			panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
 			[panel orderFrontRegardless];
