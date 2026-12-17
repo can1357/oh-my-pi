@@ -420,7 +420,11 @@ interface ActiveRun extends CacheWarmRequest {
 
 /** Lifetime of the prompt cache entry the latest request wrote, independent of whether it is warmed. */
 export interface PromptCacheEntry {
-	/** When a request last wrote or read the entry (send time of the latest real or warm request). */
+	/**
+	 * When the entry was last written or read, anchored to the reply's settle time (the provider writes
+	 * the entry as the reply settles, not when its request left): the settle of the latest real or warm
+	 * request. `dispatched` keeps a provisional send-time floor while a request streams.
+	 */
 	touchedAt: number;
 	/** Retention tier the entry was written under. */
 	tier: PromptCacheTier;
@@ -663,7 +667,9 @@ export class CacheWarmer {
 			tier === undefined
 				? undefined
 				: { model: request.model, tier, touchedAt: Date.now(), change, sessionId: request.options.sessionId };
-		// The entry's lifetime, and so the next decision, counts from the send, past any wait for a provider slot.
+		// Provisional send-time touch: it keeps the armed refresh no earlier than send + delay while the
+		// request streams past waits for a provider slot. `onResponse` re-anchors the lifetime to the
+		// reply's settle, which is when the provider actually writes the entry (#23263).
 		const dispatched = () => {
 			if (!entry) return;
 			entry.touchedAt = Date.now();
@@ -730,7 +736,19 @@ export class CacheWarmer {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
 				pending.requestId = message.requestId;
+				// The provider writes the cache as the reply settles, so the entry's
+				// lifetime counts from the reply's completion, not the request's send:
+				// a long turn must not read as cold seconds after its reply lands (#23263).
+				pending.touchedAt = Math.max(pending.touchedAt, message.completedAt ?? Date.now());
 				this.#entry = pending;
+				// Re-anchor the armed refresh to the new touch: its timer was scheduled
+				// against the send-time touch and would otherwise fire early.
+				const activeRun = this.#run;
+				if (activeRun?.entry === pending && activeRun.timer !== undefined) {
+					clearTimeout(activeRun.timer);
+					activeRun.timer = undefined;
+					this.#schedule(activeRun);
+				}
 			} else if (
 				message.stopReason !== "error" &&
 				message.stopReason !== "aborted" &&
@@ -806,9 +824,9 @@ export class CacheWarmer {
 			: "30-minute idle safety limit reached";
 	}
 
-	/** A refresh sent at `sentAt` left the run's entry in the cache: its lifetime restarts then, at the replay's size. */
-	#touch(run: ActiveRun, sentAt: number, usage: Usage): void {
-		run.entry.touchedAt = sentAt;
+	/** A refresh that settled at `settledAt` left the run's entry in the cache: its lifetime restarts then, at the replay's size. */
+	#touch(run: ActiveRun, settledAt: number, usage: Usage): void {
+		run.entry.touchedAt = settledAt;
 		run.entry.promptTokens = promptTokensOf(usage);
 		this.#entry = run.entry;
 		if (this.#pendingEntry === run.entry) this.#pendingEntry = undefined;
@@ -1022,8 +1040,8 @@ export class CacheWarmer {
 			// refreshes would each pay a full write.
 			if (message.usage.cacheRead <= 0 || message.usage.cacheWrite > 0) {
 				outcome = "miss";
-				// What it wrote, though, the next request reads: a new lifetime from the refresh's send.
-				if (message.usage.cacheWrite > 0) this.#touch(run, sentAt, message.usage);
+				// What it wrote, though, the next request reads: a new lifetime from the refresh's settle.
+				if (message.usage.cacheWrite > 0) this.#touch(run, message.completedAt ?? Date.now(), message.usage);
 				else run.entry.refreshMissed = true;
 				this.#stop("refresh missed the cache");
 				return;
@@ -1031,7 +1049,7 @@ export class CacheWarmer {
 			outcome = "hit";
 			// A hit proves the run's entry exists even before its own response
 			// confirmed it, and restarts its lifetime.
-			this.#touch(run, sentAt, message.usage);
+			this.#touch(run, message.completedAt ?? Date.now(), message.usage);
 			if (this.#validateRun(run)) this.#schedule(run);
 		} finally {
 			this.onRefreshEnd?.({

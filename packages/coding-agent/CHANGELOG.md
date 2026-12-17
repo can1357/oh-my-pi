@@ -12,6 +12,7 @@
 - When you're signed in to Stencil without a Parallel key, `web_search` uses Stencil Cloud's Parallel key and bills searches to your Stencil account. Results are still labeled Parallel. Without Stencil Cloud access, searches continue to use Parallel's public MCP.
 
 ### Changed
+- Long turns no longer read their prompt cache as expired seconds after the reply lands: the cache warmer, the inferred entry of a reopened or switched session, and the cold-resume idle-timeout fallback now anchor the entry's lifetime and the idle clock to the reply's settle time instead of the request's send time ([#23276](https://github.com/can1357/oh-my-pi/pull/23276) by [@koeria](https://github.com/koeria))
 
 - Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
 - Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.

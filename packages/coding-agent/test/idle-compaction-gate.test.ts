@@ -205,3 +205,21 @@ describe("idle compaction gate", () => {
 		});
 	}
 });
+
+describe("cold-resume idle timeout settle anchor (#23263)", () => {
+	it("counts user idle time from the reply's settle time (completedAt), not the request's send time", () => {
+		// A reply that settled just inside the idle window: the fallback must not
+		// treat the long turn as already idle, even though its request left long ago.
+		const settledFresh = nowMs - 10_000;
+		expect(evaluateIdleCompactionGate({ ...resume, lastAssistantTimestamp: settledFresh })).toEqual({
+			shouldRun: false,
+			reason: "below-timeout",
+		});
+		// SessionMaintenance feeds `lastAssistantTimestamp` as
+		// `completedAt ?? timestamp`, so a reply without a settle stamp falls
+		// back to the request-start timestamp: a long turn then reads as idle.
+		expect(
+			evaluateIdleCompactionGate({ ...resume, promptCacheStatus: undefined, lastAssistantTimestamp: nowMs - 300_000 }),
+		).toMatchObject({ shouldRun: true, coldReason: "idle-timeout" });
+	});
+});

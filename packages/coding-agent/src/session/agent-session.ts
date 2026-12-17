@@ -6053,6 +6053,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
+			// Stamp local completion before the warmer observes the reply: it anchors the entry's lifetime
+			// to this settle time (#23263).
+			event.message.completedAt ??= Date.now();
 			this.#cacheWarmer?.onResponse(event.message);
 			const deferred = this.#deferredTitle;
 			if (deferred && !deferred.replied) {
@@ -6148,7 +6151,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
 		// request start. Persisted with the message and read on rebuild.
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			event.message.completedAt = Date.now();
+			// Already stamped before the cache warmer observed this reply above; keep the stamp idempotent.
+			event.message.completedAt ??= Date.now();
 			this.requests.finish(event.message);
 			// The reply (or its error) settled: the branch's observation of it decides warmth from here.
 			this.#replyPendingFor = undefined;
@@ -7767,8 +7771,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The entry the branch's newest cached reply left, for a transcript this
-	 * process has not sent yet (a reopened or switched session): touched at the
-	 * reply's send time or a later warm refresh that hit, under the lifetime its
+	 * process has not sent yet (a reopened or switched session): touched when
+	 * the reply settled or at a later warm refresh that hit, under the lifetime its
 	 * model declares for the tier the reply wrote. Thinking level, tools and
 	 * credential at the time are unknown; model, compaction and the system
 	 * prompt digest recorded for that reply are not.
@@ -7811,7 +7815,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return {
 			model,
 			tier,
-			touchedAt: Math.max(reply.timestamp, observed.warmedAt),
+			// The entry was written when the reply settled, not when its request left:
+			// a long turn must not read as cold seconds after its reply lands (#23263).
+			touchedAt: Math.max(reply.completedAt ?? reply.timestamp, observed.warmedAt),
 			ttlMs: promptCacheTtlMs(model, tier),
 			change,
 			refreshMissed: observed.refreshMissed,

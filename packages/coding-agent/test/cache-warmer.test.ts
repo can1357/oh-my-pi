@@ -1004,3 +1004,27 @@ describe("cache warmer rent and buy-out", () => {
 		expect(h.replays).toHaveLength(0);
 	});
 });
+
+describe("cache warmer settle anchoring (#23263)", () => {
+	test("re-anchors the entry and the armed refresh to the reply's settle time", async () => {
+		const h = harness();
+		start(h);
+		const sentAt = Date.now();
+		const settledAt = sentAt + 240_000; // a four-minute turn
+		h.warmer.onResponse({ ...makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })), completedAt: settledAt });
+		expect(h.warmer.cacheEntry).toEqual({ touchedAt: settledAt, tier: "short", ttlMs: 300_000 });
+		// The refresh timer follows the settle-time touch, not the send-time one.
+		expect(h.warmer.status.nextWarmAt).toBe(settledAt + SHORT_DELAY_MS);
+		expect(h.warmer.status.state).toBe("scheduled");
+	});
+
+	test("a warm refresh restarts the entry's lifetime at its settle", async () => {
+		const h = harness();
+		start(h);
+		h.warmer.onResponse({ ...makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })), completedAt: Date.now() });
+		await advance(SHORT_DELAY_MS);
+		const settleAt = Date.now();
+		expect(h.replays).toHaveLength(1);
+		expect(h.warmer.cacheEntry?.touchedAt).toBe(settleAt);
+	});
+});
