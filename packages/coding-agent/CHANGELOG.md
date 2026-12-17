@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore` ([#23079](https://github.com/can1357/oh-my-pi/pull/23079) by [@piqusy](https://github.com/piqusy)).
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
@@ -13,16 +17,6 @@
 
 ### Changed
 
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-
-### Added
-
-- RPC tool-approval `select` requests now carry the gated call's `toolCallId` (plus `parentToolCallId` for calls made from eval or a `bash` tool command), so hosts can show each prompt on the tool call it gates ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95))
-- `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
-- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
-- The `/reload` completion shows whether context changes are held for the warm prompt cache.
-- Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore` ([#23079](https://github.com/can1357/oh-my-pi/pull/23079) by [@piqusy](https://github.com/piqusy)).
-- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
 - Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.
 
