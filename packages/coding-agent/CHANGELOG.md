@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed extension fullscreen views (`ctx.ui.custom` with `fullscreen: true`) losing the keys to an `ask` or tool approval shown beneath them in the terminal; the prompt now gets the keys when the view closes ([#23258](https://github.com/can1357/oh-my-pi/issues/23258)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

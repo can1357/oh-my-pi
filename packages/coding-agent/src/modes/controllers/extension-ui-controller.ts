@@ -1758,9 +1758,11 @@ export class ExtensionUiController {
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(
 					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
-					// A view that is its own sheet takes the keys on the screen inside it.
+					// A view that is its own sheet takes the keys on the screen inside it. A terminal fullscreen
+					// view hides the prompts docked beneath it, so it holds their focus requests until it closes.
 					{
 						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+						blockUnderlyingFocus: options.fullscreen === true && !this.ctx.shell.native(),
 						mouse: options.mouse,
 					},
 				);

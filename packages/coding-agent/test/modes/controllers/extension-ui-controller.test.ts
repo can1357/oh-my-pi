@@ -523,6 +523,55 @@ describe("ExtensionUiController custom view", () => {
 		expect(h.ctx.shell.overlays.open()).toBe(false);
 	});
 
+	it("keeps the keys in a terminal fullscreen view while an ask mounts beneath, then hands them to the ask", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const typed: string[] = [];
+		let finish: (() => void) | undefined;
+		const shown = ui.custom<void>(
+			(_ui, _theme, _kb, done) => {
+				finish = done;
+				return { render: () => ["fullscreen view"], handleInput: data => typed.push(data) };
+			},
+			{ overlay: true, fullscreen: true },
+		);
+		await flushMicrotasks();
+		const pending = h.controller.showAskDialog(confirmQuestion);
+		expect(h.askSlot()).toBe(true);
+		h.term.type("q");
+		expect(typed).toEqual(["q"]);
+		finish!();
+		await shown;
+		expect(h.controller.askHoldsKeys()).toBe(true);
+		h.press("enter");
+		const result = await pending;
+		expect(result?.kind === "submit" && result.results[0]?.selectedOptions).toEqual(["Yes"]);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("keeps the keys in a terminal fullscreen view when an ask beneath it closes", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const pending = h.controller.showAskDialog(confirmQuestion, { signal: AbortSignal.timeout(2_000) });
+		const typed: string[] = [];
+		let finish: (() => void) | undefined;
+		const shown = ui.custom<void>(
+			(_ui, _theme, _kb, done) => {
+				finish = done;
+				return { render: () => ["fullscreen view"], handleInput: data => typed.push(data) };
+			},
+			{ overlay: true, fullscreen: true },
+		);
+		await flushMicrotasks();
+		h.controller.cancelAsk();
+		await pending;
+		h.term.type("q");
+		expect(typed).toEqual(["q"]);
+		finish!();
+		await shown;
+		expect(h.composerFocused()).toBe(true);
+	});
+
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
 		const ctx = createInteractiveModeContext();
 		const term = memoryTerminal({ columns: 40, rows: 10 });
