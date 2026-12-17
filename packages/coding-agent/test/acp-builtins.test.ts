@@ -375,9 +375,9 @@ describe("ACP builtin slash commands", () => {
 			});
 			expect(await run(`/extended-context ${row.cmd}`, runtime)).toEqual(CONSUMED);
 			expect(cfgExtendedContext.get(runtime.settings)).toBe(row.effective);
-			// The reply reports the global write and the layer that keeps the old state here.
+			// The reply says it set the requested value and names the layer that keeps the old state here.
 			expect(output).toHaveLength(1);
-			expect(output[0]).toContain(PROVENANCE_LABELS.global);
+			expect(output[0]).toMatch(new RegExp(`\\bset\\b.*\\b${row.cmd}\\b`, "i"));
 			expect(output[0]).toContain(`${PROVENANCE_LABELS[row.layer]} keeps it ${row.effective ? "on" : "off"}`);
 		} finally {
 			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;

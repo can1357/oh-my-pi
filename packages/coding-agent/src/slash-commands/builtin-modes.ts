@@ -596,7 +596,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			cfgExtendedContext.set(settings, enabled);
 			const layer = settings.globalShadowedBy(cfgExtendedContext);
 			if (layer && cfgExtendedContext.get(settings) !== enabled) {
-				return `Set extended context ${enabled ? "on" : "off"} in the ${PROVENANCE_LABELS.global}, but the ${PROVENANCE_LABELS[layer]} keeps it ${enabled ? "off" : "on"} here.`;
+				return `Set extended context ${enabled ? "on" : "off"}, but the ${PROVENANCE_LABELS[layer]} keeps it ${enabled ? "off" : "on"} here.`;
 			}
 			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
 		}),
