@@ -89,6 +89,7 @@ it("rasterizes the deck with literal prompt text and holds every picture except 
 		expect(svg === later).toBe(!moving);
 		if (moving) expect(wrappedSceneSvg({ ...scene, age: WRAPPED_ENTRANCE_MS * 2 })).toBe(svg);
 		if (card.visual.kind === "list") expect(svg).toContain("&lt;b&gt;&amp;&quot;");
+		if (card.ord) expect(svg).not.toContain(`>${card.ord}</text>`);
 		const png = await rasterizeSvg(encoder.encode(svg), WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
 		expect(parseImageMetadata(png)).toMatchObject({ mimeType: "image/png", width: 440, height: 760 });
 	}

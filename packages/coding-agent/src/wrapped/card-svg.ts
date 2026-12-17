@@ -516,9 +516,9 @@ function cardSvg(card: WrappedCard, age: number): string {
 		svg += `<rect x=".5" y=".5" width="399" height="689" rx="26" fill="none" stroke="#ff2bd6" opacity=".45"/>`;
 	if (wrappedCardMoves(card)) svg += starfield(age);
 	svg += `<g transform="translate(${PAD} 0)">`;
-	if (card.ord) svg += text(INNER + 2, 31, card.ord, 12, 'text-anchor="end" font-weight="800" opacity=".55"');
+	// The progress bar tracks the selection. The deck's category numbers would skip and restart here.
 	const spacing = intro ? 4 : 1.6;
-	const kicker = fit(card.kicker.toUpperCase(), INNER - (card.ord ? 36 : 0), 11, spacing);
+	const kicker = fit(card.kicker.toUpperCase(), INNER, 11, spacing);
 	svg += text(
 		0,
 		35,
