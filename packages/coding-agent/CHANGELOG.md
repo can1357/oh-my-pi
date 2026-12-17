@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Load bundled legacy-Pi module overrides lazily during extension import so extensions using only `node:*` or relative imports skip override map initialization while static and computed legacy imports still resolve to bundled host modules ([#23235](https://github.com/can1357/oh-my-pi/pull/23235) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
