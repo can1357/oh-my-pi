@@ -140,7 +140,7 @@ export class ModelWorkerHost<
 	#daemonReconnectOff: (() => void) | undefined;
 	/** Bumped on every connect/teardown; stale tunnel callbacks compare against it. */
 	#generation = 0;
-	/** Generations superseded by a rollover (`terminate({ releaseKeep: true })`), which still owe an unkeep if their open lands. */
+	/** Generations whose pending open still owes an unkeep when it lands (rollover, or termination with keep disabled). */
 	#releaseKeepGenerations = new Set<number>();
 	#progressListeners = new Set<(event: Progress) => void>();
 	#downloads: ModelDownloadActivity;
@@ -312,18 +312,25 @@ export class ModelWorkerHost<
 		}
 	}
 
-	/** Close the tunnel and drop the lease; the shared worker stays warm for its idle window. */
+	/** Close the tunnel and drop the lease; the shared worker stays warm for its idle window unless keep was disabled. */
 	async terminate(options: { releaseKeep?: boolean } = {}): Promise<void> {
 		const connection = this.#connection;
 		const superseded = this.#generation;
+		const unkeep = options.releaseKeep === true || this.#keepLoaded === false;
+		const last = this.#lastUnit;
 		this.#connection = null;
 		this.#connectionKey = undefined;
 		this.#lastUnit = undefined;
 		this.#generation++;
-		if (connection && options.releaseKeep) this.#releaseKeepGenerations.add(superseded);
+		// An open still in flight when keep was disabled (or on rollover) must unkeep its unit when it lands;
+		// an ordinary exit with keep still enabled leaves the worker persisted.
+		if (connection && unkeep) this.#releaseKeepGenerations.add(superseded);
 		this.#unwatchDaemon();
 		this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
-		if (!connection) return;
+		if (!connection) {
+			if (unkeep && last) await this.#callKeep(last.daemon, last.unitId, false, 0);
+			return;
+		}
 		try {
 			const open = await connection;
 			if (options.releaseKeep) await this.#unkeepReplacedUnit(open);
