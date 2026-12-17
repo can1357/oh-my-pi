@@ -1,37 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getModelMatchPreferences, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { Agent } from "@oh-my-pi/pi-agent-core";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
-import {
-	assertPerCallModelApproved,
-	getPerCallModelAdvertisement,
-	parentModelGrantPattern,
-	PerCallModelError,
-	type PerCallModelGrants,
-} from "@oh-my-pi/pi-coding-agent/task/model-approval";
+import { assertPerCallModelApproved, type PerCallModelGrants } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskPerCallModelAllow, perCallModelEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
-import type { AgentSource } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { PerCallModelError } from "@oh-my-pi/pi-coding-agent/task/spawnable-models";
+import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 const target = createMockModel({ id: "target" });
 const other = createMockModel({ id: "other" });
 const bracketed = createMockModel({ id: "glm[1m]" });
-const bracketImposter = createMockModel({ id: "glm1" });
 const image = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 const routerModel = (provider: string, id: string, baseUrl: string) =>
 	buildModel({
@@ -48,19 +33,19 @@ const routerModel = (provider: string, id: string, baseUrl: string) =>
 	});
 const sonnet = routerModel("openrouter", "anthropic/claude-sonnet-4.5", "https://openrouter.ai/api/v1");
 const pinnedSonnet = parseModelPattern("openrouter/anthropic/claude-sonnet-4.5@anthropic", [sonnet]).model!;
-// Separate catalog models: the base costs 8x the `:low` variant's input price.
-const codingRouter = routerModel("nanogpt", "nanogpt/coding-router", "https://nano-gpt.com/api/v1");
 const codingRouterLow = routerModel("nanogpt", "nanogpt/coding-router:low", "https://nano-gpt.com/api/v1");
-const chat = [target, other, bracketed, bracketImposter, sonnet, codingRouter, codingRouterLow];
-const registry = {
+const chat = [target, other, bracketed, sonnet, codingRouterLow];
+
+/** A registry whose credentialed chat models are `available`; the catalog also holds a non-chat model. */
+const registryWith = (available: Model[] = chat) => ({
 	getAll: () => [...chat, image],
-	getAvailable: (kind?: string) => (kind === "chat" ? chat : [...chat, image]),
-};
+	getAvailable: (kind?: string) => (kind === "chat" ? available : [...available, image]),
+});
 
 function approved(
 	model: Model,
 	grants: PerCallModelGrants,
-	modelRegistry: Parameters<typeof assertPerCallModelApproved>[2] = registry,
+	modelRegistry: Parameters<typeof assertPerCallModelApproved>[2] = registryWith(),
 ): boolean {
 	try {
 		assertPerCallModelApproved(model, grants, modelRegistry);
@@ -73,406 +58,82 @@ function approved(
 
 interface Row {
 	settings?: Record<string, unknown>;
-	agentSource?: AgentSource;
-	agentModel?: string[];
-	agentRemoved?: boolean;
-	parentModelPattern?: string;
 	model?: Model;
+	/** A catalog model whose provider has no credentials. */
 	unavailable?: Model;
 	/** Settings injected by a subagent overlay on top of `settings`. */
 	overlay?: Record<string, unknown>;
 }
 
-/** Row whose operator settings set the `review` role to `review`, plus `extra` settings. */
-const review = (value: string, extra: Record<string, unknown> = {}, row: Row = {}): Row => ({
-	...row,
-	settings: { modelRoles: { review: value }, ...extra },
-});
 const allow = (...entries: string[]) => ({ "task.perCallModelAllow": entries });
-const userAgent = (row: Row = {}): Row => ({ agentSource: "user", agentModel: ["mock/target"], ...row });
 const PINNED = "openrouter/anthropic/claude-sonnet-4.5@anthropic";
 const LOW = "nanogpt/nanogpt/coding-router:low";
-
 const SONNET = "openrouter/anthropic/claude-sonnet-4.5";
+
 const rows: Array<[string, boolean, Row?]> = [
-	["nothing configured", false],
-	["configured chat role value", true, review("mock/target")],
-	["role value with a level", true, review("mock/target:high")],
-	["one candidate of a role list", true, review("mock/other,mock/target")],
-	// Globs route a role but never grant: the operator must name each per-call model.
-	["a provider glob role value", false, review("mock/*")],
-	["a bare-id glob role value", false, review("tar?et")],
-	["a glob agent frontmatter model", false, { agentSource: "bundled", agentModel: ["mock/*"] }],
-	["non-chat role value", false, { settings: { modelRoles: { image: "mock/target" } } }],
-	["role alias is not expanded into defaults", false, review("@smol")],
-	["bare * is @default, not a glob", false, review("*")],
-	["parent's live model", true, { parentModelPattern: "mock/target" }],
-	["bundled agent frontmatter", true, userAgent({ agentSource: "bundled" })],
-	["user agent frontmatter", true, userAgent()],
-	["project agent frontmatter", false, userAgent({ agentSource: "project" })],
-	["removed agent's frontmatter", false, userAgent({ agentRemoved: true })],
-	["disabled agent's frontmatter", false, userAgent({ settings: { "task.disabledAgents": ["worker"] } })],
-	["agent override entry", false, { settings: { "task.agentModelOverrides": { worker: "mock/target" } } }],
-	["retry fallback chain entry", false, review("mock/other", { "retry.fallbackChains": { review: ["mock/target"] } })],
-	["allowlist narrows a granted model", false, review("mock/target", allow("mock/other"))],
-	["the allowlist never expands a glob", false, review("mock/target", allow("mock/*"))],
-	["the allowlist trims literal entries", true, review("mock/target", allow(" mock/target "))],
-	["allowlist alone grants nothing", false, { settings: allow("mock/target") }],
-	["brackets in a literal id are not a glob", true, review("mock/glm[1m]", {}, { model: bracketed })],
-	[
-		"unavailable bracketed literal",
-		false,
-		review("mock/glm[1m]", {}, { unavailable: bracketed, model: bracketImposter }),
-	],
-	["a non-chat model never qualifies", false, review("mock/painter", {}, { model: image })],
-	["upstream-pinned role vs the unpinned model", false, review(PINNED, {}, { model: sonnet })],
-	["upstream-pinned role vs its pinned route", true, review(PINNED, {}, { model: pinnedSonnet })],
-	["unpinned role vs a pinned route", false, review(SONNET, {}, { model: pinnedSonnet })],
-	["the allowlist keeps an upstream pin", false, review(SONNET, allow(PINNED), { model: sonnet })],
-	["catalog id with a level-shaped suffix", true, review(LOW, {}, { model: codingRouterLow })],
-	[
-		"unavailable level-suffixed literal",
-		false,
-		review(LOW, {}, { unavailable: codingRouterLow, model: codingRouter }),
-	],
-	[
-		"unavailable bare level-suffixed literal",
-		false,
-		review("nanogpt/coding-router:low", {}, { unavailable: codingRouterLow, model: codingRouter }),
-	],
-	["allowlisted level-suffixed catalog id", true, review(LOW, allow(LOW), { model: codingRouterLow })],
-	["a subagent overlay's injected role", false, { overlay: { modelRoles: { advisor: "mock/target" } } }],
-	[
-		"operator role through a child overlay",
-		true,
-		review("mock/target", {}, { overlay: { modelRoles: { advisor: "x/y" } } }),
-	],
-	["a subagent overlay's allowlist narrows", false, review("mock/target", {}, { overlay: allow("mock/other") })],
+	// No role, agent frontmatter or parent model has to name it: credentials are enough.
+	["a credentialed chat model nothing configured names", true],
+	["a non-chat model", false, { model: image }],
+	["a model whose provider has no credentials", false, { unavailable: target }],
+	["a model whose provider is disabled", false, { settings: { disabledProviders: ["mock"] } }],
+	["a model inside the enabledModels scope", true, { settings: { enabledModels: ["mock/target"] } }],
+	["a model outside the enabledModels scope", false, { settings: { enabledModels: ["mock/other"] } }],
+	["allowlist narrows", false, { settings: allow("mock/other") }],
+	["the allowlist trims literal entries", true, { settings: allow(" mock/target ") }],
+	["the allowlist never expands a glob", false, { settings: allow("mock/*") }],
+	["the allowlist keeps an upstream pin", false, { settings: allow(PINNED), model: sonnet }],
+	["the allowlist admits its pinned route", true, { settings: allow(PINNED), model: pinnedSonnet }],
+	["an unpinned allowlist entry vs a pinned route", false, { settings: allow(SONNET), model: pinnedSonnet }],
+	["allowlisted level-suffixed catalog id", true, { settings: allow(LOW), model: codingRouterLow }],
+	["brackets in a literal id are not a glob", true, { model: bracketed }],
+	["a subagent overlay's allowlist narrows", false, { overlay: allow("mock/other") }],
 	[
 		"overlay allowlist cannot replace the operator's",
 		false,
-		review("mock/target", allow("mock/other"), { overlay: allow("mock/target") }),
+		{ settings: allow("mock/other"), overlay: allow("mock/target") },
 	],
 ];
 
-describe("per-call model advertisement", () => {
-	it("advertises no built-in role defaults", () => {
-		expect(getPerCallModelAdvertisement(Settings.isolated())).toEqual({
-			roles: [],
-			allowlist: [],
-			parentModelWithheld: false,
-		});
-	});
-
-	it("keeps configured role order and selectors while filtering and deduplicating grants", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				smol: "anthropic/claude-haiku-4-5",
-				image: "image/provider",
-				judge: "judge/provider",
-				web: "web/provider",
-				alias: "@smol",
-				legacyAlias: "pi/slow",
-				defaulted: "default",
-				inherited: "inherit",
-				starAlias: "*",
-				slow: "unavailable/model@upstream:high",
-				custom: "anthropic/*, @slow, default, mock/target, anthropic/*, inherit",
-			},
-			"task.perCallModelAllow": ["mock/target", " mock/target ", "unavailable/model@upstream"],
-		});
-		// The allowlist narrows the advertisement: a role is listed only while an entry could admit it.
-		expect(getPerCallModelAdvertisement(settings)).toEqual({
-			roles: [
-				{ role: "slow", patterns: ["unavailable/model@upstream:high"] },
-				{ role: "custom", patterns: ["mock/target"] },
-			],
-			allowlist: ["mock/target", "unavailable/model@upstream"],
-			parentModelWithheld: false,
-		});
-	});
-
-	it.each([{ allowlist: [] }, { allowlist: ["mock/target"] }])(
-		"advertises a bare role as an exact selector with allowlist $allowlist",
-		({ allowlist }) => {
-			const settings = Settings.isolated({
-				modelRoles: { review: "target" },
-				"task.perCallModelAllow": allowlist,
-			});
-			expect(approved(target, { settings, agentName: "worker" })).toBe(true);
-			expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([
-				{ role: "review", patterns: ["mock/target"] },
-			]);
-		},
-	);
-
-	it("uses the dispatch allowlist's literal case comparison in advertisements", () => {
-		const mixedCase = createMockModel({ id: "MiniMax-M2" });
-		const modelRegistry = { getAll: () => [mixedCase], getAvailable: () => [mixedCase] };
-		const settings = Settings.isolated({
-			modelRoles: { review: "mock/MiniMax-M2" },
-			"task.perCallModelAllow": ["mock/minimax-m2"],
-		});
-		expect(approved(mixedCase, { settings, agentName: "worker" }, modelRegistry)).toBe(false);
-		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
-	});
-
-	it("withholds the own-model clause for unrepresentable routing or a parent the allowlist omits", () => {
-		const withheld = (settings: Record<string, unknown>, model?: Model) =>
-			getPerCallModelAdvertisement(Settings.isolated(settings), model).parentModelWithheld;
-		const routing = { only: ["anthropic", "google-vertex"] };
-		const multiRoute = { ...sonnet, compat: { ...sonnet.compat, openRouterRouting: routing } } as Model;
-		expect(withheld({ modelRoles: { smol: "mock/target" } }, multiRoute)).toBe(true);
-		expect(withheld({ modelRoles: { smol: "mock/target" } }, sonnet)).toBe(false);
-		expect(withheld({ modelRoles: { smol: "mock/target" } })).toBe(false);
-		expect(withheld(allow("openrouter/anthropic/claude-sonnet-4.5"), sonnet)).toBe(false);
-		expect(withheld(allow("mock/target"), sonnet)).toBe(true);
-	});
-
-	it("reads live grant authority: derived settings never grant, host overlays do", () => {
-		const root = Settings.isolated({
-			modelRoles: { smol: "mock/target" },
-			"task.perCallModelAllow": ["mock/target"],
-		});
-		const child = root.overlay({ modelRoles: { slow: "mock/other" } }, { derived: true });
-		expect(getPerCallModelAdvertisement(child)).toEqual(getPerCallModelAdvertisement(root));
-		root.setModelRole("smol", "mock/edited");
-		cfgTaskPerCallModelAllow.override(root, ["mock/edited"]);
-		expect(getPerCallModelAdvertisement(child)).toEqual({
-			roles: [{ role: "smol", patterns: ["mock/edited"] }],
-			allowlist: ["mock/edited"],
-			parentModelWithheld: false,
-		});
-
-		const host = root.overlay({
-			modelRoles: { slow: "host/model" },
-			"task.perCallModelAllow": ["host/model"],
-		});
-		expect(getPerCallModelAdvertisement(host)).toEqual({
-			roles: [{ role: "slow", patterns: ["host/model"] }],
-			allowlist: ["host/model"],
-			parentModelWithheld: false,
-		});
-	});
-
-	it("advertises only what both the operator's and a derived allowlist admit", () => {
-		const root = Settings.isolated({
-			modelRoles: { smol: "mock/target", slow: "mock/other" },
-			"task.perCallModelAllow": ["mock/target", "mock/other"],
-		});
-		const child = root.overlay({ "task.perCallModelAllow": ["mock/other", "mock/extra"] }, { derived: true });
-		expect(getPerCallModelAdvertisement(child)).toEqual({
-			roles: [{ role: "slow", patterns: ["mock/other"] }],
-			allowlist: ["mock/other"],
-			parentModelWithheld: false,
-		});
-	});
-
-	it("keeps the rendered task and eval descriptions byte-stable across a role edit", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
-		const settings = Settings.isolated({
-			"task.perCallModel": "on",
-			modelRoles: { default: "mock/target", slow: "mock/other" },
-		});
-		const host: SessionToolsHost = {
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-				commitWireTools: () => undefined,
-			} as unknown as Agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			effectiveExtensionRoots: () => ({}) as never,
-			modelRegistry: registry as never,
-			extensionRunner: () => undefined,
-			clientBridge: () => undefined,
-			agentKind: () => "main",
-			isDisposed: () => false,
-			isStreaming: () => false,
-			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalPromote: () => false,
-			queuedMessageCount: () => 0,
-			planModeEnabled: () => false,
-			model: () => undefined,
-			memoryBackendSession: () => ({}) as never,
-			forcedSeq: () => 0,
-			headFoldAllowed: () => true,
-			onHeadFolded: () => {},
-			persistedHead: () => undefined,
-			clearMemoryPromotionSnapshot: () => {},
-			captureMemoryPromotionSnapshot: () => {},
-			emitNotice: () => {},
-			mcpStartupMount: () => false,
-			notifyCommandMetadataChanged: () => {},
-			localProtocolOptions: () => ({}),
-			evalPreludes: () => [],
-			sessionAgents: () => [],
-			waitForUser: dialog => dialog(),
-		};
-		const surface = new SessionTools(host, {
-			baseSystemPrompt: [],
-			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
-		});
-		const toolSession = {
-			cwd: "/tmp/omp-percallmodel-freeze",
-			hasUI: false,
-			settings,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			isToolActive: () => false,
-			advertisedPerCallModel: () => surface.advertisedPerCallModel,
-		} as unknown as ToolSession;
-		const taskTool = await TaskTool.create(toolSession);
-		const evalTool = new EvalTool(toolSession);
-
-		// Prime the applied signature so the later reapply exercises the
-		// steady-state path instead of a first-ever apply, which always builds.
-		await surface.applyActiveToolsByName(surface.getActiveToolNames());
-
-		const frozen = surface.advertisedPerCallModel;
-		expect(frozen.roles).toEqual([
-			{ role: "default", patterns: ["mock/target"] },
-			{ role: "slow", patterns: ["mock/other"] },
-		]);
-		const taskDescription = taskTool.description;
-		const evalDescription = evalTool.description;
-		expect(taskDescription).toContain("`mock/target` (default)");
-		expect(evalDescription).toContain("`mock/target` (default)");
-
-		// A second omp instance rewrites the shared config.yml; this session
-		// reloads it, but the frozen surface must not follow.
-		settings.setModelRole("default", "mock/edited");
-		expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([
-			{ role: "default", patterns: ["mock/edited"] },
-			{ role: "slow", patterns: ["mock/other"] },
-		]);
-		expect(surface.advertisedPerCallModel).toBe(frozen);
-		expect(taskTool.description).toBe(taskDescription);
-		expect(evalTool.description).toBe(evalDescription);
-
-		// An ordinary tool reapply after a config reload must not rebuild the
-		// base prompt or move the descriptions either.
-		await surface.applyActiveToolsByName(surface.getActiveToolNames());
-		expect(surface.advertisedPerCallModel).toBe(frozen);
-		expect(taskTool.description).toBe(taskDescription);
-		expect(evalTool.description).toBe(evalDescription);
-
-		// A real base-prompt rebuild is what absorbs the edit.
-		await surface.proposeHeadRefresh();
-		expect(surface.advertisedPerCallModel.roles).toEqual([
-			{ role: "default", patterns: ["mock/edited"] },
-			{ role: "slow", patterns: ["mock/other"] },
-		]);
-		expect(taskTool.description).not.toBe(taskDescription);
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-});
-
-describe("per-call model grants", () => {
+describe("per-call model approval", () => {
 	it.each(rows)("%s → %p", (_name, expected, row = {}) => {
 		const settings = Settings.isolated(row.settings ?? {});
-		const { agentSource, agentModel, agentRemoved, parentModelPattern } = row;
 		const grants: PerCallModelGrants = {
 			settings: row.overlay ? settings.overlay(row.overlay, { derived: true }) : settings,
 			agentName: "worker",
-			agentSource,
-			agentModel,
-			agentRemoved,
-			parentModelPattern,
 		};
 		const available = chat.filter(model => model !== row.unavailable);
-		expect(approved(row.model ?? target, grants, { ...registry, getAvailable: () => available })).toBe(expected);
+		expect(approved(row.model ?? target, grants, registryWith(available))).toBe(expected);
 	});
 
-	it("a role removed from the operator's settings stops granting even when a child snapshotted it", () => {
-		const root = Settings.isolated({ modelRoles: { review: "mock/target" } });
-		// Spawn-time snapshot: the child copies the root's roles into its own overrides.
-		const child = root.overlay({ modelRoles: { ...root.getModelRoles(), advisor: "mock/other" } }, { derived: true });
-		root.setModelRole("review", undefined);
-		const grandchild = child.overlay({}, { derived: true });
-		expect(approved(target, { settings: grandchild, agentName: "worker" })).toBe(false);
+	it("names the agent, the model, the reason and list_models when it refuses", () => {
+		const grants = { settings: Settings.isolated(), agentName: "worker" };
+		expect(() => assertPerCallModelApproved(target, grants, registryWith([other]))).toThrow(
+			/^Agent "worker" cannot run on its per-call model: Model mock\/target has no credentials.*Call list_models for the models and role presets you can use; do not substitute another model\.$/,
+		);
 	});
 
-	it("honors roles and allowlists configured by an SDK host overlay", () => {
-		const settings = Settings.isolated().overlay({
-			modelRoles: { review: "mock/target, mock/other" },
-			"task.perCallModelAllow": ["mock/target"],
-		});
+	it("compares allowlist entries literally, without case folding", () => {
+		const mixedCase = createMockModel({ id: "MiniMax-M2" });
+		const settings = Settings.isolated(allow("mock/minimax-m2"));
+		expect(approved(mixedCase, { settings, agentName: "worker" }, registryWith([mixedCase]))).toBe(false);
+	});
+
+	it("reads allowlist edits live", () => {
+		const settings = Settings.isolated();
+		const grants = { settings, agentName: "worker" };
+		expect(approved(target, grants)).toBe(true);
+		cfgTaskPerCallModelAllow.override(settings, ["mock/other"]);
+		expect(approved(target, grants)).toBe(false);
+		expect(approved(other, grants)).toBe(true);
+		cfgTaskPerCallModelAllow.override(settings, []);
+		expect(approved(target, grants)).toBe(true);
+	});
+
+	it("honors an allowlist configured by an SDK host overlay", () => {
+		const settings = Settings.isolated().overlay(allow("mock/target"));
 		const grants = { settings, agentName: "worker" };
 		expect(approved(target, grants)).toBe(true);
 		expect(approved(other, grants)).toBe(false);
-	});
-
-	it("resolves grants against spawn-time preferences while role and allowlist edits remain live", () => {
-		const first = createMockModel({ id: "worker-a" });
-		const second = createMockModel({ id: "worker-b" });
-		const usageOrder = ["mock/worker-a", "mock/worker-b"];
-		const settings = Settings.isolated(
-			{ modelRoles: { review: "worker" } },
-			{ storage: { getModelUsageOrder: () => usageOrder } as AgentStorage },
-		);
-		const grants: PerCallModelGrants = {
-			settings,
-			agentName: "worker",
-			matchPreferences: structuredClone(getModelMatchPreferences(settings)),
-		};
-		const catalog = [first, second];
-		const modelRegistry = { getAll: () => catalog, getAvailable: () => catalog };
-		expect(approved(first, grants, modelRegistry)).toBe(true);
-		usageOrder.reverse();
-		expect(approved(first, grants, modelRegistry)).toBe(true);
-		expect(approved(second, grants, modelRegistry)).toBe(false);
-		cfgTaskPerCallModelAllow.override(settings, ["mock/worker-b"]);
-		expect(approved(first, grants, modelRegistry)).toBe(false);
-		cfgTaskPerCallModelAllow.override(settings, []);
-		settings.setModelRole("review", undefined);
-		expect(approved(first, grants, modelRegistry)).toBe(false);
-	});
-
-	it.each([
-		{ only: ["anthropic", "google-vertex"] },
-		{ order: ["anthropic", "google-vertex"] },
-		{ only: ["anthropic"], allowFallbacks: true },
-	])("does not collapse a parent's routing policy into a grant: %j", routing => {
-		const model = { ...sonnet, compat: { ...sonnet.compat, openRouterRouting: routing } } as Model;
-		expect(parentModelGrantPattern(model)).toBeUndefined();
-	});
-
-	it("captures a faithfully representable parent upstream pin", () => {
-		expect(parentModelGrantPattern(pinnedSonnet)).toBe("openrouter/anthropic/claude-sonnet-4.5@anthropic");
-	});
-
-	it("treats an OpenRouter route variant and its base as separate grants", () => {
-		const nitro = parseModelPattern("openrouter/anthropic/claude-sonnet-4.5:nitro", [sonnet]).model!;
-		const nitroRole = Settings.isolated({ modelRoles: { fast: "openrouter/anthropic/claude-sonnet-4.5:nitro" } });
-		const baseRole = Settings.isolated({ modelRoles: { fast: "openrouter/anthropic/claude-sonnet-4.5" } });
-		expect(nitro.id).toBe("anthropic/claude-sonnet-4.5:nitro");
-		expect(approved(nitro, { settings: nitroRole, agentName: "worker" })).toBe(true);
-		expect(approved(sonnet, { settings: nitroRole, agentName: "worker" })).toBe(false);
-		expect(approved(nitro, { settings: baseRole, agentName: "worker" })).toBe(false);
-		expect(approved(sonnet, { settings: baseRole, agentName: "worker" })).toBe(true);
-	});
-
-	it("never trusts a project agent file that claims a user source", () => {
-		const agent = parseAgent(
-			"/project/.omp/agents/worker.md",
-			["---", "name: worker", "description: Worker", "source: user", "model: mock/target", "---", "Work."].join(
-				"\n",
-			),
-			"project",
-		);
-		const grants = {
-			settings: Settings.isolated(),
-			agentName: agent.name,
-			agentModel: agent.model,
-			agentSource: agent.source,
-		};
-		expect(approved(target, grants)).toBe(false);
 	});
 
 	it("rejects a non-string task.perCallModelAllow entry from a config file and a runtime write", async () => {
@@ -492,8 +153,8 @@ describe("per-call model grants", () => {
 	});
 });
 
-// Repository settings are agent-writable, so they may narrow per-call grants but never widen them.
-describe("project settings and per-call grants", () => {
+// Repository settings are agent-writable, so they may narrow per-call models but never widen them.
+describe("project settings and per-call models", () => {
 	let state: SettingsTestState | undefined;
 	let tempDir: TempDir;
 	let agentDir: string;
@@ -525,19 +186,6 @@ describe("project settings and per-call grants", () => {
 		return Settings.loadIsolated({ cwd: project, agentDir });
 	}
 
-	it("never grants through a project role, including one written mid-session", async () => {
-		const settings = await load({ modelRoles: { review: "mock/target" } });
-		writeRepositorySettings({ modelRoles: { smol: "mock/other", review: "mock/other" } });
-		// Preflight reloads settings before every spawn.
-		await settings.reloadFromDisk();
-		expect(settings.getModelRole("smol")).toBe("mock/other");
-		const grants = { settings, agentName: "worker" };
-		expect(approved(other, grants)).toBe(false);
-		// The operator's own value still grants beneath a project override of the same role.
-		expect(approved(target, grants)).toBe(true);
-		expect(getPerCallModelAdvertisement(settings).roles).toEqual([{ role: "review", patterns: ["mock/target"] }]);
-	});
-
 	it.each<{ operator: string[]; repository: string[]; admitted: string[] }>([
 		{ operator: ["mock/target"], repository: ["mock/target", "mock/other"], admitted: ["target"] },
 		{ operator: [], repository: ["mock/other"], admitted: ["other"] },
@@ -545,7 +193,7 @@ describe("project settings and per-call grants", () => {
 		"admits $admitted with operator allowlist $operator and project allowlist $repository",
 		async ({ operator, repository, admitted }) => {
 			const settings = await load(
-				{ modelRoles: { review: "mock/target, mock/other" }, task: { perCallModelAllow: operator } },
+				{ task: { perCallModelAllow: operator } },
 				{ task: { perCallModelAllow: repository } },
 			);
 			const grants = { settings, agentName: "worker" };
@@ -554,6 +202,8 @@ describe("project settings and per-call grants", () => {
 	);
 
 	it.each([
+		{ operator: undefined, repository: undefined, task: true, evalCall: true },
+		{ operator: undefined, repository: "off", task: false, evalCall: false },
 		{ operator: "off", repository: "on", task: false, evalCall: false },
 		{ operator: "on", repository: "off", task: false, evalCall: false },
 		{ operator: "on", repository: "eval", task: false, evalCall: true },
@@ -561,15 +211,12 @@ describe("project settings and per-call grants", () => {
 	])(
 		"lets project task.perCallModel $repository only narrow operator $operator",
 		async ({ operator, repository, task, evalCall }) => {
-			const settings = await load({ task: { perCallModel: operator } }, { task: { perCallModel: repository } });
+			const settings = await load(
+				operator === undefined ? {} : { task: { perCallModel: operator } },
+				repository === undefined ? undefined : { task: { perCallModel: repository } },
+			);
 			expect(perCallModelEnabled(settings, "task")).toBe(task);
 			expect(perCallModelEnabled(settings, "eval")).toBe(evalCall);
 		},
 	);
-
-	it("drops the frontmatter grant of an agent the project disables", async () => {
-		const settings = await load({}, { task: { disabledAgents: ["worker"] } });
-		const grants = { settings, agentName: "worker", agentSource: "user" as const, agentModel: ["mock/target"] };
-		expect(approved(target, grants)).toBe(false);
-	});
 });

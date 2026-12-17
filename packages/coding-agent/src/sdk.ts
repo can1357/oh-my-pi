@@ -341,7 +341,6 @@ import {
 import { expandAtImports } from "./discovery/at-imports";
 import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
-import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
 import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHead } from "./task/prompt-cache-fanout";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
@@ -2791,8 +2790,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!autoThinking &&
 		!modelRegistry.hasLazyRuntimeMetadata(model.provider) &&
 		!cfgAdvisorEnabled.get(settings) &&
-		cfgMemoryBackend.get(settings) === "off" &&
-		!modelGrantAdvertisementNeedsCatalog(settings);
+		cfgMemoryBackend.get(settings) === "off";
 	const startupCatalog = (async () => {
 		if (canDeferModelCaches) {
 			const revision = settings.revision;
@@ -3127,7 +3125,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getNamedSecrets: () => (secrets.enabled ? (secrets.obfuscator?.getNamedSecrets() ?? []) : []),
 			secretKeyDir,
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
-			advertisedPerCallModel: () => session?.getAdvertisedPerCallModel(),
 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
@@ -6190,10 +6187,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Settings can opt into a synchronous startup reader while other setup yields.
-		if (
-			!fullStartupModelCaches &&
-			(cfgAdvisorEnabled.get(settings) || modelGrantAdvertisementNeedsCatalog(settings))
-		) {
+		if (!fullStartupModelCaches && cfgAdvisorEnabled.get(settings)) {
 			await hydrateFullStartupModelCaches();
 		}
 		// Advisor spend recorded before this resume is restored off the critical

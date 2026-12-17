@@ -10,18 +10,18 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
-const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
+// Default `task.perCallModel` (on) and no role naming the model: its credentials alone make it usable.
+const perCallSettings = (extra: Record<string, unknown> = {}) =>
 	Settings.isolated({
 		"task.maxRecursionDepth": 2,
-		"task.perCallModel": "on",
 		"task.isolation.enabled": false,
 		"compaction.enabled": false,
-		modelRoles: { review: `mock/${model.id}` },
 		...extra,
 	});
 
@@ -65,7 +65,7 @@ async function runWorker(options: {
 	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
 	const session = taskSession(undefined, {
 		cwd,
-		settings: options.settings ?? perCallSettings(model),
+		settings: options.settings ?? perCallSettings(),
 		authStorage,
 		modelRegistry,
 		restrictToolNames: true,
@@ -110,24 +110,25 @@ describe("per-call exact selection after background discovery", () => {
 			handler: () => ({ content: ["Exact answer."] }),
 		});
 		let options: sdk.CreateAgentSessionOptions | undefined;
-		const result = await runWorker({
+		const run = runWorker({
 			model,
 			perCallModel: exact ? `mock/${model.id}` : "mock/requested-model",
 			setup: modelRegistry => {
 				let warm = false;
 				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => (warm ? [model] : []));
+				vi.spyOn(modelRegistry, "isBackgroundRefreshPending").mockImplementation(() => !warm);
 				vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
 					warm = true;
 				});
 				const createAgentSession = sdk.createAgentSession;
 				vi.spyOn(sdk, "createAgentSession").mockImplementation(created => {
-					warm = true;
 					options ??= created;
 					return createAgentSession(created);
 				});
 			},
 		});
 		if (exact) {
+			const result = await run;
 			expect(result.exitCode).toBe(0);
 			expect(result.output).toBe("Exact answer.");
 			expect(model.calls).toHaveLength(1);
@@ -136,20 +137,21 @@ describe("per-call exact selection after background discovery", () => {
 			expect(options?.disableServerSideFallback).toBe(true);
 			expect(options?.prewalk).toBeUndefined();
 		} else {
+			// A partial id names no catalog model: the spawn fails before any session exists.
+			await expect(run).rejects.toThrow(/"mock\/requested-model" is an unknown model[\s\S]*list_models/);
+			expect(options).toBeUndefined();
 			expect(model.calls).toHaveLength(0);
-			expect(result.exitCode).not.toBe(0);
-			expect(failure(result)).toMatch(/exact model|unavailable/);
 		}
 	});
 
-	it("refuses the next request once the operator revokes the grant mid-run", async () => {
-		const settings = perCallSettings(createMockModel({ id: "revoked-model" }), { "retry.enabled": false });
+	it("refuses the next request once the operator's allowlist drops the model mid-run", async () => {
+		const settings = perCallSettings({ "retry.enabled": false });
 		const model = createMockModel({
 			id: "revoked-model",
 			responses: [
 				() => {
-					// The operator points the only granting role elsewhere while the worker is running.
-					settings.setModelRole("review", "mock/other-model");
+					// The operator narrows the allowlist while the worker is running.
+					cfgTaskPerCallModelAllow.override(settings, ["mock/other-model"]);
 					return { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
 				},
 			],
@@ -164,7 +166,7 @@ describe("per-call exact selection after background discovery", () => {
 		// Only the request admitted before the revocation reached the model.
 		expect(model.calls).toHaveLength(1);
 		expect(result.output).not.toContain("Answer after revocation.");
-		expect(failure(result)).toMatch(/not approved/);
+		expect(failure(result)).toMatch(/not listed in task\.perCallModelAllow/);
 	});
 
 	it.each([
@@ -174,7 +176,7 @@ describe("per-call exact selection after background discovery", () => {
 		const model = reasoningModel("laddered", efforts);
 		const result = await runWorker({
 			model,
-			settings: perCallSettings(model, { "task.maxEffort": "low" }),
+			settings: perCallSettings({ "task.maxEffort": "low" }),
 			perCallModel: `mock/${model.id}:high`,
 		});
 		if (efforts.length > 1) {
@@ -224,7 +226,7 @@ describe("per-call exact selection after background discovery", () => {
 		const init = vi.spyOn(SessionManager.prototype, "appendSessionInit");
 		const result = await runWorker({
 			model,
-			settings: perCallSettings(model, { "task.maxEffort": "high" }),
+			settings: perCallSettings({ "task.maxEffort": "high" }),
 			perCallModel: selector,
 		});
 		expect(result.exitCode).toBe(0);

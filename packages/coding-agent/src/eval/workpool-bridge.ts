@@ -116,7 +116,8 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const pool = registry.create(options.session, {
 			name,
 			policy,
-			...(perCallModel !== undefined ? { model: perCallModel } : {}),
+			// Every worker runs on the model preflight resolved; a role preset pins to one model.
+			...(policy.perCallModelSelector !== undefined ? { model: policy.perCallModelSelector } : {}),
 			...(context ? { context } : {}),
 			...(freshAgents !== undefined ? { freshAgents } : {}),
 			customTools,
