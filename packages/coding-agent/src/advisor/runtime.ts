@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -13,12 +13,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import { ADVISOR_RENDER_OPTIONS, advisorToolIOTransform, renderAdvisorDeltaChunks } from "./delta-split";
+import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -1048,7 +1049,7 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
-				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -1169,9 +1170,8 @@ export class AdvisorRuntime {
 	 * Drop the user batch + synthetic assistant-error turn `Agent.#runLoop`
 	 * appended for a failed prompt so a retry replays a clean baseline and the
 	 * dropped-after-3 path never leaks orphan failures into the next successful
-	 * run. Prefers the agent's own `rollbackTo` (which also re-syncs its
-	 * append-only context); falls back to truncating `state.messages` for tests
-	 * that hand-roll a minimal facade.
+	 * run. Prefers the agent's own `rollbackTo`; falls back to truncating
+	 * `state.messages` for tests that hand-roll a minimal facade.
 	 */
 	#restoreSeenContextInFlight(): void {
 		if (!this.#seenContextInFlight) return;
@@ -1871,7 +1871,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,
@@ -1982,7 +1982,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { command: string };
 			const command = formatExecutionSourcePreview(
 				msg.command,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
@@ -1990,7 +1990,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { code: string };
 			const code = formatExecutionSourcePreview(
 				msg.code,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}

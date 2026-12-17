@@ -10,7 +10,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -32,7 +32,13 @@ import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
-import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
+import {
+	extractUriScheme,
+	type InternalUrl,
+	InternalUrlRouter,
+	type SchemeSpec,
+	sessionResolveContext,
+} from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
@@ -82,7 +88,14 @@ import {
 	scanConflictLines,
 	scanFileForConflicts,
 } from "./conflict-detect";
-import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
+import {
+	executeReadUrl,
+	fetchReadUrl,
+	isFailedReadUrlMethod,
+	parseReadUrlTarget,
+	type ReadUrlEntry,
+	readUrlEntryResult,
+} from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
@@ -155,6 +168,8 @@ import {
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
+import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import {
 	isMultiRange,
@@ -178,7 +193,15 @@ import {
 import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
-import { parseJsonSelector, readJson, resolveJsonReadPath, splitJsonQueryTarget } from "./read-json";
+import {
+	type JsonSelector,
+	isJsonQueryText,
+	parseJsonSelector,
+	readJson,
+	resolveJsonReadPath,
+	resolveLocatedJsonReadPath,
+	splitJsonQueryTarget,
+} from "./read-json";
 import {
 	isProseSummaryPath,
 	MAX_SUMMARY_BYTES,
@@ -420,7 +443,7 @@ function blockContextLineText(
 
 /** Prefix the suffix-match notice to the first text block of `content` when the path was suffix-resolved. */
 function noteSuffixResolution(
-	content: ReadonlyArray<TextContent | ImageContent>,
+	content: ReadonlyArray<UserContentBlock>,
 	suffixResolution: ReadToolDetails["suffixResolution"],
 ): void {
 	if (!suffixResolution) return;
@@ -900,6 +923,18 @@ interface LocatedRead {
 	path: string;
 	sel?: string;
 	spec: SchemeSpec;
+	jsonSelector?: JsonSelector;
+}
+
+const JSON_SELECTOR_QUERY_KEYS = new Set(["q", "query", "raw", "compact", "offset", "limit"]);
+
+/** Do not take a selector from a URL with a protocol-owned query or fragment. */
+function parseUrlJsonSelector(url: InternalUrl, queryString: string): JsonSelector | null {
+	if (url.hash) return null;
+	for (const key of url.searchParams.keys()) {
+		if (!JSON_SELECTOR_QUERY_KEYS.has(key)) return null;
+	}
+	return parseJsonSelector(queryString);
 }
 
 interface FilesystemReadOptions {
@@ -1366,8 +1401,8 @@ function joinReadList(
 	list: ReadList,
 	resultOf: (part: ShapePart<ReadToolDetails>) => AgentToolResult<ReadToolDetails>,
 	hints?: ReadonlyMap<ShapePart<ReadToolDetails>, string>,
-): { content: Array<TextContent | ImageContent>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
-	const content: Array<TextContent | ImageContent> = [];
+): { content: Array<UserContentBlock>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
+	const content: Array<UserContentBlock> = [];
 	const layout: (string | number)[] = [];
 	const parts: ShapePart<ReadToolDetails>[] = [];
 	let block: (string | number)[] = [];
@@ -1489,7 +1524,7 @@ function repeatReadNotice(
 
 /**
  * Whether `path` takes a trailing `:A-B` line selector: filesystem paths, web
- * URLs and `lines` schemes do; selector-free schemes (`out://`, `attachment://`),
+ * URLs and `lines` schemes do; selector-free schemes (`attachment://`),
  * opaque MCP resources and unregistered schemes would read the tail as part of the URL.
  */
 function acceptsLineSelector(path: string): boolean {
@@ -1752,6 +1787,61 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
 	 * image pipeline so model context sees real pixels plus a metadata block.
 	 */
+	async #readAudioFile(
+		absolutePath: string,
+		fileSize: number,
+		suffixResolution: { from: string; to: string } | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const mimeType = audioMimeForPath(absolutePath);
+		const applySuffix = (text: string): string =>
+			suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text;
+		let meta: AudioMetadata;
+		try {
+			meta = await probeAudio(absolutePath, signal);
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
+		const activeModel = this.session.getActiveModel?.();
+		const supportsAudio = activeModel?.input.includes("audio") === true;
+		if (!supportsAudio) {
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)`))
+				.sourcePath(absolutePath)
+				.done();
+		}
+		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
+		try {
+			const prepared = await prepareAudioContent(absolutePath, {
+				signal,
+				sourcePath: kept?.url ?? absolutePath,
+				meta,
+				mimeType,
+			});
+			const note = prepared.transcoded ? "\n(transcoded to audio/mp4 for inline Responses input)" : "";
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: prepared.audio.mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.sourcePath(absolutePath)
+				.done();
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+	}
+
 	async #readVideoFile(
 		absolutePath: string,
 		sel: string | undefined,
@@ -1778,7 +1868,56 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
 		}
-		if (!(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		// Audio-only WebM containers share the `.webm` extension with video.
+		if (!meta.videoCodec && meta.audioCodec && selector === null) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
+		}
+		const activeModel = this.session.getActiveModel?.();
+		const supportsVideoRead =
+			activeModel?.compat !== undefined &&
+			"supportsVideoRead" in activeModel.compat &&
+			activeModel.compat.supportsVideoRead === true;
+		if (supportsVideoRead && selector === null) {
+			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
+			const sourcePath = kept?.url ?? absolutePath;
+			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			let preview: ImageContent | undefined;
+			try {
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
+			} catch {
+				// Contact sheet is only needed as a fallback when switching to a non-video_read model.
+			}
+			const text = applySuffix(
+				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
+			);
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([
+					{ type: "text", text },
+					{
+						type: "video",
+						videoId,
+						sourcePath,
+						mimeType: mimeType ?? "video/mp4",
+						...(preview ? { preview } : {}),
+						metadata: {
+							...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+							...(meta.width !== undefined ? { width: meta.width } : {}),
+							...(meta.height !== undefined ? { height: meta.height } : {}),
+							...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
+							hasAudio: meta.audioCodec !== undefined,
+						},
+					},
+				])
+				.sourcePath(absolutePath)
+				.done();
+		}
+		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
 				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
@@ -2002,6 +2141,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		/** Spill reads keep full lines and share one byte budget across ranges. */
 		spillTarget: string | undefined,
 		allowBridge = true,
+		immutable = false,
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
@@ -2189,7 +2329,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
-		} else if (rawSelector && visibleSpans.length > 0) {
+		} else if (rawSelector && !immutable && visibleSpans.length > 0) {
 			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
 			if (rawSeenLines.length > 0) {
 				if (buffered) {
@@ -2343,7 +2483,21 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const urlRaw = isRawSelector(urlSel);
 			if (urlSel.kind === "lines" || urlSel.kind === "tail") {
 				// `…/A8:A1:59` or `?pid=diva2:2075459` names a resource, not line 59 of what precedes the colon.
-				const literal = () => executeReadUrl(this.session, { path: readPath, raw: false }, signal);
+				// The whole string is tried as a URL only when the selector-free fetch yields no usable
+				// document, and its result is kept only when it fetched one: a failed literal fetch reports
+				// the selector-free failure (or the range error), never the selector-suffixed URL's 404.
+				// A kept literal result leads with a note naming the URL read and why, so a page the
+				// site serves for any path is not mistaken for the requested selection.
+				const literal = async (reason: string) => {
+					const literalEntry = await fetchReadUrl(this.session, { path: readPath, raw: false }, signal);
+					if (isFailedReadUrlMethod(literalEntry.details.method)) throw new ToolError("literal URL fetch failed");
+					const note = `Read the literal URL ${readPath} (selector included) because ${parsedUrlTarget.path} ${reason}`;
+					return readUrlEntryResult(this.session, {
+						...literalEntry,
+						details: { ...literalEntry.details, notes: [note, ...literalEntry.details.notes] },
+						output: `[${note}]\n${literalEntry.output}`,
+					});
+				};
 				let entry: ReadUrlEntry;
 				try {
 					entry = await fetchReadUrl(this.session, { path: parsedUrlTarget.path, raw: urlRaw }, signal, {
@@ -2351,9 +2505,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					});
 				} catch (error) {
 					if (error instanceof ToolAbortError || signal?.aborted) throw error;
-					return await literal().catch(() => {
+					return await literal("could not be fetched").catch(() => {
 						throw error;
 					});
+				}
+				if (isFailedReadUrlMethod(entry.details.method) || entry.content === "") {
+					// No document to select from: show the response header with its status and notes.
+					const reason = isFailedReadUrlMethod(entry.details.method)
+						? "could not be fetched"
+						: "returned no content";
+					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry));
 				}
 				const selected = () =>
 					buildInMemorySelectorResult(this.session, entry.content, urlSel, {
@@ -2363,8 +2524,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						programmatic,
 						immutable: true,
 					});
-				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
-					return await literal().catch(selected);
+				const lineCount = entry.content.split("\n").length;
+				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > lineCount) {
+					return await literal(`has only ${lineCount} lines`).catch(selected);
 				}
 				return selected();
 			}
@@ -2395,37 +2557,45 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					`Invalid selector ':${peeled.sel}' on '${peeled.path}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
 				);
 			}
-			// SSH owns arbitrary URL queries. Only a recognized read-only JSON selector
-			// is peeled here; its filter never reaches the remote path or shell.
-			const sshQuery = extractUriScheme(peeled.path) === "ssh" ? splitJsonQueryTarget(peeled.path) : null;
-			const sshSelector =
-				sshQuery &&
-				!parseInternalUrl(peeled.path).hash &&
-				[...new URLSearchParams(sshQuery.queryString).keys()].every(key =>
-					["q", "query", "raw", "compact", "offset", "limit"].includes(key),
-				)
-					? parseJsonSelector(sshQuery.queryString)
-					: null;
-			const target = await internalRouter.target(
-				sshQuery && sshSelector ? sshQuery.jsonPath : normalizedPath,
-				sessionResolveContext(this.session, { signal }),
-			);
+			// Only the file view of git:// takes JSON selectors; log, diff, and other views own their queries.
+			// Resolve the file without its query so the filter never reaches the protocol handler.
+			const urlQuery =
+				normalizedScheme === "ssh" || normalizedScheme === "git" ? splitJsonQueryTarget(peeled.path) : null;
+			if (urlQuery) {
+				const url = parseInternalUrl(peeled.path);
+				const selector =
+					normalizedScheme === "ssh" || url.rawHost.toLowerCase() === "show"
+						? parseUrlJsonSelector(url, urlQuery.queryString)
+						: null;
+				if (selector) {
+					const resource = await internalRouter.resolve(
+						urlQuery.jsonPath,
+						sessionResolveContext(this.session, { signal }),
+					);
+					if (resource.isDirectory) {
+						const kind = normalizedScheme === "ssh" ? "SSH file" : "file";
+						throw new ToolError(`JSON selectors require a regular ${kind}, not a directory.`);
+					}
+					// A Git blob that is not JSON text (an image, PDF, or source file) keeps its usual route below.
+					if (
+						normalizedScheme === "ssh" ||
+						(typeof resource.content === "string" && isJsonQueryText(urlQuery.jsonPath, resource.content))
+					) {
+						const content =
+							typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
+						return readJson(
+							this.session,
+							{ url: peeled.path, content, selector },
+							peeled.sel,
+							signal,
+							programmatic,
+						);
+					}
+				}
+			}
+			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				if (sshSelector) {
-					const resource = await internalRouter.resolve(url, sessionResolveContext(this.session, { signal }));
-					if (resource.isDirectory)
-						throw new ToolError("JSON selectors require a regular SSH file, not a directory.");
-					const content =
-						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(
-						this.session,
-						{ url: peeled.path, content, selector: sshSelector },
-						peeled.sel,
-						signal,
-						programmatic,
-					);
-				}
 				if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
@@ -2441,7 +2611,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						if (!(error instanceof McpResourceNotFoundError) || url.includes("://")) throw error;
 					}
 				} else {
-					located = { url, path: target.path, sel: target.sel, spec: target.spec };
+					// Only a located file can take this selector, not a virtual view of a file-backed scheme.
+					// Like a plain file, it ignores query keys that are not selector keys.
+					const query = target.url.hash ? null : splitJsonQueryTarget(url);
+					const selector = query && parseJsonSelector(query.queryString);
+					located = {
+						url,
+						path: target.path,
+						sel: target.sel,
+						spec: target.spec,
+						jsonSelector: selector ?? undefined,
+					};
 				}
 			}
 		}
@@ -2567,18 +2747,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
 				return readSqlite(sqlitePath, signal);
 			}
-			// local:// locates backing files without its URL query;
-			// restore it only for JSON reads, leaving other schemes' query semantics alone.
-			const jsonQuery = located?.url.indexOf("?") ?? -1;
-			const jsonScheme = jsonQuery >= 0 && located ? extractUriScheme(located.url) : null;
-			const jsonReadPath =
-				located && jsonScheme === "local"
-					? `${literalSplit.path}${located.url.slice(jsonQuery)}`
-					: literalSplit.path;
-			const jsonPath =
-				located && jsonQuery < 0
-					? null
-					: await resolveJsonReadPath(this.session, jsonReadPath, suffixCache, signal);
+			const jsonPath = located
+				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
+				: await resolveJsonReadPath(this.session, literalSplit.path, suffixCache, signal);
 			if (jsonPath) {
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
@@ -2857,6 +3028,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (isVideoPath(absolutePath)) {
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}
+		if (isAudioPath(absolutePath)) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
+		}
 		if (parsed.kind === "image") {
 			({ content, details, sourcePath } = await this.#loadImageContent({
 				readPath: localReadPath,
@@ -2919,6 +3093,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				details: { resolvedPath: absolutePath },
 				sourcePath: absolutePath,
 				entityLabel: "notebook",
+				immutable,
 			});
 		} else if (shouldConvertWithMarkit) {
 			// Convert document via markit.
@@ -2938,6 +3113,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "document",
 					programmatic,
+					immutable,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -3058,6 +3234,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						contextMaxColumns,
 						spillTarget,
 						!located, // located URLs read their backing file directly, as their handlers do
+						immutable,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
@@ -3552,8 +3729,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 					content = [{ type: "text", text: outputText }];
 					const experiment = shapingExperiment(this.session);
-					if (experiment && collectedLines.length && (!rawSelector || experiment.shapeState.folded.size)) {
-						// Raw windows never shape, but their displayed rows can recover previously folded code.
+					if (experiment && collectedLines.length) {
 						const shown = rawSelector
 							? displayLines
 							: displayLines.map((line, i) =>
@@ -3561,7 +3737,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								);
 						// Shaping replaces the window where it appears verbatim in the text; a window the text
 						// renders otherwise is shaped as plain text.
-						if (rawSelector || outputText.includes(shown.join("\n"))) {
+						if (outputText.includes(shown.join("\n"))) {
 							(details as ReadDetailsWithWindow)[kSpotlightWindow] = {
 								path: resolvedDisplayPath,
 								lines: collectedLines,

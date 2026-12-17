@@ -51,6 +51,7 @@ import {
 	blockUsageReports,
 	dedupeUsageReports,
 	isBlockDerivedReport,
+	isCurrentUsageLimit,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
 	usageReportMetadataValue,
@@ -101,6 +102,19 @@ export function mergeRefreshedUsageCredential(
 	};
 }
 
+/**
+ * `pending`'s value when it settles within the current microtask drain, i.e.
+ * without waiting on I/O or timers; otherwise `fallback()`, leaving `pending`
+ * running. `pending` must not reject.
+ */
+async function settledWithoutIo<T>(pending: Promise<T>, fallback: () => T): Promise<T> {
+	const tick = Promise.withResolvers<undefined>();
+	const immediate = setImmediate(tick.resolve);
+	const settled = await Promise.race([pending.then(value => ({ value })), tick.promise]);
+	clearImmediate(immediate);
+	return settled ? settled.value : fallback();
+}
+
 /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
 export interface UsageServiceDeps {
 	store: AuthCredentialStore;
@@ -119,11 +133,7 @@ export interface UsageServiceDeps {
 	logger: UsageLogger;
 }
 
-type UsageReportsOptions = {
-	provider?: Provider;
-	baseUrlResolver?: (provider: Provider) => string | undefined;
-	signal?: AbortSignal;
-};
+type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
 
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
@@ -515,7 +525,7 @@ export class UsageService implements UsageApi {
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
-		options: { timeoutMs?: number } = {},
+		options: { timeoutMs?: number; background?: boolean } = {},
 	): Promise<UsageReport | null> {
 		const timeoutMs = options.timeoutMs;
 		const cacheKey = this.#deps.cache.reportKey(request);
@@ -527,10 +537,20 @@ export class UsageService implements UsageApi {
 		const cached = this.#deps.cache.get<UsageReport | null>(cacheKey);
 		// Fresh cache hit: return whatever's there (success or null fallback). An entry
 		// written under a longer interval than the current one counts as stale.
+		const providerImpl = this.providerFor(request.provider);
+		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
-		if (cached && cached.expiresAt > now && (interval === null || cached.expiresAt - now <= interval)) {
+		if (
+			cached &&
+			cached.expiresAt > now &&
+			(interval === null ||
+				cached.expiresAt - now <= Math.max(interval, floor) ||
+				(floor > 0 && cached.value && now - cached.value.fetchedAt < floor))
+		) {
 			return cached.value;
 		}
+		// Status polling and credential selection never start or await an on-demand probe.
+		if (options.background && providerImpl?.onDemandOnly) return null;
 
 		if (interval === null) {
 			const lastGood = this.#deps.cache.lastGood(cacheKey);
@@ -556,7 +576,7 @@ export class UsageService implements UsageApi {
 				? report
 				: this.#fetchUsageCached(request, options);
 		}
-		const usageCacheEpoch = this.#deps.cache.epoch;
+		const usageCacheEpoch = this.#deps.cache.probeEpoch(floor > 0);
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
@@ -564,10 +584,10 @@ export class UsageService implements UsageApi {
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
-			const invalidated = usageCacheEpoch !== this.#deps.cache.epoch;
+			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
 			if (result !== null && typeof result !== "number") {
 				const report = result;
-				if (invalidated) return report;
+				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
 				// Success: stagger per-credential cache expiry so all accounts don't
 				// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
@@ -578,7 +598,7 @@ export class UsageService implements UsageApi {
 				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
 				this.#deps.cache.set(cacheKey, {
 					value: report,
-					expiresAt: Date.now() + ttlMs * (1 - Math.random() * 0.25),
+					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -587,8 +607,9 @@ export class UsageService implements UsageApi {
 			// re-hit the endpoint on every poll. Most providers serve the last good
 			// value through transient failures. Session-cookie providers can opt out
 			// so an expired login does not display stale quota indefinitely.
-			const providerImpl = this.providerFor(request.provider);
-			const retainLastGood = !invalidated && providerImpl?.retainLastGoodOnFailure !== false;
+			// Read the current cache, not the snapshot at probe start. A reset
+			// can preserve unaffected windows while another account gets blocked.
+			const retainLastGood = providerImpl?.retainLastGoodOnFailure !== false;
 			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
@@ -946,7 +967,11 @@ export class UsageService implements UsageApi {
 		return this.report(provider, credential, { ...options, timeoutMs: this.requestTimeoutMs });
 	}
 
-	/** Fetch the best available report for one stored credential. */
+	/**
+	 * Fetch the best available report for one stored credential, waiting at most
+	 * `timeoutMs` (default {@link requestTimeoutMs}) on the probe or the broker.
+	 * A broker answer past the deadline still lands in the store for later reads.
+	 */
 	async report(
 		provider: Provider,
 		credential: AuthCredential,
@@ -954,36 +979,110 @@ export class UsageService implements UsageApi {
 	): Promise<UsageReport | null> {
 		// A paused provider is never probed, not even through the broker's per-credential hook.
 		if (providerPauseReason(provider) !== undefined) return null;
-		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
-		// when present for OAuth: the broker already aggregates usage from a
-		// less-throttled IP, and falling back to the local per-credential fetch
-		// would defeat the point of routing through it. API-key credentials do
-		// not have a broker per-credential hook, so they use the normal cached
-		// provider fetch path, as do providers the store keeps on this machine and
-		// logins it lends rather than holds.
-		if (
-			credential.type === "oauth" &&
-			!this.#deps.store.localUsageProviders?.().has(provider) &&
-			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
-		) {
-			const storeHook = this.#deps.store.getUsageReport?.bind(this.#deps.store);
-			if (storeHook) {
-				const report = await storeHook(provider, credential, options?.signal);
-				if (report) {
-					this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, options?.baseUrl), report);
-				}
-				return report;
+		if (this.#storeCoversUsage(provider, credential)) {
+			const deadline = AbortSignal.timeout(options?.timeoutMs ?? this.requestTimeoutMs);
+			try {
+				return await this.#storeReport(
+					provider,
+					credential,
+					options?.baseUrl,
+					options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline,
+				);
+			} catch (error) {
+				if (deadline.aborted && !options?.signal?.aborted) return null;
+				throw error;
 			}
 		}
+		const request = await this.#localUsageRequest(provider, credential, options?.baseUrl);
+		if (!request) return null;
+		return this.#fetchUsageCached(request, {
+			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
+			background: true,
+		});
+	}
+
+	/**
+	 * One stored credential's usage without waiting on a usage endpoint or the
+	 * auth broker, minus limits whose window reset after it was fetched. Starts a
+	 * {@link report} (cached, coalesced, cooled down) and takes its answer when
+	 * that needs no I/O (a fresh cache entry, an in-process provider); otherwise
+	 * the last known report, while the fetch finishes in the background to serve
+	 * later reads and heal stale blocks. Credential selection and model usage
+	 * health read usage through this, so a slow or unreachable usage source never
+	 * delays a request.
+	 */
+	async known(
+		provider: Provider,
+		credential: AuthCredential,
+		options?: { baseUrl?: string },
+	): Promise<UsageReport | null> {
+		if (providerPauseReason(provider) !== undefined) return null;
+		let lastKnown: () => UsageReport | null;
+		let refresh: Promise<UsageReport | null>;
+		if (this.#storeCoversUsage(provider, credential)) {
+			lastKnown = () => this.#deps.store.knownUsageReport?.(provider, credential) ?? null;
+			refresh = this.#storeReport(provider, credential, options?.baseUrl);
+		} else {
+			const request = await this.#localUsageRequest(provider, credential, options?.baseUrl);
+			if (!request) return null;
+			const cacheKey = this.#deps.cache.reportKey(request);
+			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
+			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs, background: true });
+		}
+		const report = await settledWithoutIo(
+			refresh.catch(error => {
+				logger.debug("Background usage refresh failed", { provider, error: String(error) });
+				return lastKnown();
+			}),
+			lastKnown,
+		);
+		if (!report) return null;
+		const nowMs = Date.now();
+		const limits = report.limits.filter(limit => isCurrentUsageLimit(report, limit, nowMs));
+		return limits.length === report.limits.length ? report : { ...report, limits };
+	}
+
+	/**
+	 * Whether the store's hooks (the auth broker) answer `credential`'s usage. Authoritative
+	 * when they do: the broker aggregates usage from a less-throttled IP, and a local fetch
+	 * would defeat routing through it. API keys, on-demand providers, providers the store
+	 * keeps on this machine, and logins it lends rather than holds are probed locally.
+	 */
+	#storeCoversUsage(provider: Provider, credential: AuthCredential): credential is OAuthCredential {
+		return (
+			credential.type === "oauth" &&
+			this.#deps.store.getUsageReport !== undefined &&
+			!this.providerFor(provider)?.onDemandOnly &&
+			!this.#deps.store.localUsageProviders?.().has(provider) &&
+			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
+		);
+	}
+
+	/** The store's report for a credential it covers; a report heals the blocks it proves stale. */
+	async #storeReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		baseUrl: string | undefined,
+		signal?: AbortSignal,
+	): Promise<UsageReport | null> {
+		const report = (await this.#deps.store.getUsageReport?.(provider, credential, signal)) ?? null;
+		if (report) this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, baseUrl), report);
+		return report;
+	}
+
+	/** The probe request for a credential whose usage this machine fetches; null for an API key that does not resolve. */
+	async #localUsageRequest(
+		provider: Provider,
+		credential: AuthCredential,
+		baseUrl: string | undefined,
+	): Promise<UsageRequestDescriptor | null> {
 		const usageCredential = buildUsageCredential(credential);
 		if (credential.type === "api_key") {
 			const resolvedApiKey = await this.#deps.overrides.resolve(credential.key);
 			if (!resolvedApiKey) return null;
 			usageCredential.apiKey = resolvedApiKey;
 		}
-		return this.#fetchUsageCached(usageRequest(provider, usageCredential, options?.baseUrl), {
-			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
-		});
+		return usageRequest(provider, usageCredential, baseUrl);
 	}
 
 	/**
@@ -1020,21 +1119,15 @@ export class UsageService implements UsageApi {
 	#fetchUsageRequests(
 		requests: readonly UsageRequestDescriptor[],
 		serializedProviders: ReadonlySet<Provider>,
+		background: boolean | undefined,
 	): Promise<Array<UsageReport | null>> {
 		const tails = new Map<Provider, Promise<void>>();
+		const options = { timeoutMs: this.requestTimeoutMs, background };
 		return Promise.all(
 			requests.map(request => {
-				if (!serializedProviders.has(request.provider)) {
-					return this.#fetchUsageCached(request, {
-						timeoutMs: this.requestTimeoutMs,
-					});
-				}
+				if (!serializedProviders.has(request.provider)) return this.#fetchUsageCached(request, options);
 				const tail = tails.get(request.provider) ?? Promise.resolve();
-				const current = tail.then(() =>
-					this.#fetchUsageCached(request, {
-						timeoutMs: this.requestTimeoutMs,
-					}),
-				);
+				const current = tail.then(() => this.#fetchUsageCached(request, options));
 				tails.set(
 					request.provider,
 					current.then(
@@ -1183,7 +1276,7 @@ export class UsageService implements UsageApi {
 		// aggregate cache freezes whichever set landed first).
 		const forcedRefresh = this.#deps.cache.forcedRefresh(requests);
 		const usageCacheEpoch = this.#deps.cache.epoch;
-		const cacheKey = `${this.#deps.cache.reportsKey(requests)}\0${usageCacheEpoch}`;
+		const cacheKey = `${this.#deps.cache.reportsKey(requests)}\0${usageCacheEpoch}\0${options?.background === true}`;
 
 		const inFlight = this.#usageReportsInFlight.get(cacheKey);
 		if (inFlight) return raceSignal(inFlight, options?.signal, "usage fetch aborted");
@@ -1199,7 +1292,7 @@ export class UsageService implements UsageApi {
 				});
 			}
 
-			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers);
+			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers, options?.background);
 			const reports = results.filter((report): report is UsageReport => report !== null);
 			const deduped = dedupeUsageReports(reports, this.logger);
 			// no outer cache write — see comment above.

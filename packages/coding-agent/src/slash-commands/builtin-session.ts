@@ -25,8 +25,10 @@ import {
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
+import { parseWrappedYear } from "../wrapped/offer";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -54,7 +56,7 @@ import {
 	toResetUsageAccounts,
 } from "./helpers/reset-usage";
 import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
-import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
@@ -387,7 +389,13 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 		const store = await ctx.session.userSecretStore;
 		if (store.has(id) && store.get(id) !== value) {
-			if (!(await ctx.showHookConfirm("Overwrite secret?", `Replace the saved value for @s:${id}?`))) return;
+			const confirmed = await ctx.showHookConfirm(
+				"Overwrite secret?",
+				`Replace the saved value for @s:${id}?`,
+				undefined,
+				{ kind: "user" },
+			);
+			if (!confirmed) return;
 		}
 		store.set(id, value);
 		ctx.invalidateSecretsAutocomplete();
@@ -436,15 +444,16 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "todo",
+		inline: true,
 		icon: "todo",
 		description: "View or modify the agent's todo list",
 		acpDescription: "Manage todos",
 		acpInputHint: "<subcommand>",
 		subcommands: subcommands({
 			edit: "Open todos in $EDITOR (Markdown round-trip)",
-			copy: "Copy todos as Markdown to clipboard",
-			expand: "Show every phase and task in the HUD",
-			collapse: "Restore the bounded HUD preview",
+			copy: inlineChoice("Copy todos as Markdown to clipboard"),
+			expand: inlineChoice("Show every phase and task in the HUD"),
+			collapse: inlineChoice("Restore the bounded HUD preview"),
 			export: ["Write todos as Markdown to a file (default: TODO.md)", "[<path>]"],
 			import: ["Replace todos from a Markdown file (default: TODO.md)", "[<path>]"],
 			append: ["Append a task; phase fuzzy-matched or auto-created", "[<phase>] <task...>"],
@@ -466,12 +475,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "session",
+		inline: true,
 		icon: "session",
 		description: "Session management commands",
 		acpDescription: "Show or configure the current session",
 		acpInputHint: SESSION_INPUT_HINT,
 		subcommands: subcommands({
-			info: "Show session info and stats",
+			info: inlineChoice("Show session info and stats"),
 			delete: "Delete current session and return to selector",
 			pin: ["Pin a stored OAuth account to the current provider for this session", "[account]"],
 			unpin: "Unpin the current provider's account so it is selected automatically again",
@@ -547,12 +557,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "jobs",
+		inline: true,
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
 		acpInputHint: "[full|kill <id>|kill all]",
 		subcommands: subcommands({
-			full: "Show full, untruncated command lines",
+			full: inlineChoice("Show full, untruncated command lines"),
 			kill: ["Cancel a running background job", "<id>|all"],
 		}),
 		allowArgs: true,
@@ -576,12 +587,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "usage",
+		inline: true,
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
 		acpInputHint: "[show|reset [provider/credential-id|provider/active]]",
 		subcommands: subcommands({
-			show: "Show provider usage and limits",
+			show: inlineChoice("Show provider usage and limits"),
 			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active]"],
 		}),
 		allowArgs: true,
@@ -597,6 +609,21 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else if (verb === "reset" && rest) ctx.showStatus(await usageResetReply(rest, ctx.session));
 			else if (verb === "reset") await ctx.showResetUsageSelector();
 			else ctx.showStatus(USAGE_USAGE);
+		}),
+	},
+	{
+		name: "wrapped",
+		icon: "rocket",
+		description: "Replay your year in omp, Wrapped-style",
+		inlineHint: "[year]",
+		allowArgs: true,
+		handleTui: clearThen(async (ctx, command) => {
+			const year = command.args ? parseWrappedYear(command.args) : undefined;
+			if (command.args && year === undefined) {
+				ctx.showStatus("Usage: /wrapped [year]");
+				return;
+			}
+			await ctx.handleWrappedCommand(year);
 		}),
 	},
 	{
@@ -626,8 +653,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(parsed.error);
 				return;
 			}
+			const session = ctx.commandSession();
+			if (!session) return;
 			try {
-				const result = await launchSessionStatsDashboard(parsed, ctx);
+				const result = await launchSessionStatsDashboard(parsed, {
+					session,
+					settings: session.settings,
+					sessionManager: session.sessionManager,
+				});
 				ctx.presentCommandOutput(() => StatsNotice({ message: result.message, url: result.url }));
 			} catch (error) {
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
@@ -636,6 +669,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "perf",
+		inline: true,
 		icon: "gauge",
 		description: "Show the CPU sampling report: top CPU eaters and worst stalls",
 		inlineHint: "[days]",
@@ -667,13 +701,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "changelog",
+		inline: true,
 		icon: "news",
 		description: "Show changelog entries",
 		acpDescription: "Show changelog",
 		acpInputHint: "[full|last [N]]",
 		subcommands: subcommands({
-			full: "Show complete changelog",
-			last: ["Show the last N releases (default 1)", "[N]"],
+			full: inlineChoice("Show complete changelog"),
+			last: inlineChoice("Show the last N releases (default 1)", "[N]"),
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -688,18 +723,22 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "hotkeys",
+		inline: true,
 		icon: "keyboard",
 		description: "Show all keyboard shortcuts",
 		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
 	},
 	{
 		name: "tools",
+		inline: true,
 		icon: "tools",
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
 		getTuiAutocompleteDescription: runtime => {
-			const active = runtime.ctx.session.getActiveToolNames().length;
-			const all = runtime.ctx.session.getAllToolNames().length;
+			const session = runtime.ctx.viewSession;
+			if (!isLocalAgentSession(session)) return undefined;
+			const active = session.getActiveToolNames().length;
+			const all = session.getAllToolNames().length;
 			return all === 0 ? "Tools: none available" : `Tools: ${active} active / ${all} available`;
 		},
 		handle: async (_command, runtime) => {
@@ -717,11 +756,12 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "context",
+		inline: true,
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
 		getTuiAutocompleteDescription: runtime => {
-			const usage = runtime.ctx.session.getContextUsage();
+			const usage = runtime.ctx.viewSession.getContextUsage();
 			if (!usage) return "Context: unavailable";
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},

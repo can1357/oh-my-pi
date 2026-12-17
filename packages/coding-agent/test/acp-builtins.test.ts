@@ -242,7 +242,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -304,16 +304,26 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reports that /reload-plugins leaves extension hooks and tools for a restart", async () => {
+	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
+		let folds = 0;
+		Object.assign(runtime.session, {
+			agentKind: "main",
+			headChangeHeld: true,
+			foldHead: async () => {
+				folds++;
+				return true;
+			},
+		});
+		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
+		expect(folds).toBe(0);
 		expect(output).toEqual([
-			"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
+			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
 		]);
 	});
 
@@ -347,7 +357,7 @@ describe("ACP builtin slash commands", () => {
 		session.getSessionStats = () => ({ aiu: { nano: 1_250_000_000, unknownCalls: 1 } });
 
 		expect(await run("/usage", runtime)).toEqual(CONSUMED);
-		expect(output[0]).toContain("Openai Codex");
+		expect(output[0]).toContain("OpenAI Codex");
 		expect(output[0]).toContain("5 hours (prolite)");
 		expect(output[0]).toContain("user@example.com: 0.24 unknown used (76.0% left)");
 		expect(output[0]).toContain("resets in");
@@ -808,7 +818,7 @@ describe("/move", () => {
 		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -820,6 +830,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {

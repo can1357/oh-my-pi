@@ -92,7 +92,7 @@ The two user-facing commands differ only in their picker:
 
 - `/tree` opens the entry-tree selector with filters and labels.
 - `/branch` (alias `/rewind`) opens the fullscreen transcript rewind selector.
-- Both, and a turn's Edit and Retry actions, run one rewind in the current session file through `AgentSession.navigateTree(entryId, { allowAskReopen: true, requireIdle: true })`: running work stops first, a user-request target rewinds past itself and replaces the editor draft, any other target is kept along with the recorded tool results that complete its tool-call batch, the summary prompt and `ask` re-answer apply to both pickers, and the status toast's Undo moves the leaf back.
+- Both, and a turn's Edit and Retry actions, run one rewind in the current session file through `AgentSession.navigateTree(entryId, { allowAskReopen: true, requireIdle: true })`: running work stops first, a user-request target rewinds past itself and replaces the editor draft, any other target is kept along with the recorded tool results that complete its tool-call batch, and the summary prompt and `ask` re-answer apply to both pickers.
 - `AgentSession.branch(entryId)` and `AgentSession.fork(entryId)` are the programmatic ways to move onto a new session file; `/fork` and a turn's Fork action use `fork`.
 - `doubleEscapeAction` controls only the empty-editor double-Escape shortcut: `rewind` (default), `tree`, or `none`. It does not change `/branch` routing.
 
@@ -139,7 +139,7 @@ Label persistence:
 
 Tree selector behavior (`tree-selector.ts`):
 
-- Flattens tree for navigation, keeps active-path highlighting, and prioritizes displaying the active branch first.
+- Flattens tree for navigation and keeps active-path highlighting; at each fork the side branches nest above the line that goes on (the active branch, else the largest), which stays at the fork's depth.
 - Supports filter modes: `default`, `no-tools`, `user-only`, `labeled-only`, `all`.
    - `default` suppresses settings/bookkeeping entries: `label`, `custom`, model/thinking/service-tier/title changes, `model_usage`, credential pins, session initialization, TTSR injections, mode changes, and reset boundaries.
    - `user-only` includes ordinary user messages and user-invoked skill/collaboration custom prompts.

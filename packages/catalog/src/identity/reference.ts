@@ -8,7 +8,7 @@
  * may strip `search`-style markers and prefers cache-pricing-complete
  * references, both of which would be wrong for canonical coalescing.
  */
-import { collapseVocabulary, discoveryVocabulary } from "../compat/taxonomy";
+import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
 import type { Api, Model, ThinkingConfig } from "../types";
 import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
 export interface ModelReferenceIndex {
@@ -186,6 +186,17 @@ export function inheritReferenceThinking(
 	if (!reference?.thinking) return undefined;
 	if (reference.provider !== provider) return undefined;
 	return reference.thinking;
+}
+
+/**
+ * The reference `modelId` may borrow cost from. A serving-route marker (`:tee`, `-maas`) names the
+ * base weights at a route-specific price, so only a reference on a marked route lends cost.
+ */
+export function costReference<T extends { id: string }>(modelId: string, reference: T | undefined): T | undefined {
+	if (reference && frontierMarkerPlain(modelId) !== undefined && frontierMarkerPlain(reference.id) === undefined) {
+		return undefined;
+	}
+	return reference;
 }
 
 /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */

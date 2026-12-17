@@ -46,6 +46,15 @@ export function formatAsyncJobLabel(command: string): string {
  * nobody polled) keep the full {@link DEFAULT_RETENTION_MS} window.
  */
 const CONSUMED_RESULT_EVICTION_MS = 30_000;
+/**
+ * How long a settled `wake: "all"` member's push waits for its siblings (see {@link AsyncJob.deliveryGroup}): a
+ * quarter of its own run, between 5s and 60s. Siblings of one fan-out finish within a share of their runtime of each
+ * other, so the window scales with it; the floor still catches near-simultaneous finishes, and the cap keeps a result
+ * from waiting long on a slow sibling, well inside a 5-minute prompt-cache lifetime.
+ */
+export function defaultWaveHoldMs(runMs: number): number {
+	return Math.min(60_000, Math.max(5_000, Math.round(runMs / 4)));
+}
 /** Evicted job ids remembered for {@link AsyncJobManager.getEvictedJob}; the oldest go first. */
 const EVICTED_JOB_LIMIT = 256;
 /**
@@ -244,6 +253,19 @@ export interface AsyncJob {
 	 */
 	foreground?: boolean;
 	/**
+	 * Wave key shared by the jobs one `task` call started with `wake: "all"`.
+	 * A member that settles while another of the same owner and key still runs
+	 * holds its push for a window ({@link AsyncJobManagerOptions.waveHoldMs});
+	 * each later settle restarts the window for every member it holds. The
+	 * window's end, or the last member settling or being cancelled (a cancelled
+	 * job delivers nothing, so its run need not finish unwinding), releases the
+	 * held pushes back to back in registration order, so the owner wakes once
+	 * per batch, never blocked for long on one slow member.
+	 */
+	deliveryGroup?: string;
+	/** Epoch ms when this settled wave member's held push is released, while held (see {@link deliveryGroup}). */
+	waveHeldUntil?: number;
+	/**
 	 * Disposal closure for a detached spawn's temporary artifacts directory
 	 * that `runStructuredSubagent()` retained past completion (so a
 	 * delayed `agent://<id>` handle in an `async-result` delivery still
@@ -320,6 +342,11 @@ export interface AsyncJobManagerOptions {
 	 * small value to assert eviction without real-time waits.
 	 */
 	consumedResultEvictionMs?: number;
+	/**
+	 * Hold window of a settled `wake: "all"` member, from its run's length (see {@link AsyncJob.deliveryGroup}).
+	 * Defaults to {@link defaultWaveHoldMs}.
+	 */
+	waveHoldMs?: (runMs: number) => number;
 }
 
 interface AsyncJobDelivery {
@@ -413,6 +440,8 @@ export interface AsyncJobRegisterOptions {
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
 	widgetInputs?: JobWidgetInputs;
+	/** See {@link AsyncJob.deliveryGroup}. */
+	deliveryGroup?: string;
 }
 
 /**
@@ -444,6 +473,9 @@ export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJob
  * job ids, rows and deliveries stay on the root's manager.
  */
 export interface AsyncJobManagerApi {
+	/** Refuse if this owner's jobs (or their retained cleanups) can still write; otherwise fence new jobs. */
+	freezeProjectJobs(ownerId?: string): void;
+	thawProjectJobs(ownerId?: string): void;
 	readonly tailCursors: TailCursorStore;
 	/** Live widgets of this root's jobs, when the root session provides them. */
 	readonly widgets: JobWidgetRegistry | undefined;
@@ -590,6 +622,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	readonly #jobs = new Map<string, AsyncJob>();
+	readonly #projectHolds = new Map<string | undefined, number>();
+	readonly #artifactCleanups = new Set<AsyncJob>();
 	#nextGeneration = 1;
 	readonly #interactive: boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
@@ -619,6 +653,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retainedArtifactsCleanupGraceMs: number;
 	readonly #retainedArtifactsCleanupMaxWaitMs: number;
 	readonly #consumedResultEvictionMs: number;
+	readonly #waveHoldMs: (runMs: number) => number;
+	/** Release timer of each wave holding pushes, keyed by owner and wave key. */
+	readonly #waveTimers = new Map<string, NodeJS.Timeout>();
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
 	#disposed = false;
@@ -714,6 +751,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			0,
 			Math.floor(options.consumedResultEvictionMs ?? CONSUMED_RESULT_EVICTION_MS),
 		);
+		this.#waveHoldMs = options.waveHoldMs ?? defaultWaveHoldMs;
 	}
 
 	/** Effective running-job cap (at least 1), resolved at check time. */
@@ -741,6 +779,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return Math.max(0, available);
 	}
 
+	freezeProjectJobs(ownerId?: string): void {
+		for (const job of this.#jobs.values()) {
+			if (ownerId !== undefined && job.ownerId !== ownerId) continue;
+			if (
+				job.status === "running" ||
+				(job.status === "cancelled" && job.endTime === undefined) ||
+				job.retainedArtifactsCleanup
+			) {
+				throw new Error(`Cannot freeze project with active job ${job.id}`);
+			}
+		}
+		for (const job of this.#artifactCleanups) {
+			if (ownerId === undefined || job.ownerId === ownerId)
+				throw new Error(`Job ${job.id} still owns retained artifacts`);
+		}
+		this.#projectHolds.set(ownerId, (this.#projectHolds.get(ownerId) ?? 0) + 1);
+	}
+
+	thawProjectJobs(ownerId?: string): void {
+		const count = this.#projectHolds.get(ownerId);
+		if (count && count > 1) this.#projectHolds.set(ownerId, count - 1);
+		else this.#projectHolds.delete(ownerId);
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		if (this.#disposed) {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
@@ -758,6 +820,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const parent = options?.parentJob && this.#jobs.get(options.parentJob.id);
 		if (options?.parentJob && parent?.generation !== options.parentJob.generation) {
 			throw new Error(RETIRED_SHELL_PARENT);
+		}
+		const ownerId = parent ? parent.ownerId : options?.ownerId;
+		if (this.#projectHolds.has(undefined) || this.#projectHolds.has(ownerId)) {
+			throw new Error("Cannot start a background job while its owner's project is frozen");
 		}
 		const id = this.#claimJobId({
 			preferredId: options?.id,
@@ -787,12 +853,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			...(options?.request ? { request: options.request } : {}),
 			abortController,
 			promise: Promise.resolve(),
-			ownerId: parent ? parent.ownerId : options?.ownerId,
+			ownerId,
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
@@ -839,7 +906,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.resultText = text;
 					this.#recordAgentReply(job);
 					if (job.quietEligible && job.endTime - startTime <= QUIET_SUCCESS_MS) job.quiet = true;
-					else this.#enqueueDelivery(id, text);
+					else if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
 				}
 			} catch (error) {
 				if (this.#jobs.get(id) !== job) return;
@@ -850,9 +917,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (job.status !== "cancelled") {
 					job.status = "failed";
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, errorText);
+					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
 				}
 			}
+			// A cancelled job released its wave when it was cancelled.
+			if (job.deliveryGroup && job.status !== "cancelled") this.#holdWaveMember(job);
 			if (job.origin === "shellChild" && job.status === "cancelled") {
 				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
 			}
@@ -968,6 +1037,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
+		if (job.deliveryGroup && !this.#waveOpen(job)) this.#releaseWave(job);
 		return true;
 	}
 
@@ -1088,6 +1158,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.errorText ?? job.resultText ?? "");
 			}
 		}
+		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
 		return removed;
 	}
 
@@ -1154,6 +1226,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	transferJobs(fromOwnerId: string, ownerId: string): HandedOffJob[] {
+		if (this.#projectHolds.has(undefined) || this.#projectHolds.has(ownerId)) {
+			throw new Error("Cannot hand a background job to a frozen session");
+		}
 		const moved: HandedOffJob[] = [];
 		// Select AND move on the registry thread. A nested launch either enters this
 		// batch or registers afterwards under the transferred launcher's new owner.
@@ -1199,6 +1274,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
+			if (job.deliveryGroup && !this.#waveOpen(job)) this.#releaseWave(job);
 		}
 	}
 
@@ -1523,6 +1599,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!cleanup) return;
 		job.retainedArtifactsCleanup = undefined;
 		const jobId = job.id;
+		this.#artifactCleanups.add(job);
 		const bypassGrace = options?.bypassGrace === true;
 		void this.#waitForJobDeliverySettledBounded(jobId)
 			.then(() =>
@@ -1536,7 +1613,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					jobId,
 					error: error instanceof Error ? error.message : String(error),
 				});
-			});
+			})
+			.finally(() => this.#artifactCleanups.delete(job));
 	}
 
 	/**
@@ -1656,6 +1734,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
+		const row = this.#jobs.get(jobId);
+		if (row && this.#waveRowOwed(row)) return;
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1663,6 +1743,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			const current = this.#jobs.get(jobId);
+			if (current && this.#waveRowOwed(current)) {
+				// Owed again since this timer was armed: whoever takes the result arms it anew.
+				this.#evictionTimers.delete(jobId);
+				return;
+			}
 			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId)?.promise;
 			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId, "expired");
@@ -1683,6 +1769,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			clearTimeout(timer);
 		}
 		this.#evictionTimers.clear();
+		for (const timer of this.#waveTimers.values()) clearTimeout(timer);
+		this.#waveTimers.clear();
 	}
 
 	#currentDelivery(delivery: AsyncJobDelivery): boolean {
@@ -1774,12 +1862,83 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
+	/** Whether a job of `job`'s wave and owner is still running, holding the wave's completion pushes. */
+	#waveOpen(job: AsyncJob): boolean {
+		if (job.deliveryGroup === undefined) return false;
+		for (const member of this.#jobs.values()) {
+			if (member.status !== "running" || member.ownerId !== job.ownerId) continue;
+			if (member.deliveryGroup === job.deliveryGroup) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Hold `settled`'s push with the rest its wave holds, restarting the window for all of them, or release them at
+	 * once when no member of the wave still runs.
+	 */
+	#holdWaveMember(settled: AsyncJob): void {
+		const until = Date.now() + this.#waveHoldMs(Math.max(0, (settled.endTime ?? Date.now()) - settled.startTime));
+		settled.waveHeldUntil = until;
+		if (!this.#waveOpen(settled)) {
+			this.#releaseWave(settled);
+			return;
+		}
+		for (const member of this.#waveMembers(settled)) {
+			if (member.waveHeldUntil !== undefined && member !== settled) {
+				member.waveHeldUntil = until;
+				this.#notifyJobsChanged(member.id);
+			}
+		}
+		const key = `${settled.ownerId ?? ""}\0${settled.deliveryGroup}`;
+		clearTimeout(this.#waveTimers.get(key));
+		const timer = setTimeout(() => {
+			if (this.#waveTimers.get(key) === timer) this.#releaseWave(settled, false);
+		}, until - Date.now());
+		timer.unref();
+		this.#waveTimers.set(key, timer);
+	}
+
+	/** Jobs sharing `job`'s owner and wave key, in registration order. */
+	*#waveMembers(job: AsyncJob): Generator<AsyncJob> {
+		for (const member of this.#jobs.values()) {
+			if (member.deliveryGroup === job.deliveryGroup && member.ownerId === job.ownerId) yield member;
+		}
+	}
+
+	/**
+	 * Queue every push `settled`'s wave holds back to back and re-arm their eviction. `settledRunning` is true when
+	 * `settled`'s own settle path is still on the stack and arms its eviction itself.
+	 */
+	#releaseWave(settled: AsyncJob, settledRunning = true): void {
+		const key = `${settled.ownerId ?? ""}\0${settled.deliveryGroup}`;
+		clearTimeout(this.#waveTimers.get(key));
+		this.#waveTimers.delete(key);
+		for (const member of this.#waveMembers(settled)) {
+			if (member.waveHeldUntil === undefined) continue;
+			member.waveHeldUntil = undefined;
+			this.#notifyJobsChanged(member.id);
+			const consumed = this.#consumedJobResults.has(member.id);
+			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
+			if (deliverable && !this.isDeliveryPending(member.id)) {
+				this.#enqueueDelivery(
+					member.id,
+					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
+				);
+			}
+			// A job whose settle path is still running arms its own eviction.
+			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
+			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
+		}
+	}
+
 	#enqueueDelivery(jobId: string, text: string): void {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
 			return;
 		}
 		const job = this.#jobs.get(jobId);
+		// A held wave push goes out with the rest of its batch (see #releaseWave).
+		if (job?.waveHeldUntil !== undefined) return;
 		this.#queueDelivery({
 			jobId,
 			text,
@@ -1878,17 +2037,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#armWaveEviction(delivery.jobId);
 			return delivery.promise;
 		}
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
-				await sink(
+				const receipt = sink(
 					delivery.jobId,
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
+				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
+				this.#armWaveEviction(delivery.jobId);
+				await receipt;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
@@ -1936,11 +2099,38 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#armWaveEviction(delivery.jobId);
 			// The owner's last look saw this attempt in flight: tell it once the attempt is gone.
 			this.#notifyDeliverySettled();
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/**
+	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows when the
+	 * first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its hold, then
+	 * its result until something takes it: its first delivery attempt starts (retention then bounds the receipt, as
+	 * for any job), a snapshot consumes it, or the `wait` watching it ends.
+	 */
+	#waveRowOwed(row: AsyncJob): boolean {
+		if (row.deliveryGroup === undefined) return false;
+		if (row.waveHeldUntil !== undefined) return true;
+		if (this.#consumedJobResults.has(row.id)) return false;
+		return (
+			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||
+			this.#watchedJobs.has(row.id)
+		);
+	}
+
+	/**
+	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. A row whose run has
+	 * not settled (a cancelled job still unwinding) is skipped: its settle path arms its own eviction.
+	 */
+	#armWaveEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
+		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 
 	/**

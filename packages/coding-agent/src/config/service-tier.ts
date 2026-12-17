@@ -250,8 +250,10 @@ export function modelSpeedError(model: Model, speed: ModelSpeed): string | undef
 
 /**
  * Whether setting `model`'s family tier to `setting` changes what it sends: the model needs a tier
- * family, and a concrete tier needs that family's knob and the model's serving path. Speed suffixes
- * (`^model:fast`, `--model opus:fast`) accept only the settings that pass.
+ * family, and a concrete tier needs that family's knob and the model's serving path. `ultrafast`
+ * also passes where the model realizes only the `priority` fallback: resolution downgrades that
+ * selection to Fast. Speed suffixes (`^model:fast`, `--model opus:fast`) accept only the settings
+ * that pass.
  */
 export function realizesServiceTierSetting(setting: ServiceTierInheritSettingValue, model: Model): boolean {
 	const family = serviceTierFamily(model);
@@ -259,7 +261,10 @@ export function realizesServiceTierSetting(setting: ServiceTierInheritSettingVal
 	const tier = serviceTierSettingToTier(setting);
 	if (!tier) return true;
 	if (!isServiceTierForFamily(family, tier)) return false;
-	return tier === "priority" ? realizesPriorityServiceTier(tier, model) : shouldSendServiceTier(tier, model);
+	if (tier === "priority") return realizesPriorityServiceTier(tier, model);
+	if (tier === "ultrafast")
+		return shouldSendServiceTier(tier, model) || realizesPriorityServiceTier("priority", model);
+	return shouldSendServiceTier(tier, model);
 }
 
 /**

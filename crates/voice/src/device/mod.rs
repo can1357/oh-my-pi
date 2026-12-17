@@ -1,5 +1,21 @@
-//! In-house default-device audio backends.
+//! Audio device enumeration and the in-house OS audio backends.
 //!
+//! # Public API
+//! [`list_inputs`] and [`list_outputs`] enumerate the host's microphones and
+//! speakers as [`AudioDevice`]s. A device's [`AudioDevice::id`] is what
+//! [`crate::audio::CaptureOptions::device`],
+//! [`crate::audio::PlaybackOptions::device`], and
+//! [`crate::live::LiveOptions::output_device`] accept; `None` there means the
+//! system default. Ids are stable for a device across reconnects where the OS
+//! allows:
+//! - macOS: the `CoreAudio` device UID.
+//! - Windows: the WASAPI endpoint id string.
+//! - Linux: `pulse:<sink or source name>` when a `PulseAudio` (or
+//!   `PipeWire`-pulse) server is reachable, otherwise `alsa:<PCM name>`.
+//!
+//! Opening an id the backend does not list fails with an error naming it.
+//!
+//! # Backends
 //! One backend per platform, each implementing the same two devices against
 //! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, shared-mode
 //! WASAPI with automatic format conversion on Windows, and the `PulseAudio`
@@ -8,14 +24,14 @@
 //! to the OS so the engine keeps a single mono `f32` contract at the
 //! requested logical sample rate.
 //!
-//! # Contract
-//! - [`PlaybackDevice::start`] opens the default speaker and invokes `fill`
-//!   with a mono `f32` buffer roughly every [`DeviceConfig::period_ms`]. The
-//!   callback runs on a backend-owned audio thread and must not block. Queue
-//!   depth varies by backend and stream config; [`playback_drain_periods`]
-//!   reports the bound used by the engine's drain accounting.
-//! - [`CaptureDevice::start`] opens the default microphone and invokes `sink`
-//!   with non-empty mono `f32` chunks at the requested sample rate, also from a
+//! # Backend contract
+//! - [`PlaybackDevice::start`] opens the speaker and invokes `fill` with a mono
+//!   `f32` buffer roughly every [`DeviceConfig::period_ms`]. The callback runs
+//!   on a backend-owned audio thread and must not block. Queue depth varies by
+//!   backend and stream config; [`playback_drain_periods`] reports the bound
+//!   used by the engine's drain accounting.
+//! - [`CaptureDevice::start`] opens the microphone and invokes `sink` with
+//!   non-empty mono `f32` chunks at the requested sample rate, also from a
 //!   backend-owned thread.
 //! - `stop` is idempotent, callable from any thread, and guarantees no callback
 //!   is running or will run after it returns — except when invoked from within
@@ -47,15 +63,81 @@ use unsupported as imp;
 
 use crate::VoiceResult;
 
+/// One host audio endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+	/// Backend-stable identifier to open the device by.
+	pub id:         String,
+	/// Human-readable name.
+	pub name:       String,
+	/// Whether this is the system default for its direction.
+	pub is_default: bool,
+}
+
+/// Which side of the audio path a device sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceKind {
+	Input,
+	Output,
+}
+
+impl DeviceKind {
+	const fn label(self) -> &'static str {
+		match self {
+			Self::Input => "input",
+			Self::Output => "output",
+		}
+	}
+}
+
+/// Microphones the host can capture from, the system default marked.
+///
+/// # Errors
+/// The OS audio service cannot be queried.
+pub fn list_inputs() -> VoiceResult<Vec<AudioDevice>> {
+	imp::list_devices(DeviceKind::Input)
+}
+
+/// Speakers the host can play to, the system default marked.
+///
+/// # Errors
+/// The OS audio service cannot be queried.
+pub fn list_outputs() -> VoiceResult<Vec<AudioDevice>> {
+	imp::list_devices(DeviceKind::Output)
+}
+
+/// Fail unless `id` names a listed device of `kind`.
+fn require_device(kind: DeviceKind, id: &str) -> VoiceResult<()> {
+	let devices = imp::list_devices(kind)
+		.map_err(|error| format!("Audio {} device \"{id}\" is unavailable: {error}", kind.label()))?;
+	check_listed(kind, &devices, id)
+}
+
+fn check_listed(kind: DeviceKind, devices: &[AudioDevice], id: &str) -> VoiceResult<()> {
+	if devices.iter().any(|device| device.id == id) {
+		return Ok(());
+	}
+	let listed = devices
+		.iter()
+		.map(|device| format!("\"{}\" ({})", device.id, device.name))
+		.collect::<Vec<_>>()
+		.join(", ");
+	Err(format!(
+		"Audio {} device \"{id}\" was not found; available: {}",
+		kind.label(),
+		if listed.is_empty() { "none" } else { &listed },
+	))
+}
+
 /// Render callback: fill the whole output buffer with mono `f32` samples.
-pub type PlaybackFill = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
+pub(crate) type PlaybackFill = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 
 /// Capture callback: consume a non-empty chunk of mono `f32` samples.
-pub type CaptureSink = Box<dyn FnMut(&[f32]) + Send + 'static>;
+pub(crate) type CaptureSink = Box<dyn FnMut(&[f32]) + Send + 'static>;
 
 /// Stream parameters shared by both device directions.
 #[derive(Clone, Copy)]
-pub struct DeviceConfig {
+pub(crate) struct DeviceConfig {
 	/// Logical client-side sample rate in Hz; the OS converts to hardware.
 	pub sample_rate: u32,
 	/// Target callback period in milliseconds.
@@ -69,15 +151,23 @@ impl DeviceConfig {
 	}
 }
 
-/// Running default-speaker playback stream driven by a fill callback.
-pub struct PlaybackDevice {
+/// Running speaker playback stream driven by a fill callback.
+pub(crate) struct PlaybackDevice {
 	inner: imp::Device,
 }
 
 impl PlaybackDevice {
-	/// Open and start the default speaker; `fill` runs on the audio thread.
-	pub fn start(config: DeviceConfig, fill: PlaybackFill) -> VoiceResult<Self> {
-		Ok(Self { inner: imp::Device::start_playback(config, fill)? })
+	/// Open and start the speaker `device` (`None`: system default); `fill`
+	/// runs on the audio thread.
+	pub(crate) fn start(
+		config: DeviceConfig,
+		device: Option<&str>,
+		fill: PlaybackFill,
+	) -> VoiceResult<Self> {
+		if let Some(id) = device {
+			require_device(DeviceKind::Output, id)?;
+		}
+		Ok(Self { inner: imp::Device::start_playback(config, device, fill)? })
 	}
 
 	/// Stop playback and release the device. Idempotent; no callback runs
@@ -95,29 +185,61 @@ impl PlaybackDevice {
 /// scales this with the widened remote/`PULSE_LATENCY_MSEC` backlog before
 /// the stream even opens (see `linux::playback_drain_periods`).
 #[cfg(target_os = "linux")]
-pub fn playback_drain_periods(config: DeviceConfig) -> u32 {
+pub(crate) fn playback_drain_periods(config: DeviceConfig) -> u32 {
 	imp::playback_drain_periods(config)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub const fn playback_drain_periods(_config: DeviceConfig) -> u32 {
+pub(crate) const fn playback_drain_periods(_config: DeviceConfig) -> u32 {
 	3
 }
 
-/// Running default-microphone capture stream driven by a sink callback.
-pub struct CaptureDevice {
+/// Running microphone capture stream driven by a sink callback.
+pub(crate) struct CaptureDevice {
 	inner: imp::Device,
 }
 
 impl CaptureDevice {
-	/// Open and start the default microphone; `sink` runs on the audio thread.
-	pub fn start(config: DeviceConfig, sink: CaptureSink) -> VoiceResult<Self> {
-		Ok(Self { inner: imp::Device::start_capture(config, sink)? })
+	/// Open and start the microphone `device` (`None`: system default);
+	/// `sink` runs on the audio thread.
+	pub(crate) fn start(
+		config: DeviceConfig,
+		device: Option<&str>,
+		sink: CaptureSink,
+	) -> VoiceResult<Self> {
+		if let Some(id) = device {
+			require_device(DeviceKind::Input, id)?;
+		}
+		Ok(Self { inner: imp::Device::start_capture(config, device, sink)? })
 	}
 
 	/// Stop capture and release the device. Idempotent; no callback runs
 	/// after this returns.
 	pub fn stop(&mut self) -> VoiceResult<()> {
 		self.inner.stop()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn device(id: &str, name: &str) -> AudioDevice {
+		AudioDevice { id: id.to_owned(), name: name.to_owned(), is_default: false }
+	}
+
+	#[test]
+	fn listed_ids_match_exactly() {
+		let devices = [device("BuiltInMic", "MacBook Microphone"), device("usb:1", "USB Mic")];
+		assert_eq!(check_listed(DeviceKind::Input, &devices, "usb:1"), Ok(()));
+		let error =
+			check_listed(DeviceKind::Input, &devices, "usb").expect_err("a prefix is not a match");
+		assert!(error.contains("input device \"usb\" was not found"), "{error}");
+		assert!(error.contains("\"usb:1\" (USB Mic)"), "lists what is available: {error}");
+		let error = check_listed(DeviceKind::Output, &[], "speaker").expect_err("nothing listed");
+		assert!(
+			error.contains("output device \"speaker\" was not found; available: none"),
+			"{error}"
+		);
 	}
 }

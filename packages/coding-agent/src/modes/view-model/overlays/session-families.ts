@@ -20,8 +20,10 @@ function looksAutomatic(session: SessionSelectorEntry, parent: SessionSelectorEn
 
 /** A session's place in an unfolded family's fork graph. */
 export interface SessionFamilyShape {
-	/** Automatic forks between the session and its family's root. */
+	/** Side branches between the node and the root: a fork's first branch stays at its depth, later ones nest one deeper. */
 	readonly depth: number;
+	/** A lane runs into its node from above: every node but the root. */
+	readonly top: boolean;
 	/** Has forks of its own below it. */
 	readonly parent: boolean;
 	/** The row's lanes, left to right; a fork's first branch continues its lane, later ones open lanes to its right. */
@@ -49,7 +51,9 @@ export interface FamilyTreeLeafRow {
 
 /**
  * Lays a tree out as a commit-style graph, one row per node in pre-order: a node's first child continues its
- * lane, later ones open lanes to its right, each running down to that child's row.
+ * lane, later ones open lanes to its right, each running down to that child's row. The later children's subtrees
+ * come before the first child's, as `git log --graph` draws them: a side branch closes its lane before the line it
+ * left goes on, so a line that branched at every turn stays a few lanes wide instead of one lane per branch.
  */
 export function layoutForkTree<N>(
 	root: N,
@@ -59,7 +63,7 @@ export function layoutForkTree<N>(
 	const shapes = new Map<N, SessionFamilyShape>();
 	// Each lane holds the node it runs down to, null when idle.
 	const lanes: (N | null)[] = [];
-	const walk = (node: N, depth: number): void => {
+	const walk = (node: N, depth: number, top: boolean): void => {
 		if (shapes.has(node)) return;
 		order.push(node);
 		const forks = children(node).filter(fork => !shapes.has(fork) && fork !== node);
@@ -87,11 +91,27 @@ export function layoutForkTree<N>(
 		}
 		while (lanes.length > 0 && lanes.at(-1) == null) lanes.pop();
 		while (cells.at(-1) === "blank") cells.pop();
-		shapes.set(node, { depth, parent: forks.length > 0, cells, below: lanes.map(lane => lane != null) });
-		for (const fork of forks) walk(fork, depth + 1);
+		shapes.set(node, { depth, top, parent: forks.length > 0, cells, below: lanes.map(lane => lane != null) });
+		for (const fork of forks.slice(1)) walk(fork, depth + 1, true);
+		if (forks[0] !== undefined) walk(forks[0], depth, true);
 	};
-	walk(root, 0);
+	walk(root, 0, false);
 	return { order, shapes };
+}
+
+/** The lanes of a graph shown at once, `start` to `end` (exclusive), of `lanes` in all. */
+export interface LaneWindow {
+	readonly start: number;
+	readonly end: number;
+	readonly lanes: number;
+}
+
+/** A window of at most `shown` of `lanes` lanes, centered on the `focus` lane (the selected row's) where it can be. */
+export function laneWindow(lanes: number, focus: number, shown: number): LaneWindow {
+	if (lanes <= shown) return { start: 0, end: lanes, lanes };
+	const width = Math.max(1, shown);
+	const start = Math.max(0, Math.min(lanes - width, focus - Math.floor((width - 1) / 2)));
+	return { start, end: start + width, lanes };
 }
 
 /** The picker's rows with automatic-fork families folded or unfolded. */
@@ -114,7 +134,8 @@ export interface SessionFamilies<T extends SessionSelectorEntry> {
  * whose parent is listed), and by forks from before their trigger was recorded that look automatic (see
  * {@link looksAutomatic}). A folded family shows one row in its newest member's place: `current` when it is
  * a member, else the newest. An unfolded family (root path in `open`) shows its whole fork tree there,
- * root first, each session's forks oldest first; or, when `trees` holds its conversation tree (by root path)
+ * root first, each session's side forks (oldest first) above the one its line goes on along (see
+ * {@link layoutForkTree}); or, when `trees` holds its conversation tree (by root path)
  * covering every member, that tree's leaves, each the newest of the sessions ending there.
  * `keep` sessions (pinned) never fold away.
  */
@@ -168,7 +189,34 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 	}
 
 	const created = (session: T): number => session.created?.getTime() ?? session.modified.getTime();
-	for (const forks of children.values()) forks.sort((a, b) => created(a) - created(b));
+	// Sessions at and under each one (a fork cycle in corrupt links counts once).
+	const sizes = new Map<T, number>();
+	const sizeOf = (session: T): number => {
+		const known = sizes.get(session);
+		if (known !== undefined) return known;
+		sizes.set(session, 0);
+		let size = 1;
+		for (const fork of children.get(session) ?? []) size += sizeOf(fork);
+		sizes.set(session, size);
+		return size;
+	};
+	const onCurrent = new Set<T>();
+	for (
+		let at = current === undefined ? undefined : byPath.get(current);
+		at && !onCurrent.has(at);
+		at = parentOf.get(at)
+	)
+		onCurrent.add(at);
+	// Oldest first, but the fork the line goes on along leads (see `layoutForkTree`): the one leading to the current
+	// session, else the largest (the newest of equals), so abandoned forks, not the line past them, take side lanes.
+	for (const forks of children.values()) {
+		forks.sort((a, b) => created(a) - created(b));
+		let main = forks.findIndex(fork => onCurrent.has(fork));
+		if (main < 0)
+			for (let at = 0; at < forks.length; at++)
+				if (main < 0 || sizeOf(forks[at]!) >= sizeOf(forks[main]!)) main = at;
+		if (main > 0) forks.unshift(...forks.splice(main, 1));
+	}
 
 	const rows: T[] = [];
 	const folded = new Map<string, number>();

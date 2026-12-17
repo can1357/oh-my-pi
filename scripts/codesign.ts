@@ -100,6 +100,15 @@ export class CodeSigner {
 		return this.#sign(files, options, ".p7s", (_file, bytes) => prepareDetached(bytes));
 	}
 
+	/** The key's bare signature over SHA-256 of `message` (no CMS, no timestamp), checked against the certificate's key. */
+	async signMessage(message: Buffer): Promise<Buffer> {
+		const signature = await this.#signDigest(sha256(message));
+		if (!verify("sha256", message, this.#certificate.publicKey, signature)) {
+			throw new Error(`the signature ${this.#keyVersion} made does not verify with the certificate's key`);
+		}
+		return signature;
+	}
+
 	/** Signs every file's signed attributes, builds and checks every output in memory, then replaces each target atomically. */
 	async #sign(
 		files: readonly string[],
@@ -733,8 +742,10 @@ class Asn1 {
 
 /**
  * Stencil Labs, Inc.'s code signing certificate chain and its key (Cloud KMS, HSM, RSA 3072), plus the workload
- * identity provider and service account GitHub Actions signs through (only stencil-hq/monorepo and
- * can1357/oh-my-pi may use them). Replace the chain at renewal; a new key also needs a new `keyVersion`.
+ * identity provider and service account GitHub Actions signs through. The provider's attribute condition admits
+ * can1357/oh-my-pi's `ci.yml` on main or `v*` tags run by can1357 or H4vC, and the release-tag workflows of
+ * stencil-hq/tern, abkit, and ovnfs run by can1357; any other run gets STS's "rejected by the attribute condition".
+ * Replace the chain at renewal; a new key also needs a new `keyVersion`.
  */
 const STENCIL = {
 	chain: path.join(import.meta.dir, "codesign-chain.pem"),
@@ -750,6 +761,18 @@ const USAGE = `usage: codesign.ts sign [--program-name NAME] [--output-dir DIR] 
 Signs as Stencil Labs, Inc. through Cloud KMS: under GitHub Actions with the job's OIDC token (the job needs
 \`permissions: id-token: write\`), elsewhere as gcloud's active account.`;
 
+/** A {@link CodeSigner} for Stencil Labs, Inc.: GitHub Actions' OIDC token under Actions, else gcloud's account. */
+export async function stencilSigner(): Promise<CodeSigner> {
+	return new CodeSigner({
+		keyVersion: STENCIL.keyVersion,
+		certificates: await readCertificates(STENCIL.chain),
+		accessToken: () =>
+			process.env.GITHUB_ACTIONS === "true"
+				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
+				: gcloudAccessToken(),
+	});
+}
+
 async function main(argv: string[]): Promise<void> {
 	const { values, positionals } = parseArgs({
 		args: argv,
@@ -761,14 +784,7 @@ async function main(argv: string[]): Promise<void> {
 	});
 	const [command, ...files] = positionals;
 	if (!((command === "sign" || command === "sign-detached") && files.length)) throw new Error(USAGE);
-	const signer = new CodeSigner({
-		keyVersion: STENCIL.keyVersion,
-		certificates: await readCertificates(STENCIL.chain),
-		accessToken: () =>
-			process.env.GITHUB_ACTIONS === "true"
-				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
-				: gcloudAccessToken(),
-	});
+	const signer = await stencilSigner();
 	const options = { outputDir: values["output-dir"], programName: values["program-name"] };
 	const signed =
 		command === "sign" ? await signer.signFiles(files, options) : await signer.signDetached(files, options);

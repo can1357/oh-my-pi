@@ -1,5 +1,6 @@
 import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
@@ -205,6 +206,18 @@ export function mergeCompat<TBase extends object | undefined, TOverride extends 
 	return merged as TBase & TOverride;
 }
 
+/**
+ * Sparse compat for a config-authored patch. An authored `maxTokens` states the
+ * endpoint's real output ceiling, so OpenAI-family requests clamp to it instead
+ * of the conservative 64k default that guards unreliable catalog limits
+ * (`resolveOpenAIOutputTokenParam`). Explicit `compat` keys still win. Used by
+ * `models.yml` custom models, `modelOverrides`, and extension-registered models.
+ */
+export function authoredPatchCompat(patch: Pick<ModelPatch, "maxTokens" | "compat">): ModelPatch["compat"] {
+	if (patch.maxTokens === undefined) return patch.compat;
+	return mergeCompat({ clampOutputToModelMax: true }, patch.compat);
+}
+
 export function mergeRemoteCompactionConfig<TApi extends Api>(
 	baseConfig: RemoteCompactionConfig<TApi> | undefined,
 	overrideConfig: RemoteCompactionConfig<TApi> | undefined,
@@ -343,7 +356,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		}
 	}
 	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
-	if (patch.thinking !== undefined && built.thinking !== undefined) {
+	// A patch offering persistent must keep the catalog's result: it supplies
+	// the Codex wire mapping and removes the mode on unsupported transports.
+	if (
+		patch.thinking !== undefined &&
+		built.thinking !== undefined &&
+		!patch.thinking.efforts.includes(Effort.Persistent)
+	) {
 		// Config-authored capability metadata owns the explicit surface; build
 		// first so non-reasoning and wire-disabled models still suppress it.
 		// Prefix binding is a lineage safety invariant, not surface: keep the
@@ -396,5 +415,9 @@ function overrideKind(model: Model<Api>, override: ModelOverride): ModelKind | u
 }
 
 export function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<Api> {
-	return applyModelPatch(model, { ...(override as ModelPatch), kind: overrideKind(model, override) }, "merge");
+	return applyModelPatch(
+		model,
+		{ ...(override as ModelPatch), kind: overrideKind(model, override), compat: authoredPatchCompat(override) },
+		"merge",
+	);
 }

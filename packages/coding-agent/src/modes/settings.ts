@@ -1,11 +1,15 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
+import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
+	COMPOSER_BAR_ITEMS,
 	CONTEXT_LINE_MODE_VALUES,
 	CUSTOM_STATUS_LINE_DEFAULTS,
+	DEFAULT_COMPOSER_BAR,
 	STATUS_LINE_PRESET_VALUES,
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
@@ -141,6 +145,16 @@ export const cfgColorBlindMode = register({
 });
 effect(cfgColorBlindMode, setColorBlindMode);
 
+/** The theme preferences `settings` holds, for standalone commands that start the theme themselves. */
+export function themePreferences(settings: Settings): ThemePreferences {
+	return {
+		symbolPreset: cfgSymbolPreset.get(settings),
+		colorBlindMode: cfgColorBlindMode.get(settings),
+		dark: cfgThemeDark.get(settings),
+		light: cfgThemeLight.get(settings),
+	};
+}
+
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
@@ -179,6 +193,44 @@ export const cfgComposerProviderIcon = register({
 		label: "Provider Icon",
 		description:
 			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
+	},
+});
+
+export const cfgComposerBar = register({
+	id: "composer.bar",
+	type: "array",
+	default: [...DEFAULT_COMPOSER_BAR],
+	items: { values: COMPOSER_BAR_ITEMS, label: "composer bar item" },
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Composer Bar",
+		description:
+			"What the native composer bar (Tern's) shows beside the model, effort and Send. The folder, branch and pull request keep their place before the rest and the cost its place after them; the rest show left to right in this order, and when the bar is too narrow, the last ones go first",
+		options: [
+			{ value: "mode", label: "Mode", description: "Plan, a goal and its budget, a loop and its limit" },
+			{ value: "path", label: "Folder", description: "Where the session works; click to move it" },
+			{ value: "git", label: "Branch", description: "The branch and what changed" },
+			{ value: "pr", label: "Pull request", description: "The branch's pull request" },
+			{ value: "cost", label: "Cost", description: "What the session spent" },
+			{ value: "usage", label: "Plan usage", description: "Your subscription's limits" },
+			{ value: "tree", label: "Session tree", description: "Where you are when off the latest turn" },
+			{ value: "cache", label: "Prompt cache", description: "Whether the next message reads from cache" },
+			{ value: "cache_hit", label: "Cache hit rate" },
+			{ value: "cache_read", label: "Cache reads" },
+			{ value: "cache_write", label: "Cache writes" },
+			{ value: "token_total", label: "Tokens" },
+			{ value: "token_in", label: "Input tokens" },
+			{ value: "token_out", label: "Output tokens" },
+			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
+			{ value: "time", label: "Clock" },
+			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
+			{ value: "collab", label: "Collab", description: "Who shares the session" },
+			{ value: "stream", label: "Stream", description: "Viewers of a streamed session" },
+			{ value: "hostname", label: "Host" },
+			{ value: "session", label: "Session ID" },
+		],
+		ordered: true,
 	},
 });
 
@@ -340,6 +392,25 @@ export const cfgTerminalShowImages = register({
 		label: "Show Inline Images",
 		description: "Render images inline in the terminal",
 		condition: "hasImageProtocol",
+	},
+});
+
+export const cfgImagesEvictionStep = register({
+	id: "images.evictionStep",
+	type: "number",
+	default: 25,
+	ui: {
+		tab: "appearance",
+		group: "Images",
+		label: "Image Eviction Step",
+		description:
+			"When a conversation holds more images (or image bytes) than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image past the limit.",
+		options: [
+			{ value: "0", label: "0%", description: "Drop exactly what is over; a cache break per new image" },
+			{ value: "10", label: "10%", description: "Small steps" },
+			{ value: "25", label: "25%", description: "Default" },
+			{ value: "50", label: "50%", description: "Large steps; fewest cache breaks" },
+		],
 	},
 });
 
@@ -969,27 +1040,63 @@ export const cfgDisplayToolActivity = register({
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
-export const cfgDisplayShowTokenUsage = register({
-	id: "display.showTokenUsage",
+export const cfgDisplayUsageEnabled = register({
+	id: "display.usage.enabled",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Show Token Usage",
-		description: "Show per-turn token usage on assistant messages",
+		label: "Usage Lines",
+		description: "Show usage under assistant replies; Usage Items picks what they hold",
 	},
 });
 
-export const cfgDisplayShowTurnTime = register({
-	id: "display.showTurnTime",
+export const cfgDisplayUsageItems = register({
+	id: "display.usage.items",
+	type: "array",
+	default: DEFAULT_USAGE_ITEMS,
+	items: { values: USAGE_ITEMS, label: "usage item" },
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Usage Items",
+		description:
+			"Turn items draw one line under the answer that ends a turn; request items draw a row under each request",
+		condition: "usageLinesShown",
+		options: [
+			{ value: "turn.time", label: "Turn time", description: "Prompt to yield, tool calls included" },
+			{ value: "turn.tokens", label: "Turn tokens", description: "Prompt and output tokens of every request" },
+			{ value: "turn.cost", label: "Turn cost" },
+			{ value: "request.stamp", label: "Request time", description: "When the request finished" },
+			{ value: "request.delta", label: "Request delta", description: "Prompt to this request (Δ)" },
+			{ value: "request.duration", label: "Request duration", description: "How long this API call took" },
+			{ value: "request.input", label: "Request input", description: "Prompt tokens, cache writes included" },
+			{ value: "request.output", label: "Request output" },
+			{ value: "request.cache", label: "Request cache", description: "Cache-read tokens" },
+			{ value: "request.ttft", label: "Request TTFT", description: "Time to first token" },
+			{ value: "request.rate", label: "Request speed", description: "Output tokens per second" },
+			{ value: "request.cost", label: "Request cost", description: "What this API call cost" },
+		],
+	},
+});
+
+/** The usage facts replies show: {@link cfgDisplayUsageItems}, none while usage lines are off. */
+export function usageItems(settings: Settings): ReadonlySet<UsageItem> {
+	return new Set(cfgDisplayUsageEnabled.get(settings) ? cfgDisplayUsageItems.get(settings) : []);
+}
+
+export const cfgDisplayStepSummaries = register({
+	id: "display.stepSummaries",
 	type: "boolean",
 	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Show Turn Time",
-		description: "Show the total prompt-to-yield time (including tool calls) on assistant message usage rows",
+		label: "Step Summaries",
+		description:
+			"Caption each tool-calling step in plain English above its usage row; a step of reads folded into a read group has no row of its own and stays uncaptioned. Each caption sends a small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries the step's text and its tool calls and results, but not your request or the model's thinking.",
+		condition: "requestUsageShown",
 	},
 });
 

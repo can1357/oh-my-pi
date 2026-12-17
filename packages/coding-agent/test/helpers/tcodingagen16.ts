@@ -11,6 +11,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -106,6 +107,7 @@ function stubSession() {
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
+		requests: new RequestMonitor(),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),
@@ -156,6 +158,9 @@ export function createInputContext<C extends object = object, S extends object =
 		working: undefined as string | undefined,
 		session,
 		viewSession: session,
+		commandSession() {
+			return this.viewSession;
+		},
 		eventController: {
 			isAwaitingAsyncWork: vi.fn(() => false),
 			stopAwaitingAsyncWork: vi.fn(async () => {}),
@@ -196,6 +201,7 @@ export function createInputContext<C extends object = object, S extends object =
 			fn.working = "turn";
 		}),
 		cancelPendingSubmission: vi.fn(() => false),
+		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		flushPendingExecRuns: vi.fn(),
@@ -212,6 +218,7 @@ export function createInputContext<C extends object = object, S extends object =
 		addMessageToChat: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
 		resetDisplayAfterAppearanceRefresh: vi.fn(),
 		clearEditor: vi.fn(),
@@ -239,6 +246,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dictationSpaceHold: vi.fn(),
 		hasActiveBtw: vi.fn(() => false),
 		handleBtwEscape: vi.fn(() => true),
+		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),

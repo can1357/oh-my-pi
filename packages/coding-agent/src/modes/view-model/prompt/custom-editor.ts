@@ -1,4 +1,5 @@
 import * as url from "node:url";
+import { isAudioPath } from "../../../utils/audio-preview";
 import { isVideoPath } from "../../../utils/video-preview";
 
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
@@ -80,9 +81,9 @@ function isExplicitPastedPath(path: string): boolean {
 	return path.includes("\\");
 }
 
-/** A pasted local image or video can become a vision-ready image attachment. */
+/** A pasted local image, video, or audio file can become a structured media attachment. */
 function isPreviewableAttachmentPath(path: string): boolean {
-	return BRACKETED_IMAGE_PATH_REGEX.test(path) || isVideoPath(path);
+	return BRACKETED_IMAGE_PATH_REGEX.test(path) || isVideoPath(path) || isAudioPath(path);
 }
 
 function splitPastedPathSegments(payload: string): string[] | undefined {
