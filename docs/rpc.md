@@ -1387,6 +1387,13 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `approval?: boolean` is `true` on tool-approval selects (and when an
      extension passes `approval: true`), so hosts can render the prompt as a
      permission request; it is omitted otherwise and never sent as `false`.
+     A tool-approval select also carries `toolCallId?: string`, the id of the
+     gated call, so hosts can show the prompt on that call. A call dispatched
+     from inside another call (an eval cell or a `bash` tool command) adds
+     `parentToolCallId?: string`, the id of that enclosing call; its
+     `toolCallId` is the inner call's id, which has no `tool_execution_start`
+     of its own, so hosts show the prompt on the `parentToolCallId` call. A
+     direct call's `toolCallId` is the one on its `tool_execution_start`.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support
