@@ -72,9 +72,13 @@ const agent = new Agent({
 });
 const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
 // Config values, not overrides: `/advisor off` must be able to turn the advisor off again.
-if (defaultOn.has("advisor")) {
+// `advisor-no-model` names a model the registry lacks, so the advisor stays on without a runtime.
+if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
 	cfgAdvisorEnabled.set(settings, true);
-	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	settings.setModelRole(
+		"advisor",
+		defaultOn.has("advisor") ? "anthropic/claude-sonnet-4-5" : "anthropic/claude-missing",
+	);
 }
 const session = new AgentSession({
 	agent,

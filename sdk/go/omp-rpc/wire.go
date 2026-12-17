@@ -2639,7 +2639,7 @@ func (v *AdvisorModel) decodeFrom(raw map[string]json.RawMessage) error {
 type AdvisorInfo struct {
 	Name   string        `json:"name"`
 	Status AdvisorStatus `json:"status"`
-	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`; absent otherwise, so clients can tell whether an advisor can review.
+	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
 	Model *AdvisorModel `json:"model,omitempty"`
 }
 

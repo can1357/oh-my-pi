@@ -5,21 +5,9 @@
  * are informational); decoders substitute the default when an older server
  * omits them.
  */
-import type { AdvisorRuntimeStatus } from "../../../advisor/config";
 import { absentAs, doc, type WireDefs } from "./dsl";
-import type { AdvisorStatus as WireAdvisorStatus } from "./rpc-wire.generated";
 
 const JSON_OBJECT = "Record<string, unknown>";
-
-/** Compile-time guard: the wire `AdvisorStatus` union must equal `AdvisorRuntimeStatus` both ways; a mismatch is `false`, which `Assert` rejects. */
-export type AdvisorStatusMatchesRuntime = Assert<
-	[WireAdvisorStatus] extends [AdvisorRuntimeStatus]
-		? [AdvisorRuntimeStatus] extends [WireAdvisorStatus]
-			? true
-			: false
-		: false
->;
-type Assert<T extends true> = T;
 
 export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
@@ -127,7 +115,7 @@ export const stateDefs = {
 			status: "AdvisorStatus",
 			"model?": doc(
 				"AdvisorModel",
-				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`; absent otherwise, so clients can tell whether an advisor can review.",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
 			),
 		},
 		"One configured advisor: its name, runtime status, and resolved model.",

@@ -3250,7 +3250,7 @@ pub struct AdvisorModel {
 pub struct AdvisorInfo {
 	pub name: String,
 	pub status: AdvisorStatus,
-	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`; absent otherwise, so clients can tell whether an advisor can review.
+	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<AdvisorModel>,
 }
