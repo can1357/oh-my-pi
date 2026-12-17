@@ -24,12 +24,7 @@ import {
 } from "../src/daemon/protocol";
 import { SttClient } from "../src/stt/asr-client";
 import * as titleClientModule from "../src/tiny/title-client";
-
-function nextTurn(): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	return promise;
-}
+import { yieldMacrotask } from "../src/utils/sliced-work";
 
 function snapshot(overrides: Partial<UnitSnapshot> = {}): UnitSnapshot {
 	return {
@@ -60,7 +55,7 @@ interface FakeTunnel extends DaemonTunnel {
 interface FakeDaemon {
 	client: DaemonClient;
 	openRequests: OpenRequest[];
-	keepCalls: { keepLoaded: boolean; unitId: string }[];
+	keepCalls: { keepLoaded: boolean; unitId: string; maxLeases?: number }[];
 	units: Map<string, UnitSnapshot>;
 	tunnels: FakeTunnel[];
 	closeTunnels(reason?: string): void;
@@ -74,13 +69,15 @@ function fakeDaemon(
 		units?: UnitSnapshot[];
 		keepGate?: Promise<void>;
 		openGate?: Promise<void>;
+		attachError?: Error;
 		unknownBuild?: boolean;
 	} = {},
 ): FakeDaemon {
 	const openRequests: OpenRequest[] = [];
-	const keepCalls: { keepLoaded: boolean; unitId: string }[] = [];
+	const keepCalls: { keepLoaded: boolean; unitId: string; maxLeases?: number }[] = [];
 	const reconnectSinks = new Set<() => void>();
 	const units = new Map<string, UnitSnapshot>();
+	const leaseUnits = new Map<string, string>();
 	const tunnels: FakeTunnel[] = [];
 	const welcome: DaemonWelcome = {
 		v: 1,
@@ -128,7 +125,7 @@ function fakeDaemon(
 			if (operation.op === "describe") {
 				const unit = units.get(String(operation.unit));
 				if (!unit) throw new Error(`unknown unit ${String(operation.unit)}`);
-				return { unit };
+				return { unit: { ...unit, policy: { ...unit.policy } } };
 			}
 			return {};
 		},
@@ -153,9 +150,14 @@ function fakeDaemon(
 				},
 			});
 			units.set(unit.id, unit);
-			return { unit, lease: "lease-1", created: true };
+			const lease = `lease-${openRequests.length}`;
+			leaseUnits.set(lease, unit.id);
+			return { unit, lease, created: true };
 		},
-		release: async () => {},
+		release: async (lease: string) => {
+			const unit = units.get(leaseUnits.get(lease) ?? "");
+			if (unit && unit.leases > 0) unit.leases--;
+		},
 		call: async (module: string, method: string, params: unknown, opts?: { unit?: unknown }) => {
 			const unitId = String(opts?.unit ?? "");
 			if (method === SPEECH_INFO_METHOD) {
@@ -164,13 +166,29 @@ function fakeDaemon(
 			if (method === SPEECH_KEEP_METHOD) {
 				const keepLoaded =
 					params !== null && typeof params === "object" && "keepLoaded" in params ? params.keepLoaded : undefined;
-				if (typeof keepLoaded === "boolean") keepCalls.push({ keepLoaded, unitId });
+				const maxLeases =
+					params !== null && typeof params === "object" && "maxLeases" in params ? params.maxLeases : undefined;
+				if (typeof keepLoaded === "boolean") {
+					keepCalls.push({
+						keepLoaded,
+						unitId,
+						...(typeof maxLeases === "number" ? { maxLeases } : {}),
+					});
+				}
 				await options.keepGate;
-				return null;
+				const current = units.get(unitId);
+				if (typeof maxLeases === "number" && current && current.leases > maxLeases) return { applied: false };
+				if (current && typeof keepLoaded === "boolean") {
+					current.policy = { ...current.policy, hold: keepLoaded ? "persist" : "leases" };
+				}
+				return { applied: true };
 			}
 			throw new Error(`unexpected speech method ${module}/${method}`);
 		},
-		attach: async (unitId: string) => tunnelFor(snapshot({ id: unitId })),
+		attach: async (unitId: string) => {
+			if (options.attachError) throw options.attachError;
+			return tunnelFor(snapshot({ id: unitId }));
+		},
 		onCompletion: () => () => {},
 		onNotify: () => () => {},
 		onUnit: () => () => {},
@@ -214,6 +232,7 @@ function startClient(options?: {
 	units?: UnitSnapshot[];
 	keepGate?: Promise<void>;
 	openGate?: Promise<void>;
+	attachError?: Error;
 	unknownBuild?: boolean;
 }): SttClient {
 	if (options) fake = fakeDaemon(options);
@@ -228,12 +247,12 @@ describe("speech worker host", () => {
 		const client = startClient({});
 		const intervals = vi.spyOn(globalThis, "setInterval");
 		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(1);
 		expect(intervals).not.toHaveBeenCalled();
 
 		const transcribe = client.transcribe("gigaam-multilingual-v2", Float32Array.of(1)).catch(() => "");
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(intervals).toHaveBeenCalledTimes(1);
 		await client.terminate();
 		await Promise.all([warm, transcribe]);
@@ -245,17 +264,17 @@ describe("speech worker host", () => {
 		client.onWorkerLost(lost);
 		client.syncKeepLoaded(true);
 		const ping = client.ping(5_000).catch(() => {});
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests[0]?.params).toMatchObject({ keepLoaded: true });
 		expect(lost).not.toHaveBeenCalled();
 
 		fake.reconnect();
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(lost).toHaveBeenCalledTimes(1);
 
 		client.syncKeepLoaded(false);
-		for (let i = 0; i < 3; i++) await nextTurn();
-		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1" });
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
+		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
 		await client.terminate();
 		await ping;
 	}, 30_000);
@@ -268,7 +287,7 @@ describe("speech worker host", () => {
 		expect(fake.keepCalls).toEqual([]);
 
 		const transcribe = client.transcribe("gigaam-multilingual-v2", Float32Array.of(1)).catch(() => "");
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(1);
 		expect(fake.keepCalls).toEqual([]);
 		await client.terminate();
@@ -282,7 +301,7 @@ describe("speech worker host", () => {
 		});
 		const client = startClient({ units: [stale], build: "1.0.0+1" });
 		const ping = client.ping(5_000).catch(() => {});
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests[0]?.replaceIf).toEqual({ id: "u1", generation: "g1" });
 		await client.terminate();
 		await ping;
@@ -293,7 +312,7 @@ describe("speech worker host", () => {
 		});
 		const second = startClient({ units: [busy], build: "1.0.0+1" });
 		const ping2 = second.ping(5_000).catch(() => {});
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests[0]?.replaceIf).toBeUndefined();
 		await second.terminate();
 		await ping2;
@@ -325,21 +344,21 @@ describe("speech worker host", () => {
 		client.onWorkerLost(lost);
 		client.syncKeepLoaded(true);
 		const ping = client.ping(5_000).catch(() => {});
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(1);
 		expect(fake.tunnels).toHaveLength(1);
 
 		// A daemon shutdown stops the speech worker before closing the control connection.
 		fake.closeTunnels("daemon shutting down");
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(lost).not.toHaveBeenCalled();
 
 		fake.reconnect();
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(lost).toHaveBeenCalledTimes(1);
 
 		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
-		for (let i = 0; i < 4; i++) await nextTurn();
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(2);
 		expect(fake.openRequests[1]?.params).toMatchObject({ keepLoaded: true });
 		await client.terminate();
@@ -355,11 +374,11 @@ describe("speech worker host", () => {
 		const abort = new AbortController();
 		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal });
 		void warm.catch(() => {});
-		await nextTurn();
+		await yieldMacrotask();
 		abort.abort();
 		await expect(warm).rejects.toMatchObject({ name: "AbortError" });
 		pending.resolve(fake.client);
-		await nextTurn();
+		await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(0);
 		expect(fake.keepCalls).toEqual([]);
 	}, 30_000);
@@ -382,11 +401,11 @@ describe("speech worker host", () => {
 			expect(lost).not.toHaveBeenCalled();
 
 			fake.reconnect();
-			for (let i = 0; i < 3; i++) await nextTurn();
+			for (let i = 0; i < 3; i++) await yieldMacrotask();
 			expect(lost).toHaveBeenCalledTimes(1);
 
 			const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
-			for (let i = 0; i < 4; i++) await nextTurn();
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
 			expect(fake.openRequests).toHaveLength(3);
 			expect(fake.openRequests[2]?.params).toMatchObject({ keepLoaded: true });
 			await client.terminate();
@@ -408,12 +427,12 @@ describe("speech worker host", () => {
 			env = { PI_TINY_DTYPE: "fp32" };
 			await client.ping(5_000);
 			expect(fake.openRequests[1]?.key).toBe("stt:auto:fp32");
-			for (let i = 0; i < 4; i++) await nextTurn();
-			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1" });
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
 			expect(fake.openRequests[1]?.params).toMatchObject({ keepLoaded: true });
 
 			client.syncKeepLoaded(false);
-			for (let i = 0; i < 4; i++) await nextTurn();
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
 			expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u2" });
 			await client.terminate();
 		} finally {
@@ -432,12 +451,52 @@ describe("speech worker host", () => {
 
 			env = { PI_TINY_DTYPE: "fp32" };
 			await client.ping(5_000);
-			for (let i = 0; i < 4; i++) await nextTurn();
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
 			expect(fake.keepCalls).not.toContainEqual({ keepLoaded: false, unitId: "u1" });
 			await client.terminate();
 		} finally {
 			envSpy.mockRestore();
 		}
+	}, 30_000);
+
+	it("does not unkeep a replaced unit leased while its rollover keep(false) is pending", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ keepGate: gate.promise });
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			await client.ping(5_000);
+
+			env = { PI_TINY_DTYPE: "fp32" };
+			const nextPing = client.ping(5_000);
+			for (let i = 0; i < 5 && fake.keepCalls.length === 0; i++) await yieldMacrotask();
+			expect(fake.keepCalls).toEqual([{ keepLoaded: false, unitId: "u1", maxLeases: 1 }]);
+
+			// Another session leases the old unit while keep(false) is still in flight.
+			fake.units.get("u1")!.leases = 2;
+			gate.resolve();
+			await nextPing;
+			await yieldMacrotask();
+			expect(fake.units.get("u1")?.policy.hold).toBe("persist");
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("can unkeep a unit opened before its tunnel attach failed", async () => {
+		const client = startClient({ attachError: new Error("attach failed") });
+		client.syncKeepLoaded(true);
+		await expect(client.ping(5_000)).rejects.toThrow("attach failed");
+		await yieldMacrotask();
+		expect(fake.openRequests[0]?.params).toMatchObject({ keepLoaded: true });
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "persist" } });
+
+		client.syncKeepLoaded(false);
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
+		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
+		expect(fake.units.get("u1")?.policy.hold).toBe("leases");
 	}, 30_000);
 
 	it("does not send a queued warm request aborted while its open is pending", async () => {
@@ -447,11 +506,11 @@ describe("speech worker host", () => {
 		const warm = client
 			.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal })
 			.catch(() => false);
-		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await nextTurn();
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(1);
 		abort.abort();
 		gate.resolve();
-		for (let i = 0; i < 4; i++) await nextTurn();
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
 		expect(fake.tunnels[0]?.headers ?? []).toHaveLength(0);
 		expect(await warm).toBe(false);
 	}, 30_000);
@@ -461,22 +520,22 @@ describe("speech worker host", () => {
 		const client = startClient({ keepGate: gate.promise });
 		client.syncKeepLoaded(false);
 		const ping = client.ping(5_000).catch(() => {});
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.openRequests).toHaveLength(1);
 
 		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
-		for (let i = 0; i < 5 && !fake.keepCalls.some(call => call.keepLoaded); i++) await nextTurn();
+		for (let i = 0; i < 5 && !fake.keepCalls.some(call => call.keepLoaded); i++) await yieldMacrotask();
 		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: true, unitId: "u1" });
 		const sentBefore = fake.tunnels[0]?.headers.length ?? 0;
 
 		const stream = client.startStream("gigaam-multilingual-v2");
 		stream.pushAudio(Float32Array.of(1));
 		const stopped = stream.stop().catch(() => "");
-		for (let i = 0; i < 3; i++) await nextTurn();
+		for (let i = 0; i < 3; i++) await yieldMacrotask();
 		expect(fake.tunnels[0]?.headers.length).toBe(sentBefore);
 
 		gate.resolve();
-		for (let i = 0; i < 6; i++) await nextTurn();
+		for (let i = 0; i < 6; i++) await yieldMacrotask();
 		const types = (fake.tunnels[0]?.headers ?? []).slice(sentBefore).map(header => header.type);
 		expect(types).toEqual(["warm", "stream_start", "stream_audio", "stream_stop"]);
 		await client.terminate();

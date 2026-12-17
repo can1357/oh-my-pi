@@ -10,6 +10,7 @@ import * as asrClient from "../src/stt/asr-client";
 import * as downloader from "../src/stt/downloader";
 import { cfgSttEnabled, cfgSttKeepLoaded } from "../src/stt/settings";
 import { STTController, type STTControllerDependencies } from "../src/stt/stt-controller";
+import { yieldMacrotask } from "../src/utils/sliced-work";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const WHISPER = getBundledModel("local", "whisper-base");
@@ -22,13 +23,6 @@ const registry: STTControllerDependencies["registry"] = {
 	getAll: () => LOCAL_MODELS,
 	resolver: () => () => "test-key",
 };
-
-/** Flush promise continuations, including the controller's await chain. */
-function nextTurn(): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	return promise;
-}
 
 describe("STTController warm-at-start", () => {
 	let state: SettingsTestState | undefined;
@@ -71,7 +65,7 @@ describe("STTController warm-at-start", () => {
 		};
 		const { warmModel, controller } = harness(reg);
 		const warming = controller.warm();
-		await nextTurn();
+		await yieldMacrotask();
 		expect(warmModel).not.toHaveBeenCalled();
 		pending.resolve();
 		await warming;
@@ -114,7 +108,7 @@ describe("STTController warm-at-start", () => {
 			awaitBackgroundRefresh: () => discovery.promise,
 		});
 		const warming = controller.warm();
-		await nextTurn();
+		await yieldMacrotask();
 		expect(warmModel).not.toHaveBeenCalled();
 		discovery.resolve();
 		await expect(warming).resolves.toBeUndefined();
@@ -135,7 +129,7 @@ describe("STTController warm-at-start", () => {
 				}),
 		});
 		const warming = controller.warm();
-		await nextTurn();
+		await yieldMacrotask();
 		expect(warmModel).not.toHaveBeenCalled();
 		discovery.resolve();
 		await warming;

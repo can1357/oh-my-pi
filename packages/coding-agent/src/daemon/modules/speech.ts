@@ -299,10 +299,18 @@ export const speechModule: DaemonModule = {
 			return { build };
 		}
 		if (method !== SPEECH_KEEP_METHOD) throw new Error(`unknown speech method: ${method}`);
-		const keepLoaded = isRecord(params) ? params.keepLoaded : undefined;
+		const record = isRecord(params) ? params : undefined;
+		const keepLoaded = record?.keepLoaded;
 		if (typeof keepLoaded !== "boolean") throw new Error("speech keep requires { keepLoaded: boolean } params");
+		const maxLeases = record?.maxLeases;
+		if (maxLeases !== undefined && (typeof maxLeases !== "number" || !Number.isInteger(maxLeases) || maxLeases < 0)) {
+			throw new Error("speech keep requires maxLeases to be a non-negative integer");
+		}
 		if (!unit) throw new Error("speech keep names the unit it applies to");
+		// Checked synchronously against the live unit before setPolicy, so a lease taken since the caller's last
+		// inspection cannot have its worker unpinned underneath it.
+		if (maxLeases !== undefined && unit.snapshot.leases > maxLeases) return { applied: false };
 		context.setPolicy(unit.snapshot.id, keepPolicy(keepLoaded));
-		return null;
+		return { applied: true };
 	},
 };

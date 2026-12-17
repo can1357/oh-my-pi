@@ -13,6 +13,7 @@ import { STTController, type SttCallbacks, type SttState, type SttTarget } from 
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { cfgSttKeepLoaded } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { yieldMacrotask } from "@oh-my-pi/pi-coding-agent/utils/sliced-work";
 import { readLines, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 class FakeController implements RpcDictationController {
@@ -325,21 +326,16 @@ describe("RpcDictationBridge", () => {
 			return promise;
 		});
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		const nextTurn = (): Promise<void> => {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			setImmediate(resolve);
-			return promise;
-		};
 		const { bridge } = harness(new FakeController(), session);
 		try {
 			bridge.warm();
 			expect(sync).toHaveBeenCalledWith(true);
-			for (let i = 0; i < 5 && signals.length === 0; i++) await nextTurn();
+			for (let i = 0; i < 5 && signals.length === 0; i++) await yieldMacrotask();
 			expect(signals).toHaveLength(1);
 			expect(signals[0]?.aborted).toBe(false);
 
 			cfgSttKeepLoaded.override(settings, false);
-			for (let i = 0; i < 5 && !sync.mock.calls.some(call => call[0] === false); i++) await nextTurn();
+			for (let i = 0; i < 5 && !sync.mock.calls.some(call => call[0] === false); i++) await yieldMacrotask();
 			expect(sync).toHaveBeenCalledWith(false);
 			expect(signals[0]?.aborted).toBe(true);
 		} finally {

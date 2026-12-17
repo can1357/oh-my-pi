@@ -27,7 +27,11 @@ export const SPEECH_MODULE_KIND = "speech";
  */
 export const SPEECH_MODULE_VERSION = 2;
 
-/** `call` method that sets whether a live speech unit is kept loaded (see {@link SpeechUnitParams.keepLoaded}). */
+/**
+ * `call` method that sets whether a live speech unit is kept loaded (see {@link SpeechUnitParams.keepLoaded}):
+ * `{ keepLoaded: boolean, maxLeases?: number }`. When `maxLeases` is given and the unit currently has more leases,
+ * the policy is left unchanged and `{ applied: false }` is returned; otherwise `{ applied: true }`.
+ */
 export const SPEECH_KEEP_METHOD = "keep";
 
 /** `call` method that reports the build of the client that spawned a live speech unit (`{ build }`). */
