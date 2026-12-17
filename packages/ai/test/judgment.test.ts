@@ -2,7 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import {
 	type Answer,
 	type ApiKeyResolveContext,
@@ -23,8 +23,8 @@ import {
 	type TextBackend,
 	TextJudge,
 } from "@oh-my-pi/pi-ai";
-import type { ImageContent } from "@oh-my-pi/pi-ai/types";
-import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
+import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
 
@@ -863,6 +863,35 @@ describe("NativeJudge", () => {
 		await expect(mismatched.judge(request)).rejects.toThrow(/missing a "noul" answer/);
 	});
 
+	it.each([1.2, -0.1, null])("rejects a noul answer of %p outside [0, 1], reporting the billed usage", async noul => {
+		const onPartialUsage = vi.fn();
+		const judge = native({ fetch: async () => answered({ urgent: { type: "noul", noul } }) });
+		const rejection = await judge.judge(request, { onPartialUsage }).catch((error: unknown) => error);
+		expect(rejection).toBeInstanceOf(ProviderResponseError);
+		expect(rejection).toMatchObject({ kind: "envelope", message: expect.stringMatching(/out-of-range "noul"/) });
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 5, output: 1, totalTokens: 6 });
+	});
+
+	it("prices and reports the usage of a rejected response, and stays silent when none was reported", async () => {
+		const onPartialUsage = vi.fn();
+		const priceUsage = vi.fn((usage: Usage) => {
+			usage.cost.total = 0.25;
+		});
+		const mismatched = native({ fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }) });
+		await expect(mismatched.judge(request, { onPartialUsage, priceUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(priceUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls).toEqual([[expect.objectContaining({ input: 5, output: 1 })]]);
+		expect(onPartialUsage.mock.calls[0][0].cost.total).toBe(0.25);
+
+		onPartialUsage.mockClear();
+		const unbilled = native({
+			fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }, { usage: {} }),
+		});
+		await expect(unbilled.judge(request, { onPartialUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(onPartialUsage).not.toHaveBeenCalled();
+	});
+
 	it("splits a request above maxQuestions into chunks, merging answers and usage", async () => {
 		const questions = manyQuestions(20);
 		const judgeWith = (maxQuestions: number | undefined) => {
@@ -911,6 +940,28 @@ describe("NativeJudge", () => {
 			native({ maxQuestions: 8, fetch }).judge({ state: "s", questions: manyQuestions(20) }),
 		).rejects.toBeInstanceOf(JudgmentApiError);
 		expect(aborted).toBe(2);
+	});
+
+	it("counts a rejected chunk's usage with the answered chunks' in the partial usage", async () => {
+		const { promise: answered1, resolve } = Promise.withResolvers<void>();
+		const { fetch } = recorder(async body => {
+			if ("q1" in body.questions) {
+				// Reply only once the answered chunk is in, so the rejection cannot abort it.
+				await answered1;
+				return answered({ q1: { type: "choice", choice: "x" } }, { usage: { input_tokens: 7, output_tokens: 2 } });
+			}
+			return answered({ q0: { type: "noul", noul: 0.5 } }, { usage: { input_tokens: 10, output_tokens: 1 } });
+		});
+		const onPartialUsage = vi.fn();
+
+		await expect(
+			native({ maxQuestions: 1, fetch }).judge(
+				{ state: "s", questions: manyQuestions(2) },
+				{ onPartialUsage, priceUsage: () => resolve() },
+			),
+		).rejects.toThrow(/missing a "noul" answer for question "q1"/);
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 17, output: 3, totalTokens: 20 });
 	});
 
 	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
