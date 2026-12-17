@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises";
-import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, ptree, raiseOomScore } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -116,6 +116,8 @@ export class DapClient {
 			env,
 			detached: true,
 		});
+		// The debuggee runs under the adapter and inherits its score.
+		raiseOomScore(proc.pid);
 		const client = new DapClient(adapter, cwd, proc);
 		proc.exited.then(() => {
 			client.#handleProcessExit();
@@ -206,6 +208,7 @@ export class DapClient {
 			},
 			detached: true,
 		});
+		raiseOomScore(proc.pid);
 
 		return DapClient.#startOverTransport(adapter, cwd, proc, async () => {
 			// Wait for the adapter to announce it is listening on `port` before
@@ -260,6 +263,7 @@ export class DapClient {
 			env,
 			detached: true,
 		});
+		raiseOomScore(proc.pid);
 
 		// If waitForCondition throws (timeout, or adapter exited early) or the
 		// socket connect fails, we must not leak the detached adapter process.
@@ -304,6 +308,7 @@ export class DapClient {
 			env,
 			detached: true,
 		});
+		raiseOomScore(proc.pid);
 
 		// Wait for the adapter to dial back. On timeout (or any other failure
 		// before we've wired up the client) kill `proc` — otherwise the detached

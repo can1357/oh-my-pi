@@ -95,6 +95,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/** The agy conversation the newest Antigravity CLI step ran in. */
+export function latestConversationId(messages: readonly Message[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
+			return message.providerPayload.conversationId;
+		}
+	}
+	return undefined;
+}
+
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
