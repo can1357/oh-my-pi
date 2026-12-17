@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Added
 
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo text-to-speech ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).

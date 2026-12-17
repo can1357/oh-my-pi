@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Added
 
 - Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.

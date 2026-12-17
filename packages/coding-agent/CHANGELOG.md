@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Breaking Changes
 
 - Replace `/reload-plugins` with `/reload keep` to reload the same sources without invalidating the prompt cache.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Fixed
 
 - The agent cursor now stops when a drag is released, refused, or canceled on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz)).

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Added
 
 - Harbor runs can use custom providers defined in the host’s `models.yml` without exposing their credentials to task containers. OAuth providers and per-model `headers` or `baseUrl` overrides are rejected at startup.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
 ### Added
 
 - TSP overlays now accept `meta` for muted text after the title and `end` for a child at the end of the title row.
