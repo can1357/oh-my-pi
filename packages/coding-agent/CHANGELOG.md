@@ -5,6 +5,8 @@
 ### Added
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+- Signed in to Stencil without a Parallel key, `web_search` runs Parallel searches through Stencil Cloud on Stencil's Parallel key, billed to your Stencil account, instead of Parallel's rate-limited public MCP. Results still show as Parallel; without Stencil Cloud access the public MCP serves them as before.
+
 ### Changed
 
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.

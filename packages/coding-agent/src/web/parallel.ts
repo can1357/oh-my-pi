@@ -4,6 +4,8 @@ import { findCredential } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
 export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1/search`;
+/** Stencil Cloud's `POST /v1/search`: Parallel's Search API on Stencil's key, billed to the Stencil account. */
+export const STENCIL_SEARCH_URL = "https://cloud.stencil.so/v1/search";
 
 export interface ParallelUsageItem {
 	name?: string;
