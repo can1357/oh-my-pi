@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import { LOOKUP_PROVIDER_IDS } from "./lookup/types";
 
 // Exa
 export const cfgExaEnabled = register({
@@ -99,3 +100,21 @@ export const cfgSearxngEngines = register({ id: "searxng.engines", type: "string
 export const cfgSearxngLanguage = register({ id: "searxng.language", type: "string", default: undefined });
 
 export const cfgSearxngSafesearch = register({ id: "searxng.safesearch", type: "number", default: undefined });
+
+// Lookup
+export const cfgLookupProvider = register({
+	id: "providers.lookup",
+	type: "enum",
+	values: ["auto", ...LOOKUP_PROVIDER_IDS] as const,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Lookup Provider",
+		description: "Backend the lookup tool tries first for the kinds it serves",
+		options: [
+			{ value: "auto", label: "Auto", description: "First configured backend that serves the kind" },
+			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
+		],
+	},
+});
