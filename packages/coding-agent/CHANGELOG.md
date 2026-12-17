@@ -4,6 +4,7 @@
 
 ## [19.8.0] - 2026-12-17
 
+- A direct prompt the session already acknowledged no longer vanishes when the client closes the connection while its turn setup (hooks, memory recall, pre-prompt compaction) is still running: the close waits briefly for the setup to reach dispatch, then records the prompt as interrupted like any turn a close cuts off; a turn already dispatched aborts immediately as before, and autonomous continuations never hold the close ([#23184](https://github.com/can1357/oh-my-pi/issues/23184), [#23221](https://github.com/can1357/oh-my-pi/pull/23221) by [@koeria](https://github.com/koeria))
 ### Added
 
 - Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.
