@@ -15,7 +15,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, isRecord, ptree, readBoundedBody, TempDir, truncate } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, parseJsonlLenient, ptree, readBoundedBody, TempDir, truncate } from "@oh-my-pi/pi-utils";
 import { ensureLeanToolchain } from "./lean-toolchain";
 
 export interface LeanProofArtifact {
@@ -291,24 +291,19 @@ interface LeanMessage {
 }
 
 function parseMessages(stdout: string): LeanMessage[] {
-	const messages: LeanMessage[] = [];
-	for (const raw of stdout.split("\n")) {
-		const line = raw.trim();
-		if (!line) continue;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			throw new Error(`Lean proof check failed: unexpected non-JSON Lean output: ${clip(line)}`);
-		}
+	const records = parseJsonlLenient<unknown>(stdout, {
+		onMalformedRecord: record => {
+			throw new Error(`Lean proof check failed: unexpected non-JSON Lean output: ${clip(record)}`);
+		},
+	});
+	return records.map(parsed => {
 		if (!isRecord(parsed) || typeof parsed.severity !== "string" || typeof parsed.data !== "string") {
-			throw new Error(`Lean proof check failed: unexpected Lean message shape: ${clip(line)}`);
+			throw new Error(`Lean proof check failed: unexpected Lean message shape: ${clip(JSON.stringify(parsed))}`);
 		}
 		const pos = parsed.pos;
 		const lineNumber = isRecord(pos) && typeof pos.line === "number" ? pos.line : undefined;
-		messages.push({ severity: parsed.severity, line: lineNumber, data: parsed.data });
-	}
-	return messages;
+		return { severity: parsed.severity, line: lineNumber, data: parsed.data };
+	});
 }
 
 /** Accepts only Lean's own axiom report for the nonce theorem, on the line this module wrote. */

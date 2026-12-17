@@ -650,7 +650,8 @@ export function jsonlWindowEnd(buffer: string | Uint8Array, start: number, windo
 }
 
 interface LenientJsonlOptions {
-	onMalformedRecord?: () => void;
+	/** Called with each skipped record's text; throwing from it rejects the whole input. */
+	onMalformedRecord?: (record: string) => void;
 }
 
 function* parseJsonlWindows<T>(buffer: string, options: LenientJsonlOptions, budget: number): Generator<void, T[]> {
@@ -679,7 +680,8 @@ function* parseJsonlWindows<T>(buffer: string, options: LenientJsonlOptions, bud
 			while (malformedStart < buffer.length && isWhitespace(buffer.charCodeAt(malformedStart))) malformedStart++;
 			const nextNewline = buffer.indexOf("\n", malformedStart);
 			const malformedEnd = nextNewline === -1 ? buffer.length : nextNewline;
-			if (buffer.substring(malformedStart, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
+			const malformed = buffer.substring(malformedStart, malformedEnd).trim();
+			if (malformed.length > 0) options.onMalformedRecord?.(malformed);
 			if (nextNewline === -1) break;
 			cursor = nextNewline + 1;
 			// In cooperative mode start at one line after an error, then widen again on success.
@@ -694,7 +696,8 @@ function* parseJsonlWindows<T>(buffer: string, options: LenientJsonlOptions, bud
 			// the unfinished value with a larger window, not as a malformed line.
 			window = Math.max(window, attempted) * 2;
 		} else {
-			if (buffer.substring(cursor).trim().length > 0) options.onMalformedRecord?.();
+			const malformed = buffer.substring(cursor).trim();
+			if (malformed.length > 0) options.onMalformedRecord?.(malformed);
 			break;
 		}
 	}
