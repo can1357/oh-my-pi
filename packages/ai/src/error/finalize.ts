@@ -136,6 +136,39 @@ function classifyProviderError(
 	);
 }
 
+/**
+ * The provider's own classification of a failure, both phases ordinary finalization runs: structural
+ * classification of `error` — the captured status stands in when that throws — then message
+ * classification of the formatted failure, which keeps the structural id when that throws. The message
+ * phase carries the structural id's flags forward, so a structural verdict survives either fallback.
+ */
+function classifyProviderFailure(
+	error: unknown,
+	opts: FinalizeOptions,
+	errorStatus: number | undefined,
+	currentStatus: number | undefined,
+	message: string,
+): number {
+	let errorId: number;
+	try {
+		errorId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
+	} catch {
+		errorId = currentStatus ?? 0;
+	}
+	try {
+		return classifyMessage({
+			api: opts.api,
+			provider: opts.provider,
+			model: opts.model,
+			errorId,
+			errorMessage: message,
+			errorStatus: currentStatus,
+		});
+	} catch {
+		return errorId;
+	}
+}
+
 function safeModelScopedLimit(error: unknown): boolean {
 	try {
 		return isModelScopedLimit(error);
@@ -205,9 +238,10 @@ function normalizeFailureBody(text: string, status: number | undefined): { cause
 
 /**
  * Whether the provider failure a cancellation raced is an exhausted quota. Classify the full formatted
- * failure, including a captured body beyond the thrown message's cap, as the ordinary path does. A blank
- * 429/402 body is also a limit on status alone, as on {@link finalize}'s blank-body path, unless it names
- * a retry window — that is a throttle, which stays a plain cancellation. Never throws.
+ * failure, including a captured body beyond the thrown message's cap, as the ordinary path does: one
+ * that cannot be formatted is classified from its own text. A blank 429/402 body is also a limit on
+ * status alone, as on {@link finalize}'s blank-body path, unless it names a retry window — that is a
+ * throttle, which stays a plain cancellation. Never throws.
  */
 async function providerReportsUsageLimit(
 	error: unknown,
@@ -215,24 +249,15 @@ async function providerReportsUsageLimit(
 	errorStatus: number | undefined,
 	currentStatus: number | undefined,
 ): Promise<boolean> {
+	let message: string;
 	try {
-		const errorId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
-		if (is(errorId, Flag.UsageLimit)) return true;
-		const message = await formatMessage(error, opts);
-		const id = classifyMessage({
-			api: opts.api,
-			provider: opts.provider,
-			model: opts.model,
-			errorId,
-			errorMessage: message,
-			errorStatus: currentStatus,
-		});
-		if (is(id, Flag.UsageLimit)) return true;
-		if (!isUsageLimitStatus(currentStatus)) return false;
-		return normalizeFailureBody(message, currentStatus).blankUsageLimit;
+		message = await formatMessage(error, opts);
 	} catch {
-		return false;
+		message = safeErrorText(error);
 	}
+	if (is(classifyProviderFailure(error, opts, errorStatus, currentStatus, message), Flag.UsageLimit)) return true;
+	if (!isUsageLimitStatus(currentStatus)) return false;
+	return normalizeFailureBody(message, currentStatus).blankUsageLimit;
 }
 
 /**
@@ -292,24 +317,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	if (aborted) {
 		id = classifyCallerAbort(callerError, opts.api);
 	} else {
-		let errorId: number;
-		try {
-			errorId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
-		} catch {
-			errorId = currentStatus ?? 0;
-		}
-		try {
-			id = classifyMessage({
-				api: opts.api,
-				provider: opts.provider,
-				model: opts.model,
-				errorId,
-				errorMessage: message,
-				errorStatus: currentStatus,
-			});
-		} catch {
-			id = errorId;
-		}
+		id = classifyProviderFailure(error, opts, errorStatus, currentStatus, message);
 	}
 	let finalId = blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id;
 	// A server or gateway that answered `x-should-retry: false` already ruled out

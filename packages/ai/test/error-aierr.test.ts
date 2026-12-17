@@ -225,6 +225,50 @@ describe("AIError.finalize", () => {
 		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
 	});
 
+	it.each<[string, () => AIError.ProviderHttpError]>([
+		[
+			"structural classification throws",
+			() => {
+				const error = new AIError.ProviderHttpError("You exceeded your current quota", 429);
+				Object.defineProperty(error, "code", {
+					get: () => {
+						throw new Error("code getter exploded");
+					},
+				});
+				return error;
+			},
+		],
+		[
+			"formatting throws",
+			() =>
+				new AIError.ProviderHttpError("Too many requests", 429, {
+					code: "insufficient_quota",
+					headers: Object.defineProperty({}, "retry-after-ms", {
+						enumerable: true,
+						get: () => {
+							throw new Error("header getter exploded");
+						},
+					}) as Headers,
+				}),
+		],
+	])("keeps the provider's quota verdict on a cancellation when %s", async (_name, build) => {
+		// Only the body names the quota once the error's own fields cannot be read, and only the
+		// error's own code does once formatting cannot run. Ordinary finalization classifies both,
+		// so a cancellation that wins the race must reach the same verdict.
+		const error = build();
+		const ordinary = await AIError.finalize(error);
+		expect(AIError.is(ordinary.id, UsageLimit)).toBe(true);
+
+		const controller = new AbortController();
+		controller.abort();
+		const cancelled = await AIError.finalize(error, { signal: controller.signal });
+		expect(cancelled.stopReason).toBe("aborted");
+		expect(cancelled.message).toBe("Request was aborted");
+		expect(cancelled.status).toBe(429);
+		expect(AIError.is(cancelled.id, UsageLimit)).toBe(true);
+		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
+	});
+
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {
 		const result = await AIError.finalize(new AIError.ProviderHttpError("Bad Gateway", 502), {});
 		expect(result.status).toBe(502);
