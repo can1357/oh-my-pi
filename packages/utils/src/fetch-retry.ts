@@ -31,7 +31,7 @@ const WILL_RESET_AT_PATTERN =
 const CN_RESET_AT_PATTERN = /将在\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2})\s*重置/;
 const RESET_AT_PATTERNS: readonly RegExp[] = [WILL_RESET_AT_PATTERN, CN_RESET_AT_PATTERN];
 // "retry-after-ms=98497000" / "retry-after-ms: 7200000" / "retry-after-ms = 7200000"
-const RETRY_AFTER_MS_BODY_PATTERN = /\bretry-after-ms\s*[:=]\s*([0-9]+)\b/i;
+const RETRY_AFTER_MS_BODY_PATTERN = /\bretry-after-ms\s*[:=]\s*([0-9]+)\b/gi;
 // "retry-after: <value>", "retry-after=<value>", or JSON `"retry-after": "<value>"`
 const RETRY_AFTER_BODY_LABEL_PATTERN = /\bretry-after['"]?[ \t]*[:=][ \t]*['"]?/gi;
 // Value patterns below are sticky: they match at `lastIndex`, right after a label, without slicing the body.
@@ -228,9 +228,8 @@ export function extractRetryHint(
 		}
 	}
 
-	const retryAfterMsMatch = RETRY_AFTER_MS_BODY_PATTERN.exec(body);
-	if (retryAfterMsMatch?.[1]) {
-		const ms = Number(retryAfterMsMatch[1]);
+	for (const match of body.matchAll(RETRY_AFTER_MS_BODY_PATTERN)) {
+		const ms = Number(match[1]);
 		if (Number.isFinite(ms)) considerClamped(ms);
 	}
 

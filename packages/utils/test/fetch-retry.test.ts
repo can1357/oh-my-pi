@@ -128,6 +128,9 @@ it.each([
 	['429 {"error":{"code":"1310"}} retry-after-ms=98497000', 98_497_000],
 	["429 quota exceeded. retry-after-ms = 7200000", 7_200_000],
 	["429 quota exceeded. retry-after-ms=0", 0],
+	["429 retry-after-ms: 1000 retry-after-ms=60000", minute],
+	["429 retry-after-ms=60000 retry-after-ms: 1000", minute],
+	["429 retry-after-ms: 0 retry-after-ms=60000", minute],
 	["rate limited; retry-after=0", 0],
 	["429 quota exceeded. reset in 5 minutes. retry-after-ms=0", 5 * minute],
 ] as const)("extracts the relative retry hint from %j", (body, wait) => {
