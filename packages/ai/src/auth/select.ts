@@ -604,6 +604,7 @@ export class CredentialSelector {
 		providerKey: string;
 		provider: string;
 		order: number[];
+		spread: boolean;
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
 		waitForTierUsage: boolean;
@@ -686,6 +687,12 @@ export class CredentialSelector {
 			}
 		}
 
+		// Inference-only accounts learn quota only after serving a request. Without
+		// exploration the first account with headers wins every cold conversation.
+		const headersOnly =
+			args.spread &&
+			usageResults.every(result => !result?.usage || result.usage.metadata?.source === "ratelimit-headers");
+
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
@@ -726,6 +733,7 @@ export class CredentialSelector {
 					remainingFraction !== undefined &&
 					remainingFraction * 100 >= policy.reclaimAbovePct,
 				usageMeasured,
+				sampleUnmeasured: headersOnly && orderPos === 0 && !usageMeasured,
 				hasPriorityBoost:
 					strategy?.hasPriorityBoost?.(primary, primaryUncapped, args.rankingContext, usage) ?? false,
 				planPriority: planPriority(args.planGate, usage),
@@ -876,7 +884,11 @@ export class CredentialSelector {
 					return rightPriority - leftPriority || leftIndex - rightIndex;
 				})
 			: order;
-		let rankingOrder = shouldRank && sessionId ? baseRankingOrder : policyOrder;
+		const spread =
+			provider === "anthropic" &&
+			sessionPreferredIndex === undefined &&
+			this.#deps.affinity.isRestricted(provider, sessionId);
+		let rankingOrder = shouldRank && sessionId && !spread ? baseRankingOrder : policyOrder;
 		const sessionPreferredRankingPos =
 			shouldRank && sessionId && sessionPreferredIndex !== undefined && !hasPlanRequirement
 				? credentials.findIndex(entry => entry.index === sessionPreferredIndex)
@@ -895,6 +907,7 @@ export class CredentialSelector {
 					tier,
 					waitForTierUsage: !sessionPinIsExplicit,
 					order: rankingOrder,
+					spread,
 					credentials,
 					credentialIds,
 					options,

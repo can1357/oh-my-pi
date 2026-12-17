@@ -56,6 +56,7 @@ export type UsageRankedCandidate<T extends AuthCredential> = UsageCandidate<T> &
 	hasPriorityBoost: boolean;
 	allowanceSpent: boolean;
 	usageMeasured: boolean;
+	sampleUnmeasured?: boolean;
 	planPriority: number;
 	secondaryUsed: number;
 	secondaryRequiredDrain: number;
@@ -128,6 +129,9 @@ function compareUsageRankedCandidatePriority(
 	// Configured priority is the user's order; a failed usage fetch says nothing
 	// about it, so it ranks ahead of measurement.
 	if (left.accountPriority !== right.accountPriority) return right.accountPriority - left.accountPriority;
+	// A restricted header-only pool learns the unmeasured conversation pick
+	// only after the eligibility, allowance and hot-window checks above.
+	if (Boolean(left.sampleUnmeasured) !== Boolean(right.sampleUnmeasured)) return left.sampleUnmeasured ? -1 : 1;
 	// Within a priority, usage-backed candidates outrank unmeasured ones:
 	// required-drain scores are only comparable between measured windows, and
 	// the clockless headroom fallback (0..1) must not let an account whose

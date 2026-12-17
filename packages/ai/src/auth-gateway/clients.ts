@@ -19,17 +19,15 @@
  * upstream headers included (the `gateway` tier in `caller-options.ts`). The
  * unscoped gateway token keeps them.
  *
- * Account binding reuses `AuthStorage.sessions.restrict`. Each admitted
- * version of a client (its token, models and accounts) resolves a bound
- * provider's credentials under a session id of its own, restricted before the
- * token is admitted. A reload that changes any of them admits a new version
- * under a new session; requests the old version admitted keep resolving under
- * the old restriction until they finish, and only then is it lifted. A
- * version's requests share that session's account pin.
+ * Each admitted client version has its own credential namespace. Multi-account
+ * bindings restrict each conversation before its first lookup. Overlapping
+ * requests share the restriction until the last stream settles, even across a
+ * reload. AuthStorage retains the pin separately from the live restriction.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
 import type { Api, Model } from "../types";
+import { deterministicUuid } from "../utils/deterministic-id";
 
 /** One scoped client. */
 export interface AuthGatewayClient {
@@ -158,6 +156,8 @@ class ClientScope implements AuthGatewayClientScope {
 	/** Whether `accounts` was given, which makes it a provider allow-list too. */
 	readonly #bindsAccounts: boolean;
 	readonly #sessionId = crypto.randomUUID();
+	readonly #active = new Map<string, { lease: SessionRestrictionLease; users: number }>();
+	#multi = false;
 	#leases: Array<[provider: string, lease: SessionRestrictionLease]> = [];
 	#sessions: RestrictionSessions | undefined;
 	#holds = 0;
@@ -199,7 +199,8 @@ class ClientScope implements AuthGatewayClientScope {
 			if (!keys.every(key => key.length > 0 && key.trim() === key)) {
 				throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
 			}
-			this.#accounts.set(provider, keys);
+			this.#accounts.set(provider, [...keys]);
+			if (keys.length > 1) this.#multi = true;
 		}
 		if (this.#bindsAccounts) {
 			// A grant `accounts` cannot serve is a typo or a misunderstanding; refusing it at load beats a silent 404.
@@ -232,6 +233,53 @@ class ClientScope implements AuthGatewayClientScope {
 		return this.#sessionId;
 	}
 
+	/** Track live restrictions only. A stream retains the request beyond its HTTP response. */
+	forRequest(): AuthGatewayClientScope {
+		if (!this.#multi) return this;
+		const sessions = this.#sessions;
+		if (!sessions) throw new Error("Unbound auth-gateway client");
+		let holds = 0;
+		const bound = new Map<string, string>();
+		return {
+			name: this.name,
+			limitsModels: this.limitsModels,
+			allows: model => this.allows(model),
+			allowsProvider: provider => this.allowsProvider(provider),
+			credentialSessionId: (provider, sessionId) => {
+				const namespace = this.credentialSessionId(provider, sessionId);
+				if (!holds) throw new Error("Released auth-gateway request");
+				const keys = this.#accounts.get(provider)!;
+				if (keys.length < 2) return namespace;
+				const id = deterministicUuid(JSON.stringify([namespace, provider, sessionId]));
+				if (bound.has(id)) return id;
+				const active = this.#active.get(id);
+				if (active) active.users++;
+				else this.#active.set(id, { lease: sessions.restrict(provider, id, keys), users: 1 });
+				bound.set(id, provider);
+				return id;
+			},
+			retain: () => {
+				const release = this.retain();
+				holds++;
+				let held = true;
+				return () => {
+					if (!held) return;
+					held = false;
+					if (--holds === 0) {
+						for (const [id, provider] of bound) {
+							const active = this.#active.get(id)!;
+							if (--active.users > 0) continue;
+							sessions.unrestrict(provider, id, active.lease);
+							this.#active.delete(id);
+						}
+						bound.clear();
+					}
+					release();
+				};
+			},
+		};
+	}
+
 	retain(): () => void {
 		this.#holds++;
 		let held = true;
@@ -247,6 +295,7 @@ class ClientScope implements AuthGatewayClientScope {
 	restrict(sessions: RestrictionSessions): void {
 		this.#sessions = sessions;
 		for (const [provider, keys] of this.#accounts) {
+			if (keys.length > 1) continue;
 			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys)]);
 		}
 	}
@@ -323,7 +372,7 @@ export class AuthGatewayClientTable {
 
 	/** The client `token` authenticates, if any. */
 	authenticate(token: string): AuthGatewayClientScope | undefined {
-		return this.#byDigest.get(hashAuthGatewayToken(token));
+		return this.#byDigest.get(hashAuthGatewayToken(token))?.forRequest();
 	}
 
 	/** Admit no more clients and retire every scope. */

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { AuthBrokerClient, RemoteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -246,6 +247,143 @@ describe("auth-gateway scoped clients", () => {
 			{ userProfileId: undefined, initiatorOverride: undefined, serviceTier: undefined, temperature: 0.5 },
 			callerOptions,
 		]);
+	});
+
+	it.each(["unknown", "weekly", "five-hour"])(
+		"routes scoped Claude conversations with %s usage and no profile access",
+		async window => {
+			storage.close();
+			const broker = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
+			const now = Date.now();
+			vi.spyOn(broker, "fetchUsage").mockResolvedValue({ generatedAt: now, reports: [] });
+			const credentials = ["a", "b", "c", "d", "e"].map((id, i) => ({
+				id: i + 1,
+				provider: "anthropic",
+				identityKey: `email:${id}@example.com`,
+				credential: {
+					type: "oauth" as const,
+					email: `${id}@example.com`,
+					access: `access-${id}`,
+					refresh: REMOTE_REFRESH_SENTINEL,
+					expires: now + 3_600_000,
+				},
+				rotatesInMs: null,
+			}));
+			const store = new RemoteAuthCredentialStore({
+				client: broker,
+				streamSnapshots: false,
+				initialSnapshot: {
+					generation: 1,
+					generatedAt: now,
+					serverNowMs: now,
+					credentials,
+					refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+				},
+			});
+			storage = new AuthStorage(store);
+			await storage.credentials.reload();
+			const frames = anthropicChunks("ok")
+				.map(chunk => {
+					const event: { type: string } = JSON.parse(chunk);
+					return `event: ${event.type}\ndata: ${chunk}\n\n`;
+				})
+				.join("");
+			const { model } = grantedUpstream("anthropic-messages", frames);
+			const served: string[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				const request = new Headers(init?.headers);
+				const key = request.get("x-api-key") ?? request.get("authorization")?.replace(/^Bearer /, "");
+				if (!key) throw new Error("Missing upstream credential");
+				served.push(key);
+				const hot = key === served[0];
+				const headers = new Headers({ "content-type": "text/event-stream" });
+				if (window !== "unknown") {
+					headers.set("anthropic-ratelimit-unified-5h-utilization", hot && window === "five-hour" ? "0.9" : "0.1");
+					headers.set("anthropic-ratelimit-unified-7d-utilization", hot && window === "weekly" ? "1" : "0.37");
+					headers.set("anthropic-ratelimit-unified-5h-reset", String(Math.floor(now / 1000) + 3600));
+					headers.set("anthropic-ratelimit-unified-7d-reset", String(Math.floor(now / 1000) + 86400));
+				}
+				return new Response(frames, { headers });
+			};
+			const pools = { pool: credentials.slice(0, 3), engineer: credentials.slice(3) };
+			// Fix the two client namespaces so the conversation hashes are repeatable.
+			const uuid = vi
+				.spyOn(crypto, "randomUUID")
+				.mockReturnValueOnce("00000000-0000-4000-8000-000000000001")
+				.mockReturnValueOnce("00000000-0000-4000-8000-000000000002");
+			await boot(
+				[{ ...model, provider: "anthropic" }],
+				Object.entries(pools).map(([name, members]) => ({
+					name,
+					tokenSha256: hashAuthGatewayToken(name),
+					accounts: { anthropic: members.map(row => row.identityKey) },
+				})),
+				{ fetch },
+			);
+			uuid.mockRestore();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+			for (const [name, members] of Object.entries(pools)) {
+				served.length = 0;
+				const ask = async (id: number, stream: boolean) => {
+					const response = await send(name, "/v1/messages", {
+						model: "anthropic/granted",
+						max_tokens: 128,
+						stream,
+						messages: [{ role: "user", content: `conversation ${id}` }],
+					});
+					expect(await response.text()).toContain("ok");
+					return served.at(-1);
+				};
+				await ask(0, true);
+				// Beyond the broker's 15 s cache, before the next header update.
+				clock.mockReturnValue(Date.now() + 30_000);
+				for (let i = 1; i <= 16; i++) await ask(i, false);
+				expect(new Set(served)).toEqual(new Set(members.map(row => row.credential.access)));
+				if (window === "unknown") expect(await ask(0, false)).toBe(served[0]);
+				else expect(served.slice(1)).not.toContain(served[0]);
+			}
+		},
+	);
+
+	it("tries all three admitted accounts on quota errors even across a reload and overlapping streams", async () => {
+		await storage.credentials.set("mock", ["outside", "a", "b", "c"].map(oauthAccount));
+		const entered = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const attempts: string[] = [];
+		let overlap = false;
+		const granted = createMockModel({
+			provider: "mock",
+			id: "granted",
+			handler: async (_context, options) => {
+				if (overlap) return { content: ["concurrent"] };
+				attempts.push(String(options?.apiKey));
+				if (attempts.length === 1) {
+					entered.resolve();
+					await proceed.promise;
+				}
+				if (attempts.length < 3)
+					throw new ProviderHttpError("Usage limit reached", 429, { code: "insufficient_quota" });
+				return { content: ["recovered"] };
+			},
+		});
+		const { handle } = await boot(
+			[granted],
+			[
+				{
+					...CI_CLIENT,
+					accounts: { mock: ["account:acc-a", "account:acc-b", "account:acc-c"] },
+				},
+			],
+		);
+		const first = chat(CI_TOKEN, "mock/granted", "shared", true);
+		await entered.promise;
+		overlap = true;
+		expect(await answer(await chat(CI_TOKEN, "mock/granted", "shared"))).toBe("concurrent");
+		overlap = false;
+		handle.setClients([{ ...CI_CLIENT, accounts: { mock: ["account:acc-outside"] } }]);
+		proceed.resolve();
+		expect(await (await first).text()).toContain("recovered");
+		expect(attempts.toSorted()).toEqual(["access-a", "access-b", "access-c"]);
 	});
 
 	it("serves a client only from its bound account, never a sibling account or API key", async () => {
