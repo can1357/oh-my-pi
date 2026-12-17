@@ -401,6 +401,9 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
+	/** Bumped whenever queued input is handed back (Esc, a stop, a conversation change), so a `=>` list
+	 * still dispatching its items sees that it was cancelled while it awaited. */
+	#queueWithdrawals = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
 	readonly #imagePasteAborts = new Set<AbortController>();
 	#secretPastes = 0;
@@ -2728,11 +2731,18 @@ export class InputController {
 			const origin = conversationPosition(this.ctx.sessionManager);
 			while (queuedCount < messages.length) {
 				const item = messages[queuedCount]!;
+				const withdrawals = this.#queueWithdrawals;
 				if (!this.ctx.queuedStepsOrigin && (await this.#runReadOnlyQueuedCommand(item.text))) {
 					queuedCount++;
-					if (queuedCount < messages.length && !continuesConversation(this.ctx.sessionManager, origin)) {
+					if (queuedCount === messages.length) continue;
+					const stopped = this.#queueWithdrawals !== withdrawals;
+					if (stopped || !continuesConversation(this.ctx.sessionManager, origin)) {
 						this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
-						this.ctx.showStatus("Conversation changed: queued input returned to the editor");
+						this.ctx.showStatus(
+							stopped
+								? "Run stopped: queued steps returned to the editor"
+								: "Conversation changed: queued input returned to the editor",
+						);
 						break;
 					}
 					continue;
@@ -2988,6 +2998,7 @@ export class InputController {
 	 * post-abort drain cannot auto-resume on them. Returns the number of restored entries.
 	 */
 	#withdrawQueuedMessages(options?: { forInterrupt?: boolean; currentText?: string }): number {
+		this.#queueWithdrawals++;
 		this.ctx.locallySubmittedUserSignatures.clear();
 		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
@@ -3019,6 +3030,7 @@ export class InputController {
 	 * queued for is no longer the one that will receive it.
 	 */
 	restoreCompactionQueueToEditor(status = "Conversation changed: queued input returned to the editor"): void {
+		this.#queueWithdrawals++;
 		const request = this.ctx.yieldCompaction;
 		const held = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueueOrigin = undefined;
@@ -3040,6 +3052,7 @@ export class InputController {
 
 	/** Esc stopped the run: a queued `/compact` or `=>` list steps, and what waits behind them, go back to the editor. */
 	#restoreYieldCompactionOnStop(): void {
+		this.#queueWithdrawals++;
 		if (this.ctx.yieldCompaction) {
 			this.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 		} else if (this.ctx.queuedStepsOrigin) {

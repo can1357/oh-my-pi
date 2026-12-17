@@ -309,6 +309,19 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(composer.text()).toBe("=>\n1. ITEM TWO\n2. /note dependent");
 	});
 
+	it("returns the rest of the list when the run is stopped while a read-only builtin runs", async () => {
+		const { mock, events, composer, input, queueMidTurn, finishTurn, duringHotkeys } = await setup();
+		// Esc's stop path: hand the queue back to the editor and abort the turn.
+		duringHotkeys(async () => input.restoreQueuedMessagesToEditor({ abort: true }));
+
+		await queueMidTurn("=>\n1. /hotkeys\n2. /goal ship it\n3. ITEM THREE");
+		await finishTurn();
+
+		expect(events).toEqual(["hotkeys streaming=true"]);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /goal ship it\n2. ITEM THREE");
+	});
+
 	it("stops the list at a builtin that reports failure", async () => {
 		const { mock, events, composer, queueMidTurn, finishTurn } = await setup();
 
