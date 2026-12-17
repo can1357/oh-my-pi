@@ -4,15 +4,20 @@ provider "typesafe" {
 	default-model "jev-1.14.0"
 	env "TYPESAFE_API_KEY"
 
-	// `GET /v1/models` lists only the aliases: `jev-latest` is the newest stable
-	// release (jev-1.14.0 since 2026-10-22) and `jev-preview` the newest of any
-	// kind. The pinned default judge is authored here so it resolves without
-	// discovery.
+	// `GET /v1/models` lists aliases only. Keep versioned judges selectable
+	// independently of discovery and of changes to the alias targets.
 	seed api="typesafe" base-url="https://api.typesafe.ai" bundle="always" {
 		model "jev-1.14.0" name="TypeSafe Jev 1.14" {
 			reasoning #false
 			input "text"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "jev-1.16.0" name="TypeSafe Jev 1.16" {
+			reasoning #false
+			input "text"
+			cost input=0.021 output=0 cache-read=0 cache-write=0
 			limits
 			supports-tools #false
 		}
@@ -25,7 +30,18 @@ provider "typesafe" {
 			supports-tools #false
 		}
 	}
-	models "jev-latest" "jev-preview" "jev-1.13.0" "jev-1.14.0" {
+	// The introductory rate ends at midnight UTC (https://docs.typesafe.ai/models).
+	models "jev-1.16.0" {
+		cost-patch {
+			effective-rates {
+				list-price {
+					effective-from "2027-01-01T00:00:00Z"
+					input 0.042
+				}
+			}
+		}
+	}
+	models "jev-latest" "jev-preview" "jev-1.13.0" "jev-1.14.0" "jev-1.16.0" {
 		input-modalities "text" "image"
 		judgment-image-input {
 			mime-types "image/png,image/jpeg"

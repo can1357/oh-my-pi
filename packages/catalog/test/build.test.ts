@@ -223,6 +223,7 @@ describe("buildModel", () => {
 	it.each<[string, string, Array<"text" | "image">]>([
 		["jev-latest", "typesafe", ["text", "image"]],
 		["jev-1.14.0", "typesafe", ["text", "image"]],
+		["jev-1.16.0", "typesafe", ["text", "image"]],
 		["jev-fast", "typesafe", ["text"]],
 		["jev-1.13", "typesafe", ["text"]],
 		["jev-latest", "unrelated-provider", ["text"]],

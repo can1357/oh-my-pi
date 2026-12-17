@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in Jev 1.16 judges with native image input on TypeSafe (`typesafe/jev-1.16.0`) and OpenRouter (`openrouter/typesafe/jev-1.16`). Default judge models and fallbacks are unchanged.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
