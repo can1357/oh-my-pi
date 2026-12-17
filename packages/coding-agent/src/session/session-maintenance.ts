@@ -68,7 +68,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
-import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { messageDigest, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -137,6 +137,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
+	retainPruneControls,
 	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
@@ -1061,7 +1062,9 @@ export class SessionMaintenance {
 			throw error;
 		}
 		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		this.#host.replaceMessagesFromSessionContext(
+			retainPruneControls(this.#host.agent.state.messages, sessionContext.messages),
+		);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
@@ -1307,7 +1310,7 @@ export class SessionMaintenance {
 					const projected = "role" in note ? note : customMessageEntryMessage(note);
 					const messages = projected ? convertToLlm([projected], wire.model) : [];
 					const { agyDigests } = wire;
-					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
+					if (agyDigests && messages.some(message => agyDigests.has(messageDigest(message)))) continue;
 					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.

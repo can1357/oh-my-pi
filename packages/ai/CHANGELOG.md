@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops transient developer (plan/vibe/prewalk/continuation) rows that were never persisted, by marking those rows transient and excluding only them from the transcript digest and ledger identity while durable developer rows keep their identity ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
 ## [19.7.1] - 2026-12-17
 
 ### Added

@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { AntigravityCliCheckpoint } from "../../types";
-import type { Ledger, LedgerEntry } from "./reconcile";
+import type { Ledger, LedgerDeveloper, LedgerEntry } from "./reconcile";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -179,7 +179,13 @@ export function locateConversation(geminiDir: string, id: string): string | unde
 
 /** Record that the conversation holds `ledger`, whose entries before `at` were already recorded. */
 export function appendLedger(geminiDir: string, id: string, ledger: Ledger, at: number): void {
-	const record = { at, entries: ledger.entries.slice(at), pending: ledger.pendingToolCallId };
+	// Developers are the whole mid-prefix set at this point, so the last record's list wins.
+	const record = {
+		at,
+		entries: ledger.entries.slice(at),
+		developers: ledger.developers,
+		pending: ledger.pendingToolCallId,
+	};
 	// Leading newline: a record never joins a torn one left by an interrupted append.
 	appendFileSync(`${conversationStorePath(geminiDir, id)}.ledger`, `\n${JSON.stringify(record)}\n`, {
 		mode: 0o600,
@@ -210,7 +216,11 @@ export function readLedger(geminiDir: string, id: string): Ledger | undefined {
 		if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > entries.length) break;
 		entries.length = at;
 		for (const entry of record.entries as LedgerEntry[]) entries.push(entry);
-		ledger = { entries, pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined };
+		ledger = {
+			entries,
+			developers: Array.isArray(record.developers) ? (record.developers as LedgerDeveloper[]) : [],
+			pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined,
+		};
 	}
 	return ledger;
 }

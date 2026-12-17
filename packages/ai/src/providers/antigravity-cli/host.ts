@@ -50,6 +50,7 @@ import {
 	type Ledger,
 	lateToolResultPrompt,
 	latestConversationId,
+	ledgerDevelopers,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
@@ -259,6 +260,7 @@ export class AgyHost implements ProviderSessionState {
 		if (!this.#conversation || !this.#ledger) return undefined;
 		const digests = new Set<string>();
 		for (const entry of this.#ledger.entries) digests.add(entry.turnDigest ?? entry.digest);
+		for (const developer of this.#ledger.developers ?? []) digests.add(developer.digest);
 		return digests;
 	}
 
@@ -630,7 +632,11 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
 	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
-		const ledger: Ledger = { entries: ledgerEntries(transcript), pendingToolCallId };
+		const ledger: Ledger = {
+			entries: ledgerEntries(transcript),
+			developers: ledgerDevelopers(transcript),
+			pendingToolCallId,
+		};
 		this.#ledger = ledger;
 		const recorded = this.#recorded?.conversationId === conversationId ? this.#recorded.entries : 0;
 		try {

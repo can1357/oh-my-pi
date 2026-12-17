@@ -23,6 +23,7 @@ import type {
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { kTransientControl } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -920,6 +921,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [
 				{
 					type: "text",
@@ -993,6 +995,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [
 				{
 					type: "text",
@@ -1441,6 +1444,7 @@ export class TurnRecovery {
 		await this.#dropAssistantTurnDurably(assistantMessage);
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -1549,6 +1553,7 @@ export class TurnRecovery {
 
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -1734,6 +1739,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -4022,6 +4028,7 @@ export class TurnRecovery {
 		});
 		this.#host.agent.appendMessage({
 			role: "developer",
+			[kTransientControl]: "continuation",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
