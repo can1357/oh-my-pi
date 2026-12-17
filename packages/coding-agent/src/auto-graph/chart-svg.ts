@@ -5734,8 +5734,10 @@ function refitValueLabels(
 ): CategoryLayout {
 	if (spec.matrix?.length) {
 		const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
-		const missingMembers = names.length > 0 && column.lines.every(line => line.every(isBlankLabel));
-		const missingHeads = Boolean(spec.groups?.length) && column.heads.every(head => head.every(isBlankLabel));
+		const missingMembers = names.some((name, at) => name.trim() !== "" && column.lines[at]!.every(isBlankLabel));
+		const missingHeads =
+			spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
+			false;
 		if (missingMembers || missingHeads) {
 			const fixed = categoryFixedParts(spec);
 			const room = Math.max(0, column.width - fixed.badges - fixed.matrix);
@@ -5770,8 +5772,10 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
-	const missingMembers = names.length > 0 && lines.every(line => line.every(isBlankLabel));
-	const missingHeads = Boolean(spec.groups?.length) && column.heads.every(head => head.every(isBlankLabel));
+	const missingMembers = names.some((name, at) => name.trim() !== "" && lines[at]!.every(isBlankLabel));
+	const missingHeads =
+		spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
+		false;
 	if (missingMembers || missingHeads) {
 		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
 		requireChartWidth(
@@ -6057,7 +6061,8 @@ function fitMiddleText(content: string, width: number, size: number): string {
 	if (measure(content, size) <= width) return content;
 	let chars = content.length;
 	while (chars > 1 && measure(clipMiddle(content, chars), size) > width) chars--;
-	return clipMiddle(content, chars);
+	const middle = clipMiddle(content, chars);
+	return measure(middle, size) <= width ? middle : fitText(content, width, size);
 }
 
 function token(name: string): string {

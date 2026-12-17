@@ -2219,6 +2219,76 @@ describe("chart width", () => {
 		}
 	});
 
+	it("allows intentionally nameless total bands in grouped stacked charts", () => {
+		const table = analyzeTable(
+			["Service", "Setup", "Work", "Cleanup", "Total"],
+			[
+				["Production Alpha", "100 ms", "300 ms", "200 ms", "600 ms"],
+				["Production Bravo", "150 ms", "400 ms", "250 ms", "800 ms"],
+				["Staging Alpha", "120 ms", "350 ms", "230 ms", "700 ms"],
+				["Staging Bravo", "180 ms", "450 ms", "270 ms", "900 ms"],
+				["Other", "20000 ms", "25000 ms", "15000 ms", "60000 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		expect(spec.groups?.some(group => group.name === "")).toBe(true);
+		for (const width of [720, 1300, 5000]) {
+			const svg = renderChartSvg(spec, { width });
+			expect(svg).toContain("Production");
+			expect(svg).toContain("Other");
+		}
+	});
+
+	it("rejects a diverging viewport that drops one row's identifier", () => {
+		const table = analyzeTable(
+			["Scenario", "Status", "Change"],
+			[
+				["Alpha", "ok", "-100"],
+				["Bravo", "FAIL", "-50"],
+				["Charlie", "ok", "-20"],
+				["Delta", "FAIL", "30"],
+			],
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		for (const width of [366, 720]) {
+			const svg = renderChartSvg(spec, { width });
+			for (const name of ["Alpha", "Bravo", "Charlie", "Delta"]) expect(svg).toContain(`>${name}</text>`);
+		}
+	});
+
+	it("bounds share legend labels when the name budget is narrower than a middle clip", () => {
+		const names = ["Alpha worker pool", "Bravo worker pool", "Charlie worker pool", "Delta worker pool"];
+		const table = analyzeTable(
+			["Category", "Count"],
+			names.map((name, at) => [name, String((at + 1) * 100)]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			series: base.series.map(entry => ({
+				...entry,
+				points: entry.points.map(point =>
+					point ? { ...point, text: "1,234,567,890,123,456,789,012,345" } : point,
+				),
+			})),
+		};
+		const wide = renderChartSvg(spec);
+		for (const name of names) expect(wide).toContain(`>${name}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const labels = [...svg.matchAll(/<text x="28" y="[\d.]+" fill="var\(--fg\)">([^<]*)<\/text>/g)].map(
+			([, content]) => content!,
+		);
+		expect(labels).toHaveLength(4);
+		for (const label of labels) {
+			expect(label.endsWith("…")).toBe(true);
+			expect(label.length).toBeLessThanOrEqual(3);
+		}
+	});
+
 	it("fits an interior line peak callout to the narrow plot", () => {
 		const table = analyzeTable(
 			["Date", "Buffer retained", "Heap retained"],
