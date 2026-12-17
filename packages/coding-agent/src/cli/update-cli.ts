@@ -1398,6 +1398,14 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
+ * omp update sets HOMEBREW_NO_ASK=1 in the brew child's environment. Homebrew 7.0.17 reads that variable to turn off
+ * its confirmation prompt on upgrade and reinstall. Homebrew 5.1.0 has no HOMEBREW_NO_ASK: it asks only when HOMEBREW_ASK
+ * is set, so the overlay does nothing there. The flag is not passed in argv: 5.1.0 defines `--ask` but no `--yes` for
+ * upgrade and reinstall, and its option parser rejects unknown options. Homebrew 7.0.12 prompts only when the plan
+ * includes dependencies or dependants. `reinstall` asks under that condition, and `upgrade` asks when the plan includes
+ * packages beyond the named formula. A TTY is necessary but not sufficient. The #12489 diagnosis stays tentative, and
+ * whether the brew prompt hangs it is unverified.
+ *
  * On macOS, running sessions still need their original executable path for TCC.
  * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
  * and forced same-version reinstalls can still remove a running executable.
@@ -1405,7 +1413,11 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 export function buildHomebrewUpdateEnv(
 	base: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+	return {
+		...base,
+		HOMEBREW_NO_ASK: "1",
+		...(process.platform === "darwin" ? { HOMEBREW_NO_INSTALL_CLEANUP: "1" } : {}),
+	};
 }
 
 interface HomebrewInventory {
