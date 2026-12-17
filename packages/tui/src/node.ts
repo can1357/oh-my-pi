@@ -51,6 +51,7 @@ export interface UiHandlers {
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
+	onHold?: (event: Extract<UiEvent, { type: "hold" }>) => void;
 	onFocus?: (event: Extract<UiEvent, { type: "focus" }>) => void;
 	/** Any UI event not taken by a typed handler on the same node. */
 	onEvent?: (event: UiEvent) => void;
@@ -70,6 +71,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onEdit: true,
 	onUndo: true,
 	onSend: true,
+	onHold: true,
 	onFocus: true,
 	onEvent: true,
 	onKey: true,
