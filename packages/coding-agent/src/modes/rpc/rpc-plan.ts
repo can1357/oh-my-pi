@@ -70,6 +70,8 @@ interface ToolPresentation {
 	enabled: string[];
 	mounted: string[];
 	registered: string[];
+	/** The transcript plan mode belongs to: a failed restore after a switch moves plan mode to the new one explicitly. */
+	sessionId: string;
 }
 
 export class RpcPlanController {
@@ -140,6 +142,7 @@ export class RpcPlanController {
 			enabled: enabled.filter(name => !isMCPToolName(name)),
 			mounted: session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
 			registered: session.getAllToolNames(),
+			sessionId,
 		};
 
 		// Plan state lands before the tool set: it decides how `propose` is presented.
@@ -179,10 +182,10 @@ export class RpcPlanController {
 	async #exit(approvedPlanFilePath?: string): Promise<void> {
 		const wasPlanning = this.#session.getPlanModeState()?.enabled === true;
 		const sessionId = this.#session.sessionManager.getSessionId();
-		await this.#reset();
+		const left = await this.#reset();
 		// A session switch during the restore moved to a transcript this exit does not belong to.
 		if (this.#session.sessionManager.getSessionId() !== sessionId) return;
-		if (wasPlanning || approvedPlanFilePath) {
+		if (left && wasPlanning) {
 			this.#session.sessionManager.appendModeChange(
 				"none",
 				approvedPlanFilePath ? { approvedPlanFilePath } : undefined,
@@ -190,28 +193,46 @@ export class RpcPlanController {
 		}
 	}
 
-	/** Leaves plan mode without journaling: closes an open approval and restores the prior tool set. */
-	async #reset(): Promise<void> {
+	/**
+	 * Leaves the plan mode this controller entered, without journaling: closes an open approval and restores the prior tool set.
+	 *
+	 * @returns whether there was such plan mode to leave
+	 */
+	async #reset(): Promise<boolean> {
 		const session = this.#session;
-		const state = session.getPlanModeState();
 		const previous = this.#previousTools;
 		this.#epoch++;
+		// Plan mode this controller did not enter (`--plan-yolo`) belongs to its owner, which restores its own tools.
+		if (!previous) return false;
+		const state = session.getPlanModeState();
 		this.#review?.abort();
 		session.setPlanProposalHandler(null);
 		session.setPlanModeState(undefined);
-		if (!previous) return;
 
 		// This exit owns the snapshot from here on, so an entry after it saves its own and keeps it.
 		this.#previousTools = undefined;
 		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
 		this.#restoring = restoring;
-		// A failed restore keeps plan mode, its guard and the saved tool set, so leaving can be retried.
-		// Entries wait for the restore to settle, so none can have replaced them yet.
+		// A failed restore leaves the plan tools on, so plan mode and its guard on `write` stay with them and leaving
+		// can be retried. Entries wait for the restore to settle, so none can have replaced them yet.
 		try {
 			await restoring;
+			return true;
 		} catch (error) {
-			this.#previousTools = previous;
-			session.setPlanModeState(state);
+			const sessionId = session.sessionManager.getSessionId();
+			if (sessionId === previous.sessionId) {
+				session.setPlanModeState(state);
+			} else {
+				// After a session switch the new transcript starts its own plan mode on its own plan file, and journals it.
+				session.setPlanModeState({
+					enabled: true,
+					planFilePath: DEFAULT_PLAN_FILE_URL,
+					workflow: state?.workflow ?? "parallel",
+					reentry: false,
+				});
+				session.sessionManager.appendModeChange("plan", { planFilePath: DEFAULT_PLAN_FILE_URL });
+			}
+			this.#previousTools = { ...previous, sessionId };
 			session.setPlanProposalHandler(this.#onProposal);
 			throw error;
 		} finally {

@@ -1181,12 +1181,13 @@ describe("/plan in text-mode hosts", () => {
 			planYolo?: boolean;
 			disabled?: boolean;
 			noPlanMode?: boolean;
+			planning?: boolean;
 		} = {},
 	) {
 		const { runtime: base, session, output } = createRuntime();
 		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
 		const switches: boolean[] = [];
-		let planning = false;
+		let planning = options.planning === true;
 		Object.assign(session, {
 			restrictToolNames: options.restrict === true,
 			planYoloConfigured: options.planYolo === true,
@@ -1230,6 +1231,13 @@ describe("/plan in text-mode hosts", () => {
 		const { runtime, output, switches } = planRuntime(options);
 		expect(await run("/plan on", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain(reason);
+		expect(switches).toEqual([]);
+	});
+
+	it("leaves --plan-yolo's plan mode to its own approval", async () => {
+		const { runtime, output, switches } = planRuntime({ planYolo: true, planning: true });
+		expect(await run("/plan off", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("--plan-yolo");
 		expect(switches).toEqual([]);
 	});
 

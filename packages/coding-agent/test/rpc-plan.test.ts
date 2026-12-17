@@ -43,6 +43,7 @@ describe("RPC plan mode", () => {
 			holdActivation?: boolean;
 			holdContext?: boolean;
 			holdRestore?: boolean;
+			writeDisabled?: boolean;
 		} = {},
 	) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-plan-"));
@@ -53,7 +54,7 @@ describe("RPC plan mode", () => {
 		let referencePath: string | undefined;
 		let referenceSent = false;
 		let awaitsUser = false;
-		let tools = ["read", "write", "bash"];
+		let tools = options.writeDisabled ? ["read", "bash"] : ["read", "write", "bash"];
 		let failRestore = options.failRestore === true;
 		let reconcile: (() => Promise<void>) | undefined;
 		// Held steps stay pending until the test releases them.
@@ -155,6 +156,7 @@ describe("RPC plan mode", () => {
 
 		return {
 			controller,
+			session,
 			journal: () => sessionManager.getBranch().flatMap(entry => (entry.type === "mode_change" ? [entry.mode] : [])),
 			lastJournal: () => sessionManager.getBranch().findLast(entry => entry.type === "mode_change"),
 			planPath,
@@ -316,6 +318,45 @@ describe("RPC plan mode", () => {
 		await controller.setEnabled(false);
 		expect(planning()).toBe(false);
 		expect(tools()).toEqual(["read", "write", "bash"]);
+	});
+
+	test("a session switch whose tool restore fails keeps plan mode's write guard, journaled in the new transcript", async () => {
+		const { controller, planning, tools, handler, journal, switchTranscript, reconcileSwitch } = await setup({
+			writeDisabled: true,
+			failRestore: true,
+		});
+		await controller.setEnabled(true);
+		expect(tools()).toEqual(["read", "bash", "write"]);
+		await switchTranscript();
+		await expect(reconcileSwitch()).rejects.toThrow("system prompt rebuild failed");
+
+		// The plan tools are still on, `write` included, so plan mode stays on to guard it and the new journal says so.
+		expect(tools()).toEqual(["read", "bash", "write"]);
+		expect(planning()).toBe(true);
+		expect(handler()).toBeDefined();
+		expect(journal()).toEqual(["plan"]);
+
+		// Leaving retries the restore and takes the plan-granted `write` away again.
+		await controller.setEnabled(false);
+		expect(planning()).toBe(false);
+		expect(tools()).toEqual(["read", "bash"]);
+		expect(journal()).toEqual(["plan", "none"]);
+	});
+
+	test("leaves plan mode it did not enter, such as --plan-yolo's, to its owner across a session switch", async () => {
+		const { controller, session, planning, tools, handler, journal, switchTranscript, reconcileSwitch } =
+			await setup();
+		const owner: PlanProposalHandler = async () => ({ content: [] });
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md", workflow: "parallel" });
+		session.setPlanProposalHandler(owner);
+
+		await switchTranscript();
+		await reconcileSwitch();
+		await controller.setEnabled(false);
+		expect(planning()).toBe(true);
+		expect(handler()).toBe(owner);
+		expect(tools()).toEqual(["read", "write", "bash"]);
+		expect(journal()).toEqual([]);
 	});
 
 	test("a session switch during the plan tool switch restores the tools and journals nothing in the new transcript", async () => {

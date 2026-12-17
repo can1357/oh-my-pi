@@ -136,6 +136,8 @@ function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
 	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
 }
 
+const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
+
 /**
  * Why a text-mode host cannot enter plan mode now, or `undefined` when it can.
  *
@@ -147,7 +149,7 @@ function planModeRefusal(
 ): string | undefined {
 	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
 	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
-	if (session.planYoloConfigured) return "Plan mode is unavailable in a --plan-yolo session.";
+	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
 	// Plan mode ends with `propose`, which a --no-tools session does not register.
 	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
 	if (session.getGoalModeState()) return "Exit goal mode first.";
@@ -375,12 +377,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (verb === "off") enable = false;
 			else if (args === "") enable = !planning;
 
-			// Entering checks what the TUI checks; leaving always works.
+			// Entering checks what the TUI checks; leaving works unless `--plan-yolo` owns the plan mode.
 			if (enable && !planning) {
 				const refusal = planModeRefusal(session);
 				if (refusal) return usage(refusal, runtime);
 				await setPlanMode(true);
 			} else if (!enable && planning) {
+				// `--plan-yolo` leaves plan mode on its own approval and restores the tools it saved.
+				if (session.planYoloConfigured) return usage(PLAN_YOLO_REFUSAL, runtime);
 				await setPlanMode(false);
 			}
 
