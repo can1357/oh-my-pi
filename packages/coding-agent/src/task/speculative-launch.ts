@@ -69,8 +69,20 @@ export class BatchArgsScanner {
 		return this.#malformed;
 	}
 
-	/** Scan the streamed buffer; a buffer that does not extend the previous one restarts the scan. */
-	feed(raw: string): void {
+	/**
+	 * Scan deltas between launch boundaries. A seeded or queued snapshot can
+	 * contain more than the current delta. Even when lengths line up, a rewrite
+	 * can change earlier arguments, so verify before exposing a new item or context.
+	 */
+	feed(raw: string, delta?: string): void {
+		if (raw === this.#raw) return;
+		if (delta && this.#raw.length + delta.length === raw.length && !this.#malformed) {
+			const count = this.#items.length;
+			const context = this.#context;
+			this.append(delta);
+			if (!this.#malformed && count === this.#items.length && context === this.#context) return;
+			if (raw === this.#raw) return;
+		}
 		if (!raw.startsWith(this.#raw)) this.#reset();
 		this.#raw = raw;
 		this.#scan(raw.slice(this.#pos));
@@ -220,10 +232,10 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		this.#options = options;
 	}
 
-	update(toolCall: AgentToolCall, partialJson?: string): void {
+	update(toolCall: AgentToolCall, partialJson?: string, delta?: string): void {
 		if (this.#closed || this.#halted || partialJson === undefined) return;
 		const scanner = this.#scanner;
-		scanner.feed(partialJson);
+		scanner.feed(partialJson, delta);
 		// Items are launchable only once `context` closed before them: every
 		// spawn carries it, and a later `context` would change launched params.
 		const context = scanner.context;

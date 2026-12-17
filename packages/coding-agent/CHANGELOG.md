@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Speculative subagent launches use less CPU while processing large streamed `task` batches ([#23157](https://github.com/can1357/oh-my-pi/pull/23157) by [@zzboat](https://github.com/zzboat)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
