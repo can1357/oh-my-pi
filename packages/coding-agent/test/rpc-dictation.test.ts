@@ -220,21 +220,6 @@ describe("RpcDictationBridge", () => {
 		expect(bridge.active).toBe(false);
 	});
 
-	/** A bridge that gives each capture its own controller, in the order given. */
-	function captureHarness(...controllers: FakeController[]) {
-		const frames: RpcDictationFrame[] = [];
-		const bridge = new RpcDictationBridge(
-			{} as AgentSession,
-			frame => frames.push(frame),
-			() => {
-				const next = controllers.shift();
-				if (!next) throw new Error("No controller left for this capture");
-				return next;
-			},
-		);
-		return { bridge, frames };
-	}
-
 	test("a retry after failed microphone cleanup releases the capture only once disposal succeeds", async () => {
 		const controller = new FakeController();
 		let cleanupFails = true;
@@ -254,28 +239,6 @@ describe("RpcDictationBridge", () => {
 		bridge.cancel();
 		expect(bridge.active).toBe(false);
 		expect(frames.at(-1)).toEqual(end("retry", ""));
-	});
-
-	test("cancel ends a capture without transcribing it, drops its text and frees the slot", async () => {
-		const dropped = new FakeController();
-		const next = new FakeController();
-		const { bridge, frames } = captureHarness(dropped, next);
-		await bridge.start("dropped");
-		dropped.target.commitVolatileText("said");
-		dropped.callbacks.showWarning("warning before cancel");
-		bridge.cancel();
-		// Closed without a flush, and the terminal frame holds none of what was said and no error.
-		expect(dropped).toMatchObject({ disposed: true, stopped: false });
-		expect(frames.at(-1)).toEqual(end("dropped", ""));
-		expect(bridge.active).toBe(false);
-		// Nothing is left to cancel or stop, and a late callback of the dropped capture is ignored.
-		bridge.cancel();
-		expect(await bridge.stop()).toEqual({ text: "" });
-		dropped.target.commitVolatileText("late");
-		expect(frames.filter(frame => frame.type === "dictation_end")).toHaveLength(1);
-		await bridge.start("next");
-		expect(bridge.active).toBe(true);
-		expect(next.state).toBe("recording");
 	});
 
 	test("rejects malformed or oversized capture IDs without opening a capture", async () => {
@@ -457,7 +420,15 @@ const LIVE_AGENT = path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts");
 
 /** Spawns the live RPC agent fixture; `await using` kills it and removes its directory. */
 async function rpcHarness(
-	options: { slow?: boolean; fail?: boolean; failDispose?: boolean; gatedStop?: boolean; disabled?: boolean } = {},
+	options: {
+		slow?: boolean;
+		fail?: boolean;
+		failDispose?: boolean;
+		gatedStop?: boolean;
+		disabled?: boolean;
+		warn?: boolean;
+		lateCallback?: boolean;
+	} = {},
 ) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-dictation-"));
 	const child = Bun.spawn([process.execPath, LIVE_AGENT], {
@@ -471,6 +442,8 @@ async function rpcHarness(
 			RPC_FAIL_DICTATION_DISPOSE: options.failDispose ? "1" : "",
 			RPC_GATED_DICTATION_STOP: options.gatedStop ? "1" : "",
 			RPC_DISABLE_DICTATION: options.disabled ? "1" : "",
+			RPC_WARN_DICTATION: options.warn ? "1" : "",
+			RPC_LATE_DICTATION_CALLBACK: options.lateCallback ? "1" : "",
 		},
 		stdin: "pipe",
 		stdout: "pipe",
@@ -662,13 +635,13 @@ describe("dictation over RPC", () => {
 	}, 60_000);
 
 	test("dictation_cancel drops the capture without a transcript, and the next start works", async () => {
-		await using h = await rpcHarness();
+		await using h = await rpcHarness({ warn: true, lateCallback: true });
 		const cancelled = (id: string) => ({ id, type: "response", command: "dictation_cancel", success: true });
 		// Nothing active: a no-op that succeeds.
 		expect(await h.command("idle", CANCEL)).toEqual(cancelled("idle"));
 		expect(h.frames.some(frame => String(frame.type).startsWith("dictation_"))).toBe(false);
 		await h.command("start", start("dropped"));
-		// Success and no data: there is no text.
+		// Success and no data: there is no text, and a warning raised before cancel is cleared.
 		expect(await h.command("cancel", CANCEL)).toEqual(cancelled("cancel"));
 		expect(h.ends("dropped")).toEqual([end("dropped", "")]);
 		// The fake controller was closed while still recording: it was never asked to flush.
@@ -676,6 +649,11 @@ describe("dictation over RPC", () => {
 		expect(await h.command("stop", STOP)).toMatchObject(ok({ text: "" }));
 		expect(await h.command("restart", start("next"))).toMatchObject(ok());
 		expect(await h.command("stop-next", STOP)).toMatchObject(ok({ text: "hello world" }));
+		// A late callback from the disposed capture was ignored and emitted no second end frame.
+		expect(h.ends("dropped")).toEqual([end("dropped", "")]);
+		expect(h.frames.filter(frame => frame.type === "dictation_transcript" && frame.captureId === "dropped")).toEqual([
+			transcript("dropped", "hello"),
+		]);
 	}, 60_000);
 
 	test("cancel fails while a session change is already flushing dictation, and the flush still finishes", async () => {
