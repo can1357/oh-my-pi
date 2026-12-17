@@ -160,6 +160,20 @@ describe("Hopscotch provider support", () => {
 		expect(await serializedModelId(model!, Effort.High)).toBe(id);
 	});
 
+	test("a row drops the reference host's hosted tools and output-cap suppression", async () => {
+		const chat = { endpoint_families: ["chat_completions"] };
+		const models = await discover([row("google-aistudio/gemini-4-neon", chat), row("openai/gpt-6-luna", chat)]);
+
+		expect(models.map(model => model.id).sort()).toEqual(["google-aistudio/gemini-4-neon", "openai/gpt-6-luna"]);
+		for (const model of models) {
+			expect(model.omitMaxOutputTokens).toBeUndefined();
+			expect(model.webSearch).toBeUndefined();
+			expect(model.webSearchModel).toBeUndefined();
+			expect(model.hostedImage).toBeUndefined();
+			expect(model.imageModel).toBeUndefined();
+		}
+	});
+
 	test("switching keys against one cache DB never reads the previous key's roster", async () => {
 		const first = await discover([row("z-ai/glm-5.3")], "key-a");
 		expect(first.map(model => model.id)).toEqual(["z-ai/glm-5.3"]);
