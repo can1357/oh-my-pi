@@ -7,7 +7,7 @@
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
 ### Changed
 
-- `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` no longer reach the `pi-utils` root through their imports, so RPC hosts can bundle them for Node without `bun:sqlite` or `bun:ffi`.
+- `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` no longer reach the `pi-utils` root through their imports, so RPC hosts can bundle them for Node without `bun:sqlite` or `bun:ffi` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
 
 ### Fixed
