@@ -2405,6 +2405,25 @@ describe("RelayBridge downloads", () => {
 		expect(events(worker, "OMP.download")).toEqual([]);
 	});
 
+	it("delivers the end of a download Chrome resumed after an interruption", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(5, { state: "interrupted", bytesReceived: 4 }) });
+		// Chrome resumes the same item, so it runs and ends a second time.
+		await fromExt(bridge, ext, { t: "download", download: item(5, { bytesReceived: 4 }) });
+		const ended = item(5, { state: "complete", filename: "/d/export.csv", bytesReceived: 8 });
+		await fromExt(bridge, ext, { t: "download", download: ended });
+		await fromExt(bridge, ext, { t: "download", download: { ...ended, fileSize: 8 } });
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([
+			{ download: { state: "in_progress" } },
+			{ download: { state: "interrupted" } },
+			{ download: { state: "in_progress" } },
+			{ download: { state: "complete", filename: "/d/export.csv" } },
+		]);
+	});
+
 	it("drops a held download once it outlives the hold when the tab is adopted with no intervening event", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
 		await openPage(bridge, ext, 1);

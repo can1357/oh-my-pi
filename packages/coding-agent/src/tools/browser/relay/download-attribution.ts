@@ -150,6 +150,12 @@ export class DownloadAttributor {
 		return true;
 	}
 
+	/** Item `itemKey` is running. Chrome can resume an interrupted download, and the end that follows is a new one. */
+	running(itemKey: string): void {
+		const entry = this.#owners.get(itemKey);
+		if (entry) entry.finishedAt = undefined;
+	}
+
 	/**
 	 * Whose a download is. A page's report names its tab, or the driven tab that opened it. Otherwise the download
 	 * must come from an armed driven tab: its referrer or URL on the site of that tab's document, one of its frames,
