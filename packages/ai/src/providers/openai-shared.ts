@@ -535,6 +535,11 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 			reportedCost = creditsCharge + upstreamCost;
 		}
 	}
+	applyReportedUsageCost(usage, reportedCost);
+}
+
+/** Replace an estimate with a valid total while keeping the cost components additive. */
+export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): void {
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
 
 	const estimatedCost = usage.cost.total;
