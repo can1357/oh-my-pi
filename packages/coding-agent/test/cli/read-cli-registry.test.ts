@@ -23,6 +23,10 @@ describe("readNeedsModelRegistry", () => {
 			"a YouTube question naming an h:mm:ss timestamp after an ordinary URL",
 			"https://example.com;https://youtu.be/jNQXAC9IVRw?q=What at 1:23:45",
 		],
+		[
+			"YouTube questions whose clip windows only clash when the list is parsed as one URL",
+			"https://youtu.be/jNQXAC9IVRw?t=90&q=A;https://youtu.be/dQw4w9WgXcQ?start=0&end=30&q=B",
+		],
 	])("loads the registry for %s", (_name, readPath) => {
 		expect(readNeedsModelRegistry(readPath, true)).toBe(true);
 	});

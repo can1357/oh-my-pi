@@ -49,9 +49,18 @@ const SKILL_URL_RE = /skill:\/\//i;
  * loading the registry (which may refresh provider catalogs) would only make requests.
  */
 export function readNeedsModelRegistry(readPath: string, fetchEnabled: boolean): boolean {
+	// A clip window the parser rejects still names a video question; the read reports it. The whole of a `;`
+	// list parses as its first URL with later parts' parameters, so its window may clash where no part's does.
+	const asksVideoUrlQuestion = (entry: string) => {
+		try {
+			return splitVideoUrlQuestionTarget(entry) !== null;
+		} catch {
+			return true;
+		}
+	};
 	const asksQuestion = (entry: string) =>
 		splitImageQuestionTarget(expandFileUrlTarget(entry)).question !== undefined ||
-		(fetchEnabled && splitVideoUrlQuestionTarget(entry) !== null);
+		(fetchEnabled && asksVideoUrlQuestion(entry));
 	const readsXUrl = (entry: string) => {
 		if (!fetchEnabled) return false;
 		try {
