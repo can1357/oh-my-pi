@@ -5,6 +5,7 @@
 ### Added
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved, or a later wait could take the same file again ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
