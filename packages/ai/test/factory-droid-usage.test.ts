@@ -5,6 +5,7 @@ import type { UsageFetchContext, UsageReport } from "../src/usage";
 import {
 	factoryDroidRankingStrategy as strategy,
 	factoryDroidUsageProvider,
+	parseFactoryDroidSubscriptionUsage,
 	parseFactoryDroidUsage,
 } from "../src/usage/factory-droid";
 
@@ -121,6 +122,160 @@ describe("parseFactoryDroidUsage", () => {
 	});
 });
 
+describe("parseFactoryDroidSubscriptionUsage", () => {
+	const START_MS = Date.parse("2026-12-01T08:00:00.000Z");
+	const END_MS = Date.parse("2027-01-01T07:59:59.999Z");
+
+	it("maps per-user monthly credit caps on enterprise plans whose org allowance is unlimited", () => {
+		const payload = {
+			usage: {
+				startDate: START_MS,
+				endDate: END_MS,
+				standard: {
+					basicAllowance: Number.MAX_SAFE_INTEGER,
+					totalAllowance: Number.MAX_SAFE_INTEGER,
+					orgOverageLimit: Number.MAX_SAFE_INTEGER,
+					userTokens: 42_000_000,
+					orgTotalTokensUsed: 120_000_000,
+					orgOverageUsed: 0,
+					usedRatio: 0,
+					userLimit: 210_000_000,
+				},
+				premium: {
+					basicAllowance: Number.MAX_SAFE_INTEGER,
+					totalAllowance: Number.MAX_SAFE_INTEGER,
+					orgOverageLimit: Number.MAX_SAFE_INTEGER,
+					userTokens: 0,
+					orgTotalTokensUsed: 0,
+					orgOverageUsed: 0,
+					usedRatio: 0,
+				},
+			},
+			source: "refresh",
+		};
+		const report = parseFactoryDroidSubscriptionUsage(payload, START_MS + 10_000);
+		expect(report?.limits.map(entry => entry.id)).toEqual(["factory-droid:standard:monthly"]);
+		const standard = limit(report, "standard:monthly");
+		expect(standard?.label).toBe("Standard credits");
+		expect(standard?.amount).toEqual({
+			used: 42_000_000,
+			limit: 210_000_000,
+			remaining: 168_000_000,
+			usedFraction: 0.2,
+			remainingFraction: 0.8,
+			unit: "credits",
+		});
+		expect(standard?.status).toBe("ok");
+		expect(standard?.window).toEqual({
+			id: "standard-monthly",
+			label: "Monthly",
+			durationMs: END_MS - START_MS,
+			resetsAt: END_MS,
+		});
+	});
+
+	it("marks zero and exceeded per-user caps as exhausted", () => {
+		const blocked = parseFactoryDroidSubscriptionUsage({
+			usage: {
+				startDate: START_MS,
+				endDate: END_MS,
+				standard: { userTokens: 0, userLimit: 0, totalAllowance: Number.MAX_SAFE_INTEGER },
+			},
+		});
+		expect(limit(blocked, "standard:monthly")).toMatchObject({
+			amount: { used: 0, limit: 0, remaining: 0, usedFraction: 1, remainingFraction: 0, unit: "credits" },
+			status: "exhausted",
+		});
+
+		const overCap = parseFactoryDroidSubscriptionUsage({
+			usage: {
+				startDate: START_MS,
+				endDate: END_MS,
+				standard: { userTokens: 150_000, userLimit: 100_000, totalAllowance: Number.MAX_SAFE_INTEGER },
+			},
+		});
+		expect(limit(overCap, "standard:monthly")).toMatchObject({
+			amount: {
+				used: 150_000,
+				limit: 100_000,
+				remaining: 0,
+				usedFraction: 1,
+				remainingFraction: 0,
+				unit: "credits",
+			},
+			status: "exhausted",
+		});
+	});
+
+	it("falls back to finite organization allowances when no per-user cap is configured", () => {
+		const report = parseFactoryDroidSubscriptionUsage({
+			usage: {
+				startDate: START_MS,
+				endDate: END_MS,
+				// Lagging usedRatio: 0 alongside real orgTotalTokensUsed must still compute used / totalAllowance.
+				standard: {
+					totalAllowance: 10_000_000,
+					orgTotalTokensUsed: 9_500_000,
+					userTokens: 1_000_000,
+					usedRatio: 0,
+				},
+				premium: { totalAllowance: 5_000_000, usedRatio: 0.4 },
+			},
+		});
+		expect(limit(report, "standard:monthly")).toMatchObject({
+			amount: { used: 9_500_000, limit: 10_000_000, remaining: 500_000, usedFraction: 0.95, unit: "credits" },
+			status: "warning",
+		});
+		expect(limit(report, "premium:monthly")).toMatchObject({
+			amount: { limit: 5_000_000, usedFraction: 0.4, remainingFraction: 0.6, unit: "credits" },
+			status: "ok",
+		});
+	});
+
+	it("returns null when every bucket is unlimited or malformed", () => {
+		expect(
+			parseFactoryDroidSubscriptionUsage({
+				usage: {
+					standard: { totalAllowance: Number.MAX_SAFE_INTEGER, userTokens: 0 },
+					premium: { totalAllowance: Number.MAX_SAFE_INTEGER, userTokens: 0 },
+				},
+			}),
+		).toBeNull();
+		expect(parseFactoryDroidSubscriptionUsage({})).toBeNull();
+		expect(parseFactoryDroidSubscriptionUsage("nope")).toBeNull();
+	});
+
+	it("scopes subscription monthly limits to standard models in ranking and block healing", () => {
+		const report = parseFactoryDroidSubscriptionUsage({
+			usage: {
+				startDate: START_MS,
+				endDate: END_MS,
+				standard: { userTokens: 10_000, userLimit: 100_000, totalAllowance: Number.MAX_SAFE_INTEGER },
+			},
+		});
+		if (!report) throw new Error("expected subscription usage report");
+		const standard = { modelId: modelInPool("standard") };
+		const core = { modelId: modelInPool("core") };
+		expect(strategy.scopeLimits?.(report, standard).map(entry => entry.id)).toEqual([
+			"factory-droid:standard:monthly",
+		]);
+		expect(strategy.scopeLimits?.(report, core)).toEqual([]);
+		expect(strategy.findWindowLimits(report, standard)).toMatchObject({
+			primary: undefined,
+			secondary: { id: "factory-droid:standard:monthly", amount: { usedFraction: 0.1 } },
+		});
+		expect(strategy.findWindowLimits(report, core)).toEqual({ primary: undefined, secondary: undefined });
+		expect(strategy.findWindowLimits(report, { modelId: "unknown-model" }).secondary?.id).toBe(
+			"factory-droid:standard:monthly",
+		);
+		const healable = strategy.healableBlockScopes?.(report);
+		expect(healable?.find(entry => entry.blockScope === "pool:standard")?.limits.map(entry => entry.id)).toEqual([
+			"factory-droid:standard:monthly",
+		]);
+		expect(healable?.find(entry => entry.blockScope === "pool:core")?.limits).toEqual([]);
+	});
+});
+
 describe("Factory Droid model quota routing", () => {
 	it("scopes ranking and blocking to the model's billing pool", () => {
 		const fetchedAt = Date.parse("2026-08-07T06:00:00.000Z");
@@ -202,5 +357,78 @@ describe("factoryDroidUsageProvider.fetchUsage", () => {
 	it("treats transient failures and missing tokens as unknown quota", async () => {
 		expect(await fetchUsage("workos-token", { fetch: async () => new Response("busy", { status: 503 }) })).toBeNull();
 		expect(await fetchUsage("", { fetch: async () => Response.json(LIVE_PAYLOAD) })).toBeNull();
+	});
+
+	it("falls back to /api/organization/subscription/usage when token-rate-limit billing is disabled", async () => {
+		const seen: Array<{ url: string; headers: Headers }> = [];
+		const report = await fetchUsage(
+			"workos-token",
+			{
+				fetch: async (url, init) => {
+					const urlStr = String(url);
+					seen.push({ url: urlStr, headers: new Headers(init?.headers) });
+					if (urlStr.endsWith("/api/billing/limits")) {
+						return Response.json({
+							usesTokenRateLimitsBilling: false,
+							hasActiveSubscription: true,
+							overagePreference: "droidCore",
+							canManageOverage: false,
+							extraUsageBalanceCents: 500,
+						});
+					}
+					return Response.json({
+						usage: {
+							startDate: Date.parse("2026-12-01T08:00:00.000Z"),
+							endDate: Date.parse("2027-01-01T07:59:59.999Z"),
+							standard: {
+								totalAllowance: Number.MAX_SAFE_INTEGER,
+								userTokens: 10_000_000,
+								userLimit: 200_000_000,
+							},
+						},
+					});
+				},
+			},
+			{ orgId: "sub-org-1", region: "eu", email: "user@example.com" },
+		);
+		expect(seen.map(call => call.url)).toEqual([
+			"https://api.eu.factory.ai/api/billing/limits",
+			"https://api.eu.factory.ai/api/organization/subscription/usage?useCache=true",
+		]);
+		expect(seen[1]?.headers.get("x-factory-org-id")).toBe("sub-org-1");
+		expect(limit(report, "standard:monthly")?.amount).toMatchObject({
+			used: 10_000_000,
+			limit: 200_000_000,
+			remaining: 190_000_000,
+			usedFraction: 0.05,
+			unit: "credits",
+		});
+		expect(limit(report, "extra-balance")?.amount).toMatchObject({ limit: 5, remaining: 5, unit: "usd" });
+		expect(report?.metadata).toEqual({ email: "user@example.com", orgId: "sub-org-1" });
+	});
+
+	it("keeps the non-rate-limit note when subscription fallback fails or subscription is inactive", async () => {
+		const inactiveCalls: string[] = [];
+		const inactive = await fetchUsage("workos-token", {
+			fetch: async url => {
+				inactiveCalls.push(String(url));
+				return Response.json({ usesTokenRateLimitsBilling: false, hasActiveSubscription: false });
+			},
+		});
+		expect(inactiveCalls).toEqual(["https://api.factory.ai/api/billing/limits"]);
+		expect(inactive?.limits).toEqual([]);
+		expect(inactive?.notes).toHaveLength(1);
+
+		// A 403 on the fallback endpoint must not throw ProviderHttpError after /api/billing/limits succeeded.
+		const forbiddenFallback = await fetchUsage("workos-token", {
+			fetch: async url => {
+				if (String(url).endsWith("/api/billing/limits")) {
+					return Response.json({ usesTokenRateLimitsBilling: false, hasActiveSubscription: true });
+				}
+				return new Response("forbidden", { status: 403 });
+			},
+		});
+		expect(forbiddenFallback?.limits).toEqual([]);
+		expect(forbiddenFallback?.notes).toHaveLength(1);
 	});
 });
