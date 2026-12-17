@@ -6,7 +6,7 @@
 
 ### Added
 
-- Added the Xiaomi MiMo ASR model `mimo-v2.5-asr` on the new `xiaomi-asr` runner API
+- Added the Xiaomi MiMo ASR model `mimo-v2.5-asr` on the new `xiaomi-asr` runner API ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
 - Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
