@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM responses now honor server-reported `usage.cost` for dynamically routed models instead of recording zero cost when catalog pricing is unknown ([#23271](https://github.com/can1357/oh-my-pi/pull/23271) by [@azharpratama](https://github.com/azharpratama)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
