@@ -6061,7 +6061,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.parentTelemetry && subagentAgentIdentity) {
 				const parentTelemetryHandle = resolveTelemetry(
 					options.parentTelemetry,
-					options.parentTelemetry.conversationId ?? options.rootSessionId,
+					options.parentTelemetry.conversationId,
 				);
 				recordHandoff(parentTelemetryHandle, {
 					fromAgent: options.parentTelemetry.agent,
