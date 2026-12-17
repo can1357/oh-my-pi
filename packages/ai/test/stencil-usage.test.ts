@@ -42,7 +42,11 @@ describe("Stencil Cloud usage", () => {
 			["7d", 0.93, "warning"],
 		]);
 		expect(first?.limits[0].window?.resetsAt).toBe(1_900_000_000_000);
-		expect(first?.metadata).toMatchObject({ subscriptionPlan: "omp pass Pro", accountId: "wrk_test" });
+		expect(first?.metadata).toMatchObject({
+			subscriptionPlan: "omp pass Pro",
+			accountId: "wrk_test",
+			pollAfterMs: 15_000,
+		});
 
 		status = 304;
 		const second = await stencilUsageProvider.fetchUsage(params(), { ...ctx, previousReport: first ?? undefined });
@@ -60,6 +64,6 @@ describe("Stencil Cloud usage", () => {
 			["5h", "exhausted", 1_900_000_000_000],
 			["7d", "ok", undefined],
 		]);
-		expect(parseStencilRateLimitHeaders({ "x-ratelimit-remaining": "3" })).toBeNull();
+		expect(parseStencilRateLimitHeaders({ "x-ratelimit-remaining": "3", "stencil-limit-7d-used": "" })).toBeNull();
 	});
 });

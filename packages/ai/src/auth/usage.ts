@@ -545,7 +545,7 @@ export class UsageService implements UsageApi {
 			cached.expiresAt > now &&
 			(interval === null ||
 				cached.expiresAt - now <= Math.max(interval, floor) ||
-				(floor > 0 && cached.value && now - cached.value.fetchedAt < floor))
+				(cached.refreshNotBefore ?? 0) > now)
 		) {
 			return cached.value;
 		}
@@ -596,9 +596,13 @@ export class UsageService implements UsageApi {
 				// before the interval, so refresh times decorrelate within a few cycles
 				// and a poller on that interval always finds the report stale.
 				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
+				const hint = report.metadata?.pollAfterMs;
+				const pollFloor = typeof hint === "number" && Number.isFinite(hint) ? Math.max(floor, hint) : floor;
+				const completedAt = Date.now();
 				this.#deps.cache.set(cacheKey, {
 					value: report,
-					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
+					expiresAt: completedAt + Math.max(pollFloor, ttlMs * (1 - Math.random() * 0.25)),
+					refreshNotBefore: pollFloor > 0 ? completedAt + pollFloor : undefined,
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -806,7 +810,7 @@ export class UsageService implements UsageApi {
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
-		this.#deps.cache.set(cacheKey, { value: merged, expiresAt });
+		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, refreshNotBefore: priorEntry?.refreshNotBefore });
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return true;
 	}

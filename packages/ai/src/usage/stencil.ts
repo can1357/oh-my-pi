@@ -29,10 +29,12 @@ const WINDOWS = {
 
 type WindowId = keyof typeof WINDOWS;
 
-/** Cloud's own `state` per window; it judges the warning threshold. */
-const STATES: Readonly<Record<string, UsageStatus>> = { ok: "ok", warning: "warning", exhausted: "exhausted" };
-
-function windowLimit(id: WindowId, usedFraction: number, resetsAt: number | undefined, state?: unknown): UsageLimit {
+function windowLimit(
+	id: WindowId,
+	usedFraction: number,
+	resetsAt: number | undefined,
+	state?: UsageStatus,
+): UsageLimit {
 	const config = WINDOWS[id];
 	const used = Math.max(0, usedFraction);
 	return {
@@ -53,7 +55,7 @@ function windowLimit(id: WindowId, usedFraction: number, resetsAt: number | unde
 			remainingFraction: Math.max(0, 1 - used),
 			unit: "percent",
 		},
-		status: (typeof state === "string" ? STATES[state] : undefined) ?? usageStatus(used),
+		status: state ?? usageStatus(used),
 	};
 }
 
@@ -63,8 +65,9 @@ export function parseStencilRateLimitHeaders(headers: Record<string, string>, no
 	let id: WindowId;
 	for (id in WINDOWS) {
 		const raw = headers[`stencil-limit-${id}-used`];
+		if (!raw?.trim()) continue;
 		const used = Number(raw);
-		if (raw === undefined || !Number.isFinite(used)) continue;
+		if (!Number.isFinite(used)) continue;
 		limits.push(windowLimit(id, used, parsePositiveTimestamp(headers[`stencil-limit-${id}-reset`])));
 	}
 	if (limits.length === 0) return null;
@@ -81,12 +84,14 @@ function parseUsageBody(payload: unknown, endpoint: string, etag: string | null,
 			if (!isRecord(window) || typeof window.usedFraction !== "number" || !Number.isFinite(window.usedFraction)) {
 				continue;
 			}
-			limits.push(windowLimit(id, window.usedFraction, parsePositiveTimestamp(window.resetsAt), window.state));
+			// Cloud chooses the warning threshold for polled windows.
+			const state = window.state;
+			const status = state === "ok" || state === "warning" || state === "exhausted" ? state : undefined;
+			limits.push(windowLimit(id, window.usedFraction, parsePositiveTimestamp(window.resetsAt), status));
 		}
 	}
 	const plan = isRecord(payload.plan) ? payload.plan : {};
-	const pollAfter =
-		typeof payload.pollAfter === "number" && payload.pollAfter > 0 ? payload.pollAfter * 1000 : undefined;
+	const pollAfterMs = typeof payload.pollAfter === "number" ? payload.pollAfter * 1000 : 0;
 	return {
 		provider: STENCIL_PROVIDER,
 		fetchedAt: now,
@@ -95,7 +100,7 @@ function parseUsageBody(payload: unknown, endpoint: string, etag: string | null,
 		metadata: {
 			endpoint,
 			...(etag && { etag }),
-			pollAfterMs: pollAfter ?? DEFAULT_POLL_AFTER_MS,
+			pollAfterMs: pollAfterMs > 0 && Number.isFinite(pollAfterMs) ? pollAfterMs : DEFAULT_POLL_AFTER_MS,
 			...(typeof payload.workspaceId === "string" && { accountId: payload.workspaceId }),
 			...(typeof plan.name === "string" && plan.status !== "none" && { subscriptionPlan: plan.name }),
 			...(typeof plan.status === "string" && { planStatus: plan.status }),
@@ -123,7 +128,7 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 			},
 			signal: params.signal,
 		});
-		if (response.status === 304 && previous) return { ...previous, fetchedAt: Date.now() };
+		if (response.status === 304 && previous && etag) return { ...previous, fetchedAt: Date.now() };
 		if (!response.ok) {
 			throwOnUsageAuthFailure(response, "Stencil Cloud");
 			if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
@@ -143,7 +148,7 @@ export const stencilUsageProvider: UsageProvider = {
 	// Cloud caches the gauges for `pollAfter` seconds; polling faster only revalidates the same answer.
 	minRefreshIntervalMs: DEFAULT_POLL_AFTER_MS,
 	fetchUsage: fetchStencilUsage,
-	parseRateLimitHeaders: headers => parseStencilRateLimitHeaders(headers),
+	parseRateLimitHeaders: parseStencilRateLimitHeaders,
 	supports: params =>
 		params.provider === STENCIL_PROVIDER &&
 		Boolean(params.credential.type === "oauth" ? params.credential.accessToken : params.credential.apiKey),
