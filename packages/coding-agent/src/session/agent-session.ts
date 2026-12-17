@@ -13012,6 +13012,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		// A user-authored steer or follow-up consumed into the live run revokes the accepted
+		// silent settle (#22876 review): the run's final stop may now be the reply to this
+		// human message, so it must keep normal empty/thinking-only recovery instead of being
+		// discarded as a caller-authorized terminal stop. Extension steer paths are untouched.
+		this.#recovery.setAcceptTerminalEmptyStop(false);
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -13818,7 +13823,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+			});
 			return outcome.sessionClaimed;
 		}
 

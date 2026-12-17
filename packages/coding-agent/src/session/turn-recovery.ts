@@ -1480,6 +1480,18 @@ export class TurnRecovery {
 			return false;
 		}
 
+		// A caller-authorized silent settle (e.g. a notification-only extension wake) must
+		// not trip the thinking-only retry either: the judge never runs on it and the
+		// reminder below would coerce a filler reply. Same contract as the empty-stop
+		// guard's accepted-terminal branch; a pure empty stop is already consumed there,
+		// so only a signed thinking-only stop reaches this branch.
+		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
+			this.#acceptTerminalEmptyStopForPrompt = false;
+			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			this.#unexpectedStopRetryCount = 0;
+			return false;
+		}
+
 		const text = assistantMessage.content
 			.filter((content): content is TextContent => content.type === "text")
 			.map(content => content.text)

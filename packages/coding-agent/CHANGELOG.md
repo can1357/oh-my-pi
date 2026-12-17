@@ -4,6 +4,7 @@
 
 ## [19.8.0] - 2026-12-17
 
+- `pi.sendMessage` accepts `acceptTerminalEmptyStop` so caller-authorized notification wakes (`triggerTurn`, `nextTurn`, or `aside`) can settle silently: an empty or thinking-only `stop` no longer triggers empty-stop or unexpected-stop recovery. An accepted settle prunes the wake message and its turn, and the authorization is revoked when a user-authored steer or follow-up is consumed into the run so human replies keep normal recovery ([#22876](https://github.com/can1357/oh-my-pi/pull/23232)).
 ### Added
 
 - Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.
