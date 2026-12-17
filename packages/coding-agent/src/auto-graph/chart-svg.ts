@@ -3079,11 +3079,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	const fixed = categoryFixedParts(spec);
 	requireChartWidth(
 		spec.width,
-		spec.width -
-			labelLimit +
-			fixed.badges +
-			fixed.matrix +
-			(heat ? Math.max(MIN_LABEL_COLUMN, groupedLabelMinimum(spec)) : MIN_LABEL_COLUMN),
+		spec.width - labelLimit + fixed.badges + fixed.matrix + Math.max(MIN_LABEL_COLUMN, groupedLabelMinimum(spec)),
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
@@ -5624,7 +5620,10 @@ function categoryFixedParts(spec: RenderSpec): { badges: number; matrix: number 
 /** Space a grouped grid needs for its group heading, member names and their gap. */
 function groupedLabelMinimum(spec: RenderSpec): number {
 	if (!spec.groups) return 0;
-	const head = Math.max(0, ...spec.groups.map(group => measure(group.name, LABEL_SIZE * SEMIBOLD_WIDTH)));
+	const head = Math.max(
+		0,
+		...spec.groups.map(group => measure(clip(group.name, MAX_GROUP_CHARS), LABEL_SIZE * SEMIBOLD_WIDTH)),
+	);
 	const member = Math.max(0, ...spec.groups.flatMap(group => group.members).map(name => measure(name, LABEL_SIZE)));
 	return head + LABEL_GAP + member;
 }

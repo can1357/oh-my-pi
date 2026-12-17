@@ -1481,6 +1481,66 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
 	});
 
+	it("fits long group headings at the default width without requiring untrimmed text", () => {
+		const groups = [
+			"Production Linux servers on the west coast using the standard memory allocator",
+			"Staging Linux servers on the east coast using the standard memory allocator",
+		];
+		const members = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
+		const table = analyzeTable(
+			["Category", "Process", "M1", "M2", "M3", "M4"],
+			members.map((member, row) => [
+				groups[row < 3 ? 0 : 1],
+				member,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec);
+		for (const member of members) expect(svg).toContain(`>${member}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("rejects a grouped bar-grid viewport that leaves no room for both label columns", () => {
+		const groups = ["Production", "Staging"];
+		const members = [
+			"Alpha",
+			"Bravo",
+			"Charlie",
+			"Delta",
+			"Echo",
+			"Foxtrot",
+			"Golf",
+			"Hotel",
+			"India",
+			"Juliet",
+			"Kilo",
+			"Lima",
+			"Mike",
+			"November",
+		];
+		const table = analyzeTable(
+			["Category", "Process", "Startup", "Memory", "Compile", "Peak", "Requests", "Disk"],
+			members.map((member, row) => [
+				groups[row < 7 ? 0 : 1],
+				member,
+				`${100 + row} ms`,
+				`${200 + row} MiB`,
+				`${300 + row} ms`,
+				`${400 + row} MiB`,
+				`${500 + row} ms`,
+				`${600 + row} MiB`,
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: false });
+		const spec = buildChart(table, plan)!;
+		expect(() => renderChartSvg(spec, { width: 411 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec);
+		for (const member of members) expect(svg).toContain(`>${member}</text>`);
+	});
+
 	it("renders an unbounded missing-value note without quadratic prefix rescanning", () => {
 		const table = analyzeTable(
 			["Service", "M1", "M2", "M3", "M4"],
