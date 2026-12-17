@@ -11,6 +11,7 @@ import {
 	removeWithRetries,
 	toError,
 	untilAborted,
+	WhichCachePolicy,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
@@ -388,7 +389,9 @@ async function loadBrowsers(): Promise<typeof BrowsersNs> {
  * (`com.google.chrome.for.testing`) that is never a user's default handler;
  * system Chrome is used on macOS only when Chrome for Testing cannot be
  * obtained. Other platforms keep the download-avoiding system Chrome
- * preference and fall back to Chrome for Testing. The managed browser is
+ * preference and fall back to Chrome for Testing, except where Chrome for
+ * Testing ships no build (linux/arm64): there a missing system Chromium is a
+ * tool error naming what to install. The managed browser is
  * cached under ~/.omp/puppeteer (getPuppeteerDir). Returns undefined when
  * platform detection fails (puppeteer default resolution takes over).
  * Exported so real-browser tests can probe launchability and skip on hosts
@@ -404,6 +407,11 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 	if (!preferManagedChromium) {
 		const sysChrome = await resolveSystemChromium();
 		if (sysChrome) return sysChrome;
+		if (!(await chromeForTestingShips())) {
+			throw new ToolError(
+				`No Chrome or Chromium is installed, and ${NO_CHROME_FOR_TESTING_BUILD}. ${CHROMIUM_INSTALL_HINT}`,
+			);
+		}
 	}
 
 	chromiumExecutablePromise ??= ensureManagedChromium().catch(async err => {
@@ -453,17 +461,34 @@ export async function ensureSignInChromiumExecutable(): Promise<string | undefin
 	}
 }
 
+/** Why no Chromium can be downloaded on a host where Chrome for Testing ships none. */
+export const NO_CHROME_FOR_TESTING_BUILD = "Chrome for Testing ships no linux/arm64 build to download";
+
+/** What to do on a host with no launchable Chromium. */
+export const CHROMIUM_INSTALL_HINT =
+	"Install Chromium with the system package manager (e.g. `apt-get install chromium`), or set PUPPETEER_EXECUTABLE_PATH to an existing Chrome/Chromium binary.";
+
+/** Whether Chrome for Testing publishes a build for this host; it has none for linux/arm64. */
+async function chromeForTestingShips(): Promise<boolean> {
+	const browsers = await loadBrowsers();
+	return browsers.detectBrowserPlatform() !== browsers.BrowserPlatform.LINUX_ARM;
+}
+
 /**
- * Whether launching managed Chromium would first download Chrome for Testing,
- * as {@link ensureChromiumExecutable} decides: no `PUPPETEER_EXECUTABLE_PATH`,
- * no usable system Chrome where one is preferred (every platform but macOS),
- * and no Chrome for Testing under ~/.omp/puppeteer yet.
+ * Where the Chromium {@link ensureChromiumExecutable} launches comes from: `installed` when one is on disk
+ * (`PUPPETEER_EXECUTABLE_PATH`, a system Chrome where one is preferred, a cached Chrome for Testing, or
+ * puppeteer's own resolution when platform detection fails), `download` when Chrome for Testing must be
+ * downloaded first, `unavailable` when nothing is installed and Chrome for Testing ships no build here.
  */
-export async function chromiumNeedsDownload(): Promise<boolean> {
-	if (process.env.PUPPETEER_EXECUTABLE_PATH) return false;
-	if (process.platform !== "darwin" && (await resolveSystemChromium())) return false;
+export type ChromiumAvailability = "installed" | "download" | "unavailable";
+
+/** How {@link ensureChromiumExecutable} would obtain Chromium on this host, without downloading or launching it. */
+export async function chromiumAvailability(): Promise<ChromiumAvailability> {
+	if (process.env.PUPPETEER_EXECUTABLE_PATH) return "installed";
+	if (process.platform !== "darwin" && (await resolveSystemChromium())) return "installed";
+	if (!(await chromeForTestingShips())) return "unavailable";
 	const managed = await managedChromiumLocation();
-	return managed !== undefined && !fs.existsSync(managed.executablePath);
+	return managed === undefined || fs.existsSync(managed.executablePath) ? "installed" : "download";
 }
 
 /** Where this host's Chrome for Testing build lives under ~/.omp/puppeteer; undefined when platform detection fails. */
@@ -522,7 +547,8 @@ function ensureManagedChromium(): Promise<string | undefined> {
 	return managedChromiumPromise;
 }
 
-let resolvedChromium: string | null | undefined; // undefined = unchecked; null = not found
+// Only a found browser is cached: one installed after a miss (as the missing-browser error advises) is picked up.
+let resolvedChromium: string | undefined;
 
 function isExecutableFile(p: string): boolean {
 	try {
@@ -629,7 +655,7 @@ const UNGOOGLED_CHROMIUM_FLATPAK_ID = "io.github.ungoogled_software.ungoogled_ch
 function systemChromiumCandidates(
 	platform: NodeJS.Platform = process.platform,
 	home = os.homedir(),
-	which: (name: string) => string | null | undefined = $which,
+	which: (name: string) => string | null | undefined = name => $which(name, { cache: WhichCachePolicy.Fresh }),
 ): string[] {
 	const candidates: string[] = [];
 	switch (platform) {
@@ -703,7 +729,7 @@ function systemChromiumCandidates(
 }
 
 async function resolveSystemChromium(): Promise<string | undefined> {
-	if (resolvedChromium !== undefined) return resolvedChromium ?? undefined;
+	if (resolvedChromium !== undefined) return resolvedChromium;
 	const seen = new Set<string>();
 	for (const candidate of systemChromiumCandidates()) {
 		if (!candidate || seen.has(candidate)) continue;
@@ -714,7 +740,6 @@ async function resolveSystemChromium(): Promise<string | undefined> {
 			return candidate;
 		}
 	}
-	resolvedChromium = null;
 	return undefined;
 }
 

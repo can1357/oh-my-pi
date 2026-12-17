@@ -557,14 +557,14 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.proposeHeadRefresh();
 		expect(harness.session.headChangeHeld).toBe(false);
 
-		// `/refresh` finds nothing to apply and moves nothing.
+		// `/reload` finds nothing to apply and moves nothing.
 		expect(await harness.session.foldHead()).toBe(false);
 		expect(harness.session.forcedHeadSeq).toBe(forced);
 		await harness.session.prompt("second");
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
 	});
 
-	it("applies on /refresh an edit no event reported", async () => {
+	it("applies on /reload an edit no event reported", async () => {
 		const harness = await firstTurn();
 		// A file edited on disk: nothing proposed a refresh.
 		harness.changePromptInputs();
