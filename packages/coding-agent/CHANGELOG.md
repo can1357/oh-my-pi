@@ -2,13 +2,6 @@
 
 ## [Unreleased]
 
-### Changed
-
-- The downloaded Chrome for Testing now follows the current Chrome Stable release instead of the version pinned at omp's release: new releases (checked twice a day) download in the background, resuming across sessions, and are used from the next session; outdated copies are deleted once no browser runs them.
-### Fixed
-
-- `completion()` with the `smol` or `slow` tier and no `modelRoles` entry no longer fails when the role's preferred default model is unavailable; it uses the next available model in the role's default list.
-
 ## [19.8.0] - 2026-12-17
 
 ### Added
@@ -22,12 +15,14 @@
 
 - Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
 - Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.
+- The downloaded Chrome for Testing now follows the current Chrome Stable release instead of the version pinned at omp's release. Newer releases (checked twice a day) download in the background, resume across sessions, and are used from the next session; outdated copies are deleted once no browser runs them.
 
 ### Fixed
 
 - Fixed session freezes during large file rewrites in `commit.draft()` and other selective-commit calls. Edit auto-repair now also leaves a syntax warning instead of freezing when an edit rewrites most of a large file and introduces a syntax error.
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
+- Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 
 ## [19.7.1] - 2026-12-17
 

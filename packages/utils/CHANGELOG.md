@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
 ### Changed
 
 - `browsers.install()` now resumes an interrupted browser download instead of starting over.
