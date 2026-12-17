@@ -1570,13 +1570,19 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (!key) return undefined;
 		const overlay = this.#usageOverlays.get(key);
 		if (!overlay) return undefined;
-		const age = Date.now() - overlay.fetchedAt;
-		if (age >= USAGE_CACHE_TTL_MS) {
-			if (headerOnly && age < USAGE_HEADER_INGEST_INTERVAL_MS + USAGE_CACHE_TTL_MS) return overlay;
-			this.#usageOverlays.delete(key);
-			return undefined;
+		const now = Date.now();
+		const age = now - overlay.fetchedAt;
+		if (age < USAGE_CACHE_TTL_MS) return overlay;
+		if (headerOnly) {
+			// Inference headers are a profile-less credential's only usage source, and an idle
+			// account sends none. Keep each header limit until its window resets.
+			if (age < USAGE_HEADER_INGEST_INTERVAL_MS + USAGE_CACHE_TTL_MS) return overlay;
+			const limits = overlay.limits.filter(limit => (limit.window?.resetsAt ?? 0) > now);
+			if (limits.length === overlay.limits.length) return overlay;
+			if (limits.length > 0) return { ...overlay, limits };
 		}
-		return overlay;
+		this.#usageOverlays.delete(key);
+		return undefined;
 	}
 
 	#applyUsageOverlays(reports: UsageReport[]): UsageReport[] {

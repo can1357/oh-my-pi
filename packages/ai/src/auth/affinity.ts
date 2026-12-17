@@ -43,8 +43,12 @@ export type SessionCredential = {
 	readonly pinGeneration?: string;
 };
 
-/** One installed restriction: the allowed OAuth identity keys and the lease that lifts it. */
-type SessionRestriction = { readonly allowed: ReadonlySet<string>; readonly lease: SessionRestrictionLease };
+/** One installed restriction: the allowed OAuth identity keys, the lease that lifts it, and its spread opt-in. */
+type SessionRestriction = {
+	readonly allowed: ReadonlySet<string>;
+	readonly lease: SessionRestrictionLease;
+	readonly spread: boolean;
+};
 
 /**
  * Provider → session id → installed restriction. Owned by `AuthStorage` so
@@ -76,11 +80,16 @@ export class SessionAffinity implements SessionsApi {
 		this.#restrictions = restrictions;
 	}
 
-	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
+	restrict(
+		provider: string,
+		sessionId: string,
+		identityKeys: readonly string[],
+		options?: { spread?: boolean },
+	): SessionRestrictionLease {
 		if (!provider || !sessionId) throw new Error("sessions.restrict requires a provider and a session id");
 		const lease = Symbol("sessions.restrict");
 		const sessions = this.#restrictions.get(provider) ?? new Map<string, SessionRestriction>();
-		sessions.set(sessionId, { allowed: new Set(identityKeys), lease });
+		sessions.set(sessionId, { allowed: new Set(identityKeys), lease, spread: options?.spread === true });
 		this.#restrictions.set(provider, sessions);
 		return lease;
 	}
@@ -95,6 +104,11 @@ export class SessionAffinity implements SessionsApi {
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
 		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
+	}
+
+	/** True when {@link restrict} limits `sessionId` for `provider` with `spread` set. */
+	spreads(provider: string, sessionId: string | undefined): boolean {
+		return sessionId !== undefined && this.#restrictions.get(provider)?.get(sessionId)?.spread === true;
 	}
 
 	/**

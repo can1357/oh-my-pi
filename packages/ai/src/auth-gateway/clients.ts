@@ -19,15 +19,23 @@
  * upstream headers included (the `gateway` tier in `caller-options.ts`). The
  * unscoped gateway token keeps them.
  *
- * Each admitted client version has its own credential namespace. Multi-account
- * bindings restrict each conversation before its first lookup. Overlapping
- * requests share the restriction until the last stream settles, even across a
- * reload. AuthStorage retains the pin separately from the live restriction.
+ * Each admitted client version has its own credential namespace. A binding of
+ * several Claude accounts restricts each conversation before its first lookup,
+ * so new conversations spread across the accounts. Overlapping requests share
+ * that restriction until the last stream settles, even across a reload.
+ * AuthStorage retains the pin separately from the live restriction. Every other
+ * binding restricts the version's session once, and its conversations share one
+ * account pin.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
 import type { Api, Model } from "../types";
 import { deterministicUuid } from "../utils/deterministic-id";
+
+/** Claude reports quota on every reply, so a multi-account Claude binding pins each conversation. */
+function pinsPerConversation(provider: string, keys: readonly string[]): boolean {
+	return provider === "anthropic" && keys.length > 1;
+}
 
 /** One scoped client. */
 export interface AuthGatewayClient {
@@ -200,7 +208,7 @@ class ClientScope implements AuthGatewayClientScope {
 				throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
 			}
 			this.#accounts.set(provider, [...keys]);
-			if (keys.length > 1) this.#multi = true;
+			if (pinsPerConversation(provider, keys)) this.#multi = true;
 		}
 		if (this.#bindsAccounts) {
 			// A grant `accounts` cannot serve is a typo or a misunderstanding; refusing it at load beats a silent 404.
@@ -249,12 +257,12 @@ class ClientScope implements AuthGatewayClientScope {
 				const namespace = this.credentialSessionId(provider, sessionId);
 				if (!holds) throw new Error("Released auth-gateway request");
 				const keys = this.#accounts.get(provider)!;
-				if (keys.length < 2) return namespace;
+				if (!pinsPerConversation(provider, keys)) return namespace;
 				const id = deterministicUuid(JSON.stringify([namespace, provider, sessionId]));
 				if (bound.has(id)) return id;
 				const active = this.#active.get(id);
 				if (active) active.users++;
-				else this.#active.set(id, { lease: sessions.restrict(provider, id, keys), users: 1 });
+				else this.#active.set(id, { lease: sessions.restrict(provider, id, keys, { spread: true }), users: 1 });
 				bound.set(id, provider);
 				return id;
 			},
@@ -295,7 +303,7 @@ class ClientScope implements AuthGatewayClientScope {
 	restrict(sessions: RestrictionSessions): void {
 		this.#sessions = sessions;
 		for (const [provider, keys] of this.#accounts) {
-			if (keys.length > 1) continue;
+			if (pinsPerConversation(provider, keys)) continue;
 			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys)]);
 		}
 	}

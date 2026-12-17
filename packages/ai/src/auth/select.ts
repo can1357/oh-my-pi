@@ -806,19 +806,23 @@ export class CredentialSelector {
 		// sibling — this respects the residual value of a same-account shared static prefix that other
 		// workspace traffic may have kept warm, while still rotating away from a clearly-worse account.
 		const baseRankingOrder = credentials.map((_credential, index) => index);
+		const spread =
+			provider === "anthropic" &&
+			sessionPreferredIndex === undefined &&
+			this.#deps.affinity.spreads(provider, sessionId);
+		// A spread conversation keeps its hashed order inside each priority tier, so
+		// equal priorities still spread new conversations across the accounts.
+		const tierOrder = spread ? order : baseRankingOrder;
 		const policyOrder = hasPriorityPolicy
-			? [...baseRankingOrder].sort((leftIndex, rightIndex) => {
+			? // The sort is stable: equal priorities keep their `tierOrder` position.
+				[...tierOrder].sort((leftIndex, rightIndex) => {
 					const leftPriority =
 						this.#deps.policies.forCredential(provider, credentials[leftIndex]!.credential)?.priority ?? 0;
 					const rightPriority =
 						this.#deps.policies.forCredential(provider, credentials[rightIndex]!.credential)?.priority ?? 0;
-					return rightPriority - leftPriority || leftIndex - rightIndex;
+					return rightPriority - leftPriority;
 				})
 			: order;
-		const spread =
-			provider === "anthropic" &&
-			sessionPreferredIndex === undefined &&
-			this.#deps.affinity.isRestricted(provider, sessionId);
 		let rankingOrder = shouldRank && sessionId && !spread ? baseRankingOrder : policyOrder;
 		const sessionPreferredRankingPos =
 			shouldRank && sessionId && sessionPreferredIndex !== undefined && !hasPlanRequirement
