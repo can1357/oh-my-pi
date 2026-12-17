@@ -210,7 +210,9 @@ export class RpcPlanController {
 
 		// This exit owns the snapshot from here on, so an entry after it saves its own and keeps it.
 		this.#previousTools = undefined;
-		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
+		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered, {
+			leavingPlanMode: true,
+		});
 		this.#restoring = restoring;
 		// Plan state, and with it the guard on a plan-granted `write`, stays until the plan tools are actually gone.
 		// A failed restore leaves them on, so plan mode stays with them and leaving can be retried.

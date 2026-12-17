@@ -2,7 +2,8 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	RPC_PLAN_APPROVE_OPTION,
@@ -17,6 +18,7 @@ import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 /** One approval the controller asked the host to show, answered by the test. */
 interface PendingApproval {
@@ -499,4 +501,36 @@ describe("RPC plan mode", () => {
 			expect(journal()).toEqual([]);
 		},
 	);
+});
+
+describe("RPC plan mode on a real session without bash", () => {
+	afterEach(disposeTestSessions);
+
+	/** A registered tool that only needs a name to be presented. */
+	function fakeTool(name: string): AgentTool {
+		return {
+			name,
+			label: name,
+			description: `Fake ${name}`,
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+		};
+	}
+
+	test("presents `propose` while planning and drops it on /plan off", async () => {
+		// No tool-command transport, so `propose` is presented top-level only while plan mode is on.
+		const toolRegistry = new Map(["read", "write", "propose"].map(name => [name, fakeTool(name)]));
+		const { session } = createTestSession({
+			tools: [toolRegistry.get("read")!],
+			config: { toolRegistry, builtInToolNames: ["read", "write"] },
+		});
+		const controller = new RpcPlanController(session, async () => undefined);
+
+		await controller.setEnabled(true);
+		expect(session.getActiveToolNames()).toContain("propose");
+
+		await controller.setEnabled(false);
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(session.getActiveToolNames()).toEqual(["read"]);
+	});
 });

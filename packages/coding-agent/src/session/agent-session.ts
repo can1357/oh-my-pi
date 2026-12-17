@@ -9696,8 +9696,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
+		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
-		return this.#tools.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames);
+		return this.#tools.restoreNonMCPToolPresentation(
+			nonMCPToolNames,
+			nonMCPMountedToolNames,
+			registeredToolNames,
+			options,
+		);
 	}
 
 	/** Current enabled eval prelude definitions. */
