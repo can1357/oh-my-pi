@@ -47,6 +47,7 @@ import * as cliGcSettings from "../cli/gc-settings";
 import * as telemetrySettings from "../telemetry-settings";
 import * as spotlightSettings from "../spotlight/settings";
 import * as perfSettings from "../perf/settings";
+import * as betaSettings from "../beta/settings";
 import * as auxiliaryModelPolicy from "./auxiliary-model-policy";
 
 const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
@@ -91,6 +92,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	cliGcSettings,
 	spotlightSettings,
 	perfSettings,
+	betaSettings,
 	auxiliaryModelPolicy,
 ];
 

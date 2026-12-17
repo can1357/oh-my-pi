@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/stencil";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import {
 	STENCIL_SEARCH_URL_ENV,
 	STENCIL_SPOTLIGHT_URL_ENV,
+	stencilCloudTunnelUrl,
 	stencilCloudUrl,
 } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 
@@ -43,6 +46,36 @@ describe("Stencil Cloud endpoint resolution", () => {
 		expect(stencilCloudUrl("/v1/spotlight", STENCIL_SPOTLIGHT_URL_ENV)).toBe(
 			"https://cloud.example.test/v1/spotlight",
 		);
+	});
+});
+
+describe("Stencil Cloud delta tunnel", () => {
+	test("the tunnel is on the origin a row's requests reach, else on STENCIL_CLOUD_URL", () => {
+		setEnv({});
+		expect(stencilCloudTunnelUrl()).toBe("https://cloud.stencil.so/v1/tunnel");
+		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test/v1/" });
+		expect(stencilCloudTunnelUrl()).toBe("https://cloud.example.test/v1/tunnel");
+		// Rows carry the origin (Messages) or `<origin>/v1` (OpenAI wires) they were discovered on.
+		expect(stencilCloudTunnelUrl("https://staging.example.test")).toBe("https://staging.example.test/v1/tunnel");
+		expect(stencilCloudTunnelUrl("https://staging.example.test/v1")).toBe("https://staging.example.test/v1/tunnel");
+	});
+
+	test("every inference wire of the provider is marked as tunneled", () => {
+		for (const api of ["anthropic-messages", "openai-responses", "openai-completions"] as const) {
+			const model = buildModel({
+				id: "vendor/model",
+				name: "model",
+				provider: "stencil",
+				api,
+				baseUrl: "https://cloud.stencil.so/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 128,
+			});
+			expect(resolveCatalogPolicy(model).supportsDeltaTunnel).toBe(true);
+		}
 	});
 });
 

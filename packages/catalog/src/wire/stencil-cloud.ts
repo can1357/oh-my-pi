@@ -37,6 +37,14 @@ export function normalizeStencilCloudOrigin(baseUrl?: string): string {
 }
 
 /**
+ * The delta tunnel (`GET /v1/tunnel`) of the deployment a model row's `baseUrl` names, so tunneled
+ * turns reach the origin that row's HTTP requests reach; blank resolves through {@link stencilCloudOrigin}.
+ */
+export function stencilCloudTunnelUrl(baseUrl?: string): string {
+	return `${normalizeStencilCloudOrigin(baseUrl)}/v1/tunnel`;
+}
+
+/**
  * One Cloud endpoint: the endpoint's own override env (`STENCIL_SPOTLIGHT_URL`, `STENCIL_SEARCH_URL`)
  * when set, else `path` under {@link stencilCloudOrigin}.
  */

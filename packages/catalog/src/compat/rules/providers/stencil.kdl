@@ -20,6 +20,9 @@ provider "stencil" {
 	use-model-names-in-picker #true
 	// The roster's `contextWindow` is what Cloud admits for the pass.
 	context-window-authoritative #true
+	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
+	// and Chat Completions; `beta.deltaTunnel` decides whether omp uses it.
+	supports-delta-tunnel #true
 
 	// `/v1/systemone` forwards hosted Jev through OpenRouter Decisions; its
 	// allowlist is not part of `/v1/models`, so the judges are authored here.

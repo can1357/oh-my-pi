@@ -6,6 +6,7 @@
 
 - Added the `stencil-systemone` judgment API for Stencil Cloud's `/v1/systemone`, which sends images as OpenRouter media parts
 - Added omp pass usage for the `stencil` provider: the 5-hour and weekly windows from `/v1/usage`, revalidated with `ETag`, and from the `Stencil-Limit-*` headers of each response
+- Added a beta WebSocket delta tunnel for the omp pass (`stencil` provider), switched on by the `deltaTunnel` stream option: each request after a session's first uploads only what changed since the previous one, over `<Stencil Cloud origin>/v1/tunnel` with the stencil bearer; `omp auth-gateway` serves the same tunnel at `GET /v1/tunnel`.
 
 ### Changed
 

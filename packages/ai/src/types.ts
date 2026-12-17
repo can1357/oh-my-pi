@@ -1072,6 +1072,12 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
 	/**
+	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
+	 * since the session's previous request. Applies to providers whose catalog rule sets
+	 * `supports-delta-tunnel`; default off.
+	 */
+	deltaTunnel?: boolean;
+	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common
 	 * values: `"nitro"` (throughput), `"floor"` (cheapest), `"online"` (web

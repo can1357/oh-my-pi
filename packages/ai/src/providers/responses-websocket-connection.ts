@@ -46,7 +46,23 @@ export interface ResponsesWebSocketTimeouts {
 	idleTimeoutMs?: number;
 }
 
-export type ResponsesWebSocketExchange = { send: Record<string, unknown> } | { receive: true };
+/** `more` are frames the peer must receive right after `send`, before anything else. */
+export type ResponsesWebSocketExchange =
+	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[] }
+	| { receive: true };
+
+/**
+ * Wire framing for a protocol that is not JSON text frames ending in a
+ * Responses terminal event.
+ */
+export interface ResponsesWebSocketFrameCodec {
+	/** The message carrying `frame`. */
+	encode(frame: Record<string, unknown>): string | Uint8Array;
+	/** The frame a message carries; throws for a message that is not one. */
+	decode(data: string | Uint8Array): Record<string, unknown>;
+	/** Whether `frame` ends the exchange that received it. */
+	isTerminal(frame: Record<string, unknown>): boolean;
+}
 
 export interface ResponsesWebSocketControlFrames {
 	consume(frame: Record<string, unknown>): boolean | Error;
@@ -64,6 +80,13 @@ export interface ResponsesWebSocketConnectionOptions {
 	inspectUpgradeResponse?: boolean;
 	onHandshakeHeaders?: (headers: Headers) => void;
 	controlFrames?: ResponsesWebSocketControlFrames;
+	/** WebSocket subprotocols to offer. */
+	protocols?: string[];
+	/**
+	 * Replaces JSON text framing. Its frames are neither shown to stream
+	 * observers nor written to request-debug logs, and each counts as progress.
+	 */
+	codec?: ResponsesWebSocketFrameCodec;
 }
 
 interface UpgradeInspectableWebSocket extends Bun.WebSocket {
@@ -221,7 +244,11 @@ export class ResponsesWebSocketConnection {
 			this.#options.connectTimeoutMs,
 		);
 		try {
-			const socketOptions: Bun.WebSocketOptions = { headers: this.#options.headers, proxy: this.#options.proxy };
+			const socketOptions: Bun.WebSocketOptions = {
+				headers: this.#options.headers,
+				proxy: this.#options.proxy,
+				...(this.#options.protocols ? { protocols: this.#options.protocols } : {}),
+			};
 			let socket: Bun.WebSocket;
 			if (this.#options.inspectUpgradeResponse) {
 				const inspectable = new InspectableSocket(this.#options.url, socketOptions);
@@ -350,6 +377,23 @@ export class ResponsesWebSocketConnection {
 
 	#handleMessage(data: unknown): void {
 		this.#lastInboundAt = Date.now();
+		const codec = this.#options.codec;
+		if (codec) {
+			let frame: Record<string, unknown>;
+			try {
+				frame = codec.decode(
+					typeof data === "string" || data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer),
+				);
+			} catch (error) {
+				this.#push(new ResponsesWebSocketTransportError("protocol", "stream", String(error), { cause: error }));
+				return;
+			}
+			const control = this.#options.controlFrames?.consume(frame);
+			if (control instanceof Error) {
+				if (this.#activeRequest) this.#push(control);
+			} else if (!control) this.#push(frame);
+			return;
+		}
 		this.#writeDebugFrame(data);
 		let parsed: Record<string, unknown>;
 		let text: string;
@@ -409,20 +453,23 @@ export class ResponsesWebSocketConnection {
 			if ("send" in exchange) this.#dropStaleFrames();
 			signal?.addEventListener("abort", onAbort, { once: true });
 			if (signal?.aborted) onAbort();
+			const codec = this.#options.codec;
 			if ("send" in exchange) {
-				const debugSession = isRequestDebugEnabled()
-					? await createRequestDebugSession({
-							protocol: "websocket",
-							method: "POST",
-							url: this.#options.url,
-							headers: this.#options.headers,
-							body: exchange.send,
-						})
-					: undefined;
+				const debugSession =
+					!codec && isRequestDebugEnabled()
+						? await createRequestDebugSession({
+								protocol: "websocket",
+								method: "POST",
+								url: this.#options.url,
+								headers: this.#options.headers,
+								body: exchange.send,
+							})
+						: undefined;
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
 				this.sendControl(exchange.send);
+				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
@@ -483,17 +530,18 @@ export class ResponsesWebSocketConnection {
 				sawFirstEvent = true;
 				lastEventAt = Date.now();
 				lastEventType = eventType || undefined;
-				if (isResponsesWebSocketProgressEvent(next)) {
+				if (codec || isResponsesWebSocketProgressEvent(next)) {
 					lastProgressAt = lastEventAt;
 					lastProgressEventType = lastEventType;
 				}
 				// Record before yielding: processors commonly break at the terminal yield.
-				const terminal =
-					eventType === "response.completed" ||
-					eventType === "response.done" ||
-					eventType === "response.incomplete" ||
-					eventType === "response.failed" ||
-					eventType === "error";
+				const terminal = codec
+					? codec.isTerminal(next)
+					: eventType === "response.completed" ||
+						eventType === "response.done" ||
+						eventType === "response.incomplete" ||
+						eventType === "response.failed" ||
+						eventType === "error";
 				yield next;
 				if (terminal) break;
 			}
@@ -508,8 +556,12 @@ export class ResponsesWebSocketConnection {
 	}
 
 	sendControl(frame: Record<string, unknown>): void {
-		const payload = JSON.stringify(frame);
-		notifyFrame(this.#streamObserver, frame, payload, "→");
+		let payload: string | Uint8Array;
+		if (this.#options.codec) payload = this.#options.codec.encode(frame);
+		else {
+			payload = JSON.stringify(frame);
+			notifyFrame(this.#streamObserver, frame, payload, "→");
+		}
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable", {
