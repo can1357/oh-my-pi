@@ -1743,7 +1743,11 @@ async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<
 }
 
 /** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
-async function migrateLearnedLessons(agentDir: string, db: Database, moves: MemoryScopeMove[]): Promise<boolean> {
+export async function migrateLearnedLessons(
+	agentDir: string,
+	db: Database,
+	moves: MemoryScopeMove[],
+): Promise<boolean> {
 	let succeeded = true;
 	const preserveRoots = new Set(moves.filter(move => move.from === move.to).map(move => move.from));
 	const groups = new Map<string, MemoryScopeMove[]>();

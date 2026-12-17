@@ -377,7 +377,15 @@ WHERE t.id = ?
 				// under the worktree's own scope, even though there is no stored row to move from it.
 				scopeMoves.push({ from: row.cwd, to: filedUnder, source: row.cwd, fromSyntheticScope: true });
 			}
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
+			stmt.run(
+				row.id,
+				row.updatedAt,
+				row.rolloutPath,
+				filedUnder,
+				row.sourceKind,
+				row.cwd,
+				commonDirs.get(row.cwd) ?? null,
+			);
 			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
 				markMovedOutputAtKey(db, before.cwd, `global:${before.cwd}`, before.sourceUpdatedAt);
 			}

@@ -445,6 +445,127 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 	});
 
+	it("keeps shared lessons with an unchanged primary-checkout occupant", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const [id, cwd] of [
+				["worktree", worktree],
+				["primary", path.join(main, "service")],
+			] as const) {
+				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd, sourceKind: "cli" }]);
+				db.run(
+					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+					[id, updatedAt, updatedAt],
+				);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Primary lesson" });
+		initRepository(path.join(worktree, ".git"));
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(
+			fs.readFileSync(path.join(getMemoryRoot(agentDir, path.join(main, "service")), "learned.md"), "utf8"),
+		).toContain("Primary lesson");
+		expect(fs.existsSync(path.join(getMemoryRoot(agentDir, worktree), "learned.md"))).toBe(false);
+	});
+
+	it("allows an unrelated clear while a different project's lesson migration is pending", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Pending project lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const originalLock = piUtils.withFileLock;
+		const pendingRoot = getMemoryRoot(agentDir, synthetic);
+		const lock = vi.spyOn(piUtils, "withFileLock").mockImplementation((lockedPath, fn) => {
+			if (lockedPath.startsWith(pendingRoot)) return Promise.reject(new Error("lock timeout"));
+			return originalLock(lockedPath, fn);
+		});
+		await expect(clearMemoryData(agentDir, synthetic)).rejects.toThrow();
+		const unrelated = path.join(path.dirname(main), "unrelated-app");
+		initRepository(path.join(unrelated, ".git"));
+
+		await expect(clearMemoryData(agentDir, unrelated)).resolves.toBeUndefined();
+		lock.mockRestore();
+	});
+
+	it("clears keep-source and fan-out markers atomically for a concurrent connection", async () => {
+		worktree = path.join(worktree, "service");
+		const sibling = path.join(path.dirname(path.dirname(worktree)), "feature-y", "service");
+		const moves = [
+			{ from: worktree, to: worktree, source: worktree, fromSyntheticScope: true },
+			{ from: worktree, to: sibling, source: worktree, fromSyntheticScope: true },
+		];
+		const writer = openMemoryDb(getAgentDbPath(agentDir));
+		const reader = openMemoryDb(getAgentDbPath(agentDir));
+		const visible: string[][] = [];
+		const originalClear = memoryStorage.clearLessonMigration;
+		vi.spyOn(memoryStorage, "clearLessonMigration").mockImplementation((db, move) => {
+			originalClear(db, move);
+			visible.push(listPendingLessonMigrations(reader).map(pending => pending.to));
+		});
+		try {
+			for (const move of moves) {
+				writer.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+					move.from,
+					move.to,
+					move.from,
+				]);
+			}
+			clearLessonMigrationGroup(writer, moves);
+		} finally {
+			closeMemoryDb(writer);
+			closeMemoryDb(reader);
+		}
+
+		expect(visible[0]).toEqual([worktree, sibling]);
+	});
+
+	it("revalidates stale migration targets after acquiring lesson locks", async () => {
+		worktree = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "- Current lesson\n");
+		const move = { from: worktree, to: target, source: worktree, fromSyntheticScope: true };
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+			worktree,
+			target,
+			worktree,
+		]);
+		const { promise: waiting, resolve: release } = Promise.withResolvers<void>();
+		const lock = vi.spyOn(piUtils, "withFileLock").mockImplementationOnce(() => waiting as never);
+		try {
+			const migration = migrateLearnedLessons(agentDir, db, [move]);
+			await Promise.resolve();
+			db.run("DELETE FROM lesson_migrations");
+			lock.mockRestore();
+			release();
+			await migration;
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Current lesson");
+	});
+
 	it("preserves a pending lesson source that is also a split destination", async () => {
 		worktree = path.join(worktree, "service");
 		const sibling = path.join(path.dirname(path.dirname(worktree)), "feature-y", "service");
