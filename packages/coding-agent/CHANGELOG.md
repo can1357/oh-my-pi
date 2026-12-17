@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set the probability auto-prewalk needs before it hands off with `prewalk.autoThreshold` (default 0.70), for judges calibrated differently from the one the default was tuned on. Top-level and subagent auto-prewalk both follow it.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
