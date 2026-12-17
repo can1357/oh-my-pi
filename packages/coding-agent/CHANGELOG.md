@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion.
+- Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion ([#23301](https://github.com/can1357/oh-my-pi/pull/23301) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.0] - 2026-12-17
 
