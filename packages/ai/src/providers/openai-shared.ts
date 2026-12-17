@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -506,18 +507,11 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Only credit-based reports exclude the upstream spend on BYOK turns.
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	const mode = providerEntry(model.provider)?.reportedCost;
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	let reportedCost = Reflect.get(rawUsage, "cost");
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
@@ -525,7 +519,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
