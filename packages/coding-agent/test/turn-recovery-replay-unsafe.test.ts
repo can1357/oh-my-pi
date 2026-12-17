@@ -899,25 +899,53 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(AIError.is(emptyTimeout.errorId, AIError.Flag.Abort)).toBe(false);
 	});
 
-	it("does not replay a content-filter verdict when a bare cancellation wins the provider error race", async () => {
-		const controller = new AbortController();
-		controller.abort();
-		const filtered = await AIError.finalize(
-			new AIError.ProviderResponseError("incomplete: content_filter", { kind: "content-blocked" }),
-			{ signal: controller.signal },
-		);
-		const message = msg([], {
-			stopReason: filtered.stopReason,
-			errorMessage: filtered.message,
-			errorStatus: filtered.status,
-			errorId: filtered.id,
-		});
+	it.each([
+		{
+			verdict: "content-filter",
+			error: () => new AIError.ProviderResponseError("incomplete: content_filter", { kind: "content-blocked" }),
+			options: {},
+			flag: AIError.Flag.ContentBlocked,
+		},
+		{
+			verdict: "status-less credentials",
+			error: () => new AIError.AwsCredentialsError("Profile mfa requires an interactive MFA prompt", "profile"),
+			options: {},
+			flag: AIError.Flag.AuthFailed,
+		},
+		{
+			// The transient wording and the veto both live in the captured response, not in the thrown message.
+			verdict: "retry-vetoed",
+			error: () => new Error("upstream refused request"),
+			options: {
+				provider: "anthropic",
+				rawRequestDump: { provider: "anthropic", api: "anthropic-messages" as const, model: "claude-test" },
+				capturedErrorResponse: {
+					status: 503,
+					bodyText: "Service Unavailable",
+					headers: new Headers({ "x-should-retry": "false" }),
+				},
+			},
+			flag: AIError.Flag.RetriesExhausted,
+		},
+	])(
+		"does not replay a $verdict verdict when a bare cancellation wins the provider error race",
+		async ({ error, options, flag }) => {
+			const controller = new AbortController();
+			controller.abort();
+			const raced = await AIError.finalize(error(), { ...options, signal: controller.signal });
+			const message = msg([], {
+				stopReason: raced.stopReason,
+				errorMessage: raced.message,
+				errorStatus: raced.status,
+				errorId: raced.id,
+			});
 
-		expect(message.errorMessage).toBe("Request was aborted");
-		expect(AIError.is(message.errorId, AIError.Flag.ContentBlocked)).toBe(true);
-		expect(AIError.is(message.errorId, AIError.Flag.Abort)).toBe(false);
-		expect(rec().isRetryableReasonlessAbort(message)).toBe(false);
-	});
+			expect(message.errorMessage).toBe("Request was aborted");
+			expect(AIError.is(message.errorId, flag)).toBe(true);
+			expect(AIError.is(message.errorId, AIError.Flag.Abort)).toBe(false);
+			expect(rec().isRetryableReasonlessAbort(message)).toBe(false);
+		},
+	);
 
 	it("does not retry a cancellation whose provider already ruled out replaying this model", () => {
 		// finalize keeps the provider's retry veto (spent budget or `x-should-retry: false`) on the

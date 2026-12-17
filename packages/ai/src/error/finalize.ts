@@ -8,7 +8,7 @@ import {
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
 import { callerAbortReason, isAbortError, isBareAbortReason } from "./abort";
-import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
+import { addFlag, classify, classifyMessage, create, Flag, is, retriable, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome, isUsageLimitStatus } from "./rate-limit";
 
@@ -205,24 +205,43 @@ function deniesRetryForId(id: number, error: unknown, opts: FinalizeOptions): bo
 	);
 }
 
-function providerDeniesRetry(
+/** The markers of a cancellation itself. A provider error carrying one is another cancellation, not a verdict. */
+const CANCELLATION_FLAGS = Flag.Abort | Flag.UserInterrupt | Flag.SilentAbort;
+
+/** The provider's classification of a failure a cancellation raced; see {@link classifyRacedProviderFailure}. */
+interface RacedProviderFailure {
+	id: number;
+	blankUsageLimit: boolean;
+}
+
+/**
+ * The classification a cancellation's result takes when the provider's verdict on the
+ * failure it raced outranks the cancellation, else `undefined`. Replaying this model is no
+ * recovery for such a verdict, so it must not be reduced to a bare abort that turn recovery
+ * replays: a retry veto (a spent budget, or `x-should-retry: false`) sends recovery down the
+ * fallback chain, an exhausted quota to another credential, and a classification
+ * {@link retriable} refuses — a content filter, a dead credential or grant, a rejected
+ * payload — ends the turn. The verdict is read off the provider's full classification, body
+ * text included, as the ordinary path reads it. A raw HTTP status is no verdict: a terminal
+ * 4xx stays terminal through the status itself.
+ */
+function outrankingProviderVerdict(
+	raced: RacedProviderFailure,
 	error: unknown,
 	opts: FinalizeOptions,
-	errorStatus: number | undefined,
-	currentStatus: number | undefined,
-): boolean {
-	let providerId: number;
-	try {
-		providerId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
-	} catch {
-		return false;
-	}
-	return deniesRetryForId(providerId, error, opts);
+): number | undefined {
+	const { id } = raced;
+	const quota = is(id, Flag.UsageLimit) || raced.blankUsageLimit;
+	const verdict = raced.blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id;
+	const vetoed = deniesRetryForId(verdict, error, opts);
+	const terminal = is(verdict, Flag.Class) && (verdict & CANCELLATION_FLAGS) === 0 && !retriable(verdict);
+	if (!quota && !vetoed && !terminal) return undefined;
+	return vetoed ? addFlag(verdict, Flag.RetriesExhausted) : verdict;
 }
 
 /**
  * Normalize a failure text for quota judgement, shared by {@link finalize}'s blank-body path and
- * {@link providerReportsUsageLimit}. Local request-dump lines and the retry-after hint name no
+ * {@link classifyRacedProviderFailure}. Local request-dump lines and the retry-after hint name no
  * quota, so they are stripped first; `cause` is what remains. `blankUsageLimit` is the blank-body
  * quota decision: a blank 429/402 body is a usage limit on status alone, unless it named a retry
  * window — the stripped hint makes `cause !== withoutDump`, so such a body is a throttle, not a quota.
@@ -237,18 +256,18 @@ function normalizeFailureBody(text: string, status: number | undefined): { cause
 }
 
 /**
- * The provider's own classification of a failure a cancellation raced. Classify the full formatted
- * failure, including a captured body beyond the thrown message's cap, as the ordinary path does: one
- * that cannot be formatted is classified from its own text. A blank 429/402 body is also a limit on
- * status alone, as on {@link finalize}'s blank-body path, unless it names a retry window — that is a
- * throttle, which stays a plain cancellation. Never throws.
+ * The provider's own classification of a failure a cancellation raced, for {@link outrankingProviderVerdict}.
+ * Classify the full formatted failure, including a captured body beyond the thrown message's cap, as
+ * the ordinary path does: one that cannot be formatted is classified from its own text. A blank 429/402
+ * body is also a limit on status alone, as on {@link finalize}'s blank-body path, unless it names a retry
+ * window — that is a throttle, which stays a plain cancellation. Never throws.
  */
 async function classifyRacedProviderFailure(
 	error: unknown,
 	opts: FinalizeOptions,
 	errorStatus: number | undefined,
 	currentStatus: number | undefined,
-): Promise<{ id: number; blankUsageLimit: boolean }> {
+): Promise<RacedProviderFailure> {
 	let message: string;
 	try {
 		message = await formatMessage(error, opts);
@@ -274,13 +293,12 @@ async function classifyRacedProviderFailure(
  * their original value so attached flags survive even with empty display text.
  * A caller cancellation does not take a status from its label — or from a cause
  * that is the caller's own reason — but a structured status on the error or its
- * cause is kept. A provider retry veto (its own spent budget, or
- * `x-should-retry: false`) outranks the cancellation and stays on the result, so
- * nothing replays a model the provider already ruled out. So does an exhausted
- * quota: its `UsageLimit` classification takes `Abort`'s place, because 429 is no
- * terminal status and a bare cancellation would be replayed on the same
- * credential. Classification, formatting, and header-inspection errors fall back
- * so the stream always settles.
+ * cause is kept. The provider's verdict on the failure the cancellation raced
+ * takes the cancellation's place whenever replaying this model is no recovery for
+ * it ({@link outrankingProviderVerdict}), so nothing replays, as a reasonless
+ * cancellation, a model the provider ruled out, a credential it refused, or a
+ * request it blocked. Classification, formatting, and header-inspection errors
+ * fall back so the stream always settles.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -330,28 +348,13 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	if (!is(finalId, Flag.RetriesExhausted) && deniesRetryForId(finalId, error, opts)) {
 		finalId = addFlag(finalId, Flag.RetriesExhausted);
 	}
-	// A caller cancel can win the race against a failure the provider already ruled out
-	// replaying on this model. That veto outranks the cancellation: the result is no longer a
-	// bare abort, so turn recovery cannot replay the same model as a reasonless cancellation.
-	if (aborted && !is(finalId, Flag.RetriesExhausted) && providerDeniesRetry(error, opts, errorStatus, currentStatus)) {
-		finalId = addFlag(finalId, Flag.RetriesExhausted) & ~Flag.Abort;
-	}
-	const racedProviderFailure = aborted
-		? await classifyRacedProviderFailure(error, opts, errorStatus, currentStatus)
-		: undefined;
-	// The quota the provider reported is such a verdict too: the cancellation that won the
-	// race must not send recovery back to the same credential as a reasonless abort.
-	if (
-		racedProviderFailure &&
-		!is(finalId, Flag.UsageLimit) &&
-		(is(racedProviderFailure.id, Flag.UsageLimit) || racedProviderFailure.blankUsageLimit)
-	) {
-		finalId = addFlag(finalId & ~Flag.Abort, Flag.UsageLimit);
-	}
-	// Content filtering is terminal without an HTTP status. Replacing its verdict with a bare
-	// Abort would make TurnRecovery replay a request the provider already refused.
-	if (racedProviderFailure && is(racedProviderFailure.id, Flag.ContentBlocked)) {
-		finalId = addFlag(finalId & ~Flag.Abort, Flag.ContentBlocked);
+	if (aborted) {
+		const verdict = outrankingProviderVerdict(
+			await classifyRacedProviderFailure(error, opts, errorStatus, currentStatus),
+			error,
+			opts,
+		);
+		if (verdict !== undefined) finalId = verdict;
 	}
 
 	return {

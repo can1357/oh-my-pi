@@ -269,6 +269,59 @@ describe("AIError.finalize", () => {
 		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
 	});
 
+	it.each<[string, () => unknown, AIError.Flag[]]>([
+		[
+			"AWS credentials",
+			() => new AIError.AwsCredentialsError("Profile mfa requires an interactive MFA prompt", "profile"),
+			[AuthFailed],
+		],
+		["missing API key", () => new AIError.MissingApiKeyError("openai"), [AuthFailed]],
+		[
+			"expired OAuth grant",
+			() => new AIError.OAuthError("refresh rejected", { kind: "token-refresh", definitive: true }),
+			[AuthFailed, AIError.Flag.OAuthExpiry],
+		],
+		["context overflow", () => new Error("prompt is too long"), [ContextOverflow]],
+	])("keeps a status-less %s verdict on a bare cancellation that wins the error race", async (_name, build, flags) => {
+		// No HTTP status keeps this verdict terminal: reduced to a bare abort, recovery would replay the
+		// same unusable credential (or the same oversized prompt) as a reasonless cancellation.
+		const controller = new AbortController();
+		controller.abort();
+		const result = await AIError.finalize(build(), { signal: controller.signal });
+		expect(result.stopReason).toBe("aborted");
+		expect(result.message).toBe("Request was aborted");
+		expect(result.status).toBeUndefined();
+		for (const flag of flags) expect(AIError.is(result.id, flag)).toBe(true);
+		expect(AIError.is(result.id, AIError.Flag.Abort)).toBe(false);
+	});
+
+	it("reads a retry veto off the captured body on a cancellation that wins the error race", async () => {
+		// The thrown message carries no transient wording: only the captured 503 body does, so the
+		// structural classification is a raw status with no `Transient` for the veto to attach to.
+		const error = new Error("upstream refused request");
+		const options = {
+			provider: "anthropic",
+			rawRequestDump: { provider: "anthropic", api: "anthropic-messages" as const, model: "claude-test" },
+			capturedErrorResponse: {
+				status: 503,
+				bodyText: "Service Unavailable",
+				headers: new Headers({ "x-should-retry": "false" }),
+			},
+		};
+		const ordinary = await AIError.finalize(error, options);
+		expect(AIError.is(ordinary.id, Transient)).toBe(true);
+		expect(AIError.is(ordinary.id, AIError.Flag.RetriesExhausted)).toBe(true);
+
+		const controller = new AbortController();
+		controller.abort();
+		const cancelled = await AIError.finalize(error, { ...options, signal: controller.signal });
+		expect(cancelled.stopReason).toBe("aborted");
+		expect(cancelled.message).toBe("Request was aborted");
+		expect(cancelled.status).toBe(503);
+		expect(AIError.is(cancelled.id, AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
+	});
+
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {
 		const result = await AIError.finalize(new AIError.ProviderHttpError("Bad Gateway", 502), {});
 		expect(result.status).toBe(502);
