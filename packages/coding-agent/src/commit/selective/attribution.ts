@@ -19,7 +19,7 @@
  * const committed = fromLines(buildContent(attribution, new Set(attribution.ops.filter(op => status[op.id] === "own").map(op => op.id))));
  * ```
  */
-import { type DiffRun, diffLineRuns, diffLineRunsWithin } from "@oh-my-pi/pi-natives";
+import { type DiffRun, diffLineRunsWithin } from "@oh-my-pi/pi-natives";
 
 /** Lines already in the file (relative to HEAD) before its first recorded edit. */
 export const PRE = "~pre";
@@ -35,6 +35,13 @@ export const REORDERED = "~reordered";
 const HEAD = "~head";
 /** Largest HEAD-side × worktree-side item product a cancellation window aligns; larger ones stay as replayed. */
 const PAIRING_BUDGET = 250_000;
+/**
+ * Added plus removed lines up to which {@link changedRegions} diffs exactly. Myers takes
+ * `O((N + M) · D)` synchronously on the JS thread, so an unbounded diff of a rewritten
+ * generated file (≈190k lines) blocks input and timers for minutes; at this budget it
+ * gives up within ~100 ms and the differing middle becomes one replaced block.
+ */
+const MAX_DIFF_EDITS = 4096;
 
 /** True for the pseudo-actors that stand for "no recorded edit explains this". */
 export function isPseudoActor(actor: string): boolean {
@@ -200,7 +207,10 @@ function sparseReplacements(
 	return regions;
 }
 
-/** Changed regions between two line lists, in order (equal runs omitted). */
+/**
+ * Changed regions between two line lists, in order (equal runs omitted). A middle needing more
+ * than {@link MAX_DIFF_EDITS} added or removed lines is one region.
+ */
 export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
 	if (a === b) return [];
 	// Myers matches the common prefix before exploring any edits.
@@ -240,7 +250,8 @@ export function changedRegions(a: readonly string[], b: readonly string[]): Regi
 	if (!shared) return [{ i1: start, i2, j1: start, j2 }];
 	const old = (start === 0 && i2 === a.length ? a : a.slice(start, i2)).join("\n");
 	const now = (start === 0 && j2 === b.length ? b : b.slice(start, j2)).join("\n");
-	return runRegions(diffLineRuns(old, now), start);
+	const runs = diffLineRunsWithin(old, now, MAX_DIFF_EDITS);
+	return runs ? runRegions(runs, start) : [{ i1: start, i2, j1: start, j2 }];
 }
 
 /**
