@@ -87,7 +87,7 @@ provider "stencil" {
 		}
 		model "openai/gpt-6.3-astra" name="GPT-6.3 Astra" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1050000 max-tokens=128000
 			supports-tools #true

@@ -87,7 +87,12 @@ describe("Stencil Cloud model discovery", () => {
 		object: "list",
 		data: [
 			{ id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1_000_000, capabilities },
-			{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", contextWindow: 1_050_000, capabilities },
+			{
+				id: "openai/gpt-6.3-astra",
+				name: "GPT-6.3 Astra",
+				contextWindow: 1_050_000,
+				capabilities: [...capabilities, "audio"],
+			},
 			{
 				id: "deepseek/deepseek-v4.1-flash",
 				name: "DeepSeek V4.1 Flash",
@@ -114,6 +119,7 @@ describe("Stencil Cloud model discovery", () => {
 		});
 		expect(byId.get("anthropic/claude-opus-5-5")).toMatchObject({ api: "anthropic-messages", baseUrl: origin });
 		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
+		expect(byId.get("openai/gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
 		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
 	});
 
@@ -142,6 +148,7 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("openai/gpt-6.3-astra")).toMatchObject({
 			api: "openai-responses",
 			baseUrl: "https://cloud.example.test/v1",
+			input: ["text", "image", "audio"],
 		});
 		expect(byId.get("google/gemini-4-neon")).toMatchObject({
 			api: "openai-completions",

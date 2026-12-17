@@ -6,6 +6,7 @@
 
 - Added the `stencil` provider for the omp pass: models discovered from Stencil Cloud's `/v1/models`, each sent on its vendor's wire (Anthropic over Messages, OpenAI over Responses, others over Chat Completions), plus the `jev-*` judges on Cloud's System One route
 - Added `STENCIL_CLOUD_URL` to point every Stencil Cloud route at another deployment
+- GPT-6.3 Astra on the omp pass advertises audio input, including when using the bundled catalog offline.
 - Added the `supports-delta-tunnel` rule, which marks a provider as serving the WebSocket delta tunnel at `/v1/tunnel`; the `stencil` provider sets it.
 
 ### Changed

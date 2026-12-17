@@ -42,6 +42,9 @@ export function mapStencilModel(
 		reference?.maxTokens != null && contextWindow !== null
 			? Math.min(reference.maxTokens, contextWindow)
 			: (reference?.maxTokens ?? null);
+	const input: ModelSpec<Api>["input"] = ["text"];
+	if (capabilities.includes("vision")) input.push("image");
+	if (capabilities.includes("audio")) input.push("audio");
 	return {
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name,
@@ -49,7 +52,7 @@ export function mapStencilModel(
 		baseUrl: stencilModelBaseUrl(api, origin),
 		reasoning,
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
-		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
+		input,
 		supportsTools: capabilities.includes("tools"),
 		contextWindow,
 		maxTokens,

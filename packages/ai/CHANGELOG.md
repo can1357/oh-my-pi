@@ -5,6 +5,7 @@
 ### Added
 
 - Added the `stencil-systemone` judgment API for Stencil Cloud's `/v1/systemone`, which sends images as OpenRouter media parts
+- Chat Completions sends WAV and MP3 attachments from prompts and tool results to models that accept audio.
 - Added omp pass usage for the `stencil` provider: the 5-hour and weekly windows update from inference responses and periodic polls that respect Stencil Cloud's refresh interval.
 - Added a beta WebSocket delta tunnel for the omp pass (`stencil` provider), switched on by the `deltaTunnel` stream option: each request after a session's first uploads only what changed since the previous one, over `<Stencil Cloud origin>/v1/tunnel` with the stencil bearer; `omp auth-gateway` serves the same tunnel at `GET /v1/tunnel`.
 
