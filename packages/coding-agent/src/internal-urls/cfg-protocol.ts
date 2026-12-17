@@ -282,21 +282,22 @@ function renderLeaf(settings: Settings, setting: AnySetting): string {
  * Layer that keeps a written `value` from taking effect on `settings`, or undefined when it applies.
  * Decided by which layer owns the setting; `effective` only clears a false alarm where that layer
  * already agrees (for a record, `value` is the patch: each entry it names, `null` as absent).
+ * `priorGlobal` is the global value a `/save` replaces, judged before the save lands.
  */
 function shadowingLayer(
 	setting: AnySetting,
 	settings: Settings,
 	value: unknown,
 	above: readonly SettingProvenance[],
+	priorGlobal?: unknown,
 ): SettingProvenance | undefined {
 	const provenance = setting.provenance(settings);
 	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
-	// A layer that drops a merged list's global entries keeps the write from taking effect, whoever adds entries.
-	const replacedBy = mergedListReplacedBy(setting, settings);
-	if (!replacedBy && keepsGlobalListEntries(setting, owner, effective, value)) return undefined;
-	const layer = replacedBy && above.includes(replacedBy) ? replacedBy : owner;
+	const list = mergedListShadow(setting, settings, owner, effective, value, priorGlobal);
+	if (list === "kept") return undefined;
+	const layer = list && above.includes(list) ? list : owner;
 	if (!isRecord(value) || !isRecord(effective)) {
 		return Bun.deepEquals(effective, value) ? undefined : layer;
 	}
@@ -327,15 +328,8 @@ function saveShadowingLayer(
 	const owner = setting.provenance(persistent);
 	const effective = setting.get(persistent);
 	const global = globalValue(setting, persistent);
-	if (
-		above.includes(owner) &&
-		!mergedListReplacedBy(setting, persistent) &&
-		keepsGlobalListEntries(setting, owner, effective, global ?? setting.default)
-	) {
-		return undefined;
-	}
 	if (owner === "env" || !above.includes(owner) || !isRecord(value) || !isRecord(effective)) {
-		return shadowingLayer(setting, persistent, value, above);
+		return shadowingLayer(setting, persistent, value, above, global ?? setting.default);
 	}
 	for (const key in value) {
 		const current = entryOf(effective, key);
@@ -346,25 +340,30 @@ function saveShadowingLayer(
 	return undefined;
 }
 
-/** For `setting`, a list that merges, the layer that replaces its global entries ({@link Settings.listReplacedBy}). */
-function mergedListReplacedBy(setting: AnySetting, settings: Settings): SettingProvenance | undefined {
-	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
-	return merge === "prepend" || merge === "append" ? settings.listReplacedBy(setting) : undefined;
-}
-
 /**
- * Whether the project or `--config` overlay list that owns `setting` keeps `globalList` in effect:
- * a `merge: "prepend" | "append"` list adds its own entries around the global ones instead of
- * replacing them. Callers first rule out a layer that drops the global entries ({@link mergedListReplacedBy}).
+ * For `setting`, a list that merges (`merge: "prepend" | "append"`), what decides whether a write to
+ * its global entries takes effect: the layer that replaces them ({@link Settings.listReplacedBy}), or
+ * `"kept"` when the project or overlay entries that own it go around `written` or `priorGlobal` in
+ * `effective`. `undefined` for any other setting, or when neither holds.
  */
-function keepsGlobalListEntries(
+function mergedListShadow(
 	setting: AnySetting,
+	settings: Settings,
 	owner: SettingProvenance,
 	effective: unknown,
-	globalList: unknown,
-): boolean {
+	written: unknown,
+	priorGlobal: unknown,
+): SettingProvenance | "kept" | undefined {
 	const merge = setting.definition.type === "array" ? setting.definition.merge : undefined;
-	if ((owner !== "project" && owner !== "overlay") || (merge !== "prepend" && merge !== "append")) return false;
+	if (merge !== "prepend" && merge !== "append") return undefined;
+	const replacedBy = settings.listReplacedBy(setting);
+	if (replacedBy) return replacedBy;
+	if (owner !== "project" && owner !== "overlay") return undefined;
+	return surrounds(merge, effective, written) || surrounds(merge, effective, priorGlobal) ? "kept" : undefined;
+}
+
+/** Whether `effective` holds `globalList` after (`prepend`) or before (`append`) entries of its own. */
+function surrounds(merge: "prepend" | "append", effective: unknown, globalList: unknown): boolean {
 	if (!Array.isArray(effective) || !Array.isArray(globalList) || effective.length <= globalList.length) return false;
 	const offset = merge === "prepend" ? effective.length - globalList.length : 0;
 	return globalList.every((entry, index) => Bun.deepEquals(effective[offset + index], entry));
