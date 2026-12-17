@@ -5,6 +5,11 @@
 ### Fixed
 
 - LiteLLM discovery now lists speech, transcription, embedding, image, rerank, and video models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
 
 ## [19.7.0] - 2026-12-15
 
