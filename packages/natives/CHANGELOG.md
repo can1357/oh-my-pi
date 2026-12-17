@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Wayland `zwlr_layer_shell_v1` support for the animated `agentCursor` and display-scoped click-through `presentCanvas` overlays on wlroots/KWin compositors, while failing closed on unsupported compositors such as GNOME Mutter ([#23239](https://github.com/can1357/oh-my-pi/pull/23239) by [@insterbridge](https://github.com/insterbridge)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed
