@@ -2659,6 +2659,40 @@ describe("chart width", () => {
 		expect(x + width).toBeLessThanOrEqual(320 - 12 + 0.2);
 	});
 
+	it("rejects a grid viewport whose emphasized row name collapses to an ellipsis", () => {
+		const services = ["東京", "B", "C", "D", "E", "F"];
+		const table = analyzeTable(
+			["Service", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 8 }, (_, at) => (row === 0 ? `**${100 + at}**` : String(100 + row * 10 + at))),
+			]),
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		for (const width of [323, 720]) {
+			const svg = renderChartSvg(spec, { width });
+			expect(svg).toContain(">東京</text>");
+		}
+	});
+
+	it("rejects a value-chart viewport whose fitted label is blank after trimming", () => {
+		const services = ["Alpha pool 01 VM", "Alpha pool 02 VM", "B", "C", "D", "E"];
+		const table = analyzeTable(
+			["Service", "Requests"],
+			services.map((service, row) => [service, String((row + 1) * 100_000)]),
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const narrow = renderChartSvg(spec, { width: 366 });
+		expect(narrow).toContain(">Alpha pool</text>");
+		expect(narrow).toContain(">01 VM</text>");
+		expect(narrow).toContain(">02 VM</text>");
+		const wide = renderChartSvg(spec);
+		expect(wide).toContain(">Alpha pool 01 VM</text>");
+		expect(wide).toContain(">Alpha pool 02 VM</text>");
+	});
+
 	it("keeps fitted group headings distinguishable at narrow widths", () => {
 		const groups = ["Production worker pool 01", "Production worker pool 02"];
 		const table = analyzeTable(

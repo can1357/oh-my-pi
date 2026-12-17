@@ -3087,6 +3087,15 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const gridLayout = categoryLayout(spec, strong, labelLimit);
+	const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
+	if (names.some((name, at) => name.trim() !== "" && gridLayout.lines[at]!.every(isBlankLabel))) {
+		const room = Math.max(0, gridLayout.width - gridLayout.memberOffset - gridLayout.badges - fixed.matrix);
+		requireChartWidth(
+			spec.width,
+			spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
+			heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
+		);
+	}
 	const left = PAD + gridLayout.width + 10;
 	const count = spec.categories.length;
 	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
@@ -5652,7 +5661,8 @@ function groupedLabelMinimum(spec: RenderSpec): number {
 
 /** Whether a fitted label has no identifier left (empty or an ellipsis alone). */
 function isBlankLabel(content: string): boolean {
-	return content === "" || content === "…";
+	const text = content.trim();
+	return text === "" || text === "…";
 }
 
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
