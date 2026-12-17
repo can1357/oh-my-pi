@@ -2,15 +2,14 @@
 
 ## [Unreleased]
 
-## [19.7.1] - 2026-12-17
-
 ### Added
 
 - Added a `xiaomi-asr` transcription runner that reads Xiaomi MiMo ASR's chat-completions audio replies ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
-- Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
-- Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
-- Updating the managed `agy` binary deletes downloaded releases older than the previous one
+## [19.7.1] - 2026-12-17
+
+### Added
+
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo text-to-speech ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
 - Antigravity CLI now checks daily for saved conversations that have been idle for 14 days and deletes them. To disable this cleanup, call `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store`.
 - Managed `agy` updates now free disk space by removing downloaded releases older than the previous version.
