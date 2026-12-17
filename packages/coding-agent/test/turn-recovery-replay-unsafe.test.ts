@@ -904,12 +904,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			verdict: "content-filter",
 			error: () => new AIError.ProviderResponseError("incomplete: content_filter", { kind: "content-blocked" }),
 			options: {},
+			status: undefined,
 			flag: AIError.Flag.ContentBlocked,
 		},
 		{
 			verdict: "status-less credentials",
 			error: () => new AIError.AwsCredentialsError("Profile mfa requires an interactive MFA prompt", "profile"),
 			options: {},
+			status: undefined,
 			flag: AIError.Flag.AuthFailed,
 		},
 		{
@@ -925,11 +927,12 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					headers: new Headers({ "x-should-retry": "false" }),
 				},
 			},
+			status: 503,
 			flag: AIError.Flag.RetriesExhausted,
 		},
 	])(
 		"does not replay a $verdict verdict when a bare cancellation wins the provider error race",
-		async ({ error, options, flag }) => {
+		async ({ error, options, status, flag }) => {
 			const controller = new AbortController();
 			controller.abort();
 			const raced = await AIError.finalize(error(), { ...options, signal: controller.signal });
@@ -941,6 +944,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			});
 
 			expect(message.errorMessage).toBe("Request was aborted");
+			expect(raced.status).toBe(status);
 			expect(AIError.is(message.errorId, flag)).toBe(true);
 			expect(AIError.is(message.errorId, AIError.Flag.Abort)).toBe(false);
 			expect(rec().isRetryableReasonlessAbort(message)).toBe(false);

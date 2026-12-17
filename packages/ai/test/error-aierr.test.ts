@@ -270,11 +270,6 @@ describe("AIError.finalize", () => {
 	});
 
 	it.each<[string, () => unknown, AIError.Flag[]]>([
-		[
-			"AWS credentials",
-			() => new AIError.AwsCredentialsError("Profile mfa requires an interactive MFA prompt", "profile"),
-			[AuthFailed],
-		],
 		["missing API key", () => new AIError.MissingApiKeyError("openai"), [AuthFailed]],
 		[
 			"expired OAuth grant",
@@ -295,7 +290,7 @@ describe("AIError.finalize", () => {
 		expect(AIError.is(result.id, AIError.Flag.Abort)).toBe(false);
 	});
 
-	it("reads a retry veto off the captured body on a cancellation that wins the error race", async () => {
+	it("reads a retry veto off the captured body during finalization", async () => {
 		// The thrown message carries no transient wording: only the captured 503 body does, so the
 		// structural classification is a raw status with no `Transient` for the veto to attach to.
 		const error = new Error("upstream refused request");
@@ -311,15 +306,6 @@ describe("AIError.finalize", () => {
 		const ordinary = await AIError.finalize(error, options);
 		expect(AIError.is(ordinary.id, Transient)).toBe(true);
 		expect(AIError.is(ordinary.id, AIError.Flag.RetriesExhausted)).toBe(true);
-
-		const controller = new AbortController();
-		controller.abort();
-		const cancelled = await AIError.finalize(error, { ...options, signal: controller.signal });
-		expect(cancelled.stopReason).toBe("aborted");
-		expect(cancelled.message).toBe("Request was aborted");
-		expect(cancelled.status).toBe(503);
-		expect(AIError.is(cancelled.id, AIError.Flag.RetriesExhausted)).toBe(true);
-		expect(AIError.is(cancelled.id, AIError.Flag.Abort)).toBe(false);
 	});
 
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {
