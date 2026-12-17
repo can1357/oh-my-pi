@@ -3204,7 +3204,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			authStorage,
 			modelRegistry,
-			getTelemetry: () => agent?.telemetry,
+			// Children (subagents) inherit this; `sessionId` is the live effective session,
+			// which `/fresh` and `/new` rotate, so their spans stay in the parent's session.
+			getTelemetry: () =>
+				agent?.telemetry && {
+					...agent.telemetry,
+					sessionId: agent.telemetry.sessionId ?? agent.telemetry.conversationId ?? agent.sessionId,
+				},
 			// Late-bound: the session is constructed after this object; completion()
 			// and other oneshots record here so their frames surface in `/debug`.
 			get rawSseDebugBuffer() {
