@@ -6,9 +6,10 @@ import { buildWrappedCards } from "@oh-my-pi/pi-coding-agent/modes/view-model/ov
 import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-agent/wrapped/card-svg";
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
+import { probeVideo } from "@oh-my-pi/pi-coding-agent/utils/video";
 import {
 	renderWrappedGif,
-	saveWrappedGif,
+	saveWrappedShare,
 	shareableReport,
 	wrappedShareDir,
 } from "@oh-my-pi/pi-coding-agent/wrapped/share";
@@ -267,7 +268,7 @@ describe("wrappedShareDir", () => {
 	});
 });
 
-describe("saveWrappedGif", () => {
+describe("saveWrappedShare", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -276,8 +277,8 @@ describe("saveWrappedGif", () => {
 		using dir = TempDir.createSync("omp-wrapped-share-");
 		const report = privateReport();
 		const many = buildWrappedCards(shareableReport(report)).map(card => card.id);
-		const longer = saveWrappedGif(report, many.slice(0, 2), dir.path());
-		const newest = saveWrappedGif(report, ["hours"], dir.path());
+		const longer = saveWrappedShare(report, many.slice(0, 2), "gif", dir.path());
+		const newest = saveWrappedShare(report, ["hours"], "gif", dir.path());
 		const [file] = await Promise.all([longer, newest]);
 		const expected = await renderWrappedGif(
 			buildWrappedCards(shareableReport(report)).filter(card => card.id === "hours"),
@@ -292,9 +293,9 @@ describe("saveWrappedGif", () => {
 		const report = privateReport();
 		// Requests with no shareable card would fail if they ran; replaced by the newest, they settle with it.
 		const burst = [
-			saveWrappedGif(report, ["hours"], dir.path()),
-			...Array.from({ length: 5 }, () => saveWrappedGif(report, [], dir.path())),
-			saveWrappedGif(report, ["outro"], dir.path()),
+			saveWrappedShare(report, ["hours"], "gif", dir.path()),
+			...Array.from({ length: 5 }, () => saveWrappedShare(report, [], "gif", dir.path())),
+			saveWrappedShare(report, ["outro"], "gif", dir.path()),
 		];
 		const files = await Promise.all(burst);
 		expect(new Set(files).size).toBe(1);
@@ -311,7 +312,7 @@ describe("saveWrappedGif", () => {
 		const target = path.join(dir.path(), `omp-wrapped-${report.year}.gif`);
 		await Bun.write(target, "earlier");
 		vi.spyOn(atomicFile, "replaceFileAtomically").mockRejectedValue(new Error("publish failed"));
-		expect(await rejectionOf(saveWrappedGif(report, ["hours"], dir.path()))).toBeInstanceOf(Error);
+		expect(await rejectionOf(saveWrappedShare(report, ["hours"], "gif", dir.path()))).toBeInstanceOf(Error);
 		expect(fs.readdirSync(dir.path())).toEqual([path.basename(target)]);
 		expect(await Bun.file(target).text()).toBe("earlier");
 	});
@@ -326,4 +327,42 @@ describe("renderWrappedGif", () => {
 		const total = decoded.frames.reduce((sum, f) => sum + f.delayMs, 0);
 		expect(total).toBeGreaterThanOrEqual(6000);
 	});
+});
+
+/** ffmpeg and ffprobe are on the PATH and ffmpeg can encode H.264 with libx264. */
+function canEncodeVideo(): boolean {
+	if (!Bun.which("ffmpeg") || !Bun.which("ffprobe")) return false;
+	return /\blibx264\b/.test(Bun.spawnSync(["ffmpeg", "-hide_banner", "-encoders"]).stdout.toString());
+}
+
+describe.skipIf(!canEncodeVideo())("saveWrappedShare as a video", () => {
+	it("saves the chosen cards as an H.264 MP4 at the scene size with the keygen tune under them", async () => {
+		using dir = TempDir.createSync("omp-wrapped-share-");
+		const file = await saveWrappedShare(privateReport(), ["hours", "outro"], "mp4", dir.path());
+		expect(path.basename(file)).toBe("omp-wrapped-2026.mp4");
+		expect(fs.readdirSync(dir.path())).toEqual([path.basename(file)]);
+		const video = await probeVideo(file);
+		expect([video.videoCodec, video.audioCodec, video.width, video.height]).toEqual([
+			"h264",
+			"aac",
+			WRAPPED_SCENE_WIDTH,
+			WRAPPED_SCENE_HEIGHT,
+		]);
+		expect(video.durationSec).toBeCloseTo(7, 0);
+		const levels = Bun.spawnSync([
+			"ffmpeg",
+			"-hide_banner",
+			"-i",
+			file,
+			"-map",
+			"0:a",
+			"-af",
+			"volumedetect",
+			"-f",
+			"null",
+			"-",
+		]);
+		const peak = Number(/max_volume: (-?[\d.]+) dB/.exec(levels.stderr.toString())?.[1]);
+		expect(peak).toBeGreaterThan(-20);
+	}, 30_000);
 });

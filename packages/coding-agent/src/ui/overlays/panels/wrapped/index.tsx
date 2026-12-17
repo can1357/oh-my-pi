@@ -10,7 +10,7 @@ import { buildWrappedCards, WrappedDeck, wrappedTeaser } from "../../../../modes
 import { sanitizeErrorLine } from "../../../../modes/view-model/chrome/error-block";
 import { shortenPath } from "../../../../utils/render-utils";
 import type { MusicHandle } from "../../../../wrapped/music";
-import { saveWrappedGif, shareableReport } from "../../../../wrapped/share";
+import { saveWrappedShare, shareableReport } from "../../../../wrapped/share";
 import type { OverlayHandle } from "../../../shell/overlays";
 import type { Shell } from "../../../shell/shell";
 import "../../../styles/panels/wrapped";
@@ -54,7 +54,7 @@ function PlainDeck(props: { deck: WrappedDeck }): JSXNode {
 						tone="muted"
 						text={
 							deck.notice() ??
-							`${deck.starred().has(card.id) ? "★ " : ""}${deck.index() + 1} / ${deck.cards.length} · ← → step · s star · g save gif · esc close`
+							`${deck.starred().has(card.id) ? "★ " : ""}${deck.index() + 1} / ${deck.cards.length} · ← → step · s star · g save gif · v save video · esc close`
 						}
 					/>,
 				];
@@ -75,15 +75,16 @@ export function showWrapped(
 		music: options.music,
 		onClose: () => handle.close(),
 		shareable: new Set(buildWrappedCards(shareableReport(report)).map(card => card.id)),
-		onShare: ids => {
+		onShare: (ids, format) => {
 			const save = ++latestSave;
-			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a GIF…`, true);
-			saveWrappedGif(report, ids).then(
+			const what = format === "gif" ? "GIF" : "video";
+			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a ${what}…`, true);
+			saveWrappedShare(report, ids, format).then(
 				file => {
 					if (save === latestSave) deck.say(`Saved ${shortenPath(file)} · prompts and project names hidden`);
 				},
 				(error: unknown) => {
-					if (save === latestSave) deck.say(`Could not save the GIF: ${sanitizeErrorLine(error, 100)}`);
+					if (save === latestSave) deck.say(`Could not save the ${what}: ${sanitizeErrorLine(error, 100)}`);
 				},
 			);
 		},

@@ -76,14 +76,15 @@ function hintsRow(theme: Theme, width: number, deck: WrappedDeck, index: number)
 	const starred = deck.starred();
 	const shown = starred.has(deck.cards[index]!.id);
 	const notice = deck.notice();
+	const compact = width < 80;
 	const state = [
 		shown ? "★" : "",
-		deck.paused() ? "❚❚ paused" : "",
-		deck.muted() ? "♪ muted" : "",
+		deck.paused() ? (compact ? "paused" : "❚❚ paused") : "",
+		deck.muted() ? (compact ? "muted" : "♪ muted") : "",
 		`${index + 1}/${deck.cards.length}`,
 	]
 		.filter(Boolean)
-		.join("  ");
+		.join(compact ? " " : "  ");
 	const right = theme.fg("muted", state);
 	const room = Math.max(0, width - 4 - visibleWidth(right) - 2);
 	const shownLeft = notice
@@ -106,6 +107,7 @@ function keyHints(theme: Theme, room: number, deck: WrappedDeck, shown: boolean,
 		key("m", deck.muted() ? "unmute" : "mute"),
 		key("s", shown ? "unstar" : "star"),
 		key("g", starredCount > 0 ? `save ${starredCount} as gif` : "save gif"),
+		key("v", "save video"),
 		key("escape", "close"),
 	];
 	const fullRow = full.join(theme.fg("dim", "  ·  "));
@@ -116,12 +118,16 @@ function keyHints(theme: Theme, room: number, deck: WrappedDeck, shown: boolean,
 		key("m", deck.muted() ? "unmute" : "mute"),
 		key("s", shown ? "unstar" : "star"),
 		key("g", "gif"),
+		key("v", "mp4"),
 		key("escape", "close"),
 	];
 	const sep = theme.fg("dim", " · ");
 	for (let drop = 0; drop < short.length; drop++) {
-		const row = short.slice(drop).join(sep);
+		const remaining = short.slice(drop);
+		const row = remaining.join(sep);
 		if (visibleWidth(row) <= room) return row;
+		const tight = remaining.join(" ");
+		if (visibleWidth(tight) <= room) return tight;
 	}
 	return "";
 }

@@ -335,11 +335,12 @@ export interface VideoPng {
 	readonly mimeType: "image/png";
 }
 
-/** Run ffmpeg with bounded, abort-aware process cleanup and a user-facing failure. */
-export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<void> {
+/** Run ffmpeg (in `cwd` when given) with bounded, abort-aware process cleanup and a user-facing failure. */
+export async function runFfmpeg(args: string[], signal?: AbortSignal, cwd?: string): Promise<void> {
 	const ffmpeg = requireMediaBinary("ffmpeg");
 	if (signal?.aborted) throw new VideoError("Video operation aborted.");
 	const child = Bun.spawn([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", ...args], {
+		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 	});

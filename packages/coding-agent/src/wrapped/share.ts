@@ -1,16 +1,23 @@
 /**
- * omp Wrapped's share GIF: the cards the user starred (or the one shown), drawn from a copy of the report with
- * everything private taken out, animated like the deck and saved as a looping GIF.
+ * omp Wrapped's share file: the cards the user starred (or the one shown), drawn from a copy of the report with
+ * everything private taken out, animated like the deck and saved as a looping GIF or an MP4 with the keygen tune.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
-import { buildWrappedCards, WRAPPED_TRANSITION_MS, type WrappedCard } from "../modes/view-model/overlays/wrapped";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	buildWrappedCards,
+	WRAPPED_TRANSITION_MS,
+	type WrappedCard,
+	type WrappedShareFormat,
+} from "../modes/view-model/overlays/wrapped";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES, normalizeToolName } from "../tools/builtin-names";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { readRgba } from "../utils/image-resize";
+import { findMediaBinary, runFfmpeg } from "../utils/video";
 import {
 	WRAPPED_ENTRANCE_MS,
 	WRAPPED_SCENE_HEIGHT,
@@ -20,8 +27,9 @@ import {
 	wrappedSceneSvg,
 } from "./card-svg";
 import { GifWriter } from "./gif";
+import { createKeygenSynth, KEYGEN_SAMPLE_RATE } from "./music";
 
-/** How long each card stays in the GIF, its entrance included (ms). */
+/** How long each card stays in the share file, its entrance included (ms). */
 const SHARE_CARD_MS = 3500;
 /** Frame step while something moves (ms): 20 fps. */
 const MOTION_STEP_MS = 50;
@@ -29,6 +37,8 @@ const MOTION_STEP_MS = 50;
 const HOLD_STEP_MS = 250;
 /** Frames rasterized at once. */
 const RENDER_BATCH = 8;
+/** The tune's fade at the end of the video (s). */
+const TUNE_FADE_S = 1;
 
 /** omp's own tools, whose names say nothing about the user. */
 const OWN_TOOLS: ReadonlySet<string> = new Set([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
@@ -85,7 +95,7 @@ interface TimedScene {
 	readonly ms: number;
 }
 
-/** The GIF's frames for `cards` in order; the first card arrives without a change, so the GIF opens on it alone. */
+/** The share frames for `cards` in order; the first card arrives without a change, so the file opens on it alone. */
 function* shareScenes(cards: readonly WrappedCard[], footer: string): Generator<TimedScene> {
 	const count = cards.length;
 	for (let index = 0; index < count; index++) {
@@ -108,23 +118,23 @@ function* shareScenes(cards: readonly WrappedCard[], footer: string): Generator<
 	}
 }
 
-/** `cards` as a looping animated GIF. */
-export async function renderWrappedGif(cards: readonly WrappedCard[], year: number): Promise<Uint8Array> {
-	const gif = new GifWriter(WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
+/**
+ * Rasterize the frames of `cards` to PNG, {@link RENDER_BATCH} at a time, each mapped by `decode` within its batch;
+ * `take` gets them in order with how long each shows.
+ */
+async function eachShareFrame<T>(
+	cards: readonly WrappedCard[],
+	year: number,
+	decode: (png: Uint8Array) => T | Promise<T>,
+	take: (frame: T, ms: number) => void | Promise<void>,
+): Promise<void> {
 	const encoder = new TextEncoder();
-	const render = async ({ scene }: TimedScene) => {
-		const png = await rasterizeSvg(encoder.encode(wrappedSceneSvg(scene)), WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
-		const rgba = await readRgba(new Bun.Image(png));
-		if (!rgba || rgba.width !== WRAPPED_SCENE_WIDTH || rgba.height !== WRAPPED_SCENE_HEIGHT)
-			throw new Error("Wrapped GIF frame did not rasterize to the frame size");
-		return rgba.pixels;
-	};
+	const render = async ({ scene }: TimedScene) =>
+		decode(await rasterizeSvg(encoder.encode(wrappedSceneSvg(scene)), WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT));
 	let batch: TimedScene[] = [];
 	const flush = async () => {
 		const frames = await Promise.all(batch.map(render));
-		frames.forEach((pixels, i) => {
-			gif.add(pixels, batch[i]!.ms);
-		});
+		for (let i = 0; i < frames.length; i++) await take(frames[i]!, batch[i]!.ms);
 		batch = [];
 	};
 	for (const timed of shareScenes(cards, `omp Wrapped ${year}`)) {
@@ -132,7 +142,90 @@ export async function renderWrappedGif(cards: readonly WrappedCard[], year: numb
 		if (batch.length === RENDER_BATCH) await flush();
 	}
 	await flush();
+}
+
+/** `cards` as a looping animated GIF. */
+export async function renderWrappedGif(cards: readonly WrappedCard[], year: number): Promise<Uint8Array> {
+	const gif = new GifWriter(WRAPPED_SCENE_WIDTH, WRAPPED_SCENE_HEIGHT);
+	await eachShareFrame(
+		cards,
+		year,
+		async png => {
+			const rgba = await readRgba(new Bun.Image(png));
+			if (!rgba || rgba.width !== WRAPPED_SCENE_WIDTH || rgba.height !== WRAPPED_SCENE_HEIGHT)
+				throw new Error("Wrapped GIF frame did not rasterize to the frame size");
+			return rgba.pixels;
+		},
+		(pixels, ms) => gif.add(pixels, ms),
+	);
 	return gif.finish();
+}
+
+/**
+ * `cards` as an MP4 at `file`: H.264 at the GIF's motion rate (20 fps) with the keygen tune in AAC, fading out over
+ * the last second. The frames reach ffmpeg through its concat demuxer, each with how long it shows. ffmpeg runs in
+ * the spool with relative inputs: it resolves concat entries as URLs, which a `#` or `?` in the temp path would cut.
+ */
+export async function renderWrappedVideo(cards: readonly WrappedCard[], year: number, file: string): Promise<void> {
+	await using spool = await TempDir.create("omp-wrapped-video-");
+	const list: string[] = [];
+	let count = 0;
+	await eachShareFrame(
+		cards,
+		year,
+		png => png,
+		async (png, ms) => {
+			const name = `${String(count++).padStart(5, "0")}.png`;
+			await Bun.write(spool.join(name), png);
+			list.push(`file '${name}'`, `duration ${(ms / 1000).toFixed(3)}`);
+		},
+	);
+	// The demuxer ignores the last entry's duration unless its file is listed once more.
+	list.push(list.at(-2)!);
+	const seconds = (cards.length * SHARE_CARD_MS) / 1000;
+	const tune = new Float32Array(Math.ceil(seconds * KEYGEN_SAMPLE_RATE));
+	createKeygenSynth(KEYGEN_SAMPLE_RATE).render(tune);
+	await Promise.all([
+		Bun.write(spool.join("frames.txt"), `${list.join("\n")}\n`),
+		Bun.write(spool.join("tune.f32"), tune),
+	]);
+	const args = [
+		// A frame ffmpeg cannot read must fail the save, not end the video early.
+		"-xerror",
+		"-f",
+		"concat",
+		"-i",
+		"frames.txt",
+		"-f",
+		"f32le",
+		"-ar",
+		String(KEYGEN_SAMPLE_RATE),
+		"-ac",
+		"1",
+		"-i",
+		"tune.f32",
+		"-vf",
+		`fps=${1000 / MOTION_STEP_MS}`,
+		"-af",
+		`afade=t=out:st=${Math.max(0, seconds - TUNE_FADE_S)}:d=${TUNE_FADE_S}`,
+		"-c:v",
+		"libx264",
+		"-crf",
+		"18",
+		"-pix_fmt",
+		"yuv420p",
+		"-c:a",
+		"aac",
+		"-b:a",
+		"160k",
+		"-shortest",
+		"-movflags",
+		"+faststart",
+		"-f",
+		"mp4",
+		path.resolve(file),
+	];
+	await runFfmpeg(args, undefined, spool.path());
 }
 
 /** Where shared files go: `~/Downloads` when it exists, else the home folder; never the project omp runs in. */
@@ -145,6 +238,7 @@ export function wrappedShareDir(home = os.homedir()): string {
 interface SaveRequest {
 	readonly report: WrappedReport;
 	readonly ids: readonly string[];
+	readonly format: WrappedShareFormat;
 	readonly waiters: PromiseWithResolvers<string>[];
 }
 
@@ -153,24 +247,27 @@ const pendingSaves = new Map<string, SaveRequest | undefined>();
 
 /**
  * Save the share cards `ids` (in deck order; ids of {@link buildWrappedCards}`(shareableReport(report))`) as
- * `omp-wrapped-<year>.gif` in `dir` (default {@link wrappedShareDir}); the path written. The file is replaced whole,
- * or left as it was on failure.
+ * `omp-wrapped-<year>.<format>` in `dir` (default {@link wrappedShareDir}); the path written. The file is replaced
+ * whole, or left as it was on failure. An MP4 needs ffmpeg on the PATH.
  * One save per file renders at a time and only the newest request waits behind it, so the latest selection lands
  * last; a request replaced before it started settles with the save that replaced it.
  */
-export function saveWrappedGif(
+export function saveWrappedShare(
 	report: WrappedReport,
 	ids: readonly string[],
+	format: WrappedShareFormat,
 	dir = wrappedShareDir(),
 ): Promise<string> {
-	const file = path.join(dir, `omp-wrapped-${report.year}.gif`);
+	if (format === "mp4" && !findMediaBinary("ffmpeg"))
+		return Promise.reject(new Error("ffmpeg is not installed; g saves a GIF"));
+	const file = path.join(dir, `omp-wrapped-${report.year}.${format}`);
 	const waiter = Promise.withResolvers<string>();
 	if (pendingSaves.has(file)) {
 		const waiters = pendingSaves.get(file)?.waiters ?? [];
 		waiters.push(waiter);
-		pendingSaves.set(file, { report, ids, waiters });
+		pendingSaves.set(file, { report, ids, format, waiters });
 	} else {
-		runSave(file, { report, ids, waiters: [waiter] });
+		runSave(file, { report, ids, format, waiters: [waiter] });
 	}
 	return waiter.promise;
 }
@@ -178,7 +275,7 @@ export function saveWrappedGif(
 /** Render and publish `request` to `file`, then the request that queued behind it, if any. */
 function runSave(file: string, request: SaveRequest): void {
 	pendingSaves.set(file, undefined);
-	writeWrappedGif(file, request.report, request.ids)
+	writeWrappedShare(file, request)
 		.then(
 			saved => {
 				for (const waiter of request.waiters) waiter.resolve(saved);
@@ -194,14 +291,14 @@ function runSave(file: string, request: SaveRequest): void {
 		});
 }
 
-async function writeWrappedGif(file: string, report: WrappedReport, ids: readonly string[]): Promise<string> {
+async function writeWrappedShare(file: string, { report, ids, format }: SaveRequest): Promise<string> {
 	const chosen = new Set(ids);
 	const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
 	if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
-	const gif = await renderWrappedGif(cards, report.year);
 	const staged = `${file}.${crypto.randomUUID()}.tmp`;
 	try {
-		await Bun.write(staged, gif);
+		if (format === "gif") await Bun.write(staged, await renderWrappedGif(cards, report.year));
+		else await renderWrappedVideo(cards, report.year, staged);
 		await replaceFileAtomically(staged, file);
 	} catch (error) {
 		await fs.promises.rm(staged, { force: true });

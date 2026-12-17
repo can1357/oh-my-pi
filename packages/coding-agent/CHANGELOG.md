@@ -5,6 +5,7 @@
 ### Added
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+- Save your starred omp Wrapped cards as a video with the keygen soundtrack: press `v` to save them to `omp-wrapped-<year>.mp4` in your Downloads folder, with the same private details left out as the GIF. Needs `ffmpeg` with libx264 on your PATH
 
 ## [19.7.1] - 2026-12-17
 

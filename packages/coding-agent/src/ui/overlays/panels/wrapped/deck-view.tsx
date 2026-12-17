@@ -506,6 +506,7 @@ export function WrappedDeckView(props: { deck: WrappedDeck }): JSXNode {
 								text={starred.has(deck.card().id) ? "s ★ unstar" : "s ☆ star"}
 							/>
 							<el key="g" tag="span" text={starred.size > 0 ? `g save ${starred.size} as gif` : "g save gif"} />
+							<el key="v" tag="span" text="v save video" />
 							<el key="esc" tag="span" text="esc close" />
 							{at}
 						</el>
