@@ -19,7 +19,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- A subagent's `model` (task items, eval `agent()` and `workpool()`) accepts any model whose provider has credentials, or a role preset such as `smol`, with no config edit; `task.perCallModelAllow` and `enabledModels` still narrow the choice.
+- A subagent's `model` (task items, eval `agent()` and `workpool()`) accepts any model whose provider has credentials, or a role preset such as `smol`, with no config edit; `task.perCallModelAllow`, `enabledModels`, `disabledProviders` and `models.offline` still narrow the choice, and a project config can narrow these lists but not widen them.
 - `task.perCallModel` now defaults to `on`; set it to `eval` or `off` to restrict per-call subagent models.
 
 ### Added

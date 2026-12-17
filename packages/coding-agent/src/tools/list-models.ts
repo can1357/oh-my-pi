@@ -1,9 +1,10 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { formatModelStringWithRouting } from "../config/model-resolver";
+import type { Settings } from "../config/settings";
 import listModelsDescription from "../prompts/tools/list-models.md" with { type: "text" };
-import { cfgTaskPerCallModel, perCallModelEnabled } from "../task/settings";
-import { listRolePresets, listSpawnableModels, type RolePreset } from "../task/spawnable-models";
+import { perCallModelEnabled, perCallModelSetting } from "../task/settings";
+import { listRolePresets, listSpawnableModels, offlineSpawnProvider, type RolePreset } from "../task/spawnable-models";
 import type { ToolSession } from ".";
 import type { OutputMeta } from "./output-meta-format";
 import { ToolError, throwIfAborted } from "./tool-errors";
@@ -27,9 +28,9 @@ export interface ListModelsToolDetails {
 }
 
 /** Where a per-call `model` is accepted, phrased for the usage note. */
-function usageNote(perCallModel: ListModelsToolDetails["perCallModel"], mode: string): string {
+function usageNote(perCallModel: ListModelsToolDetails["perCallModel"], settings: Settings): string {
 	if (!perCallModel.task && !perCallModel.eval) {
-		return `Per-call \`model\` is disabled by task.perCallModel (${mode}); subagents run on their configured models.`;
+		return `Per-call \`model\` is disabled by task.perCallModel (${perCallModelSetting(settings)}); subagents run on their configured models.`;
 	}
 	const where = perCallModel.task ? "on task items, eval agent() or workpool()" : "in eval agent() or workpool()";
 	return `Pass a role preset or one model above as \`model\` ${where}; append :level for a thinking level.`;
@@ -65,12 +66,15 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		throwIfAborted(signal);
 
 		const { settings } = this.#session;
+		// `models.offline` confines subagents to the caller's provider.
+		const offlineProvider = offlineSpawnProvider(settings, this.#session.getActiveModel?.()?.provider);
 		const roles = listRolePresets(
 			settings,
 			registry,
 			this.#session.getActiveModelString?.() ?? this.#session.getModelString?.(),
+			offlineProvider,
 		);
-		const spawnable = listSpawnableModels(settings, registry).map(formatModelStringWithRouting);
+		const spawnable = listSpawnableModels(settings, registry, offlineProvider).map(formatModelStringWithRouting);
 		const filter = params.filter?.trim() || undefined;
 		const needle = filter?.toLowerCase();
 		const models = needle ? spawnable.filter(selector => selector.toLowerCase().includes(needle)) : spawnable;
@@ -88,7 +92,7 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		);
 		if (models.length === 0) lines.push("  (none)");
 		for (const selector of models) lines.push(`  ${selector}`);
-		lines.push(usageNote(perCallModel, cfgTaskPerCallModel.get(settings)));
+		lines.push(usageNote(perCallModel, settings));
 
 		const details: ListModelsToolDetails = { roles, models, total: spawnable.length, perCallModel };
 		if (filter) details.filter = filter;

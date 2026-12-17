@@ -5243,11 +5243,17 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 /**
  * Why a per-call child's patterns resolved to no model: the per-call resolver's reason for a single
  * selector (the preflight-resolved one, unless a spawn hook replaced it), else a generic refusal.
+ * `allowedProvider` is the spawn's `models.offline` provider, so an off-provider model names that.
  */
-function unresolvedPerCallModelMessage(patterns: string[], settings: Settings, registry: ModelRegistry): string {
+function unresolvedPerCallModelMessage(
+	patterns: string[],
+	settings: Settings,
+	registry: ModelRegistry,
+	allowedProvider: string | null | undefined,
+): string {
 	if (patterns.length === 1) {
 		try {
-			resolvePerCallModel(patterns[0], settings, registry);
+			resolvePerCallModel(patterns[0], settings, registry, undefined, allowedProvider);
 		} catch (error) {
 			if (error instanceof PerCallModelError) return error.message;
 			throw error;
@@ -5782,11 +5788,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// A per-call child reports why its requested model cannot run, offline mode included.
+			if (options.perCallModelGrants && !model) {
+				throw new PerCallModelError(
+					unresolvedPerCallModelMessage(modelPatterns, settings, modelRegistry, allowedProvider),
+				);
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
-			}
-			if (options.perCallModelGrants && !model) {
-				throw new PerCallModelError(unresolvedPerCallModelMessage(modelPatterns, settings, modelRegistry));
 			}
 			if (options.requireRequestedModel && !model) {
 				throw new Error(
