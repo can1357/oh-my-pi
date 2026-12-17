@@ -17,6 +17,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Jina reads can reuse Jina's cached copy of a page up to an hour old instead of always forcing a fresh scrape ([#22059](https://github.com/can1357/oh-my-pi/pull/22059) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
