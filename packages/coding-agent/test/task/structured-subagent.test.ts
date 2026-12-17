@@ -1019,66 +1019,29 @@ describe("per-call model preflight", () => {
 		);
 	});
 
-	it("refuses a spawn hook that reroutes a per-call model and never dispatches the replacement", async () => {
+	const TAGGED_OWN: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/agent-own"] };
+	it.each<[string, string, AgentDefinition[]]>([
+		["an untagged agent", AGENT.name, []],
+		["a user-tagged agent, lifting the tag's pin", TAGGED_OWN.name, [TAGGED_OWN]],
+	])("routes a per-call spawn of %s to a spawn hook's model and level", async (_name, agent, sessionAgents) => {
 		mockDiscovery();
 		const dispatched = captureDispatch();
-		const parent = perCallSession({ config: { modelRoles: { review: "mock/target", smol: "mock/other" } } });
-		parent.emitBeforeSubagentSpawn = async () => ({ model: "mock/other", note: "pool" });
-
-		const error = await runStructuredSubagent(request({ session: parent, perCallModel: "mock/target:high" })).catch(
-			(cause: unknown) => cause,
-		);
-
-		expect(error).toBeInstanceOf(StructuredSubagentError);
-		expect(error).toMatchObject({
-			kind: "preflight",
-			message: `Per-call model mock/target:high cannot be rerouted: a before_subagent_spawn extension replaced it with mock/other, but a per-call model runs as requested or not at all. ${POINTER}`,
+		const parent = perCallSession({
+			config: { modelRoles: { review: "mock/target", smol: "mock/other" } },
+			sessionAgents,
 		});
-		expect(dispatched).toEqual([]);
-	});
+		parent.emitBeforeSubagentSpawn = async () => ({ model: "mock/other:low", note: "pool" });
 
-	it("lifts a user tag's pin for a per-call model, which a spawn hook still cannot reroute, even back to the tag", async () => {
-		mockDiscovery();
-		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/agent-own"] };
-		const dispatched = captureDispatch();
-		const spawnTagged = (reroute: string) => {
-			const parent = perCallSession({ config: REVIEW, sessionAgents: [tagged] });
-			parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
-			return runStructuredSubagent(request({ session: parent, agent: "m1", perCallModel: "mock/target:high" }));
-		};
-
-		await spawnTagged("mock/target:high");
-		const error = await spawnTagged("mock/agent-own").catch((cause: unknown) => cause);
+		await runStructuredSubagent(request({ session: parent, agent, perCallModel: "mock/target:high" }));
 
 		expect(dispatched).toHaveLength(1);
+		// The executor holds the hook's model to the same per-call grants as the caller's.
 		expect(dispatched[0]).toMatchObject({
-			modelOverride: ["mock/target:high"],
-			callerSelectedModel: true,
-			pinnedModel: false,
-		});
-		expect(error).toMatchObject({
-			kind: "preflight",
-			message: `Per-call model mock/target:high cannot be rerouted: a before_subagent_spawn extension replaced it with mock/agent-own, but a per-call model runs as requested or not at all. ${POINTER}`,
-		});
-	});
-
-	it.each([
-		["changes its level", "mock/target:low"],
-		["drops its level", "mock/target"],
-		["repeats it", "mock/target:high"],
-	])("keeps the caller's selector and level above an effort hint when a spawn hook %s", async (_name, replacement) => {
-		mockDiscovery();
-		const dispatched = captureDispatch();
-		const parent = perCallSession({ config: REVIEW });
-		parent.emitBeforeSubagentSpawn = async () => ({ model: replacement, note: "pool" });
-
-		await runStructuredSubagent(request({ session: parent, perCallModel: " mock/target:high ", effort: "lo" }));
-
-		expect(dispatched).toHaveLength(1);
-		expect(dispatched[0]).toMatchObject({
-			modelOverride: ["mock/target:high"],
-			callerSelectedModel: true,
+			modelOverride: ["mock/other:low"],
 			modelRoute: "pool",
+			callerSelectedModel: false,
+			pinnedModel: false,
+			perCallModelGrants: expect.anything(),
 		});
 	});
 

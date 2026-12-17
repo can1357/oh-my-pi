@@ -270,6 +270,58 @@ describe("per-call exact selection after background discovery", () => {
 		);
 	});
 
+	it("runs a per-call worker on a spawn hook's approved model and level, and persists it as the identity", async () => {
+		const requested = reasoningModel("requested", [Effort.Low, Effort.High]);
+		const routed = reasoningModel("routed", [Effort.Low, Effort.High]);
+		const init = vi.spyOn(SessionManager.prototype, "appendSessionInit");
+		const result = await runWorker({
+			model: requested,
+			settings: perCallSettings(requested, {
+				modelRoles: { review: `mock/${requested.id}`, slow: `mock/${routed.id}` },
+			}),
+			perCallModel: `mock/${requested.id}:high`,
+			spawnHookModel: `mock/${routed.id}:low`,
+			setup: modelRegistry => {
+				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [requested, routed]);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [requested, routed]);
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(requested.calls).toHaveLength(0);
+		expect(routed.calls.map(call => call.options?.reasoning)).toEqual([Effort.Low]);
+		// A revived worker is held to the hook's model, not the caller's.
+		expect(init.mock.calls[0]?.[0]).toMatchObject({ perCallModelIdentity: `mock/${routed.id}` });
+	});
+
+	it("fails a worker switched away from a spawn hook's model, even back to the caller's requested model", async () => {
+		const requested = createMockModel({ id: "requested-first", handler: () => ({ content: ["Requested."] }) });
+		const routed = createMockModel({ id: "hook-routed", handler: () => ({ content: ["Routed."] }) });
+		const result = await runWorker({
+			model: requested,
+			settings: perCallSettings(requested, {
+				modelRoles: { review: `mock/${requested.id}`, slow: `mock/${routed.id}` },
+			}),
+			perCallModel: `mock/${requested.id}`,
+			spawnHookModel: `mock/${routed.id}`,
+			setup: modelRegistry => {
+				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [requested, routed]);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [requested, routed]);
+				const createAgentSession = sdk.createAgentSession;
+				vi.spyOn(sdk, "createAgentSession").mockImplementation(async created => {
+					const result = await createAgentSession(created);
+					await result.session.setModelTemporary(requested);
+					return result;
+				});
+			},
+		});
+		expect(requested.calls).toHaveLength(0);
+		expect(routed.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(
+			`Per-call model mock/${routed.id} cannot run as mock/${requested.id}: a per-call subagent runs on its requested model only. ${POINTER}`,
+		);
+	});
+
 	it("refuses the next request once the operator revokes the grant mid-run", async () => {
 		const settings = perCallSettings(createMockModel({ id: "revoked-model" }), { "retry.enabled": false });
 		const model = createMockModel({

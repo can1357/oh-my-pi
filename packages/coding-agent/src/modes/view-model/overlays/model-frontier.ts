@@ -13,8 +13,8 @@ import {
 } from "@oh-my-pi/pi-catalog/identity";
 import type { TspChartPoint } from "@oh-my-pi/pi-wire";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCostLeg } from "@oh-my-pi/pi-utils";
 import {
-	formatCostLeg,
 	heldRolesByModel,
 	type ModelBrowserItem,
 	type ModelBrowserSource,

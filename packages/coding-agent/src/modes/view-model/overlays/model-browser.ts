@@ -9,7 +9,7 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatCostLeg } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
@@ -999,14 +999,6 @@ export function isFreeModel(model: Model): boolean {
 function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	return !cost || (cost.input === 0 && cost.output === 0);
-}
-
-/** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
-export function formatCostLeg(n: number): string {
-	if (!Number.isFinite(n) || n < 0) return "?";
-	if (n > 0 && n < 0.01) return n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 });
-	const s = n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
-	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
 }
 
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {

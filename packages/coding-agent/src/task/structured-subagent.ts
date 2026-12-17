@@ -10,7 +10,6 @@ import path from "node:path";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
@@ -707,22 +706,7 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	if (!policy.perCallModelGrants) return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
-	// The hook may route the per-call model but never swap it. Its level is ignored: the caller's exact selector
-	// stays, so its `:level` keeps precedence over `effort`.
-	const requested = policy.modelOverride ?? [];
-	if (
-		requested.length !== 1 ||
-		replacement.length !== 1 ||
-		splitThinkingSuffix(requested[0], -1, MAX_THINKING_SUFFIX_OPTIONS).base !==
-			splitThinkingSuffix(replacement[0], -1, MAX_THINKING_SUFFIX_OPTIONS).base
-	) {
-		throw new StructuredSubagentError(
-			"preflight",
-			`Per-call model ${requested.join(", ")} cannot be rerouted: a before_subagent_spawn extension replaced it with ${replacement.join(", ")}, but a per-call model runs as requested or not at all. ${LIST_MODELS_POINTER}`,
-		);
-	}
-	return { ...policy, modelRoute: spawnResult.note };
+	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
