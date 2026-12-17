@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Factory Droid usage showing no limits for enterprise credit-billed accounts without rolling rate-limit windows ([#22773](https://github.com/can1357/oh-my-pi/pull/22773) by [@DusKing1](https://github.com/DusKing1)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
