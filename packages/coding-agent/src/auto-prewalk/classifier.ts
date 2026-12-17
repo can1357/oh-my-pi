@@ -18,9 +18,6 @@ import { cfgPrewalkAutoThreshold } from "../session/settings";
 
 export type PrewalkRoute = "prewalk" | "primary" | "direct";
 
-/** Default `P(prewalk)` a task needs before auto-prewalk arms (`prewalk.autoThreshold` unset): a wrong hand-off costs more than a missed one. */
-export const AUTO_PREWALK_MIN_PROBABILITY = cfgPrewalkAutoThreshold.default;
-
 /** A judgment slower than this gives way to the unmodified turn; an optimization never makes the user wait longer. */
 export const AUTO_PREWALK_TIMEOUT_MS = 4000;
 
