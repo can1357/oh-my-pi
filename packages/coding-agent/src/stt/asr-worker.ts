@@ -193,7 +193,7 @@ async function retireUnusedModels(current: SttModelKey, transport: SttTransport)
 		models.delete(modelKey);
 		uses.delete(modelKey);
 		// The release must run after `unloadModel` returned: its frame still references the model.
-		retiring.push(unloadModel(modelKey, loaded, transport).then(releaseNativeMemory));
+		retiring.push(unloadModel(modelKey, loaded, transport).then(() => releaseNativeMemory(transport)));
 	}
 	await Promise.all(retiring);
 }
@@ -218,14 +218,19 @@ async function unloadModel(
  * it, whose finalizers free it, then ask the native idle trimmer to hand the freed pages back to the OS once
  * native work goes quiet.
  */
-async function releaseNativeMemory(): Promise<void> {
+async function releaseNativeMemory(transport: SttTransport): Promise<void> {
 	// A turn first: a reference the finishing request still has on its stack would keep the model through this collection.
 	await Bun.sleep(0);
 	Bun.gc(true);
 	// The native finalizers run on the event loop once the collection returned.
 	await Bun.sleep(0);
-	// An addon built before releaseUnusedPages simply leaves the pages with the allocator.
-	if (typeof natives.releaseUnusedPages === "function") natives.releaseUnusedPages();
+	try {
+		// An addon built before releaseUnusedPages simply leaves the pages with the allocator.
+		if (typeof natives.releaseUnusedPages === "function") natives.releaseUnusedPages();
+	} catch (error) {
+		// A previous-release addon substitutes a throwing missingNativeExport stub; reclamation must not fail the request.
+		sendLog(transport, "debug", "stt: native heap trim unavailable", { error: errorMessage(error) });
+	}
 }
 
 /** Load `modelKey` for `use`, keeping it loaded meanwhile; retires the unused others before loading it. */
