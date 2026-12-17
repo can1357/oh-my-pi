@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a gitlab.com URL uses your GitLab login (a `GITLAB_TOKEN`-style variable or glab's own, renewed through glab once it has expired), so private projects, merge requests and issues read through the API, including projects in nested groups and their READMEs; before, these reads went out unauthenticated and used up gitlab.com's per-IP limit (HTTP 429). A slow or failing glab lookup no longer holds up the read ([#23281](https://github.com/can1357/oh-my-pi/pull/23281) by [@connect-kai](https://github.com/connect-kai))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
