@@ -289,6 +289,7 @@ describe("per-call model advertisement", () => {
 				setSystemPrompt: () => {},
 				setTools: () => {},
 				setStandbyTools: () => {},
+				commitWireTools: () => undefined,
 			} as unknown as Agent,
 			sessionManager: SessionManager.inMemory(),
 			settings,
@@ -300,14 +301,15 @@ describe("per-call model advertisement", () => {
 			isDisposed: () => false,
 			isStreaming: () => false,
 			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalSeq: () => 0,
-			steeringArrivalAdmitted: () => undefined,
-			steeringArrivalRelease: () => {},
+			steeringArrivalPromote: () => false,
 			queuedMessageCount: () => 0,
 			planModeEnabled: () => false,
 			model: () => undefined,
 			memoryBackendSession: () => ({}) as never,
-			clearInheritedProviderPromptCacheKey: () => {},
+			forcedSeq: () => 0,
+			headFoldAllowed: () => true,
+			onHeadFolded: () => {},
+			persistedHead: () => undefined,
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
 			emitNotice: () => {},
@@ -367,7 +369,7 @@ describe("per-call model advertisement", () => {
 		expect(evalTool.description).toBe(evalDescription);
 
 		// A real base-prompt rebuild is what absorbs the edit.
-		await surface.refreshBaseSystemPrompt();
+		await surface.proposeHeadRefresh();
 		expect(surface.advertisedPerCallModel.roles).toEqual([
 			{ role: "default", patterns: ["mock/edited"] },
 			{ role: "slow", patterns: ["mock/other"] },

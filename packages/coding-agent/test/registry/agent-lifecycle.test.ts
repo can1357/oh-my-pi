@@ -195,6 +195,62 @@ describe("AgentLifecycleManager", () => {
 		expect(main.disposeCalls() + untimed.disposeCalls()).toBe(0);
 	});
 
+	describe("idle-agent cap", () => {
+		/** Registers an idle sub with a live stub session and adopts it under `maxIdleAgents`. */
+		function adoptIdle(id: string, maxIdleAgents: number, session = makeSessionStub().session) {
+			registerIdleSub(id, session);
+			lifecycle.adopt(id, { idleTtlMs: 0, maxIdleAgents, revive: async () => makeSessionStub().session });
+			return session;
+		}
+		const isLive = (id: string) => registry.get(id)?.status === "idle" && registry.get(id)?.session != null;
+
+		it("parks the longest-idle agents beyond the cap and keeps them revivable", async () => {
+			adoptIdle("Cap-A", 2);
+			adoptIdle("Cap-B", 2);
+			adoptIdle("Cap-C", 2);
+			await flushAsync();
+			expect(registry.get("Cap-A")).toMatchObject({ status: "parked", session: null });
+			expect(["Cap-B", "Cap-C"].every(isLive)).toBe(true);
+
+			// B finishes another turn, so C is now the longest idle.
+			registry.setStatus("Cap-B", "running");
+			registry.setStatus("Cap-B", "idle");
+			adoptIdle("Cap-D", 2);
+			await flushAsync();
+			expect(registry.get("Cap-C")?.status).toBe("parked");
+			expect(["Cap-B", "Cap-D"].every(isLive)).toBe(true);
+
+			// Reviving A makes it the newest idle agent; B is parked in its place.
+			await lifecycle.ensureLive("Cap-A");
+			await flushAsync();
+			expect(registry.get("Cap-B")?.status).toBe("parked");
+			expect(["Cap-A", "Cap-D"].every(isLive)).toBe(true);
+		});
+
+		it("neither counts nor parks running agents or sessions owing IRC turns", async () => {
+			const busy = adoptIdle("Cap-Busy", 1);
+			registry.setStatus("Cap-Busy", "running");
+			adoptIdle("Cap-Old", 1);
+			const owed = makeSessionStub().session;
+			Object.assign(owed, { ircWakesPending: true });
+			adoptIdle("Cap-Owed", 1, owed);
+			await flushAsync();
+			expect(registry.get("Cap-Busy")).toMatchObject({ status: "running", session: busy });
+			expect(["Cap-Old", "Cap-Owed"].every(isLive)).toBe(true);
+
+			registry.setStatus("Cap-Busy", "idle");
+			await flushAsync();
+			expect(registry.get("Cap-Old")?.status).toBe("parked");
+			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
+		});
+
+		it("a cap <= 0 never parks", async () => {
+			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
+			await flushAsync();
+			expect(["Uncapped-A", "Uncapped-B", "Uncapped-C"].every(isLive)).toBe(true);
+		});
+	});
+
 	it("ensureLive revives a parked agent once through its reviver, coalescing concurrent calls, and flips it to idle", async () => {
 		const gate = Promise.withResolvers<void>();
 		const revived = makeSessionStub();

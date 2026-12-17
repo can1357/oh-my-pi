@@ -347,6 +347,7 @@ function unwrapCommand(tokens: readonly ShellToken[], depth: number): ShellToken
 
 		if (
 			name === "nohup" ||
+			name === "setsid" ||
 			name === "time" ||
 			name === "command" ||
 			name === "exec" ||

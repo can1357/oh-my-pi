@@ -12,6 +12,7 @@ import {
 	expandUnwrappedPastes,
 	formatAtomChip,
 	legacyTextToRichText,
+	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
 	richTextFromProviderText,
@@ -125,12 +126,14 @@ describe("structured RichText clipboard", () => {
 });
 
 describe("parser and secret projections", () => {
-	it("keeps a card-form session title's own icon instead of adding a second glyph", () => {
-		const title = "🧪 FLAKY: Fix flaky park tests";
-		const parts = parseTypedRichText("session://abc", { mentionHost: { sessionTitle: () => title } });
-		const atom = parts[0];
-		if (!atom || typeof atom === "string" || atom.type !== "mention") throw new Error("Expected session mention");
-		expect(formatAtomChip(atom, () => "default").label).toBe(title);
+	const card = "🧪 FLAKY: Fix flaky park tests";
+	it.each<[string, MentionChipHost]>([
+		["session://abc", { sessionTitle: () => card }],
+		["agent://4812", { peerTitle: () => card }],
+	])("names %s by its card-form title, keeping the title's own icon", (url, mentionHost) => {
+		const atom = parseTypedRichText(url, { mentionHost })[0];
+		if (!atom || typeof atom === "string" || atom.type !== "mention") throw new Error("Expected mention");
+		expect(formatAtomChip(atom, () => "default").label).toBe(card);
 	});
 
 	it("does not bind an unresolved secret, skill, model, or host URL", () => {
@@ -152,6 +155,16 @@ describe("parser and secret projections", () => {
 				path: "/tmp/check/SKILL.md",
 			},
 		]);
+	});
+
+	it("keeps a mention URL's unbalanced closing brackets outside the chip and its own inside", () => {
+		const parts = parseTypedRichText("[see git://branch/dev] and git://branch/main}. git://diff/stash@{0}]", {});
+		expect(parts.filter(part => typeof part !== "string").map(part => part.type === "mention" && part.url)).toEqual([
+			"git://branch/dev",
+			"git://branch/main",
+			"git://diff/stash@{0}",
+		]);
+		expect(parts.at(-1)).toBe("]");
 	});
 
 	it("masks a stale placeholder in clipboard and legacy display without replaying it", () => {
@@ -288,5 +301,6 @@ describe("parser and secret projections", () => {
 		expect(view.marks[2]?.hovercard).toMatchObject({ k: "col", c: [{ k: "text" }, { k: "text" }] });
 		expect(view.marks[3]?.hovercard).toMatchObject({ k: "col", c: [{ k: "text" }, { k: "text" }] });
 		expect(JSON.stringify(view.marks[2]?.hovercard)).not.toContain("sk_live");
+		expect(view.marks[2]?.expansion).toBe("hello @s:deploy");
 	});
 });

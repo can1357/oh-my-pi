@@ -10,7 +10,7 @@
  * one of the axis's declared records.
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import type { Effort } from "../effort";
+import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
 import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
 import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
@@ -28,6 +28,7 @@ export type CompatRecordName =
 	| "bedrock"
 	| "devin"
 	| "google"
+	| "google-interactions"
 	| "request"
 	| "ollama";
 
@@ -52,10 +53,9 @@ export interface AxisDef {
 }
 
 const OAI = ["openai", "openai-responses"] as const;
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-/** Effort tiers accepted by taxonomy collapse/override vocabulary (`Effort` ∪ `"off"`). */
-export const EFFORT_TIERS: readonly string[] = [...EFFORTS, "off"];
+/** Only ordinary depths participate in taxonomy collapse and routing. */
+export const EFFORT_TIERS: readonly string[] = [...STANDARD_EFFORTS, "off"];
 
 /**
  * How hard agent prompts push subagent delegation for a model lineage
@@ -74,8 +74,8 @@ const THINKING_MODES = [
 	"anthropic-budget-effort",
 ] as const satisfies readonly ThinkingControlMode[];
 
-/** Narrow a KDL string to an effort tier (`Effort` ∪ `"off"`). */
-export function isEffortTier(value: string): value is Effort | "off" {
+/** Narrow a KDL string to a routable effort tier. */
+export function isEffortTier(value: string): value is StandardEffort | "off" {
 	return EFFORT_TIERS.includes(value);
 }
 
@@ -201,6 +201,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-configuration-update": wire("supportsConfigurationUpdate", ["openai-responses"]),
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
+	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
 	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
 	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
@@ -212,6 +213,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"supports-developer-role": wire("supportsDeveloperRole", OAI),
 	"supports-image-detail-original": wire("supportsImageDetailOriginal", ["openai-responses"]),
+	"supports-video-read": wire("supportsVideoRead", ["openai-responses"]),
 	"supports-long-prompt-cache-retention": wire("supportsLongPromptCacheRetention", [...OAI, "bedrock"]),
 	"supports-multiple-system-messages": wire("supportsMultipleSystemMessages", ["openai"]),
 	"supports-named-tool-choice": wire("supportsNamedToolChoice", OAI),
@@ -256,6 +258,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"fireworks",
 		"openrouter",
 	]),
+	"zai-preserved-thinking": wire("zaiPreservedThinking", ["openai"]),
 	"zai-reasoning-effort-dialect": wire("zaiReasoningEffortDialect", ["openai"]),
 
 	// ── wire: anthropic-messages ──
@@ -320,6 +323,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"base64-skip-thought-signature": wire("base64SkipThoughtSignature", ["google"]),
 	"supports-function-part-id": wire("supportsFunctionPartId", ["google"]),
+	"stream-function-call-arguments": wire("streamFunctionCallArguments", ["google", "google-interactions"]),
 
 	// ── wire: shared across surfaces ──
 	/**
@@ -351,10 +355,10 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 
 	// ── thinking control surface ──
-	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: EFFORTS },
+	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: STANDARD_EFFORTS },
 	"thinking-effort-budgets": { key: "effortBudgets", set: "thinking", shape: "object" },
 	"thinking-effort-map": { key: "effortMap", set: "thinking", shape: "object" },
-	"thinking-efforts": { key: "efforts", set: "thinking", shape: "array", values: EFFORTS, emptyArray: true },
+	"thinking-efforts": { key: "efforts", set: "thinking", shape: "array", values: THINKING_EFFORTS, emptyArray: true },
 	"thinking-mode": {
 		key: "mode",
 		set: "thinking",
@@ -393,6 +397,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["ascii", "google"],
 	},
 	"tool-call-name-max-length": { key: "toolCallNameMaxLength", set: "catalog", shape: "scalar" },
+	/** Replay drops tool calls whose arguments never parsed (`__parseError`), together with their results. */
+	"drop-unparsed-tool-calls": {
+		key: "dropUnparsedToolCalls",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"preserves-max-output-tokens": {
 		key: "preservesMaxOutputTokens",
 		set: "catalog",
@@ -454,6 +465,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
+	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -513,7 +525,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image"] },
+	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",
@@ -558,12 +570,22 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/**
 	 * Opt-in: the reader may get a fresh `read` result as snapcompact frames
 	 * (`snapcompact.toolResults`), because it edits as exactly from frames as
-	 * from text. Unassigned: `read` results stay text, since a reader that
-	 * misreads indentation in frames makes inexact edits.
+	 * from text. `"catalog-endpoint"` restricts the opt-in to the provider's own
+	 * direct endpoint (`isCatalogEndpointUrl`, excluding `transport: "pi-native"`),
+	 * for routes verified only on one provider's endpoint. Unassigned: `read`
+	 * results stay text, since a reader that misreads indentation in frames
+	 * makes inexact edits.
 	 */
-	"snapcompact-image-reads": { key: "snapcompactImageReads", set: "catalog", shape: "scalar", values: [true, false] },
+	"snapcompact-image-reads": {
+		key: "snapcompactImageReads",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false, "catalog-endpoint"],
+	},
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
+	/** Largest frame edge, in pixels, at which foveated archives may use a denser middle grid; larger frames keep the high grid. */
+	"snapcompact-dense-max-frame-size": { key: "snapcompactDenseMaxFrameSize", set: "catalog", shape: "scalar" },
 	/**
 	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
 	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
@@ -622,6 +644,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * splits larger requests. Unassigned: the endpoint takes any batch size.
 	 */
 	"judgment-questions-max": { key: "judgmentQuestionsMax", set: "catalog", shape: "scalar" },
+	/**
+	 * Path a deployment serves a native judgment API under, between the request
+	 * base URL (after provider overrides and per-credential hosts) and the wire's
+	 * own route. Unassigned: the wire's route sits directly under the base URL.
+	 */
+	"judgment-base-path": { key: "judgmentBasePath", set: "catalog", shape: "scalar" },
 	"limits-patch": { key: "limitsPatch", set: "catalog", shape: "object" },
 	/** Seeds `maxTokens` only when the row reports none; applied after `limits-patch`. */
 	"max-tokens-fallback": { key: "maxTokensFallback", set: "catalog", shape: "scalar" },
@@ -654,14 +682,20 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
-	 * The provider's own endpoint accepts a `max_tokens: 0` pre-warm request
-	 * (Anthropic Messages): it reads the prompt, writes or refreshes the cache at
-	 * its breakpoints, and returns usage with no output billed. The coding
-	 * agent's cache warmer refreshes entries with it instead of a one-token
-	 * replay. Read through `compat/prompt-cache-prewarm.ts`. Unassigned: no
-	 * pre-warm request.
+	 * How the provider's endpoint refreshes a prompt-cache entry without a real
+	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
+	 * the cache, and bills no output (first-party endpoint only). "replay":
+	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * usage. The coding agent's cache warmer reads it through
+	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
+	 * expires.
 	 */
-	"prompt-cache-prewarm": { key: "promptCachePrewarm", set: "catalog", shape: "scalar", values: [true, false] },
+	"prompt-cache-refresh": {
+		key: "promptCacheRefresh",
+		set: "catalog",
+		shape: "scalar",
+		values: ["prewarm", "replay"],
+	},
 	/**
 	 * Whether the provider fetches remote https image URLs (`image_url` with an
 	 * http(s) URL, Anthropic url sources, Gemini `fileData`). `#false` marks a
@@ -806,6 +840,7 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
+	"google-interactions": ["google-interactions"],
 };
 
 /** Axis assignments of one rule block, split by namespace and keyed by resolved field. */

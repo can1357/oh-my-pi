@@ -7,17 +7,25 @@ import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
 	BtwHistoryStore,
+	formatBtwConversation,
 	getBtwCopyText,
 	getBtwLatestTurn,
 	getBtwRecordInject,
 	getBtwTurnKey,
 	getBtwTurns,
 } from "../../session/btw-history";
-import { beginBtwTurn, type BtwTurnStart, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
+import {
+	beginBtwTurn,
+	type BtwTurnStart,
+	patchLatestBtwTurn,
+	renderBtwSteerPrompt,
+	runBtwTurn,
+} from "../../session/btw-turn";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
+import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { BtwNote } from "../../ui/overlays/panels/btw-note";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
@@ -31,6 +39,7 @@ import type { AgentViewSession, AgentViewSessionManager } from "../../session/ag
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 interface BtwRequest extends BtwTurnStart {
 	/** The inline panel's state (also drives copy/branch eligibility). */
@@ -116,6 +125,7 @@ export class BtwController {
 	readonly #noteHost: BtwNoteHost = {
 		menu: (record, folded) => this.#noteMenu(record, folded),
 		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
+		canSteer: record => this.#canSteer(record),
 		run: (record, action) => this.#runNoteAction(record, action),
 	};
 	readonly #writes = new Set<Promise<boolean>>();
@@ -129,11 +139,15 @@ export class BtwController {
 	 * Sends awaiting dispatch, by text (the session reports drops by text alone): a dropped prompt
 	 * comes back here instead of the editor. An idle send keeps its entry until its turn settles.
 	 */
-	readonly #droppedInjects = new Map<string, (prompt: DroppedPrompt) => void>();
-	/** Turns whose send waits for startup-deferred extensions; `dispose()` cancels them back to ready. */
-	readonly #awaitingExtensions = new Set<string>();
+	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
+	/** "Steer with this" per latest turn (`getBtwTurnKey`): absent until sent, so a new follow-up may steer again. */
+	readonly #steers = new Map<string, "sending" | "sent">();
+	/** Sends waiting for startup-deferred extensions, by key: `dispose()` runs each one's cancel. */
+	readonly #awaitingExtensions = new Map<string, () => void>();
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
+
+	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
@@ -206,7 +220,8 @@ export class BtwController {
 
 	#branchUnavailableReason(): string | undefined {
 		if (this.#branchInFlight) return "a branch is already in progress";
-		if ([...this.#injects.values()].includes("sending")) return "a /btw prompt is still sending";
+		if ([...this.#injects.values(), ...this.#steers.values()].includes("sending"))
+			return "a /btw prompt is still sending";
 		if (this.#transitionCount > 0) return "a session operation is in progress";
 		const request = this.#activeRequest;
 		const shown = this.#answerShown() || (request !== undefined && this.#notes.has(request.record.id));
@@ -231,7 +246,7 @@ export class BtwController {
 		return this.#visible && !this.#copyInFlight && request?.completed !== undefined && isCopyable(request.panel);
 	}
 
-	async #copyAnswer(answer: string, historyRecordId?: string): Promise<boolean> {
+	async #copyAnswer(answer: string, historyRecordId?: string, what = "answer"): Promise<boolean> {
 		if (this.#copyInFlight || !answer.trim()) return false;
 		this.#copyInFlight = true;
 		// Clipboard writes settle asynchronously; the user may close this panel or
@@ -239,7 +254,7 @@ export class BtwController {
 		const inlineRequest = historyRecordId === undefined ? this.#activeRequest : undefined;
 		try {
 			await copyToClipboard(replaceTabs(answer).trim());
-			this.ctx.showStatus("Copied /btw answer to clipboard");
+			this.ctx.showStatus(`Copied /btw ${what} to clipboard`, feedback.receipt);
 			if (historyRecordId !== undefined) this.#historyPanel?.markCopied(historyRecordId, answer);
 			else if (inlineRequest && this.#visible && this.#activeRequest === inlineRequest)
 				inlineRequest.panel.markCopied();
@@ -344,26 +359,23 @@ export class BtwController {
 		return state && turnIndex === getBtwTurns(record).length - 1 ? "pending" : undefined;
 	}
 
-	/** Takes back a dropped prompt that was an inject in flight, so the inject key retries it; returns whether it was. */
+	/** Takes back a dropped prompt that was a /btw send in flight, so it can be retried; returns whether it was. */
 	reclaimDroppedPrompt(prompt: DroppedPrompt): boolean {
-		const reclaim = this.#droppedInjects.get(prompt.text);
+		const reclaim = this.#droppedSends.get(prompt.text);
 		if (!reclaim) return false;
-		this.#droppedInjects.delete(prompt.text);
+		this.#droppedSends.delete(prompt.text);
 		reclaim(prompt);
 		return true;
 	}
 
 	/**
-	 * Steers the main session with the topic's prompt (a new turn when idle), templates unexpanded so
-	 * model-written text never runs as a command. Sent once admitted; a send dropped or refused before
-	 * reaching the transcript or steer queue turns back to ready (the inject key retries it), a later
-	 * failure stays sent so it is never sent twice.
+	 * Steers the main session with the topic's prompt. A send dropped or refused turns back to ready
+	 * (the inject key retries it).
 	 */
 	async #inject(record: BtwHistoryRecord): Promise<void> {
 		const text = getBtwRecordInject(record);
 		if (!text) return;
 		const key = getBtwTurnKey(record);
-		const session = this.ctx.session;
 		const settle = (sent: boolean, reason?: string): void => {
 			this.#injects.set(key, sent ? "sent" : "ready");
 			// Only the turn that was sent: a follow-up may have taken the panel while the send waited.
@@ -381,13 +393,75 @@ export class BtwController {
 			this.#hint(retry ? `/btw prompt not sent · ${retry} to retry` : "/btw prompt not sent");
 		};
 		this.#injects.set(key, "sending");
+		await this.#sendToMain(text, key, settle, () => this.#injects.set(key, "ready"));
+	}
+
+	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
+	#canSteer(record: BtwHistoryRecord): boolean {
+		return (
+			!this.#busy() &&
+			!this.ctx.focusedAgentId &&
+			!this.ctx.collabGuest &&
+			!isRunning(record) &&
+			!this.#steers.has(getBtwTurnKey(record)) &&
+			this.#conversation(record) !== undefined
+		);
+	}
+
+	/** The topic's questions and answers as its note shows them. */
+	#conversation(record: BtwHistoryRecord): string | undefined {
+		return formatBtwConversation(record, (turn, index) =>
+			index === 0 && record.title ? record.title : btwQuestionText(turn),
+		);
+	}
+
+	/** Steers the main session with the topic's whole conversation, once per latest turn; a failed send may be retried. */
+	async #steer(record: BtwHistoryRecord): Promise<void> {
+		const conversation = this.#conversation(record);
+		if (!conversation) return;
+		const key = getBtwTurnKey(record);
+		const refresh = (): void => {
+			const note = this.#notes.get(record.id);
+			if (note) note.revision.set(note.revision.peek() + 1);
+		};
+		this.#steers.set(key, "sending");
+		refresh();
+		await this.#sendToMain(
+			renderBtwSteerPrompt(conversation),
+			`steer:${key}`,
+			(sent, reason) => {
+				if (sent) this.#steers.set(key, "sent");
+				else this.#steers.delete(key);
+				refresh();
+				if (sent) this.ctx.showStatus("Steered the main chat with the /btw conversation", feedback.receipt);
+				else if (reason) this.#error(`Cannot steer with /btw: ${reason}`);
+				else this.#hint("/btw conversation not sent");
+			},
+			() => this.#steers.delete(key),
+		);
+	}
+
+	/**
+	 * Steers the main session with `text` (a new turn when idle), templates unexpanded so model-written
+	 * text never runs as a command. `settle` hears once whether it went: true once admitted; false when
+	 * dropped or refused before reaching the transcript or steer queue, with the reason when there is one.
+	 * A later failure stays sent so it is never sent twice. While deferred extensions load, the send
+	 * waits under `key`, and `dispose()` runs `cancel` for it instead.
+	 */
+	async #sendToMain(
+		text: string,
+		key: string,
+		settle: (sent: boolean, reason?: string) => void,
+		cancel: () => void,
+	): Promise<void> {
+		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
 			// `prompt()` would wait for deferred extensions before its own session-switch checks, so a
 			// `/new` meanwhile could land this prompt in the new session. Wait here instead: `dispose()`
 			// cancels the wait (bumping the generation), and a session move in progress drops the send.
 			const generation = this.#generation;
 			const sessionId = this.ctx.sessionManager.getSessionId();
-			this.#awaitingExtensions.add(key);
+			this.#awaitingExtensions.set(key, cancel);
 			let failure: string | undefined;
 			try {
 				await session.loadDeferredExtensions();
@@ -414,7 +488,7 @@ export class BtwController {
 			reclaimed = true;
 			settle(false, prompt.reason);
 		};
-		this.#droppedInjects.set(text, reclaim);
+		this.#droppedSends.set(text, reclaim);
 		try {
 			await session.prompt(text, {
 				expandPromptTemplates: false,
@@ -437,7 +511,7 @@ export class BtwController {
 			if (queued || lastUserMessage() !== userBefore) this.#error(message);
 			else settle(false, message);
 		} finally {
-			if (this.#droppedInjects.get(text) === reclaim) this.#droppedInjects.delete(text);
+			if (this.#droppedSends.get(text) === reclaim) this.#droppedSends.delete(text);
 		}
 	}
 
@@ -454,7 +528,7 @@ export class BtwController {
 
 	async dispose(): Promise<void> {
 		this.#generation++;
-		for (const key of this.#awaitingExtensions) this.#injects.set(key, "ready");
+		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
 		try {
@@ -675,6 +749,8 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
+			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
+			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -732,9 +808,10 @@ export class BtwController {
 			node: handle.node,
 			attachImage: image => {
 				const marker = panel.attachImage(image);
-				if (marker) panel.paste(marker);
+				if (marker) panel.insertText(marker);
 			},
 			setText: text => panel.setDraft({ text, cursor: text.length }),
+			insertText: text => panel.insertText(text),
 		};
 		return panel;
 	}
@@ -773,7 +850,9 @@ export class BtwController {
 	#mountInline(request: BtwRequest): void {
 		this.ctx.shell.dock.slot("btw").set(() =>
 			BtwPanel({
-				question: request.question,
+				question: btwQuestionText(request),
+				images: request.images,
+				showImages: this.#showImages,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -853,8 +932,8 @@ export class BtwController {
 				// Tern: an answer folded away or left only in history says it is ready.
 				if (this.ctx.shell.native() && !this.#historyOverlay) {
 					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it");
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready");
+					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
+					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
 				}
 				if (isCopyable(request.panel)) {
 					request.completed = {
@@ -907,6 +986,7 @@ export class BtwController {
 			() =>
 				BtwNote({
 					record: note.record,
+					showImages: this.#showImages,
 					folded: note.folded,
 					active: () => this.#focus() === id,
 					revision: note.revision,
@@ -919,9 +999,14 @@ export class BtwController {
 	/** A note's right-click entries: what can be done with its topic now; a press re-checks. */
 	#noteMenu(record: BtwHistoryRecord, folded: boolean): TspMenuEntry[] {
 		const entries: TspMenuEntry[] = [];
-		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
-		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
 		const status = getBtwLatestTurn(record).status;
+		if (status !== "running" && this.#focus.peek() !== record.id)
+			entries.push({ id: "btw-reply", label: "Follow up", icon: "corner-down-right" });
+		if (this.#canSteer(record)) entries.push({ id: "btw-steer", label: "Steer with this", icon: "send" });
+		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
+		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
+		if (this.#conversation(record) !== undefined)
+			entries.push({ id: "btw-copy-conversation", label: "Copy conversation", icon: "copy" });
 		if (this.#activeRequest?.record.id === record.id) {
 			if (status === "running") entries.push({ id: "btw-stop", label: "Stop answer", icon: "stop" });
 			else if (status === "complete" && !record.followUps?.length) {
@@ -954,6 +1039,7 @@ export class BtwController {
 				if (focused) this.#focus.set(undefined);
 				return;
 			case "btw-expand":
+			case "btw-reply":
 				this.#notes.get(record.id)?.folded.set(false);
 				this.#focus.set(record.id);
 				return;
@@ -966,8 +1052,16 @@ export class BtwController {
 				if (answer !== undefined) void this.#copyAnswer(answer);
 				return;
 			}
+			case "btw-copy-conversation": {
+				const conversation = this.#conversation(record);
+				if (conversation !== undefined) void this.#copyAnswer(conversation, undefined, "conversation");
+				return;
+			}
 			case "btw-inject":
 				if (this.#canSend(record)) void this.#inject(record);
+				return;
+			case "btw-steer":
+				if (this.#canSteer(record)) void this.#steer(record);
 				return;
 			case "btw-branch":
 				void this.handleBranch();

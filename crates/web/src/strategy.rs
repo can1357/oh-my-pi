@@ -13,8 +13,6 @@ pub const MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 /// `Accept` of a content-negotiation probe.
 pub const ACCEPT_MARKDOWN: &str = "text/markdown, text/plain;q=0.9, text/html;q=0.8";
-/// Most llms.txt candidates probed for one page.
-const MAX_LLMS_CANDIDATES: usize = 6;
 /// Most feed alternates probed for one page.
 pub const MAX_FEED_PROBES: usize = 2;
 /// Feed items rendered from a feed alternate or a feed response.
@@ -45,7 +43,8 @@ pub fn mime(content_type: &str) -> String {
 /// True when a body starts like an HTML document rather than Markdown or text,
 /// past a byte-order mark and leading comments.
 pub fn looks_like_html(content: &str) -> bool {
-	let head = without_leading_comments(content.trim_start_matches('\u{feff}')).as_bytes();
+	let head =
+		without_leading_comments(content.trim_start_matches('\u{feff}'), str::trim_start).as_bytes();
 	let head = &head[..head.len().min(16)];
 	[b"<!doctype".as_slice(), b"<html", b"<head", b"<body"]
 		.iter()
@@ -60,13 +59,13 @@ pub fn is_html_mime(mime: &str) -> bool {
 
 /// Text without the HTML comments it opens with: metadata a renderer hides
 /// (documentation alternates open with a JSON comment).
-fn without_leading_comments(text: &str) -> &str {
-	let mut rest = text.trim_start();
+fn without_leading_comments(text: &str, trim_start: fn(&str) -> &str) -> &str {
+	let mut rest = trim_start(text);
 	while let Some(comment) = rest.strip_prefix("<!--") {
 		let Some(end) = comment.find("-->") else {
 			break;
 		};
-		rest = comment[end + 3..].trim_start();
+		rest = trim_start(&comment[end + 3..]);
 	}
 	rest
 }
@@ -76,7 +75,7 @@ fn without_leading_comments(text: &str) -> &str {
 /// Drops leading HTML comments, the `{% … %}` tags of a Markdoc document, and
 /// the inline HTML wrappers ([`WRAPPER_TAGS`]) that carry no Markdown meaning.
 pub fn markdown_body(text: &str) -> Cow<'_, str> {
-	let text = without_leading_comments(text);
+	let text = without_leading_comments(text, trim_markdown_start);
 	let text = if is_markdoc(text) {
 		Cow::Owned(strip_markdoc(text))
 	} else {
@@ -196,11 +195,29 @@ fn strip_wrapper_tags(text: &str) -> Option<String> {
 }
 
 /// Call `each` with every line of `text` and whether it belongs to a fenced
-/// code block (fence lines included).
+/// code block or an HTML `<pre>` block, including its opening and closing
+/// lines.
 fn for_each_line(text: &str, mut each: impl FnMut(&str, bool)) {
 	let mut fence: Option<(u8, usize)> = None;
+	let mut pre = false;
 	for line in text.split_inclusive('\n') {
 		let trimmed = line.trim_start();
+		let bytes = trimmed.as_bytes();
+		if pre
+			|| (fence.is_none()
+				&& bytes
+					.get(..4)
+					.is_some_and(|tag| tag.eq_ignore_ascii_case(b"<pre"))
+				&& bytes
+					.get(4)
+					.is_some_and(|ch| *ch == b'>' || ch.is_ascii_whitespace()))
+		{
+			pre = !bytes
+				.windows(6)
+				.any(|tag| tag.eq_ignore_ascii_case(b"</pre>"));
+			each(line, true);
+			continue;
+		}
 		let marker = trimmed
 			.as_bytes()
 			.first()
@@ -315,21 +332,53 @@ fn strip_markdoc(text: &str) -> String {
 	out
 }
 
-/// Collapse blank-line runs and trim. Never shortens content otherwise.
-pub fn finalize(content: &str) -> String {
-	let mut out = String::with_capacity(content.len());
-	let mut newlines = 0;
-	for c in content.trim().chars() {
-		if c == '\n' {
-			newlines += 1;
-			if newlines > 2 {
-				continue;
-			}
-		} else {
-			newlines = 0;
-		}
-		out.push(c);
+fn code_indent(line: &str) -> bool {
+	let bytes = line.as_bytes();
+	let spaces = bytes.iter().take(4).take_while(|&&ch| ch == b' ').count();
+	spaces == 4 || bytes.get(spaces) == Some(&b'\t')
+}
+
+fn trim_markdown_start(content: &str) -> &str {
+	let first = content.trim_start();
+	let start = content[..content.len() - first.len()]
+		.rfind('\n')
+		.map_or(0, |i| i + 1);
+	if code_indent(&content[start..]) {
+		&content[start..]
+	} else {
+		first
 	}
+}
+
+/// Collapse blank-line runs in prose and trim the document edges.
+pub fn finalize(content: &str) -> String {
+	let content = trim_markdown_start(content).trim_end();
+	if !content.contains("\n\n\n") {
+		return content.to_owned();
+	}
+	let mut out = String::with_capacity(content.len());
+	let mut blanks = 0;
+	let mut indented = false;
+	for_each_line(content, |line, preformatted| {
+		if !preformatted && line == "\n" {
+			blanks += 1;
+			return;
+		}
+		let next_indented = !preformatted
+			&& (indented || blanks > 0 || out.is_empty())
+			&& (code_indent(line) || indented && line.trim().is_empty());
+		out.extend(std::iter::repeat_n(
+			'\n',
+			if indented && next_indented {
+				blanks
+			} else {
+				blanks.min(1)
+			},
+		));
+		indented = next_indented;
+		blanks = 0;
+		out.push_str(line);
+	});
 	out
 }
 
@@ -379,8 +428,11 @@ pub fn extension_hint(url: &Url, content_disposition: Option<&str>) -> String {
 	extname(url.path())
 }
 
-/// llms.txt candidates scoped to the page: its directory and each ancestor
-/// directory, nearest first; the site root's well-known files for the homepage.
+/// llms.txt candidates in the page's own directory.
+///
+/// The site root's well-known files count only for the homepage: an
+/// ancestor's index describes a whole section or site, not the page, so it
+/// never stands in for one.
 pub fn llms_candidates(url: &Url) -> Vec<Url> {
 	let path = url.path();
 	let make = |path: String| {
@@ -402,16 +454,8 @@ pub fn llms_candidates(url: &Url) -> Vec<Url> {
 	} else {
 		segments.len().saturating_sub(1).max(1)
 	};
-	let mut out = Vec::new();
-	for depth in (1..=depth.min(segments.len())).rev() {
-		let scope = format!("/{}/", segments[..depth].join("/"));
-		out.push(make(format!("{scope}llms.txt")));
-		out.push(make(format!("{scope}llms.md")));
-		if out.len() >= MAX_LLMS_CANDIDATES {
-			break;
-		}
-	}
-	out
+	let scope = format!("/{}/", segments[..depth.min(segments.len())].join("/"));
+	vec![make(format!("{scope}llms.txt")), make(format!("{scope}llms.md"))]
 }
 
 /// True when Markdown is a site's "not found" page served with a success
@@ -495,10 +539,9 @@ mod tests {
 		assert_eq!(got("https://x.test/"), ["/.well-known/llms.txt", "/llms.txt", "/llms.md"]);
 		assert_eq!(got("https://x.test/docs/api/page?q=1"), [
 			"/docs/api/llms.txt",
-			"/docs/api/llms.md",
-			"/docs/llms.txt",
-			"/docs/llms.md"
+			"/docs/api/llms.md"
 		]);
+		assert_eq!(got("https://x.test/docs/api/"), ["/docs/api/llms.txt", "/docs/api/llms.md"]);
 		assert_eq!(got("https://x.test/pricing/"), ["/pricing/llms.txt", "/pricing/llms.md"]);
 		assert_eq!(got("https://x.test/page"), ["/page/llms.txt", "/page/llms.md"]);
 	}
@@ -542,6 +585,18 @@ mod tests {
 			 code</span>\n"
 		);
 		assert!(matches!(markdown_body("# Plain\n\nNo tags < here.\n"), Cow::Borrowed(_)));
+	}
+
+	#[test]
+	fn finalize_keeps_blank_lines_in_source_blocks() {
+		assert_eq!(
+			finalize(
+				"    a\n\n\n    b\n\n\n```rust\nc();\n\n\nd();\n```\n\n\n<pre \
+				 class='source'>e\n\n\nf</pre>\n\n\noutro"
+			),
+			"    a\n\n\n    b\n\n```rust\nc();\n\n\nd();\n```\n\n<pre \
+			 class='source'>e\n\n\nf</pre>\n\noutro",
+		);
 	}
 
 	#[test]

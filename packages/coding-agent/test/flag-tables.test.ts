@@ -51,6 +51,7 @@ it.each([
 	["--external-thinking", "externalThinking"],
 	["--from-claude", "fromClaude"],
 	["--from-codex", "fromCodex"],
+	["--from-agy", "fromAgy"],
 ] as const)("recognizes %s without consuming positional text", (flag, key) => {
 	expect(parseArgs([flag, "continue"])).toMatchObject({ [key]: true, messages: ["continue"], unrecognizedFlags: [] });
 });
@@ -87,6 +88,7 @@ describe("enum validation", () => {
 	it.each([
 		["--approval-mode", "approvalMode", "yolo", "sometimes"],
 		["--mode", "mode", "json", "bogus"],
+		["--output-schema-mode", "outputSchemaMode", "strict", "lenient"],
 	] as const)("reports invalid %s instead of silently choosing a default", (flag, key, good, bad) => {
 		expect(parseArgs([`${flag}=${good}`])[key]).toBe(good);
 		const parsed = parseArgs([flag, bad]);

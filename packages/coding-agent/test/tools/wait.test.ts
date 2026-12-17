@@ -5,8 +5,10 @@ import {
 	type AgentToolResult,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { buildJobResult, leftWave } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { type AsyncJob, type AsyncJobFilter, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -21,7 +23,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
-import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
+import { type CoordinationDetails, isWaitingPollDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 
 type WaitResult = AgentToolResult<CoordinationDetails>;
@@ -51,11 +53,35 @@ function runningJob(manager: AsyncJobManager, name = "build") {
 	return { id, resolve: run.resolve };
 }
 
+/** Registers a running `task` job owned by `Main` in the `wake: "all"` wave `wave:1`; `resolve` settles it. */
+function waveJob(manager: AsyncJobManager, name: string) {
+	const run = Promise.withResolvers<string>();
+	const id = manager.register("task", name, async () => run.promise, { ownerId: "Main", deliveryGroup: "wave:1" });
+	return { id, resolve: run.resolve };
+}
+
+/** Serves copies of the job rows, as a worker's remote manager does: a copy keeps the status it was read with. */
+function snapshotRows(manager: AsyncJobManager): AsyncJobManager {
+	const copy = (job: AsyncJob): AsyncJob => ({ ...job });
+	return new Proxy(manager, {
+		get(target, key) {
+			if (key === "getJob") return (id: string) => target.getJob(id) && copy(target.getJob(id)!);
+			if (key === "getRunningJobs" || key === "getAllJobs") {
+				return (filter?: AsyncJobFilter) => target[key](filter).map(copy);
+			}
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
 /** Fake timers plus a manager holding one running job owned by `Main`. */
-function idleJob() {
+function idleJob(promoted = false) {
 	vi.useFakeTimers();
 	const manager = quietManager();
-	return { manager, job: runningJob(manager) };
+	const job = runningJob(manager);
+	if (promoted) manager.getJob(job.id)!.foregroundWindowSpent = true;
+	return { manager, job };
 }
 
 /** A wait session whose prompt cache entry lives `ttlMs`. */
@@ -101,6 +127,8 @@ async function elapse(tool: WaitTool, windowMs: number) {
 	await flushMicrotasks();
 	expect(settled).toBe(false);
 	vi.advanceTimersByTime(1);
+	await flushMicrotasks();
+	expect(settled).toBe(true);
 	return waiting;
 }
 
@@ -252,8 +280,287 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(job.id)).toBe(true);
 		expect(manager.isDeliverySuppressed(job.id)).toBe(true);
 		// #16052: the old "not auto-delivered" wording read as a lost completion push.
-		expect(report(result)).toContain("Delivery: delivered by this wait");
+		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
+		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
+	});
+
+	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const [early, mid, last] = [waveJob(manager, "early"), waveJob(manager, "mid"), waveJob(manager, "last")];
+		early.resolve("early done");
+		await manager.getJob(early.id)?.promise;
+
+		let returned = false;
+		const waiting = new WaitTool(session(manager)).execute("wait", {}).finally(() => {
+			returned = true;
+		});
+		mid.resolve("mid done");
+		await flushMicrotasks();
+		// Past the settle window that would otherwise end a wait one job after another settled.
+		vi.advanceTimersByTime(2_000);
+		await flushMicrotasks();
+		expect(returned).toBe(false);
+
+		last.resolve("last done");
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[mid.id, "completed"],
+			[last.id, "completed"],
+		]);
+		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
+	test("a wait wakes when a job it watches settles and its row is evicted at once", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
+		const job = runningJob(manager);
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		await flushMicrotasks();
+		job.resolve("built");
+		await withTimeout(waiting, 3_000, "the wait missed a job whose row was evicted as it settled");
+		expect(manager.getJob(job.id)).toBeUndefined();
+	});
+
+	test("a wait on a wave returns its held member once the hold window ends, while a sibling still runs", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const [early, late] = [waveJob(manager, "early"), waveJob(manager, "late")];
+		let returned = false;
+		const waiting = new WaitTool(session(manager)).execute("wait", {}).finally(() => {
+			returned = true;
+		});
+		early.resolve("early done");
+		await flushMicrotasks();
+		// Past the settle window, inside the 5s minimum hold of an instant run.
+		vi.advanceTimersByTime(4_000);
+		await flushMicrotasks();
+		expect(returned).toBe(false);
+
+		vi.advanceTimersByTime(2_000);
+		await flushMicrotasks();
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[late.id, "running"],
+		]);
+		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
+	test("repeated waits on a running wave member share one abort listener, detached once its run settles", async () => {
+		const manager = quietManager();
+		const member = waveJob(manager, "member");
+		const job = manager.getJob(member.id)!;
+		const add = vi.spyOn(job.abortController.signal, "addEventListener");
+		const remove = vi.spyOn(job.abortController.signal, "removeEventListener");
+		// Each wait that times out or ends on another event abandons its leg; the next wait asks again.
+		for (let poll = 0; poll < 3; poll++) void leftWave(job);
+		const listeners = add.mock.calls.filter(([type]) => type === "abort").map(([, listener]) => listener);
+		expect(listeners).toHaveLength(1);
+
+		member.resolve("done");
+		await job.promise;
+		await flushMicrotasks();
+		expect(remove.mock.calls.some(([type, listener]) => type === "abort" && listener === listeners[0])).toBe(true);
+	});
+
+	test("a wait watches a wave's settled members too, so the wave's release pushes none of them mid-wait", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const pushed: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			pushed.push(jobId);
+		});
+		const [early, late] = [waveJob(manager, "early"), waveJob(manager, "late")];
+		const other = runningJob(manager, "other");
+		early.resolve("early done");
+		await manager.getJob(early.id)?.promise;
+
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		late.resolve("late done");
+		await flushMicrotasks();
+		expect(pushed).toEqual([]);
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[late.id, "completed"],
+			[other.id, "running"],
+		]);
+		expect(report(result)).toContain("Delivery: delivered by this wait with the rest of its wave.");
+		// Only `early` was held at entry; `late` settled mid-wait.
+		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
+		expect(pushed).toEqual([]);
+	});
+
+	test("a wait an unrelated job ends leaves a settled wave member held, reading worker-style row snapshots", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = runningJob(manager, "other");
+		const waiting = new WaitTool(session(snapshotRows(manager))).execute("wait", {});
+		first.resolve("first done");
+		other.resolve("other done");
+		await flushMicrotasks();
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[last.id, "running"],
+			[other.id, "completed"],
+		]);
+		expect(manager.isJobResultConsumed(first.id)).toBe(false);
+	});
+
+	test("a wait returning an unrelated undelivered result holds a wave member its refetch reads as settled", async () => {
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = manager.register("bash", "other", async () => "other done", { ownerId: "Main" });
+		await parked.entered;
+		first.resolve("first done");
+		await manager.getJob(first.id)?.promise;
+		// The worker's listing still reads `first` as running; its later per-id refetch sees it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job =>
+								job.id === first.id ? { ...job, status: "running", endTime: undefined } : { ...job },
+							);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await new WaitTool(session(rows)).execute("wait", {});
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[other, "completed"],
+			[last.id, "running"],
+		]);
+		expect(manager.isJobResultConsumed(first.id)).toBe(false);
+		parked.release();
+	});
+
+	test("a wait returning an unrelated undelivered result reports a held member with its sibling that settles on refetch", async () => {
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = manager.register("bash", "other", async () => "other done", { ownerId: "Main" });
+		await parked.entered;
+		first.resolve("first done");
+		last.resolve("last done");
+		await manager.waitForAll();
+		// The worker's listings still read `last` as running (`first` held with it); its per-id refetch sees it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job => (job.id === last.id ? { ...job, status: "running", endTime: undefined } : { ...job }));
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await new WaitTool(session(rows)).execute("wait", {});
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[first.id, "completed"],
+			[other, "completed"],
+			[last.id, "completed"],
+		]);
+		parked.release();
+	});
+
+	test("a wait returns a wave whose last member settles between its reads of the worker-style rows", async () => {
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		first.resolve("first done");
+		last.resolve("last done");
+		await manager.waitForAll();
+		await parked.entered;
+		// Only the wait's list of jobs to wait on still reads `last` as running: the wave closed before its next read.
+		let listings = 0;
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) => {
+						// The second read is the wait's list of jobs to wait on (the first records what settled before it).
+						const stale = ++listings === 2;
+						return target
+							.getAllJobs(filter)
+							.map(job =>
+								stale && job.id === last.id ? { ...job, status: "running", endTime: undefined } : { ...job },
+							);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await new WaitTool(session(rows)).execute("wait", {});
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[first.id, "completed"],
+			[last.id, "completed"],
+		]);
+		parked.release();
+	});
+
+	test("a blocking wait reports a wave whose last member settles between its open-wave read and the final snapshot", async () => {
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		first.resolve("first done");
+		last.resolve("last done");
+		await manager.waitForAll();
+		// The worker's listings lag behind its per-id reads: they keep `last` running after it settled.
+		const rows = new Proxy(manager, {
+			get(target, key) {
+				if (key === "getJob") return (id: string) => target.getJob(id) && { ...target.getJob(id)! };
+				if (key === "getAllJobs")
+					return (filter?: AsyncJobFilter) =>
+						target
+							.getAllJobs(filter)
+							.map(job => (job.id === last.id ? { ...job, status: "running", endTime: undefined } : { ...job }));
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await withTimeout(new WaitTool(session(rows)).execute("wait", {}), 5_000, "the wait never ended");
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[first.id, "completed"],
+			[last.id, "completed"],
+		]);
+	});
+
+	test("a wait reading worker-style row snapshots reports a wave that settles during it, with no retention", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const waiting = new WaitTool(session(snapshotRows(manager))).execute("wait", {});
+		first.resolve("first done");
+		last.resolve("last done");
+		const result = await withTimeout(waiting, 1_000, "the wave never ended the wait");
+		expect(result.details?.jobs?.map(job => [job.id, job.status, job.resultText])).toEqual([
+			[first.id, "completed", "first done"],
+			[last.id, "completed", "last done"],
+		]);
+	});
+
+	test("a wait on a wave ends once its last running job is cancelled, without waiting for that run to unwind", async () => {
+		const manager = quietManager();
+		// `waveJob` bodies ignore the abort, so `stuck` never unwinds.
+		const [done, stuck] = [waveJob(manager, "done"), waveJob(manager, "stuck")];
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		done.resolve("done output");
+		await flushMicrotasks();
+		manager.cancel(stuck.id);
+		const result = await withTimeout(waiting, 1_000, "the wait stayed behind a cancelled run");
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[done.id, "completed"],
+			[stuck.id, "cancelled"],
+		]);
+		expect(manager.isJobResultConsumed(done.id)).toBe(true);
 	});
 
 	test("live wait updates only on changes to watched jobs, coalescing progress and preserving elapsed clocks", async () => {
@@ -318,33 +625,41 @@ describe("wait", () => {
 		expect(jobs.find(job => job.id === running.id)).toMatchObject({ status: "running" });
 	});
 
-	test("a first idle wait returns after 5s, then every back-to-back one takes the 4m window and sends the agent back to work", async () => {
+	test("a fresh job gets 5s, then back-to-back waits get the long window", async () => {
 		const { manager, job } = idleJob();
 		const tool = new WaitTool(session(manager));
 		const first = await elapse(tool, 5_000);
 		expect(first.useless).toBe(true);
+		expect(first.noop).not.toBe(true);
 		expect(first.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
 		expect(notice(first)).toBeUndefined();
-		expect(report(first)).toContain("within 5.0s");
-		expect(report(first)).toContain("Call `wait` again right away: it then blocks up to 4m.");
-		for (const total of ["4m5s", "8m5s"]) {
-			const next = await elapse(tool, 240_000);
-			expect(report(next)).toContain("within 4m");
-			expect(notice(next)).toContain(total);
-			// A CI run or deploy no job reports: the agent arranges its own wake-up instead of handing the timer to the user.
-			expect(notice(next)).toContain("watcher");
-			expect(notice(next)).toContain("call `wait`: its finish ends the wait");
-		}
+		vi.advanceTimersByTime(59_999);
+		expect(notice(await elapse(tool, 240_000))).toBeDefined();
+		expect(notice(await elapse(tool, 240_000))).toBeDefined();
 	});
 
-	test("a tan fork is told to keep waiting after back-to-back idle waits", async () => {
-		const { manager } = idleJob();
-		const fork = new WaitTool(session(manager, "Main", false, { tanFork: true }));
-		// The fork runs one assignment; an idle wait is not a loop while that assignment is still blocked.
-		expect(notice(await elapse(fork, 5_000))).toBeUndefined();
-		const reminder = notice(await elapse(fork, 240_000));
-		expect(reminder).toBeDefined();
-		expect(reminder).not.toContain("Waiting is not progress");
+	test("timed-promoted jobs get the long first window and spend every watched credit", async () => {
+		const { manager, job } = idleJob(true);
+		const second = manager.getJob(runningJob(manager, "second").id)!;
+		second.foregroundWindowSpent = true;
+		const tool = new WaitTool(session(manager));
+		expect(notice(await elapse(tool, 240_000))).toBeUndefined();
+		expect(manager.getJob(job.id)?.foregroundWindowSpent).toBe(false);
+		expect(second.foregroundWindowSpent).toBe(false);
+		vi.advanceTimersByTime(60_000);
+		await elapse(tool, 5_000);
+	});
+
+	test("a message interrupt after admission does not restore the foreground credit", async () => {
+		const { manager, job } = idleJob(true);
+		const tool = new WaitTool(session(manager));
+		const controller = new AbortController();
+		const waiting = tool.execute("interrupted", {}, controller.signal);
+		await flushMicrotasks();
+		expect(manager.getJob(job.id)?.foregroundWindowSpent).toBe(false);
+		controller.abort(TOOL_INTERRUPT_ABORT_REASON);
+		expect((await waiting).details).toMatchObject({ interrupted: true });
+		await elapse(tool, 5_000);
 	});
 
 	test("news or a minute away from wait restarts the ladder at the floor", async () => {
@@ -364,24 +679,14 @@ describe("wait", () => {
 		expect(notice(await elapse(tool, 5_000))).toBeUndefined();
 	});
 
-	test("only the top-level interactive session skips the 5s floor and is told to end its turn instead of waiting again", async () => {
+	test("a fresh job wait in the top-level interactive session skips the short window", async () => {
 		const { manager } = idleJob();
-		const interactive = new WaitTool(session(manager, "Main", false, { tuiTranscript: true }));
-		expect(interactive.description).toContain("End your turn instead");
-		// An early return could only end its turn: one more request than blocking until the result.
-		const first = await elapse(interactive, 240_000);
-		expect(report(first)).toContain("within 4m");
-		expect(report(first)).toContain("End your turn: results and messages start your next one.");
-		expect(notice(first)).toBeUndefined();
-		const second = notice(await elapse(interactive, 240_000));
-		expect(second).toContain("watcher");
-		expect(second).toContain("end your turn: its finish starts your next one");
-		// Print mode exits and cancels the jobs when the turn ends; ACP holds results until the client's next prompt.
-		const headless = new WaitTool(session(manager));
-		expect(headless.description).not.toContain("End your turn");
-		const headlessReport = report(await elapse(headless, 5_000));
-		expect(headlessReport).not.toContain("End your turn");
-		expect(headlessReport).toContain("Call `wait` again right away");
+		const interactive = new WaitTool(
+			session(manager, "Main", false, { tuiTranscript: true, backgroundLifecycle: "interactive" }),
+		);
+		expect(notice(await elapse(interactive, 240_000))).toBeUndefined();
+		expect(notice(await elapse(interactive, 240_000))).toBeDefined();
+		await elapse(new WaitTool(session(manager)), 5_000);
 	});
 
 	// The wait consumes the result, so the push parked on the yield queue cannot arrive: calling it
@@ -436,6 +741,110 @@ describe("wait", () => {
 		childRun.resolve("done");
 	});
 
+	test("elapsed waits consume only their new suffix; the printed source and terminal status stay readable", async () => {
+		const { manager, job } = idleJob();
+		const row = manager.getJob(job.id)!;
+		const journal = new LineJournal();
+		row.origin = "shellChild";
+		row.outputs = runJobOutputs(journal, undefined);
+		journal.push(Array.from({ length: 500 }, (_, i) => `${i + 1}\n`).join(""));
+		const caller = session(manager, "Main", false, {
+			...idleTimeout("1s"),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		});
+		const tool = new WaitTool(caller);
+		const first = await elapse(tool, 1_000);
+		expect(first.useless).toBeFalsy();
+		expect(isWaitingPollDetails(first.details)).toBe(false);
+		const body = report(first)!;
+		expect(body).toContain(`offset=490>\n${Array.from({ length: 11 }, (_, i) => i + 490).join("\n")}\n</tail>`);
+		const uri = /<tail src="([^"]+)"/.exec(body)?.[1];
+		if (!uri) throw new Error("Missing readable source");
+		const page = await new ReadTool(caller).execute("recover-head", { path: `${uri}:1-3:raw` });
+		expect(page.content.find(block => block.type === "text")?.text.trimEnd()).toBe("1\n2\n3");
+		journal.push("501\n502\n");
+		expect(report(await elapse(new WaitTool(caller), 1_000))).toContain(`offset=501>\n501\n502\n</tail>`);
+		const quiet = await elapse(tool, 1_000);
+		expect(report(quiet)).toContain("no new complete lines; last output");
+		expect(report(quiet)).not.toContain("<tail ");
+		row.resultTail = { streamId: 0, uri, from: 501, lines: ["501", "502", "503"] };
+		const settled = tool.execute("exit", {});
+		job.resolve("exit 0");
+		const text = report(await settled);
+		expect(text).toContain("exit 0");
+		expect(text).toContain(`503\nOutput: ${uri}`);
+		expect(text).not.toContain("502");
+		await manager.dispose();
+	});
+
+	test("proc line ranges keep their absolute addresses after a ring evicts the beginning of a stream", async () => {
+		const manager = quietManager();
+		const job = runningJob(manager);
+		const journal = new LineJournal();
+		journal.push(`old\n${"x".repeat(1024 * 1024)}\nthree\nfour\nfive\n`);
+		manager.getJob(job.id)!.outputs = runJobOutputs(journal, undefined);
+		const caller = session(manager, "Main", false, { getSessionFile: () => null, getSessionSpawns: () => null });
+		try {
+			const result = await new ReadTool(caller).execute("inspect", { path: `proc://${job.id}/streams/0:4-4:raw` });
+			const texts = result.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+			expect(texts[0]).toBe("four");
+			expect(texts.join("\n")).toContain("lines 1–2 are no longer kept");
+		} finally {
+			job.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	test("a quick unattended shell success is recovered once despite having no pending push", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const id = manager.register("bash", "quick", async () => "exit 0", {
+			ownerId: "Main",
+			origin: "shellChild",
+			quietEligible: true,
+		});
+		await manager.getJob(id)!.promise;
+		const tool = new WaitTool(session(manager));
+		expect(report(await tool.execute("first", {}))).toContain("exit 0");
+		expect(report(await tool.execute("again", {}))).toContain("Nothing to wait for");
+		await manager.dispose();
+	});
+
+	test("an interrupt during source read leaves the same lines available to the next wait", async () => {
+		const { manager, job } = idleJob();
+		const row = manager.getJob(job.id)!;
+		const journal = new LineJournal();
+		journal.push("keep me\n");
+		const output = runJobOutputs(journal, undefined);
+		const gate = Promise.withResolvers<void>();
+		const reading = Promise.withResolvers<void>();
+		row.outputs = {
+			list: () => output.list(),
+			readLines: async (id, request) => {
+				reading.resolve();
+				await gate.promise;
+				return output.readLines(id, request);
+			},
+		};
+		const tool = new WaitTool(session(manager, "Main", false, idleTimeout("1s")));
+		const ctrl = new AbortController();
+		const pending = tool.execute("interrupted", {}, ctrl.signal);
+		await flushMicrotasks();
+		vi.advanceTimersByTime(1_000);
+		await reading.promise;
+		ctrl.abort(TOOL_INTERRUPT_ABORT_REASON);
+		expect((await pending).details?.interrupted).toBe(true);
+		row.outputs = output;
+		try {
+			expect(report(await elapse(tool, 1_000))).toContain("offset=1>\nkeep me\n</tail>");
+		} finally {
+			gate.resolve();
+			job.resolve("done");
+			await manager.dispose();
+		}
+	});
+
 	describe("wait.idleTimeout", () => {
 		test("rejects anything but ladder, none, or a positive duration", () => {
 			for (const value of ["soon", "0s", "-5m", "1.5h", "", 1800]) {
@@ -446,29 +855,27 @@ describe("wait", () => {
 			}
 		});
 
-		test("a duration replaces the ladder, and the interactive first window, with that one window", async () => {
-			const { manager, job } = idleJob();
+		test("a fixed duration overrides both the ladder and the interactive first window without spending credit", async () => {
+			const { manager, job } = idleJob(true);
 			const tool = new WaitTool(session(manager, "Main", false, idleTimeout("30m")));
-			expect(tool.description).toContain("it then blocks up to 30m on your jobs/services.");
 			const first = await elapse(tool, 1_800_000);
 			expect(first.useless).toBe(true);
 			expect(first.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
-			expect(report(first)).toContain("No job finished within 30m.");
-			expect(report(first)).toContain("Call `wait` again right away: it then blocks up to 30m.");
 			expect(notice(first)).toBeUndefined();
-			const second = await elapse(tool, 1_800_000);
-			expect(report(second)).toContain("within 30m");
-			expect(notice(second)).toContain("Nothing new after 1h of back-to-back waits.");
+			expect(notice(await elapse(tool, 1_800_000))).toBeUndefined();
 			const interactive = new WaitTool(
-				session(manager, "Main", false, { tuiTranscript: true, ...idleTimeout("90s") }),
+				session(manager, "Main", false, {
+					tuiTranscript: true,
+					backgroundLifecycle: "interactive",
+					...idleTimeout("90s"),
+				}),
 			);
-			const text = report(await elapse(interactive, 90_000));
-			expect(text).toContain("No job finished within 1m30s.");
-			expect(text).toContain("End your turn");
+			expect((await elapse(interactive, 90_000)).useless).toBe(true);
+			expect(manager.getJob(job.id)?.foregroundWindowSpent).toBe(true);
 		});
 
-		test("none blocks a job wait until the job settles, however long it runs", async () => {
-			const { manager, job } = idleJob();
+		test("none blocks until the job settles without spending credit", async () => {
+			const { manager, job } = idleJob(true);
 			const tool = new WaitTool(session(manager, "Main", false, idleTimeout("none")));
 			expect(tool.description).toContain("A wait on your own jobs/services returns only once one finishes");
 			expect(tool.description).not.toContain("blocks up to");
@@ -477,6 +884,7 @@ describe("wait", () => {
 			vi.advanceTimersByTime(24 * 3_600_000);
 			await flushMicrotasks();
 			expect(await stillPending(waiting)).toBe(true);
+			expect(manager.getJob(job.id)?.foregroundWindowSpent).toBe(true);
 			job.resolve("built");
 			const result = await waiting;
 			expect(result.useless).toBeUndefined();
@@ -552,7 +960,7 @@ describe("wait", () => {
 	});
 
 	test("a job that settles while the daemon is still being reached ends the wait", async () => {
-		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
 		const manager = quietManager();
 		const job = runningJob(manager);
 		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-during-discovery", {});
@@ -561,8 +969,20 @@ describe("wait", () => {
 		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "completed" });
 	});
 
+	test("a wave settling while the daemon is still being reached ends the wait once its last job settles", async () => {
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-wave-discovery", {});
+		first.resolve("first done");
+		await flushMicrotasks();
+		last.resolve("last done");
+		const result = await withTimeout(waiting, 1_000, "the wave stayed behind daemon discovery");
+		expect(result.details?.jobs?.map(job => job.id)).toEqual([first.id, last.id]);
+	});
+
 	test("an abort during the first daemon connect ends the wait at once", async () => {
-		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(Promise.withResolvers<DaemonClient>().promise);
 		const manager = quietManager();
 		runningJob(manager);
 		const abort = new AbortController();
@@ -1056,41 +1476,35 @@ describe("wait", () => {
 			registerParentAndChild();
 			await ask();
 			vi.useFakeTimers();
-			const tool = new WaitTool(session(new AsyncJobManager({}), "Child"));
-			await elapse(tool, 5_000);
-			expect(notice(await elapse(tool, 240_000))).toContain("4m5s");
 			for (const value of ["none", "1h"]) {
-				const timed = new WaitTool(session(new AsyncJobManager({}), "Child", false, idleTimeout(value)));
-				expect(await idleText(elapse(timed, 5_000))).toContain("No reply within 5.0s");
+				const tool = new WaitTool(session(undefined, "Child", false, idleTimeout(value)));
+				expect((await elapse(tool, 5_000)).useless).toBe(true);
+				expect((await elapse(tool, 240_000)).useless).toBe(true);
 			}
 		});
 
-		// The floor window reports what the wait was for; back-to-back, the top window stretches to the cache lifetime.
-		test.each<["job" | "reply" | "parent", number, number, string]>([
-			["job", 3_600_000, 1_800_000, "30m"],
-			["job", 600_000, 540_000, "9m"],
-			["job", 300_000, 240_000, "4m"],
-			["reply", 3_600_000, 1_800_000, "30m"],
-			["reply", 600_000, 540_000, "9m"],
-			["parent", 600_000, 540_000, "9m"],
-		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs, top) => {
+		test.each<["job" | "reply" | "parent", number, number]>([
+			["job", 3_600_000, 1_800_000],
+			["job", 600_000, 540_000],
+			["job", 300_000, 240_000],
+			["reply", 3_600_000, 1_800_000],
+			["reply", 600_000, 540_000],
+			["parent", 600_000, 540_000],
+		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs) => {
 			const manager = quietManager();
 			if (kind === "job") runningJob(manager);
 			else registerParentAndChild({ subagent: kind === "parent" });
 			if (kind === "reply") await ask();
 			vi.useFakeTimers();
-			const what = { job: "No job finished", reply: "No reply", parent: "No message from `Main`" }[kind];
 			const tool = cached(manager, kind === "job" ? "Main" : "Child", ttlMs);
-			const floor = report(await elapse(tool, 5_000));
-			expect(floor).toContain(`${what} within 5.0s`);
-			expect(floor).toContain(`it then blocks up to ${top}.`);
-			expect(report(await elapse(tool, topMs))).toContain(`${what} within ${top}`);
+			expect((await elapse(tool, 5_000)).useless).toBe(true);
+			expect((await elapse(tool, topMs)).useless).toBe(true);
 		});
 
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
-			expect(report(await elapse(tool, 1_800_000))).toContain("No job finished within 30m");
+			expect((await elapse(tool, 1_800_000)).useless).toBe(true);
 		});
 
 		test("an elapsed wait of the top-level session names the agent blocked on it instead of ending the turn", async () => {

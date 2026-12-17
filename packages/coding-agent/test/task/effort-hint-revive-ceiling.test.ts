@@ -66,7 +66,6 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
 	const settings = quietWorkerSettings({
 		"task.maxEffort": "low",
-		"async.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 		...overrides,
 	});

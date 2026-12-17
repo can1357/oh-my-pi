@@ -22,7 +22,7 @@ describe("task per-item blocking split", () => {
 	const createTool = (manager: AsyncJobManager) =>
 		TaskTool.create(
 			taskSession(
-				{ "async.enabled": true, "task.batch": true },
+				{ "task.batch": true },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => null,

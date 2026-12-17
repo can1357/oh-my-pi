@@ -543,10 +543,6 @@ async function runList(json: boolean, cwd: string): Promise<void> {
 	}
 }
 
-function escapeRegexLiteral(value: string): string {
-	return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-}
-
 function compileAstPrefilter(pattern: string): RegExp | undefined {
 	if (/\bas\s*\{/.test(pattern)) {
 		return /\bas\b(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*\{/;
@@ -557,7 +553,7 @@ function compileAstPrefilter(pattern: string): RegExp | undefined {
 		?.filter(token => !ignored.has(token) && !/^[A-Z_]+$/.test(token))
 		.sort((a, b) => b.length - a.length);
 	const token = tokens?.[0];
-	return token ? new RegExp(`\\b${escapeRegexLiteral(token)}\\b`) : undefined;
+	return token ? new RegExp(`\\b${RegExp.escape(token)}\\b`) : undefined;
 }
 
 function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {

@@ -1,143 +1,257 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	probeSessionLeases,
+	tryAcquireSessionLease,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "../../src/daemon/build";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import { daemonEndpoint } from "../../src/daemon/paths";
+import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
+import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
-const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
+const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
+const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
 
-const uniqueId = (label: string) => `lease-probe-${label}-${process.pid}-${Bun.nanoseconds()}`;
-
-/** Runs `body` in another process with `env` (the test's env by default, so it meets the same session-owner directory); argv: id, session path. */
-async function spawnScript(
-	tempDir: TempDir,
-	name: string,
-	sessionId: string,
-	body: string,
-	env: Record<string, string | undefined> = process.env,
-) {
-	const script = tempDir.join(`${name}.ts`);
-	await Bun.write(script, `import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};\n${body}`);
-	const io = { stdin: "pipe", stdout: "pipe", stderr: "pipe" } as const;
-	return Bun.spawn([process.execPath, script, sessionId, tempDir.join(`${name}.jsonl`)], { ...io, env });
-}
-
-/** Another process that claims `sessionId` like a writing omp and holds it until stdin closes. */
-async function spawnOwner(tempDir: TempDir, sessionId: string) {
-	const child = await spawnScript(
-		tempDir,
-		"owner",
-		sessionId,
-		`const release = new FileSessionStorage().claimSession(process.argv[2], process.argv[3]);
-process.stdout.write(release ? "claimed\\n" : "refused\\n");
-for await (const _ of console) {}`,
+/** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
+async function owner(id: string, dir: TempDir) {
+	const file = dir.join("draft.jsonl");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
+import { FileSessionStorage } from ${JSON.stringify(STORAGE)};
+const [id, file, cwd] = process.argv.slice(-3);
+const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd, draftDirectories: [cwd] });
+process.stdout.write(release ? "held" : "refused");
+for await (const _ of console) {}
+release?.();`,
+			id,
+			file,
+			dir.path(),
+		],
+		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const { value } = await child.stdout.getReader().read();
-	expect(new TextDecoder().decode(value)).toBe("claimed\n");
+	if (new TextDecoder().decode(value) !== "held") {
+		child.stdin.end();
+		throw new Error(`Could not claim draft: ${await new Response(child.stderr).text()}`);
+	}
 	return child;
 }
 
-describe("session lease probe", () => {
-	it("counts a lease this process holds as held", () => {
-		using tempDir = TempDir.createSync("omp-lease-self-");
-		const sessionId = uniqueId("self");
-		const release = new FileSessionStorage().claimSession(sessionId, tempDir.join("self.jsonl"));
-		expect(isSessionLeaseHeld(sessionId)).toBe(true);
-		release?.();
-		expect(isSessionLeaseHeld(sessionId)).toBe(false);
-	});
-
-	it("ignores a draft marker left by a dead owner but still finds an active draft", async () => {
-		using tempDir = TempDir.createSync("omp-lease-drafts-");
-		const sessionId = uniqueId("draft");
-		const child = await spawnScript(
-			tempDir,
-			"drafts",
-			sessionId,
-			`import * as path from "node:path";
-import { findActiveSessionDraft, tryAcquireSessionLease } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
-const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
-const id = process.argv[2];
-const find = () => findActiveSessionDraft(cwd => cwd === owners) ?? null;
-await Bun.write(path.join(owners, "interrupted.draft.json"), "{");
-const inactive = find();
-const lease = tryAcquireSessionLease(id);
-if (!lease) throw new Error("Could not acquire the test draft lease");
-let active;
-try {
-	await Bun.write(path.join(owners, id + ".draft.json"), JSON.stringify({ id, cwd: owners }));
-	active = find();
-} finally {
-	lease.release();
-}
-process.stdout.write(JSON.stringify([inactive, active, find()]));`,
-			{ ...process.env, PI_TEST_SESSION_OWNERS_DIR: tempDir.path() },
-		);
-		child.stdin.end();
-		const [code, stdout, stderr] = await Promise.all([
-			child.exited,
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-		]);
-		expect(code, stderr).toBe(0);
-		expect(JSON.parse(stdout)).toEqual([null, sessionId, null]);
-	});
-
-	it("never makes a concurrent claim fail", async () => {
-		using tempDir = TempDir.createSync("omp-lease-race-");
-		const sessionId = uniqueId("claim");
-		// Another process claims and releases the lease 3000 times while this one probes it in a tight loop.
-		const child = await spawnScript(
-			tempDir,
-			"claimer",
-			sessionId,
-			`const [id, sessionPath] = process.argv.slice(2);
-const storage = new FileSessionStorage();
-let failures = 0;
-for (let i = 0; i < 3000; i++) {
-	const release = storage.claimSession(id, sessionPath);
-	if (release) release();
-	else failures++;
-}
-process.stdout.write(String(failures));`,
-		);
-		const output = new Response(child.stdout).text();
-		let probes = 0;
-		let sawHeld = 0;
-		while (child.exitCode === null) {
-			for (let i = 0; i < 500; i++) if (isSessionLeaseHeld(sessionId)) sawHeld++;
-			probes += 500;
-			// A zero-delay yield, not a wait: lets the event loop deliver the child's exit.
-			await Bun.sleep(0);
+/**
+ * A stand-in for a daemon on its way out on this runtime dir's endpoint, until killed: it welcomes
+ * clients and refuses every request as restarting, or refuses every hello as shutting down. It runs
+ * in its own process because a synchronous lease claim blocks this thread while it waits.
+ */
+async function exitingDaemon(refuse: "request" | "hello") {
+	const welcome: DaemonWelcome = {
+		v: DAEMON_PROTOCOL_VERSION,
+		daemon: { pid: process.pid, build: daemonBuildId(), startedAt: Date.now() },
+		caps: { [SESSION_LEASES_KIND]: SESSION_LEASES_CAPABILITY.version },
+	};
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
+import { IpcServer } from ${JSON.stringify(NATIVES)};
+const [endpoint, refuse, welcome] = process.argv.slice(-3);
+await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
+	let welcomed = false;
+	conn.start(line => {
+		if (refuse === "hello") {
+			conn.send(JSON.stringify({ error: "Daemon is shutting down" }));
+			conn.end();
+		} else if (welcomed) {
+			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error: "Daemon is restarting" }));
+		} else {
+			welcomed = true;
+			conn.send(welcome);
 		}
-		expect(child.exitCode, await new Response(child.stderr).text()).toBe(0);
-		expect(await output).toBe("0");
-		// The probe saw the lease both held and free, so the two actually overlapped.
-		expect(sawHeld).toBeGreaterThan(0);
-		expect(probes).toBeGreaterThan(sawHeld);
-	}, 60_000);
+	}, () => {});
+});
+process.stdout.write("ready");
+for await (const _ of console) {}`,
+			daemonEndpoint(),
+			refuse,
+			JSON.stringify(welcome),
+		],
+		{ stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+	);
+	const { value } = await child.stdout.getReader().read();
+	if (new TextDecoder().decode(value) !== "ready") {
+		child.kill();
+		throw new Error(`Stand-in daemon did not start: ${await new Response(child.stderr).text()}`);
+	}
+	return child;
+}
 
-	it("sees another process's lease until it exits; `omp session lease --json` lists only held ids", async () => {
-		using tempDir = TempDir.createSync("omp-lease-cli-");
-		const heldId = uniqueId("held");
-		// Not a plain token, so claim and probe must agree on the hashed lease name.
-		const hashedHeldId = `${uniqueId("hashed")} with space/../x`;
-		expect(isSessionLeaseHeld(heldId)).toBe(false);
-		const owners = [await spawnOwner(tempDir, heldId), await spawnOwner(tempDir, hashedHeldId)];
+describe("session lease bridge", () => {
+	it.each(["request", "hello"] as const)(
+		"opens a session offline at once while its daemon refuses each %s on the way out, then enrolls it with the successor",
+		async refuse => {
+			await using daemon = await IsolatedDaemon.create();
+			const id = Bun.randomUUIDv7();
+			const exiting = await exitingDaemon(refuse);
+			const started = performance.now();
+			const lease = await Promise.try(() => tryAcquireSessionLease(id)).finally(() => {
+				exiting.kill("SIGKILL");
+				return exiting.exited;
+			});
+			// Not the host's synchronous lease timeout (10s), and not an error.
+			expect(performance.now() - started).toBeLessThan(5_000);
+			expect(lease).not.toBeNull();
+			try {
+				const peer = await daemonClient();
+				daemon.track(peer.welcome.daemon.pid);
+				const params = { profile: getSessionsDir(), ids: [id] };
+				await waitFor(
+					async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+					"offline lease enrollment with the successor",
+				);
+				lease!.assertHeld();
+			} finally {
+				lease!.release();
+			}
+		},
+		30_000,
+	);
+
+	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
+		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
+		using dir = TempDir.createSync("omp-lease-offline-");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const child = await owner(id, dir);
 		try {
-			expect(isSessionLeaseHeld(heldId)).toBe(true);
-			const ids = [heldId, uniqueId("free"), "../../etc/passwd", "", "-dash", "x".repeat(300), hashedHeldId];
-			const result = Bun.spawnSync([process.execPath, CLI, "session", "lease", "--json", "--", ...ids], {
-				env: { ...process.env, PI_CODING_AGENT_DIR: tempDir.join("agent") },
+			expect(isSessionLeaseHeld(id)).toBe(false);
+			const first = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
+			const second = storage.claimSession(id, dir.join("draft.jsonl"));
+			expect(first).not.toBeNull();
+			expect(second).not.toBeNull();
+			first!();
+			expect(tryAcquireSessionLease(id)).toBeNull();
+			second!();
+			expect(isSessionLeaseHeld(id)).toBe(false);
+			expect(fs.readdirSync(dir.path())).toEqual([]);
+		} finally {
+			child.stdin.end();
+			await child.exited;
+		}
+	}, 15_000);
+
+	it("enrolls an already-open idle draft when its daemon starts later", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-late-daemon-");
+		const id = Bun.randomUUIDv7();
+		const storage = new FileSessionStorage();
+		const file = dir.join("draft.jsonl");
+		const release = storage.claimSession(id, file, { draftCwd: dir.path() });
+		expect(release).not.toBeNull();
+		try {
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"offline draft enrollment",
+			);
+			const newCwd = dir.join("new");
+			storage.updateSessionOwner(id, file, { draftCwd: newCwd, draftDirectories: [] });
+			const { token, owners } = await peer.call<{ token: string; owners: SessionOwnerInfo[] }>(
+				SESSION_LEASES_KIND,
+				"beginMove",
+				{ profile: params.profile },
+			);
+			try {
+				expect(owners).toContainEqual({ id, file, cwd: newCwd, directories: [] });
+				expect(() =>
+					storage.updateSessionOwner(id, file, { draftCwd: dir.path(), draftDirectories: [] }),
+				).toThrow();
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "endMove", { token });
+			}
+		} finally {
+			release!();
+		}
+	}, 15_000);
+
+	it("exposes draft owners, refuses contention and fenced claims, and reclaims a crashed owner's lease", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-broker-");
+		const id = "held with spaces/../x";
+		const child = await owner(id, dir);
+		try {
+			expect(probeSessionLeases(["", "free", id])).toEqual({ held: [id], unknown: [] });
+			expect(tryAcquireSessionLease(id)).toBeNull();
+			const result = Bun.spawnSync([process.execPath, CLI, "session", "lease", "--json", "--", id, "free"], {
+				env: process.env,
 			});
 			expect(result.exitCode, result.stderr.toString()).toBe(0);
-			expect(JSON.parse(result.stdout.toString())).toEqual({ held: [heldId, hashedHeldId], unknown: [] });
-		} finally {
-			for (const child of owners) {
-				child.stdin.end();
-				await child.exited;
+			expect(JSON.parse(result.stdout.toString())).toEqual({ held: [id], unknown: [] });
+			const client = await daemonClient();
+			const { token, owners } = await client.call<{ token: string; owners: SessionOwnerInfo[] }>(
+				SESSION_LEASES_KIND,
+				"beginMove",
+				{ profile: getSessionsDir() },
+			);
+			try {
+				expect(owners).toContainEqual({
+					id,
+					file: dir.join("draft.jsonl"),
+					cwd: dir.path(),
+					directories: [dir.path()],
+				});
+				expect(() => tryAcquireSessionLease("fenced")).toThrow();
+				// The draft claim is a bare storage owner, not a movable SessionManager.
+				// Its realm must receive the freeze and return that refusal over the control connection.
+				await expect(client.call(SESSION_LEASES_KIND, "freeze", { token, ids: [id] })).rejects.toThrow(
+					"uncooperative session holder",
+				);
+			} finally {
+				await client.call(SESSION_LEASES_KIND, "endMove", { token });
 			}
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
 		}
-		expect(isSessionLeaseHeld(heldId)).toBe(false);
-	}, 60_000);
+		await waitFor(() => isSessionLeaseHeld(id) === false, "crashed draft lease release");
+		const next = tryAcquireSessionLease(id);
+		expect(next).not.toBeNull();
+		next!.release();
+	}, 30_000);
+
+	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"the claim on the next daemon",
+			);
+			lease!.assertHeld();
+		} finally {
+			// A session close must not fail on a claim its daemon lost (#22618).
+			lease!.release();
+		}
+		const next = tryAcquireSessionLease(id);
+		expect(next).not.toBeNull();
+		next!.release();
+	}, 30_000);
 });

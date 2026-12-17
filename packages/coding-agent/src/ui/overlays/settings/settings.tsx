@@ -27,6 +27,7 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { PREFS_MENU_FOOTER_ROLE, PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { slugify } from "@oh-my-pi/pi-utils";
@@ -226,11 +227,7 @@ function matchChoices(choices: MenuChoice[], query: string): MenuChoice[] {
 
 /** Text as a page row carries it: no styles, one line, trimmed. */
 function prefsLine(text: string): string {
-	return text
-		.replace(/\x1b\[[0-9;:]*m/g, "")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+	return Bun.stripANSI(text).replace(/\s+/g, " ").trim();
 }
 
 function searchText(item: Item): string {
@@ -396,7 +393,7 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
+		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {

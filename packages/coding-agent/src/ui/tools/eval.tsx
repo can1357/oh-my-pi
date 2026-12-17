@@ -4,16 +4,19 @@
  * one run box: a caption when there are several, the source (reflowed for
  * display), its outputs in print order (text as a following terminal; json,
  * table and Markdown views in place of the text they stand for), the status
- * events helpers emitted, and a foot with the state and run time.
+ * events helpers emitted (one line per op, `eval-status.ts`), the `agent()`
+ * jobs it waits on as agent rows, and a foot with the state and run time.
  *
  * Terminal look: `eval` (`src/ui/styles/tools/eval.ts`), fed by {@link EvalTerm}.
  */
 
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspAgentProps, TspSpan } from "@oh-my-pi/pi-wire";
+import { formatTaskId } from "../../task/task-details";
+import { formatChangesOmitted } from "../../tools/details/bash";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
@@ -23,13 +26,16 @@ import {
 	type EvalViewEntry,
 	type StatusEventLog,
 } from "../../tools/details/eval";
-import { splitPathAndSel } from "../../tools/details/read";
 import { formatEvalCodeForDisplay } from "../../tools/eval-format";
 import { type OutputMeta, stripOutputNotice } from "../../tools/output-meta-format";
+import { contextStats, thinkingToken } from "./agent-common";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
+import { eventNumber, eventText, type StatusFace, type StatusInk, statusFace } from "./eval-status";
+import { fileHref } from "./file-common";
 import { registerToolPresenter } from "./registry";
 import { RunBox, RunFoot, type RunFootProps, RunInput, RunOutput, type RunState } from "./run";
+import { toolCallDetail } from "./task/rows";
 
 interface EvalCellArg {
 	readonly language?: string;
@@ -80,6 +86,8 @@ export interface EvalTerm {
 	readonly previewLines?: number;
 	readonly timeout?: number;
 	readonly notice?: string;
+	/** Changed files the call lists no card for (`details.changesOmitted`). */
+	readonly changesOmitted?: number;
 	/** A backgrounded job's id. */
 	readonly jobId?: string;
 	readonly meta?: OutputMeta;
@@ -93,11 +101,24 @@ export interface EvalTerm {
 const DEFAULT_PREVIEW_LINES = 10;
 /** Status lines a folded cell keeps. */
 const RUN_STATUS_TAIL = 8;
-/** Cells a status value keeps on its one-line summary. */
-const STATUS_VALUE_WIDTH = 200;
 /** Lines of a helper's preview an expanded status shows, and folded. */
 const STATUS_PREVIEW_LINES = 10;
 const STATUS_PREVIEW_FOLDED = 3;
+/** Names an expanded status line lists before `+N more`. */
+const STATUS_ITEMS = 24;
+
+/** Span style of each status ink: calls read as code in the theme's syntax colors. */
+const INK_STYLE: Readonly<Record<StatusInk, string | undefined>> = {
+	text: undefined,
+	muted: "muted",
+	path: "path",
+	code: "mono",
+	chip: "code",
+	string: "mono syntaxString",
+	number: "mono syntaxNumber",
+	fn: "mono syntaxFunction",
+	punct: "mono syntaxPunctuation",
+};
 
 function cellLanguage(value: string | undefined): EvalLanguage {
 	return value === "js" ? "js" : "python";
@@ -129,88 +150,199 @@ function plain(text: string): string {
 	return replaceTabs(sanitizeText(text));
 }
 
-/** One line of a value: whitespace runs collapsed, cut to `max` cells. */
-function previewLine(text: string, max: number): string {
-	return truncate(text.replace(/\s+/g, " ").trim(), max);
+/** The spans of a face's target; an absolute path links to its file. */
+function targetSpans(face: StatusFace): TspSpan[] {
+	return face.target.map(run => {
+		const s = INK_STYLE[run.ink];
+		const href = run.file === undefined ? undefined : fileHref(run.file);
+		return { t: run.t, ...(s ? { s } : {}), ...(href ? { href } : {}) };
+	});
 }
 
-/** MCP progress of an `mcp_progress` event. */
-export function mcpProgress(
-	event: Readonly<Record<string, unknown>>,
-): { progress: number; total?: number; message?: string } | undefined {
-	if (typeof event.progress !== "number" || !Number.isFinite(event.progress)) return undefined;
-	return {
-		progress: event.progress,
-		...(typeof event.total === "number" && Number.isFinite(event.total) ? { total: event.total } : {}),
-		...(typeof event.message === "string" ? { message: event.message } : {}),
-	};
+/** A face's facts, ` · `-joined, each in its tone. */
+function factSpans(face: StatusFace): TspSpan[] {
+	return face.facts.flatMap((fact, i) => [
+		...(i > 0 ? [{ t: " · ", s: "dim" }] : []),
+		fact.tone ? { t: fact.t, s: fact.tone } : { t: fact.t },
+	]);
 }
 
-/** `message (p/t)`, at most `max` cells; the count stays when the message is cut. */
-export function formatMcpProgress(progress: { progress: number; total?: number; message?: string }, max = 200): string {
-	const message = progress.message === undefined ? "" : progress.message.replace(/\s+/g, " ").trim();
-	const amount = progress.total === undefined ? `${progress.progress}` : `${progress.progress}/${progress.total}`;
-	if (!message) return truncate(amount, max);
-	if (progress.total === undefined) return truncate(message, max);
-	const suffix = ` (${amount})`;
-	const room = max - suffix.length;
-	return room > 0 ? `${truncate(message, room)}${suffix}` : truncate(amount, max);
+/** The names an expanded line lists: chips, or paths that link to their files. */
+function itemSpans(items: NonNullable<StatusFace["items"]>): TspSpan[] {
+	const shown = items.names.slice(0, STATUS_ITEMS);
+	const more = items.more + items.names.length - shown.length;
+	const spans: TspSpan[] = shown.flatMap((name, i) => {
+		const href = items.paths ? fileHref(name) : undefined;
+		const span: TspSpan = { t: plain(name), s: items.paths ? "path" : "code", ...(href ? { href } : {}) };
+		return i > 0 ? [{ t: "  " }, span] : [span];
+	});
+	if (more > 0) spans.push({ t: `  +${more} more`, s: "muted" });
+	return spans;
 }
 
-function eventString(value: unknown): string | undefined {
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
+/**
+ * One status event as a line: the op's icon, its verb, what it acted on, the
+ * failure, a progress bar and the outcome facts; expanded, the names it
+ * listed and the text it returned under it. A `phase()` is a heading row.
+ */
 function StatusEvent(props: {
 	readonly event: EvalStatusEvent;
 	readonly expanded: boolean;
 	readonly nodeKey: string;
 }): JSXNode {
-	const { event } = props;
-	const spans: TspSpan[] = [{ t: event.op, s: "accent" }];
-	const progress = event.op === "mcp_progress" ? mcpProgress(event) : undefined;
-	for (const key in event) {
-		if (key === "op" || key === "preview" || key === "resolvedThinkingLevel") continue;
-		if (event.op === "mcp_progress" && key !== "tool") continue;
-		const value = event[key];
-		if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
-			spans.push({ t: ` ${key}=`, s: "muted" }, { t: previewLine(sanitizeText(String(value)), STATUS_VALUE_WIDTH) });
-	}
-	if (progress) spans.push({ t: ` ${formatMcpProgress(progress, STATUS_VALUE_WIDTH)}` });
-	const preview = props.expanded ? eventString(event.preview)?.trimEnd() : undefined;
-	if (!preview) return <text key={props.nodeKey} spans={spans} truncate="end" role="omp.tool.eval.status" />;
-	const head = preview
-		.split(/\r?\n/)
-		.map(line => plain(line.slice(line.lastIndexOf("\r") + 1)))
-		.slice(0, STATUS_PREVIEW_LINES);
-	const path = eventString(event.path);
+	const face = statusFace(props.event);
+	const target = targetSpans(face);
+	const facts = factSpans(face);
+	const items = props.expanded && face.items && face.items.names.length > 0 ? itemSpans(face.items) : undefined;
+	const preview = props.expanded ? face.preview?.text.trimEnd() : undefined;
+	const line = (
+		<row
+			key={items || preview ? "line" : props.nodeKey}
+			role={face.heading ? "omp.tool.eval.status.phase" : "omp.tool.eval.status"}
+			tone={face.failed ? "error" : undefined}
+			gap="sm"
+			align="center"
+		>
+			<icon key="icon" name={face.icon} role="omp.tool.eval.status.icon" />
+			<text key="verb" text={face.verb} truncate="end" role="omp.tool.eval.status.verb" />
+			{target.length > 0 && <text key="target" spans={target} truncate="end" role="omp.tool.eval.status.target" />}
+			{face.error && (
+				<text
+					key="error"
+					spans={[{ t: face.error, s: "error" }]}
+					truncate="end"
+					role="omp.tool.eval.status.error"
+				/>
+			)}
+			{face.progress !== undefined && (
+				<progress key="progress" value={face.progress} role="omp.tool.eval.status.progress" />
+			)}
+			{facts.length > 0 && <text key="facts" spans={facts} role="omp.tool.eval.status.facts" />}
+		</row>
+	);
+	if (!items && !preview) return line;
 	return (
 		<col key={props.nodeKey} role="omp.tool.eval.status.event" gap="none">
-			<text key="line" spans={spans} truncate="end" role="omp.tool.eval.status" />
-			<code
-				key="preview"
-				text={head.join("\n")}
-				role="omp.tool.eval.status.preview"
-				path={path ? splitPathAndSel(path).path : undefined}
-				wrap={false}
-				preview={{ lines: STATUS_PREVIEW_FOLDED }}
-			/>
+			{line}
+			{items && <text key="items" spans={items} wrap="word" role="omp.tool.eval.status.items" />}
+			{preview && (
+				<code
+					key="preview"
+					text={preview
+						.split(/\r?\n/)
+						.map(row => plain(row.slice(row.lastIndexOf("\r") + 1)))
+						.slice(0, STATUS_PREVIEW_LINES)
+						.join("\n")}
+					role="omp.tool.eval.status.preview"
+					path={face.preview?.path}
+					wrap={false}
+					preview={{ lines: STATUS_PREVIEW_FOLDED }}
+				/>
+			)}
 		</col>
 	);
 }
 
-/** A cell's status events: the newest {@link RUN_STATUS_TAIL} folded, under an `N earlier` line. */
+/** A cell's status events but its agents: the newest {@link RUN_STATUS_TAIL} folded, under an `N earlier` line. */
 function StatusSection(props: { readonly log: StatusEventLog; readonly expanded: boolean }): JSXNode {
-	const events = props.log.statusEvents ?? [];
+	const events = (props.log.statusEvents ?? []).filter(event => event.op !== "agent");
 	const elided = props.log.statusEventsElided ?? 0;
 	if (events.length === 0 && elided === 0) return undefined;
 	const from = props.expanded ? 0 : Math.max(0, events.length - RUN_STATUS_TAIL);
 	const hidden = from + elided;
 	return (
 		<col key="status" role="omp.run.status" gap="none">
-			{hidden > 0 && <text key="earlier" spans={[{ t: `${hidden} earlier`, s: "muted" }]} />}
+			{hidden > 0 && (
+				<text key="earlier" spans={[{ t: `${hidden} earlier`, s: "muted" }]} role="omp.run.status.earlier" />
+			)}
 			{events.slice(from).map((event, i) => (
 				<StatusEvent event={event} expanded={props.expanded} nodeKey={`s${hidden + i}`} />
+			))}
+		</col>
+	);
+}
+
+/** The agent row of an `agent()` progress snapshot; a frozen cell settles a running one. */
+function EvalAgent(props: {
+	readonly event: EvalStatusEvent;
+	readonly frozen: boolean;
+	readonly cancelled: boolean;
+}): JSXNode {
+	const { event } = props;
+	const id = eventText(event, "id") ?? "agent";
+	const reported = eventText(event, "status");
+	const status: TspAgentProps["status"] =
+		reported === "running" || reported === "pending"
+			? props.frozen
+				? props.cancelled
+					? "aborted"
+					: "done"
+				: reported
+			: reported === "failed" || reported === "aborted"
+				? reported
+				: "done";
+	const running = status === "running";
+	const tool = running ? eventText(event, "currentTool") : undefined;
+	const summary = eventText(event, "description") ?? eventText(event, "taskPreview");
+	const stage = running ? eventText(event, "stage") : undefined;
+	const durationMs = eventNumber(event, "durationMs");
+	const percent = eventNumber(event, "completionPercent");
+	const cost = eventNumber(event, "cost");
+	return (
+		<agent
+			key={id}
+			name={formatTaskId(id)}
+			agent={eventText(event, "agent")}
+			task={
+				stage
+					? summary
+						? [{ t: plain(summary) }, { s: "muted", t: ` · ${plain(stage)}` }]
+						: plain(stage)
+					: summary && plain(summary)
+			}
+			status={status}
+			model={eventText(event, "resolvedModelIdentity") ?? eventText(event, "resolvedModel")}
+			thinking={thinkingToken(event.resolvedThinkingLevel)}
+			tool={
+				tool
+					? {
+							name: plain(tool),
+							intent:
+								plain(
+									toolCallDetail(
+										eventText(event, "currentToolIntent"),
+										eventText(event, "currentToolArgs"),
+										eventText(event, "currentToolArgsKey"),
+									),
+								) || undefined,
+						}
+					: null
+			}
+			stats={{
+				tools: eventNumber(event, "toolCount") || undefined,
+				requests: eventNumber(event, "requests") || undefined,
+				tokens: eventNumber(event, "tokens") || undefined,
+				...contextStats(eventNumber(event, "contextTokens"), eventNumber(event, "contextWindow")),
+				done: running && percent !== undefined ? percent / 100 : undefined,
+				cost: cost && cost > 0 ? cost : undefined,
+				...(durationMs === undefined ? {} : running ? { age: durationMs } : { took: durationMs }),
+			}}
+		/>
+	);
+}
+
+/** The agents a cell waits on (`agent()` jobs), one row each in first-seen order. */
+function AgentSection(props: {
+	readonly log: StatusEventLog;
+	readonly frozen: boolean;
+	readonly cancelled: boolean;
+}): JSXNode {
+	const agents = (props.log.statusEvents ?? []).filter(event => event.op === "agent");
+	if (agents.length === 0) return undefined;
+	return (
+		<col key="agents" role="omp.tool.eval.agents" gap="none">
+			{agents.map(event => (
+				<EvalAgent event={event} frozen={props.frozen} cancelled={props.cancelled} />
 			))}
 		</col>
 	);
@@ -276,6 +408,7 @@ interface CellRun {
 	readonly title?: string;
 	readonly outputs?: readonly JSXNode[];
 	readonly status?: JSXNode;
+	readonly agentRows?: JSXNode;
 	readonly foot?: RunFootProps;
 }
 
@@ -302,6 +435,7 @@ function CellBox(props: { readonly cell: CellRun; readonly index: number; readon
 			)}
 			{cell.outputs}
 			{cell.status}
+			{cell.agentRows}
 			{cell.foot && <RunFoot {...cell.foot} />}
 		</RunBox>
 	);
@@ -361,15 +495,17 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const frozen = cancelled || context?.frozen === true;
 	const expanded = context?.expanded ?? state.expanded;
 	const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
-	const callFacts = {
-		facts: details?.notice ? [details.notice] : [],
-		meta: details?.meta,
-	};
+	const changesOmitted =
+		typeof details?.changesOmitted === "number" && details.changesOmitted > 0 ? details.changesOmitted : undefined;
+	const facts = details?.notice ? [details.notice] : [];
+	if (changesOmitted) facts.push(formatChangesOmitted(changesOmitted));
+	const callFacts = { facts, meta: details?.meta };
 	const shared = {
 		cellsExpanded: expanded,
 		previewLines,
 		...(typeof context?.timeout === "number" ? { timeout: context.timeout } : {}),
 		...(details?.notice ? { notice: details.notice } : {}),
+		...(changesOmitted ? { changesOmitted } : {}),
 		...(!frozen && details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
 		...(details?.meta ? { meta: details.meta } : {}),
 	};
@@ -397,6 +533,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 						...(cell.title !== undefined ? { title: cell.title } : {}),
 						outputs: outputNodes(cell.output, cell.views, previewLines),
 						status: <StatusSection log={cell} expanded={expanded} />,
+						agentRows: <AgentSection log={cell} frozen={frozen} cancelled={cancelled} />,
 						...(cellStateValue
 							? {
 									foot: {
@@ -460,6 +597,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const last: Omit<CellRun, "language" | "code" | "title"> = {
 		outputs: outputNodes(output, undefined, previewLines),
 		status: <StatusSection log={details ?? {}} expanded={expanded} />,
+		agentRows: <AgentSection log={details ?? {}} frozen={frozen} cancelled={cancelled} />,
 		foot: { state: runState, elapsedMs: state.elapsedMs, ...callFacts },
 	};
 	const runs: CellRun[] =

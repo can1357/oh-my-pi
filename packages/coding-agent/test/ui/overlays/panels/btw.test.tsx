@@ -1,14 +1,19 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { signal } from "@oh-my-pi/pi-tui";
+import { expect, test } from "bun:test";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import type { BtwInjectState } from "../../../../src/modes/view-model/overlays/btw-inject";
 import type { BtwNoteHost } from "../../../../src/modes/view-model/overlays/btw-note";
-import { type BtwHistoryRecord, splitBtwInject } from "../../../../src/session/btw-history-model";
+import type { BtwHistoryRecord } from "../../../../src/session/btw-history-model";
+import { splitBtwInject } from "../../../../src/session/btw-inject";
+import { patchLatestBtwTurn } from "../../../../src/session/btw-turn";
 import { BtwInjectAnswer } from "../../../../src/ui/overlays/panels/btw-answer";
 import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
 import { BtwPanel, BtwPanelState } from "../../../../src/ui/overlays/panels/btw-panel";
 import { CleansePanel, CleanseRun } from "../../../../src/ui/overlays/panels/cleanse-panel";
 import { OmfgPanel, OmfgPanelState } from "../../../../src/ui/overlays/panels/omfg-panel";
-import { type Driver, panelSuite } from "./harness";
+import { encodeRawPng } from "../../../../src/utils/png-encode";
+import { type Driver, nodeAtKeypath, panelSuite } from "./harness";
 
 const INJECT_ANSWERS: Record<string, string> = {
 	full: "It is looping, see `ps`.\n\n- one\n- two\n<inject>Stop the audit now, cancel every running agent, delete the clone, and report what you removed.\n\nSecond paragraph\twith tab.</inject>\nThat should **do** it.",
@@ -67,6 +72,7 @@ panelSuite({
 				...(env.menuExtra ? [{ id: "btw-copy", label: `Copy ${record.id}` }] : []),
 			],
 			injectState: () => env.inject,
+			canSteer: () => false,
 			run: (record, action) => env.runs.push(`${record.id}:${action}`),
 		};
 		const record = signal(caseName === "open" ? NOTE_BASE : NOTE_RUNNING);
@@ -99,6 +105,34 @@ panelSuite({
 			},
 		};
 	},
+});
+
+test("streaming a follow-up keeps both turns' pictures", () => {
+	const picture = (width: number): ImageContent => ({
+		type: "image",
+		mimeType: "image/png",
+		data: encodeRawPng(new Uint8Array(width * 3), width, 1, 3).toString("base64"),
+	});
+	const record = signal<BtwHistoryRecord>({
+		...NOTE_BASE,
+		images: [picture(2)],
+		followUps: [{ ...NOTE_RUNNING, images: [picture(3)] }],
+	});
+	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
+	createRoot(dispose => {
+		try {
+			const nodes = resolveChildren(() => <BtwNote record={record} folded={() => false} host={host} />);
+			const at = (path: string) => nodeAtKeypath(nodes()[0]!, path)?.props();
+			expect(at("turn-0/0/#1")).toMatchObject({ w: 2, h: 1 });
+			expect(at("turn-1/1/#1")).toMatchObject({ w: 3, h: 1 });
+			record.set(patchLatestBtwTurn(record(), { answer: "More detail" }));
+			expect(at("turn-1/2")).toMatchObject({ text: "More detail", stream: true });
+			expect(at("turn-0/0/#1")).toMatchObject({ w: 2, h: 1 });
+			expect(at("turn-1/1/#1")).toMatchObject({ w: 3, h: 1 });
+		} finally {
+			dispose();
+		}
+	});
 });
 
 const PANEL_ANSWER = "It is looping, see `ps aux`.\n\n1. first\n2. second\twith tab";

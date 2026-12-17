@@ -139,6 +139,7 @@ function focusHarness(): FocusHarness {
 			},
 			resetTranscriptAnchors() {},
 			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
@@ -153,8 +154,13 @@ function focusHarness(): FocusHarness {
 			},
 			refresh() {},
 		},
-		hud: { status: { background: { inView: { set() {} } } } },
+		hud: {
+			status: { background: { inView: { set() {} } } },
+			jobs: { inView: { set() {} } },
+			tangents: { viewed: { set() {} } },
+		},
 		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi() {},
 		renderInitialMessages: async () => {
 			const view = focus.controller?.target;
@@ -247,7 +253,11 @@ describe("focused view of a worker-homed agent session", () => {
 		await running;
 		await waitFor(() => !remote.isStreaming);
 		const updates = view.events.flatMap(event => (event.type === "message_update" ? [textOf(event.message)] : []));
-		expect(updates.indexOf("Hel")).toBeLessThan(updates.indexOf("Hello"));
+		expect(updates.filter((text, index) => text !== updates[index - 1] && text.startsWith("Hel"))).toEqual([
+			"Hel",
+			"Hell",
+			"Hello",
+		]);
 		const types = view.events.map(event => event.type);
 		expect(types.indexOf("message_start")).toBeLessThan(types.indexOf("message_update"));
 		expect(types.lastIndexOf("message_end")).toBeLessThan(types.lastIndexOf("agent_end"));
@@ -323,6 +333,46 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
 		expect(render()).not.toBe(before);
+	});
+
+	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+
+		await probe.beginRequest("W1");
+		await waitFor(() => remote.requests.live?.frames === 1);
+		expect(remote.requests.live?.provider).toBe("anthropic");
+		expect(remote.requests.last?.id).toBe(remote.requests.live?.id);
+
+		// F5 on the mirror asks the worker to fail the attempt, instead of failing a local one twice.
+		expect(remote.requests.live?.restart()).toBe(true);
+		await waitFor(() => remote.requests.live?.restarting === true);
+		expect(await probe.restarting("W1")).toBe(true);
+
+		await probe.endRequest("W1");
+		await waitFor(() => remote.requests.live === undefined);
+		expect(remote.requests.last?.endedAt).toBeDefined();
+	});
+
+	it("mirrors the worker's raw SSE capture into the viewer's source only while subscribed", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const view = focusHarness();
+		await view.controller.focusAgent("W1");
+
+		// Nothing crosses while nothing reads the capture.
+		await probe.recordRawSse("W1", '{"n":1}');
+		expect(remote.rawSseDebugBuffer.snapshot().records).toEqual([]);
+
+		// Subscribing starts the watch and replays what the home already holds.
+		const unsubscribe = remote.rawSseDebugBuffer.subscribe(() => {});
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 1);
+		await probe.recordRawSse("W1", '{"n":2}');
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 2);
+		expect(remote.rawSseDebugBuffer.toRawText()).toContain('data: {"n":2}');
+		unsubscribe();
 	});
 
 	it("persists todo HUD writes into the worker session and serves the child's settings on main", async () => {

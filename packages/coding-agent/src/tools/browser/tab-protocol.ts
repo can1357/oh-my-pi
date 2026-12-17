@@ -31,6 +31,8 @@ export interface Observation {
 	viewport: PageViewport;
 	scroll: { x: number; y: number; width: number; height: number; scrollWidth: number; scrollHeight: number };
 	elements: ObservationEntry[];
+	/** Summary used by the printed form when elements were filtered. */
+	filter?: { label: string; total: number };
 }
 
 export interface ScreenshotResult {

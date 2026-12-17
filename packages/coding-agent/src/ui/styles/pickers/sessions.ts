@@ -7,7 +7,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { SessionFamilyShape } from "../../../modes/view-model/overlays/session-families";
-import { graphRow, laneGuide } from "./fork-graph";
+import { graphRow, laneGuide, termLaneWindow } from "./fork-graph";
 import type { SessionSelectorEntry } from "../../../modes/view-model/overlays/session-selector";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
@@ -33,6 +33,7 @@ export type SessionsLookRow = {
 	readonly detail: string;
 	readonly detailHits: readonly (readonly [number, number])[];
 	readonly age: string;
+	/** Empty when the size is unknown (an imported session). */
 	readonly size: string;
 	/** `provider/model` of the session's last assistant reply; empty when it is not known. */
 	readonly model: string;
@@ -218,6 +219,19 @@ function listRows(
 		}
 		return truncate(marked, room);
 	};
+	// An unfolded family wider than half the row shows the lanes around the selected row's node, those off either
+	// side behind a `…` column.
+	let lanes = 0;
+	for (let i = start; i < end; i++) {
+		const row = at(i);
+		for (const shape of [row.shape, ...(row.splits ?? []).map(split => split.shape)])
+			if (shape) lanes = Math.max(lanes, shape.cells.length, shape.below.length);
+	}
+	const lanesWindow = termLaneWindow(
+		lanes,
+		lanes > 0 ? Math.max(0, at(selectedIndex).shape?.cells.indexOf("node") ?? 0) : 0,
+		rowWidth - gutter - 4 - Math.max(MIN_TITLE_BESIDE_MODEL, Math.floor(rowWidth / 2)),
+	);
 	for (let i = start; i < end; i++) {
 		const row = at(i);
 		// The family heading and the splits the row leads out of, drawn above it, one group each.
@@ -231,10 +245,10 @@ function listRows(
 		// A family's tree sits indented under its heading.
 		const indent = row.shape ? "  " : "";
 		for (const split of row.splits ?? []) {
-			const guide = graphRow(theme, split.shape.cells, false, true);
+			const guide = graphRow(theme, split.shape.cells, false, true, lanesWindow);
 			const group = [`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`];
 			if (showDetails && split.detail) {
-				const below = laneGuide(theme, split.shape);
+				const below = laneGuide(theme, split.shape, lanesWindow);
 				group.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
 			}
 			context.push(group);
@@ -255,11 +269,11 @@ function listRows(
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
 		let badges = row.current ? ` ${theme.style("accent", "current")}` : "";
 		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} ${row.fork.toLowerCase()}`)}`;
-		const guide = row.shape ? graphRow(theme, row.shape.cells, row.current) : "";
-		const detailGuide = row.shape ? laneGuide(theme, row.shape) : "";
+		const guide = row.shape ? graphRow(theme, row.shape.cells, row.current, false, lanesWindow) : "";
+		const detailGuide = row.shape ? laneGuide(theme, row.shape, lanesWindow) : "";
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
-		const metadata = `${row.age}  ${row.size}`;
+		const metadata = row.size ? `${row.age}  ${row.size}` : row.age;
 		// The model joins the trailing metadata only with what the title can spare beyond a
 		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
 		const modelRoom =
@@ -271,7 +285,7 @@ function listRows(
 			visibleWidth(metadata) -
 			3;
 		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
-		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
+		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size || row.age;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
 		const titleWidth = Math.max(

@@ -4,12 +4,23 @@ import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
 
-/** Whether a wait snapshot contains only running jobs and no cancellations. */
+/** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length) return false;
+	if (d.hasNewOutput || d.cancelled?.length) return false;
 	return d.jobs.every(job => job?.status === "running");
+}
+
+/**
+ * A wait result whose card stays open for what follows: a waiting poll ({@link isWaitingPollDetails}),
+ * a wait cut short by news that lands next, such as the job output that woke it, or a wait that ran
+ * out with nothing to show (`expired`), which the next wait takes over.
+ */
+export function isOpenWaitDetails(details: unknown): boolean {
+	if (isWaitingPollDetails(details)) return true;
+	const d = details as CoordinationDetails | undefined;
+	return d?.interrupted === true || d?.expired === true;
 }
 
 /** Coordination details retained by wait and background job operations. */
@@ -21,6 +32,8 @@ export interface JobSnapshot {
 	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
+	/** The shell step executing when sampled, or the final step of a settled command. */
+	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
 	durationMs: number;
@@ -135,4 +148,11 @@ export interface CoordinationDetails {
 	agents?: AgentActivitySnapshot[];
 	/** `wait` was cut short by steering, a peer message, or a completion notice that injects next. */
 	interrupted?: boolean;
+	/**
+	 * `wait` ran out its idle window with nothing to report (a reply, parent or service wait that
+	 * timed out). Display only: its card shows no body and strikes its icon through.
+	 */
+	expired?: boolean;
+	/** This elapsed result delivered complete lines that the reader will not receive again. */
+	hasNewOutput?: boolean;
 }

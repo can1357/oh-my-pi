@@ -56,8 +56,8 @@ import {
 	wordEndAfter,
 	wordStartBefore,
 } from "@oh-my-pi/pi-tui/term/widgets/editor";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import {
 	flattenRichText,
@@ -67,12 +67,15 @@ import {
 	type RichTextPart,
 	type TspEditorDecoration,
 	type TspEffect,
+	type TspHostChip,
 	type TspPickerLevel,
 	type TspSpan,
 	type TspText,
 } from "@oh-my-pi/pi-wire";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import {
 	type AtomSymbols,
+	compactAudioAtoms,
 	compactImageAtoms,
 	formatAtomChip,
 	legacyTextToRichText,
@@ -101,13 +104,21 @@ import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser"
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
-import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
+import type { MentionPopupTerm, PopupTerm } from "../styles/composer/popup";
+import { CompletionPopup, plainLine } from "./completion-popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
-import { type AttachmentLoad, collapsesPaste, type DraftImage, type PixelSize } from "./attachments";
+import {
+	type AttachmentLoad,
+	type AudioAttachmentLoad,
+	collapsesPaste,
+	type DraftImage,
+	type PixelSize,
+} from "./attachments";
 import { nativeAtomDecoration } from "./atom-decor";
 import {
 	AtomDocument,
 	type ComposerClipboard,
+	isAudioAtom,
 	isVisionAtom,
 	joinClipboard,
 	type PositionedAtom,
@@ -128,6 +139,7 @@ import { type Addressee, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
 /**
@@ -137,34 +149,72 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
+/** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
+export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
+
+/** Cold-resume or model-switch compaction queued for the next send: the context line marks its target. */
+export interface ComposerPendingCompaction {
+	readonly method: CompactionMethod;
+	readonly reason?: PendingIdleCompactionReason;
+	readonly targetTokens?: number;
+}
+
 /** Live state the composer shows (set by the app). */
 export interface ComposerState {
 	/** A turn runs: Stop replaces Send, the composer reads as pending. */
 	readonly running?: boolean;
 	/**
 	 * The draft's mode: code for a shell (`!` bash, `$` python) or a `/btw` side question (`?`).
-	 * Natively a chip stands in for the sigil and the composer's role names the mode
+	 * Natively a chip stands in for the sigil (hidden: the caret stays after it, ⌫ there deletes it
+	 * whole) and the composer's role names the mode
 	 * (`omp.editor.<kind>`; btw's is `omp.editor.btw-ask`).
 	 */
 	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean };
 	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip that leads back to the chat. */
 	readonly btw?: boolean;
+	/** Drafts go to this `/tan` tangent, whose card the user clicked: a `tan <id>` chip that leads back to Main. */
+	readonly tangent?: string;
 	/**
 	 * The viewed subagent's lineage, outermost first and the viewed agent last; undefined on the main
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
 	 */
 	readonly viewing?: readonly string[];
-	/**
-	 * Sending the draft skips the ask waiting above the composer: natively a `skips ask` chip leads
-	 * the input and Send reads Skip & send (`omp.composer.skip`).
-	 */
+	/** Sending the draft skips the ask waiting above the composer: natively Send reads Skip & send (`omp.composer.skip`). */
 	readonly skipsAsk?: boolean;
+	/**
+	 * Compaction queued for the next user turn: the context line marks it ({@link Composer.pendingCompaction}).
+	 * Backspace at offset 0, or a click on Tern's mark, cancels it.
+	 */
+	readonly pendingCompaction?: ComposerPendingCompaction;
+}
+
+/**
+ * The draft's mode, as the mode chip names it: a shell or `/btw` sigil's, a `/btw` follow-up's or a
+ * tangent's. The terminal's status line shows it in the brand's place ({@link Composer.draftMode}).
+ */
+export type ComposerDraftMode =
+	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
+	| { readonly kind: "tangent"; readonly id: string };
+
+/** The pending compaction's target budget (`<64k`), as Tern's context mark names it. */
+export function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
+	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
-	if (a.running !== b.running || a.btw !== b.btw || a.skipsAsk !== b.skipsAsk) return false;
+	if (a.running !== b.running || a.btw !== b.btw || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
+	if (a.pendingCompaction !== b.pendingCompaction) {
+		if (
+			a.pendingCompaction === undefined ||
+			b.pendingCompaction === undefined ||
+			a.pendingCompaction.method !== b.pendingCompaction.method ||
+			a.pendingCompaction.reason !== b.pendingCompaction.reason ||
+			a.pendingCompaction.targetTokens !== b.pendingCompaction.targetTokens
+		)
+			return false;
+	}
 	if (a.shell === b.shell) return true;
 	return (
 		a.shell !== undefined &&
@@ -188,6 +238,8 @@ export interface ComposerSlots {
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
 	readonly dictation?: JSXNode;
+	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
+	readonly hostChips?: () => readonly TspHostChip[];
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -306,6 +358,8 @@ export interface ComposerOptions {
 	readonly disableSubmit?: boolean;
 	/** Recording or transcription still owns the draft. Its own submit trigger may send; the user may not. */
 	readonly dictating?: Accessor<boolean>;
+	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
+	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -360,17 +414,19 @@ function isVisionAtomPart(
 }
 
 const KILL_RING_LIMIT = 60;
-const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+const SHELL_SIGIL = /^(\s*)(!!?|\$\$?|\?)[ \t]?/;
+/** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
+const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
 	btw: "Asks a /btw side question",
 };
-
-/** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
-function plainLine(text: string): string {
-	return flattenLine(stripControl(text));
-}
+const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
+	bash: "bash",
+	python: "python",
+	btw: "question",
+};
 
 /** A draft's structure and the image slots it refers to. */
 interface DraftState {
@@ -457,17 +513,24 @@ export class Composer {
 	readonly pendingImages: DraftImage[] = [];
 	/** Each pending image's source link (a file path or URL), parallel to {@link pendingImages}. */
 	readonly pendingImageLinks: (string | undefined)[] = [];
+	/** Audio slots named by draft audio atoms. Unreferenced slots remain available to undo until submit. */
+	readonly pendingAudios: AudioContent[] = [];
+	/** Each pending audio's source link (file path), parallel to {@link pendingAudios}. */
+	readonly pendingAudioLinks: (string | undefined)[] = [];
 	/**
-	 * Placeholders of attachments still loading ({@link beginAttachment}), each holding its chip's
-	 * place among {@link pendingImages}, with how far along it is (0–1, undefined while unknown).
+	 * Placeholders of attachments still loading ({@link beginAttachment} / {@link beginAudioAttachment}),
+	 * each holding its chip's place among {@link pendingImages} or {@link pendingAudios}, with how far along
+	 * it is (0–1, undefined while unknown).
 	 */
-	readonly #loads = new Map<DraftImage, Signal<number | undefined>>();
+	readonly #loads = new Map<DraftImage | AudioContent, Signal<number | undefined>>();
 	/** Bumped when an attachment starts or stops loading. */
 	readonly #loadsRevision = signal(0);
 	/** Work held until the draft's attachments are in ({@link afterAttachments}), in order. */
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
+	#reservations = 0;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -518,6 +581,7 @@ export class Composer {
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
 	readonly #caret: Signal<"drawn" | "terminal">;
+	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
 
@@ -836,17 +900,72 @@ export class Composer {
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
+		audioLinks?: readonly (string | undefined)[],
 	): void {
 		const { from, to } = this.#selectionRange();
 		const before = this.#snapshot();
 		const pasteRemapped = this.#remapPasteNumbers(rich, from, to);
-		const content = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
-		let result = this.#document.peek().insertRichText(from, to, content, this.#symbols, this.pendingImages);
+		const withImages = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
+		const content = audios ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
+		let result = this.#document
+			.peek()
+			.insertRichText(from, to, content, this.#symbols, this.pendingImages, this.pendingAudios);
 		if (images?.length) {
 			result = this.#compactDocumentMedia(result.document, result.cursor);
 		}
+		if (audios?.length) {
+			result = this.#compactDocumentAudios(result.document, result.cursor);
+		}
 		this.#commitEdit(result.document, result.cursor, "edit", before);
 		if (images) this.relinkImages();
+	}
+
+	#compactDocumentAudios(document: AtomDocument, cursor: number): { document: AtomDocument; cursor: number } {
+		const compacted = compactAudioAtoms(document.toRichText(), this.pendingAudios);
+		if (!compacted) return { document, cursor };
+		this.pendingAudioLinks.splice(
+			0,
+			this.pendingAudioLinks.length,
+			...compacted.keep.map(i => this.pendingAudioLinks[i]),
+		);
+		this.pendingAudios.splice(0, this.pendingAudios.length, ...compacted.keep.map(i => this.pendingAudios[i]!));
+		const atoms = compacted.richText.filter(isRichTextAtom);
+		let next = 0;
+		const updated = document.updateAtom(
+			() => true,
+			atom => ({ data: atoms[next++]!, image: atom.image, audio: atom.audio }),
+			this.#symbols,
+		);
+		return { document: updated.document, cursor: updated.offset(cursor) };
+	}
+
+	#appendAudioSlots(
+		rich: RichText,
+		audios: readonly (AudioContent | undefined)[],
+		links?: readonly (string | undefined)[],
+	): RichText {
+		if (audios.length === 0 && typeof rich === "string") return rich;
+		const slots = audios.map((audio, i) => {
+			if (!audio) return 0;
+			this.pendingAudioLinks.push(links?.[i]);
+			return this.pendingAudios.push(audio);
+		});
+		const remap = (input: RichText): RichText =>
+			flattenRichText(input).flatMap((part): RichTextPart[] => {
+				if (typeof part === "string") return [part];
+				if (part.type === "paste") {
+					const content = typeof part.content === "string" ? part.content : remap(part.content);
+					return [content === part.content ? part : { ...part, content }];
+				}
+				if (part.type !== "audio") return [part];
+				const n = slots[part.n - 1];
+				if (!n) return [];
+				const link = links?.[part.n - 1] ?? part.link;
+				if (link) this.pendingAudioLinks[n - 1] = link;
+				return n === part.n && link === part.link ? [part] : [{ ...part, n, ...(link ? { link } : {}) }];
+			});
+		return remap(rich);
 	}
 
 	#buildClipboardDocument(payload: ComposerClipboard): AtomDocument {
@@ -919,6 +1038,74 @@ export class Composer {
 		let n = 1;
 		for (const { data } of this.#document.peek().atoms) if (data.type === "paste") n = Math.max(n, data.n + 1);
 		this.insertRichText([{ type: "paste", n, content, ...(options?.wrapped ? { wrapped: true } : {}) }, " "]);
+	}
+
+	/** Attach an audio recording chip at the caret. */
+	attachAudio(
+		audio: AudioContent,
+		options: { duration?: number; link?: string; waveform?: readonly number[] } = {},
+	): void {
+		const atom: RichTextAtom = {
+			type: "audio",
+			n: 1,
+			...(options.duration !== undefined ? { duration: options.duration } : {}),
+			...(options.waveform && options.waveform.length > 0 ? { waveform: options.waveform } : {}),
+			...(options.link ? { link: options.link } : {}),
+		};
+		this.insertRichText([atom, " "], undefined, undefined, [audio], [options.link]);
+	}
+
+	/** Insert the chip for an audio attachment still preparing; tracks progress until it lands or fails. */
+	beginAudioAttachment(): AudioAttachmentLoad {
+		const placeholder: AudioContent = { type: "audio", data: "", mimeType: "" };
+		const progress = signal<number | undefined>(undefined);
+		this.#loads.set(placeholder, progress);
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachAudio(placeholder);
+		return {
+			progress: fraction => {
+				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+			},
+			land: (audio, duration, link, waveform) => {
+				if (!this.#loads.delete(placeholder)) return;
+				Object.assign(placeholder, audio);
+				const at = this.pendingAudios.indexOf(placeholder);
+				if (at !== -1) this.pendingAudioLinks[at] = link;
+				const { document, offset } = this.#document.peek().updateAtom(
+					atom => atom.audio === placeholder,
+					atom => ({
+						data: {
+							...(atom.data as Extract<RichTextAtom, { type: "audio" }>),
+							...(duration !== undefined ? { duration } : {}),
+							...(waveform && waveform.length > 0 ? { waveform } : {}),
+							...(link ? { link } : {}),
+						},
+						audio: placeholder,
+					}),
+					this.#symbols,
+				);
+				this.#commitEdit(document, offset(this.#cursor()), "history");
+				this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				this.#settled();
+			},
+			fail: () => {
+				if (!this.#loads.delete(placeholder)) return;
+				const before = this.#document.peek();
+				for (let i = before.atoms.length - 1; i >= 0; i--) {
+					const atom = before.atoms[i]!;
+					if (atom.audio !== placeholder) continue;
+					const to = atom.to + (this.#text()[atom.to] === " " ? 1 : 0);
+					const cursor = this.#cursor();
+					this.#change(atom.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - atom.from), "history");
+				}
+				if (this.pendingAudios.at(-1) === placeholder) {
+					this.pendingAudios.pop();
+					this.pendingAudioLinks.pop();
+					this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				}
+				this.#settled();
+			},
+		};
 	}
 
 	/** Attach an image or a video's preview at the caret. */
@@ -1010,10 +1197,22 @@ export class Composer {
 		}
 	}
 
+	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
+	#hasPendingLoad(): boolean {
+		return (
+			this.#reservations > 0 ||
+			this.#document
+				.peek()
+				.atoms.some(
+					atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+				)
+		);
+	}
+
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		if (!this.#document.peek().atoms.some(atom => atom.image && this.#loads.has(atom.image))) this.#releaseHeld(true);
+		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1025,11 +1224,26 @@ export class Composer {
 	}
 
 	/**
+	 * Hold submissions for a paste that has not placed its parts yet, as for a loading chip, until
+	 * the returned release runs (once). Covers the Send action, which no input hold sees.
+	 */
+	reserveAttachments(): () => void {
+		this.#reservations++;
+		let reserved = true;
+		return () => {
+			if (!reserved) return;
+			reserved = false;
+			this.#reservations--;
+			this.#settled();
+		};
+	}
+
+	/**
 	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		if (!this.#document.peek().atoms.some(atom => atom.image && this.#loads.has(atom.image))) return false;
+		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1052,7 +1266,8 @@ export class Composer {
 	 */
 	attachmentProgress(atom: PositionedAtom): number | null | undefined {
 		this.#loadsRevision();
-		const progress = atom.image && this.#loads.get(atom.image);
+		const key = atom.image ?? atom.audio;
+		const progress = key && this.#loads.get(key);
 		return progress ? (progress() ?? null) : undefined;
 	}
 
@@ -1142,7 +1357,25 @@ export class Composer {
 	setCursor(offset: number): void {
 		this.#closeCompletion();
 		this.#typingAt = -1;
-		this.#cursor.set(this.#document.peek().clampCursor(offset, this.#cursor()));
+		this.#cursor.set(this.#clampCaret(offset, this.#cursor()));
+	}
+
+	/** Caret `next` (moving from `prev`) out of chips and the hidden sigil. */
+	#clampCaret(next: number, prev: number): number {
+		return Math.max(this.#hiddenSigil(), this.#document.peek().clampCursor(next, prev));
+	}
+
+	/**
+	 * Natively, where the shell or `/btw` sigil the mode chip stands in for ends (0 without one):
+	 * the field hides it, so the caret stays after it and deleting into it deletes all of it.
+	 */
+	#hiddenSigil(): number {
+		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
+	}
+
+	/** The completion source dialog fields share for their `@` paths. */
+	autocomplete(): AutocompleteProvider | undefined {
+		return this.#autocomplete;
 	}
 
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
@@ -1509,8 +1742,30 @@ export class Composer {
 	/** The attachments the draft's chips stand for, in insertion order (token chips are not attachments). */
 	chips(): readonly PositionedAttachment[] {
 		return this.#document().atoms.filter(
-			(atom): atom is PositionedAttachment => atom.data.type === "paste" || isVisionAtom(atom.data),
+			(atom): atom is PositionedAttachment =>
+				atom.data.type === "paste" || isVisionAtom(atom.data) || isAudioAtom(atom.data),
 		);
+	}
+
+	/** The id of the chip whose preview popover is open (Tern only). */
+	readonly #chipPreview = signal<number | undefined>(undefined);
+
+	/** The chip whose preview popover is open, while it is still in the draft. */
+	previewedChip(): PositionedAttachment | undefined {
+		const id = this.#chipPreview();
+		return id === undefined ? undefined : this.chips().find(atom => atom.id === id);
+	}
+
+	/** Open the preview popover over chip `atom`, replacing any open one; close it when it is `atom`'s. */
+	previewChip(atom: PositionedAtom): void {
+		this.#chipPreview.set(this.#chipPreview.peek() === atom.id ? undefined : atom.id);
+	}
+
+	/** Close the chip preview popover; false when none was open. */
+	closeChipPreview(): boolean {
+		if (untrack(() => this.previewedChip()) === undefined) return false;
+		this.#chipPreview.set(undefined);
+		return true;
 	}
 
 	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
@@ -1643,6 +1898,13 @@ export class Composer {
 		return this.pendingImageLinks[atom.data.n - 1] ?? atom.data.link;
 	}
 
+	/** The link of an audio chip's attachment (reactive), if it has one. */
+	audioLink(atom: PositionedAtom): string | undefined {
+		this.#linksRevision();
+		if (!isAudioAtom(atom.data)) return undefined;
+		return this.pendingAudioLinks[atom.data.n - 1] ?? atom.data.link;
+	}
+
 	/**
 	 * Make `image`, `size` pixels, what image chip `atom` stands for (Tern's annotator handed back
 	 * the annotated picture, maybe cropped or grown): it takes the old image's place among
@@ -1662,6 +1924,33 @@ export class Composer {
 			size,
 			undefined,
 		);
+	}
+
+	/**
+	 * Replace pasted-text chip `atom`'s content with `content`, or remove the chip when `content`
+	 * is empty. Ignored when `atom` is no longer in the draft.
+	 */
+	replacePaste(atom: PositionedAtom, content: string): void {
+		if (atom.data.type !== "paste") return;
+		const prev = this.#document.peek();
+		const before = this.#snapshot();
+		const current = prev.atoms.find(candidate => candidate.id === atom.id);
+		if (!current || current.data.type !== "paste") return;
+		if (content === "") {
+			const to = current.to + (prev.text[current.to] === " " ? 1 : 0);
+			const cursor = before.cursor;
+			this.#change(current.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - current.from), "edit");
+			return;
+		}
+		if (typeof current.data.content === "string" && current.data.content === content) return;
+		const { document, offset } = prev.updateAtom(
+			candidate => candidate.id === atom.id,
+			candidate => ({
+				data: { ...(candidate.data as Extract<RichTextAtom, { type: "paste" }>), content },
+			}),
+			this.#symbols,
+		);
+		this.#commitEdit(document, offset(before.cursor), "edit", before);
 	}
 
 	#restoreState(state: DraftState, cursor: number): void {
@@ -1685,6 +1974,8 @@ export class Composer {
 		this.#recalledState = false;
 		this.pendingImages.length = 0;
 		this.pendingImageLinks.length = 0;
+		this.pendingAudios.length = 0;
+		this.pendingAudioLinks.length = 0;
 		this.#releaseHeld(false);
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		batch(() => {
@@ -1867,8 +2158,10 @@ export class Composer {
 				(!explicitTab ||
 					((commandName || extractAtFilePrefix(before) === null) && inCompletionContext(before, lines, line)));
 			this.#forceFiles = !regular;
-			if (regular && commandName && provider.trySyncSlashCompletion) {
-				const result = provider.trySyncSlashCompletion(before);
+			if (regular && before.includes("/")) {
+				const result = commandName
+					? provider.trySyncSlashCompletion?.(before)
+					: provider.trySyncMidPromptSlashCompletion?.(lines, line, col);
 				if (result) {
 					show(result);
 					return;
@@ -1963,7 +2256,7 @@ export class Composer {
 		const { from, to, insert } = projectionEdit(before.text, text, previousCursor, cursor, start);
 		// Completing a textual token must not replace any existing atom, even if an old
 		// provider's full-text result or a chip-looking prefix reaches into its range.
-		if (before.atoms.some(atom => atom.from < to && atom.to > from)) return false;
+		if (before.overlapsAtom(from, to)) return false;
 		const edited = text === before.text ? { document: before, cursor } : before.applyEdit(from, to, insert, cursor);
 		const parse = this.#typedRichText;
 		const options: ParseTypedRichTextOptions = {
@@ -1983,7 +2276,7 @@ export class Composer {
 		return true;
 	}
 
-	/** Accept the displayed item. Only Enter can submit; Tab and pointer picks complete in place. */
+	/** Only Enter submits the draft; accepting an inline subcommand runs just the chosen row. */
 	#accept(open: Completion, via: "enter" | "complete", index = open.selected): void {
 		const item = open.items[index];
 		if (this.#completion() !== open || !item) return;
@@ -2023,7 +2316,16 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
-			if (enter) this.submit();
+			if (enter && !item.inlineAction) this.submit();
+			return;
+		}
+		if (item.inlineAction && (enter || item.inlineAction.accept === "pick")) {
+			const to = this.#cursor();
+			const from = to - open.prefix.length;
+			this.#closeCompletion();
+			if (!before.endsWith(open.prefix) || this.#document.peek().overlapsAtom(from, to)) return;
+			this.#change(from, to, "", from, "edit");
+			item.inlineAction.run();
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -2038,7 +2340,7 @@ export class Composer {
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
 		if (run) this.submit();
-		else if (name || isNamespace) void this.#complete();
+		else if (name || item.inlineAction || isNamespace) void this.#complete();
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
 			else if (!enter) void this.#complete(true);
@@ -2179,7 +2481,7 @@ export class Composer {
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
 			this.#provisionalSpace = undefined;
-			this.#cursor.set(this.#document.peek().clampCursor(event.cursor, before.cursor));
+			this.#cursor.set(this.#clampCaret(event.cursor, before.cursor));
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
 			this.#vim?.edited(before);
 			return true;
@@ -2200,17 +2502,21 @@ export class Composer {
 			event.from === event.to &&
 			event.cursor === event.from + event.text.length &&
 			isSingleGrapheme(event.text);
-		const from = typed ? this.#settleSpace(event.text, event.from) : event.from;
+		// ⌫ at the start of a shell or `/btw` draft deletes its hidden sigil whole: the mode chip goes.
+		const sigil = event.text === "" ? this.#hiddenSigil() : 0;
+		const intoSigil = event.from < sigil;
+		const from = intoSigil ? 0 : typed ? this.#settleSpace(event.text, event.from) : event.from;
 		if (from === undefined) return false;
+		const to = intoSigil ? Math.max(event.to, sigil) : event.to;
 		const force = this.#forceFiles;
 		const previous = event.from === this.#cursor() ? this.#completion.peek() : null;
-		this.#change(from, event.to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
+		this.#change(from, to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
 		this.#atomizeTyped();
 		// Pasted text is content, not a request to complete: a trailing `@name` must not turn the
 		// next Enter into a file pick (#20681). Tab still completes it explicitly.
 		if (event.paste) this.#closeCompletion();
 		else this.#afterEdit(event.text, event.from < event.to, force, previous);
-		this.#notifyEdit({ from, to: event.to, insert: event.text, typed });
+		this.#notifyEdit({ from, to, insert: event.text, typed });
 		return true;
 	}
 
@@ -2280,6 +2586,8 @@ export class Composer {
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
+		// An open chip preview takes Escape before the app does (Tern overlays never take the keyboard).
+		if (getKeybindings().matches(key, "tui.select.cancel") && this.closeChipPreview()) return true;
 		for (const handler of this.#keyHandlers) if (handler(key, this)) return true;
 		return this.handleDraftKey(key);
 	}
@@ -2305,6 +2613,7 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		const bindings = getKeybindings();
+		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
 			this.#stepHistory("redo");
@@ -2359,6 +2668,7 @@ export class Composer {
 				}
 				const atEnd =
 					right &&
+					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
 					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
@@ -2456,6 +2766,25 @@ export class Composer {
 		return true;
 	}
 
+	/**
+	 * Backspace (or backward word/line kill) at offset 0 with no selection dismisses the leading
+	 * pending model-switch compaction atom before it can fire on submit.
+	 */
+	#dismissPendingCompactionOnKey(key: KeyEvent, bindings: KeybindingsManager): boolean {
+		const state = this.#state.peek();
+		if (!state.pendingCompaction || state.shell || state.btw || state.tangent !== undefined || state.skipsAsk)
+			return false;
+		if (this.#cursor() !== 0) return false;
+		if (this.field.fieldSelection?.range(0) || this.#vim?.selection()) return false;
+		const isBackwardDelete =
+			bindings.matches(key, "tui.editor.deleteCharBackward") ||
+			key.id === "shift+backspace" ||
+			bindings.matches(key, "tui.editor.deleteWordBackward") ||
+			bindings.matches(key, "tui.editor.deleteToLineStart");
+		if (!isBackwardDelete) return false;
+		return this.#actionHandlers.some(handler => handler(CANCEL_COMPACTION_ACTION, undefined));
+	}
+
 	/** The app.exit chord also forward-deletes in a non-empty draft, before any lower-priority binding. */
 	deleteCharForward(): void {
 		const cursor = this.#cursor();
@@ -2479,7 +2808,8 @@ export class Composer {
 		this.#atomizeTyped(true);
 		const originalRichText = this.richText();
 		const compacted = compactImageAtoms(originalRichText, this.pendingImages);
-		const richText = compacted?.richText ?? originalRichText;
+		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
+		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
 		let text = richTextToLlmText(richText);
 		if (this.#submitTransform) {
 			const next = this.#submitTransform(text);
@@ -2497,9 +2827,17 @@ export class Composer {
 		// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
 		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
 		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
+		const audios = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+			: this.pendingAudios.splice(0);
+		const audioLinks = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+			: this.pendingAudioLinks.splice(0);
 		this.#resetDraft();
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
+		this.pendingAudios.push(...audios);
+		this.pendingAudioLinks.push(...audioLinks);
 		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 
@@ -2534,6 +2872,19 @@ export class Composer {
 
 	setState(state: ComposerState): void {
 		this.#state.set(state);
+	}
+
+	/** The compaction queued for the next send, if any: the frame draws it on Tern's context meter. */
+	pendingCompaction(): ComposerPendingCompaction | undefined {
+		return this.#state().pendingCompaction;
+	}
+
+	/** The draft's mode, if any: the frame names it in the terminal's status line. */
+	draftMode(): ComposerDraftMode | undefined {
+		const { shell, btw, tangent } = this.#state();
+		if (shell) return shell;
+		if (btw) return { kind: "btw" };
+		return tangent !== undefined ? { kind: "tangent", id: tangent } : undefined;
 	}
 
 	/** Its keys are away at an ask above: the terminal dims the composer, Tern folds it. */
@@ -2573,6 +2924,14 @@ export class Composer {
 	/** The caret mode {@link setCaret} chose; reading it tracks changes. */
 	caret(): "drawn" | "terminal" {
 		return this.#caret();
+	}
+
+	/** Show the terminal caret on the draft while `node` holds focus and forwards its input here; returns the release. */
+	lendCaretFocus(node: UiNode): () => void {
+		this.#caretFocus.set(node);
+		return () => {
+			if (this.#caretFocus.peek() === node) this.#caretFocus.set(undefined);
+		};
 	}
 
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
@@ -2658,6 +3017,14 @@ export class Composer {
 		effect(() => {
 			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
 		});
+		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
+		// never fires for the composer, so this is what a press outside the popover there does.
+		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
+		effect(() => {
+			this.#text();
+			this.#cursor();
+			untrack(() => this.#chipPreview.set(undefined));
+		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
 		const mode = computed(() => this.#vim?.mode() ?? null);
@@ -2674,7 +3041,7 @@ export class Composer {
 				nativeAtomDecoration(atom, this.#symbols, atom.image && this.#loads.has(atom.image)),
 			);
 			if (shellDraft) {
-				const sigil = SHELL_SIGIL.exec(this.#text())?.[0].length ?? 0;
+				const sigil = sigilEnd(this.#text());
 				if (sigil > 0) out.push({ from: 0, to: sigil, s: "hide" });
 			} else {
 				for (const d of extra)
@@ -2684,10 +3051,19 @@ export class Composer {
 		});
 		const termDecor = computed((): EditorTermRange[] => {
 			// A shell draft is code; a btw draft is prose like any other.
-			const kind = shell()?.kind;
+			const mode = shell();
+			const kind = mode?.kind;
 			const text = this.#text();
 			const { atoms, extra } = decorations();
-			const out: EditorTermRange[] = atoms.map(atom => {
+			const out: EditorTermRange[] = [];
+			// The mode's sigil in the mode's color as the status line shows it, dimmed for a run kept from
+			// the model (`!!`, `$$`).
+			const sigil = kind ? SHELL_SIGIL.exec(text) : null;
+			if (sigil) {
+				const from = sigil[1]!.length;
+				out.push({ from, to: from + sigil[2]!.length, s: mode?.excluded ? `${kind}Mode faint` : `${kind}Mode` });
+			}
+			for (const atom of atoms) {
 				const { from, to, data } = atom;
 				const chip = formatAtomChip(data, this.#symbols);
 				const href = isVisionAtom(data)
@@ -2695,8 +3071,8 @@ export class Composer {
 					: typeof chip.link === "string"
 						? chip.link
 						: chipHref(chip.link?.path, chip.link?.line);
-				return { from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) };
-			});
+				out.push({ from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) });
+			}
 			if (kind === "bash" || kind === "python") return out;
 			for (const d of extra) {
 				if (d.gradient && d.gradient.stops.length > 0) out.push(...gradientRanges(text, d, d.gradient));
@@ -2720,6 +3096,7 @@ export class Composer {
 			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
 			const glyph = this.#caretGlyph();
 			const terminal = this.#caret() === "terminal" && glyph === undefined;
+			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
@@ -2730,6 +3107,7 @@ export class Composer {
 					: glyph !== undefined || m === null || m === "insert" || m === "replace"
 						? "bar"
 						: "block",
+				...(caretFocus ? { caretFocus } : {}),
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
@@ -2757,26 +3135,31 @@ export class Composer {
 					<row
 						key="mode"
 						role="omp.composer.mode"
+						tone="accent"
 						align="center"
 						gap="xs"
 						title={`Asking the side question · back to the chat  ${key}`}
 						actions={{ click: "interrupt" }}
 					>
-						<text key="label" spans={[{ s: "accent", t: "btw" }]} wrap="none" />
+						<icon key="icon" name="question" />
 					</row>
 				);
 			}
-			if (!s && this.#state().skipsAsk) {
+			const tangent = this.#state().tangent;
+			if (!s && tangent !== undefined) {
+				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
 				return (
 					<row
 						key="mode"
 						role="omp.composer.mode"
-						tone="warning"
+						tone="accent"
 						align="center"
 						gap="xs"
-						title="Sending this message skips the questions above"
+						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
+						actions={{ click: "interrupt" }}
 					>
-						<text key="label" spans={[{ s: "warning", t: "skips ask" }]} wrap="none" />
+						<icon key="icon" name="branch" />
+						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
 					</row>
 				);
 			}
@@ -2785,7 +3168,7 @@ export class Composer {
 			return (
 				<row key="mode" role="omp.composer.mode" align="center" gap="xs" title={title}>
 					{s.excluded && <icon key="excluded" name="eye-off" title="Not sent to the model" />}
-					<text key="label" spans={[{ s: `${s.kind}Mode`, t: s.kind }]} wrap="none" />
+					<icon key="icon" name={SHELL_ICONS[s.kind]} />
 				</row>
 			);
 		};
@@ -3021,57 +3404,31 @@ export class Composer {
 				);
 			}
 
-			const mark = this.#completionMark(open.prefix);
-			const pick = (value: string) => {
-				const index = open.items.findIndex(item => item.value === value);
-				if (index !== -1) this.#accept(open, "complete", index);
-			};
+			const mark =
+				open.items[0]?.inlineAction?.accept === "pick"
+					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
+					: this.#completionMark(open.prefix);
 			const popupTerm: PopupTerm = open.prefix.startsWith("/")
 				? { columns: [12, 32], descriptionRows: 2 }
 				: { columns: [32, 32] };
 			return (
-				<overlay key="complete" role="omp.autocomplete" anchor={{ caret: "line/input" }} term={popupTerm}>
-					<col role="omp.select">
-						<list
-							key="list"
-							empty="No items"
-							max={{ lines: this.#autocompleteMaxVisible() }}
-							selected={open.items[open.selected]?.value}
-							onSelect={pick}
-							onActivate={pick}
-						>
-							{open.items.map(item => {
-								const rowLabel = item.label ?? item.value;
-								const label = plainLine(rowLabel);
-								const glyph = item.icon && plainLine(item.icon);
-								// The terminal look keeps the row as listed; Tern gets a live `Label: state`
-								// description split into the static detail and the state as the item's value.
-								const term: PopupItemTerm = {
-									...(glyph ? { glyph } : {}),
-									label: rowLabel,
-									detail: item.description ?? "",
-								};
-								const marked = mark !== "" && label.toLowerCase().startsWith(mark) ? mark.length : 0;
-								const spans: TspSpan[] =
-									marked === 0 ? [{ t: label }] : [{ s: "mark", t: label.slice(0, marked) }];
-								if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
-								if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
-								const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-								const state = item.state ? plainLine(item.state) : "";
-								return (
-									<item
-										key={item.value}
-										icon={item.iconName || undefined}
-										label={spans}
-										term={term}
-										detail={detail ? [{ s: "muted", t: detail }] : undefined}
-										value={state ? [{ s: "muted", t: state }] : undefined}
-									/>
-								);
-							})}
-						</list>
-					</col>
-				</overlay>
+				<CompletionPopup
+					items={open.items}
+					selected={open.selected}
+					mark={mark}
+					caret="line/input"
+					maxLines={this.#autocompleteMaxVisible()}
+					term={popupTerm}
+					onPick={index => this.#accept(open, "complete", index)}
+					onRun={index => {
+						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
+						// before an edit run nothing (Enter would send the draft as typed).
+						if (open.revision !== this.#revision) return;
+						const chosen: Completion = { ...open, selected: index, chosen: true };
+						this.#completion.set(chosen);
+						this.#accept(chosen, "enter", index);
+					}}
+				/>
 			);
 		};
 
@@ -3120,14 +3477,16 @@ export class Composer {
 		);
 
 		const view = (
+			// Keyed: a dialog or an approval drawn before it in the dock leaves its wire id (Tern's element) as it is.
 			<col
+				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
 					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
-				folded={() => (this.#faint() ? true : undefined)}
+				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
 					if (act === "submit") {
@@ -3147,7 +3506,13 @@ export class Composer {
 					{modeChip}
 					{field}
 				</row>
-				<row key="bar" role="omp.composer.bar" align="center" gap="sm">
+				<row
+					key="bar"
+					role="omp.composer.bar"
+					align="center"
+					gap="sm"
+					hostChips={() => this.#slots().hostChips?.()}
+				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}

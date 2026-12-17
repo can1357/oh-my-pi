@@ -4,6 +4,8 @@
  * of emphasis), so lexing nested sources builds no index of its own and keeps none alive per nesting level.
  */
 
+import { escapeLength } from "../ansi-escape";
+
 export const PUNCTUATION = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
 
 /** Whether an odd run of backslashes right before `index` escapes the character there. */
@@ -145,8 +147,8 @@ class BracketDepths {
 		let skipFrom = skipped?.starts[0] ?? Infinity;
 		for (let i = 0; i < src.length; i++) {
 			if (i === skipFrom) {
-				// A skipped part never starts right after an escaping backslash: each starts at "`", "<" or "(", which
-				// that backslash would have escaped.
+				// A skipped part never starts right after an escaping backslash: each starts at "`", "<", "(" or ESC,
+				// and a backslash escapes none of them.
 				const end = skipped!.ends[span]!;
 				depth.fill(level, i, end);
 				i = end - 1;
@@ -155,7 +157,7 @@ class BracketDepths {
 			}
 			depth[i] = level;
 			const code = src.charCodeAt(i);
-			if (code === 0x5c /* \ */) {
+			if (code === 0x5c /* \ */ && PUNCTUATION.test(src[i + 1] ?? "")) {
 				depth[++i] = level;
 			} else if (code === open) {
 				level++;
@@ -354,12 +356,20 @@ export class CloserIndexes {
 		const spans = new Spans();
 		const runs = this.codeRuns;
 		const spaceOrAngle = new SpaceOrAngle(src);
-		const special = /[\\`<[\]]/g;
+		const special = /[\x1b\\`<[\]]/g;
 		let openBrackets = 0;
 		for (let match = special.exec(src); match; match = special.exec(src)) {
 			const at = match.index;
 			let end = at + 1;
 			switch (src.charCodeAt(at)) {
+				case 0x1b /* ESC */: {
+					const len = escapeLength(src, at);
+					if (len > 0) {
+						end = at + len;
+						spans.add(at, end);
+					}
+					break;
+				}
 				case 0x5c /* \ */:
 					if (PUNCTUATION.test(src[at + 1] ?? "")) end = at + 2;
 					break;

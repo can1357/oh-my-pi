@@ -183,6 +183,15 @@ export const frameDefs = {
 			"number.integer",
 			"Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.",
 		),
+		"approval?": doc(
+			"boolean",
+			"The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.",
+		),
+		"toolCallId?": doc("string", "On a tool approval: the id of the tool call it gates."),
+		"parentToolCallId?": doc(
+			"string",
+			"On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.",
+		),
 		"timeout?": "number.integer",
 	},
 	ConfirmUiRequest: {
