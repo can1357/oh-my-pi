@@ -207,22 +207,21 @@ export class RpcPlanController {
 		const state = session.getPlanModeState();
 		this.#review?.abort();
 		session.setPlanProposalHandler(null);
-		session.setPlanModeState(undefined);
 
 		// This exit owns the snapshot from here on, so an entry after it saves its own and keeps it.
 		this.#previousTools = undefined;
 		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
 		this.#restoring = restoring;
-		// A failed restore leaves the plan tools on, so plan mode and its guard on `write` stay with them and leaving
-		// can be retried. Entries wait for the restore to settle, so none can have replaced them yet.
+		// Plan state, and with it the guard on a plan-granted `write`, stays until the plan tools are actually gone.
+		// A failed restore leaves them on, so plan mode stays with them and leaving can be retried.
+		// Entries wait for the restore to settle, so none can have replaced the state meanwhile.
 		try {
 			await restoring;
+			session.setPlanModeState(undefined);
 			return true;
 		} catch (error) {
 			const sessionId = session.sessionManager.getSessionId();
-			if (sessionId === previous.sessionId) {
-				session.setPlanModeState(state);
-			} else {
+			if (sessionId !== previous.sessionId) {
 				// After a session switch the new transcript starts its own plan mode on its own plan file, and journals it.
 				session.setPlanModeState({
 					enabled: true,
@@ -258,6 +257,14 @@ export class RpcPlanController {
 		const session = this.#session;
 		const state = session.getPlanModeState();
 		if (!state?.enabled) throw new ToolError("Plan mode is not active.");
+		// Leaving bumps the epoch at once but keeps the state until its tools are gone; re-entering replaces the state.
+		const epoch = this.#epoch;
+		const ended = () => this.#epoch !== epoch || session.getPlanModeState() !== state;
+		// Planning goes on only in a plan mode entered again since this proposal.
+		const replanning = () => {
+			const current = session.getPlanModeState();
+			return current !== state && current?.enabled === true;
+		};
 
 		// Find the plan the agent wrote.
 		const planFileOptions = {
@@ -292,7 +299,7 @@ export class RpcPlanController {
 		});
 
 		// Plan mode may have ended while the plan was read: no approval for a review that no longer applies.
-		if (session.getPlanModeState() !== state) return notApproved(session.getPlanModeState()?.enabled === true);
+		if (ended()) return notApproved(replanning());
 
 		// The approval previews the plan's first lines and closes when the tool call aborts (Stop) or plan mode ends.
 		const lines = planContent.split("\n");
@@ -314,14 +321,12 @@ export class RpcPlanController {
 		}
 
 		// An answer applies only to the plan mode it was asked in: leaving and re-entering replaces the state.
-		const current = session.getPlanModeState();
-		if (current !== state) return notApproved(current?.enabled === true);
+		if (ended()) return notApproved(replanning());
 		if (choice === RPC_PLAN_APPROVE_OPTION) {
 			// The host may have edited the plan before approving: the agent executes the file as it is now.
 			const approvedContent = (await readPlanFile(planFilePath, planFileOptions)) ?? planContent;
 			// Plan mode may have ended or the call stopped during the read: the approval no longer applies.
-			const afterRead = session.getPlanModeState();
-			if (afterRead !== state || signal?.aborted) return notApproved(afterRead?.enabled === true);
+			if (ended() || signal?.aborted) return notApproved(ended() ? replanning() : true);
 			session.setPlanReferencePath(planFilePath);
 			await this.#exit(planFilePath);
 			session.markPlanReferenceSent();

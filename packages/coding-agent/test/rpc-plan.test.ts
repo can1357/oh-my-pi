@@ -343,6 +343,41 @@ describe("RPC plan mode", () => {
 		expect(journal()).toEqual(["plan", "none"]);
 	});
 
+	test("keeps a plan-granted write guarded until leaving has actually taken it away", async () => {
+		const { controller, planning, tools, handler, releaseRestore } = await setup({
+			writeDisabled: true,
+			holdRestore: true,
+		});
+		await controller.setEnabled(true);
+		const leaving = controller.setEnabled(false);
+
+		// The restore is still pending: `write` is live, so plan mode keeps guarding it, but no plan can be approved.
+		expect(tools()).toEqual(["read", "bash", "write"]);
+		expect(planning()).toBe(true);
+		expect(handler()).toBeUndefined();
+
+		releaseRestore();
+		await leaving;
+		expect(tools()).toEqual(["read", "bash"]);
+		expect(planning()).toBe(false);
+	});
+
+	test("an approval open when leaving starts answers that plan mode ended, even while the tools still restore", async () => {
+		const { controller, propose, journal, releaseRestore } = await setup({ holdRestore: true });
+		await controller.setEnabled(true);
+		const { result, approval } = await propose();
+		const leaving = controller.setEnabled(false);
+		// The host closes the aborted dialog without an answer.
+		expect(approval.signal.aborted).toBe(true);
+		approval.answer(undefined);
+		const text = (await result).content.map(block => (block.type === "text" ? block.text : "")).join("");
+		releaseRestore();
+		await leaving;
+
+		expect(text).toContain("plan mode is off");
+		expect(journal()).toEqual(["plan", "none"]);
+	});
+
 	test("leaves plan mode it did not enter, such as --plan-yolo's, to its owner across a session switch", async () => {
 		const { controller, session, planning, tools, handler, journal, switchTranscript, reconcileSwitch } =
 			await setup();
