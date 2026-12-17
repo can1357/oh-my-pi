@@ -107,6 +107,8 @@ export interface BlockOptions {
 
 /** What the transcript needs from the running host. */
 export interface TranscriptHost {
+	/** True while an optimistic native start awaits confirmation or fallback to terminal rows. */
+	readonly nativePending?: Accessor<boolean>;
 	/** Whether `node` has rows in terminal scrollback. */
 	retired(node: UiNode): boolean;
 	/** Whether the terminal acknowledged rows of `node`'s own content in scrollback, not only its separator. */
@@ -446,7 +448,10 @@ export class Transcript {
 		untrack(() => buildTree(block.node));
 		runWithOwner(holds.owner, () =>
 			effect(() => {
-				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
+				const pending = holds.pending();
+				// Wait for native confirmation or fallback to rows before settling any block with a hold.
+				if (pending.length && this.#host?.nativePending?.()) return;
+				if (!pending.some(hold => hold())) untrack(() => settleBlock(block));
 			}),
 		);
 	}

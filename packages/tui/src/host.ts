@@ -128,6 +128,8 @@ export interface Host {
 	 * terminal renderer (see {@link startHost}, {@link Host.onChange}).
 	 */
 	readonly native: boolean;
+	/** True until an optimistic native start is confirmed or has switched to terminal rows. */
+	readonly nativePending?: Accessor<boolean>;
 	/**
 	 * The terminal's clock from the TSP hello (`false`: 24-hour), reactive;
 	 * undefined in the terminal renderer, before an optimistic start's reply, or when Tern doesn't say.
@@ -571,7 +573,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	};
 
 	let renderer: Renderer;
+	const nativePending = connection?.confirmation === "assumed" ? signal(true) : undefined;
 	const host: Host = {
+		// Confirmation is one-way. Don't keep later blocks subscribed for the rest of the session.
+		...(nativePending ? { nativePending: () => nativePending.peek() && nativePending() } : {}),
 		get native() {
 			revision();
 			return renderer.native;
@@ -631,11 +636,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			renderer.stop();
 			renderer = termRenderer();
 			changed();
+			// Let onChange listeners switch their content to rows before releasing settle holds.
+			nativePending?.set(false);
 		};
 		const offHello = unconfirmed.onHello(confirmed => {
 			if (!confirmed) return fallBack("the terminal answered an unsupported TSP version");
 			settle();
 			if (unconfirmed.hello.hour12 !== undefined) changed();
+			nativePending?.set(false);
 		});
 		const offSettled = driver.onHelloSettled(() => {
 			if (unconfirmed.confirmation === "assumed") fallBack("the DA1 sentinel came before a TSP hello reply");

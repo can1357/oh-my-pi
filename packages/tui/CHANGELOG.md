@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `Host.nativePending?.()` to delay sending content to scrollback until Tern confirms native rendering or the host switches to terminal rows ([#22973](https://github.com/can1357/oh-my-pi/pull/22973) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
