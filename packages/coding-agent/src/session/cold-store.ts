@@ -127,13 +127,14 @@ export class ColdStore {
 	/**
 	 * Move `holder[key]` to the spill file, leaving an accessor that loads it back. No-op for a field that
 	 * is absent, stowed already, small, or not JSON-serializable, and once a spill write has failed.
+	 * Returns whether it moved the field, so the caller can drop caches derived from the old value.
 	 */
-	stow(holder: object, key: string): void {
-		if (this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return;
+	stow(holder: object, key: string): boolean {
+		if (this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return false;
 		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
-		if (!descriptor || !("value" in descriptor) || !descriptor.configurable) return;
+		if (!descriptor || !("value" in descriptor) || !descriptor.configurable) return false;
 		const value: unknown = descriptor.value;
-		if (value === null || (typeof value !== "object" && typeof value !== "string")) return;
+		if (value === null || (typeof value !== "object" && typeof value !== "string")) return false;
 		let json: string | undefined;
 		try {
 			json = JSON.stringify(value);
@@ -143,14 +144,14 @@ export class ColdStore {
 		const record = recordOf(holder);
 		if (json === undefined || json.length < MIN_STOW_CHARS) {
 			record.settled.push(key);
-			return;
+			return false;
 		}
 		const hash = Bun.hash(json);
 		const prior = record.slots.find(slot => slot.key === key);
 		let slot = prior;
 		if (!slot || slot.store !== this || slot.hash !== hash || slot.chars !== json.length) {
 			const spilled = this.#append(json);
-			if (!spilled) return;
+			if (!spilled) return false;
 			slot = { store: this, key, offset: spilled.offset, bytes: spilled.bytes, hash, chars: json.length };
 			if (prior) record.slots[record.slots.indexOf(prior)] = slot;
 			else record.slots.push(slot);
@@ -168,6 +169,7 @@ export class ColdStore {
 			enumerable: descriptor.enumerable,
 			configurable: true,
 		});
+		return true;
 	}
 
 	#append(json: string): { offset: number; bytes: number } | undefined {
