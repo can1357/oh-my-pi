@@ -318,6 +318,38 @@ describe("browser executable selection", () => {
 		},
 	);
 
+	// Fixed system paths would be found before the emulated empty PATH; Windows cannot run the sh stand-in.
+	it.skipIf(
+		process.platform === "win32" ||
+			systemChromiumCandidatesForTest("linux", "/nonexistent", () => undefined).some(p => fs.existsSync(p)),
+	)("uses a PATH Chromium on linux/arm64 and fails without one instead of downloading", async () => {
+		const dir = TempDir.createSync("browser-linux-arm64-");
+		try {
+			const bin = dir.join("bin");
+			fs.mkdirSync(bin);
+			const env = {
+				...probeEnv(),
+				HOME: dir.join("home"),
+				PATH: bin,
+				XDG_CACHE_HOME: dir.join("cache"),
+				OMP_BROWSER_PROBE_PLATFORM: "linux-arm64",
+			};
+			const missing = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
+			const stderr = new TextDecoder().decode(missing.stderr);
+			expect(missing.exitCode).not.toBe(0);
+			expect(stderr).toContain("Chrome for Testing ships no linux/arm64 build");
+			expect(stderr).toContain("apt-get install chromium");
+			expect(stderr).not.toContain("must not download");
+
+			const chromium = path.join(bin, "chromium");
+			await Bun.write(chromium, "#!/bin/sh\necho 'Chromium 140.0.7339.80'\n");
+			fs.chmodSync(chromium, 0o755);
+			expect(runExecutableProbe(env)).toBe(chromium);
+		} finally {
+			await dir.remove();
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"uses Chrome for Testing, not Edge, for sign-in windows (#16141)",
 		async () => {
