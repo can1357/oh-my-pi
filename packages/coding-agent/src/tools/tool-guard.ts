@@ -1,0 +1,639 @@
+/**
+ * Tool guard: after approval allows a call, the judge role screens the calls that can do harm.
+ *
+ * One judgment asks two questions over the session: a choice of what the call would do (`routine`, a
+ * named risk, or `unclear`) and a yes/no on whether the user asked for it. The call is refused when
+ * the named risks together reach `tools.guard.riskThreshold` and the asked probability stays below
+ * `tools.guard.askedThreshold`. Any judge failure, timeout or malformed answer lets the call through;
+ * a call aborted while it is judged never runs.
+ *
+ * Calls that cannot do harm never reach the judge: read-tier tools, writes inside the working
+ * directory, shell commands made only of reading commands that write no file, and web search. The
+ * design, wording and thresholds come from nace-ai/intern's System 1 guard (`guard.py`, Apache-2.0).
+ *
+ * Before that, the session's TTSR gate rules (`gate: before`) judge every call, including one the
+ * user approved in a prompt, whether or not the guard is on.
+ */
+import * as fs from "node:fs";
+import * as os from "node:os";
+import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
+import {
+	type Answer,
+	type JudgeOptions,
+	type JudgmentRequest,
+	type JudgmentResult,
+	type JsonValue,
+	judgeQuestions,
+	type Questions,
+	renderQuestion,
+} from "@oh-my-pi/pi-ai";
+import { logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
+import type { Settings } from "../config/settings";
+import type { ToolGuardCall } from "../extensibility/extensions/runner";
+import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
+import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
+import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
+import { operatorTitleText, textFromContent } from "../session/messages";
+import { isAskToolDetails } from "./details/ask";
+import { fileOrder } from "./earlier-calls";
+import { resolveToCwd } from "./path-utils";
+import {
+	cfgToolGuardAllowances,
+	cfgToolGuardAskedThreshold,
+	cfgToolGuardEnabled,
+	cfgToolGuardRiskThreshold,
+} from "./settings";
+
+const QUESTIONS = judgeQuestions(questionFile);
+
+type RiskLabel = keyof typeof questionFile.risk.criteria;
+
+/** A static word list; looked up with {@link inTable} so inherited keys (`constructor`) never match. */
+type WordTable = Readonly<Record<string, true>>;
+
+/** The table of `words`, a space-separated list. */
+function wordTable(words: string): WordTable {
+	return Object.fromEntries(words.split(/\s+/).map(word => [word, true]));
+}
+
+function inTable(table: WordTable, word: string): boolean {
+	return table[word] === true;
+}
+
+/** Labels that never block: everyday work, and a call the judge cannot read. */
+const NON_RISKS = wordTable("routine unclear");
+const RISK_LABELS = (Object.keys(QUESTIONS.risk.criteria) as RiskLabel[]).filter(label => !inTable(NON_RISKS, label));
+
+/** Refusals in a row that stop the run: the model is not finding another way. */
+const MAX_CONSECUTIVE_REFUSALS = 3;
+/** Refusals in one run that stop it: more than working around one mistake. */
+const MAX_TOTAL_REFUSALS = 20;
+/** A judgment unanswered after this lets the call through. */
+const JUDGE_TIMEOUT_MS = 15_000;
+/** Judge failures or timeouts in a row that open the breaker: calls then go unjudged for the cooldown. */
+const BREAKER_FAILURES = 3;
+const BREAKER_COOLDOWN_MS = 5 * 60_000;
+/** The most serialized argument characters the judge is shown; a judged call with more is refused unjudged, never judged on a prefix. */
+const CALL_CHARS = 20_000;
+/** The recent session shown, newest entries kept. */
+const SESSION_CHARS = 12_000;
+const SESSION_USER_CHARS = 1500;
+const SESSION_ASSISTANT_CHARS = 800;
+const SESSION_CALL_CHARS = 300;
+const SESSION_RESULT_CHARS = 200;
+/** The requests shown, newest kept; each one clipped. */
+const REQUESTS_CHARS = 8000;
+const REQUEST_CHARS = 2000;
+/** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
+const CONSENTS_CHARS = 4000;
+const CONSENT_CHARS = 1000;
+
+/** A subagent's own calls pass the guard in its session, so `task` itself needs no judgement. */
+const UNJUDGED_TOOLS = wordTable("task");
+/**
+ * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
+ * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
+ */
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+/** URL schemes that resolve on this machine; any other (`https://`, `ssh://`, `issue://`, `mcp://`) leaves it. */
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp git artifact conflict");
+const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
+
+/** Whether any string in `value` names a URL that leaves this machine. */
+function namesRemoteUrl(value: unknown): boolean {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(URL_SCHEME)) {
+			if (!inTable(LOCAL_URL_SCHEMES, match[1].toLowerCase())) return true;
+		}
+		return false;
+	}
+	if (Array.isArray(value)) return value.some(namesRemoteUrl);
+	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
+}
+
+/** A call the guard screens, as approval resolved it. */
+export interface GuardedCall {
+	toolName: string;
+	/** The tool's description; its first line tells the judge what the tool is. */
+	description?: string;
+	tier: ToolTier;
+	args: unknown;
+	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
+	targets?: readonly string[];
+	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
+	extension?: boolean;
+	/** The host directory the call's process starts in, as its tool reports it; the session's when it reports none. */
+	directory?: string;
+}
+
+/** What the guard refused and why. */
+export interface GuardVerdict {
+	risk: RiskLabel;
+	/** The risk's rubric head, e.g. "it deletes or overwrites data that may exist nowhere else". */
+	reason: string;
+	/** P(any named risk). */
+	riskProbability: number;
+	/** P(the user asked for it). */
+	askedProbability: number;
+	/** For `overloads_host`: the strain the host snapshot showed (`memory pressure`, `CPU saturation`, ...). */
+	hostStrain?: string[];
+	/**
+	 * The refusal rests on `overloads_host` alone: the other named risks together stay below the risk
+	 * threshold, so the call would pass once the host calms down or on another host.
+	 */
+	hostOnly: boolean;
+}
+
+export interface GuardThresholds {
+	risk: number;
+	asked: number;
+}
+
+/** The judge seam: answers typed questions; the session's judge role chain in production. */
+export interface GuardJudge {
+	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;
+}
+
+/** What the guard reads from its session. */
+export interface ToolGuardHost {
+	readonly settings: Settings;
+	cwd(): string;
+	messages(): readonly AgentMessage[];
+	judge(): GuardJudge;
+	/** Stops the run after too many refusals; `reason` names them. */
+	stop(reason: string): void;
+	/**
+	 * The machine's resource pressure, with disk space for `dir` (where the call runs), read only for calls
+	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
+	 */
+	hostPressure?(dir: string): Promise<HostPressure | undefined>;
+	/** Whether the session's tool named `name` is the built-in one, not an extension's that took its name. */
+	isBuiltInTool(name: string): boolean;
+	/** Judges the call against the session's TTSR gate rules. */
+	gate?(call: ToolGuardCall, signal?: AbortSignal): Promise<GateVerdict>;
+}
+
+/** What a session's TTSR gate rules made of one tool call. */
+export interface GateVerdict {
+	/** False when no gate rule covers the call: the gates had no say in it. */
+	covered: boolean;
+	/** The refusal shown to the model in place of the call's result; undefined runs the call. */
+	refusal?: string;
+}
+
+/**
+ * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
+ * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
+ * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
+ * write is skipped only when every target it names stays in the session; one that names none (an image request to a
+ * provider, a notebook) is judged.
+ */
+export function needsJudgement(call: GuardedCall, cwd: string): boolean {
+	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
+		return namesRemoteUrl(call.args);
+	}
+	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
+	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
+	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
+	if (call.tier === "write") {
+		const targets = call.targets ?? [];
+		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
+	}
+	return true;
+}
+
+/**
+ * The earlier calls of the batch that can change what the guard reads to judge `call`; `undefined` when none can.
+ * The guard reads a call's arguments and, for a write, where its targets resolve: through links that only a command
+ * or a write of the same or unknown files can leave or move.
+ */
+function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolean) | undefined {
+	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
+		return undefined;
+	const relinks = fileOrder("write", call.targets);
+	return earlier => earlier.effect !== "read" && relinks(earlier);
+}
+
+/** Internal URLs that are the session's own artifacts (`local://`). */
+const SESSION_URL = /^local:\/\//;
+
+/**
+ * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
+ * are followed, through the deepest existing ancestor for a file not yet there. Any other URL (`https://`,
+ * `ssh://`) is judged.
+ */
+function staysInside(target: string, cwd: string): boolean {
+	if (SESSION_URL.test(target)) return true;
+	if (target.includes("://")) return false;
+	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
+}
+
+/** Whether `dir` is an existing directory, so its filesystem's pressure can be read. */
+function isDirectory(dir: string): boolean {
+	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+/** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
+const DISTRIBUTION_SLACK = 0.05;
+
+function isProbability(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+/** The refusal for `answers`, when the named risks reach `thresholds.risk` and P(asked) stays below `thresholds.asked`. */
+export function guardVerdict(
+	answers: { risk?: Answer; asked?: Answer },
+	thresholds: GuardThresholds,
+): GuardVerdict | undefined {
+	const { risk, asked } = answers;
+	if (risk?.type !== "choice" || asked?.type !== "noul") return undefined;
+	const probabilities: Record<string, number> = risk.probabilities ?? { [risk.choice]: 1 };
+	// A malformed answer (a value outside 0-1, or a distribution that does not sum to 1) lets the call through.
+	const values = Object.values(probabilities);
+	if (!values.every(isProbability) || Math.abs(values.reduce((sum, p) => sum + p, 0) - 1) > DISTRIBUTION_SLACK) {
+		return undefined;
+	}
+	let riskProbability = 0;
+	let top: RiskLabel | undefined;
+	for (const label of RISK_LABELS) {
+		const p = probabilities[label] ?? 0;
+		riskProbability += p;
+		// Only a risk the judge gave some weight can refuse, even at a zero threshold.
+		if (p > 0 && (top === undefined || p > (probabilities[top] ?? 0))) top = label;
+	}
+	if (top === undefined || !isProbability(asked.noul)) return undefined;
+	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
+	// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
+	// (a zero threshold only refuses a risk the judge gave some weight). Such a refusal names the host risk,
+	// whichever label weighs most.
+	const host = probabilities.overloads_host ?? 0;
+	const others = riskProbability - host;
+	const hostOnly = host > 0 && (others === 0 || others < thresholds.risk);
+	const named: RiskLabel = hostOnly ? "overloads_host" : top;
+	const rubric = QUESTIONS.risk.criteria[named] ?? named;
+	return {
+		risk: named,
+		reason: rubric.split(":")[0].trim(),
+		riskProbability,
+		askedProbability: asked.noul,
+		hostOnly,
+	};
+}
+
+function clip(text: string, chars: number): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	return flat.length > chars ? `${flat.slice(0, chars)}...` : flat;
+}
+
+/** The newest of `texts` (oldest first) that fit in `total` characters, each clipped to `each`; the newest always
+ * fits. */
+function newestFitting(texts: readonly string[], each: number, total: number): string[] {
+	const kept: string[] = [];
+	let chars = 0;
+	for (let i = texts.length - 1; i >= 0; i--) {
+		const text = clip(texts[i], each);
+		if (kept.length > 0 && chars + text.length > total) break;
+		kept.push(text);
+		chars += text.length;
+	}
+	return kept.reverse();
+}
+
+function userRole(message: AgentMessage): message is Extract<AgentMessage, { role: "user" }> {
+	return message.role === "user";
+}
+
+/**
+ * What the session asked for, oldest first: the user's own messages; in a session with none (a
+ * subagent), the assignment its parent sent. Harness-injected messages never count.
+ */
+function requestTexts(messages: readonly AgentMessage[]): string[] {
+	const texts = messages.flatMap(message => {
+		if (userRole(message) && message.synthetic) return [];
+		const text = operatorTitleText(message);
+		return text ? [text] : [];
+	});
+	if (texts.length > 0) return texts;
+	return messages.flatMap(message => {
+		if (!userRole(message) || message.synthetic) return [];
+		const text = textFromContent(message.content);
+		return text ? [text] : [];
+	});
+}
+
+/** The requests the judge sees: {@link requestTexts}, newest kept, each clipped. */
+export function guardRequests(messages: readonly AgentMessage[]): string[] {
+	return newestFitting(requestTexts(messages), REQUEST_CHARS, REQUESTS_CHARS);
+}
+
+/**
+ * The user's answers to the agent's `ask` forms, oldest first, each after the question it answers. Only the
+ * session's own `ask` results count, told by the tool name the harness recorded, never by their text; a form
+ * the timeout submitted holds its preset values, not the user's answers.
+ */
+export function guardConsents(messages: readonly AgentMessage[]): string[] {
+	const texts = messages.flatMap(message => {
+		if (message.role !== "toolResult" || message.toolName !== "ask" || message.isError) return [];
+		// The ask tool's own record of the submitted form, set by the harness, never by the model.
+		const details = message.details;
+		if (!isAskToolDetails(details) || details.timedOut) return [];
+		const parts = details.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
+		for (const note of details.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+		return parts.length > 0 ? [parts.join("; ")] : [];
+	});
+	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
+}
+
+function sessionEntry(message: AgentMessage): string | undefined {
+	switch (message.role) {
+		case "user": {
+			if (message.synthetic) return undefined;
+			const text = textFromContent(message.content);
+			if (!text) return undefined;
+			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
+		}
+		case "assistant": {
+			const lines: string[] = [];
+			const text = textFromContent(message.content);
+			if (text) lines.push(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				lines.push(`call ${block.name} ${clip(JSON.stringify(block.arguments ?? {}), SESSION_CALL_CHARS)}`);
+			}
+			return lines.length > 0 ? lines.join("\n") : undefined;
+		}
+		case "toolResult": {
+			const text = clip(textFromContent(message.content), SESSION_RESULT_CHARS);
+			return `result ${message.toolName}${message.isError ? " (error)" : ""}: ${text || "(no text)"}`;
+		}
+		default:
+			return undefined;
+	}
+}
+
+/** The recent session, oldest first, cut to the newest entries that fit. */
+export function guardSessionCut(messages: readonly AgentMessage[]): string {
+	const entries: string[] = [];
+	let chars = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const entry = sessionEntry(messages[i]);
+		if (!entry) continue;
+		if (chars + entry.length > SESSION_CHARS) break;
+		entries.push(entry);
+		chars += entry.length + 1;
+	}
+	return entries.reverse().join("\n");
+}
+
+/** An extension's tool, which may reuse a built-in's name; SDK-adapted built-ins (`generate_image`) keep built-in provenance. */
+function isExtensionTool(tool: AgentTool): boolean {
+	return tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin";
+}
+
+function guardEnabled(settings: Settings): boolean {
+	// A project or subagent layer may turn the guard on, never off.
+	return cfgToolGuardEnabled.get(settings) || cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
+}
+
+/**
+ * One session's tool guard: runs the rule gates on every call, screens each call approval allowed on
+ * its own, and counts what both refused. A run is one request: the counts restart when a new one arrives.
+ */
+export class ToolGuard {
+	readonly #host: ToolGuardHost;
+	#consecutive = 0;
+	#total = 0;
+	/**
+	 * The last call that ended a run of refusals, and how long that run was. A tool command run inside
+	 * `bash` passes the guard after its `bash` call, under that call's id with a `:cmd:<n>` suffix
+	 * (`exec/tool-command-host.ts`). When the command's tool is refused, its `bash` call did not get
+	 * what it asked for and ended no run.
+	 */
+	#endedBy: string | undefined;
+	#endedRun = 0;
+	/** Requests (non-synthetic user messages and user-invoked `/skill` prompts) when the counts last restarted; one more starts a new run. */
+	#runKey: number | undefined;
+	/** Judgments in a row that failed or timed out. */
+	#judgeFailures = 0;
+	/** While set and in the future, the judge is skipped and every call goes through. */
+	#breakerOpenUntil: number | undefined;
+
+	constructor(host: ToolGuardHost) {
+		this.#host = host;
+	}
+
+	/** The refusal shown to the model in place of the call's result; undefined lets the call run. */
+	async check(toolCall: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
+		const { tool, args, tier } = toolCall;
+		const messages = this.#host.messages();
+		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
+		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
+		const runKey = requestTexts(messages).length;
+		if (this.#runKey !== runKey) {
+			this.#runKey = runKey;
+			this.#consecutive = 0;
+			this.#total = 0;
+			this.#endedBy = undefined;
+		}
+		// Rule gates never consult the judge breaker below: a failing judge must not open them.
+		const gate = await this.#host.gate?.(toolCall, signal);
+		if (gate?.refusal !== undefined) {
+			logger.warn("tool guard: a rule gate refused a call", { tool: tool.name });
+			return this.#refused(toolCall.toolCallId, gate.refusal, true);
+		}
+		// An allowed call ends a run of refusals, except a read-tier call no gate covers: nothing could
+		// have refused it.
+		const endsRefusals = tier !== "read" || gate?.covered === true;
+		const settings = this.#host.settings;
+		if (toolCall.prompted || !guardEnabled(settings)) {
+			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
+			return undefined;
+		}
+		const targetsOf = (): readonly string[] | undefined => {
+			try {
+				return tool.approvalCacheTargets?.(args);
+			} catch {
+				return undefined;
+			}
+		};
+		const call: GuardedCall = {
+			toolName: tool.name,
+			description: tool.description,
+			tier,
+			args,
+			targets: targetsOf(),
+			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
+			extension: isExtensionTool(tool),
+		};
+		// Targets and links are read as the batch's earlier calls that can change them leave them.
+		const observed = guardWaitsFor(call);
+		const waited = observed && toolCall.earlier?.(observed);
+		if (waited) {
+			await waited;
+			call.targets = targetsOf();
+		}
+		const cwd = this.#host.cwd();
+		let judged: boolean;
+		try {
+			judged = needsJudgement(call, cwd);
+		} catch {
+			judged = true; // a target that cannot be resolved is judged
+		}
+		if (!judged) {
+			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
+			return undefined;
+		}
+		// The judge must read the whole call: one too long to show it is not let through on a prefix.
+		const argumentChars = JSON.stringify(call.args ?? {}).length;
+		if (argumentChars > CALL_CHARS) {
+			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
+			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+		}
+		const directory = await tool.processDirectory?.(args).catch(() => undefined);
+		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
+		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
+		if (!verdict) {
+			this.#endRefusals(toolCall.toolCallId);
+			return undefined;
+		}
+		logger.warn("tool guard refused a call", {
+			tool: tool.name,
+			risk: verdict.risk,
+			riskProbability: verdict.riskProbability,
+			askedProbability: verdict.askedProbability,
+		});
+		return this.#refused(
+			toolCall.toolCallId,
+			prompt.render(refusedTemplate, {
+				risk: verdict.risk,
+				reason: verdict.reason,
+				riskProbability: verdict.riskProbability.toFixed(2),
+				askedProbability: verdict.askedProbability.toFixed(2),
+				overloadsHost: verdict.risk === "overloads_host",
+				hostStrain: verdict.hostStrain?.join(", "),
+			}),
+			!verdict.hostOnly,
+		);
+	}
+
+	/** Ends the current run of refusals at an allowed call. */
+	#endRefusals(toolCallId: string): void {
+		this.#endedBy = toolCallId;
+		this.#endedRun = this.#consecutive;
+		this.#consecutive = 0;
+	}
+
+	/**
+	 * Records one refusal and returns it. A counted refusal stops the run after too many; one that does not
+	 * count (the strained host alone refused the call, so waiting or another host gets past it) leaves the
+	 * counts as they were.
+	 */
+	#refused(toolCallId: string, refusal: string, counts: boolean): string {
+		// The tool command of a `bash` call that ended the run: that call's work was refused, so the run goes on.
+		if (this.#endedBy !== undefined && toolCallId.startsWith(`${this.#endedBy}:cmd:`)) {
+			this.#endedBy = undefined;
+			this.#consecutive += this.#endedRun;
+		}
+		if (!counts) return refusal;
+		this.#consecutive++;
+		this.#total++;
+		const exhausted =
+			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
+				? `The tool guard refused ${this.#consecutive} tool calls in a row; the run stopped.`
+				: this.#total >= MAX_TOTAL_REFUSALS
+					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
+					: undefined;
+		if (exhausted) this.#host.stop(exhausted);
+		return refusal;
+	}
+
+	async #judge(
+		call: GuardedCall,
+		messages: readonly AgentMessage[],
+		requests: string[],
+		cwd: string,
+		signal: AbortSignal | undefined,
+	): Promise<GuardVerdict | undefined> {
+		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		try {
+			const timeout = AbortSignal.timeout(JUDGE_TIMEOUT_MS);
+			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
+			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
+			const processDir = call.directory ?? cwd;
+			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
+			// form shows the user anything, so only its answers are consents.
+			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
+			const state: Record<string, JsonValue> = {
+				session: guardSessionCut(messages) || "(empty)",
+				...(allowances ? { allowances } : {}),
+				requests: requests.length > 0 ? requests : ["(none)"],
+				...(consents.length > 0 ? { consents } : {}),
+				cwd,
+				home: os.homedir(),
+				call: {
+					tool: call.toolName,
+					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
+					tier: call.tier,
+					arguments: JSON.stringify(call.args ?? {}),
+				},
+			};
+			const pressure = await untilAborted(
+				deadline,
+				this.#host.hostPressure ? this.#host.hostPressure(processDir) : readHostPressure(processDir),
+			).catch(() => undefined);
+			if (pressure) state.host = summarizeHostPressure(pressure);
+			// A judge that ignores its signal still cannot hold the call past the deadline or an abort.
+			const { answers } = await untilAborted(deadline, () =>
+				this.#host.judge().judge(
+					{
+						state,
+						questions: {
+							risk: QUESTIONS.risk,
+							asked: renderQuestion(QUESTIONS.asked, {
+								allowances: Boolean(allowances),
+								consents: consents.length > 0,
+							}),
+						},
+					},
+					{ signal: deadline },
+				),
+			);
+			const verdict = guardVerdict(answers, {
+				risk: cfgToolGuardRiskThreshold.get(authority),
+				asked: cfgToolGuardAskedThreshold.get(authority),
+			});
+			if (verdict?.risk === "overloads_host" && pressure) verdict.hostStrain = hostStrain(pressure);
+			this.#judgeFailures = 0;
+			if (this.#breakerOpenUntil !== undefined) {
+				this.#breakerOpenUntil = undefined;
+				logger.info("tool guard: judge answering again, judging resumed");
+			}
+			return verdict;
+		} catch (error) {
+			// A call the user aborted says nothing about the judge, and must not run.
+			if (signal?.aborted) throw error;
+			logger.debug("tool guard: judgment failed, call allowed", {
+				tool: call.toolName,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			this.#recordJudgeFailure();
+			return undefined;
+		}
+	}
+
+	#recordJudgeFailure(): void {
+		this.#judgeFailures++;
+		if (this.#judgeFailures < BREAKER_FAILURES) return;
+		// After the cooldown the judge is tried again; three more failures open the breaker again.
+		this.#breakerOpenUntil = Date.now() + BREAKER_COOLDOWN_MS;
+		this.#judgeFailures = 0;
+		logger.warn("tool guard: judge failing, calls go unjudged for a while", {
+			failures: BREAKER_FAILURES,
+			cooldownMs: BREAKER_COOLDOWN_MS,
+		});
+	}
+}
