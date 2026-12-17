@@ -338,8 +338,9 @@ function grantLocalSlots(lane: string, slots: LocalSlots): void {
  * away mid-wait lets it go ahead rather than refusing dispatch. The plan
  * cap is the default limit on this path; a gateway that rejects over-limit
  * concurrency is the backstop, not this lease.
- * A request takes this process's slot before asking the broker, so
- * cross-process order is arrival at the broker, not global arrival.
+ * A request asks the broker before taking this process's slot, so the shared
+ * scheduler — not local arrival — orders cross-process grants; the local lane
+ * still bounds and orders this process's requests beneath the shared grant.
  */
 /**
  * Provider-slot queue priority for one request: the explicit option wins, else
@@ -373,6 +374,17 @@ async function acquireProviderSlot(
 	// priority-sorted too, so the wait is eventual and ordered); without a
 	// broker, the local lane alone bounds the request, as before. Cross-process
 	// order is therefore broker arrival order with priority, not global arrival.
+	//
+	// The broker-first order also moves where a blocked request waits: a request
+	// whose local lane is already at its limit now queues at the broker instead
+	// of the local lane, so the wait observer — whose contract is "each request
+	// that has to wait for one of this process's slots" — is reported here, for
+	// the broker-queued request, exactly where acquireLocalSlot reports a
+	// locally-queued one. (When the local lane is full, this process's running
+	// requests already hold their shared slots, so the request waits either way.)
+	const lane = sharedScope ?? provider;
+	const local = localSlots.get(lane);
+	if (providerSlotBroker && local && local.running >= limit) providerInFlightWaitObserver?.(provider);
 	const releaseShared = await providerSlotBroker?.acquire(
 		provider,
 		limit,

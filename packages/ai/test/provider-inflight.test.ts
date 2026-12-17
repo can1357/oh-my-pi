@@ -270,6 +270,41 @@ describe("provider in-flight request limits", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	test("reports the wait observer for a request queued at the broker", async () => {
+		registerMockApi();
+		// Under broker-first ordering a request whose local lane is full queues at
+		// the broker before it ever reaches the local wait queue; the wait observer
+		// must still report it (upstream's cost-gate skill-compression fixture
+		// drives a queued request's refusal through exactly this observer).
+		const { mock, started, release } = gatedMock();
+		let acquires = 0;
+		configureProviderSlotBroker({
+			acquire(_provider, _limit, signal) {
+				if (++acquires === 1) return Promise.resolve(() => {});
+				const held = Promise.withResolvers<() => void>();
+				signal?.addEventListener("abort", () => held.reject(signal!.reason), { once: true });
+				return held.promise;
+			},
+		});
+		const first = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } }).result();
+		await started;
+
+		const observed = nextLimiterWait();
+		const controller = new AbortController();
+		const second = streamSimple(mock.model, context(), {
+			maxInFlightRequests: { tests: 1 },
+			signal: controller.signal,
+		}).result();
+		// The request is waiting — at the broker — and is reported as such.
+		await observed;
+
+		controller.abort(new Error("cancel broker-queued request"));
+		await expect(second).rejects.toThrow("cancel broker-queued request");
+		expect(mock.calls).toHaveLength(1);
+		release();
+		await first;
+	});
+
 	test("removes an aborted queued request without dispatching it", async () => {
 		registerMockApi();
 		const { mock, started, release } = gatedMock();
