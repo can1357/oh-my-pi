@@ -1181,6 +1181,34 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		},
 	);
 
+	it("retains a primary owner whose common directory uses an equivalent alias", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [
+				{ id: "original", updatedAt: 1000, rolloutPath: "/original.jsonl", cwd: source, sourceKind: "cli" },
+			]);
+			const commonDir = path.join(main, ".git");
+			const alias = path.join(main, ".git-alias");
+			fs.symlinkSync(commonDir, alias, "dir");
+			db.run("UPDATE threads SET source_common_dir = ? WHERE id = 'original'", [alias]);
+			db.run("DELETE FROM lesson_migrations");
+			initRepository(path.join(synthetic, ".git"));
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir) VALUES ('primary', 1001, '/primary.jsonl', ?, 'cli', ?, ?)",
+				[synthetic, synthetic, commonDir],
+			);
+
+			rekeyStoredThreads(db);
+
+			expect(listPendingLessonMigrations(db)).toEqual([]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("preserves each re-keyed row's original repository identity when siblings were re-upserted", () => {
 		const db = openMemoryDb(":memory:");
 		try {

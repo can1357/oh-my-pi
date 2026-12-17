@@ -426,6 +426,28 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(fs.existsSync(sourceFile)).toBe(false);
 	});
 
+	it("evacuates pending lessons before accepting the independent owner's capture", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Originating lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const lock = vi.spyOn(piUtils, "withFileLock").mockRejectedValueOnce(new Error("lock timeout"));
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+		lock.mockRestore();
+
+		await saveLearnedLesson(agentDir, synthetic, { content: "Independent lesson" });
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const originating = await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings);
+		expect(originating).toContain("Originating lesson");
+		expect(originating).not.toContain("Independent lesson");
+		const independent = await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings);
+		expect(independent).toContain("Independent lesson");
+		expect(independent).not.toContain("Originating lesson");
+	});
+
 	it("retargets a pending lesson migration when the destination scope moves again", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);

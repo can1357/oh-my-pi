@@ -456,13 +456,16 @@ function wholeScopeMoves(
 						"SELECT source_common_dir AS sourceCommonDir FROM threads WHERE source_cwd = ? LIMIT 1",
 					)
 					.get(move.source)?.sourceCommonDir;
+		const canonicalOriginalSource = originalSource == null ? originalSource : resolveEquivalentPath(originalSource);
 		return !rows.some(row => {
 			if (row.sourceCwd === null || row.sourceCommonDir === null) return true;
 			if (normalizeScopeCwd(row.sourceCwd) !== move.from) return false;
 			// An unchanged primary occupant has the same original common dir as the source
 			// worktree. A newly indexed independent owner has a different common dir, even
 			// when its session header spells the same Windows path differently.
-			return originalSource == null || row.sourceCommonDir === originalSource;
+			return (
+				canonicalOriginalSource == null || resolveEquivalentPath(row.sourceCommonDir) === canonicalOriginalSource
+			);
 		});
 	});
 }
