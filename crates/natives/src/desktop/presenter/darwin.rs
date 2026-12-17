@@ -22,8 +22,33 @@ pub(super) fn raster(a: &Anchor) -> (u32, u32) {
 	};
 	(px(a.bounds.width), px(a.bounds.height))
 }
-// A cursor redraw must not contend with capture admission. While an
-// annotation is opening, zero means keep the order, never insert below it.
+// The presenter keeps the exclusive lock even if the addon exits. The
+// cursor inherits a separate, unlocked descriptor to query it without
+// ever competing with a presenter.
+fn inherit(cmd: &mut Command, file: &std::fs::File) {
+	use std::os::{fd::AsRawFd, unix::process::CommandExt};
+	let fd = file.as_raw_fd();
+	// SAFETY: fcntl is async-signal-safe. Only the child's copy changes.
+	unsafe {
+		cmd.pre_exec(move || {
+			if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+				Err(std::io::Error::last_os_error())
+			} else {
+				Ok(())
+			}
+		});
+	}
+}
+
+pub(in crate::desktop) fn cursor_probe(cmd: &mut Command) -> Option<std::fs::File> {
+	use std::os::fd::AsRawFd;
+	let file = super::isolation::open().ok()?;
+	inherit(cmd, &file);
+	cmd.arg(file.as_raw_fd().to_string());
+	Some(file)
+}
+
+// Zero while the annotation is opening: never insert the cursor below it.
 struct Placement {
 	target: u32,
 	owner:  u32,
@@ -77,23 +102,10 @@ impl Native {
 		_: Option<&str>,
 		lease: &std::fs::File,
 	) -> CoreResult<Self> {
-		use std::os::{fd::AsRawFd, unix::process::CommandExt};
 		let directory = HelperDirectory::create("omp-presenter")?;
 		let path = directory.write("omp-presenter-helper", HELPER, 0o700)?;
 		let mut cmd = Command::new(path);
-		let fd = lease.as_raw_fd();
-		// SAFETY: fcntl is async-signal-safe. Only this child's copy of the
-		// CLOEXEC bit changes; it retains the exclusive lock until it exits,
-		// even if the addon crashes before its panel has disappeared.
-		unsafe {
-			cmd.pre_exec(move || {
-				if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-					Err(std::io::Error::last_os_error())
-				} else {
-					Ok(())
-				}
-			});
-		}
+		inherit(&mut cmd, lease);
 		let (window, pid, full) = a.window.unwrap_or((0, 0, a.bounds));
 		cmd.args([std::process::id(), window, pid, a.display, width, height].map(|v| v.to_string()))
 			.arg(a.scale.to_string());
