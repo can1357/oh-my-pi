@@ -11,10 +11,12 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
+import { readColdTransiently } from "../../session/cold-store";
 import { getAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
 	isUserTurnEntry,
+	selectorMessages,
 	type TranscriptEntryLike,
 	transcriptEntryMessage,
 } from "../../session/transcript/transcript-entry";
@@ -125,9 +127,10 @@ export class TranscriptReplica {
 		};
 
 		const replayed: { readonly entry: TranscriptEntryLike; readonly message: AgentMessage }[] = [];
+		const display = selectorMessages();
 		for (const entry of entries) {
 			const message = transcriptEntryMessage(entry);
-			if (message) replayed.push({ entry, message });
+			if (message) replayed.push({ entry, message: display(message) });
 		}
 		const steps = host.replaySteps(target, { messages: replayed.map(item => item.message), clipped });
 		const turns: MutableTurn[] = [];
@@ -156,7 +159,7 @@ export class TranscriptReplica {
 			turns.push({
 				entryId: entry.id,
 				turnId: entry.id,
-				isUserTurn: isUserTurnEntry(entry),
+				isUserTurn: readColdTransiently(() => isUserTurnEntry(entry)),
 				entries: [entry],
 				blocks: mine,
 			});

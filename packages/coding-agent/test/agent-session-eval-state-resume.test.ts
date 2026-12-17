@@ -68,6 +68,59 @@ function expectPrefix(request: Message[], previous: Message[]): void {
 	expect(strip(request).slice(0, previous.length)).toEqual(strip(previous));
 }
 
+it("finds an eval call before the kept point on resume without retaining the old reply", async () => {
+	const seed = SessionManager.create(harness.cwd, sessionDir());
+	seed.appendMessage(userMessage("compute"));
+	const call = { type: "toolCall" as const, id: "old", name: "eval", arguments: { code: "print(42)" } };
+	const reply = assistantMessage([{ type: "text", text: "reasoning".repeat(500) }, call], { stopReason: "toolUse" });
+	const id = seed.appendMessage(reply);
+	const kept = seed.appendMessage(userMessage("next"));
+	seed.appendMessage(assistantMessage());
+	seed.appendCompaction("summary", undefined, kept, 1000);
+	await seed.flush();
+	const file = seed.getSessionFile()!;
+	await seed.close();
+
+	const { manager } = await openProcess(file, "compacted");
+	expect(manager.getBranch().some(e => e.type === "custom_message" && e.customType === "eval-state-context")).toBe(
+		true,
+	);
+	const entry = manager.getEntry(id);
+	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing compacted reply");
+	expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeDefined();
+	expect(entry.message.content).toEqual(reply.content);
+});
+
+it("uses the resident eval result without reading stowed assistant content on a context rebuild", async () => {
+	const seed = SessionManager.create(harness.cwd, sessionDir());
+	seed.appendMessage(userMessage("compute"));
+	const id = seed.appendMessage(assistantMessage([{ type: "text", text: "before".repeat(1000) }]));
+	appendEval(seed, "completed");
+	const kept = seed.appendMessage(userMessage("next"));
+	seed.appendMessage(assistantMessage());
+	seed.appendCompaction("summary", undefined, kept, 1000);
+	await seed.flush();
+	const file = seed.getSessionFile()!;
+	await seed.close();
+
+	const { session, manager } = await openProcess(file, "completed");
+	const entry = manager.getEntry(id);
+	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing compacted reply");
+	const load = Object.getOwnPropertyDescriptor(entry.message, "content")!.get!;
+	let reads = 0;
+	Object.defineProperty(entry.message, "content", {
+		get() {
+			reads++;
+			return load.call(this);
+		},
+	});
+	const context = session.buildDisplaySessionContext();
+	expect(
+		context.messages.some(message => message.role === "custom" && message.customType === "eval-state-context"),
+	).toBe(true);
+	expect(reads).toBe(0);
+});
+
 // #15736: each process resuming `eval` history must resend the previous process's request as a prefix, or the prompt
 // cache misses from the eval-state-context slot on. That includes a snapshot an in-process history rewrite (shake,
 // prune, dropping images) appended; eval run after the last snapshot still gets a fresh one.

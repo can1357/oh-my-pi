@@ -1,4 +1,5 @@
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { materializeString } from "@oh-my-pi/pi-utils";
 import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 
 /** Characters of a prompt or reply the conversation tree keeps: enough to tell sibling branches apart. */
@@ -45,7 +46,8 @@ export type ConversationEntry = {
 );
 
 function excerpt(text: string): string | undefined {
-	return singleLine(stripControl(text)).trim().slice(0, CONVERSATION_EXCERPT_CHARS) || undefined;
+	const line = singleLine(stripControl(text)).trim().slice(0, CONVERSATION_EXCERPT_CHARS);
+	return (text.length > CONVERSATION_EXCERPT_CHARS ? materializeString(line) : line) || undefined;
 }
 
 /** What the conversation tree keeps of `entry`: whether it is a prompt or a reply, and whether it is mid-turn. */

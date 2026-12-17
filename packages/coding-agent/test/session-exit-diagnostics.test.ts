@@ -264,6 +264,26 @@ describe("session exit diagnostics", () => {
 		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
 	});
 
+	it("reports pending calls without keeping the last reply in memory when it was compacted away", async () => {
+		using dir = TempDir.createSync("omp-cold-pending-");
+		const sm = SessionManager.create(dir.path(), dir.path());
+		try {
+			const reply: AssistantMessage = {
+				...pendingAssistant,
+				content: [{ type: "text", text: "old reply".repeat(500) }, ...pendingAssistant.content],
+			};
+			const id = sm.appendMessage(reply);
+			const kept = sm.appendMessage({ role: "user", content: "next", timestamp: Date.now() });
+			sm.appendCompaction("summary", undefined, kept, 1000);
+			expect(collectPendingToolCalls(sm.getBranch())).toMatchObject([PENDING]);
+			const entry = sm.getEntry(id);
+			if (entry?.type !== "message") throw new Error("Missing compacted reply");
+			expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeDefined();
+		} finally {
+			await sm.close();
+		}
+	});
+
 	it("does not restore pending tool calls, exits, or background bash jobs from before /clear", async () => {
 		const sm = turn();
 		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, PENDING);

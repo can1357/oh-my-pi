@@ -16,8 +16,10 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
+import { isCold } from "../../../session/cold-store";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import { imageContent, selectorMessages, textContent } from "../../../session/transcript/transcript-entry";
+import { copyAssistantForDisplay } from "../../../session/transcript/transcript-render-helpers";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
@@ -34,26 +36,31 @@ interface Expandable {
 /** One turn's blocks (`messages`: the prompt, or the reply then its tool results). */
 function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
+	/** Reads a stowed message's fields transiently (`selectorMessages`); returns a resident message as is. */
+	readonly display: (message: AgentMessage) => AgentMessage;
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
 	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
 }): JSXNode {
-	const [message, ...results] = props.messages;
+	const messages = props.messages.map(props.display);
+	const message = messages[0];
 	if (message?.role === "user") {
 		const richText = message.richText ?? legacyTextToRichText(textContent(message.content, "\n"));
 		return <UserMessage model={{ richText, images: imageContent(message.content), promptZones: false }} />;
 	}
 	if (message?.role !== "assistant") return null;
+	// The reply paints after the tool results have displaced its content from the selector's cache.
+	const reply = isCold(message, "content") ? copyAssistantForDisplay(message) : message;
 	const expanded = untrack(props.expanded);
 	const blocks: JSXNode[] = [
-		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
+		<AssistantMessageBlock model={{ message: reply, finalized: true, expandThinking: props.expanded }} />,
 	];
 	let reads: ReadGroup | undefined;
-	for (const part of message.content) {
+	for (const part of reply.content) {
 		if (part.type !== "toolCall") continue;
-		const result = results.find(
+		const result = messages.find(
 			(entry): entry is Extract<AgentMessage, { role: "toolResult" }> =>
 				entry.role === "toolResult" && entry.toolCallId === part.id,
 		);
@@ -80,7 +87,14 @@ function TurnBlocks(props: {
 			call.updateResult(settled.result, settled.partial);
 			call.seal();
 		} else if (result) {
-			call.updateResult({ content: result.content, details: result.details, isError: result.isError }, false);
+			// A resident result is the journal's own object: a compaction while the picker is open would stow it, and the
+			// card's later reads would load it back for good. Keep main's snapshot for it; a stowed one reads transiently.
+			call.updateResult(
+				props.messages.includes(result)
+					? { content: result.content, details: result.details, isError: result.isError }
+					: result,
+				false,
+			);
 			call.seal();
 		}
 		props.onExpandable(call);
@@ -100,6 +114,7 @@ function TurnBlocks(props: {
 /** The nodes a selector's look draws, built on first draw and owned by the creating screen; ^O expands every turn. */
 export class TurnViews {
 	readonly #owner: Owner | null = getOwner();
+	readonly #display = selectorMessages();
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
@@ -115,6 +130,7 @@ export class TurnViews {
 		return this.nodes(key, () => (
 			<TurnBlocks
 				messages={messages}
+				display={this.#display}
 				jobResults={this.#jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}

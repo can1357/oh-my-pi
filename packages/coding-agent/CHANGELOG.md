@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced memory use when compacting or resuming a long session and when browsing `/tree`, `/copy` or `/rewind` ([#23095](https://github.com/can1357/oh-my-pi/pull/23095) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

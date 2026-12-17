@@ -470,6 +470,7 @@ import {
 	resetWindowsEnabled,
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
+import { readColdTransiently } from "./cold-store";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
@@ -1200,11 +1201,13 @@ function toolCommandPromptDelivery(
 	return { catalog, routes: catalog && later.every(kept) };
 }
 
-/** True for transcript messages that create, use, or report on eval runtime state. */
+/** Eval evidence available without loading any stowed fields. */
+function hasEvalResult(message: AgentMessage): boolean {
+	return message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval");
+}
+
 function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
+	if (hasEvalResult(message)) return true;
 	return (
 		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
 	);
@@ -10185,9 +10188,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+		// Result names stay resident. Only an interrupted call can require reading stowed replies.
+		const branch = this.sessionManager.getBranchView();
+		const historyHasEval =
+			branch.some(entry => entry.type === "message" && hasEvalResult(entry.message)) ||
+			readColdTransiently(() =>
+				branch.some(
+					entry => entry.type === "message" && entry.message.role === "assistant" && isEvalActivity(entry.message),
+				),
+			);
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {

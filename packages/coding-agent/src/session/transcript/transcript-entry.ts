@@ -2,6 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { ImageContent, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isCold, readColdTransiently } from "../cold-store";
 import {
 	type CustomMessage,
 	type CustomMessageContent,
@@ -83,6 +84,38 @@ export function liveTranscriptEntryMessage(data: unknown, timestamp: string): Li
 /** Restore the message represented by a transcript entry. */
 export function transcriptEntryMessage(entry: TranscriptEntryLike): AgentMessage | undefined {
 	return entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+}
+
+/**
+ * A selector's transcript blocks read messages again on expansion, long after replay. Leave those
+ * fields stowed on the journal even then. Share one message's reads while drawing its parts, not
+ * a second copy of the whole branch. Unstowed messages need no display view.
+ */
+export function selectorMessages(): (message: AgentMessage) => AgentMessage {
+	let active: AgentMessage | undefined;
+	let loaded: Record<string, unknown> = {};
+	return message => {
+		const content = isCold(message, "content");
+		const details = message.role === "toolResult" && isCold(message, "details");
+		const payload = message.role === "assistant" && isCold(message, "providerPayload");
+		if (!content && !details && !payload) return message;
+		const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(message);
+		const field = (key: string, enumerable = true): PropertyDescriptor => ({
+			enumerable,
+			get() {
+				if (active !== message) {
+					active = message;
+					loaded = {};
+				}
+				return (loaded[key] ??= readColdTransiently(() => Reflect.get(message, key)));
+			},
+		});
+		if (content) fields.content = field("content");
+		if (details) fields.details = field("details");
+		// Keep the wire payload out of spreads that split a reply into display segments.
+		if (payload) fields.providerPayload = field("providerPayload", false);
+		return Object.defineProperties({} as AgentMessage, fields);
+	};
 }
 
 /** Identify user-authored requests among transcript and metadata entries. */

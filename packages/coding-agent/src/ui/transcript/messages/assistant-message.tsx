@@ -180,6 +180,15 @@ export interface AssistantMessageModel {
 	readonly fleet?: FleetView;
 }
 
+/** A selector's non-enumerable wire payload belongs in the extension's deep copy, not in the painted block. */
+function copyForTextRenderers(message: AssistantMessage): AssistantMessage {
+	const copy = structuredClone(message);
+	if ("providerPayload" in message && !("providerPayload" in copy)) {
+		copy.providerPayload = structuredClone(message.providerPayload);
+	}
+	return copy;
+}
+
 /** Renderers that threw once: reported once, then their input is drawn. */
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
 
@@ -505,7 +514,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					textRenderers.length > 0
 						? renderAssistantText(
 								textRenderers,
-								(view ??= structuredClone(current.raw)),
+								(view ??= copyForTextRenderers(current.raw)),
 								offset + i,
 								content.text,
 								streaming,

@@ -4,8 +4,10 @@
  * and a reset leaves the welcome card over the new session's first line.
  */
 import { beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
@@ -181,6 +183,55 @@ describe("native rewind page and session reset", () => {
 			"col:omp.assistant [drop]",
 		]);
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("1/4");
+	});
+
+	it("replays and searches stowed messages without retaining their payloads on the branch", async () => {
+		const manager = fixture.session.sessionManager;
+		const output = `${"file.txt\n".repeat(300)}needle`;
+		const reply = bashCall("cold");
+		reply.content.unshift({ type: "text", text: "Listing files. ".repeat(160) });
+		reply.providerPayload = { type: "openaiResponsesHistory", items: [{ id: output }] };
+		const result: ToolResultMessage = {
+			...bashResult("cold"),
+			content: [{ type: "text", text: output }],
+			details: { exitCode: 0, output },
+		};
+		const messages = [user("Please list the files. ".repeat(100)), reply, result];
+		const store = ColdStore.open(os.tmpdir())!;
+		for (const message of messages) {
+			manager.appendMessage(message);
+			store.stow(message, "content");
+		}
+		store.stow(reply, "providerPayload");
+		store.stow(result, "details");
+
+		await using ui = await rewind();
+		ui.type("f");
+		const field = find(ui, ui.surface("screen")!.dock, "input")!;
+		const reads = [0, 0, 0];
+		for (const [index, message] of messages.entries()) {
+			const load = Object.getOwnPropertyDescriptor(message, "content")!.get!;
+			Object.defineProperty(message, "content", {
+				get() {
+					reads[index]!++;
+					return load.call(message);
+				},
+			});
+		}
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, text: "n", cursor: 1, len: 0 });
+		expect(reads).toEqual([1, 1, 1]);
+		expect(textOf(ui, ui.surface("screen")!.dock.at(-1)!)).toContain("no matches");
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 1, to: 1, text: "ee", cursor: 3, len: 1 });
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 3, to: 3, text: "dle", cursor: 6, len: 3 });
+		expect(reads[0]).toBe(1);
+		const page = ui.surface("screen")!;
+		expect(textOf(ui, page.main[0]!)).toContain("Listing files.");
+		expect(textOf(ui, page.dock.at(-1)!)).toContain("2/2");
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 6, text: "please", cursor: 6, len: 6 });
+		expect(ui.surface("screen")!.main.map(node => node.p.role)).toEqual(["omp.user"]);
+		for (const message of messages) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(reply, "providerPayload")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
 	it("filters the page to the matching turns and Escape leaves the filter, then the page", async () => {
