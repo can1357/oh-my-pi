@@ -2559,6 +2559,61 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(collidingSpec, { width: 366 })).toThrow(RangeError);
 	});
 
+	it("keeps fitted group headings distinguishable at narrow widths", () => {
+		const groups = ["Production worker pool 01", "Production worker pool 02"];
+		const table = analyzeTable(
+			["Category", "Process", "Latency"],
+			groups.flatMap((group, groupIndex) =>
+				["A", "B", "C"].map((member, row) => [group, member, `${100 + (groupIndex * 3 + row) * 100} ms`]),
+			),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const group of groups) expect(wide).toContain(`>${group}</text>`);
+		const svg = renderChartSvg(spec, { width: 366 });
+		const firstMember = Number(/<text x="([\d.]+)" y="[\d.]+" fill="var\(--fg\)"[^>]*>[ABC]<\/text>/.exec(svg)![1]);
+		const heads = [
+			...svg.matchAll(/<text x="12" y="[\d.]+" fill="var\(--fg\)" font-weight="600"[^>]*>([^<]*)<\/text>/g),
+		].map(([, content]) => content!);
+		expect(heads).toHaveLength(2);
+		expect(new Set(heads).size).toBe(2);
+		const advances: Record<string, number> = { P: 0.61, r: 0.41, " ": 0.32, "…": 1 };
+		for (const [at, head] of heads.entries()) {
+			const width = [...head].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 13 * 1.25;
+			expect(12 + width).toBeLessThanOrEqual(firstMember - 10 + 0.5);
+			expect(head.endsWith(`${at + 1}`)).toBe(true);
+		}
+
+		const coasts = [
+			"Production Linux servers on the west coast using the standard memory allocator",
+			"Production Linux servers on the east coast using the standard memory allocator",
+		];
+		const coastTable = analyzeTable(
+			["Category", "Process", "Latency"],
+			coasts.flatMap((group, groupIndex) =>
+				["A", "B", "C"].map((member, row) => [group, member, `${100 + (groupIndex * 3 + row) * 100} ms`]),
+			),
+		);
+		const coastSvg = renderChartSvg(buildChart(coastTable, planChart(coastTable)!)!);
+		const coastHeads = [
+			...coastSvg.matchAll(/<text x="12" y="[\d.]+" fill="var\(--fg\)" font-weight="600"[^>]*>([^<]*)<\/text>/g),
+		].map(([, content]) => content!);
+		expect(coastHeads).toHaveLength(2);
+		expect(new Set(coastHeads).size).toBe(2);
+		expect(coastHeads[0]).not.toBe("Production Linux se…");
+
+		const twinNames = ["Production pool alpha 01", "Production pool beta 01"];
+		const twins = analyzeTable(
+			["Category", "Process", "Latency"],
+			twinNames.flatMap((group, groupIndex) =>
+				["A", "B", "C"].map((member, row) => [group, member, `${99_999_990 + groupIndex * 3 + row}.99 ms`]),
+			),
+		);
+		const twinSpec = buildChart(twins, planChart(twins)!)!;
+		for (const width of [366, 392]) expect(() => renderChartSvg(twinSpec, { width })).toThrow(RangeError);
+	});
+
 	it("aligns status-matrix headings with their dots on caller-supplied stacked charts", () => {
 		const services = Array.from({ length: 4 }, (_, row) => `A very long service name for stacked worker ${row}`);
 		const table = analyzeTable(

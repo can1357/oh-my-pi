@@ -5698,22 +5698,57 @@ function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth 
 	const clipped = groups && !scorecard ? clipNames(headNames, groupChars(groups)) : headNames;
 	let heads = clipped.map(name => [name]);
 	let headWidth = Math.max(0, ...clipped.map(name => measure(name, LABEL_SIZE * SEMIBOLD_WIDTH)));
+	// Split the available width when both sides are wide; let headings use space short members leave.
+	const headRoom = Math.max((budget - gap) / 2, budget - gap - widest);
+	const splitHeads = headWidth + gap + widest > budget && headWidth > headRoom;
+	if (splitHeads)
+		heads = clipped.map(name =>
+			scorecard
+				? scorecardLabel(name, headRoom, true)
+				: [fitCategoryText(name, headRoom, LABEL_SIZE * SEMIBOLD_WIDTH)],
+		);
+	if (groups && !scorecard) {
+		const room = Math.min(headWidth, headRoom);
+		const duplicates = new Map<string, number>();
+		heads.forEach(head => {
+			const key = head.join("\n");
+			duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
+		});
+		const seen = new Map<string, string>();
+		for (const [at, head] of heads.entries()) {
+			const source = headNames[at]!;
+			const key = head.join("\n");
+			if (source.trim() !== "" && head.every(isBlankLabel))
+				requireChartWidth(
+					spec.width,
+					spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
+					"this chart's category gutter and value rails",
+				);
+			if (!head.some(line => line.includes("…")) || duplicates.get(key) === 1) {
+				seen.set(key, source);
+				continue;
+			}
+			const refitted = [fitMiddleText(source, room, LABEL_SIZE * SEMIBOLD_WIDTH)];
+			heads[at] = refitted;
+			const refittedKey = refitted.join("\n");
+			const previous = seen.get(refittedKey);
+			if (previous !== undefined && previous !== source)
+				requireChartWidth(
+					spec.width,
+					spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
+					"this chart's category gutter and value rails",
+				);
+			seen.set(refittedKey, source);
+		}
+	}
 	if (headWidth + gap + widest > budget) {
-		// Split the available width when both sides are wide; let headings use space short members leave.
-		const headRoom = Math.max((budget - gap) / 2, budget - gap - widest);
-		if (headWidth > headRoom) {
-			heads = clipped.map(name =>
-				scorecard
-					? scorecardLabel(name, headRoom, true)
-					: [fitCategoryText(name, headRoom, LABEL_SIZE * SEMIBOLD_WIDTH)],
-			);
+		if (splitHeads)
 			headWidth = Math.max(
 				0,
 				...heads.flatMap(lines =>
 					lines.map(line => measure(line, (lines.length > 1 ? WRAP_SIZE : LABEL_SIZE) * SEMIBOLD_WIDTH)),
 				),
 			);
-		}
 		const memberRoom = budget - gap - headWidth;
 		if (widest > memberRoom) {
 			widest = 0;
