@@ -329,6 +329,8 @@ export interface ToolSession {
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** This session is a subagent or a `/tan` clone (`parentTaskPrefix` or `taskDepth`); its skills are its owner's copies. */
+	subagent?: boolean;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away

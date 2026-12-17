@@ -251,10 +251,10 @@ This is advisory/contextual: prompt text asks the model to read applicable rules
 
 ## 8. `rule://` internal URL behavior
 
-`RuleProtocolHandler` prefers the caller's session-local rules supplied in the resolution context, falling back to the process-global active-rule snapshot. `sdk.ts` installs both snapshots at creation and refreshes them on session-scoped prompt rebuilds:
+`RuleProtocolHandler` prefers the caller's session-local rules supplied in the resolution context, falling back to the process-global active-rule snapshot. `sdk.ts` keeps the session-local snapshot (`toolSession.activeRules`) and refreshes it on session-scoped prompt rebuilds. A session created with `bindProcessState: false`, `parentTaskPrefix` or `taskDepth` never publishes a process-global snapshot. Any other session publishes the same list through its hold (`session/process-snapshots.ts`) once it holds its agent id; the list is live only while that session is the newest holder, and the previous holder's list comes back when it ends:
 
 ```ts
-setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
 ```
 
 Implications:

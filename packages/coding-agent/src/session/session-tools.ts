@@ -39,13 +39,11 @@ import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
-	getActiveSkills,
 	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
@@ -152,7 +150,11 @@ export interface SessionToolsHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
-	agentKind(): "main" | "sub";
+	/**
+	 * Publishes the session's later skill lists as the process-wide `skill://` list; absent for a session created with
+	 * `bindProcessState: false`, `parentTaskPrefix` or `taskDepth`.
+	 */
+	readonly publishSkills?: (skills: readonly Skill[]) => void;
 	isDisposed(): boolean;
 	/** Whether `toolName` belongs to an MCP server still in its startup connect (its mount is no mid-session change). */
 	mcpStartupMount(toolName: string): boolean;
@@ -1014,9 +1016,7 @@ export class SessionTools {
 	 */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
 		this.#skills = [...skills];
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#host.publishSkills?.(this.#skills);
 		await this.proposeHeadRefresh();
 		this.#host.notifyCommandMetadataChanged();
 	}
@@ -1048,8 +1048,6 @@ export class SessionTools {
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
 	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
 	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
-	 * The process snapshot follows only while it is this session's list, so another session's stays
-	 * published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -1063,11 +1061,10 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			this.#host.publishSkills?.(this.#skills);
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -2925,9 +2922,7 @@ export class SessionTools {
 		this.#skills = discovered.skills;
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#host.publishSkills?.(this.#skills);
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */

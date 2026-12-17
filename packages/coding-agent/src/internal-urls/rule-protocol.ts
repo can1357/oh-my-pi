@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { getActiveRules, type Rule } from "../capability/rule";
 import ruleDoc from "../prompts/internal-urls/rule.md" with { type: "text" };
+import { startupSnapshots } from "../session/startup-snapshots";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -20,7 +21,7 @@ import type {
 
 /** Rule addressed by `url` among the caller's rules; undefined when none has that name. Throws on a nameless URL. */
 function lookupRule(url: InternalUrl, context?: ResolveContext): { rule: Rule | undefined; rules: readonly Rule[] } {
-	const rules = context?.rules ?? getActiveRules();
+	const rules = context?.rules ?? startupSnapshots()?.rules ?? getActiveRules();
 	const ruleName = url.rawHost || url.hostname;
 	if (!ruleName) {
 		throw new Error("rule:// URL requires a rule name: rule://<name>");
@@ -80,7 +81,7 @@ export class RuleProtocolHandler implements ProtocolHandler {
 	}
 
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
-		return (context?.rules ?? getActiveRules()).map(rule => ({
+		return (context?.rules ?? startupSnapshots()?.rules ?? getActiveRules()).map(rule => ({
 			value: rule.name,
 			...(rule.description ? { description: rule.description } : {}),
 		}));

@@ -4,6 +4,7 @@ import { boundSettings, getDisabledProviders } from "../../src/capability";
 import { getActiveRules } from "../../src/capability/rule";
 import { lookup } from "../../src/config/registry";
 import { findScopedSettings, Settings, settings, withActiveSettings } from "../../src/config/settings";
+import { getActiveSkills, isNameClaimedByAuthoredSkill } from "../../src/extensibility/skills";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { settingsThreadService } from "../../src/thread/services/settings";
@@ -89,6 +90,10 @@ const probe: SettingsProbe = async (op, ...args) => {
 			return instance(args[0]) === instance(args[1]);
 		case "rules":
 			return getActiveRules().map(rule => rule.name);
+		case "skills":
+			return getActiveSkills().map(skill => skill.name);
+		case "claimed":
+			return isNameClaimedByAuthoredSkill(String(args[0]));
 		case "switches":
 			return { disabled: getDisabledProviders(), bound: nameOf(boundSettings()) };
 		default:

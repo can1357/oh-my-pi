@@ -414,6 +414,8 @@ These are optional for normal single-agent embedding.
 
 Process-wide state that follows one settings instance — setting effects (theme, request limits, the fallback credential-redaction switch) and discovery provider toggles — is held by every top-level session on its own `settings` until it is disposed. With several live sessions the newest holder drives it, and disposing a session hands it back to the previous holder. Sessions with `parentTaskPrefix`/`taskDepth` or `bindProcessState: false` never take it. Independently of the holder, each session's own provider requests redact credential-shaped tokens per that session's `secrets.enabled`.
 
+When a caller names no session (the TUI's `skill://` completion, a worker thread's rules), `skill://` and `rule://` fall back to process-wide lists. The same sessions hold those lists the same way, from the moment a session holds its agent id: the newest live session publishes them, an older session's skill reload or prompt rebuild does not take them back, and disposing a session, or a startup that fails after it took its id, hands them back to the previous holder. Before that moment, while each of a top-level session's own extension and custom-tool factories runs, `skill://` and `rule://` without a context resolve against the session's own lists.
+
 ## `createAgentSession()` return value
 
 ```ts
