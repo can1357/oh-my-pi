@@ -9,6 +9,7 @@ import { editDiffPreview } from "@oh-my-pi/pi-natives";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { EditToolDetails } from "./details/edit";
 import type { WriteToolDetails } from "./details/write";
+import { MAX_CHANGE_CARDS, MAX_CHANGE_TEXT_BYTES } from "./file-change-limits";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 /** One changed file's content before and after (`null`: no file). */
@@ -23,12 +24,6 @@ export interface FileChange {
 const MAX_DIFF_INPUT_CHARS = 256 * 1024;
 const MAX_CHANGE_CARD_CHARS = 64 * 1024;
 const MAX_DIFF_LINE_EDITS = 256;
-/**
- * Cards one call's `details.changes` holds at most, and their text (diffs, written content) in total;
- * changed files past either cap get no card, only a count (`changesOmitted`).
- */
-const MAX_CHANGE_CARDS = 32;
-const MAX_CHANGES_CHARS = 256 * 1024;
 
 /** Text as the edit tool compares it: LF line ends, no BOM; returned as is when already so. */
 function normalizeText(text: string): string {
@@ -43,10 +38,10 @@ function boundCardText(text: string): string {
 	return `${text.slice(0, cut > 0 ? cut : MAX_CHANGE_CARD_CHARS)}\n… (truncated)`;
 }
 
-/** One changed file's card and the length of its text (diff or written content). */
+/** One changed file's card and the UTF-8 byte length of its text (diff or written content). */
 interface ChangeCard {
 	dispatch: ToolCommandDispatch;
-	chars: number;
+	bytes: number;
 }
 
 /**
@@ -60,7 +55,7 @@ async function fileChangeCard({ path, before, after }: FileChange): Promise<Chan
 		const content = boundCardText(after ?? "");
 		return {
 			dispatch: { tool: "write", mode: "execute", exitCode: 0, args: { path, content }, inner },
-			chars: content.length,
+			bytes: Buffer.byteLength(content),
 		};
 	}
 	const preview =
@@ -73,7 +68,7 @@ async function fileChangeCard({ path, before, after }: FileChange): Promise<Chan
 		: { diff: "", diffOmitted: true, path, ...deleted };
 	return {
 		dispatch: { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner },
-		chars: inner.diff.length,
+		bytes: Buffer.byteLength(inner.diff),
 	};
 }
 
@@ -95,7 +90,7 @@ function moveCard({ from, to }: Move): ChangeCard {
 	const inner: EditToolDetails = { diff: "", path: to, sourcePath: from, move: to };
 	return {
 		dispatch: { tool: "edit", mode: "execute", exitCode: 0, args: { path: from, rename: to }, inner },
-		chars: 0,
+		bytes: 0,
 	};
 }
 
@@ -153,13 +148,13 @@ export class FileChanges {
 
 	/**
 	 * `details.changes`: the changed files' cards in the order first changed, up to {@link MAX_CHANGE_CARDS}
-	 * cards and {@link MAX_CHANGES_CHARS} of card text; `details.changesOmitted`: the changed files after
+	 * cards and {@link MAX_CHANGE_TEXT_BYTES} bytes of card text; `details.changesOmitted`: the changed files after
 	 * the first that did not fit, which get no card and no diff.
 	 */
 	async details(): Promise<FileChangeDetails> {
 		const moves = pairMoves(this.#files);
 		const changes: ToolCommandDispatch[] = [];
-		let chars = 0;
+		let bytes = 0;
 		let omitted = 0;
 		for (const [file, { before, after }] of this.#files) {
 			// Changed and changed back within the call: nothing to show.
@@ -169,9 +164,9 @@ export class FileChanges {
 			if (move === null) continue;
 			if (omitted === 0 && changes.length < MAX_CHANGE_CARDS) {
 				const card = move ? moveCard(move) : await fileChangeCard({ path: file, before, after });
-				if (chars + card.chars <= MAX_CHANGES_CHARS) {
+				if (bytes + card.bytes <= MAX_CHANGE_TEXT_BYTES) {
 					changes.push(card.dispatch);
-					chars += card.chars;
+					bytes += card.bytes;
 					continue;
 				}
 			}

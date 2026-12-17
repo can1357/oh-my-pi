@@ -122,15 +122,15 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		expect(changesOmitted).toBe(2000 - 32);
 	});
 
-	it("stops listing cards once their text would pass 256 KiB", async () => {
+	it("stops listing cards once their UTF-8 text would pass 256 KiB", async () => {
 		const changes = new FileChanges();
-		for (let i = 0; i < 10; i++) changes.add({ path: `big${i}.txt`, before: null, after: "x".repeat(60 * 1024) });
+		for (let i = 0; i < 10; i++) changes.add({ path: `big${i}.txt`, before: null, after: "界".repeat(20 * 1024) });
 		changes.add({ path: "small.txt", before: null, after: "tiny\n" });
 
 		const { changes: cards, changesOmitted } = await changes.details();
 
 		expect(cards?.map(card => card.args?.path)).toEqual(["big0.txt", "big1.txt", "big2.txt", "big3.txt"]);
-		const text = cards?.reduce((sum, card) => sum + String(card.args?.content ?? "").length, 0) ?? 0;
+		const text = cards?.reduce((sum, card) => sum + Buffer.byteLength(String(card.args?.content ?? "")), 0) ?? 0;
 		expect(text).toBeLessThanOrEqual(256 * 1024);
 		expect(changesOmitted).toBe(7);
 	});
