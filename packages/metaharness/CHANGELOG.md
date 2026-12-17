@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- omp trials on Docker no longer lose the agent to the out-of-memory killer when it kills a second process right after the program that ran out of memory.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

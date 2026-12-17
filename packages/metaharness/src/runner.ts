@@ -1257,12 +1257,20 @@ export function prepareSourceDeps(cfg: Config): SourceMount {
 }
 
 /**
- * Compose overlay applied to every trial's `main` service: host networking and/or the
- * read-only source + linux-deps mounts. Returns null when nothing needs overlaying.
+ * Compose overlay applied to every trial's `main` service: host networking, the
+ * read-only source + linux-deps mounts, and for omp an OOM-exempt container.
+ * Returns null when nothing needs overlaying.
+ *
+ * omp runs inside the task's memory limit and raises everything it spawns for the
+ * model to `oom_score_adj` 1000, but it cannot exempt itself (lowering needs
+ * `CAP_SYS_RESOURCE`). When a killed child leaves the task list before its memory
+ * is uncharged, the kernel picks a second victim, and omp is then the largest
+ * process left. At -1000, inherited by `docker exec`, the kernel never picks it.
  */
 function writeComposeOverlay(benchDir: string, cfg: Config, source: SourceMount | null): string | null {
 	const lines: string[] = [];
 	if (cfg.hostNetwork) lines.push('    network_mode: "host"');
+	if (cfg.agent === "omp") lines.push("    oom_score_adj: -1000");
 	if (source) {
 		lines.push("    volumes:");
 		lines.push(`      - ${REPO_ROOT}:${SOURCE_SRC_MOUNT}:ro`);
