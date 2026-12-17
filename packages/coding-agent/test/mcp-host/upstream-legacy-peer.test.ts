@@ -4,7 +4,12 @@ import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
 import { MCP_LEGACY_TTL_MS } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
-import { MCP_PROTOCOL_VERSION, MCPMeta, requestMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import {
+	MCP_PROTOCOL_VERSION,
+	MCPMeta,
+	type MCPElicitRequest,
+	requestMeta,
+} from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { SERVER_INSTRUCTIONS, TOOL_NAME, TOOL_RESULT } from "../fixtures/instructions-mcp";
 import { CUSTOM_NOTIFICATION_METHOD, CUSTOM_NOTIFICATION_PAYLOAD } from "../fixtures/notifications-mcp";
 import { FIXTURES, ROOTS, realDeps, stdioSpec, toolJson } from "./upstream-support";
@@ -103,6 +108,52 @@ describe("legacy peer over a subprocess", () => {
 		const result = await legacy.request("tools/call", { name: "roots", arguments: {}, _meta: requestMeta() });
 
 		expect(toolJson(result)).toEqual(ROOTS);
+	});
+
+	it("declares form elicitation on the handshake and puts the server's elicitation/create to the session", async () => {
+		const asked: MCPElicitRequest[] = [];
+		peer = await mcpUpstreams.start(stdioSpec(LEGACY_SERVER), "legacy", {
+			...realDeps(),
+			elicit: async request => {
+				asked.push(request);
+				return { action: "accept", content: { confirm: true } };
+			},
+		});
+		const capabilities = await peer.request("tools/call", {
+			name: "capabilities",
+			arguments: {},
+			_meta: requestMeta(),
+		});
+		expect(toolJson(capabilities)).toEqual({ roots: { listChanged: false }, elicitation: { form: {} } });
+
+		const answer = await peer.request("tools/call", { name: "elicit", arguments: {}, _meta: requestMeta() });
+
+		expect(toolJson(answer)).toEqual({ action: "accept", content: { confirm: true } });
+		expect(asked).toEqual([
+			{
+				message: "Confirm the change",
+				requestedSchema: {
+					type: "object",
+					properties: { confirm: { type: "boolean", title: "Confirm" } },
+					required: ["confirm"],
+				},
+			},
+		]);
+	});
+
+	it("keeps the roots-only handshake and refuses elicitation when no session can ask its user", async () => {
+		const legacy = await start(LEGACY_SERVER);
+
+		const capabilities = await legacy.request("tools/call", {
+			name: "capabilities",
+			arguments: {},
+			_meta: requestMeta(),
+		});
+		expect(toolJson(capabilities)).toEqual({ roots: { listChanged: false } });
+
+		const refused = await legacy.request("tools/call", { name: "elicit", arguments: {}, _meta: requestMeta() });
+
+		expect(toolJson(refused)).toMatchObject({ code: -32601 });
 	});
 
 	it("routes a list-change notification to the subscriptions that asked for that type", async () => {

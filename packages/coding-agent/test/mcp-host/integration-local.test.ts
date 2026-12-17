@@ -20,6 +20,7 @@ import { LOG_ENV } from "../fixtures/modern-mcp";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
 const LEGACY_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "instructions-mcp.ts");
+const ELICIT_FIXTURE = path.join(import.meta.dir, "upstream-legacy-server.ts");
 const MODERN = "modern";
 const LEGACY = "legacy";
 const TEST_TIMEOUT_MS = 30_000;
@@ -65,6 +66,25 @@ describe("MCP through the in-process host", () => {
 
 	function legacyConfig(): MCPStdioServerConfig {
 		return { type: "stdio", command: process.execPath, args: [LEGACY_FIXTURE] };
+	}
+
+	function elicitConfig(): MCPStdioServerConfig {
+		return { type: "stdio", command: process.execPath, args: [ELICIT_FIXTURE] };
+	}
+
+	/** The JSON the fixture's `elicit` tool answered with. */
+	function answerOf(result: Awaited<ReturnType<MCPTool["execute"]>>): string {
+		const first = result.content[0];
+		if (first?.type !== "text") throw new Error("the tool returned no text");
+		return first.text;
+	}
+
+	/** A tool call context whose UI submits the elicitation form with `confirm: true`. */
+	function userContext(): Parameters<MCPTool["execute"]>[3] {
+		return {
+			hasUI: true,
+			ui: { formDialog: async () => ({ data: { confirm: "true" } }) },
+		} as unknown as Parameters<MCPTool["execute"]>[3];
 	}
 
 	async function connected(configs: Record<string, MCPStdioServerConfig>, idleMs?: number): Promise<MCPManager> {
@@ -193,6 +213,25 @@ describe("MCP through the in-process host", () => {
 
 			expect(answer.roots?.map(root => root.uri)).toEqual([pathToFileURL(cwd).href]);
 			expect(answer.state).toBe("fixture-state");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"answers a handshake-era server's elicitation with the form its user submitted, and declines for a call that cannot ask",
+		async () => {
+			const manager = await connected({ [LEGACY]: elicitConfig() });
+			const tool = manager.getTools().find(candidate => candidate.mcpToolName === "elicit");
+			if (!tool) throw new Error("the fixture exposes no elicit tool");
+
+			const accepted = await tool.execute("call-elicit", {}, noop, userContext());
+
+			expect(JSON.parse(answerOf(accepted))).toEqual({ action: "accept", content: { confirm: true } });
+
+			// The session that opened the handshake can show forms; this call's context cannot.
+			const declined = await tool.execute("call-elicit-headless", {}, noop, noCtx);
+
+			expect(JSON.parse(answerOf(declined))).toEqual({ action: "decline" });
 		},
 		TEST_TIMEOUT_MS,
 	);

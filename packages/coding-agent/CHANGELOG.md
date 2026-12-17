@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- MCP servers that speak a 2025 handshake can ask you a question mid-call again: the handshake now declares form elicitation, and the server's `elicitation/create` opens the same form the 2026 path uses ([#21958](https://github.com/can1357/oh-my-pi/issues/21958)).
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17

@@ -26,6 +26,9 @@ import {
 	MCP_PROTOCOL_VERSION,
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	MCPErrorCode,
+	type MCPElicitRequest,
+	type MCPElicitResult,
+	type MCPElicitValue,
 	MCPMeta,
 	type MCPSubscriptionFilter,
 	requestMeta,
@@ -36,6 +39,7 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_ELICIT_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -260,6 +264,24 @@ async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promis
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
+}
+
+function isRequestId(value: unknown): value is RequestId {
+	return typeof value === "string" || typeof value === "number";
+}
+
+/** What the host tells a handshake-era server when no session can put its form to a user. */
+const ELICIT_DECLINED: MCPElicitResult = { action: "decline" };
+
+/** A session's answer as an {@link MCPElicitResult}: anything the form does not produce reads as a decline. */
+function elicitResultOf(value: unknown): MCPElicitResult {
+	if (!isRecord(value)) return ELICIT_DECLINED;
+	const { action, content } = value;
+	if (action === "accept" && isRecord(content)) {
+		return { action, content: content as Record<string, MCPElicitValue> };
+	}
+	if (action === "decline" || action === "cancel") return { action };
+	return ELICIT_DECLINED;
 }
 
 function parseRoots(value: unknown): McpRoot[] {
@@ -487,6 +509,10 @@ export class McpEndpoint implements ModuleUnit {
 	readonly #retiring = new Set<Promise<void>>();
 	/** The link whose request most recently went upstream: the one a legacy server's `roots/list` is about. */
 	#served: Link | undefined;
+	/** Elicitations put to a session, by the request id the host gave them. */
+	readonly #elicitations = new Map<RequestId, { link: Link; answer(result: MCPElicitResult): void }>();
+	/** Names the host's requests to sessions. */
+	#asked = 0;
 	/** Upstream `_meta` of the latest request, reused for the host's own catalog fetches. */
 	#meta: Record<string, unknown> | undefined;
 
@@ -531,6 +557,7 @@ export class McpEndpoint implements ModuleUnit {
 				for (const link of this.#links) return link.roots;
 				return [];
 			},
+			elicit: request => this.#askUser(request),
 		};
 		const restore = options.restore;
 		if (restore) {
@@ -613,6 +640,7 @@ export class McpEndpoint implements ModuleUnit {
 		link.closed = true;
 		this.#links.delete(link);
 		if (this.#served === link) this.#served = undefined;
+		this.#abandonElicitations(link);
 		const requests = [...link.requests.values()];
 		link.requests.clear();
 		for (const controller of requests) controller.abort(new Error("MCP link closed"));
@@ -649,8 +677,12 @@ export class McpEndpoint implements ModuleUnit {
 			logger.debug("MCP link sent a malformed line", { server: this.#name, error: String(error) });
 			return;
 		}
-		if (!isRecord(message) || typeof message.method !== "string") return;
+		if (!isRecord(message)) return;
 		const { id, method } = message;
+		if (typeof method !== "string") {
+			this.#answered(link, id, message);
+			return;
+		}
 		const params = isRecord(message.params) ? message.params : undefined;
 		if (typeof id === "string" || typeof id === "number") {
 			void this.#serve(link, id, method, params);
@@ -666,6 +698,47 @@ export class McpEndpoint implements ModuleUnit {
 			case MCP_ROOTS_METHOD:
 				link.roots = parseRoots(params?.roots);
 				break;
+		}
+	}
+
+	// ── elicitation ──────────────────────────────────────────────────────────
+
+	/**
+	 * Put a handshake-era server's `elicitation/create` to the session whose
+	 * request is upstream: only that session knows the tool call it belongs to
+	 * and can show the form. `decline` when no such session is left, or when it
+	 * answers with anything but a result.
+	 */
+	async #askUser(request: MCPElicitRequest): Promise<MCPElicitResult> {
+		const link = this.#served;
+		if (!link || link.closed) return ELICIT_DECLINED;
+		const id = `omp/elicit/${++this.#asked}`;
+		const answered = Promise.withResolvers<MCPElicitResult>();
+		this.#elicitations.set(id, { link, answer: answered.resolve });
+		try {
+			link.send({ jsonrpc: "2.0", id, method: MCP_ELICIT_METHOD, params: { server: this.#name, request } });
+			return await answered.promise;
+		} finally {
+			this.#elicitations.delete(id);
+		}
+	}
+
+	/** The session's answer to {@link #askUser}, or the error it could not answer with. */
+	#answered(link: Link, id: unknown, message: Record<string, unknown>): void {
+		if (!isRequestId(id)) return;
+		const waiting = this.#elicitations.get(id);
+		if (!waiting || waiting.link !== link) return;
+		this.#elicitations.delete(id);
+		const result = message.error === undefined ? message.result : undefined;
+		waiting.answer(elicitResultOf(result));
+	}
+
+	/** Settle the elicitations a session was asked before it went away. */
+	#abandonElicitations(link: Link): void {
+		for (const [id, waiting] of this.#elicitations) {
+			if (waiting.link !== link) continue;
+			this.#elicitations.delete(id);
+			waiting.answer(ELICIT_DECLINED);
 		}
 	}
 

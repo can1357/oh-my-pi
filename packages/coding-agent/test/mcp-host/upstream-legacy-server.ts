@@ -6,6 +6,9 @@
  * `resources/subscribe` bookkeeping. Tools:
  *
  * - `roots`: asks the client for its roots and returns them.
+ * - `capabilities`: returns the `capabilities` the client declared in `initialize`.
+ * - `elicit`: sends `elicitation/create` and returns the client's answer, or
+ *   the error it was refused with.
  * - `change`: sends `notifications/tools/list_changed`.
  * - `touch`: sends `notifications/resources/updated` for `arguments.uri`.
  * - `subscribed`: returns the URIs currently subscribed.
@@ -25,20 +28,47 @@ interface Message {
 	method?: string;
 	params?: Record<string, unknown>;
 	result?: Record<string, unknown>;
+	error?: Record<string, unknown>;
 }
 
 const subscribed = new Set<string>();
 let subscribeCalls = 0;
-const awaitingRoots = new Map<string, string | number>();
+/** Client requests waiting for an answer of ours, by the id we asked with; the value is the call's id. */
+const awaiting = new Map<string, { caller: string | number; kind: "roots" | "elicit" }>();
+let initializeCapabilities: unknown;
 let asked = 0;
 
 const write = (frame: Record<string, unknown>) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+
+const tool = (name: string, description: string, properties: Record<string, unknown> = {}) => ({
+	name,
+	description,
+	inputSchema: { type: "object", properties, additionalProperties: false },
+});
+
+const TOOLS = [
+	tool("roots", "Asks the client for its roots and returns them."),
+	tool("capabilities", "Returns the capabilities the client declared in initialize."),
+	tool("elicit", "Asks the client's user to confirm, and returns the answer.", {
+		message: { type: "string", description: "What to ask." },
+	}),
+	tool("change", "Sends notifications/tools/list_changed."),
+	tool("touch", "Sends notifications/resources/updated for a URI.", { uri: { type: "string" } }),
+	tool("custom", "Sends count notifications/custom/tick.", { count: { type: "number" } }),
+	tool("subscribe_calls", "Returns how many resources/subscribe requests arrived."),
+	tool("subscribed", "Returns the URIs currently subscribed."),
+	tool("params", "Returns the tools/call params exactly as received."),
+];
 const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 
 function handle(message: Message): void {
 	if (message.method === undefined) {
-		const caller = typeof message.id === "string" ? awaitingRoots.get(message.id) : undefined;
-		if (caller !== undefined) write({ jsonrpc: "2.0", id: caller, result: text(message.result?.roots ?? null) });
+		const waiting = typeof message.id === "string" ? awaiting.get(message.id) : undefined;
+		if (waiting !== undefined) {
+			const answer =
+				waiting.kind === "roots" ? (message.result?.roots ?? null) : (message.error ?? message.result ?? null);
+			write({ jsonrpc: "2.0", id: waiting.caller, result: text(answer) });
+		}
 		return;
 	}
 	const id = message.id;
@@ -47,6 +77,7 @@ function handle(message: Message): void {
 	const args = (params.arguments ?? {}) as Record<string, unknown>;
 	switch (message.method) {
 		case "initialize":
+			initializeCapabilities = (params as { capabilities?: unknown }).capabilities;
 			write({
 				jsonrpc: "2.0",
 				id,
@@ -56,6 +87,9 @@ function handle(message: Message): void {
 					capabilities: { tools: { listChanged: true }, resources: { subscribe: true } },
 				},
 			});
+			return;
+		case "tools/list":
+			write({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
 			return;
 		case "resources/subscribe": {
 			const uri = String(params.uri);
@@ -78,8 +112,29 @@ function handle(message: Message): void {
 			switch (params.name) {
 				case "roots": {
 					const request = `roots-${++asked}`;
-					awaitingRoots.set(request, id);
+					awaiting.set(request, { caller: id, kind: "roots" });
 					write({ jsonrpc: "2.0", id: request, method: "roots/list" });
+					return;
+				}
+				case "capabilities":
+					write({ jsonrpc: "2.0", id, result: text(initializeCapabilities ?? null) });
+					return;
+				case "elicit": {
+					const request = `elicit-${++asked}`;
+					awaiting.set(request, { caller: id, kind: "elicit" });
+					write({
+						jsonrpc: "2.0",
+						id: request,
+						method: "elicitation/create",
+						params: {
+							message: typeof args.message === "string" ? args.message : "Confirm the change",
+							requestedSchema: {
+								type: "object",
+								properties: { confirm: { type: "boolean", title: "Confirm" } },
+								required: ["confirm"],
+							},
+						},
+					});
 					return;
 				}
 				case "change":

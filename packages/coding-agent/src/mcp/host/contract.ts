@@ -228,6 +228,15 @@ export const MCP_RESTART_METHOD = "omp/restart";
  */
 export const MCP_ROOTS_METHOD = "omp/roots";
 
+/**
+ * Host → session request `{ server: string; request: MCPElicitRequest }`: a
+ * handshake-era server called `elicitation/create` while the session's request
+ * was upstream, and only a session can put the form to its user. The session
+ * answers with an `MCPElicitResult`; the host tells the server the user
+ * declined when no session can be asked.
+ */
+export const MCP_ELICIT_METHOD = "omp/elicit";
+
 /** How an upstream went away. */
 export interface McpUpstreamExit {
 	code?: number;

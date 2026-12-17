@@ -9,7 +9,7 @@
  * era-blind.
  */
 import type { ChildSpawn, ManagedChild, ManagedChildState } from "../../daemon/module";
-import type { MCPDiscoverResult, MCPSubscriptionFilter } from "../protocol";
+import type { MCPDiscoverResult, MCPElicitRequest, MCPElicitResult, MCPSubscriptionFilter } from "../protocol";
 import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
 
 /** A filesystem root a session exposes to servers. */
@@ -28,6 +28,13 @@ export interface McpPeerDeps {
 	spawn(spec: ChildSpawn): ManagedChild;
 	/** Roots answered to a handshake-era upstream's `roots/list`, read at call time. */
 	roots(): McpRoot[];
+	/**
+	 * Put a handshake-era upstream's `elicitation/create` to the session that
+	 * last sent a request upstream, and resolve with its answer. Without it the
+	 * handshake declares no elicitation and the server's ask is refused; a
+	 * session that cannot show a form, or one that is gone, is a decline.
+	 */
+	elicit?(request: MCPElicitRequest): Promise<MCPElicitResult>;
 }
 
 /** Options of {@link McpPeer.request}. */
