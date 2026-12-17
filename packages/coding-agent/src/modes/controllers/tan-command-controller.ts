@@ -340,6 +340,11 @@ export class TanCommandController {
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
+							// The snapshot handed to createAgentSession above inferred the extension limit
+							// (toolNames set with a parentTaskPrefix): persist that decision and the snapshot
+							// itself, so cold revival does not widen the tangent's effective tool set (#22394).
+							namedTools: [...toolNames],
+							limitExtensionToolsToNamed: true,
 							mountedTools: clone.getMountedToolCommandNames(),
 						});
 						const abortClone = () => {

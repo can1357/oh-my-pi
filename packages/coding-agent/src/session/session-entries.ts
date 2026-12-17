@@ -475,6 +475,13 @@ export interface PersistedSessionInit {
 	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
+	/**
+	 * The original explicit tool grant (the spawn's post-derivation `toolNames` copy), persisted separately from the
+	 * enabled snapshot in `tools`: that snapshot is taken before extensions emit `session_start`, so a named extension
+	 * tool registered there is absent from it and only this grant lets a cold revive activate it. Absent on older
+	 * files and when the spawn had no explicit list; revival then falls back to `tools`.
+	 */
+	namedTools?: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
 	/** Agent definition name (for example `scout` or `reviewer`). */
@@ -504,6 +511,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** The spawn ran under an explicit agent `tools:` list, so extension-registered tools stay limited to named ones on revival (#22394). Absent on older files and when the spawn had no explicit list; revival replays `tools` either way, so this mark, not the replayed list, decides. */
+	limitExtensionToolsToNamed?: boolean;
 	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
 	mcpServers?: string[];
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */

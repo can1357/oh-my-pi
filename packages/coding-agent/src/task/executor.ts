@@ -6333,6 +6333,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				task,
 				context: sessionSpec.prompt.context || undefined,
 				tools: persistedSubagentTools,
+				// Original grant, separate from the enabled snapshot above: it is taken before
+				// `initializeExtensions` emits `session_start`, so a named tool registered there
+				// is missing from `tools` and only this copy lets a cold revive activate it.
+				// A parent-owned tool the spawn stripped (todo, unless prewalk) must not ride the grant back in on cold revival.
+				...(toolNames !== undefined
+					? { namedTools: toolNames.filter(name => !isParentOwnedTool(name)) }
+					: undefined),
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
@@ -6363,6 +6370,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Marks a workpool worker for its whole life, so a revival keeps its `yield` shape.
 				workPoolYieldItems: options.workPoolYieldItems && [...options.workPoolYieldItems],
 				restrictToolNames: restrictToolNames || undefined,
+				// Spawn-time explicitness, persisted because revival replays the enabled set as
+				// `toolNames` and would misread it as an explicit agent list (#22394).
+				limitExtensionToolsToNamed: toolNames !== undefined || undefined,
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only

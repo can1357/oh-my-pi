@@ -522,7 +522,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			taskDepth,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
-			toolNames: init.tools,
+			// `init.tools` is the enabled snapshot, replayed either way. Union in `namedTools`
+			// (the original grant, absent on older files): the snapshot predates `session_start`,
+			// so a named tool registered there is missing from it and must still activate here.
+			toolNames: init.namedTools ? [...new Set([...init.tools, ...init.namedTools])] : init.tools,
+			// Only the spawn-time mark says the replayed set was an explicit agent list (#22394).
+			limitExtensionToolsToNamed: init.limitExtensionToolsToNamed === true,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
 			mountedToolNames: init.mountedTools,
@@ -594,8 +599,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	mcpFollower?.bind(session);
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
-	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+	// the original run didn't carry. Unknown/missing names are ignored. The
+	// clamp replays the same union handed to `createAgentSession` above, so a
+	// named tool registered after the spawn snapshot is not discarded here.
+	await session.setActiveToolsByName([
+		...(init.namedTools ? [...new Set([...init.tools, ...init.namedTools])] : init.tools),
+		...session.getMountedToolCommandNames(),
+	]);
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 	// Wire the extension runtime exactly as the live executor does. Without
