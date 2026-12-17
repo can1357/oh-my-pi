@@ -23,6 +23,7 @@ import type {
 	MemoryItemInput,
 	MentalModelHistoryEntry,
 	MentalModelListResponse,
+	MentalModelSearchResponse,
 	MentalModelSummary,
 	RecallOptions,
 	RecallResponse,
@@ -32,6 +33,7 @@ import type {
 	RetainBatchOptions,
 	RetainOptions,
 	RetainResponse,
+	SearchMentalModelsOptions,
 	UpdateDocumentOptions,
 } from "../../hindsight/client";
 import type { HindsightConfig } from "../../hindsight/config";
@@ -81,6 +83,10 @@ export type HindsightClientProtocol = {
 	refreshMentalModel: RpcMethod<[bankId: string, mentalModelId: string], RefreshMentalModelResponse>;
 	deleteMentalModel: RpcMethod<[bankId: string, mentalModelId: string], boolean>;
 	getMentalModelHistory: RpcMethod<[bankId: string, mentalModelId: string], MentalModelHistoryEntry[]>;
+	searchMentalModels: RpcMethod<
+		[bankId: string, query: string, options?: SearchMentalModelsOptions],
+		MentalModelSearchResponse
+	>;
 };
 
 /** A parent Hindsight state's fields (read live, synchronously) and its confirmed-bank set (`banks.*`). */

@@ -27,9 +27,11 @@ import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
+import { SearchMentalModelsTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search-mental-models";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -279,6 +281,116 @@ describe("memory tool factories", () => {
 			MemoryReflectTool.createIf(session) instanceof MemoryReflectTool,
 			MemoryEditTool.createIf(session) instanceof MemoryEditTool,
 		]).toEqual(expected);
+	});
+
+	it.each([
+		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, true],
+		[{ "memory.backend": "mnemopi" }, false],
+		[{ "memory.backend": "local", "memories.enabled": false }, false],
+		[{ "memory.backend": "off", "memories.enabled": false }, false],
+	])("search_mental_models is Hindsight-only for %j", (overrides, expected) => {
+		const session = makeSession(Settings.isolated(overrides));
+		expect(SearchMentalModelsTool.createIf(session) instanceof SearchMentalModelsTool).toBe(expected);
+	});
+
+	describe("search_mental_models over the wire", () => {
+		const searchTool = () =>
+			SearchMentalModelsTool.createIf(hindsightSession({ "hindsight.apiUrl": "http://localhost:8888" }))!;
+		const spyFetch = (body: unknown, status = 200) =>
+			vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json(body, { status })));
+
+		it("throws when no state is registered, before any request", async () => {
+			const spy = spyFetch({ results: [] });
+			await expect(searchTool().execute("call", { query: "x" })).rejects.toThrow(/not initialised/i);
+			expect(spy).not.toHaveBeenCalled();
+		});
+
+		it("sends a bank- and tag-scoped request with trimmed query and clamped limit, even with injection disabled", async () => {
+			const spy = spyFetch({ results: [], total: 0 });
+			registerState({
+				recallTags: ["project:a", "team"],
+				recallTagsMatch: "all_strict",
+				config: { mentalModelsEnabled: false },
+			});
+			await searchTool().execute("call", { query: "  bun  ", limit: 500 });
+			const url = new URL(String(spy.mock.calls[0]?.[0]));
+			expect(spy.mock.calls[0]?.[1]?.method).toBe("GET");
+			expect(url.pathname).toBe("/v1/default/banks/test-bank/mental-models/search");
+			expect(url.searchParams.get("q")).toBe("bun");
+			expect(url.searchParams.get("limit")).toBe("50");
+			expect(url.searchParams.getAll("tags")).toEqual(["project:a", "team"]);
+			expect(url.searchParams.get("tags_match")).toBe("all_strict");
+		});
+
+		it("keeps server rank order and surfaces each model's id, name, snippet and the count", async () => {
+			spyFetch({
+				results: [
+					{ id: "mm-1", name: "Preferences", snippet: "  Prefers Bun.  ", score: 0.9 },
+					{ id: "mm-2", name: "Conventions", snippet: "Use oxfmt.", score: 0.5 },
+				],
+				total: 2,
+			});
+			registerState();
+			const found = await searchTool().execute("call", { query: "bun", limit: 2 });
+			const text = textOf(found) ?? "";
+			for (const needle of ["mm-1", "Preferences", "Prefers Bun.", "mm-2", "Conventions", "Use oxfmt."]) {
+				expect(text).toContain(needle);
+			}
+			expect(text.indexOf("mm-1")).toBeLessThan(text.indexOf("mm-2"));
+			expect(text).toContain("0.90");
+			expect(text).toContain("0.50");
+			expect(found.details).toEqual({ count: 2 });
+		});
+
+		it("reports an empty result as zero matches, not an error", async () => {
+			spyFetch({ results: [], total: 0 });
+			registerState();
+			const found = await searchTool().execute("call", { query: "none" });
+			expect(found.details).toEqual({ count: 0 });
+			expect(textOf(found)).not.toMatch(/mm-/);
+		});
+
+		it("rejects a blank query without a request", async () => {
+			const spy = spyFetch({ results: [] });
+			registerState();
+			await expect(searchTool().execute("call", { query: "   " })).rejects.toThrow();
+			expect(spy).not.toHaveBeenCalled();
+		});
+
+		it("rejects a pre-1.3.2 response without results rather than reporting no matches", async () => {
+			spyFetch({ id: "search", bank_id: "test-bank", name: "Search" });
+			registerState();
+			await expect(searchTool().execute("call", { query: "x" })).rejects.toThrow();
+		});
+
+		it("propagates server errors", async () => {
+			spyFetch({ detail: "boom" }, 500);
+			registerState();
+			await expect(searchTool().execute("call", { query: "x" })).rejects.toThrow();
+		});
+
+		it("cancels an in-flight search through the caller's signal", async () => {
+			let sent: AbortSignal | undefined;
+			const started = Promise.withResolvers<void>();
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (_input, init) => {
+					const hang = Promise.withResolvers<Response>();
+					sent = init?.signal ?? undefined;
+					init?.signal?.addEventListener("abort", () => hang.reject(new Error("aborted")));
+					started.resolve();
+					return hang.promise;
+				}),
+			);
+			registerState();
+			const controller = new AbortController();
+			const pending = searchTool().execute("call", { query: "x" }, controller.signal);
+			const settled = pending.catch((e: unknown) => e);
+			await started.promise;
+			controller.abort();
+			await settled;
+			await expect(pending).rejects.toThrow();
+			expect(sent?.aborted).toBe(true);
+		});
 	});
 
 	it("every memory tool throws when no per-session state is registered", async () => {

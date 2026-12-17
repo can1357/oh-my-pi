@@ -50,6 +50,7 @@ const serveHindsightClient: RpcServe<HindsightApi, HindsightClientProtocol> = {
 	refreshMentalModel: (client, bankId, mentalModelId) => client.refreshMentalModel(bankId, mentalModelId),
 	deleteMentalModel: (client, bankId, mentalModelId) => client.deleteMentalModel(bankId, mentalModelId),
 	getMentalModelHistory: (client, bankId, mentalModelId) => client.getMentalModelHistory(bankId, mentalModelId),
+	searchMentalModels: (client, bankId, query, options) => client.searchMentalModels(bankId, query, options),
 };
 
 const serveHindsightState: RpcServe<HindsightSessionState, HindsightSessionStateProtocol> = {
