@@ -3410,14 +3410,19 @@ export class EventController {
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
 		if (options?.focusedWorkerEnd) return;
-		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
-		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
-		if (this.ctx.yieldCompaction) {
+		// The run yielded: a `/compact` or `=>` list steps queued behind it run now. A run the user stopped
+		// (Esc, including the loop-mode pause) did not yield: they go back to the editor like other queued input.
+		if (this.ctx.yieldCompaction || this.ctx.queuedStepsOrigin) {
 			const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 			const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
 			if (userStopped)
-				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
-			else this.ctx.runYieldCompaction();
+				this.ctx.restoreCompactionQueueToEditor(
+					this.ctx.yieldCompaction
+						? "Run stopped: queued compaction returned to the editor"
+						: "Run stopped: queued steps returned to the editor",
+				);
+			else if (this.ctx.yieldCompaction) this.ctx.runYieldCompaction();
+			else this.ctx.runQueuedStepsAtYield();
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;

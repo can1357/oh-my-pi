@@ -671,19 +671,22 @@ export class Composer {
 		this.setRichText(text);
 	}
 
-	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
+	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one; audio slots join it. */
 	setRichText(
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
+		audioLinks?: readonly (string | undefined)[],
 	): void {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
 			if (images) this.#resetDraft();
-			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
-			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
+			const withImages = images ? this.#appendImageSlots(rich, images, links) : rich;
+			const content = audios?.length ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
+			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages, this.pendingAudios);
 			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
 			if (images) this.relinkImages();
 		});

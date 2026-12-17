@@ -670,11 +670,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "resume",
+		opensPicker: true,
 		icon: "history",
 		description: "Resume a different session",
 		inlineHint: "[session id|@claude|@codex|@agy]",
 		allowArgs: true,
-		handleTui: clearThen(async (ctx, command) => {
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const ctx = runtime.ctx;
 			const sessionArg = command.args.trim();
 			if (sessionArg === "@claude" || sessionArg === "@codex" || sessionArg === "@agy") {
 				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : "agy");
@@ -692,15 +695,16 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			);
 			if (!target) {
 				ctx.showError(`Session "${sessionArg}" not found`);
-				return;
+				return commandConsumed({ failed: true });
 			}
 			try {
 				await ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
 			} catch (error) {
 				// The picker reports a failed switch itself; `/resume <id>` has no picker.
 				ctx.showError(error instanceof Error ? error.message : String(error));
+				return commandConsumed({ failed: true });
 			}
-		}),
+		},
 	},
 	{
 		name: "pin",
@@ -787,6 +791,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "debug",
+		opensPicker: true,
 		inline: true,
 		icon: "bug",
 		description: "Open debug tools selector",

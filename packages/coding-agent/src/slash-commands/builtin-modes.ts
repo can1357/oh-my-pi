@@ -307,6 +307,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "settings",
+		opensPicker: true,
 		inline: true,
 		icon: "settings",
 		description: "Open settings menu",
@@ -458,6 +459,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "model",
+		opensPicker: true,
 		inline: true,
 		aliases: ["models"],
 		icon: "model",
@@ -498,6 +500,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "switch",
+		opensPicker: true,
 		inline: true,
 		icon: "swap",
 		get description() {
@@ -814,6 +817,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "effort",
+		opensPicker: true,
 		inline: true,
 		inlineArgumentCompleter: buildEffortArgumentCompletions,
 		icon: "gauge",
