@@ -16,7 +16,6 @@ import {
 	closeMemoryDb,
 	listStage1OutputsForGlobal,
 	openMemoryDb,
-	rekeyStoredThreads,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -417,7 +416,10 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const updatedAt = Math.floor(Date.now() / 1000) - 120;
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
-			for (const [id, cwd] of [["a", worktree], ["b", sibling]] as const) {
+			for (const [id, cwd] of [
+				["a", worktree],
+				["b", sibling],
+			] as const) {
 				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd, sourceKind: "cli" }]);
 				db.run(
 					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
@@ -428,7 +430,6 @@ describe("memory startup takes in the threads an older version filed under a wor
 			closeMemoryDb(db);
 		}
 		await saveLearnedLesson(agentDir, worktree, { content: "Sibling lesson" });
-		const synthetic = path.join(main, "service");
 		initRepository(path.join(worktree, ".git"));
 		const settings = Settings.isolated({ "memory.backend": "local" });
 
@@ -449,7 +450,10 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const updatedAt = Math.floor(Date.now() / 1000) - 120;
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
-			for (const [id, cwd] of [["a", worktree], ["b", sibling]] as const) {
+			for (const [id, cwd] of [
+				["a", worktree],
+				["b", sibling],
+			] as const) {
 				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd, sourceKind: "cli" }]);
 				db.run(
 					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
@@ -472,7 +476,11 @@ describe("memory startup takes in the threads an older version filed under a wor
 				[worktree, worktree],
 				[path.join(main, "service"), worktree],
 			]) {
-				second.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [from, to, from]);
+				second.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+					from,
+					to,
+					from,
+				]);
 			}
 		} finally {
 			closeMemoryDb(second);
