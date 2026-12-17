@@ -361,6 +361,25 @@ describe("per-call runtime fallbacks", () => {
 		expect(failure(result)).toContain(OVERLOADED);
 	});
 
+	it("never adopts a parent's synthetic subagent chain", async () => {
+		const primary = failing();
+		const fallback = backup();
+		const result = await runWorker({
+			model: primary,
+			extraModels: [fallback],
+			perCallModel: "mock/failing",
+			// A nested worker inherits its parent's `subagent:<id>` role; the operator keyed no chain to this model.
+			settings: fallbackSettings(primary, {
+				"task.perCallModelFallbacks": "runtime",
+				modelRoles: { review: "mock/failing", backup: "mock/backup", "subagent:Parent": "mock/failing" },
+				"retry.fallbackChains": { "subagent:Parent": ["mock/backup"] },
+			}),
+		});
+		expect(fallback.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(OVERLOADED);
+	});
+
 	it("lets subagent-injected settings turn runtime fallbacks off but never on", () => {
 		const operatorOff = Settings.isolated({});
 		expect(

@@ -349,9 +349,11 @@ function normalizeModelPatterns(value: string | string[] | undefined): string[] 
 		.filter(Boolean);
 }
 
+const SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX = "subagent:";
+
 /** Session-scoped role owning subagent `id`'s retry fallback chain; cold revival reinstalls it under this name. */
 export function subagentRetryFallbackRole(id: string): string {
-	return `subagent:${id}`;
+	return `${SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX}${id}`;
 }
 
 interface SubagentRetryFallbackCandidate {
@@ -427,7 +429,12 @@ function resolvePerCallRetryFallbackChain(
 	modelRegistry: ModelRegistry,
 	model: Model,
 ): string[] | undefined {
-	const chains: RetryFallbackChains = cfgRetryFallbackChains.get(settings);
+	// A nested worker inherits its parent's synthetic `subagent:<id>` role; that chain is the parent's
+	// (possibly the expanded `default`), never one the operator keyed to this model.
+	const chains: RetryFallbackChains = {};
+	for (const [key, chain] of Object.entries(cfgRetryFallbackChains.get(settings))) {
+		if (!key.startsWith(SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX)) chains[key] = chain;
+	}
 	const key = resolveRetryFallbackChainKey(
 		{ chains, getModelRole: role => settings.getModelRole(role), modelLookup: modelRegistry },
 		formatModelStringWithRouting(model),
@@ -5362,18 +5369,19 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
 			try {
+				const settings = restoreSubagentSettings(capture.settings);
 				const options = buildSubagentSessionOptions(
 					capture.spec,
-					restoreSubagentSettings(capture.settings),
+					settings,
 					reopened,
 					expectedAgentRef,
 					mcpFollower,
 				);
 				({ session: revived } = await createAgentSession({
 					...options,
-					// The live operator setting decides, as on cold revival.
+					// The live operator setting decides, as on cold revival; a worker-local opt-out still holds.
 					...(capture.perCallModel
-						? { disableModelFallback: !perCallModelFallbacksEnabled(capture.settings.parent) }
+						? { disableModelFallback: !perCallModelFallbacksEnabled(settings) }
 						: undefined),
 					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
 					...(sessionLocalModel
