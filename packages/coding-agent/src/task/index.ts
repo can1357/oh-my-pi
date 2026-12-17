@@ -394,6 +394,11 @@ function validateSpawnParams(
 		if (params.task !== undefined || params.steps !== undefined) {
 			return "Top-level `task` or `steps` is not part of the batch shape. Put the work in `tasks[]` items.";
 		}
+		// The batch shape reads the opt-in per item only; a root-level one would be dropped silently,
+		// launching ordinary runs where the caller asked for a checked report.
+		if (Object.hasOwn(params, "workerResult")) {
+			return "A batch sets `workerResult` per item, in `tasks[].workerResult`, not at the top level.";
+		}
 		for (let i = 0; i < tasks.length; i++) {
 			const item = tasks[i];
 			const label = `Task ${i + 1}${item?.name ? ` (\`${item.name}\`)` : ""}`;
