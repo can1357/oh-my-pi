@@ -1,0 +1,10 @@
+auth "mittwald" {
+	name "mittwald AI Hosting"
+	login "api-key" {
+		auth-url "https://developer.mittwald.de/docs/v2/platform/aihosting/"
+		instructions "Create an AI Hosting API key in mStudio (project -> AI Hosting). An mStudio API token is a different credential"
+		prompt "Paste your mittwald AI Hosting API key" placeholder="sk-..."
+		// `/v1/models` rejects a wrong key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="mittwald AI Hosting" url="https://llm.aihosting.mittwald.de/v1/models"
+	}
+}

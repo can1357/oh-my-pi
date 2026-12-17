@@ -234,6 +234,8 @@ behavior {
 	// reference-content/supported-models). gpt-oss-120b is listed as chat, but
 	// Scaleway's Chat Completions route does not support its tool calling
 	// (reference-content/openai-compatibility recommends the Responses API).
+	// mittwald AI Hosting: GLM-OCR is listed as a chat-mode model but is OCR-only (no tool calling).
+	exclude-models provider="mittwald" exact="glm-ocr"
 	exclude-models provider="scaleway" prefix="whisper-" prefix="qwen3-embedding-" prefix="bge-" prefix="lightonocr-" \
 		exact="gpt-oss-120b"
 	// Otari's roster carries every model a workspace enables. Rows with

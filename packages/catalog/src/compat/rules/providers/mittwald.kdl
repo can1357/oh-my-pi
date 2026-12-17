@@ -1,0 +1,95 @@
+// Provider-wire compat for "mittwald" (mittwald AI Hosting, OpenAI-compatible Chat Completions).
+//
+// The live `GET /v1/models` roster is the source of truth (`dynamic-models-authoritative`): the
+// manager keeps `mode == "chat"` rows and drops OCR-only ids, and reads context and output limits
+// from `max_input_tokens` / `max_output_tokens`. The endpoint publishes no capability flags, so the
+// seed below only carries reviewed capabilities for ids known today; every other live id gets
+// reasoning and tools on, text input. The seed is the offline fallback and never decides the roster.
+
+provider "mittwald" {
+	default-model "DeepSeek-V4.1-Flash-1214"
+	env "MITTWALD_API_KEY"
+	base-url "https://llm.aihosting.mittwald.de/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="mittwald AI Hosting"
+
+	seed api="openai-completions" base-url="https://llm.aihosting.mittwald.de/v1" bundle="always" precedence="seed" {
+		model "DeepSeek-V4.1-Flash-1214" name="DeepSeek V4.1 Flash 1214" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "Qwen4-35B-A3B-NVFP4" name="Qwen4 35B A3B NVFP4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "xhigh"
+		}
+		model "Qwen3.8-27B-NVFP4" name="Qwen3.8 27B NVFP4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=256000 max-tokens=32768
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh"
+		}
+		model "Qwen3.6-35B-A3B-FP8" name="Qwen3.6 35B A3B FP8" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=256000 max-tokens=32768
+		}
+		model "Kolibri-1.1" name="Kolibri 1.1" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "gpt-oss-120b" name="GPT-OSS 120B" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=32768
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "Ministral-3-14B-Instruct-2512" name="Ministral 3 14B Instruct 2512" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+		model "Qwen3.5-0.8B" name="Qwen3.5 0.8B" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+	}
+
+	// DeepSeek Flash 4.1 ladder comes from the taxonomy; the host adds the `none` off switch.
+	models "DeepSeek-V4.1-Flash-1214" {
+		reasoning-disable-mode "none-effort"
+	}
+
+	// Effort ladders the host documents per model. They sit here as well as on the seed rows
+	// because generation re-bakes `thinking` from the cascade, not from the seed.
+	models "Qwen4-35B-A3B-NVFP4" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "xhigh"
+	}
+	models "Qwen3.8-27B-NVFP4" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+	}
+	models "Kolibri-1.1" "gpt-oss-120b" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+	}
+}

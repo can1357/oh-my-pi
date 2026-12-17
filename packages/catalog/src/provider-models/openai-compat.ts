@@ -5802,6 +5802,48 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** Output budgets above this are clamped: the default request must not reserve the whole window. */
+const MITTWALD_MAX_OUTPUT_TOKENS = 131072;
+
+/**
+ * mittwald AI Hosting: the live `/v1/models` roster is the whole catalog. Rows are kept only when
+ * `mode` is `chat` (embedding, rerank, decisions, audio rows are not chat models) and the OCR-only
+ * id is dropped by the `exclude-models` rule. Limits come from `max_input_tokens` /
+ * `max_output_tokens`. The endpoint publishes no capability flags, so the KDL seed supplies them
+ * for known ids and unknown ids default to reasoning on, text input.
+ */
+export function mittwaldModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "mittwald",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("mittwald")!,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		dynamicModelsAuthoritative: true,
+		filterModel: (entry, model) =>
+			(typeof entry.mode !== "string" || entry.mode === "chat") && !isExcludedModel("mittwald", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const contextWindow = toPositiveNumber(entry.max_input_tokens, reference?.contextWindow ?? null);
+			const liveMaxTokens = toPositiveNumber(entry.max_output_tokens, null);
+			// Known ids keep their reviewed output budget (capped by the live limit). Unknown ids get at most
+			// half the window: several models report max_output_tokens equal to the whole context.
+			const maxTokens =
+				liveMaxTokens === null
+					? (reference?.maxTokens ?? null)
+					: Math.min(
+							liveMaxTokens,
+							reference?.maxTokens ?? MITTWALD_MAX_OUTPUT_TOKENS,
+							contextWindow === null ? Number.POSITIVE_INFINITY : Math.floor(contextWindow / 2),
+						);
+			const base = reference
+				? mapWithBundledReference(entry, defaults, reference)
+				: { ...defaults, reasoning: defaults.reasoning ?? true };
+			return { ...base, contextWindow, maxTokens };
+		},
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
