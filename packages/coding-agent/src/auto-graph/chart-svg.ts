@@ -1811,7 +1811,10 @@ function drawStacked(spec: RenderSpec): Layer {
 			// A row holding none of the parts (cells in another unit, status words) draws nothing but its note.
 			if (end === 0) {
 				const note = series.map(entry => entry.notes[at]).find(Boolean);
-				if (note) parts.push(noteText(left + 4, y + barHeight / 2, clip(note, 24)));
+				if (note)
+					parts.push(
+						noteText(left + 4, y + barHeight / 2, fitText(note, spec.width - PAD - (left + 4), TICK_SIZE)),
+					);
 				continue;
 			}
 			let sum = 0;
@@ -3095,14 +3098,13 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		const key = rowKey(lines, at);
 		duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
 	});
+	const room = layout.width - layout.memberOffset - layout.badges - fixed.matrix;
 	const gridLayout: CategoryLayout = {
 		...layout,
 		lines: layout.lines.map((lines, at) => {
-			if (lines.length !== 1 || !lines[0]!.includes("…") || duplicates.get(rowKey(lines, at)) === 1) return lines;
+			if (!lines.some(line => line.includes("…")) || duplicates.get(rowKey(lines, at)) === 1) return lines;
 			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
-			return [
-				fitMiddleText(memberNames[at]!, layout.width - layout.memberOffset - layout.badges - fixed.matrix, size),
-			];
+			return [fitMiddleText(memberNames[at]!, room, size)];
 		}),
 	};
 	const left = PAD + gridLayout.width + 10;

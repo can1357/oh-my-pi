@@ -2371,6 +2371,103 @@ describe("chart width", () => {
 		}
 	});
 
+	it("disambiguates wrapped heatmap row labels that clip identically", () => {
+		const services = Array.from(
+			{ length: 6 },
+			(_, row) => `West coast database service diagnostics for worker pool 0${row + 1}`,
+		);
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3", "M4"],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		const wideLines = [...wide.matchAll(/<text x="12" y="([\d.]+)" fill="var\(--fg\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, y, content]) => ({ y: Number(y), content: content! }))
+			.filter(label => label.y > 15);
+		expect(wideLines).toHaveLength(12);
+		for (let at = 0; at < services.length; at++) {
+			expect(wideLines[at * 2]!.content).toBe("West coast database service");
+			expect(wideLines[at * 2 + 1]!.content).toBe(`diagnostics for worker pool 0${at + 1}`);
+		}
+		const svg = renderChartSvg(spec, { width: 320 });
+		const firstCell = Number(/<rect x="([\d.]+)"[^>]*fill="var\(--c1\)"/.exec(svg)![1]);
+		const labels = [...svg.matchAll(/<text x="12" y="([\d.]+)" fill="var\(--fg\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, y, content]) => ({ y: Number(y), content: content! }))
+			.filter(label => label.y > 15);
+		expect(labels).toHaveLength(6);
+		expect(new Set(labels.map(label => label.content)).size).toBe(6);
+		for (const [at, label] of labels.entries()) {
+			const width = [...label.content].reduce((sum, char) => sum + (char === "…" ? 1 : 0.64), 0) * 13;
+			expect(12 + width).toBeLessThanOrEqual(firstCell + 0.2);
+			expect(label.content.endsWith(`0${at + 1}`)).toBe(true);
+		}
+	});
+
+	it("fits stacked missing-value notes to the remaining viewport", () => {
+		const services = Array.from({ length: 5 }, (_, row) => `A very long service name for stacked worker ${row}`);
+		const table = analyzeTable(
+			["Service", "Setup", "Work", "Cleanup", "Total"],
+			[
+				["100000 ms", "200000 ms", "300000 ms", "600000 ms"],
+				["150000 ms", "250000 ms", "400000 ms", "800000 ms"],
+				["120000 ms", "300000 ms", "280000 ms", "700000 ms"],
+				["180000 ms", "320000 ms", "500000 ms", "1000000 ms"],
+				["140000 ms", "260000 ms", "320000 ms", "720000 ms"],
+			].map((values, row) => [services[row]!, ...values]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("stacked");
+		const base = buildChart(table, plan)!;
+		const full = "UNSUPPORTED MEMORY LAYOUT ON THIS PLATFORM";
+		const spec = {
+			...base,
+			whole: base.whole
+				? { ...base.whole, points: base.whole.points.map((point, row) => (row === 2 ? null : point)) }
+				: undefined,
+			series: base.series.map((entry, index) => ({
+				...entry,
+				points: entry.points.map((point, row) => (row === 2 ? null : point)),
+				notes: entry.notes.map((note, row) => (row === 2 && index === 0 ? full : note)),
+			})),
+		};
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const note = /<text ([^>]*)>(UNSUPPORTED[^<]*)<\/text>/.exec(svg);
+		expect(note).not.toBeNull();
+		const x = Number(/x="([\d.]+)"/.exec(note![1]!)![1]);
+		const content = note![2]!;
+		const advances: Record<string, number> = {
+			U: 0.74,
+			N: 0.75,
+			S: 0.64,
+			P: 0.61,
+			O: 0.79,
+			R: 0.7,
+			T: 0.62,
+			E: 0.64,
+			D: 0.78,
+			" ": 0.32,
+			M: 0.87,
+			L: 0.56,
+			A: 0.69,
+			Y: 0.62,
+			H: 0.76,
+			I: 0.3,
+			F: 0.58,
+			C: 0.7,
+			"…": 1,
+		};
+		const width = [...content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(content).not.toBe(full);
+		expect(content.endsWith("…")).toBe(true);
+		expect(x + width).toBeLessThanOrEqual(320 - 12 + 0.2);
+	});
+
 	it("aligns status-matrix headings with their dots on caller-supplied stacked charts", () => {
 		const services = Array.from({ length: 4 }, (_, row) => `A very long service name for stacked worker ${row}`);
 		const table = analyzeTable(
