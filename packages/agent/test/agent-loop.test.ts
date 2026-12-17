@@ -2093,6 +2093,61 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded).toBeInstanceOf(Error);
 		});
 
+		it("discards stop-boundary asides and rethrows the original value when the follow-up rejection cannot be stringified", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			const thrown = {
+				toString(): string {
+					throw new Error("unstringifiable");
+				},
+			};
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw thrown;
+					},
+				}),
+			).rejects.toBe(thrown);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
+		it("discards resolved asides and rethrows the original value when an aside thunk throws an unstringifiable value", async () => {
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			const thrown: object = Object.create(null);
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async () => {
+						if (delivered) return [];
+						delivered = true;
+						return [
+							() => aside,
+							() => {
+								throw thrown;
+							},
+						];
+					},
+				}),
+			).rejects.toBe(thrown);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
 		it("evaluates aside thunks at injection and skips ones that return null", async () => {
 			let polls = 0;
 			const { events, mock } = await runLoop({

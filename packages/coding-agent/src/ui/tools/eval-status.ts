@@ -277,12 +277,20 @@ function failure(event: EvalStatusEvent): string | undefined {
 	return event.hasError === true ? "failed" : undefined;
 }
 
+/**
+ * Theme icon name of `op`: an eval op, or a session tool called by name (eval cells, bash tool commands);
+ * the extension tool icon for any other.
+ */
+export function opIcon(op: string): string {
+	return OP_ICONS[op] ?? (op.startsWith("mcp__") ? "mcp" : "icon.extensionTool");
+}
+
 /** The face of `event`. */
 export function statusFace(event: EvalStatusEvent): StatusFace {
 	const { op } = event;
 	const error = failure(event);
 	const face: StatusFace = {
-		icon: OP_ICONS[op] ?? (op.startsWith("mcp__") ? "mcp" : "icon.extensionTool"),
+		icon: opIcon(op),
 		verb: op,
 		target: [],
 		facts: [],

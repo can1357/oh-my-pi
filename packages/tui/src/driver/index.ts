@@ -18,7 +18,8 @@ import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
 import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
-import { kittyPlaceholdersSupported, TerminalImages } from "./images";
+import { blobFiles, blobId } from "../native/blobs";
+import { KITTY_PROBE_PNG, kittyFilesProbeable, kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
 import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
@@ -188,14 +189,34 @@ export function createTerminalDriver(
 
 	const kittyReady = signal(true);
 	let cancelKittyHold: (() => void) | undefined;
+	const kittyFiles = signal(false);
 	const screenRows = signal(terminal.rows);
 	const images = new TerminalImages({
 		capabilities,
 		placeholders: () => kittyPlaceholdersSupported(terminal.identity.id, env),
 		budget: options.imageBudget,
 		kittyReady,
+		kittyFiles,
 		screenRows,
 	});
+	/**
+	 * Whether the terminal loads kitty images from our files: asked, once `hold` is over (Ghostty
+	 * drops graphics commands right after it starts), naming a 1×1 PNG the installed blob files hold.
+	 */
+	const probeKittyFiles = async (hold: Promise<void> | undefined): Promise<boolean> => {
+		const files = blobFiles();
+		const terminalSide = { images: terminal.capabilities.images, ssh: terminal.identity.ssh };
+		if (!files || !terminal.queryKittyFile || !kittyFilesProbeable(env, terminalSide)) return false;
+		let path: string | null;
+		try {
+			path = await files.file(blobId(KITTY_PROBE_PNG), KITTY_PROBE_PNG, "image/png");
+		} catch (error) {
+			logger.debug("pi-tui: no kitty file probe", { error: String(error) });
+			return false;
+		}
+		if (hold) await hold;
+		return path !== null && running && terminal.queryKittyFile(path);
+	};
 	const tmux = (): boolean => terminal.identity.multiplexer === "tmux";
 	const disconnectListeners = new Set<(reason: string) => void>();
 	let dead = false;
@@ -513,9 +534,12 @@ export function createTerminalDriver(
 			}
 			screenRows.set(terminal.rows);
 			writer.resize(terminal.columns, terminal.rows);
+			// The file probe overlaps the cursor probe (after the hold), and decides how the first frame sends images.
+			const filesProbe = probeKittyFiles(kittyHold);
 			const cursor = await terminal.queryCursor();
 			// Start the hold alongside the cursor probe, but don't let the first frame commit pending rows.
 			if (kittyHold) await kittyHold;
+			kittyFiles.set(await filesProbe);
 			if (running) {
 				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
 				writer.start(cursor, defer);

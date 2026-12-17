@@ -1094,6 +1094,19 @@ describe("ModelRegistry", () => {
 			expect(learned?.thinking).toEqual(unknown.thinking);
 		});
 
+		test("thinking overrides keep persistent's Codex mapping but cannot enable it on another transport", () => {
+			const thinking = { mode: "effort", efforts: [Effort.Low, Effort.Persistent] };
+			const registry = create({
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } },
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking } } },
+			});
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
 			const budget: ThinkingConfig = { mode: "budget", efforts: [Effort.Low, Effort.Medium] };
@@ -1289,6 +1302,37 @@ describe("ModelRegistry", () => {
 			expect(builtin?.omitMaxOutputTokens).toBe(true);
 			expect(builtin?.maxTokens).toBeGreaterThan(0);
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
+		});
+
+		test("an authored maxTokens, not the 64k OpenAI-compatible clamp, caps the request", async () => {
+			const groqId = "llama-3.1-8b-instant";
+			const registry = create({
+				radiance: customProvider("openai-completions", PROXY, { id: "qwen-next", maxTokens: 131_072 }),
+				groq: { modelOverrides: { [groqId]: { maxTokens: 100_000 } } },
+			});
+			const catalogRow = getBundledModels("groq").find(model => model.id === groqId);
+			const sentMaxTokens = async (model: Model | undefined) => {
+				if (!model) throw new Error("expected model");
+				let body: Record<string, unknown> = {};
+				const fetch: FetchImpl = async (_input, init) => {
+					body = JSON.parse(String(init?.body));
+					const chunk = { id: "c", object: "chat.completion.chunk", created: 0, model: "m" };
+					const events = [
+						{ ...chunk, choices: [{ index: 0, delta: { content: "OK" } }] },
+						{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+					];
+					const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+					return new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+				};
+				const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
+				await streamSimple(model, context, { apiKey: "k", fetch }).result();
+				return body.max_completion_tokens ?? body.max_tokens;
+			};
+			expect(await sentMaxTokens(registry.find("radiance", "qwen-next"))).toBe(131_072);
+			expect(await sentMaxTokens(registry.find("groq", groqId))).toBe(100_000);
+			// The catalog's own 131072 stays clamped: only config-authored limits are trusted.
+			expect(catalogRow?.maxTokens).toBe(131_072);
+			expect(await sentMaxTokens(catalogRow)).toBe(64_000);
 		});
 
 		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {

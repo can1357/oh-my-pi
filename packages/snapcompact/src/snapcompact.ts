@@ -2,7 +2,8 @@
  * Snapcompact compaction: archive conversation history as dense bitmap images.
  *
  * Instead of asking an LLM to summarize discarded history, the serialized
- * conversation is rendered into PNG frames using a single installed font that vision
+ * conversation is rendered into PNG frames using a single font (installed, else the
+ * natives' bundled DejaVu Sans Mono subset) that vision
  * models read back directly, like an archivist at a snapcompact frame
  * reader. Frames are `frameSize` wide; their height hugs the text rows
  * actually printed, with a 64px floor for vision processors that reject
@@ -54,7 +55,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
@@ -1362,7 +1363,7 @@ interface FontFit {
 }
 
 /**
- * Pick one installed face for normalized text. A face that covers every character
+ * Pick one face for normalized text: an installed one, else the bundled fallback. A face that covers every character
  * is used as is. Otherwise ASCII is admitted first, then the other characters most
  * frequent first, each only while some face still covers the admitted set; the rest
  * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.
@@ -2102,10 +2103,7 @@ export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {
  * fit, priced as {@link historyBlocks} prices them, and replaces each run of dropped frames with one omission notice.
  * Returns `blocks` itself when every frame fits.
  */
-export function capFrameDataBytes(
-	blocks: (TextContent | ImageContent)[],
-	maxFrameDataBytes: number,
-): (TextContent | ImageContent)[] {
+export function capFrameDataBytes(blocks: UserContentBlock[], maxFrameDataBytes: number): UserContentBlock[] {
 	const kept = new Set<number>();
 	let usedBytes = 0;
 	let dropped = false;
@@ -2121,7 +2119,7 @@ export function capFrameDataBytes(
 	}
 	if (!dropped) return blocks;
 
-	const capped: (TextContent | ImageContent)[] = [];
+	const capped: UserContentBlock[] = [];
 	let omittedFrames = 0;
 	let omittedBytes = 0;
 	const flushOmitted = (): void => {

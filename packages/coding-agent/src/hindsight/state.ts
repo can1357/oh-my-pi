@@ -899,7 +899,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 
 		this.mentalModelsSnippet = result.block;
-		const published = await this.#refreshBaseSystemPromptAfter(
+		const published = await this.#proposeHeadRefreshAfter(
 			reason,
 			() => generation === this.#mentalModelsLoadGeneration,
 		);
@@ -972,15 +972,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.retainQueue.dispose();
 	}
 
-	async #refreshBaseSystemPromptAfter(
+	async #proposeHeadRefreshAfter(
 		reason: "MM load" | "MM reload" | "MM transcript reload",
 		commitIf?: () => boolean,
 	): Promise<boolean> {
 		try {
-			await this.session.refreshBaseSystemPrompt(commitIf);
+			await this.session.proposeHeadRefresh(commitIf);
 			return !commitIf || commitIf();
 		} catch (err) {
-			logger.debug(`Hindsight: refreshBaseSystemPrompt after ${reason} failed`, { error: String(err) });
+			logger.debug(`Hindsight: proposeHeadRefresh after ${reason} failed`, { error: String(err) });
 			return false;
 		}
 	}

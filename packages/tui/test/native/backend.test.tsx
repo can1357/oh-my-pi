@@ -466,6 +466,24 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/0")).toBe(true);
 	});
 
+	it("keeps a finished card eligible for eviction when its last update replaces a nested child", async () => {
+		const done = signal(false);
+		let card!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={node => (card = node)}>
+					<col>{() => (done() ? <text>Result</text> : <button text="Cancel" />)}</col>
+				</card>
+			),
+		}));
+		const ops = h.run(() => {
+			done.set(true);
+			settle(card);
+		});
+		expect(h.doc().shape("main/call/0")).toEqual([{ k: "text", p: { text: "Result" } }]);
+		expect(ops.at(-1)).toEqual(["settle", "main/call"]);
+	});
+
 	it("refreshes only the settled block that changed, then lets it settle again", async () => {
 		let root!: UiNode;
 		const folded = signal(true);
@@ -525,6 +543,83 @@ describe("native reconciler", () => {
 				.c?.map(node => node.id),
 		).toEqual(["main/call", "main/after"]);
 		expectResettled(ops, "main/call");
+	});
+
+	it("sends a settled block again on request even when it describes the same", async () => {
+		let inner!: UiNode;
+		const h = await mount(() => ({
+			main: [
+				<card key="call">
+					<text key="view" ref={node => (inner = node)} text="same" />
+				</card>,
+				<text key="after">Following message</text>,
+			],
+		}));
+		h.run(() => settle(h.surface.main()[0]!));
+		const ops = h.run(() => h.backend.redescribe(inner));
+		expect(ops.some(op => op[0] === "add" && op[1] === "main/call")).toBe(true);
+		expectResettled(ops, "main/call");
+		expect(h.doc().nodes.get("main/call/view")?.p.text).toBe("same");
+	});
+
+	it("leaves a block that streamed, then settled, alone when rebuilt with the same description", async () => {
+		const version = signal(0);
+		const output = signal("partial");
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output()} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		// Streams while live, then settles with its final text.
+		h.run(() => output.set("final"));
+		h.run(() => settle(h.surface.main()[0]!));
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("final");
+		// A rebuild (fork, transcript replay) describes it identically: Tern keeps what it holds.
+		const ops = h.run(() => {
+			version.update(n => n + 1);
+			settle(h.surface.main()[0]!);
+		});
+		expect(ops.filter(op => op[1] === "main/call" || op[1]?.startsWith("main/call/"))).toEqual([]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
+	it("leaves a settled block rebuilt in place alone unless its description changed", async () => {
+		const version = signal(0);
+		let output = "a";
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		const rebuild = (): TspOp[] =>
+			h.run(() => {
+				version.update(n => n + 1);
+				for (const node of h.surface.main()) settle(node);
+			});
+		rebuild();
+		// The transcript rebuilt with the same history: Tern keeps the blocks it holds.
+		expect(rebuild()).toEqual([]);
+		output = "b";
+		const ops = rebuild();
+		expect(ops.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("b");
+		expect(h.doc().settled.has("main/call")).toBe(true);
 	});
 
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
@@ -794,6 +889,44 @@ describe("native reconciler", () => {
 		expect(doc.tree("layer/0/popup").p).toEqual({ anchor: { node: id, side: "above" } });
 		h.run(() => active.set(false));
 		expect(doc.tree("layer/0/popup").p).toBeUndefined();
+	});
+
+	it("sends an overlay's child keyed `end` as its `end` id, following one added or removed later", async () => {
+		const pen = signal(false);
+		const h = await mount(() => ({
+			layer: (
+				<overlay key="popup" head="Preview">
+					{() => (pen() ? <button key="end" icon="pen" aria="Edit" /> : null)}
+					<text key="body" text="body" />
+				</overlay>
+			),
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		expect(popup().p).toEqual({ head: "Preview" });
+		// Only the children changed, not the overlay's props: the `end` id still goes out.
+		h.run(() => pen.set(true));
+		const end = popup().c!.find(child => child.k === "button")?.id;
+		expect(end).toBeDefined();
+		expect(popup().p).toEqual({ head: "Preview", end });
+		h.run(() => pen.set(false));
+		expect(popup().p).toEqual({ head: "Preview" });
+	});
+
+	it("anchors a layer overlay to a node in another region by the node itself, once that node is placed", async () => {
+		const shown = signal(false);
+		const chip = (<card key="chip" />) as UiNode;
+		const h = await mount(() => ({
+			dock: <row key="chips">{() => (shown() ? chip : null)}</row>,
+			layer: <overlay key="preview" anchor={{ node: chip, side: "above" }} />,
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		// Not drawn yet: no anchor goes out (nor the node object).
+		expect(popup().p).toBeUndefined();
+		h.run(() => shown.set(true));
+		const id = doc.tree("dock/chips").c![0]!.id;
+		expect(popup().p).toEqual({ anchor: { node: id, side: "above" } });
 	});
 
 	it("translates a list's selected key and a section's `head` child to wire ids, following a replaced head", async () => {
@@ -1215,6 +1348,18 @@ describe("native blobs", () => {
 		expect(plain.tern.sent("b")).toHaveLength(1);
 	});
 
+	it("asks about the blobs of a transcript built after the surface opened", async () => {
+		const pic = image();
+		const resumed = signal(false);
+		const h = await mount(() => ({ main: () => (resumed() ? <image blob={pic.id} /> : null) }), {
+			heldBlobs: [pic.bytes],
+		});
+		h.run(() => resumed.set(true));
+		expect(h.tern.sent("q").slice(1)).toEqual([{ q: "blobs", ids: [pic.id] }]);
+		expect(h.tern.sent("b")).toEqual([]);
+		expect(h.doc().shape("main")).toEqual([{ k: "image", p: { blob: pic.id } }]);
+	});
+
 	it("uploads anyway when the blobs query goes unanswered", async () => {
 		const pic = image();
 		const h = await mount(() => ({ main: <image blob={pic.id} /> }), { answerBlobs: false });
@@ -1361,6 +1506,22 @@ describe("native events", () => {
 		send("composer", "late");
 		h.run(() => ready.set(false));
 		expect(prompts).toEqual(["first"]);
+	});
+
+	it("delivers a key hold to the field's onHold with the key as its hold prop lists it", async () => {
+		const holds: UiEvent[] = [];
+		const h = await mount(() => ({
+			dock: <input key="composer" hold={["ctrl+space"]} onHold={e => holds.push(e)} />,
+		}));
+		const route = { sf: "s:t", id: "dock/composer" };
+		h.fire(
+			{ ev: "hold", ...route, key: "ctrl+space", on: true },
+			{ ev: "hold", ...route, key: "ctrl+space", on: false },
+		);
+		expect(holds).toEqual([
+			{ type: "hold", key: "", held: "ctrl+space", on: true },
+			{ type: "hold", key: "", held: "ctrl+space", on: false },
+		]);
 	});
 
 	it("routes document editing, source and comment events to their distinct UI events", async () => {

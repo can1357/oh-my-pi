@@ -30,6 +30,8 @@ export interface CompiledFamily {
 export interface CompiledRevisionPrefix {
 	prefix: string;
 	anywhere?: boolean;
+	/** A bare two-digit revision is separator-collapsed: `45` reads as `4.5`. */
+	collapsed?: boolean;
 }
 
 interface CompiledIdentityOverrideFields {
@@ -186,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
@@ -357,8 +361,6 @@ export interface CompiledBehavior {
 	pricingPeers: CompiledPricingPeer[];
 	retryResetTimezones: CompiledRetryResetTimezone[];
 	retiredProviders: string[];
-	/** Hosts whose prefix caches benefit from a stable append-only conversation. */
-	appendOnlyContextProviders: string[];
 	referenceIsolatedProviders: string[];
 	/** Built-in model selector chains per agent role, keyed by role in declaration order. */
 	roleDefaults: Record<string, string[]>;
@@ -404,6 +406,8 @@ export type CompiledAuthValidation =
 			kind: "models-endpoint";
 			label?: string;
 			url: string;
+			/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+			model?: string;
 			/** Env var holding an alternate base URL; `baseUrlPath` is appended to it. */
 			baseUrlEnv?: string;
 			/** Path segment ensured on the `baseUrlEnv` value (appended when absent) before `baseUrlPath` is applied — e.g. `/v1` for bases that may be bare origins. */
@@ -612,6 +616,14 @@ export interface CompiledAuthProvider {
 	allowsMissingApiKey?: boolean;
 	/** Login-sourced API keys use the provider's subscription quota rather than metered billing. */
 	loginSubscription?: boolean;
+	/**
+	 * Concurrent LLM request ceiling for this provider's plan, per credential:
+	 * requests queue in a credential-scoped lane through the slot broker on
+	 * the same best-effort path as ordinary limits (with no broker, or a lost
+	 * one, the request still dispatches under this process's own lane). A
+	 * settings entry may lower it, never raise it.
+	 */
+	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
@@ -644,8 +656,8 @@ export interface CompiledAuthProvider {
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
-	 * What every surface calls the provider once an account is linked (such as
-	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 * Overrides `name` on provider displays (such as "Acme Pro plan");
+	 * sign-in prompts for unlinked accounts still use `name`.
 	 */
 	connectedName?: string;
 	/**
@@ -722,7 +734,7 @@ export interface CompiledSeedModel {
 	provider: string;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;

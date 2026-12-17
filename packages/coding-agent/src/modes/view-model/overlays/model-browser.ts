@@ -5,7 +5,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { providerConnectedName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	getEffectiveTokenCost,
@@ -17,7 +17,7 @@ import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -294,11 +294,13 @@ function* roleAssignmentsWork(
 ): Generator<void, RoleAssignments, undefined> {
 	const levelOf = (
 		role: string,
-		resolved: { explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
 		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
-		if (role === "default")
-			return parseConfiguredThinkingLevel(settings.defaultThinkingLevel) ?? ThinkingLevel.Inherit;
+		if (role === "default") {
+			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
+			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;
+		}
 		return ThinkingLevel.Inherit;
 	};
 
@@ -773,16 +775,17 @@ function searchTier(query: string, id: string, selector: string): number {
 	return 2;
 }
 
-/** Search by selector, connected provider name, or the `free` price label. */
+/** Search by selector, model or provider display name, or the `free` price label. */
 export function modelSearchText(item: ModelBrowserItem): string {
-	const selector = `${item.provider}/${modelIdSearchText(item)}`;
-	const name = providerConnectedName(item.provider);
-	return name ? `${name} ${selector}` : selector;
+	const selector = `${item.provider}/${modelLabelSearchText(item)}`;
+	const name = providerDisplayName(item.provider);
+	return name !== item.provider ? `${name} ${selector}` : selector;
 }
 
-/** {@link modelSearchText} without the provider: what the model part of a `provider/model` query searches. */
-function modelIdSearchText({ id, model }: ModelBrowserItem): string {
-	return isFreeModel(model) ? `${id} free` : id;
+/** What the model part of a `provider/model` query searches, without the provider. */
+function modelLabelSearchText({ id, model, provider }: ModelBrowserItem): string {
+	const label = provider !== "" && model.name !== id ? `${id} ${model.name}` : id;
+	return isFreeModel(model) ? `${label} free` : label;
 }
 
 interface ModelSearchEntry {
@@ -874,7 +877,7 @@ export class ModelItemRanker {
 	readonly items: ReadonlyArray<ModelBrowserItem>;
 	readonly options: ModelRankOptions;
 	readonly #keys = new Map<ModelBrowserItem, RankKeys>();
-	readonly #idTexts = new Map<ModelBrowserItem, FuzzyText>();
+	readonly #modelTexts = new Map<ModelBrowserItem, FuzzyText>();
 
 	constructor(items: ReadonlyArray<ModelBrowserItem>, options: ModelRankOptions) {
 		this.items = items;
@@ -945,10 +948,10 @@ export class ModelItemRanker {
 			if (scope === SCOPE_NONE) continue;
 			let score = 0;
 			if (modelQuery) {
-				let text = this.#idTexts.get(item);
+				let text = this.#modelTexts.get(item);
 				if (!text) {
-					text = new FuzzyText(modelIdSearchText(item));
-					this.#idTexts.set(item, text);
+					text = new FuzzyText(modelLabelSearchText(item));
+					this.#modelTexts.set(item, text);
 				}
 				const match = text.match(modelQuery);
 				if (!match.matches) continue;

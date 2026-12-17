@@ -48,7 +48,7 @@ import {
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
-import type { BranchVariantPath } from "../../../modes/view-model/overlays/rewind-selector";
+import type { BranchVariantPath, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
 import {
 	isUserTurnEntry,
 	recentTranscriptEntries,
@@ -77,7 +77,7 @@ import { turnSearchText } from "./copy-selector";
 import { TurnViews } from "./transcript-turns";
 import { ActionButton } from "../panels/common";
 
-export interface RewindSelectorProps {
+export interface RewindSelectorProps extends RewindOpen {
 	readonly entries: readonly TranscriptEntryLike[];
 	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
 	readonly jobResults?: ReadonlyMap<string, JobResultData>;
@@ -87,8 +87,6 @@ export interface RewindSelectorProps {
 	branchCount?(entryId: string): number;
 	/** How many branches part at a turn (by the id of the entry that opened it): its sibling paths plus itself. */
 	branchesAt?(turnId: string): number;
-	/** Entry the outline starts on (a turn's "Rewind to here…"); default: the latest turn. */
-	readonly startAt?: string;
 	/** Screen rows, for a terminal layer that allots the screen no height. */
 	readonly terminalRows?: Accessor<number>;
 	/**
@@ -630,8 +628,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		});
 	};
 
+	let ignoreEscapeUntil = props.ignoreEscapeUntil;
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+		const deadline = ignoreEscapeUntil;
+		ignoreEscapeUntil = undefined;
+		if (key.id === "escape" && deadline !== undefined && Date.now() < deadline) return true;
 		const line = filter();
 		const cancel = matchesSelectCancel(key);
 		const id = selectKeyId(key);
@@ -788,22 +790,31 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					} as typeof props;
 				},
 				{
-					...source.handlers,
-					onAction: (act, event) => {
-						const place = act === PICK ? layout().places.get(source) : undefined;
-						if (place) pick(place);
-						else source.handlers.onAction?.(act, event);
+					handlers: {
+						...source.handlers,
+						onAction: (act, event) => {
+							const place = act === PICK ? layout().places.get(source) : undefined;
+							if (place) pick(place);
+							else source.handlers.onAction?.(act, event);
+						},
 					},
+					// The initial pick may be taller than the pane: show its end when opening at the tail.
+					reveal: () => {
+						if (layout().places.get(source)?.mark !== "pick") return undefined;
+						return props.startAt === undefined ? "end" : "start";
+					},
+					// A reply's parts are items of their own: marked, and picked by a click, each on its node.
+					children:
+						source.kind === "col" && String(source.props().role ?? "").startsWith("omp.assistant")
+							? computed(() =>
+									source
+										.children()
+										.map(child => (PART_KEY.test(child.key() ?? "") ? markedNode(child) : child)),
+								)
+							: source.children,
 				},
-				// A reply's parts are items of their own: marked, and picked by a click, each on its node.
-				source.kind === "col" && String(source.props().role ?? "").startsWith("omp.assistant")
-					? computed(() =>
-							source.children().map(child => (PART_KEY.test(child.key() ?? "") ? markedNode(child) : child)),
-						)
-					: source.children,
 			),
 		));
-	/** The line over the outlined turn: what ⏎ does and what it drops. One node per turn, revealed whenever it appears. */
 	/** The note before a turn of the current path where branches part: how many; a click outlines the turn. */
 	const forkMarkers = new Map<string, UiNode | null>();
 	const forkMarker = (turnId: string): UiNode | null => {
