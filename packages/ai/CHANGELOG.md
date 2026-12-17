@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
 ### Added
 
 - Added the `stencil-systemone` API for Stencil Cloud judgments at `/v1/systemone`, with image inputs sent as OpenRouter media parts.

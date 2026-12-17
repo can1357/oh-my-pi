@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
 ### Added
 
 - Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.

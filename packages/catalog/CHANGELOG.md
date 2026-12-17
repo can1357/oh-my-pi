@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
 ### Added
 
 - Added jev-1.16 to the catalog, served through Stencil and OpenRouter

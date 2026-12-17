@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
 ### Fixed
 
 - Fixed an issue where a Docker out-of-memory event could kill the agent running an omp trial.
