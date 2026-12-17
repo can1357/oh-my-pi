@@ -8,7 +8,7 @@
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
-- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window.
+- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window. ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
 
 ### Changed
 
@@ -23,6 +23,7 @@
 - A subagent spawned with an explicit `model` that is unknown or unavailable fails with an error naming that model instead of running on the parent's model.
 - A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and a `before_subagent_spawn` extension can no longer silently move a per-call subagent to another model.
 - A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`.
+- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`. ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
